@@ -1,0 +1,219 @@
+use crate::value::{ObjHandle, Value};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum Color {
+    White,
+    Gray,
+    Black,
+}
+
+pub enum ObjKind {
+    String(String),
+    List(Vec<Value>),
+}
+
+struct Slot {
+    generation: u16,
+    color: Color,
+    alive: bool,
+    kind: Option<ObjKind>,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+enum GcPhase {
+    Idle,
+    Marking,
+    Sweeping,
+}
+
+pub struct Heap {
+    slots: Vec<Slot>,
+    free_list: Vec<u32>,
+    interned: HashMap<String, ObjHandle>,
+    gray_stack: Vec<u32>,
+    sweep_cursor: usize,
+    phase: GcPhase,
+    live_count: usize,
+    gc_threshold: usize,
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Heap {
+    pub fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            free_list: Vec::new(),
+            interned: HashMap::new(),
+            gray_stack: Vec::new(),
+            sweep_cursor: 0,
+            phase: GcPhase::Idle,
+            live_count: 0,
+            gc_threshold: 1024,
+        }
+    }
+
+    pub fn alloc_string(&mut self, s: &str) -> ObjHandle {
+        if let Some(&h) = self.interned.get(s) {
+            return h;
+        }
+        let owned = s.to_string();
+        let h = self.alloc_raw(ObjKind::String(owned.clone()));
+        self.interned.insert(owned, h);
+        h
+    }
+
+    pub fn alloc_list(&mut self, items: Vec<Value>) -> ObjHandle {
+        self.alloc_raw(ObjKind::List(items))
+    }
+
+    fn alloc_raw(&mut self, kind: ObjKind) -> ObjHandle {
+        self.live_count += 1;
+        if let Some(idx) = self.free_list.pop() {
+            let slot = &mut self.slots[idx as usize];
+            slot.alive = true;
+            slot.color = if self.phase == GcPhase::Marking {
+                Color::Black
+            } else {
+                Color::White
+            };
+            slot.kind = Some(kind);
+            ObjHandle {
+                index: idx,
+                generation: slot.generation,
+            }
+        } else {
+            let idx = self.slots.len() as u32;
+            self.slots.push(Slot {
+                generation: 1,
+                color: Color::White,
+                alive: true,
+                kind: Some(kind),
+            });
+            ObjHandle {
+                index: idx,
+                generation: 1,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, h: ObjHandle) -> Option<&ObjKind> {
+        let slot = self.slots.get(h.index as usize)?;
+        if slot.alive && slot.generation == h.generation {
+            slot.kind.as_ref()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn get_list_mut(&mut self, h: ObjHandle) -> Option<&mut Vec<Value>> {
+        let slot = self.slots.get_mut(h.index as usize)?;
+        if slot.alive && slot.generation == h.generation {
+            if let Some(ObjKind::List(vec)) = &mut slot.kind {
+                return Some(vec);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn write_barrier(&mut self, parent: ObjHandle, child: Value) {
+        if self.phase != GcPhase::Marking {
+            return;
+        }
+        let Some(ch) = child.as_handle() else {
+            return;
+        };
+        let parent_is_black = self
+            .slots
+            .get(parent.index as usize)
+            .is_some_and(|s| s.alive && s.generation == parent.generation && s.color == Color::Black);
+        if parent_is_black {
+            self.mark_handle(ch);
+        }
+    }
+
+    pub fn gc_step(&mut self, roots: &[Value], budget: Duration) {
+        let start = Instant::now();
+        if self.phase == GcPhase::Idle {
+            if self.live_count < self.gc_threshold {
+                return;
+            }
+            self.phase = GcPhase::Marking;
+            self.gray_stack.clear();
+            for &r in roots {
+                if let Some(h) = r.as_handle() {
+                    self.mark_handle(h);
+                }
+            }
+        }
+
+        while self.phase == GcPhase::Marking {
+            if start.elapsed() >= budget {
+                return;
+            }
+            let Some(idx) = self.gray_stack.pop() else {
+                self.phase = GcPhase::Sweeping;
+                self.sweep_cursor = 0;
+                break;
+            };
+            self.slots[idx as usize].color = Color::Black;
+            let children: Vec<ObjHandle> = match &self.slots[idx as usize].kind {
+                Some(ObjKind::List(items)) => items.iter().filter_map(|v| v.as_handle()).collect(),
+                _ => Vec::new(),
+            };
+            for ch in children {
+                self.mark_handle(ch);
+            }
+        }
+
+        while self.phase == GcPhase::Sweeping {
+            if start.elapsed() >= budget {
+                return;
+            }
+            if self.sweep_cursor >= self.slots.len() {
+                self.phase = GcPhase::Idle;
+                self.gc_threshold = (self.live_count * 2).max(1024);
+                break;
+            }
+            let i = self.sweep_cursor;
+            self.sweep_cursor += 1;
+            let slot = &mut self.slots[i];
+            if slot.alive {
+                if slot.color == Color::White {
+                    if let Some(ObjKind::String(s)) = &slot.kind {
+                        self.interned.remove(s);
+                    }
+                    slot.alive = false;
+                    slot.kind = None;
+                    slot.generation = slot.generation.wrapping_add(1).max(1);
+                    self.free_list.push(i as u32);
+                    self.live_count = self.live_count.saturating_sub(1);
+                } else {
+                    slot.color = Color::White;
+                }
+            }
+        }
+    }
+
+    pub fn live_objects(&self) -> usize {
+        self.live_count
+    }
+
+    fn mark_handle(&mut self, h: ObjHandle) {
+        if let Some(slot) = self.slots.get_mut(h.index as usize) {
+            if slot.alive && slot.generation == h.generation && slot.color == Color::White {
+                slot.color = Color::Gray;
+                self.gray_stack.push(h.index);
+            }
+        }
+    }
+}
