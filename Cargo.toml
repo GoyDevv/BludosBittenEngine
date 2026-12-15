@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bbe-core",
+    "crates/bbe-ecs",
+    "crates/bbe-bb",
+    "crates/bbe-bb-bench",
+    "crates/bbe-renderer",
+    "crates/bbe-physics",
+    "crates/bbe-audio",
+    "crates/bbe-assets",
+    "crates/bbe-anim",
+    "crates/bbe-input",
+    "crates/bbe-engine",
+    "crates/bbe-android",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["GoyDevv"]
+
+[workspace.dependencies]
+glam = "0.32.1"
+crossbeam-deque = "0.8.8"
+ariadne = "0.5.1"
+criterion = "0.5.1"
+mlua = { version = "0.10.3", features = ["lua54", "vendored"] }
+jni = "0.22.5"
+bbe-core = { path = "crates/bbe-core" }
+bbe-ecs = { path = "crates/bbe-ecs" }
+bbe-bb = { path = "crates/bbe-bb" }
+bbe-renderer = { path = "crates/bbe-renderer" }
+bbe-physics = { path = "crates/bbe-physics" }
+bbe-audio = { path = "crates/bbe-audio" }
+bbe-assets = { path = "crates/bbe-assets" }
+bbe-anim = { path = "crates/bbe-anim" }
+bbe-input = { path = "crates/bbe-input" }
+bbe-engine = { path = "crates/bbe-engine" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
