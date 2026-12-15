@@ -10,10 +10,14 @@ use bbe_engine::gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
     pick_gizmo_axis, pick_scene_node,
 };
-use bbe_engine::playtest::{PhysicsBodyConfig, PlaytestSession, TransformSnapshot};
+use bbe_engine::playtest::{
+    PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerZoneConfig,
+};
 use std::collections::HashMap;
 use bbe_engine::scene::SkyMode;
-use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams, PrimitiveShape};
+use bbe_renderer::{
+    LiveLight, LiveSceneObject, LiveSceneParams, PlaytestCameraOverride, PrimitiveShape,
+};
 use jni::EnvUnowned;
 use jni::objects::{JClass, JFloatArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
@@ -91,6 +95,35 @@ struct ActiveDrag {
     prev_ray: CameraRay,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CameraNodeConfig {
+    node_id: u64,
+    position: [f32; 3],
+    rotation_deg: [f32; 3],
+    fov_deg: f32,
+    near_clip: f32,
+    far_clip: f32,
+    is_main: bool,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AudioSourceConfig {
+    volume: f32,
+    pitch: f32,
+    looping: bool,
+    play_on_start: bool,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AudioCueEvent {
+    sound_id: u32,
+    volume: f32,
+    pitch: f32,
+    looping: bool,
+}
+
 struct SharedEditorScene {
     params: LiveSceneParams,
     aspect: f32,
@@ -98,6 +131,11 @@ struct SharedEditorScene {
     playtest: Option<PlaytestSession>,
     physics_configs: HashMap<u64, PhysicsBodyConfig>,
     parent_map: HashMap<u64, u64>,
+    camera_nodes: HashMap<u64, CameraNodeConfig>,
+    trigger_zones: HashMap<u64, TriggerZoneConfig>,
+    audio_sources: HashMap<u64, AudioSourceConfig>,
+    pending_audio_cues: Vec<AudioCueEvent>,
+    pending_console_logs: Vec<String>,
     saved_time_of_day: Option<f32>,
 }
 
@@ -110,6 +148,11 @@ impl Default for SharedEditorScene {
             playtest: None,
             physics_configs: HashMap::new(),
             parent_map: HashMap::new(),
+            camera_nodes: HashMap::new(),
+            trigger_zones: HashMap::new(),
+            audio_sources: HashMap::new(),
+            pending_audio_cues: Vec::new(),
+            pending_console_logs: Vec::new(),
             saved_time_of_day: None,
         }
     }
@@ -344,6 +387,10 @@ impl SharedEditorScene {
             self.params.objects.retain(|o| o.id != node_id);
             self.params.lights.retain(|l| l.id != node_id);
             self.physics_configs.remove(&node_id);
+            self.parent_map.remove(&node_id);
+            self.camera_nodes.remove(&node_id);
+            self.trigger_zones.remove(&node_id);
+            self.audio_sources.remove(&node_id);
         }
         if self.params.selected_node_id == Some(node_id) {
             self.params.selected_node_id = None;
@@ -400,52 +447,122 @@ impl SharedEditorScene {
         }
     }
 
+    fn upsert_camera_node(&mut self, cfg: CameraNodeConfig) {
+        if cfg.node_id == 0 {
+            return;
+        }
+        self.camera_nodes.insert(cfg.node_id, cfg);
+    }
+
+    fn upsert_trigger_zone(&mut self, cfg: TriggerZoneConfig) {
+        if cfg.node_id == 0 {
+            return;
+        }
+        self.trigger_zones.insert(cfg.node_id, cfg);
+    }
+
+    fn upsert_audio_source(&mut self, node_id: u64, cfg: AudioSourceConfig) {
+        if node_id == 0 {
+            return;
+        }
+        self.audio_sources.insert(node_id, cfg);
+    }
+
+    fn drain_audio_cues(&mut self) -> Vec<AudioCueEvent> {
+        std::mem::take(&mut self.pending_audio_cues)
+    }
+
+    fn drain_console_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_console_logs)
+    }
+
+    fn compose_with_parents(
+        &self,
+        node_id: u64,
+        mut pos: [f32; 3],
+        mut rot: [f32; 3],
+        mut scale: [f32; 3],
+        by_id: &HashMap<u64, &LiveSceneObject>,
+    ) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let mut cur = node_id;
+        let mut depth = 0usize;
+        while let Some(&pid) = self.parent_map.get(&cur) {
+            if depth >= 16 || pid == node_id {
+                break;
+            }
+            if let Some(parent) = by_id.get(&pid) {
+                pos[0] = parent.position[0] + pos[0] * parent.scale[0];
+                pos[1] = parent.position[1] + pos[1] * parent.scale[1];
+                pos[2] = parent.position[2] + pos[2] * parent.scale[2];
+                rot[0] = (parent.rotation_deg[0] + rot[0]).rem_euclid(360.0);
+                rot[1] = (parent.rotation_deg[1] + rot[1]).rem_euclid(360.0);
+                rot[2] = (parent.rotation_deg[2] + rot[2]).rem_euclid(360.0);
+                scale[0] *= parent.scale[0];
+                scale[1] *= parent.scale[1];
+                scale[2] *= parent.scale[2];
+                cur = pid;
+                depth += 1;
+            } else {
+                break;
+            }
+        }
+        (pos, rot, scale)
+    }
+
     fn render_params(&self) -> LiveSceneParams {
         let mut out = self.params.clone();
-        if self.parent_map.is_empty() {
-            return out;
-        }
         let by_id: HashMap<u64, &LiveSceneObject> =
             self.params.objects.iter().map(|o| (o.id, o)).collect();
-        for obj in &mut out.objects {
-            if obj.id == 0 {
-                continue;
-            }
-            let mut chain = Vec::new();
-            let mut cur = obj.id;
-            let mut depth = 0usize;
-            while let Some(&pid) = self.parent_map.get(&cur) {
-                if depth >= 16 || pid == obj.id {
-                    break;
+        if !self.parent_map.is_empty() {
+            for obj in &mut out.objects {
+                if obj.id == 0 {
+                    continue;
                 }
-                if let Some(p_obj) = by_id.get(&pid) {
-                    chain.push(*p_obj);
-                    cur = pid;
-                    depth += 1;
-                } else {
-                    break;
-                }
+                let (wp, wr, ws) = self.compose_with_parents(
+                    obj.id,
+                    obj.position,
+                    obj.rotation_deg,
+                    obj.scale,
+                    &by_id,
+                );
+                obj.position = wp;
+                obj.rotation_deg = wr;
+                obj.scale = ws;
             }
-            if chain.is_empty() {
-                continue;
+        }
+        if self.playtest.is_some() {
+            out.selected_node_id = None;
+            let active_cam = self
+                .camera_nodes
+                .values()
+                .filter(|c| c.enabled && c.is_main)
+                .min_by_key(|c| c.node_id)
+                .or_else(|| {
+                    self.camera_nodes
+                        .values()
+                        .filter(|c| c.enabled)
+                        .min_by_key(|c| c.node_id)
+                });
+            if let Some(cam) = active_cam {
+                let (wp, wr, _) = self.compose_with_parents(
+                    cam.node_id,
+                    cam.position,
+                    cam.rotation_deg,
+                    [1.0, 1.0, 1.0],
+                    &by_id,
+                );
+                out.active_camera_override = Some(PlaytestCameraOverride {
+                    position: wp,
+                    rotation_deg: wr,
+                    fov_deg: cam.fov_deg,
+                    near_clip: cam.near_clip,
+                    far_clip: cam.far_clip,
+                });
+            } else {
+                out.active_camera_override = None;
             }
-            let mut world_pos = obj.position;
-            let mut world_rot = obj.rotation_deg;
-            let mut world_scale = obj.scale;
-            for parent in chain {
-                world_pos[0] = parent.position[0] + world_pos[0] * parent.scale[0];
-                world_pos[1] = parent.position[1] + world_pos[1] * parent.scale[1];
-                world_pos[2] = parent.position[2] + world_pos[2] * parent.scale[2];
-                world_rot[0] = (parent.rotation_deg[0] + world_rot[0]).rem_euclid(360.0);
-                world_rot[1] = (parent.rotation_deg[1] + world_rot[1]).rem_euclid(360.0);
-                world_rot[2] = (parent.rotation_deg[2] + world_rot[2]).rem_euclid(360.0);
-                world_scale[0] *= parent.scale[0];
-                world_scale[1] *= parent.scale[1];
-                world_scale[2] *= parent.scale[2];
-            }
-            obj.position = world_pos;
-            obj.rotation_deg = world_rot;
-            obj.scale = world_scale;
+        } else {
+            out.active_camera_override = None;
         }
         out
     }
@@ -470,8 +587,23 @@ impl SharedEditorScene {
                 })
                 .collect();
             match PlaytestSession::start(script_source, snapshots) {
-                Ok(session) => {
+                Ok(mut session) => {
+                    let triggers: Vec<TriggerZoneConfig> =
+                        self.trigger_zones.values().copied().collect();
+                    session.set_triggers(triggers);
                     self.saved_time_of_day = Some(self.params.time_of_day_hours);
+                    self.pending_audio_cues.clear();
+                    self.pending_console_logs.clear();
+                    for (&nid, src) in &self.audio_sources {
+                        if src.enabled && src.play_on_start {
+                            self.pending_audio_cues.push(AudioCueEvent {
+                                sound_id: nid as u32,
+                                volume: src.volume,
+                                pitch: src.pitch,
+                                looping: src.looping,
+                            });
+                        }
+                    }
                     self.playtest = Some(session);
                     "OK: Playing".to_string()
                 }
@@ -494,6 +626,7 @@ impl SharedEditorScene {
             if let Some(t) = self.saved_time_of_day.take() {
                 self.params.time_of_day_hours = t;
             }
+            self.pending_audio_cues.clear();
             "OK: Stopped".to_string()
         }
     }
@@ -564,8 +697,38 @@ impl SharedEditorScene {
                         HostCommand::SetTime { hours } => {
                             self.params.time_of_day_hours = hours.rem_euclid(24.0);
                         }
-                        HostCommand::LogValue { .. } | HostCommand::PlaySound { .. } => {}
+                        HostCommand::LogValue { value } => {
+                            let msg = if (value - value.round()).abs() < 1e-6 {
+                                format!("[.bb] {}", value.round() as i64)
+                            } else {
+                                format!("[.bb] {:.3}", value)
+                            };
+                            self.pending_console_logs.push(msg);
+                        }
+                        HostCommand::PlaySound { id: sound_id } => {
+                            let src = self
+                                .audio_sources
+                                .get(&(sound_id as u64))
+                                .copied()
+                                .filter(|a| a.enabled);
+                            let (volume, pitch, looping) = match src {
+                                Some(a) => (a.volume, a.pitch, a.looping),
+                                None => (0.85, 1.0, false),
+                            };
+                            self.pending_audio_cues.push(AudioCueEvent {
+                                sound_id: sound_id as u32,
+                                volume,
+                                pitch,
+                                looping,
+                            });
+                        }
                     }
+                }
+                for ev in &tick.trigger_events {
+                    self.pending_console_logs.push(format!(
+                        "[Trigger] Node #{} entered zone #{}",
+                        ev.entered_node_id, ev.zone_node_id
+                    ));
                 }
                 if tick.rotation_delta_y_deg.abs() > 1e-6 {
                     for obj in &mut self.params.objects {
@@ -1534,6 +1697,146 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getDynamicObjectCo
     0
 }
 
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertCameraNode<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    px: jfloat,
+    py: jfloat,
+    pz: jfloat,
+    rx: jfloat,
+    ry: jfloat,
+    rz: jfloat,
+    fov_deg: jfloat,
+    near_clip: jfloat,
+    far_clip: jfloat,
+    is_main: jboolean,
+    enabled: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_camera_node(crate::CameraNodeConfig {
+            node_id: node_id as u64,
+            position: [px, py, pz],
+            rotation_deg: [rx, ry, rz],
+            fov_deg,
+            near_clip,
+            far_clip,
+            is_main,
+            enabled,
+        });
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertTriggerZone<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    px: jfloat,
+    py: jfloat,
+    pz: jfloat,
+    sx: jfloat,
+    sy: jfloat,
+    sz: jfloat,
+    one_shot: jboolean,
+    enabled: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_trigger_zone(crate::TriggerZoneConfig {
+            node_id: node_id as u64,
+            position: [px, py, pz],
+            half_extents: [sx * 0.5, sy * 0.5, sz * 0.5],
+            one_shot,
+            enabled,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertAudioSource<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    volume: jfloat,
+    pitch: jfloat,
+    looping: jboolean,
+    play_on_start: jboolean,
+    enabled: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_audio_source(
+            node_id as u64,
+            crate::AudioSourceConfig {
+                volume: volume.clamp(0.0, 1.0),
+                pitch: pitch.clamp(0.25, 3.0),
+                looping,
+                play_on_start,
+                enabled,
+            },
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestAudioCues<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JFloatArray<'local> {
+    let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
+        let cues = scene.drain_audio_cues();
+        let mut out = Vec::with_capacity(cues.len() * 4);
+        for c in cues {
+            out.push(c.sound_id as f32);
+            out.push(c.volume);
+            out.push(c.pitch);
+            out.push(if c.looping { 1.0 } else { 0.0 });
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_float_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestLogs<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    let joined = if let Ok(mut scene) = scene_state().lock() {
+        scene.drain_console_logs().join("\n")
+    } else {
+        String::new()
+    };
+    unowned_env
+        .with_env(|env| env.new_string(&joined))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SharedEditorScene, active_backend_label, execute_bb_script};
@@ -1744,5 +2047,71 @@ on repeat(dt) {
 
         assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
         assert!((scene.params.time_of_day_hours - initial_time).abs() < 1e-4);
+    }
+
+    #[test]
+    fn playtest_camera_trigger_and_audio_cues_work_end_to_end() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(1, 0, [0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], 0.0, 0.5, 1.0, 10.0, true);
+        scene.upsert_camera_node(crate::CameraNodeConfig {
+            node_id: 10,
+            position: [0.0, 4.0, 8.0],
+            rotation_deg: [-20.0, 0.0, 0.0],
+            fov_deg: 65.0,
+            near_clip: 0.1,
+            far_clip: 200.0,
+            is_main: true,
+            enabled: true,
+        });
+        scene.upsert_trigger_zone(crate::TriggerZoneConfig {
+            node_id: 20,
+            position: [1.0, 1.0, 0.0],
+            half_extents: [0.5, 0.5, 0.5],
+            one_shot: true,
+            enabled: true,
+        });
+        scene.upsert_audio_source(
+            30,
+            crate::AudioSourceConfig {
+                volume: 0.75,
+                pitch: 1.2,
+                looping: false,
+                play_on_start: true,
+                enabled: true,
+            },
+        );
+
+        assert!(scene.render_params().active_camera_override.is_none());
+
+        let script = r#"
+on repeat(dt) {
+    move(1, 2.0 * dt, 0.0, 0.0)
+}
+on trigger(other) {
+    play_sound(30)
+    log(other)
+}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+        let start_cues = scene.drain_audio_cues();
+        assert_eq!(start_cues.len(), 1);
+        assert_eq!(start_cues[0].sound_id, 30);
+
+        let play_params = scene.step_playtest_frame_for_test(0.4).unwrap();
+        let cam = play_params.active_camera_override.expect("playtest camera active");
+        assert_eq!(cam.position, [0.0, 4.0, 8.0]);
+        assert_eq!(cam.fov_deg, 65.0);
+
+        let trigger_cues = scene.drain_audio_cues();
+        assert_eq!(trigger_cues.len(), 1);
+        assert_eq!(trigger_cues[0].sound_id, 30);
+        assert!((trigger_cues[0].pitch - 1.2).abs() < 1e-4);
+
+        let logs = scene.drain_console_logs();
+        assert!(logs.iter().any(|l| l.contains("[Trigger]")));
+        assert!(logs.iter().any(|l| l.contains("[.bb] 1")));
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!(scene.render_params().active_camera_override.is_none());
     }
 }

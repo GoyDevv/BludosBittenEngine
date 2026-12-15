@@ -295,12 +295,12 @@ fun evaluateTimeOfDay(hours: Float): TimeOfDayStatus {
 val DefaultBbScript = """
 # BludosBitten Script
 on once {
-    set_pos(0.0, 1.0, 0.0)
+    set_pos(0, 0.0, 1.0, 0.0)
 }
 
 on repeat(dt) {
     bite speed = 45.0
-    rotate(0.0, speed * dt, 0.0)
+    rotate(0, 0.0, speed * dt, 0.0)
 }
 """.trimIndent()
 

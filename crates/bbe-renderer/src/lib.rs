@@ -28,7 +28,7 @@ pub use skybox::{
     ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT, SKY_LUT_WIDTH,
     SKYBOX_LUT_WGSL, SkyLut, bake_atmosphere_sh, bake_sky_sh, evaluate_sky_radiance,
 };
-pub use vulkan_live::{LiveSceneParams, VulkanLiveRenderer};
+pub use vulkan_live::{LiveSceneParams, PlaytestCameraOverride, VulkanLiveRenderer};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BackendKind {

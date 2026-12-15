@@ -15,7 +15,7 @@ use crate::skybox::{
 use crate::vulkan::{pick_pre_transform, select_depth_format};
 use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
-use bbe_core::{Mat4, Vec3};
+use bbe_core::{Mat4, Quat, Vec3};
 use std::f32::consts::TAU;
 use std::ffi::CStr;
 
@@ -24,6 +24,15 @@ const SKY_SH_SAMPLES: u32 = 256;
 const FRAMES_IN_FLIGHT: usize = 2;
 const GIZMO_MAX_VERTICES: usize = 4096;
 const GIZMO_MAX_INDICES: usize = 16384;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlaytestCameraOverride {
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub fov_deg: f32,
+    pub near_clip: f32,
+    pub far_clip: f32,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveSceneParams {
@@ -61,6 +70,7 @@ pub struct LiveSceneParams {
     pub tint: f32,
     pub chromatic_intensity: f32,
     pub sharpen_strength: f32,
+    pub active_camera_override: Option<PlaytestCameraOverride>,
     pub objects: Vec<LiveSceneObject>,
     pub lights: Vec<LiveLight>,
 }
@@ -102,6 +112,7 @@ impl Default for LiveSceneParams {
             tint: 0.0,
             chromatic_intensity: 0.0,
             sharpen_strength: 0.0,
+            active_camera_override: None,
             objects: vec![
                 LiveSceneObject {
                     id: 0,
@@ -167,11 +178,25 @@ impl LiveSceneParams {
         }
     }
 
+    fn override_rotation(rot_deg: [f32; 3]) -> Quat {
+        Quat::from_rotation_y(rot_deg[1].to_radians())
+            * Quat::from_rotation_x(rot_deg[0].to_radians())
+            * Quat::from_rotation_z(rot_deg[2].to_radians())
+    }
+
     pub fn camera_target(&self) -> Vec3 {
+        if let Some(cam) = self.active_camera_override {
+            let pos = Vec3::from_array(cam.position);
+            let forward = Self::override_rotation(cam.rotation_deg) * Vec3::NEG_Z;
+            return pos + forward;
+        }
         Vec3::from_array(self.camera_target)
     }
 
     pub fn camera_position(&self) -> Vec3 {
+        if let Some(cam) = self.active_camera_override {
+            return Vec3::from_array(cam.position);
+        }
         let target = self.camera_target();
         let pitch = self.camera_pitch.clamp(-0.08, 1.40);
         let dist = self.camera_dist.clamp(2.5, 28.0);
@@ -229,10 +254,22 @@ impl LiveSceneParams {
     }
 
     pub fn view_proj_matrix(&self, aspect: f32) -> [[f32; 4]; 4] {
+        let asp = aspect.max(1e-4);
+        if let Some(cam) = self.active_camera_override {
+            let pos = Vec3::from_array(cam.position);
+            let rot = Self::override_rotation(cam.rotation_deg);
+            let target = pos + rot * Vec3::NEG_Z;
+            let up = (rot * Vec3::Y).normalize_or_zero();
+            let view = Mat4::look_at_rh(pos, target, if up.length_squared() > 1e-4 { up } else { Vec3::Y });
+            let near = cam.near_clip.clamp(0.01, 10.0);
+            let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
+            let fov = cam.fov_deg.clamp(20.0, 120.0).to_radians();
+            let proj = Mat4::perspective_rh(fov, asp, near, far);
+            return (proj * view).to_cols_array_2d();
+        }
         let camera_pos = self.camera_position();
         let target = self.camera_target();
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
-        let asp = aspect.max(1e-4);
         let proj = if self.is_ortho {
             let half_h = (self.camera_dist * 0.42).clamp(1.2, 16.0);
             let half_w = half_h * asp;
@@ -2653,5 +2690,21 @@ mod tests {
         assert_eq!(scene_u.point_light_count[0], 1);
         assert_eq!(scene_u.point_lights_pos_range[0], [1.5, 2.5, -1.0, 9.0]);
         assert!(scene_u.point_lights_color_int[0][3] > 0.0);
+    }
+
+    #[test]
+    fn playtest_camera_override_drives_view_projection() {
+        let mut params = LiveSceneParams::default();
+        let editor_vp = params.view_proj_matrix(16.0 / 9.0);
+        params.active_camera_override = Some(super::PlaytestCameraOverride {
+            position: [0.0, 3.0, 10.0],
+            rotation_deg: [-15.0, 0.0, 0.0],
+            fov_deg: 65.0,
+            near_clip: 0.1,
+            far_clip: 250.0,
+        });
+        assert_eq!(params.camera_position(), bbe_core::Vec3::new(0.0, 3.0, 10.0));
+        let play_vp = params.view_proj_matrix(16.0 / 9.0);
+        assert_ne!(editor_vp, play_vp);
     }
 }

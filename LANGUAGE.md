@@ -45,24 +45,24 @@ BludosBitten (`.bb`) is an original, beginner-friendly game scripting language d
 ```bb
 # BludosBitten Script
 on once {
-    set_pos(0.0, 1.0, 0.0)
+    set_pos(0, 0.0, 1.0, 0.0)
 }
 
 on repeat(dt) {
     bite speed = 45.0
-    rotate(0.0, speed * dt, 0.0)
+    rotate(0, 0.0, speed * dt, 0.0)
 }
 ```
 
 ### Built-in Engine Functions
 | Function | Description |
 | :--- | :--- |
-| `move(dx, dy, dz)` | Move the node by a delta offset |
-| `set_pos(x, y, z)` | Set the node's local position |
-| `rotate(rx, ry, rz)` | Add rotation in degrees |
-| `set_rot(rx, ry, rz)` | Set the node's local rotation in degrees |
-| `set_scale(sx, sy, sz)` | Set the node's local scale |
-| `get_pos_x()`, `get_pos_y()`, `get_pos_z()` | Read the node's current position |
+| `move(id, dx, dy, dz)` | Move a node by a delta offset (`0` = all scene nodes) |
+| `set_pos(id, x, y, z)` | Set a node's local position (`0` = all scene nodes) |
+| `rotate(id, rx, ry, rz)` | Add rotation in degrees (`0` = all scene nodes) |
+| `set_rot(id, rx, ry, rz)` | Set a node's local rotation in degrees (`0` = all scene nodes) |
+| `set_scale(id, sx, sy, sz)` | Set a node's local scale (`0` = all scene nodes) |
+| `get_pos_x(id)`, `get_pos_y(id)`, `get_pos_z(id)` | Read a node's current position |
 | `set_time(hours)` | Set the world's sky time of day (`0.0`–`24.0`) |
 | `log(value)` | Print a numeric value to the Playtest console |
 | `play_sound(id)` | Trigger a sound effect cue |

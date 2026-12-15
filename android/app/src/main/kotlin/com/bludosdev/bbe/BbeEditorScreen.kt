@@ -322,10 +322,68 @@ private fun EditorWorkspaceScreen(
     LaunchedEffect(nodesSnapshot, state.surfaceGeneration) {
         val currentIds = mutableSetOf<Long>()
         for (node in nodesSnapshot) {
-            val nativeKind = nativeKindForNode(node.kind) ?: continue
             val nodeId = node.id.toLong()
-            currentIds.add(nodeId)
-            upsertNodeToNative(node, nativeKind)
+            val nativeKind = nativeKindForNode(node.kind)
+            if (nativeKind != null) {
+                currentIds.add(nodeId)
+                upsertNodeToNative(node, nativeKind)
+            } else {
+                when (node.kind) {
+                    NodeKind.Camera -> {
+                        val cam = node.camera ?: CameraProps()
+                        currentIds.add(nodeId)
+                        safeJni {
+                            BbeNativeBridge.upsertCameraNode(
+                                nodeId = nodeId,
+                                px = cam.posX,
+                                py = cam.posY,
+                                pz = cam.posZ,
+                                rx = cam.rotX,
+                                ry = cam.rotY,
+                                rz = cam.rotZ,
+                                fovDeg = cam.fovDeg,
+                                nearClip = cam.nearClip,
+                                farClip = cam.farClip,
+                                isMain = cam.isMainCamera,
+                                enabled = node.visible
+                            )
+                            BbeNativeBridge.setNodeParent(nodeId, (node.parentId ?: 0).toLong())
+                        }
+                    }
+                    NodeKind.TriggerZone -> {
+                        val tz = node.triggerZone ?: TriggerZoneProps()
+                        currentIds.add(nodeId)
+                        safeJni {
+                            BbeNativeBridge.upsertTriggerZone(
+                                nodeId = nodeId,
+                                px = tz.posX,
+                                py = tz.posY,
+                                pz = tz.posZ,
+                                sx = tz.sizeX,
+                                sy = tz.sizeY,
+                                sz = tz.sizeZ,
+                                oneShot = tz.oneShot,
+                                enabled = node.visible
+                            )
+                        }
+                    }
+                    NodeKind.AudioSource -> {
+                        val aud = node.audioSource ?: AudioSourceProps()
+                        currentIds.add(nodeId)
+                        safeJni {
+                            BbeNativeBridge.upsertAudioSource(
+                                nodeId = nodeId,
+                                volume = aud.volume,
+                                pitch = aud.pitch,
+                                looping = aud.loop,
+                                playOnStart = aud.playOnStart,
+                                enabled = node.visible
+                            )
+                        }
+                    }
+                    else -> Unit
+                }
+            }
         }
         val removedIds = syncedNativeIds - currentIds
         for (removedId in removedIds) {
@@ -354,6 +412,38 @@ private fun EditorWorkspaceScreen(
                 state.backendLabel = backend
             }
         }
+    }
+
+    LaunchedEffect(state.isPlaying, state.isPaused) {
+        if (!state.isPlaying) {
+            BbeAudioPlayer.stopAll()
+            return@LaunchedEffect
+        }
+        while (state.isPlaying) {
+            if (!state.isPaused) {
+                val cues = runCatching { BbeNativeBridge.drainPlaytestAudioCues() }.getOrNull()
+                if (cues != null && cues.size >= 4) {
+                    var i = 0
+                    while (i + 3 < cues.size) {
+                        BbeAudioPlayer.playCue(
+                            soundId = cues[i].toInt(),
+                            volume = cues[i + 1],
+                            pitch = cues[i + 2],
+                            looping = cues[i + 3] > 0.5f
+                        )
+                        i += 4
+                    }
+                }
+                val logs = runCatching { BbeNativeBridge.drainPlaytestLogs() }.getOrDefault("")
+                if (logs.isNotBlank()) {
+                    logs.lineSequence().filter { it.isNotBlank() }.forEach { line ->
+                        state.log(line)
+                    }
+                }
+            }
+            delay(50L)
+        }
+        BbeAudioPlayer.stopAll()
     }
 
     fun performSave() {

@@ -60,6 +60,41 @@ object BbeNativeBridge {
     external fun runBbScript(source: String): String
     external fun panCamera(deltaRight: Float, deltaUp: Float)
     external fun setNodeParent(id: Long, parentId: Long)
+    external fun upsertCameraNode(
+        nodeId: Long,
+        px: Float,
+        py: Float,
+        pz: Float,
+        rx: Float,
+        ry: Float,
+        rz: Float,
+        fovDeg: Float,
+        nearClip: Float,
+        farClip: Float,
+        isMain: Boolean,
+        enabled: Boolean
+    )
+    external fun upsertTriggerZone(
+        nodeId: Long,
+        px: Float,
+        py: Float,
+        pz: Float,
+        sx: Float,
+        sy: Float,
+        sz: Float,
+        oneShot: Boolean,
+        enabled: Boolean
+    )
+    external fun upsertAudioSource(
+        nodeId: Long,
+        volume: Float,
+        pitch: Float,
+        looping: Boolean,
+        playOnStart: Boolean,
+        enabled: Boolean
+    )
+    external fun drainPlaytestAudioCues(): FloatArray
+    external fun drainPlaytestLogs(): String
     external fun focusCameraOn(x: Float, y: Float, z: Float, distance: Float)
     external fun setGizmoMode(mode: Int)
     external fun setSelectedNode(nodeId: Long)

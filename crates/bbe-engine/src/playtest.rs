@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use bbe_bb::bytecode::CompiledModule;
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{Diagnostic, HostCommand, LineIndex, Value, Vm, VmError, compile_source};
@@ -52,6 +53,21 @@ pub struct BodyTransformUpdate {
     pub rotation_deg: [f32; 3],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TriggerZoneConfig {
+    pub node_id: u64,
+    pub position: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub one_shot: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TriggerEvent {
+    pub zone_node_id: u64,
+    pub entered_node_id: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaytestTickOutput {
     pub script_result: Option<String>,
@@ -59,6 +75,7 @@ pub struct PlaytestTickOutput {
     pub rotation_delta_y_deg: f32,
     pub body_updates: Vec<BodyTransformUpdate>,
     pub host_commands: Vec<HostCommand>,
+    pub trigger_events: Vec<TriggerEvent>,
 }
 
 pub struct PlaytestSession {
@@ -71,8 +88,13 @@ pub struct PlaytestSession {
     elapsed_secs: f32,
     on_repeat_arity: Option<u8>,
     on_update_arity: Option<u8>,
+    on_trigger_arity: Option<u8>,
     main_arity: Option<u8>,
     pending_commands: Vec<HostCommand>,
+    node_positions: HashMap<u64, [f32; 3]>,
+    triggers: Vec<TriggerZoneConfig>,
+    active_overlaps: HashSet<(u64, u64)>,
+    fired_one_shots: HashSet<u64>,
 }
 
 impl PlaytestSession {
@@ -95,14 +117,20 @@ impl PlaytestSession {
             .fn_lookup
             .get("on_update")
             .map(|&id| module.functions[id as usize].arity);
+        let on_trigger_arity = module
+            .fn_lookup
+            .get("on_trigger")
+            .map(|&id| module.functions[id as usize].arity);
         let main_arity = module
             .fn_lookup
             .get("main")
             .map(|&id| module.functions[id as usize].arity);
 
         let mut vm = Vm::new(module.clone());
+        let mut node_positions = HashMap::with_capacity(snapshots.len());
         for snap in &snapshots {
             vm.set_host_position(snap.id, snap.position);
+            node_positions.insert(snap.id, snap.position);
         }
         if on_once_arity == Some(0) {
             vm.call("on_once", &[])
@@ -171,9 +199,18 @@ impl PlaytestSession {
             elapsed_secs: 0.0,
             on_repeat_arity,
             on_update_arity,
+            on_trigger_arity,
             main_arity,
             pending_commands,
+            node_positions,
+            triggers: Vec::new(),
+            active_overlaps: HashSet::new(),
+            fired_one_shots: HashSet::new(),
         })
+    }
+
+    pub fn set_triggers(&mut self, triggers: Vec<TriggerZoneConfig>) {
+        self.triggers = triggers;
     }
 
     pub fn state(&self) -> PlaytestState {
@@ -218,6 +255,7 @@ impl PlaytestSession {
                 rotation_delta_y_deg: 0.0,
                 body_updates: Vec::new(),
                 host_commands: Vec::new(),
+                trigger_events: Vec::new(),
             });
         }
         if self.state != PlaytestState::Running {
@@ -234,6 +272,7 @@ impl PlaytestSession {
                 if let Some(tr) = self.physics.body_transform(handle) {
                     let pos = tr.position.to_array();
                     self.vm.set_host_position(node_id, pos);
+                    self.node_positions.insert(node_id, pos);
                     body_updates.push(BodyTransformUpdate {
                         id: node_id,
                         position: pos,
@@ -292,6 +331,103 @@ impl PlaytestSession {
 
         let mut host_commands = std::mem::take(&mut self.pending_commands);
         host_commands.extend(self.vm.drain_host_commands());
+
+        for cmd in &host_commands {
+            match *cmd {
+                HostCommand::MoveNode { id, delta } => {
+                    for (&nid, pos) in self.node_positions.iter_mut() {
+                        if id == 0 || nid == id {
+                            pos[0] += delta[0];
+                            pos[1] += delta[1];
+                            pos[2] += delta[2];
+                            self.vm.set_host_position(nid, *pos);
+                        }
+                    }
+                }
+                HostCommand::SetPos { id, pos: new_pos } => {
+                    for (&nid, pos) in self.node_positions.iter_mut() {
+                        if id == 0 || nid == id {
+                            *pos = new_pos;
+                            self.vm.set_host_position(nid, *pos);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut trigger_events = Vec::new();
+        if !self.triggers.is_empty() && !self.node_positions.is_empty() {
+            let mut next_overlaps = HashSet::new();
+            let mut tracked_ids: Vec<u64> = self.node_positions.keys().copied().collect();
+            tracked_ids.sort_unstable();
+            for zone in &self.triggers {
+                if !zone.enabled {
+                    continue;
+                }
+                if zone.one_shot && self.fired_one_shots.contains(&zone.node_id) {
+                    continue;
+                }
+                let hx = zone.half_extents[0].abs().max(0.05);
+                let hy = zone.half_extents[1].abs().max(0.05);
+                let hz = zone.half_extents[2].abs().max(0.05);
+                for &nid in &tracked_ids {
+                    if nid == zone.node_id {
+                        continue;
+                    }
+                    let pos = self.node_positions[&nid];
+                    let inside = (pos[0] - zone.position[0]).abs() <= hx
+                        && (pos[1] - zone.position[1]).abs() <= hy
+                        && (pos[2] - zone.position[2]).abs() <= hz;
+                    if inside {
+                        next_overlaps.insert((zone.node_id, nid));
+                        if !self.active_overlaps.contains(&(zone.node_id, nid)) {
+                            trigger_events.push(TriggerEvent {
+                                zone_node_id: zone.node_id,
+                                entered_node_id: nid,
+                            });
+                            if zone.one_shot {
+                                self.fired_one_shots.insert(zone.node_id);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            self.active_overlaps = next_overlaps;
+        }
+
+        if let Some(arity) = self.on_trigger_arity {
+            for ev in &trigger_events {
+                match arity {
+                    0 => {
+                        self.vm
+                            .call("on_trigger", &[])
+                            .map_err(|err| format_vm_error("on_trigger", err))?;
+                    }
+                    1 => {
+                        self.vm
+                            .call("on_trigger", &[Value::from_f64(ev.entered_node_id as f64)])
+                            .map_err(|err| format_vm_error("on_trigger", err))?;
+                    }
+                    2 => {
+                        self.vm
+                            .call(
+                                "on_trigger",
+                                &[
+                                    Value::from_f64(ev.zone_node_id as f64),
+                                    Value::from_f64(ev.entered_node_id as f64),
+                                ],
+                            )
+                            .map_err(|err| format_vm_error("on_trigger", err))?;
+                    }
+                    _ => {}
+                }
+            }
+            if !trigger_events.is_empty() {
+                host_commands.extend(self.vm.drain_host_commands());
+            }
+        }
         let has_transform_cmds = host_commands.iter().any(|c| {
             matches!(
                 c,
@@ -328,6 +464,7 @@ impl PlaytestSession {
             rotation_delta_y_deg: rotation_speed_deg_per_sec * clamped_dt,
             body_updates,
             host_commands,
+            trigger_events,
         })
     }
 
@@ -612,5 +749,46 @@ on repeat(dt) {
             tick.host_commands[3],
             HostCommand::RotateNode { id: 1, delta_deg: [0.0, 45.0, 0.0] }
         );
+    }
+
+    #[test]
+    fn trigger_zone_fires_on_trigger_and_respects_one_shot() {
+        let src = r#"
+on repeat(dt) {
+    move(3, 2.0 * dt, 0.0, 0.0)
+}
+on trigger(other) {
+    play_sound(7)
+    log(other)
+}
+"#;
+        let snaps = vec![TransformSnapshot {
+            id: 3,
+            position: [0.0, 1.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start(src, snaps).expect("start");
+        session.set_triggers(vec![TriggerZoneConfig {
+            node_id: 9,
+            position: [1.0, 1.0, 0.0],
+            half_extents: [0.5, 0.5, 0.5],
+            one_shot: true,
+            enabled: true,
+        }]);
+
+        let tick1 = session.step(0.1).expect("tick1");
+        assert!(tick1.trigger_events.is_empty());
+
+        let tick2 = session.step(0.3).expect("tick2");
+        assert_eq!(tick2.trigger_events.len(), 1);
+        assert_eq!(tick2.trigger_events[0].zone_node_id, 9);
+        assert_eq!(tick2.trigger_events[0].entered_node_id, 3);
+        assert!(tick2.host_commands.iter().any(|c| matches!(c, HostCommand::PlaySound { id: 7 })));
+        assert!(tick2.host_commands.iter().any(|c| matches!(c, HostCommand::LogValue { value } if (*value - 3.0).abs() < 1e-6)));
+
+        let tick3 = session.step(0.1).expect("tick3");
+        assert!(tick3.trigger_events.is_empty());
     }
 }
