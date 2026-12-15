@@ -160,6 +160,102 @@ impl SunLightNode {
 }
 
 #[derive(Clone, Debug)]
+pub struct PointLightNode {
+    pub position: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    pub range: f32,
+    pub cast_shadows: bool,
+}
+
+impl Default for PointLightNode {
+    fn default() -> Self {
+        Self {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            color: Vec3::ONE,
+            intensity: 10.0,
+            range: 12.0,
+            cast_shadows: false,
+        }
+    }
+}
+
+impl PointLightNode {
+    pub fn attenuation(&self, distance: f32) -> f32 {
+        if self.range <= 0.0 || distance >= self.range {
+            return 0.0;
+        }
+        let d = distance.max(0.0);
+        let ratio = d / self.range;
+        let window = (1.0 - ratio * ratio * ratio * ratio).max(0.0);
+        (window * window) / (d * d + 1.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SpotLightNode {
+    pub position: Vec3,
+    pub direction: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    pub range: f32,
+    pub inner_cone_deg: f32,
+    pub outer_cone_deg: f32,
+    pub cast_shadows: bool,
+}
+
+impl Default for SpotLightNode {
+    fn default() -> Self {
+        Self {
+            position: Vec3::new(0.0, 3.0, 0.0),
+            direction: Vec3::NEG_Y,
+            color: Vec3::ONE,
+            intensity: 15.0,
+            range: 16.0,
+            inner_cone_deg: 20.0,
+            outer_cone_deg: 35.0,
+            cast_shadows: false,
+        }
+    }
+}
+
+impl SpotLightNode {
+    pub fn distance_attenuation(&self, distance: f32) -> f32 {
+        if self.range <= 0.0 || distance >= self.range {
+            return 0.0;
+        }
+        let d = distance.max(0.0);
+        let ratio = d / self.range;
+        let window = (1.0 - ratio * ratio * ratio * ratio).max(0.0);
+        (window * window) / (d * d + 1.0)
+    }
+
+    pub fn angular_attenuation(&self, light_to_point_dir: Vec3) -> f32 {
+        let spot_dir = self.direction.normalize_or_zero();
+        let target_dir = light_to_point_dir.normalize_or_zero();
+        let inner_rad = self.inner_cone_deg.clamp(0.0, 89.5).to_radians();
+        let outer_rad = self
+            .outer_cone_deg
+            .clamp(self.inner_cone_deg.clamp(0.0, 89.5) + 0.01, 90.0)
+            .to_radians();
+        let cos_inner = inner_rad.cos();
+        let cos_outer = outer_rad.cos();
+        let cos_angle = spot_dir.dot(target_dir);
+        let t = ((cos_angle - cos_outer) / (cos_inner - cos_outer).max(1e-5)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    pub fn attenuation(&self, world_pos: Vec3) -> f32 {
+        let delta = world_pos - self.position;
+        let distance = delta.length();
+        if distance <= 1e-6 {
+            return if self.range > 0.0 { 1.0 } else { 0.0 };
+        }
+        self.distance_attenuation(distance) * self.angular_attenuation(delta / distance)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct MeshNode {
     pub primitive: String,
     pub position: Vec3,
@@ -173,6 +269,8 @@ pub struct MeshNode {
 pub enum NodeKind {
     Environment(EnvironmentNode),
     SunLight(SunLightNode),
+    PointLight(PointLightNode),
+    SpotLight(SpotLightNode),
     Mesh(MeshNode),
 }
 
@@ -217,6 +315,29 @@ impl SceneTree {
         }
     }
 
+    pub fn add_node(&mut self, name: impl Into<String>, kind: NodeKind) -> u32 {
+        let next_id = self.nodes.iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        self.nodes.push(SceneNode {
+            id: next_id,
+            name: name.into(),
+            kind,
+        });
+        next_id
+    }
+
+    pub fn remove_node(&mut self, id: u32) -> Option<SceneNode> {
+        let idx = self.nodes.iter().position(|n| n.id == id)?;
+        Some(self.nodes.remove(idx))
+    }
+
+    pub fn node(&self, id: u32) -> Option<&SceneNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_mut(&mut self, id: u32) -> Option<&mut SceneNode> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
     pub fn environment(&self) -> Option<&EnvironmentNode> {
         self.nodes.iter().find_map(|n| match &n.kind {
             NodeKind::Environment(e) => Some(e),
@@ -244,11 +365,26 @@ impl SceneTree {
             _ => None,
         })
     }
+
+    pub fn point_lights(&self) -> impl Iterator<Item = &PointLightNode> {
+        self.nodes.iter().filter_map(|n| match &n.kind {
+            NodeKind::PointLight(l) => Some(l),
+            _ => None,
+        })
+    }
+
+    pub fn spot_lights(&self) -> impl Iterator<Item = &SpotLightNode> {
+        self.nodes.iter().filter_map(|n| match &n.kind {
+            NodeKind::SpotLight(l) => Some(l),
+            _ => None,
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SceneTree, SkyMode};
+    use super::{NodeKind, PointLightNode, SceneTree, SkyMode, SpotLightNode};
+    use bbe_core::Vec3;
 
     #[test]
     fn default_scene_starts_with_environment_sunlight_and_cube() {
@@ -292,5 +428,69 @@ mod tests {
             .resolve(tree.environment().unwrap());
         assert!(!disabled.active);
         assert!(!disabled.cast_shadows);
+    }
+
+    #[test]
+    fn add_and_remove_point_and_spot_lights_in_scene_tree() {
+        let mut tree = SceneTree::default_scene();
+        let point_id = tree.add_node(
+            "TorchLight",
+            NodeKind::PointLight(PointLightNode {
+                position: Vec3::new(2.0, 1.5, -1.0),
+                color: Vec3::new(1.0, 0.72, 0.38),
+                intensity: 18.0,
+                range: 10.0,
+                cast_shadows: true,
+            }),
+        );
+        let spot_id = tree.add_node(
+            "KeySpot",
+            NodeKind::SpotLight(SpotLightNode {
+                position: Vec3::new(0.0, 5.0, 0.0),
+                direction: Vec3::NEG_Y,
+                color: Vec3::new(0.95, 0.98, 1.0),
+                intensity: 24.0,
+                range: 15.0,
+                inner_cone_deg: 15.0,
+                outer_cone_deg: 30.0,
+                cast_shadows: true,
+            }),
+        );
+
+        assert_eq!(point_id, 4);
+        assert_eq!(spot_id, 5);
+        assert_eq!(tree.nodes.len(), 5);
+        assert_eq!(tree.point_lights().count(), 1);
+        assert_eq!(tree.spot_lights().count(), 1);
+
+        let point = tree.point_lights().next().unwrap();
+        assert_eq!(point.position, Vec3::new(2.0, 1.5, -1.0));
+        assert!(point.cast_shadows);
+        assert!(point.attenuation(0.0) > point.attenuation(3.0));
+        assert!(point.attenuation(3.0) > 0.0);
+        assert_eq!(point.attenuation(10.0), 0.0);
+        assert_eq!(point.attenuation(14.0), 0.0);
+
+        let spot = tree.spot_lights().next().unwrap();
+        assert_eq!(spot.inner_cone_deg, 15.0);
+        assert_eq!(spot.outer_cone_deg, 30.0);
+        assert!(spot.cast_shadows);
+        let center_hit = spot.attenuation(Vec3::new(0.0, 2.0, 0.0));
+        let edge_hit = spot.attenuation(Vec3::new(1.2, 2.0, 0.0));
+        let outside_hit = spot.attenuation(Vec3::new(4.0, 2.0, 0.0));
+        assert!(center_hit > edge_hit);
+        assert!(edge_hit > 0.0);
+        assert_eq!(outside_hit, 0.0);
+
+        let removed_point = tree.remove_node(point_id).unwrap();
+        assert_eq!(removed_point.name, "TorchLight");
+        assert_eq!(tree.point_lights().count(), 0);
+        assert!(tree.remove_node(point_id).is_none());
+        assert_eq!(tree.nodes.len(), 4);
+
+        let removed_spot = tree.remove_node(spot_id).unwrap();
+        assert_eq!(removed_spot.name, "KeySpot");
+        assert_eq!(tree.spot_lights().count(), 0);
+        assert_eq!(tree.nodes.len(), 3);
     }
 }

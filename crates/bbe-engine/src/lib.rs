@@ -3,6 +3,6 @@
 pub mod scene;
 
 pub use scene::{
-    CelestialState, EnvironmentNode, MeshNode, NodeKind, ResolvedDirectionalLight, SceneNode,
-    SceneTree, SkyMode, SunLightNode,
+    CelestialState, EnvironmentNode, MeshNode, NodeKind, PointLightNode, ResolvedDirectionalLight,
+    SceneNode, SceneTree, SkyMode, SpotLightNode, SunLightNode,
 };

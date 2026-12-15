@@ -1,6 +1,9 @@
-use crate::gi::ShL2;
+use crate::gi::{ShL2, f32_to_f16};
 use bbe_core::{Mat4, Vec3};
 use std::f32::consts::PI;
+
+pub const SKY_LUT_WIDTH: u32 = 64;
+pub const SKY_LUT_HEIGHT: u32 = 32;
 
 const PLANET_RADIUS_M: f32 = 6_360_000.0;
 const ATMOSPHERE_RADIUS_M: f32 = 6_420_000.0;
@@ -191,6 +194,214 @@ pub fn bake_sky_sh(sun_direction: Vec3, turbidity: f32, sample_count: u32) -> Sh
     bake_atmosphere_sh(&params, sample_count)
 }
 
+pub fn equirect_uv_to_dir(u: f32, v: f32) -> Vec3 {
+    let phi = (u - 0.5) * 2.0 * PI;
+    let theta = (0.5 - v) * PI;
+    let cos_theta = theta.cos();
+    Vec3::new(cos_theta * phi.cos(), theta.sin(), cos_theta * phi.sin()).normalize_or_zero()
+}
+
+pub fn dir_to_equirect_uv(dir: Vec3) -> (f32, f32) {
+    let d = dir.normalize_or_zero();
+    let u = d.z.atan2(d.x) / (2.0 * PI) + 0.5;
+    let v = 0.5 - d.y.clamp(-1.0, 1.0).asin() / PI;
+    (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+}
+
+#[derive(Clone, Debug)]
+pub struct SkyLut {
+    width: u32,
+    height: u32,
+    rgba32f: Vec<[f32; 4]>,
+}
+
+impl SkyLut {
+    pub fn bake(params: &AtmosphereParams, width: u32, height: u32) -> Self {
+        assert!(width > 0 && height > 0);
+        let mut rgba32f = Vec::with_capacity((width * height) as usize);
+        for y in 0..height {
+            let v = (y as f32 + 0.5) / height as f32;
+            for x in 0..width {
+                let u = (x as f32 + 0.5) / width as f32;
+                let dir = equirect_uv_to_dir(u, v);
+                let radiance = evaluate_sky_radiance(dir, params);
+                rgba32f.push([radiance.x, radiance.y, radiance.z, 1.0]);
+            }
+        }
+        Self {
+            width,
+            height,
+            rgba32f,
+        }
+    }
+
+    pub fn bake_default(params: &AtmosphereParams) -> Self {
+        Self::bake(params, SKY_LUT_WIDTH, SKY_LUT_HEIGHT)
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn rgba32f(&self) -> &[[f32; 4]] {
+        &self.rgba32f
+    }
+
+    pub fn to_rgba16f(&self) -> Vec<[u16; 4]> {
+        self.rgba32f
+            .iter()
+            .map(|t| {
+                [
+                    f32_to_f16(t[0]),
+                    f32_to_f16(t[1]),
+                    f32_to_f16(t[2]),
+                    f32_to_f16(t[3]),
+                ]
+            })
+            .collect()
+    }
+
+    pub fn to_rgba16f_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.rgba32f.len() * 8);
+        for texel in &self.rgba32f {
+            for &channel in texel {
+                bytes.extend_from_slice(&f32_to_f16(channel).to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    pub fn sample_direction(&self, dir: Vec3) -> Vec3 {
+        let (u_norm, v_norm) = dir_to_equirect_uv(dir);
+        let fx_full = u_norm * self.width as f32 - 0.5;
+        let fy_full = v_norm * self.height as f32 - 0.5;
+
+        let x0 = fx_full.floor().clamp(0.0, (self.width - 1) as f32) as u32;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y0 = fy_full.floor().clamp(0.0, (self.height - 1) as f32) as u32;
+        let y1 = (y0 + 1).min(self.height - 1);
+
+        let fx = (fx_full - x0 as f32).clamp(0.0, 1.0);
+        let fy = (fy_full - y0 as f32).clamp(0.0, 1.0);
+
+        let t00 = self.rgba32f[(y0 * self.width + x0) as usize];
+        let t10 = self.rgba32f[(y0 * self.width + x1) as usize];
+        let t01 = self.rgba32f[(y1 * self.width + x0) as usize];
+        let t11 = self.rgba32f[(y1 * self.width + x1) as usize];
+
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let a = t00[c] + (t10[c] - t00[c]) * fx;
+            let b = t01[c] + (t11[c] - t01[c]) * fx;
+            out[c] = a + (b - a) * fy;
+        }
+        Vec3::new(out[0], out[1], out[2])
+    }
+}
+
+pub const SKYBOX_LUT_WGSL: &str = r#"
+struct AtmosphereUniform {
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    sun_dir_intensity: vec4<f32>,
+    atmosphere_params: vec4<f32>,
+    ground_albedo: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> atmo: AtmosphereUniform;
+
+@group(0) @binding(1)
+var sky_lut_tex: texture_2d<f32>;
+
+@group(0) @binding(2)
+var sky_lut_sampler: sampler;
+
+struct SkyboxOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+@vertex
+fn vs_skybox(@builtin(vertex_index) vid: u32) -> SkyboxOut {
+    var verts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    var out: SkyboxOut;
+    let p = verts[vid];
+    out.pos = vec4<f32>(p, 0.9999, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
+    let x2 = x * x;
+    let x4 = x2 * x2;
+    return 15.5 * x4 * x2
+        - 40.14 * x4 * x
+        + 31.96 * x4
+        - 6.868 * x2 * x
+        + 0.4298 * x2
+        + 0.1191 * x
+        - 0.00232;
+}
+
+fn agx_tonemap_srgb(color: vec3<f32>) -> vec3<f32> {
+    let agx_mat = mat3x3<f32>(
+        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
+        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
+        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
+    );
+    let agx_mat_inv = mat3x3<f32>(
+        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
+        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
+        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116)
+    );
+    let min_ev = -12.47393;
+    let max_ev = 4.026069;
+    var val = agx_mat * max(color, vec3<f32>(1e-6));
+    val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
+    val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
+    val = agx_default_contrast_approx(val);
+    val = agx_mat_inv * val;
+    return clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
+    let far_clip = vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);
+    let world_far = atmo.inv_view_proj * far_clip;
+    let dir = normalize(world_far.xyz / world_far.w - atmo.camera_pos.xyz);
+    let sun_dir = normalize(atmo.sun_dir_intensity.xyz);
+    let sun_intensity = atmo.sun_dir_intensity.w;
+    let turbidity = clamp(atmo.atmosphere_params.x, 1.0, 10.0);
+    let exposure = max(atmo.atmosphere_params.z, 0.01);
+
+    let u = clamp(atan2(dir.z, dir.x) * 0.15915494 + 0.5, 0.0, 1.0);
+    let v = clamp(0.5 - asin(clamp(dir.y, -1.0, 1.0)) * 0.31830988, 0.0, 1.0);
+    var radiance = textureSample(sky_lut_tex, sky_lut_sampler, vec2<f32>(u, v)).rgb;
+
+    let cos_theta = clamp(dot(dir, sun_dir), -1.0, 1.0);
+    let sun_disk = smoothstep(0.9993, 0.99985, cos_theta);
+    if (dir.y >= 0.0 && sun_disk > 0.0) {
+        let elev_deg = max(dir.y * 57.29578 + 3.885, 0.01);
+        let airmass = 1.0 / max(dir.y + 0.15 * pow(elev_deg, -1.253), 0.025);
+        let tau_r = vec3<f32>(5.8e-6, 13.5e-6, 33.1e-6) * (8000.0 * airmass);
+        let tau_m = vec3<f32>(2.1e-5 * turbidity * 1.11 * 1200.0 * airmass);
+        let view_transmittance = exp(-(tau_r + tau_m));
+        radiance = radiance + view_transmittance * (sun_intensity * 0.6 * sun_disk);
+    }
+
+    return vec4<f32>(agx_tonemap_srgb(radiance * exposure), 1.0);
+}
+"#;
+
 pub const ATMOSPHERIC_SKYBOX_WGSL: &str = r#"
 struct AtmosphereUniform {
     inv_view_proj: mat4x4<f32>,
@@ -375,7 +586,9 @@ fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, bake_sky_sh, evaluate_sky_radiance,
+        ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, SKY_LUT_HEIGHT, SKY_LUT_WIDTH,
+        SKYBOX_LUT_WGSL, SkyLut, bake_sky_sh, dir_to_equirect_uv, equirect_uv_to_dir,
+        evaluate_sky_radiance,
     };
     use crate::shader::compile_wgsl;
     use bbe_core::Vec3;
@@ -386,6 +599,61 @@ mod tests {
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
         assert!(compiled.glsl_vs.contains("#version 300 es"));
         assert!(compiled.glsl_fs.contains("#version 300 es"));
+    }
+
+    #[test]
+    fn naga_compiles_skybox_lut_wgsl() {
+        let compiled = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox").unwrap();
+        assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
+        assert!(compiled.glsl_vs.contains("#version 300 es"));
+        assert!(compiled.glsl_fs.contains("#version 300 es"));
+    }
+
+    #[test]
+    fn sky_lut_64x32_bakes_equirectangular_rgba16f_and_matches_rayleigh_sky() {
+        let sun = Vec3::new(0.58, 0.68, 0.45).normalize();
+        let params = AtmosphereParams::from_sun_and_turbidity(sun, 2.0);
+        let lut = SkyLut::bake_default(&params);
+
+        assert_eq!(lut.width(), SKY_LUT_WIDTH);
+        assert_eq!(lut.height(), SKY_LUT_HEIGHT);
+        assert_eq!(lut.rgba32f().len(), (SKY_LUT_WIDTH * SKY_LUT_HEIGHT) as usize);
+        assert_eq!(
+            lut.to_rgba16f().len(),
+            (SKY_LUT_WIDTH * SKY_LUT_HEIGHT) as usize
+        );
+        assert_eq!(
+            lut.to_rgba16f_bytes().len(),
+            (SKY_LUT_WIDTH * SKY_LUT_HEIGHT * 8) as usize
+        );
+
+        for texel in lut.rgba32f() {
+            assert!(texel[0].is_finite() && texel[0] >= 0.0);
+            assert!(texel[1].is_finite() && texel[1] >= 0.0);
+            assert!(texel[2].is_finite() && texel[2] >= 0.0);
+            assert_eq!(texel[3], 1.0);
+        }
+
+        let zenith_lut = lut.sample_direction(Vec3::Y);
+        assert!(
+            zenith_lut.z > zenith_lut.x,
+            "baked SkyLut zenith must be bluer than red: {:?}",
+            zenith_lut
+        );
+
+        let sample_dir = Vec3::new(-0.3, 0.45, 0.84).normalize();
+        let (u, v) = dir_to_equirect_uv(sample_dir);
+        let roundtrip = equirect_uv_to_dir(u, v);
+        assert!((roundtrip - sample_dir).length() < 1e-4);
+
+        let ref_rad = evaluate_sky_radiance(sample_dir, &params);
+        let lut_rad = lut.sample_direction(sample_dir);
+        assert!(
+            (lut_rad - ref_rad).length() < ref_rad.length() * 0.25 + 0.05,
+            "SkyLut sample {:?} drifted too far from reference {:?}",
+            lut_rad,
+            ref_rad
+        );
     }
 
     #[test]
