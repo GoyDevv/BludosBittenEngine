@@ -98,6 +98,23 @@ object BbeNativeBridge {
     external fun setPlaytestInput(moveX: Float, moveY: Float, pressedMask: Long)
     external fun setNodeScript(nodeId: Long, enabled: Boolean, source: String)
     external fun upsertNode2D(nodeId: Long, posX: Float, posY: Float, rotDeg: Float, enabled: Boolean)
+    external fun setNode2DPhysics(
+        nodeId: Long,
+        bodyEnabled: Boolean,
+        isStatic: Boolean,
+        gravityScale: Float,
+        restitution: Float,
+        isTrigger: Boolean
+    )
+    external fun upsertTilemap2D(
+        nodeId: Long,
+        originX: Float,
+        originY: Float,
+        tileSize: Float,
+        collisionEnabled: Boolean,
+        flatCells: IntArray
+    )
+    external fun removeTilemap2D(nodeId: Long)
     external fun drainPlaytestUiUpdates(): FloatArray
     external fun drainPlaytest2DTransforms(): FloatArray
     external fun stepPlaytest2D(dt: Float)

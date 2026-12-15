@@ -264,6 +264,7 @@ private fun NodeInspectorContent(state: EditorStateHolder) {
             NodeKind.AudioSource -> AudioSourceInspectorSection(node.audioSource ?: AudioSourceProps(), state)
             NodeKind.TriggerZone -> TriggerZoneInspectorSection(node.triggerZone ?: TriggerZoneProps(), state)
             NodeKind.Sprite2D, NodeKind.Camera2D -> Node2DInspectorSection(node.kind, node.node2d ?: Node2DProps(), state)
+            NodeKind.Tilemap2D -> Tilemap2DInspectorSection(node, node.tilemap2D ?: Tilemap2DProps(), state)
             NodeKind.UiPanel, NodeKind.UiLabel, NodeKind.UiButton, NodeKind.UiProgressBar, NodeKind.UiJoystick -> UiControlInspectorSection(node.kind, node.uiControl ?: UiControlProps(), state)
             NodeKind.Cube, NodeKind.Sphere, NodeKind.Cylinder, NodeKind.Capsule, NodeKind.Plane, NodeKind.Empty -> {
                 MeshInspectorSection(
@@ -1444,6 +1445,215 @@ private fun Node2DInspectorSection(
             }
             CompactSliderRow("Opacity", props.opacity, 0.05f..1f, "%.2f") { v ->
                 state.updateSelectedNode2D { it.copy(opacity = v) }
+            }
+        }
+        CollapsibleSection(title = "Physics 2D", initiallyExpanded = false) {
+            CompactToggleRow("Body Enabled", props.bodyEnabled) { v ->
+                state.updateSelectedNode2D { it.copy(bodyEnabled = v) }
+            }
+            CompactToggleRow("Static", props.isStatic) { v ->
+                state.updateSelectedNode2D { it.copy(isStatic = v) }
+            }
+            CompactToggleRow("Trigger", props.isTrigger) { v ->
+                state.updateSelectedNode2D { it.copy(isTrigger = v) }
+            }
+            CompactSliderRow("Gravity Scale", props.gravityScale, -3f..3f) { v ->
+                state.updateSelectedNode2D { it.copy(gravityScale = v) }
+            }
+            CompactSliderRow("Restitution", props.restitution, 0f..1f) { v ->
+                state.updateSelectedNode2D { it.copy(restitution = v) }
+            }
+        }
+    }
+}
+
+private val TilemapColorSwatches = listOf(
+    0xFF3E7B58L,
+    0xFF4A607AL,
+    0xFFA65E46L,
+    0xFF5D8A4CL,
+    0xFF4F5D95L,
+    0xFFC4923AL
+)
+
+@Composable
+private fun Tilemap2DInspectorSection(
+    node: SceneNode,
+    props: Tilemap2DProps,
+    state: EditorStateHolder
+) {
+    CollapsibleSection(
+        title = "Tilemap 2D",
+        initiallyExpanded = true,
+        trailingAction = {
+            Surface(
+                shape = RoundedCornerShape(4.dp),
+                color = MaterialTheme.colorScheme.primaryContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+            ) {
+                Text(
+                    text = "${props.cells.size} tiles",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp
+                    ),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+        }
+    ) {
+        CompactSliderRow(
+            label = "Tile Size",
+            value = props.tileSize,
+            valueRange = 16f..128f,
+            suffix = "px",
+            decimals = 0
+        ) { v ->
+            state.updateSelectedTilemap2D { it.copy(tileSize = v) }
+        }
+        CompactToggleRow("Collision Enabled", props.collisionEnabled) { v ->
+            state.updateSelectedTilemap2D { it.copy(collisionEnabled = v) }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Text(
+                text = "Tile Color",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.width(64.dp)
+            )
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                TilemapColorSwatches.forEach { hex ->
+                    val active = props.colorHex == hex
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(Color(hex))
+                            .border(
+                                width = if (active) 2.dp else 1.dp,
+                                color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant,
+                                shape = CircleShape
+                            )
+                            .clickable {
+                                state.updateSelectedTilemap2D { it.copy(colorHex = hex) }
+                            }
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Surface(
+                shape = RoundedCornerShape(5.dp),
+                color = if (!state.tilemapEraseMode) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (!state.tilemapEraseMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(5.dp))
+                    .clickable { state.tilemapEraseMode = false }
+            ) {
+                Row(
+                    modifier = Modifier.padding(vertical = 5.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = BbeIcons.get("brush"),
+                        contentDescription = "Paint",
+                        tint = if (!state.tilemapEraseMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Paint",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (!state.tilemapEraseMode) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            Surface(
+                shape = RoundedCornerShape(5.dp),
+                color = if (state.tilemapEraseMode) {
+                    MaterialTheme.colorScheme.errorContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHigh
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (state.tilemapEraseMode) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(5.dp))
+                    .clickable { state.tilemapEraseMode = true }
+            ) {
+                Row(
+                    modifier = Modifier.padding(vertical = 5.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = BbeIcons.get("clear"),
+                        contentDescription = "Erase",
+                        tint = if (state.tilemapEraseMode) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Erase",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = if (state.tilemapEraseMode) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(4.dp))
+                .clickable { state.clearTilemapCells(node.id.toLong()) }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = BbeIcons.get("delete_outline"),
+                    contentDescription = "Clear All",
+                    tint = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+                Text(
+                    text = "Clear All",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.error
+                )
             }
         }
     }

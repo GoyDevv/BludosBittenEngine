@@ -28,6 +28,7 @@ enum class NodeKind(val displayLabel: String, val category: String) {
     Empty("Node3D", "Utility"),
     Sprite2D("Sprite2D", "2D"),
     Camera2D("Camera2D", "2D"),
+    Tilemap2D("Tilemap2D", "2D"),
     UiPanel("Panel", "UI"),
     UiLabel("Label", "UI"),
     UiButton("Button", "UI"),
@@ -65,7 +66,7 @@ fun NodeKind.isMeshKind(): Boolean = when (this) {
 }
 
 fun NodeKind.is2DKind(): Boolean = when (this) {
-    NodeKind.Sprite2D, NodeKind.Camera2D -> true
+    NodeKind.Sprite2D, NodeKind.Camera2D, NodeKind.Tilemap2D -> true
     else -> false
 }
 
@@ -295,7 +296,23 @@ data class Node2DProps(
     val colorB: Float = 0.98f,
     val opacity: Float = 1.0f,
     val shape: Shape2DStyle = Shape2DStyle.Rect,
-    val zoom: Float = 1.0f
+    val zoom: Float = 1.0f,
+    val bodyEnabled: Boolean = false,
+    val isStatic: Boolean = false,
+    val gravityScale: Float = 1.0f,
+    val restitution: Float = 0.2f,
+    val isTrigger: Boolean = false
+)
+
+data class Tilemap2DProps(
+    val originX: Float = 0f,
+    val originY: Float = 0f,
+    val tileSize: Float = 48f,
+    val collisionEnabled: Boolean = true,
+    val colorHex: Long = 0xFF3E7B58L,
+    val cells: List<Pair<Int, Int>> = listOf(
+        -4 to 3, -3 to 3, -2 to 3, -1 to 3, 0 to 3, 1 to 3, 2 to 3, 3 to 3, 4 to 3
+    )
 )
 
 data class UiControlProps(
@@ -337,6 +354,7 @@ data class SceneNode(
     val audioSource: AudioSourceProps? = null,
     val triggerZone: TriggerZoneProps? = null,
     val node2d: Node2DProps? = null,
+    val tilemap2D: Tilemap2DProps? = null,
     val uiControl: UiControlProps? = null
 )
 
@@ -434,6 +452,7 @@ class EditorStateHolder {
     val liveUiProgress = mutableStateMapOf<Int, Float>()
     val live2DTransforms = mutableStateMapOf<Int, Triple<Float, Float, Float>>()
     var saveBannerText by mutableStateOf("")
+    var tilemapEraseMode by mutableStateOf(false)
 
     val canUndo: Boolean
         get() = undoStack.isNotEmpty()
@@ -746,6 +765,13 @@ class EditorStateHolder {
                 name = baseName,
                 kind = kind,
                 node2d = Node2DProps(posX = 0f, posY = 0f, width = 160f, height = 90f, zoom = 1.0f)
+            )
+            NodeKind.Tilemap2D -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                tilemap2D = Tilemap2DProps()
             )
             NodeKind.UiPanel -> SceneNode(
                 id = id,
@@ -1066,12 +1092,51 @@ class EditorStateHolder {
     }
 
     fun updateSelectedNode2D(transform: (Node2DProps) -> Node2DProps) {
-        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind.is2DKind() }
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && (it.kind == NodeKind.Sprite2D || it.kind == NodeKind.Camera2D) }
         if (idx >= 0) {
             val cur = nodes[idx]
             nodes[idx] = cur.copy(node2d = transform(cur.node2d ?: Node2DProps()))
             markDirty()
         }
+    }
+
+    fun updateSelectedTilemap2D(transform: (Tilemap2DProps) -> Tilemap2DProps) {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.Tilemap2D }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(tilemap2D = transform(cur.tilemap2D ?: Tilemap2DProps()))
+            markDirty()
+        }
+    }
+
+    fun toggleTilemapCell(nodeId: Long, col: Int, row: Int, erase: Boolean) {
+        val idx = nodes.indexOfFirst { it.id.toLong() == nodeId && it.kind == NodeKind.Tilemap2D }
+        if (idx < 0) return
+        val cur = nodes[idx]
+        if (cur.locked) return
+        val tm = cur.tilemap2D ?: Tilemap2DProps()
+        val cell = col to row
+        val nextCells = if (erase) {
+            if (cell !in tm.cells) return
+            tm.cells.filterNot { it == cell }
+        } else {
+            if (cell in tm.cells) return
+            tm.cells + cell
+        }
+        nodes[idx] = cur.copy(tilemap2D = tm.copy(cells = nextCells))
+        markDirty()
+    }
+
+    fun clearTilemapCells(nodeId: Long) {
+        val idx = nodes.indexOfFirst { it.id.toLong() == nodeId && it.kind == NodeKind.Tilemap2D }
+        if (idx < 0) return
+        val cur = nodes[idx]
+        if (cur.locked) return
+        val tm = cur.tilemap2D ?: Tilemap2DProps()
+        if (tm.cells.isEmpty()) return
+        pushUndoSnapshot()
+        nodes[idx] = cur.copy(tilemap2D = tm.copy(cells = emptyList()))
+        markDirty()
     }
 
     fun updateSelectedUiControl(transform: (UiControlProps) -> UiControlProps) {
@@ -1202,6 +1267,88 @@ class EditorStateHolder {
                 """.trimIndent()
                 selectedNodeId = heroId
                 log("Loaded template: 2D Arcade Starter")
+            }
+            "2d_platformer" -> {
+                addNode(NodeKind.Tilemap2D)
+                val tmIdx = nodes.indexOfLast { it.kind == NodeKind.Tilemap2D }
+                if (tmIdx >= 0) {
+                    val tmNode = nodes[tmIdx]
+                    val floorAndPlatforms = buildList {
+                        for (c in -6..6) add(c to 3)
+                        for (c in -4..-2) add(c to 1)
+                        for (c in 2..4) add(c to 0)
+                    }
+                    nodes[tmIdx] = tmNode.copy(
+                        name = "Level Tiles",
+                        tilemap2D = Tilemap2DProps(
+                            originX = 0f,
+                            originY = 0f,
+                            tileSize = 48f,
+                            collisionEnabled = true,
+                            colorHex = 0xFF3E7B58L,
+                            cells = floorAndPlatforms
+                        )
+                    )
+                }
+                addNode(NodeKind.Sprite2D)
+                val heroIdx = nodes.indexOfLast { it.kind == NodeKind.Sprite2D }
+                val heroId = nodes[heroIdx].id
+                nodes[heroIdx] = nodes[heroIdx].copy(
+                    name = "Hero",
+                    node2d = Node2DProps(
+                        posX = 0f,
+                        posY = 0f,
+                        width = 48f,
+                        height = 48f,
+                        colorR = 0.25f,
+                        colorG = 0.78f,
+                        colorB = 0.98f,
+                        bodyEnabled = true,
+                        isStatic = false,
+                        gravityScale = 1.0f,
+                        restitution = 0.1f,
+                        isTrigger = false
+                    )
+                )
+                addNode(NodeKind.Camera2D)
+                addNode(NodeKind.UiJoystick)
+                addNode(NodeKind.UiButton)
+                val btnIdx = nodes.indexOfLast { it.kind == NodeKind.UiButton }
+                if (btnIdx >= 0) {
+                    val btn = nodes[btnIdx]
+                    nodes[btnIdx] = btn.copy(
+                        name = "Jump Button",
+                        uiControl = (btn.uiControl ?: UiControlProps()).copy(
+                            text = "Jump",
+                            actionId = 1
+                        )
+                    )
+                }
+                workspaceMode = WorkspaceMode.Mode2D
+                scriptSource = """
+                    # 2D Platformer Starter
+                    bite jump_cd = 0.0
+
+                    on repeat(dt) {
+                        if jump_cd > 0.0 {
+                            jump_cd -= dt
+                        }
+                        if input_x() > 0.1 {
+                            set_velocity($heroId, input_x() * 220.0, 0.0, 0.0)
+                        }
+                        if input_x() < -0.1 {
+                            set_velocity($heroId, input_x() * 220.0, 0.0, 0.0)
+                        }
+                        if is_pressed(1) > 0.0 {
+                            if jump_cd <= 0.0 {
+                                apply_impulse($heroId, 0.0, -420.0, 0.0)
+                                jump_cd = 0.45
+                            }
+                        }
+                    }
+                """.trimIndent()
+                selectedNodeId = heroId
+                log("Loaded template: 2D Platformer")
             }
             "day_night" -> {
                 workspaceMode = WorkspaceMode.Mode3D

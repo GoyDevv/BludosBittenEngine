@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
@@ -54,6 +55,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -66,6 +68,25 @@ fun Editor2DCanvas(
     var panY by remember { mutableFloatStateOf(0f) }
     var zoom by remember { mutableFloatStateOf(1.0f) }
     val nodes2D = state.nodes.filter { it.kind.is2DKind() && it.visible }
+    val tilemaps2D = nodes2D.filter { it.kind == NodeKind.Tilemap2D }
+    val spritesAndCams = nodes2D.filter { it.kind == NodeKind.Sprite2D || it.kind == NodeKind.Camera2D }
+    val selectedTilemap = state.selectedNode?.takeIf { it.kind == NodeKind.Tilemap2D }
+
+    fun applyTileBrush(pos: Offset, canvasW: Int, canvasH: Int) {
+        val sel = state.selectedNode
+        if (sel != null && sel.kind == NodeKind.Tilemap2D && !sel.locked) {
+            val tm = sel.tilemap2D ?: Tilemap2DProps()
+            val tileSz = tm.tileSize.coerceAtLeast(1f)
+            val cx = canvasW * 0.5f + panX
+            val cy = canvasH * 0.5f + panY
+            val inv = 1f / zoom.coerceAtLeast(0.25f)
+            val wx = (pos.x - cx) * inv
+            val wy = (pos.y - cy) * inv
+            val col = floor((wx - tm.originX) / tileSz).toInt()
+            val row = floor((wy - tm.originY) / tileSz).toInt()
+            state.toggleTilemapCell(sel.id.toLong(), col, row, state.tilemapEraseMode)
+        }
+    }
 
     Box(
         modifier = modifier
@@ -75,14 +96,19 @@ fun Editor2DCanvas(
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(nodes2D, state.selectedNodeId, zoom, panX, panY) {
+                .pointerInput(spritesAndCams, state.selectedNodeId, state.tilemapEraseMode, zoom, panX, panY) {
                     detectTapGestures { tap ->
+                        val sel = state.selectedNode
+                        if (sel != null && sel.kind == NodeKind.Tilemap2D) {
+                            applyTileBrush(tap, size.width, size.height)
+                            return@detectTapGestures
+                        }
                         val cx = size.width * 0.5f + panX
                         val cy = size.height * 0.5f + panY
-                        val hit = nodes2D.reversed().firstOrNull { node ->
+                        val hit = spritesAndCams.reversed().firstOrNull { node ->
                             val p = node.node2d ?: Node2DProps()
                             val nx = cx + p.posX * zoom
-                            val ny = cy - p.posY * zoom
+                            val ny = cy + p.posY * zoom
                             val hw = (p.width * 0.5f * zoom).coerceAtLeast(18f)
                             val hh = (p.height * 0.5f * zoom).coerceAtLeast(18f)
                             tap.x in (nx - hw)..(nx + hw) && tap.y in (ny - hh)..(ny + hh)
@@ -92,23 +118,33 @@ fun Editor2DCanvas(
                         }
                     }
                 }
-                .pointerInput(state.selectedNodeId, zoom) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        val sel = state.selectedNode
-                        if (sel != null && sel.kind.is2DKind() && !sel.locked) {
-                            val inv = 1f / zoom.coerceAtLeast(0.25f)
-                            state.updateSelectedNode2D { p ->
-                                p.copy(
-                                    posX = p.posX + dragAmount.x * inv,
-                                    posY = p.posY - dragAmount.y * inv
-                                )
+                .pointerInput(state.selectedNodeId, state.tilemapEraseMode, zoom, panX, panY) {
+                    detectDragGestures(
+                        onDragStart = { startPos ->
+                            val sel = state.selectedNode
+                            if (sel != null && sel.kind == NodeKind.Tilemap2D) {
+                                applyTileBrush(startPos, size.width, size.height)
                             }
-                        } else {
-                            panX += dragAmount.x
-                            panY += dragAmount.y
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            val sel = state.selectedNode
+                            if (sel != null && sel.kind == NodeKind.Tilemap2D) {
+                                applyTileBrush(change.position, size.width, size.height)
+                            } else if (sel != null && (sel.kind == NodeKind.Sprite2D || sel.kind == NodeKind.Camera2D) && !sel.locked) {
+                                val inv = 1f / zoom.coerceAtLeast(0.25f)
+                                state.updateSelectedNode2D { p ->
+                                    p.copy(
+                                        posX = p.posX + dragAmount.x * inv,
+                                        posY = p.posY + dragAmount.y * inv
+                                    )
+                                }
+                            } else {
+                                panX += dragAmount.x
+                                panY += dragAmount.y
+                            }
                         }
-                    }
+                    )
                 }
         ) {
             val cx = size.width * 0.5f + panX
@@ -135,10 +171,36 @@ fun Editor2DCanvas(
             drawLine(Color(0xAAEF5350), Offset(0f, cy), Offset(size.width, cy), 1.6f)
             drawLine(Color(0xAA66BB6A), Offset(cx, 0f), Offset(cx, size.height), 1.6f)
 
-            for (node in nodes2D) {
+            for (tmNode in tilemaps2D) {
+                val tm = tmNode.tilemap2D ?: Tilemap2DProps()
+                val tileFill = Color(tm.colorHex)
+                val isSelTm = tmNode.id == state.selectedNodeId
+                val tileBorder = if (isSelTm) Color(0xFFFFCA28) else Color.White.copy(alpha = 0.35f)
+                val tilePx = (tm.tileSize * zoom).coerceAtLeast(4f)
+                val corner = (tilePx * 0.12f).coerceIn(2f, 8f)
+                for ((col, row) in tm.cells) {
+                    val left = cx + (tm.originX + col * tm.tileSize) * zoom
+                    val top = cy + (tm.originY + row * tm.tileSize) * zoom
+                    drawRoundRect(
+                        color = tileFill,
+                        topLeft = Offset(left + 1f, top + 1f),
+                        size = Size((tilePx - 2f).coerceAtLeast(2f), (tilePx - 2f).coerceAtLeast(2f)),
+                        cornerRadius = CornerRadius(corner, corner)
+                    )
+                    drawRoundRect(
+                        color = tileBorder,
+                        topLeft = Offset(left + 1f, top + 1f),
+                        size = Size((tilePx - 2f).coerceAtLeast(2f), (tilePx - 2f).coerceAtLeast(2f)),
+                        cornerRadius = CornerRadius(corner, corner),
+                        style = Stroke(width = if (isSelTm) 1.6f else 1.1f)
+                    )
+                }
+            }
+
+            for (node in spritesAndCams) {
                 val p = node.node2d ?: Node2DProps()
                 val nx = cx + p.posX * zoom
-                val ny = cy - p.posY * zoom
+                val ny = cy + p.posY * zoom
                 val w = (p.width * zoom).coerceAtLeast(10f)
                 val h = (p.height * zoom).coerceAtLeast(10f)
                 val isSel = node.id == state.selectedNodeId
@@ -258,6 +320,35 @@ fun Editor2DCanvas(
             ) {
                 Text("Reset", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp))
             }
+            if (selectedTilemap != null) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (state.tilemapEraseMode) {
+                        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.92f)
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.tilemapEraseMode) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    ),
+                    modifier = Modifier.clickable { state.tilemapEraseMode = !state.tilemapEraseMode }
+                ) {
+                    Text(
+                        text = if (state.tilemapEraseMode) "Brush: Erase" else "Brush: Paint",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = if (state.tilemapEraseMode) {
+                            MaterialTheme.colorScheme.onErrorContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+            }
         }
 
         if (nodes2D.isEmpty()) {
@@ -278,7 +369,7 @@ fun Editor2DCanvas(
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
                 )
                 Text(
-                    text = "Tap + in Scene to add Sprite2D or Camera2D",
+                    text = "Tap + in Scene to add Sprite2D, Tilemap2D, or Camera2D",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -708,6 +799,7 @@ fun Playtest2DViewport(
         }
     }
 
+    val tilemaps2D = state.nodes.filter { it.kind == NodeKind.Tilemap2D && it.visible }
     val nodes2D = state.nodes.filter { it.kind == NodeKind.Sprite2D && it.visible }
     val activeCam2D = state.nodes.firstOrNull { it.kind == NodeKind.Camera2D && it.visible }?.node2d
     val camZoom = (activeCam2D?.zoom ?: 1.0f).coerceIn(0.25f, 4.0f)
@@ -720,7 +812,31 @@ fun Playtest2DViewport(
             .background(Color(0xFF10131A))
     ) {
         val cx = size.width * 0.5f - camX * camZoom
-        val cy = size.height * 0.5f + camY * camZoom
+        val cy = size.height * 0.5f - camY * camZoom
+        for (tmNode in tilemaps2D) {
+            val tm = tmNode.tilemap2D ?: Tilemap2DProps()
+            val tileFill = Color(tm.colorHex)
+            val tileBorder = Color.White.copy(alpha = 0.28f)
+            val tilePx = (tm.tileSize * camZoom).coerceAtLeast(4f)
+            val corner = (tilePx * 0.12f).coerceIn(2f, 8f)
+            for ((col, row) in tm.cells) {
+                val left = cx + (tm.originX + col * tm.tileSize) * camZoom
+                val top = cy + (tm.originY + row * tm.tileSize) * camZoom
+                drawRoundRect(
+                    color = tileFill,
+                    topLeft = Offset(left + 1f, top + 1f),
+                    size = Size((tilePx - 2f).coerceAtLeast(2f), (tilePx - 2f).coerceAtLeast(2f)),
+                    cornerRadius = CornerRadius(corner, corner)
+                )
+                drawRoundRect(
+                    color = tileBorder,
+                    topLeft = Offset(left + 1f, top + 1f),
+                    size = Size((tilePx - 2f).coerceAtLeast(2f), (tilePx - 2f).coerceAtLeast(2f)),
+                    cornerRadius = CornerRadius(corner, corner),
+                    style = Stroke(width = 1.1f)
+                )
+            }
+        }
         for (node in nodes2D) {
             val p = node.node2d ?: Node2DProps()
             val live = state.live2DTransforms[node.id]
@@ -728,7 +844,7 @@ fun Playtest2DViewport(
             val py = live?.second ?: p.posY
             val rot = live?.third ?: p.rotDeg
             val nx = cx + px * camZoom
-            val ny = cy - py * camZoom
+            val ny = cy + py * camZoom
             val w = (p.width * camZoom).coerceAtLeast(8f)
             val h = (p.height * camZoom).coerceAtLeast(8f)
             val fill = Color(

@@ -62,6 +62,8 @@ on repeat(dt) {
 | `rotate(id, rx, ry, rz)` | Add rotation in degrees (`0` = all scene nodes) |
 | `set_rot(id, rx, ry, rz)` | Set a node's local rotation in degrees (`0` = all scene nodes) |
 | `set_scale(id, sx, sy, sz)` | Set a node's local scale (`0` = all scene nodes) |
+| `set_velocity(id, vx, vy, vz)` | Set linear velocity on a 3D or 2D physics body (`0` = owner node in per-node scripts, or all bodies) |
+| `apply_impulse(id, ix, iy, iz)` | Apply an instant linear impulse to a 3D or 2D physics body (`0` = owner node in per-node scripts, or all bodies) |
 | `get_pos_x(id)`, `get_pos_y(id)`, `get_pos_z(id)` | Read a node's current position |
 | `set_time(hours)` | Set the world's sky time of day (`0.0`–`24.0`) |
 | `log(value)` | Print a numeric value to the Playtest console |

@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -24,6 +25,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -210,6 +212,7 @@ private fun EditorWorkspaceScreen(
 ) {
     val context = LocalContext.current
     val syncedNativeIds = remember { mutableSetOf<Long>() }
+    val syncedTilemapIds = remember { mutableSetOf<Long>() }
 
     val env = state.environmentProps
     LaunchedEffect(
@@ -321,6 +324,7 @@ private fun EditorWorkspaceScreen(
     val nodesSnapshot = state.nodes.toList()
     LaunchedEffect(nodesSnapshot, state.surfaceGeneration) {
         val currentIds = mutableSetOf<Long>()
+        val currentTilemapIds = mutableSetOf<Long>()
         for (node in nodesSnapshot) {
             val nodeId = node.id.toLong()
             val nativeKind = nativeKindForNode(node.kind)
@@ -392,6 +396,42 @@ private fun EditorWorkspaceScreen(
                                 rotDeg = n2.rotDeg,
                                 enabled = node.visible
                             )
+                            if (node.kind == NodeKind.Sprite2D) {
+                                BbeNativeBridge.setNode2DPhysics(
+                                    nodeId = nodeId,
+                                    bodyEnabled = node.visible && n2.bodyEnabled,
+                                    isStatic = n2.isStatic,
+                                    gravityScale = n2.gravityScale,
+                                    restitution = n2.restitution,
+                                    isTrigger = n2.isTrigger
+                                )
+                            }
+                        }
+                    }
+                    NodeKind.Tilemap2D -> {
+                        val tm = node.tilemap2D ?: Tilemap2DProps()
+                        currentIds.add(nodeId)
+                        if (node.visible && tm.cells.isNotEmpty()) {
+                            currentTilemapIds.add(nodeId)
+                            val flat = IntArray(tm.cells.size * 2)
+                            for (i in tm.cells.indices) {
+                                flat[i * 2] = tm.cells[i].first
+                                flat[i * 2 + 1] = tm.cells[i].second
+                            }
+                            safeJni {
+                                BbeNativeBridge.upsertTilemap2D(
+                                    nodeId = nodeId,
+                                    originX = tm.originX,
+                                    originY = tm.originY,
+                                    tileSize = tm.tileSize,
+                                    collisionEnabled = tm.collisionEnabled,
+                                    flatCells = flat
+                                )
+                            }
+                        } else {
+                            safeJni {
+                                BbeNativeBridge.removeTilemap2D(nodeId)
+                            }
                         }
                     }
                     else -> Unit
@@ -411,8 +451,16 @@ private fun EditorWorkspaceScreen(
                 BbeNativeBridge.removeSceneNode(removedId)
             }
         }
+        val removedTilemaps = syncedTilemapIds - currentTilemapIds
+        for (removedId in removedTilemaps) {
+            safeJni {
+                BbeNativeBridge.removeTilemap2D(removedId)
+            }
+        }
         syncedNativeIds.clear()
         syncedNativeIds.addAll(currentIds)
+        syncedTilemapIds.clear()
+        syncedTilemapIds.addAll(currentTilemapIds)
     }
 
     LaunchedEffect(Unit) {
@@ -1151,6 +1199,7 @@ private fun AssetsStrip(state: EditorStateHolder) {
             "3d_sandbox" to "3D Physics Sandbox",
             "3d_player" to "3D Playable Starter",
             "2d_arcade" to "2D Arcade Starter",
+            "2d_platformer" to "2D Platformer",
             "day_night" to "Day/Night Demo"
         )
     }
@@ -1232,7 +1281,9 @@ private fun AssetsStrip(state: EditorStateHolder) {
             }
         } else if (activeTab == 1) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 templates.forEach { (tid, label) ->

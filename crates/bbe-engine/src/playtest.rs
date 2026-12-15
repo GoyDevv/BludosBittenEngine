@@ -307,6 +307,110 @@ impl PlaytestSession {
         self.physics_bodies.len()
     }
 
+    pub fn sync_node_position(&mut self, node_id: u64, pos: [f32; 3]) {
+        self.node_positions.insert(node_id, pos);
+        self.vm.set_host_position(node_id, pos);
+        for ns in &mut self.node_scripts {
+            ns.vm.set_host_position(node_id, pos);
+            if ns.node_id == node_id {
+                ns.vm.set_host_position(0, pos);
+            }
+        }
+    }
+
+    fn apply_physics_commands(&mut self, commands: &[HostCommand]) {
+        for cmd in commands {
+            match *cmd {
+                HostCommand::SetVelocity { node_id, vx, vy, vz } => {
+                    for &(nid, handle) in &self.physics_bodies {
+                        if node_id == 0 || nid == u64::from(node_id) {
+                            self.physics.set_linear_velocity(handle, Vec3::new(vx, vy, vz));
+                        }
+                    }
+                }
+                HostCommand::ApplyImpulse { node_id, ix, iy, iz } => {
+                    for &(nid, handle) in &self.physics_bodies {
+                        if node_id == 0 || nid == u64::from(node_id) {
+                            self.physics.apply_impulse(handle, Vec3::new(ix, iy, iz));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn fire_external_triggers(&mut self, events: &[TriggerEvent]) -> Result<Vec<HostCommand>, String> {
+        if events.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut emitted = Vec::new();
+        if let Some(arity) = self.on_trigger_arity {
+            for ev in events {
+                match arity {
+                    0 => {
+                        self.vm
+                            .call("on_trigger", &[])
+                            .map_err(|err| format_vm_error("on_trigger", err))?;
+                    }
+                    1 => {
+                        self.vm
+                            .call("on_trigger", &[Value::from_f64(ev.entered_node_id as f64)])
+                            .map_err(|err| format_vm_error("on_trigger", err))?;
+                    }
+                    2 => {
+                        self.vm
+                            .call(
+                                "on_trigger",
+                                &[
+                                    Value::from_f64(ev.zone_node_id as f64),
+                                    Value::from_f64(ev.entered_node_id as f64),
+                                ],
+                            )
+                            .map_err(|err| format_vm_error("on_trigger", err))?;
+                    }
+                    _ => {}
+                }
+            }
+            emitted.extend(self.vm.drain_host_commands());
+        }
+        for ns in &mut self.node_scripts {
+            if let Some(arity) = ns.on_trigger_arity {
+                for ev in events {
+                    match arity {
+                        0 => {
+                            ns.vm
+                                .call("on_trigger", &[])
+                                .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error("on_trigger", err)))?;
+                        }
+                        1 => {
+                            ns.vm
+                                .call("on_trigger", &[Value::from_f64(ev.entered_node_id as f64)])
+                                .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error("on_trigger", err)))?;
+                        }
+                        2 => {
+                            ns.vm
+                                .call(
+                                    "on_trigger",
+                                    &[
+                                        Value::from_f64(ev.zone_node_id as f64),
+                                        Value::from_f64(ev.entered_node_id as f64),
+                                    ],
+                                )
+                                .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error("on_trigger", err)))?;
+                        }
+                        _ => {}
+                    }
+                }
+                for cmd in ns.vm.drain_host_commands() {
+                    emitted.push(retarget_node_cmd(cmd, ns.node_id));
+                }
+            }
+        }
+        self.apply_physics_commands(&emitted);
+        Ok(emitted)
+    }
+
     pub fn step(&mut self, dt: f32) -> Result<PlaytestTickOutput, String> {
         if self.state == PlaytestState::Paused {
             return Ok(PlaytestTickOutput {
@@ -324,6 +428,9 @@ impl PlaytestSession {
 
         let clamped_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         self.elapsed_secs += clamped_dt;
+
+        let mut host_commands = std::mem::take(&mut self.pending_commands);
+        self.apply_physics_commands(&host_commands);
 
         let mut body_updates = Vec::with_capacity(self.physics_bodies.len());
         if !self.physics_bodies.is_empty() && clamped_dt > 0.0 {
@@ -389,7 +496,7 @@ impl PlaytestSession {
             None
         };
 
-        let mut host_commands = std::mem::take(&mut self.pending_commands);
+        let frame_cmd_start = host_commands.len();
         host_commands.extend(self.vm.drain_host_commands());
 
         for ns in &mut self.node_scripts {
@@ -562,6 +669,10 @@ impl PlaytestSession {
                 }
             }
         }
+        if frame_cmd_start < host_commands.len() {
+            let new_cmds = host_commands[frame_cmd_start..].to_vec();
+            self.apply_physics_commands(&new_cmds);
+        }
         let has_transform_cmds = host_commands.iter().any(|c| {
             matches!(
                 c,
@@ -570,6 +681,8 @@ impl PlaytestSession {
                     | HostCommand::RotateNode { .. }
                     | HostCommand::SetRot { .. }
                     | HostCommand::SetScale { .. }
+                    | HostCommand::SetVelocity { .. }
+                    | HostCommand::ApplyImpulse { .. }
             )
         });
 
@@ -649,6 +762,18 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::RotateNode { id: 0, delta_deg } => HostCommand::RotateNode { id: owner_id, delta_deg },
         HostCommand::SetRot { id: 0, rot_deg } => HostCommand::SetRot { id: owner_id, rot_deg },
         HostCommand::SetScale { id: 0, scale } => HostCommand::SetScale { id: owner_id, scale },
+        HostCommand::SetVelocity { node_id: 0, vx, vy, vz } => HostCommand::SetVelocity {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            vx,
+            vy,
+            vz,
+        },
+        HostCommand::ApplyImpulse { node_id: 0, ix, iy, iz } => HostCommand::ApplyImpulse {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            ix,
+            iy,
+            iz,
+        },
         other => other,
     }
 }
@@ -973,5 +1098,48 @@ on repeat(dt) {
             c,
             HostCommand::SetUiProgress { id: 13, progress } if (*progress - 0.65).abs() < 1e-4
         )));
+    }
+
+    #[test]
+    fn set_velocity_and_apply_impulse_retarget_and_drive_3d_body() {
+        let snaps = vec![TransformSnapshot {
+            id: 8,
+            position: [0.0, 1.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig {
+                shape_kind: 0,
+                enabled: true,
+                is_static: false,
+                mass: 1.0,
+                restitution: 0.2,
+                gravity_scale: 1.0,
+            },
+        }];
+        let mut session = PlaytestSession::start("on once { }", snaps).expect("start");
+        session
+            .attach_node_scripts(vec![NodeScriptAttachment {
+                node_id: 8,
+                source: r#"
+on once {
+    set_velocity(0, 0.0, 12.0, 0.0)
+    apply_impulse(0, 2.0, 0.0, 0.0)
+}
+"#.to_owned(),
+            }])
+            .expect("attach");
+
+        let tick1 = session.step(1.0 / 60.0).expect("tick1");
+        assert!(tick1.host_commands.iter().any(|c| matches!(
+            c,
+            HostCommand::SetVelocity { node_id: 8, vy, .. } if (*vy - 12.0).abs() < 1e-4
+        )));
+        assert!(tick1.host_commands.iter().any(|c| matches!(
+            c,
+            HostCommand::ApplyImpulse { node_id: 8, ix, .. } if (*ix - 2.0).abs() < 1e-4
+        )));
+        let u = tick1.body_updates.iter().find(|b| b.id == 8).expect("body update");
+        assert!(u.position[1] > 1.05, "expected upward launch, got y={}", u.position[1]);
+        assert!(u.position[0] > 0.01, "expected +x impulse, got x={}", u.position[0]);
     }
 }

@@ -71,6 +71,8 @@ pub enum HostCommand {
     PlaySound { id: u64 },
     SetUiValue { id: u64, value: f64 },
     SetUiProgress { id: u64, progress: f32 },
+    SetVelocity { node_id: u32, vx: f32, vy: f32, vz: f32 },
+    ApplyImpulse { node_id: u32, ix: f32, iy: f32, iz: f32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -658,6 +660,26 @@ impl Vm {
                             self.host_commands.push(HostCommand::SetUiProgress { id: id_u64, progress: prog });
                             *regs.add(base + a) = Value::NIL;
                         }
+                        x if x == HostFn::SetVelocity as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::SetVelocity {
+                                node_id,
+                                vx: f32_at(1),
+                                vy: f32_at(2),
+                                vz: f32_at(3),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::ApplyImpulse as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::ApplyImpulse {
+                                node_id,
+                                ix: f32_at(1),
+                                iy: f32_at(2),
+                                iz: f32_at(3),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
                 },
@@ -1036,5 +1058,38 @@ on repeat(dt) {
         assert!(matches!(cmds_rep[0], super::HostCommand::MoveNode { id: 1, .. }));
         assert!(matches!(cmds_rep[1], super::HostCommand::RotateNode { id: 1, .. }));
         assert_eq!(cmds_rep[2], super::HostCommand::LogValue { value: 2.0 });
+    }
+
+    #[test]
+    fn bb_physics_host_calls_emit_velocity_and_impulse_commands() {
+        let src = r#"
+on once {
+    set_velocity(4, 12.5, -3.0, 0.25)
+    apply_impulse(4, 0.0, -400.0, 1.5)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.call("on_once", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::SetVelocity {
+                node_id: 4,
+                vx: 12.5,
+                vy: -3.0,
+                vz: 0.25,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::ApplyImpulse {
+                node_id: 4,
+                ix: 0.0,
+                iy: -400.0,
+                iz: 1.5,
+            }
+        );
     }
 }

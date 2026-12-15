@@ -11,15 +11,16 @@ use bbe_engine::gizmo::{
     pick_gizmo_axis, pick_scene_node,
 };
 use bbe_engine::playtest::{
-    NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerZoneConfig,
+    NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerEvent,
+    TriggerZoneConfig,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use bbe_engine::scene::SkyMode;
 use bbe_renderer::{
     LiveLight, LiveSceneObject, LiveSceneParams, PlaytestCameraOverride, PrimitiveShape,
 };
 use jni::EnvUnowned;
-use jni::objects::{JClass, JFloatArray, JObject, JString};
+use jni::objects::{JClass, JFloatArray, JIntArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -136,7 +137,48 @@ struct Node2DState {
     pos_x: f32,
     pos_y: f32,
     rot_deg: f32,
+    half_w: f32,
+    half_h: f32,
     enabled: bool,
+    body_enabled: bool,
+    is_static: bool,
+    gravity_scale: f32,
+    vx: f32,
+    vy: f32,
+    restitution: f32,
+    is_trigger: bool,
+    grounded: bool,
+}
+
+impl Node2DState {
+    fn new(pos_x: f32, pos_y: f32, rot_deg: f32, enabled: bool) -> Self {
+        Self {
+            pos_x,
+            pos_y,
+            rot_deg,
+            half_w: 48.0,
+            half_h: 48.0,
+            enabled,
+            body_enabled: false,
+            is_static: false,
+            gravity_scale: 1.0,
+            vx: 0.0,
+            vy: 0.0,
+            restitution: 0.0,
+            is_trigger: false,
+            grounded: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Tilemap2DCollider {
+    node_id: u32,
+    origin_x: f32,
+    origin_y: f32,
+    tile_size: f32,
+    cells: Vec<(i32, i32)>,
+    collision_enabled: bool,
 }
 
 struct SharedEditorScene {
@@ -159,6 +201,8 @@ struct SharedEditorScene {
     pending_ui_updates: Vec<UiUpdateEvent>,
     nodes_2d: HashMap<u64, Node2DState>,
     saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
+    tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
+    active_2d_overlaps: HashSet<(u64, u64)>,
 }
 
 impl Default for SharedEditorScene {
@@ -183,6 +227,8 @@ impl Default for SharedEditorScene {
             pending_ui_updates: Vec::new(),
             nodes_2d: HashMap::new(),
             saved_nodes_2d: None,
+            tilemaps_2d: HashMap::new(),
+            active_2d_overlaps: HashSet::new(),
         }
     }
 }
@@ -422,6 +468,7 @@ impl SharedEditorScene {
             self.audio_sources.remove(&node_id);
             self.node_scripts.remove(&node_id);
             self.nodes_2d.remove(&node_id);
+            self.tilemaps_2d.remove(&node_id);
         }
         if self.params.selected_node_id == Some(node_id) {
             self.params.selected_node_id = None;
@@ -505,6 +552,78 @@ impl SharedEditorScene {
 
     fn drain_console_logs(&mut self) -> Vec<String> {
         std::mem::take(&mut self.pending_console_logs)
+    }
+
+    fn upsert_node_2d(&mut self, node_id: u64, pos_x: f32, pos_y: f32, rot_deg: f32, enabled: bool) {
+        if let Some(existing) = self.nodes_2d.get_mut(&node_id) {
+            existing.pos_x = pos_x;
+            existing.pos_y = pos_y;
+            existing.rot_deg = rot_deg;
+            existing.enabled = enabled;
+        } else {
+            self.nodes_2d
+                .insert(node_id, Node2DState::new(pos_x, pos_y, rot_deg, enabled));
+        }
+    }
+
+    fn set_node_2d_physics(
+        &mut self,
+        node_id: u64,
+        body_enabled: bool,
+        is_static: bool,
+        gravity_scale: f32,
+        restitution: f32,
+        is_trigger: bool,
+    ) {
+        let entry = self
+            .nodes_2d
+            .entry(node_id)
+            .or_insert_with(|| Node2DState::new(0.0, 0.0, 0.0, true));
+        entry.body_enabled = body_enabled;
+        entry.is_static = is_static;
+        entry.gravity_scale = if gravity_scale.is_finite() {
+            gravity_scale.clamp(-5.0, 5.0)
+        } else {
+            1.0
+        };
+        entry.restitution = if restitution.is_finite() {
+            restitution.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        entry.is_trigger = is_trigger;
+    }
+
+    fn upsert_tilemap_2d(
+        &mut self,
+        node_id: u64,
+        origin_x: f32,
+        origin_y: f32,
+        tile_size: f32,
+        collision_enabled: bool,
+        flat_cells: &[i32],
+    ) {
+        let mut cells = Vec::with_capacity(flat_cells.len() / 2);
+        let mut i = 0usize;
+        while i + 1 < flat_cells.len() {
+            cells.push((flat_cells[i], flat_cells[i + 1]));
+            i += 2;
+        }
+        self.tilemaps_2d.insert(
+            node_id,
+            Tilemap2DCollider {
+                node_id: node_id.min(u32::MAX as u64) as u32,
+                origin_x,
+                origin_y,
+                tile_size: if tile_size.is_finite() { tile_size.max(1.0) } else { 32.0 },
+                cells,
+                collision_enabled,
+            },
+        );
+    }
+
+    fn remove_tilemap_2d(&mut self, node_id: u64) {
+        self.tilemaps_2d.remove(&node_id);
     }
 
     fn compose_with_parents(
@@ -646,7 +765,13 @@ impl SharedEditorScene {
                         self.playtest = None;
                         return format!("ERR: {err}");
                     }
+                    for n2 in self.nodes_2d.values_mut() {
+                        n2.vx = 0.0;
+                        n2.vy = 0.0;
+                        n2.grounded = false;
+                    }
                     self.saved_nodes_2d = Some(self.nodes_2d.clone());
+                    self.active_2d_overlaps.clear();
                     self.pending_audio_cues.clear();
                     self.pending_console_logs.clear();
                     self.pending_ui_updates.clear();
@@ -685,6 +810,7 @@ impl SharedEditorScene {
             if let Some(saved2d) = self.saved_nodes_2d.take() {
                 self.nodes_2d = saved2d;
             }
+            self.active_2d_overlaps.clear();
             self.pending_audio_cues.clear();
             self.pending_ui_updates.clear();
             self.input_x = 0.0;
@@ -697,6 +823,261 @@ impl SharedEditorScene {
     #[cfg(test)]
     fn step_playtest_frame_for_test(&mut self, dt: f32) -> Option<LiveSceneParams> {
         self.step_playtest_if_active(dt)
+    }
+
+    fn apply_host_commands(&mut self, commands: &[HostCommand]) {
+        for cmd in commands {
+            match *cmd {
+                HostCommand::MoveNode { id, delta } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.position[0] += delta[0];
+                            obj.position[1] += delta[1];
+                            obj.position[2] += delta[2];
+                        }
+                    }
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (id == 0 || nid == id) {
+                            n2.pos_x += delta[0];
+                            n2.pos_y += delta[1];
+                        }
+                    }
+                }
+                HostCommand::SetPos { id, pos } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.position = pos;
+                        }
+                    }
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (id == 0 || nid == id) {
+                            n2.pos_x = pos[0];
+                            n2.pos_y = pos[1];
+                        }
+                    }
+                }
+                HostCommand::RotateNode { id, delta_deg } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.rotation_deg[0] = (obj.rotation_deg[0] + delta_deg[0]).rem_euclid(360.0);
+                            obj.rotation_deg[1] = (obj.rotation_deg[1] + delta_deg[1]).rem_euclid(360.0);
+                            obj.rotation_deg[2] = (obj.rotation_deg[2] + delta_deg[2]).rem_euclid(360.0);
+                        }
+                    }
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (id == 0 || nid == id) {
+                            let d = if delta_deg[2].abs() > 1e-5 { delta_deg[2] } else { delta_deg[1] };
+                            n2.rot_deg = (n2.rot_deg + d).rem_euclid(360.0);
+                        }
+                    }
+                }
+                HostCommand::SetRot { id, rot_deg } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.rotation_deg = rot_deg;
+                        }
+                    }
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (id == 0 || nid == id) {
+                            n2.rot_deg = rot_deg[2].rem_euclid(360.0);
+                        }
+                    }
+                }
+                HostCommand::SetScale { id, scale } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.scale = [
+                                scale[0].max(0.05),
+                                scale[1].max(0.05),
+                                scale[2].max(0.05),
+                            ];
+                        }
+                    }
+                }
+                HostCommand::SetTime { hours } => {
+                    self.params.time_of_day_hours = hours.rem_euclid(24.0);
+                }
+                HostCommand::LogValue { value } => {
+                    let msg = if (value - value.round()).abs() < 1e-6 {
+                        format!("[.bb] {}", value.round() as i64)
+                    } else {
+                        format!("[.bb] {:.3}", value)
+                    };
+                    self.pending_console_logs.push(msg);
+                }
+                HostCommand::PlaySound { id: sound_id } => {
+                    let src = self
+                        .audio_sources
+                        .get(&(sound_id as u64))
+                        .copied()
+                        .filter(|a| a.enabled);
+                    let (volume, pitch, looping) = match src {
+                        Some(a) => (a.volume, a.pitch, a.looping),
+                        None => (0.85, 1.0, false),
+                    };
+                    self.pending_audio_cues.push(AudioCueEvent {
+                        sound_id: sound_id as u32,
+                        volume,
+                        pitch,
+                        looping,
+                    });
+                }
+                HostCommand::SetUiValue { id, value } => {
+                    self.pending_ui_updates.push(UiUpdateEvent {
+                        node_id: id,
+                        is_progress: false,
+                        value: value as f32,
+                    });
+                }
+                HostCommand::SetUiProgress { id, progress } => {
+                    self.pending_ui_updates.push(UiUpdateEvent {
+                        node_id: id,
+                        is_progress: true,
+                        value: progress.clamp(0.0, 1.0),
+                    });
+                }
+                HostCommand::SetVelocity { node_id, vx, vy, .. } => {
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (node_id == 0 || nid == u64::from(node_id)) {
+                            n2.vx = vx;
+                            n2.vy = vy;
+                        }
+                    }
+                }
+                HostCommand::ApplyImpulse { node_id, ix, iy, .. } => {
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (node_id == 0 || nid == u64::from(node_id)) {
+                            n2.vx += ix;
+                            n2.vy += iy;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn step_2d_physics(&mut self, dt: f32) -> Vec<TriggerEvent> {
+        if !dt.is_finite() || dt <= 0.0 || self.nodes_2d.is_empty() {
+            return Vec::new();
+        }
+
+        let mut static_boxes: Vec<(u64, f32, f32, f32, f32)> = Vec::new();
+        for (&nid, n2) in &self.nodes_2d {
+            if n2.enabled && n2.body_enabled && n2.is_static && !n2.is_trigger {
+                static_boxes.push((nid, n2.pos_x, n2.pos_y, n2.half_w, n2.half_h));
+            }
+        }
+        for tm in self.tilemaps_2d.values() {
+            if !tm.collision_enabled || tm.tile_size <= 0.0 {
+                continue;
+            }
+            let half = tm.tile_size * 0.5;
+            let owner = u64::from(tm.node_id);
+            for &(col, row) in &tm.cells {
+                let cx = tm.origin_x + (col as f32 + 0.5) * tm.tile_size;
+                let cy = tm.origin_y + (row as f32 + 0.5) * tm.tile_size;
+                static_boxes.push((owner, cx, cy, half, half));
+            }
+        }
+
+        let mut dynamic_ids: Vec<u64> = self
+            .nodes_2d
+            .iter()
+            .filter(|(_, n2)| n2.enabled && n2.body_enabled && !n2.is_static && !n2.is_trigger)
+            .map(|(&nid, _)| nid)
+            .collect();
+        dynamic_ids.sort_unstable();
+
+        for nid in dynamic_ids {
+            if let Some(n2) = self.nodes_2d.get_mut(&nid) {
+                n2.vy += 680.0 * n2.gravity_scale * dt;
+                n2.pos_x += n2.vx * dt;
+                n2.pos_y += n2.vy * dt;
+                n2.grounded = false;
+
+                for &(sid, sx, sy, shx, shy) in &static_boxes {
+                    if sid == nid {
+                        continue;
+                    }
+                    let dx = n2.pos_x - sx;
+                    let dy = n2.pos_y - sy;
+                    let overlap_x = (n2.half_w + shx) - dx.abs();
+                    let overlap_y = (n2.half_h + shy) - dy.abs();
+                    if overlap_x > 0.0 && overlap_y > 0.0 {
+                        if overlap_x < overlap_y {
+                            if dx < 0.0 {
+                                n2.pos_x -= overlap_x;
+                                if n2.vx > 0.0 {
+                                    n2.vx = -n2.vx * n2.restitution;
+                                }
+                            } else {
+                                n2.pos_x += overlap_x;
+                                if n2.vx < 0.0 {
+                                    n2.vx = -n2.vx * n2.restitution;
+                                }
+                            }
+                        } else if dy < 0.0 {
+                            n2.pos_y -= overlap_y;
+                            if n2.vy >= 0.0 {
+                                n2.grounded = true;
+                                let bounced = -n2.vy * n2.restitution;
+                                n2.vy = if bounced.abs() < 25.0 { 0.0 } else { bounced };
+                            }
+                        } else {
+                            n2.pos_y += overlap_y;
+                            if n2.vy < 0.0 {
+                                n2.vy = -n2.vy * n2.restitution;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut trigger_ids: Vec<u64> = self
+            .nodes_2d
+            .iter()
+            .filter(|(_, n2)| n2.enabled && n2.is_trigger)
+            .map(|(&nid, _)| nid)
+            .collect();
+        if trigger_ids.is_empty() {
+            self.active_2d_overlaps.clear();
+            return Vec::new();
+        }
+        trigger_ids.sort_unstable();
+
+        let mut other_ids: Vec<u64> = self
+            .nodes_2d
+            .iter()
+            .filter(|(_, n2)| n2.enabled && !n2.is_trigger)
+            .map(|(&nid, _)| nid)
+            .collect();
+        other_ids.sort_unstable();
+
+        let mut next_overlaps = HashSet::new();
+        let mut events = Vec::new();
+        for trig_id in trigger_ids {
+            let trig = self.nodes_2d[&trig_id];
+            for &other_id in &other_ids {
+                if other_id == trig_id {
+                    continue;
+                }
+                let other = self.nodes_2d[&other_id];
+                let overlaps = (other.pos_x - trig.pos_x).abs() < (other.half_w + trig.half_w)
+                    && (other.pos_y - trig.pos_y).abs() < (other.half_h + trig.half_h);
+                if overlaps {
+                    next_overlaps.insert((trig_id, other_id));
+                    if !self.active_2d_overlaps.contains(&(trig_id, other_id)) {
+                        events.push(TriggerEvent {
+                            zone_node_id: trig_id,
+                            entered_node_id: other_id,
+                        });
+                    }
+                }
+            }
+        }
+        self.active_2d_overlaps = next_overlaps;
+        events
     }
 
     fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
@@ -716,119 +1097,21 @@ impl SharedEditorScene {
                         obj.rotation_deg = update.rotation_deg;
                     }
                 }
-                for cmd in &tick.host_commands {
-                    match *cmd {
-                        HostCommand::MoveNode { id, delta } => {
-                            for obj in &mut self.params.objects {
-                                if obj.id != 0 && (id == 0 || obj.id == id) {
-                                    obj.position[0] += delta[0];
-                                    obj.position[1] += delta[1];
-                                    obj.position[2] += delta[2];
-                                }
-                            }
-                            for (&nid, n2) in &mut self.nodes_2d {
-                                if n2.enabled && (id == 0 || nid == id) {
-                                    n2.pos_x += delta[0];
-                                    n2.pos_y += delta[1];
-                                }
-                            }
+                self.apply_host_commands(&tick.host_commands);
+                let triggers_2d = self.step_2d_physics(dt);
+                if let Some(session) = self.playtest.as_mut() {
+                    for (&nid, n2) in &self.nodes_2d {
+                        if n2.enabled {
+                            session.sync_node_position(nid, [n2.pos_x, n2.pos_y, 0.0]);
                         }
-                        HostCommand::SetPos { id, pos } => {
-                            for obj in &mut self.params.objects {
-                                if obj.id != 0 && (id == 0 || obj.id == id) {
-                                    obj.position = pos;
-                                }
-                            }
-                            for (&nid, n2) in &mut self.nodes_2d {
-                                if n2.enabled && (id == 0 || nid == id) {
-                                    n2.pos_x = pos[0];
-                                    n2.pos_y = pos[1];
-                                }
-                            }
-                        }
-                        HostCommand::RotateNode { id, delta_deg } => {
-                            for obj in &mut self.params.objects {
-                                if obj.id != 0 && (id == 0 || obj.id == id) {
-                                    obj.rotation_deg[0] = (obj.rotation_deg[0] + delta_deg[0]).rem_euclid(360.0);
-                                    obj.rotation_deg[1] = (obj.rotation_deg[1] + delta_deg[1]).rem_euclid(360.0);
-                                    obj.rotation_deg[2] = (obj.rotation_deg[2] + delta_deg[2]).rem_euclid(360.0);
-                                }
-                            }
-                            for (&nid, n2) in &mut self.nodes_2d {
-                                if n2.enabled && (id == 0 || nid == id) {
-                                    let d = if delta_deg[2].abs() > 1e-5 { delta_deg[2] } else { delta_deg[1] };
-                                    n2.rot_deg = (n2.rot_deg + d).rem_euclid(360.0);
-                                }
-                            }
-                        }
-                        HostCommand::SetRot { id, rot_deg } => {
-                            for obj in &mut self.params.objects {
-                                if obj.id != 0 && (id == 0 || obj.id == id) {
-                                    obj.rotation_deg = rot_deg;
-                                }
-                            }
-                            for (&nid, n2) in &mut self.nodes_2d {
-                                if n2.enabled && (id == 0 || nid == id) {
-                                    n2.rot_deg = rot_deg[2].rem_euclid(360.0);
-                                }
-                            }
-                        }
-                        HostCommand::SetScale { id, scale } => {
-                            for obj in &mut self.params.objects {
-                                if obj.id != 0 && (id == 0 || obj.id == id) {
-                                    obj.scale = [
-                                        scale[0].max(0.05),
-                                        scale[1].max(0.05),
-                                        scale[2].max(0.05),
-                                    ];
-                                }
-                            }
-                        }
-                        HostCommand::SetTime { hours } => {
-                            self.params.time_of_day_hours = hours.rem_euclid(24.0);
-                        }
-                        HostCommand::LogValue { value } => {
-                            let msg = if (value - value.round()).abs() < 1e-6 {
-                                format!("[.bb] {}", value.round() as i64)
-                            } else {
-                                format!("[.bb] {:.3}", value)
-                            };
-                            self.pending_console_logs.push(msg);
-                        }
-                        HostCommand::PlaySound { id: sound_id } => {
-                            let src = self
-                                .audio_sources
-                                .get(&(sound_id as u64))
-                                .copied()
-                                .filter(|a| a.enabled);
-                            let (volume, pitch, looping) = match src {
-                                Some(a) => (a.volume, a.pitch, a.looping),
-                                None => (0.85, 1.0, false),
-                            };
-                            self.pending_audio_cues.push(AudioCueEvent {
-                                sound_id: sound_id as u32,
-                                volume,
-                                pitch,
-                                looping,
-                            });
-                        }
-                        HostCommand::SetUiValue { id, value } => {
-                            self.pending_ui_updates.push(UiUpdateEvent {
-                                node_id: id,
-                                is_progress: false,
-                                value: value as f32,
-                            });
-                        }
-                        HostCommand::SetUiProgress { id, progress } => {
-                            self.pending_ui_updates.push(UiUpdateEvent {
-                                node_id: id,
-                                is_progress: true,
-                                value: progress.clamp(0.0, 1.0),
-                            });
+                    }
+                    if !triggers_2d.is_empty() {
+                        if let Ok(extra_cmds) = session.fire_external_triggers(&triggers_2d) {
+                            self.apply_host_commands(&extra_cmds);
                         }
                     }
                 }
-                for ev in &tick.trigger_events {
+                for ev in tick.trigger_events.iter().chain(triggers_2d.iter()) {
                     self.pending_console_logs.push(format!(
                         "[Trigger] Node #{} entered zone #{}",
                         ev.entered_node_id, ev.zone_node_id
@@ -1997,15 +2280,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertNode2D<'loca
         return;
     }
     if let Ok(mut scene) = scene_state().lock() {
-        scene.nodes_2d.insert(
-            node_id as u64,
-            Node2DState {
-                pos_x,
-                pos_y,
-                rot_deg,
-                enabled,
-            },
-        );
+        scene.upsert_node_2d(node_id as u64, pos_x, pos_y, rot_deg, enabled);
     }
 }
 
@@ -2075,6 +2350,160 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_stepPlaytest2D<'lo
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         let _ = scene.step_playtest_if_active(dt.clamp(0.0, 0.05));
+    }
+}
+
+fn read_jint_array<'local>(
+    unowned_env: &mut EnvUnowned<'local>,
+    arr: &JIntArray<'local>,
+) -> Vec<i32> {
+    unowned_env
+        .with_env(|env| {
+            let len = arr.len(env)?;
+            let mut buf = vec![0i32; len];
+            if len > 0 {
+                arr.get_region(env, 0, &mut buf)?;
+            }
+            Ok::<_, jni::errors::Error>(buf)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_setNode2DPhysics<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jint,
+    body_enabled: jboolean,
+    is_static: jboolean,
+    gravity_scale: jfloat,
+    restitution: jfloat,
+    is_trigger: jboolean,
+) {
+    if id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.set_node_2d_physics(
+            id as u64,
+            body_enabled,
+            is_static,
+            gravity_scale,
+            restitution,
+            is_trigger,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_upsertTilemap2D<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jint,
+    origin_x: jfloat,
+    origin_y: jfloat,
+    tile_size: jfloat,
+    collision_enabled: jboolean,
+    flat_cells: JIntArray<'local>,
+) {
+    if id <= 0 {
+        return;
+    }
+    let cells = read_jint_array(&mut unowned_env, &flat_cells);
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_tilemap_2d(
+            id as u64,
+            origin_x,
+            origin_y,
+            tile_size,
+            collision_enabled,
+            &cells,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_removeTilemap2D<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jint,
+) {
+    if id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.remove_tilemap_2d(id as u64);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNode2DPhysics<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    body_enabled: jboolean,
+    is_static: jboolean,
+    gravity_scale: jfloat,
+    restitution: jfloat,
+    is_trigger: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.set_node_2d_physics(
+            node_id as u64,
+            body_enabled,
+            is_static,
+            gravity_scale,
+            restitution,
+            is_trigger,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertTilemap2D<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    origin_x: jfloat,
+    origin_y: jfloat,
+    tile_size: jfloat,
+    collision_enabled: jboolean,
+    flat_cells: JIntArray<'local>,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    let cells = read_jint_array(&mut unowned_env, &flat_cells);
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_tilemap_2d(
+            node_id as u64,
+            origin_x,
+            origin_y,
+            tile_size,
+            collision_enabled,
+            &cells,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_removeTilemap2D<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.remove_tilemap_2d(node_id as u64);
     }
 }
 
@@ -2385,15 +2814,7 @@ on repeat(dt) {
     #[test]
     fn playtest_2d_node_scripts_and_ui_updates_work_and_restore() {
         let mut scene = SharedEditorScene::default();
-        scene.nodes_2d.insert(
-            7,
-            crate::Node2DState {
-                pos_x: 10.0,
-                pos_y: 20.0,
-                rot_deg: 0.0,
-                enabled: true,
-            },
-        );
+        scene.upsert_node_2d(7, 10.0, 20.0, 0.0, true);
         scene.node_scripts.insert(
             7,
             r#"
@@ -2417,5 +2838,62 @@ on repeat(dt) {
         let restored = scene.nodes_2d.get(&7).unwrap();
         assert!((restored.pos_x - 10.0).abs() < 1e-3);
         assert!((restored.pos_y - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn playtest_2d_gravity_tilemap_collision_impulse_trigger_and_restore() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node_2d(10, 16.0, 0.0, 0.0, true);
+        scene.set_node_2d_physics(10, true, false, 1.0, 0.0, false);
+
+        scene.upsert_tilemap_2d(20, 0.0, 128.0, 32.0, true, &[0, 0, 1, 0, -1, 0]);
+
+        scene.upsert_node_2d(30, 16.0, 80.0, 0.0, true);
+        scene.set_node_2d_physics(30, false, true, 0.0, 0.0, true);
+
+        let script = r#"
+on repeat(dt) {
+    if is_pressed(1) > 0.0 {
+        apply_impulse(10, 0.0, -400.0, 0.0)
+    }
+}
+on trigger(other) {
+    log(other)
+}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+
+        for _ in 0..60 {
+            let _ = scene.step_playtest_frame_for_test(1.0 / 60.0).unwrap();
+        }
+        let landed = *scene.nodes_2d.get(&10).unwrap();
+        assert!(landed.grounded, "expected sprite grounded on tilemap floor");
+        assert!(
+            (landed.pos_y - 80.0).abs() < 1e-2,
+            "expected sprite resting at y=80.0 (floor top 128 - half_h 48), got {}",
+            landed.pos_y
+        );
+        let logs = scene.drain_console_logs();
+        assert!(logs.iter().any(|l| l.contains("[Trigger] Node #10 entered zone #30")));
+        assert!(logs.iter().any(|l| l.contains("[.bb] 10")));
+
+        scene.input_pressed_mask = 1u64 << 1;
+        let _ = scene.step_playtest_frame_for_test(1.0 / 60.0).unwrap();
+        scene.input_pressed_mask = 0;
+        let launched = *scene.nodes_2d.get(&10).unwrap();
+        assert!(
+            launched.vy < -300.0 && launched.pos_y < landed.pos_y,
+            "expected upward launch from apply_impulse, got y={} vy={}",
+            launched.pos_y,
+            launched.vy
+        );
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        let restored = *scene.nodes_2d.get(&10).unwrap();
+        assert!((restored.pos_x - 16.0).abs() < 1e-4);
+        assert!(restored.pos_y.abs() < 1e-4);
+        assert!(restored.vx.abs() < 1e-4);
+        assert!(restored.vy.abs() < 1e-4);
+        assert!(!restored.grounded);
     }
 }

@@ -484,6 +484,28 @@ object ProjectStorage {
                         put("opacity", n2.opacity.toDouble())
                         put("shape", n2.shape.name)
                         put("zoom", n2.zoom.toDouble())
+                        put("bodyEnabled", n2.bodyEnabled)
+                        put("isStatic", n2.isStatic)
+                        put("gravityScale", n2.gravityScale.toDouble())
+                        put("restitution", n2.restitution.toDouble())
+                        put("isTrigger", n2.isTrigger)
+                    })
+                }
+                node.tilemap2D?.let { tm ->
+                    put("tilemap2D", JSONObject().apply {
+                        put("originX", tm.originX.toDouble())
+                        put("originY", tm.originY.toDouble())
+                        put("tileSize", tm.tileSize.toDouble())
+                        put("collisionEnabled", tm.collisionEnabled)
+                        put("colorHex", tm.colorHex)
+                        val cellsArr = JSONArray()
+                        for ((col, row) in tm.cells) {
+                            cellsArr.put(JSONArray().apply {
+                                put(col)
+                                put(row)
+                            })
+                        }
+                        put("cells", cellsArr)
                     })
                 }
                 node.uiControl?.let { u ->
@@ -563,6 +585,7 @@ object ProjectStorage {
                 val aObj = nObj.optJSONObject("audioSource")
                 val tObj = nObj.optJSONObject("triggerZone")
                 val n2Obj = nObj.optJSONObject("node2d")
+                val tmObj = nObj.optJSONObject("tilemap2D")
                 val uiObj = nObj.optJSONObject("uiControl")
                 nodes.add(
                     SceneNode(
@@ -688,7 +711,32 @@ object ProjectStorage {
                                 colorB = it.optDouble("colorB", 0.98).toFloat(),
                                 opacity = it.optDouble("opacity", 1.0).toFloat(),
                                 shape = runCatching { Shape2DStyle.valueOf(it.optString("shape", "Rect")) }.getOrDefault(Shape2DStyle.Rect),
-                                zoom = it.optDouble("zoom", 1.0).toFloat()
+                                zoom = it.optDouble("zoom", 1.0).toFloat(),
+                                bodyEnabled = it.optBoolean("bodyEnabled", false),
+                                isStatic = it.optBoolean("isStatic", false),
+                                gravityScale = it.optDouble("gravityScale", 1.0).toFloat(),
+                                restitution = it.optDouble("restitution", 0.2).toFloat(),
+                                isTrigger = it.optBoolean("isTrigger", false)
+                            )
+                        },
+                        tilemap2D = tmObj?.let {
+                            val cellsArr = it.optJSONArray("cells")
+                            val parsedCells = mutableListOf<Pair<Int, Int>>()
+                            if (cellsArr != null) {
+                                for (cIdx in 0 until cellsArr.length()) {
+                                    val pairArr = cellsArr.optJSONArray(cIdx)
+                                    if (pairArr != null && pairArr.length() >= 2) {
+                                        parsedCells.add(pairArr.optInt(0) to pairArr.optInt(1))
+                                    }
+                                }
+                            }
+                            Tilemap2DProps(
+                                originX = it.optDouble("originX", 0.0).toFloat(),
+                                originY = it.optDouble("originY", 0.0).toFloat(),
+                                tileSize = it.optDouble("tileSize", 48.0).toFloat(),
+                                collisionEnabled = it.optBoolean("collisionEnabled", true),
+                                colorHex = it.optLong("colorHex", 0xFF3E7B58L),
+                                cells = parsedCells
                             )
                         },
                         uiControl = uiObj?.let {

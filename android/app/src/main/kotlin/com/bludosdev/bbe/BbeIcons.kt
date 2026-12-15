@@ -636,6 +636,7 @@ object BbeIcons {
         NodeKind.Empty -> Icons.Rounded.Adjust
         NodeKind.Sprite2D -> Icons.Rounded.CropSquare
         NodeKind.Camera2D -> Icons.Rounded.CameraAlt
+        NodeKind.Tilemap2D -> Icons.Rounded.GridView
         NodeKind.UiPanel -> Icons.Rounded.Dashboard
         NodeKind.UiLabel -> Icons.Rounded.ShortText
         NodeKind.UiButton -> Icons.Rounded.TouchApp
