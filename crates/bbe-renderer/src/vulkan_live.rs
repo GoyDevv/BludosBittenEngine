@@ -70,20 +70,10 @@ impl Default for LiveSceneParams {
                     shape: PrimitiveShape::Plane,
                     position: [0.0, 0.0, 0.0],
                     rotation_deg: [0.0, 0.0, 0.0],
-                    scale: [28.0, 1.0, 28.0],
-                    base_color: [0.34, 0.36, 0.39],
+                    scale: [36.0, 1.0, 36.0],
+                    base_color: [0.16, 0.18, 0.21],
                     metallic: 0.0,
-                    roughness: 0.78,
-                },
-                LiveSceneObject {
-                    id: 3,
-                    shape: PrimitiveShape::Cube,
-                    position: [0.0, 0.5, 0.0],
-                    rotation_deg: [0.0, 0.0, 0.0],
-                    scale: [1.0, 1.0, 1.0],
-                    base_color: [0.75, 0.78, 0.82],
-                    metallic: 0.0,
-                    roughness: 0.45,
+                    roughness: 0.88,
                 },
             ],
             lights: Vec::new(),
@@ -1147,14 +1137,15 @@ impl RenderBackend for VulkanLiveRenderer {
         )?;
 
         let mut gizmo_index_count = 0u32;
-        if let Some(origin) = self.params.selected_origin() {
-            let cam_pos = self.params.camera_position();
-            let gizmo_scale = ((cam_pos - Vec3::from_array(origin)).length() * 0.16).clamp(0.4, 3.0);
-            let (verts, indices) = match self.params.gizmo_mode {
-                1 => build_rotate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
-                2 => build_scale_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
-                _ => build_translate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
-            };
+        if self.params.gizmo_mode < 3 {
+            if let Some(origin) = self.params.selected_origin() {
+                let cam_pos = self.params.camera_position();
+                let gizmo_scale = ((cam_pos - Vec3::from_array(origin)).length() * 0.22).clamp(0.55, 4.0);
+                let (verts, indices) = match self.params.gizmo_mode {
+                    1 => build_rotate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
+                    2 => build_scale_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
+                    _ => build_translate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
+                };
             if verts.len() <= GIZMO_MAX_VERTICES && indices.len() <= GIZMO_MAX_INDICES && !indices.is_empty() {
                 let gizmo_u = GizmoUniform {
                     view_proj: scene_u.view_proj,
@@ -1167,6 +1158,7 @@ impl RenderBackend for VulkanLiveRenderer {
                 write_buffer_data(&self.device, &self.gizmo_vbs[fi], &verts)?;
                 write_buffer_data(&self.device, &self.gizmo_ibs[fi], &indices)?;
                 gizmo_index_count = indices.len() as u32;
+            }
             }
         }
 
@@ -2535,7 +2527,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<SceneUniform>(), 528);
 
         let mut params = LiveSceneParams::default();
-        assert_eq!(params.objects.len(), 2);
+        assert_eq!(params.objects.len(), 1);
         let initial_target = params.camera_target();
         params.pan_camera(1.2, 0.5);
         assert_ne!(params.camera_target(), initial_target);

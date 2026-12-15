@@ -60,7 +60,11 @@ pub fn select_hdr_color_format(quirks: &DeviceQuirks) -> vk::Format {
 }
 
 pub fn pick_pre_transform(caps: &vk::SurfaceCapabilitiesKHR) -> vk::SurfaceTransformFlagsKHR {
-    caps.current_transform
+    if caps.supported_transforms.contains(vk::SurfaceTransformFlagsKHR::IDENTITY) {
+        vk::SurfaceTransformFlagsKHR::IDENTITY
+    } else {
+        caps.current_transform
+    }
 }
 
 pub struct VulkanTriangleRenderer {
