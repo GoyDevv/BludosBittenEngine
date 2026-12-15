@@ -618,16 +618,18 @@ fn nested_for(a: i32, b: i32) -> i32 {
 
     #[test]
     fn bb_hot_reload_and_formatter() {
-        let v1 = "fn tick()->i32{return 1}";
+        let v1 = "act tick(): int\n    give 1\nend\n";
         let formatted = format_source(v1).unwrap();
-        assert!(formatted.contains("fn tick() -> i32"));
+        assert!(formatted.contains("act tick(): int"));
+        assert!(formatted.contains("give 1"));
+        assert!(formatted.contains("end"));
         assert_eq!(format_source(&formatted).unwrap(), formatted);
 
         let m1 = compile_source(v1).unwrap();
         let mut vm = Vm::new(m1);
         assert_eq!(vm.call("tick", &[]).unwrap().as_i32_unchecked(), 1);
 
-        let v2 = "fn tick() -> i32 {\n    return 42\n}\n";
+        let v2 = "act tick()\n    give 42\nend\n";
         let m2 = compile_source(v2).unwrap();
         vm.hot_reload(m2);
         assert_eq!(vm.module_version(), 2);
@@ -635,33 +637,32 @@ fn nested_for(a: i32, b: i32) -> i32 {
     }
 
     #[test]
-    fn bb_bite_and_bite_mut_bindings() {
+    fn bb_bite_and_lock_bindings() {
         let src = r#"
-fn calc(start: i32) -> i32 {
-    bite step = 4
-    bite mut acc: i32 = start
-    let legacy_bonus = 2
-    var legacy_mut = 1
-    acc = acc + step + legacy_bonus + legacy_mut
-    legacy_mut = 3
-    return acc + legacy_mut
-}
+# BludosBitten variables: bite is mutable, lock is constant
+act calc(start: int)
+    lock step = 4
+    bite acc = start
+    acc += step
+    acc += 6
+    give acc
+end
 "#;
         let module = compile_source(src).unwrap();
         let mut vm = Vm::new(module);
         assert_eq!(vm.call("calc", &[Value::from_i32(10)]).unwrap().as_i32_unchecked(), 20);
 
         let bad = r#"
-fn immutable_err() -> i32 {
-    bite score = 10
-    score = 20
-    return score
-}
+act locked_err()
+    lock max_hp = 100
+    max_hp = 200
+    give max_hp
+end
 "#;
         let diags = compile_source(bad).unwrap_err();
         assert!(!diags.is_empty());
-        assert!(diags[0].message.contains("cannot assign to immutable binding"));
-        assert!(diags[0].help.as_deref().unwrap_or("").contains("bite mut"));
+        assert!(diags[0].message.contains("cannot change locked constant"));
+        assert!(diags[0].help.as_deref().unwrap_or("").contains("use `bite` instead of `lock`"));
     }
 
     #[test]
@@ -759,9 +760,9 @@ fn bad_repeat() -> i32 {
     }
 
     #[test]
-    fn bb_canonical_formatter_emits_bite_logic_and_repeat() {
+    fn bb_canonical_formatter_emits_v1_syntax() {
         let raw = r#"
-fn play(a: bool, b: bool, n: i32) -> i32 {
+fn on_play(a: bool, b: bool, n: i32) -> i32 {
     let base = 10
     var total = 0
     if (a && !b) || b {
@@ -773,15 +774,58 @@ fn play(a: bool, b: bool, n: i32) -> i32 {
 }
 "#;
         let formatted = format_source(raw).unwrap();
-        assert!(formatted.contains("    bite base = 10
+        assert!(formatted.contains("on play(a: bool, b: bool, n: int): int
 "));
-        assert!(formatted.contains("    bite mut total = 0
+        assert!(formatted.contains("    lock base = 10
+"));
+        assert!(formatted.contains("    bite total = 0
 "));
         assert!(formatted.contains("((a and not b) or b)"));
-        assert!(formatted.contains("        repeat n times {
+        assert!(formatted.contains("        repeat n times
 "));
+        assert!(formatted.contains("    give total
+"));
+        assert!(formatted.contains("end
+"));
+        assert!(!formatted.contains("fn "));
         assert!(!formatted.contains("let "));
         assert!(!formatted.contains("var "));
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn bb_v1_clean_syntax_on_act_elif_compound_and_inferred_return() {
+        let src = r#"
+# Clean BludosBitten v1.0 script (no braces, no mut, no mandatory types)
+act grade(score: int)
+    if score >= 90
+        give 3
+    elif score >= 60
+        give 2
+    else
+        give 1
+    end
+end
+
+on update(dt)
+    bite speed = 30.0
+    bite spin = 0.0
+    lock boost = 2.0
+    if boost is 2.0 and speed isnt 0.0
+        repeat 2 times
+            spin += speed * dt
+        end
+        spin *= boost
+    end
+    give spin
+end
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        assert_eq!(vm.call("grade", &[Value::from_i32(95)]).unwrap().as_i32_unchecked(), 3);
+        assert_eq!(vm.call("grade", &[Value::from_i32(72)]).unwrap().as_i32_unchecked(), 2);
+        assert_eq!(vm.call("grade", &[Value::from_i32(10)]).unwrap().as_i32_unchecked(), 1);
+        let spin = vm.call("on_update", &[Value::from_f64(0.5)]).unwrap().as_f64_unchecked();
+        assert!((spin - 60.0).abs() < 1e-6);
     }
 }

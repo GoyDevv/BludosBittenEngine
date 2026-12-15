@@ -433,9 +433,9 @@ fn main() -> i32 {
     #[test]
     fn void_script_uses_default_rotation_speed() {
         let script = r#"
-fn on_update(dt: f64) {
+on update(dt)
     bite unused = dt
-}
+end
 "#;
         let mut session = PlaytestSession::start(script, Vec::new()).unwrap();
         let tick = session.step(1.0).unwrap();
@@ -445,7 +445,7 @@ fn on_update(dt: f64) {
 
     #[test]
     fn rigid_body_falls_to_ground_and_pauses_cleanly() {
-        let script = "fn on_update(dt: f64) -> f64 { return 0.0 }\n";
+        let script = "on update(dt)\n    give 0.0\nend\n";
         let snaps = vec![TransformSnapshot {
             id: 7,
             position: [0.0, 4.0, 0.0],
@@ -499,13 +499,13 @@ fn on_update(dt: f64) {
 
     #[test]
     fn invalid_type_error_rejected_with_line_and_col() {
-        let bad_types = "fn main() -> i32 {\n    bite x = 10\n    x = 20\n    return x\n}\n";
+        let bad_types = "act main()\n    lock x = 10\n    x = 20\n    give x\nend\n";
         let err = match PlaytestSession::start(bad_types, Vec::new()) {
             Ok(_) => panic!("expected type error"),
             Err(err) => err,
         };
         assert!(err.starts_with("3:"), "expected error on line 3, got: {err}");
-        assert!(err.contains("cannot assign to immutable binding"));
+        assert!(err.contains("cannot change locked constant"));
     }
 
     #[test]

@@ -3,18 +3,25 @@ use crate::span::Span;
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TokenKind {
     Bite,
+    Lock,
     Mut,
     Let,
     Var,
+    Act,
+    On,
     Fn,
+    Shape,
     Struct,
+    End,
     If,
+    Elif,
     Else,
     While,
     For,
     In,
     Repeat,
     Times,
+    Give,
     Return,
     True,
     False,
@@ -31,6 +38,10 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
     Eq,
     EqEq,
     BangEq,
@@ -58,26 +69,36 @@ pub enum TokenKind {
 pub struct Token {
     pub kind: TokenKind,
     pub span: Span,
+    pub newline_before: bool,
 }
 
 pub fn lex(src: &str) -> Vec<Token> {
     let bytes = src.as_bytes();
     let mut tokens = Vec::new();
     let mut i = 0usize;
+    let mut saw_newline = false;
 
     while i < bytes.len() {
         let b = bytes[i];
+        if b == b'\n' {
+            saw_newline = true;
+            i += 1;
+            continue;
+        }
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            i += 2;
+        if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+            i += if b == b'#' { 1 } else { 2 };
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
+        let nl = saw_newline;
+        saw_newline = false;
+
         if b == b'"' {
             let start = i as u32;
             i += 1;
@@ -94,6 +115,7 @@ pub fn lex(src: &str) -> Vec<Token> {
             tokens.push(Token {
                 kind: TokenKind::Str,
                 span: Span::new(start, i as u32),
+                newline_before: nl,
             });
             continue;
         }
@@ -117,6 +139,7 @@ pub fn lex(src: &str) -> Vec<Token> {
                     TokenKind::Int
                 },
                 span: Span::new(start, i as u32),
+                newline_before: nl,
             });
             continue;
         }
@@ -128,30 +151,40 @@ pub fn lex(src: &str) -> Vec<Token> {
             let word = &src[start as usize..i];
             let kind = match word {
                 "bite" => TokenKind::Bite,
+                "lock" => TokenKind::Lock,
                 "mut" => TokenKind::Mut,
                 "let" => TokenKind::Let,
                 "var" => TokenKind::Var,
+                "act" => TokenKind::Act,
+                "on" => TokenKind::On,
                 "fn" => TokenKind::Fn,
+                "shape" => TokenKind::Shape,
                 "struct" => TokenKind::Struct,
+                "end" => TokenKind::End,
                 "if" => TokenKind::If,
+                "elif" => TokenKind::Elif,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
                 "for" => TokenKind::For,
                 "in" => TokenKind::In,
                 "repeat" => TokenKind::Repeat,
                 "times" => TokenKind::Times,
+                "give" => TokenKind::Give,
                 "return" => TokenKind::Return,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
-                "nil" => TokenKind::Nil,
+                "nil" | "none" => TokenKind::Nil,
                 "and" => TokenKind::And,
                 "or" => TokenKind::Or,
                 "not" => TokenKind::Not,
+                "is" => TokenKind::EqEq,
+                "isnt" => TokenKind::BangEq,
                 _ => TokenKind::Ident,
             };
             tokens.push(Token {
                 kind,
                 span: Span::new(start, i as u32),
+                newline_before: nl,
             });
             continue;
         }
@@ -165,6 +198,10 @@ pub fn lex(src: &str) -> Vec<Token> {
             (b'>', Some(b'=')) => (TokenKind::GtEq, 2),
             (b'&', Some(b'&')) => (TokenKind::And, 2),
             (b'|', Some(b'|')) => (TokenKind::Or, 2),
+            (b'+', Some(b'=')) => (TokenKind::PlusEq, 2),
+            (b'-', Some(b'=')) => (TokenKind::MinusEq, 2),
+            (b'*', Some(b'=')) => (TokenKind::StarEq, 2),
+            (b'/', Some(b'=')) => (TokenKind::SlashEq, 2),
             (b'-', Some(b'>')) => (TokenKind::Arrow, 2),
             (b'.', Some(b'.')) => (TokenKind::DotDot, 2),
             (b'!', _) => (TokenKind::Not, 1),
@@ -192,6 +229,7 @@ pub fn lex(src: &str) -> Vec<Token> {
         tokens.push(Token {
             kind,
             span: Span::new(start, i as u32),
+            newline_before: nl,
         });
     }
 
@@ -199,6 +237,7 @@ pub fn lex(src: &str) -> Vec<Token> {
     tokens.push(Token {
         kind: TokenKind::Eof,
         span: Span::new(eof, eof),
+        newline_before: true,
     });
     tokens
 }

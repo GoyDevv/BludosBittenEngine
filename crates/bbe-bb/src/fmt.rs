@@ -18,11 +18,11 @@ fn fmt_program(prog: &Program) -> String {
         match item {
             Item::Fn(f) => fmt_fn(&mut out, f),
             Item::Struct(s) => {
-                out.push_str(&format!("struct {} {{\n", s.name));
+                out.push_str(&format!("shape {}\n", s.name));
                 for field in &s.fields {
-                    out.push_str(&format!("    {}: {},\n", field.name, fmt_ty(&field.ty)));
+                    out.push_str(&format!("    {}: {}\n", field.name, fmt_ty(&field.ty)));
                 }
-                out.push_str("}\n");
+                out.push_str("end\n");
             }
         }
     }
@@ -30,22 +30,30 @@ fn fmt_program(prog: &Program) -> String {
 }
 
 fn fmt_fn(out: &mut String, f: &FnDecl) {
-    out.push_str(&format!("fn {}(", f.name));
+    if let Some(event) = f.name.strip_prefix("on_") {
+        out.push_str(&format!("on {}(", event));
+    } else {
+        out.push_str(&format!("act {}(", f.name));
+    }
     for (i, p) in f.params.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str(&format!("{}: {}", p.name, fmt_ty(&p.ty)));
+        if p.ty == TypeAnn::F64 {
+            out.push_str(&p.name);
+        } else {
+            out.push_str(&format!("{}: {}", p.name, fmt_ty(&p.ty)));
+        }
     }
     out.push(')');
-    if f.ret != TypeAnn::Void {
-        out.push_str(&format!(" -> {}", fmt_ty(&f.ret)));
+    if !matches!(f.ret, TypeAnn::Void | TypeAnn::Inferred) {
+        out.push_str(&format!(": {}", fmt_ty(&f.ret)));
     }
-    out.push_str(" {\n");
+    out.push('\n');
     for s in &f.body {
         fmt_stmt(out, s, 1);
     }
-    out.push_str("}\n");
+    out.push_str("end\n");
 }
 
 fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
@@ -57,7 +65,7 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             ty,
             init,
         } => {
-            let kw = if *mutable { "bite mut" } else { "bite" };
+            let kw = if *mutable { "bite" } else { "lock" };
             let ty_str = ty
                 .as_ref()
                 .map(|t| format!(": {}", fmt_ty(t)))
@@ -72,24 +80,19 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             then_block,
             else_block,
         } => {
-            out.push_str(&format!("{}if {} {{\n", pad, fmt_expr(cond)));
+            out.push_str(&format!("{}if {}\n", pad, fmt_expr(cond)));
             for st in then_block {
                 fmt_stmt(out, st, indent + 1);
             }
-            if let Some(eb) = else_block {
-                out.push_str(&format!("{}}} else {{\n", pad));
-                for st in eb {
-                    fmt_stmt(out, st, indent + 1);
-                }
-            }
-            out.push_str(&format!("{}}}\n", pad));
+            fmt_else_chain(out, else_block.as_deref(), indent);
+            out.push_str(&format!("{}end\n", pad));
         }
         StmtKind::While { cond, body } => {
-            out.push_str(&format!("{}while {} {{\n", pad, fmt_expr(cond)));
+            out.push_str(&format!("{}while {}\n", pad, fmt_expr(cond)));
             for st in body {
                 fmt_stmt(out, st, indent + 1);
             }
-            out.push_str(&format!("{}}}\n", pad));
+            out.push_str(&format!("{}end\n", pad));
         }
         StmtKind::ForRange {
             var,
@@ -98,7 +101,7 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             body,
         } => {
             out.push_str(&format!(
-                "{}for {} in {}..{} {{\n",
+                "{}for {} in {}..{}\n",
                 pad,
                 var,
                 fmt_expr(start),
@@ -107,25 +110,51 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             for st in body {
                 fmt_stmt(out, st, indent + 1);
             }
-            out.push_str(&format!("{}}}\n", pad));
+            out.push_str(&format!("{}end\n", pad));
         }
         StmtKind::Repeat { count, body } => {
-            out.push_str(&format!("{}repeat {} times {{\n", pad, fmt_expr(count)));
+            out.push_str(&format!("{}repeat {} times\n", pad, fmt_expr(count)));
             for st in body {
                 fmt_stmt(out, st, indent + 1);
             }
-            out.push_str(&format!("{}}}\n", pad));
+            out.push_str(&format!("{}end\n", pad));
         }
         StmtKind::Return(opt) => {
             if let Some(e) = opt {
-                out.push_str(&format!("{}return {}\n", pad, fmt_expr(e)));
+                out.push_str(&format!("{}give {}\n", pad, fmt_expr(e)));
             } else {
-                out.push_str(&format!("{}return\n", pad));
+                out.push_str(&format!("{}give\n", pad));
             }
         }
         StmtKind::Expr(e) => {
             out.push_str(&format!("{}{}\n", pad, fmt_expr(e)));
         }
+    }
+}
+
+fn fmt_else_chain(out: &mut String, else_block: Option<&[Stmt]>, indent: usize) {
+    let Some(eb) = else_block else {
+        return;
+    };
+    let pad = "    ".repeat(indent);
+    if eb.len() == 1 {
+        if let StmtKind::If {
+            cond,
+            then_block,
+            else_block: nested_else,
+        } = &eb[0].kind
+        {
+            out.push_str(&format!("{}elif {}\n", pad, fmt_expr(cond)));
+            for st in then_block {
+                fmt_stmt(out, st, indent + 1);
+            }
+            fmt_else_chain(out, nested_else.as_deref(), indent);
+            return;
+        }
+    }
+    out.push_str(&format!("{}else\n", pad));
+    for st in eb {
+        fmt_stmt(out, st, indent + 1);
     }
 }
 
@@ -135,7 +164,7 @@ fn fmt_expr(e: &Expr) -> String {
         ExprKind::Float(v) => format!("{:?}", v),
         ExprKind::Bool(b) => b.to_string(),
         ExprKind::Str(s) => format!("\"{}\"", s),
-        ExprKind::Nil => "nil".to_string(),
+        ExprKind::Nil => "none".to_string(),
         ExprKind::Ident(n) => n.clone(),
         ExprKind::Unary { op, expr } => match op {
             UnaryOp::Neg => format!("-{}", fmt_expr(expr)),
@@ -170,20 +199,20 @@ fn fmt_expr(e: &Expr) -> String {
             format!("[{}]", strs.join(", "))
         }
         ExprKind::Vec3Lit { x, y, z } => {
-            format!("Vec3({}, {}, {})", fmt_expr(x), fmt_expr(y), fmt_expr(z))
+            format!("vec3({}, {}, {})", fmt_expr(x), fmt_expr(y), fmt_expr(z))
         }
     }
 }
 
 fn fmt_ty(t: &TypeAnn) -> String {
     match t {
-        TypeAnn::I32 => "i32".into(),
-        TypeAnn::F64 => "f64".into(),
+        TypeAnn::I32 => "int".into(),
+        TypeAnn::F64 => "num".into(),
         TypeAnn::Bool => "bool".into(),
-        TypeAnn::Str => "str".into(),
-        TypeAnn::Vec3 => "Vec3".into(),
-        TypeAnn::Void => "void".into(),
-        TypeAnn::List(inner) => format!("List<{}>", fmt_ty(inner)),
+        TypeAnn::Str => "text".into(),
+        TypeAnn::Vec3 => "vec3".into(),
+        TypeAnn::Void | TypeAnn::Inferred => "none".into(),
+        TypeAnn::List(inner) => format!("list<{}>", fmt_ty(inner)),
         TypeAnn::Named(n) => n.clone(),
     }
 }
