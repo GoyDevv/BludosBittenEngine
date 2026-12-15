@@ -43,7 +43,7 @@ fn ensure_host() -> &'static Mutex<RenderThreadHost> {
 
 fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
     #[cfg(target_os = "android")]
-    let mut renderer: Option<bbe_renderer::vulkan::VulkanTriangleRenderer> = None;
+    let mut renderer: Option<Box<dyn bbe_renderer::RenderBackend>> = None;
     #[cfg(target_os = "android")]
     let mut active_window: *mut ndk_sys::ANativeWindow = std::ptr::null_mut();
 
@@ -68,14 +68,28 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                                 "vs_main",
                                 "fs_main",
                             ) {
-                                renderer = unsafe {
+                                let win_ptr = active_window as *mut std::ffi::c_void;
+                                let vk_res = unsafe {
                                     bbe_renderer::vulkan::VulkanTriangleRenderer::new_android(
-                                        active_window as *mut std::ffi::c_void,
+                                        win_ptr,
                                         width,
                                         height,
                                         &shader.spirv,
                                     )
-                                    .ok()
+                                };
+                                renderer = match vk_res {
+                                    Ok(vk_r) => Some(Box::new(vk_r)),
+                                    Err(_) => unsafe {
+                                        bbe_renderer::gles::GlesFallbackRenderer::new_android(
+                                            win_ptr,
+                                            width,
+                                            height,
+                                            &shader.glsl_vs,
+                                            &shader.glsl_fs,
+                                        )
+                                        .ok()
+                                        .map(|gl_r| Box::new(gl_r) as Box<dyn bbe_renderer::RenderBackend>)
+                                    },
                                 };
                             }
                         }
@@ -88,7 +102,7 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                 RenderCmd::Resize { width, height } => {
                     #[cfg(target_os = "android")]
                     if let Some(r) = renderer.as_mut() {
-                        let _ = bbe_renderer::RenderBackend::resize(r, width, height);
+                        let _ = r.resize(width, height);
                     }
                     #[cfg(not(target_os = "android"))]
                     {
@@ -110,7 +124,7 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
 
         #[cfg(target_os = "android")]
         if let Some(r) = renderer.as_mut() {
-            let _ = bbe_renderer::RenderBackend::render_frame(r);
+            let _ = r.render_frame();
             continue;
         }
 

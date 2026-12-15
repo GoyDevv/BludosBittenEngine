@@ -1,10 +1,15 @@
 #![deny(warnings)]
 
 pub mod gles;
+pub mod mesh;
+pub mod pbr;
+pub mod pbr_shader;
 pub mod quirks;
 pub mod shader;
 pub mod vulkan;
 
+pub use mesh::{AttributeVertex, PositionVertex, SplitMesh};
+pub use pbr::VulkanPbrOffscreenRenderer;
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use shader::{CompiledShader, compile_wgsl};
 
