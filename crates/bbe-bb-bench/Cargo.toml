@@ -11,3 +11,7 @@ bbe-ecs = { workspace = true }
 bbe-bb = { workspace = true }
 criterion = { workspace = true }
 mlua = { workspace = true }
+
+[[bench]]
+name = "bb_vs_lua"
+harness = false
