@@ -95,6 +95,9 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("set_time".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("log".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("play_sound".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("input_x".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("input_y".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_pressed".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
 
     for item in &program.items {
         match item {

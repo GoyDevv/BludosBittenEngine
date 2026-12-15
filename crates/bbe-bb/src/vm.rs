@@ -106,6 +106,9 @@ pub struct Vm {
     pub heap: Heap,
     host_positions: HashMap<u64, [f32; 3]>,
     host_commands: Vec<HostCommand>,
+    host_input_x: f32,
+    host_input_y: f32,
+    host_pressed_mask: u64,
 }
 
 impl Vm {
@@ -118,6 +121,9 @@ impl Vm {
             heap: Heap::new(),
             host_positions: HashMap::new(),
             host_commands: Vec::new(),
+            host_input_x: 0.0,
+            host_input_y: 0.0,
+            host_pressed_mask: 0,
         }
     }
 
@@ -136,6 +142,12 @@ impl Vm {
 
     pub fn set_host_position(&mut self, id: u64, pos: [f32; 3]) {
         self.host_positions.insert(id, pos);
+    }
+
+    pub fn set_host_input(&mut self, input_x: f32, input_y: f32, pressed_mask: u64) {
+        self.host_input_x = input_x.clamp(-1.0, 1.0);
+        self.host_input_y = input_y.clamp(-1.0, 1.0);
+        self.host_pressed_mask = pressed_mask;
     }
 
     pub fn clear_host_positions(&mut self) {
@@ -622,6 +634,17 @@ impl Vm {
                         x if x == HostFn::PlaySound as u8 => {
                             self.host_commands.push(HostCommand::PlaySound { id: id_u64 });
                             *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::InputX as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_input_x));
+                        }
+                        x if x == HostFn::InputY as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_input_y));
+                        }
+                        x if x == HostFn::IsPressed as u8 => {
+                            let bit = id_u64.min(63);
+                            let pressed = ((self.host_pressed_mask >> bit) & 1) != 0;
+                            *regs.add(base + a) = Value::from_f64(if pressed { 1.0 } else { 0.0 });
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }

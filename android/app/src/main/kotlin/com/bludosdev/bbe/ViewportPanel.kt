@@ -51,6 +51,14 @@ fun ViewportPanel(
             .fillMaxSize()
             .background(BbeColors.CanvasBg)
     ) {
+        if (!state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D) {
+            Editor2DCanvas(state = state, modifier = Modifier.fillMaxSize())
+            return@Box
+        }
+        if (!state.isPlaying && state.workspaceMode == WorkspaceMode.ModeUI) {
+            EditorUiCanvas(state = state, modifier = Modifier.fillMaxSize())
+            return@Box
+        }
         AndroidExternalSurface(
             modifier = Modifier
                 .fillMaxSize()
@@ -274,6 +282,13 @@ fun ViewportPanel(
                     color = MaterialTheme.colorScheme.onSurface
                 )
             }
+        }
+
+        if (state.isPlaying) {
+            PlaytestUiHudOverlay(
+                state = state,
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }

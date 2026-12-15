@@ -64,7 +64,7 @@ private fun nativeKindForNode(kind: NodeKind): Int? = when (kind) {
     NodeKind.SpotLight -> 4
     NodeKind.Cylinder -> 5
     NodeKind.Capsule -> 6
-    NodeKind.Environment, NodeKind.SunLight, NodeKind.Camera, NodeKind.AudioSource, NodeKind.TriggerZone, NodeKind.Empty -> null
+    else -> null
 }
 
 private fun upsertNodeToNative(node: SceneNode, nativeKind: Int) {
@@ -715,8 +715,9 @@ private fun EditorTopHeaderBar(
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
                 Row(modifier = Modifier.padding(1.dp)) {
-                    ModePill("2D", state.is2DMode) { state.is2DMode = true }
-                    ModePill("3D", !state.is2DMode) { state.is2DMode = false }
+                    ModePill("3D", state.workspaceMode == WorkspaceMode.Mode3D) { state.workspaceMode = WorkspaceMode.Mode3D }
+                    ModePill("2D", state.workspaceMode == WorkspaceMode.Mode2D) { state.workspaceMode = WorkspaceMode.Mode2D }
+                    ModePill("UI", state.workspaceMode == WorkspaceMode.ModeUI) { state.workspaceMode = WorkspaceMode.ModeUI }
                 }
             }
 

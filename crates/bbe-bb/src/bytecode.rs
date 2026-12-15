@@ -71,6 +71,9 @@ pub enum HostFn {
     SetTime = 8,
     LogValue = 9,
     PlaySound = 10,
+    InputX = 11,
+    InputY = 12,
+    IsPressed = 13,
 }
 
 #[inline]

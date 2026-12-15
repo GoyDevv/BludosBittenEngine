@@ -46,6 +46,7 @@ private val BbQuickSnippets = listOf(
     "act" to "\nact helper(x) {\n    give x\n}\n",
     "move" to "\n    move(0, 0.0, 0.0, 1.0 * dt)",
     "rotate" to "\n    rotate(0, 0.0, 45.0 * dt, 0.0)",
+    "input" to "\n    move(0, input_x() * 5.0 * dt, 0.0, input_y() * 5.0 * dt)",
     "bite" to "\n    bite speed = 10.0",
     "lock" to "\n    lock MAX = 100",
     "if" to "\n    if speed > 0.0 {\n        speed += 1.0\n    }",

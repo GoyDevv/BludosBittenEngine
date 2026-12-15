@@ -270,6 +270,7 @@ import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Timeline
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Tonality
+import androidx.compose.material.icons.rounded.ShortText
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material.icons.rounded.Transform
 import androidx.compose.material.icons.rounded.Tune
@@ -633,5 +634,12 @@ object BbeIcons {
         NodeKind.AudioSource -> Icons.Rounded.SpatialAudio
         NodeKind.TriggerZone -> Icons.Rounded.ModeStandby
         NodeKind.Empty -> Icons.Rounded.Adjust
+        NodeKind.Sprite2D -> Icons.Rounded.CropSquare
+        NodeKind.Camera2D -> Icons.Rounded.CameraAlt
+        NodeKind.UiPanel -> Icons.Rounded.Dashboard
+        NodeKind.UiLabel -> Icons.Rounded.ShortText
+        NodeKind.UiButton -> Icons.Rounded.TouchApp
+        NodeKind.UiProgressBar -> Icons.Rounded.LinearScale
+        NodeKind.UiJoystick -> Icons.Rounded.SportsEsports
     }
 }

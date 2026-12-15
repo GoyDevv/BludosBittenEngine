@@ -632,4 +632,11 @@ private fun nodeAccentColor(kind: NodeKind): Color = when (kind) {
     NodeKind.AudioSource -> Color(0xFFF06292)
     NodeKind.TriggerZone -> Color(0xFFAED581)
     NodeKind.Empty -> Color(0xFF90A4AE)
+    NodeKind.Sprite2D -> Color(0xFF4FC3F7)
+    NodeKind.Camera2D -> Color(0xFF9575CD)
+    NodeKind.UiPanel -> Color(0xFF66BB6A)
+    NodeKind.UiLabel -> Color(0xFF81C784)
+    NodeKind.UiButton -> Color(0xFF4CAF50)
+    NodeKind.UiProgressBar -> Color(0xFF26A69A)
+    NodeKind.UiJoystick -> Color(0xFF29B6F6)
 }

@@ -704,7 +704,8 @@ impl<'a> FnCompiler<'a> {
                         self.code.push(encode_abc(Op::BuiltinCos, dst, a, 0));
                     }
                     "move" | "set_pos" | "rotate" | "set_rot" | "set_scale"
-                    | "get_pos_x" | "get_pos_y" | "get_pos_z" | "set_time" | "log" | "play_sound" => {
+                    | "get_pos_x" | "get_pos_y" | "get_pos_z" | "set_time" | "log" | "play_sound"
+                    | "input_x" | "input_y" | "is_pressed" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -717,6 +718,9 @@ impl<'a> FnCompiler<'a> {
                             "set_time" => HostFn::SetTime,
                             "log" => HostFn::LogValue,
                             "play_sound" => HostFn::PlaySound,
+                            "input_x" => HostFn::InputX,
+                            "input_y" => HostFn::InputY,
+                            "is_pressed" => HostFn::IsPressed,
                             _ => unreachable!(),
                         };
                         let base = self.next_reg;

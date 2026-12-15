@@ -470,6 +470,39 @@ object ProjectStorage {
                         put("oneShot", t.oneShot)
                     })
                 }
+                node.node2d?.let { n2 ->
+                    put("node2d", JSONObject().apply {
+                        put("posX", n2.posX.toDouble())
+                        put("posY", n2.posY.toDouble())
+                        put("rotDeg", n2.rotDeg.toDouble())
+                        put("width", n2.width.toDouble())
+                        put("height", n2.height.toDouble())
+                        put("colorR", n2.colorR.toDouble())
+                        put("colorG", n2.colorG.toDouble())
+                        put("colorB", n2.colorB.toDouble())
+                        put("opacity", n2.opacity.toDouble())
+                        put("shape", n2.shape.name)
+                        put("zoom", n2.zoom.toDouble())
+                    })
+                }
+                node.uiControl?.let { u ->
+                    put("uiControl", JSONObject().apply {
+                        put("anchor", u.anchor.name)
+                        put("offsetX", u.offsetX.toDouble())
+                        put("offsetY", u.offsetY.toDouble())
+                        put("width", u.width.toDouble())
+                        put("height", u.height.toDouble())
+                        put("text", u.text)
+                        put("fontSizeSp", u.fontSizeSp.toDouble())
+                        put("colorR", u.colorR.toDouble())
+                        put("colorG", u.colorG.toDouble())
+                        put("colorB", u.colorB.toDouble())
+                        put("opacity", u.opacity.toDouble())
+                        put("cornerRadius", u.cornerRadius.toDouble())
+                        put("progress", u.progress.toDouble())
+                        put("actionId", u.actionId)
+                    })
+                }
             }
             nodesArr.put(nObj)
         }
@@ -528,6 +561,8 @@ object ProjectStorage {
                 val cObj = nObj.optJSONObject("camera")
                 val aObj = nObj.optJSONObject("audioSource")
                 val tObj = nObj.optJSONObject("triggerZone")
+                val n2Obj = nObj.optJSONObject("node2d")
+                val uiObj = nObj.optJSONObject("uiControl")
                 nodes.add(
                     SceneNode(
                         id = nObj.optInt("id", i + 1),
@@ -637,6 +672,39 @@ object ProjectStorage {
                                 sizeZ = it.optDouble("sizeZ", 2.0).toFloat(),
                                 triggerTag = it.optString("triggerTag", "Player"),
                                 oneShot = it.optBoolean("oneShot", false)
+                            )
+                        },
+                        node2d = n2Obj?.let {
+                            Node2DProps(
+                                posX = it.optDouble("posX", 0.0).toFloat(),
+                                posY = it.optDouble("posY", 0.0).toFloat(),
+                                rotDeg = it.optDouble("rotDeg", 0.0).toFloat(),
+                                width = it.optDouble("width", 96.0).toFloat(),
+                                height = it.optDouble("height", 96.0).toFloat(),
+                                colorR = it.optDouble("colorR", 0.35).toFloat(),
+                                colorG = it.optDouble("colorG", 0.68).toFloat(),
+                                colorB = it.optDouble("colorB", 0.98).toFloat(),
+                                opacity = it.optDouble("opacity", 1.0).toFloat(),
+                                shape = runCatching { Shape2DStyle.valueOf(it.optString("shape", "Rect")) }.getOrDefault(Shape2DStyle.Rect),
+                                zoom = it.optDouble("zoom", 1.0).toFloat()
+                            )
+                        },
+                        uiControl = uiObj?.let {
+                            UiControlProps(
+                                anchor = runCatching { UiAnchorPreset.valueOf(it.optString("anchor", "TopLeft")) }.getOrDefault(UiAnchorPreset.TopLeft),
+                                offsetX = it.optDouble("offsetX", 16.0).toFloat(),
+                                offsetY = it.optDouble("offsetY", 16.0).toFloat(),
+                                width = it.optDouble("width", 120.0).toFloat(),
+                                height = it.optDouble("height", 40.0).toFloat(),
+                                text = it.optString("text", "Label"),
+                                fontSizeSp = it.optDouble("fontSizeSp", 14.0).toFloat(),
+                                colorR = it.optDouble("colorR", 0.28).toFloat(),
+                                colorG = it.optDouble("colorG", 0.45).toFloat(),
+                                colorB = it.optDouble("colorB", 0.92).toFloat(),
+                                opacity = it.optDouble("opacity", 0.88).toFloat(),
+                                cornerRadius = it.optDouble("cornerRadius", 8.0).toFloat(),
+                                progress = it.optDouble("progress", 0.75).toFloat(),
+                                actionId = it.optInt("actionId", 1)
                             )
                         }
                     )

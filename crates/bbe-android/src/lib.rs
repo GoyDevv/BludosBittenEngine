@@ -137,6 +137,9 @@ struct SharedEditorScene {
     pending_audio_cues: Vec<AudioCueEvent>,
     pending_console_logs: Vec<String>,
     saved_time_of_day: Option<f32>,
+    input_x: f32,
+    input_y: f32,
+    input_pressed_mask: u64,
 }
 
 impl Default for SharedEditorScene {
@@ -154,6 +157,9 @@ impl Default for SharedEditorScene {
             pending_audio_cues: Vec::new(),
             pending_console_logs: Vec::new(),
             saved_time_of_day: None,
+            input_x: 0.0,
+            input_y: 0.0,
+            input_pressed_mask: 0,
         }
     }
 }
@@ -627,6 +633,9 @@ impl SharedEditorScene {
                 self.params.time_of_day_hours = t;
             }
             self.pending_audio_cues.clear();
+            self.input_x = 0.0;
+            self.input_y = 0.0;
+            self.input_pressed_mask = 0;
             "OK: Stopped".to_string()
         }
     }
@@ -637,10 +646,14 @@ impl SharedEditorScene {
     }
 
     fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
+        let input_x = self.input_x;
+        let input_y = self.input_y;
+        let input_pressed_mask = self.input_pressed_mask;
         let session = self.playtest.as_mut()?;
         if session.is_paused() {
             return None;
         }
+        session.set_input(input_x, input_y, input_pressed_mask);
         match session.step(dt) {
             Ok(tick) => {
                 for update in &tick.body_updates {
@@ -1823,6 +1836,21 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestAudio
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestInput<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    move_x: jfloat,
+    move_y: jfloat,
+    pressed_mask: jlong,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.input_x = if move_x.is_finite() { move_x.clamp(-1.0, 1.0) } else { 0.0 };
+        scene.input_y = if move_y.is_finite() { move_y.clamp(-1.0, 1.0) } else { 0.0 };
+        scene.input_pressed_mask = pressed_mask as u64;
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestLogs<'local>(
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -2113,5 +2141,31 @@ on trigger(other) {
 
         assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
         assert!(scene.render_params().active_camera_override.is_none());
+    }
+
+    #[test]
+    fn playtest_ui_input_drives_bb_script() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(1, 0, [0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], 0.0, 0.5, 1.0, 10.0, true);
+        let script = r#"
+on repeat(dt) {
+    move(1, input_x() * 4.0 * dt, 0.0, input_y() * 4.0 * dt)
+    if is_pressed(1) > 0.0 {
+        play_sound(2)
+    }
+}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+        scene.input_x = 0.5;
+        scene.input_y = -1.0;
+        scene.input_pressed_mask = 1u64 << 1;
+
+        let after = scene.step_playtest_frame_for_test(0.5).unwrap();
+        let node = after.objects.iter().find(|o| o.id == 1).unwrap();
+        assert!((node.position[0] - 1.0).abs() < 1e-4);
+        assert!((node.position[2] + 2.0).abs() < 1e-4);
+        let cues = scene.drain_audio_cues();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].sound_id, 2);
     }
 }

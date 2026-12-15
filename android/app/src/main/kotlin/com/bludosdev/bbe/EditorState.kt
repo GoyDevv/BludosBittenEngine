@@ -24,11 +24,52 @@ enum class NodeKind(val displayLabel: String, val category: String) {
     AudioSource("AudioSource", "Audio"),
     TriggerZone("TriggerZone", "Physics"),
     Environment("Environment", "World"),
-    Empty("Node3D", "Utility")
+    Empty("Node3D", "Utility"),
+    Sprite2D("Sprite2D", "2D"),
+    Camera2D("Camera2D", "2D"),
+    UiPanel("Panel", "UI"),
+    UiLabel("Label", "UI"),
+    UiButton("Button", "UI"),
+    UiProgressBar("ProgressBar", "UI"),
+    UiJoystick("Joystick", "UI")
+}
+
+enum class WorkspaceMode(val label: String) {
+    Mode3D("3D"),
+    Mode2D("2D"),
+    ModeUI("UI")
+}
+
+enum class Shape2DStyle(val label: String) {
+    Rect("Rect"),
+    Circle("Circle"),
+    Diamond("Diamond")
+}
+
+enum class UiAnchorPreset(val label: String, val normX: Float, val normY: Float) {
+    TopLeft("Top-Left", 0f, 0f),
+    TopCenter("Top-Center", 0.5f, 0f),
+    TopRight("Top-Right", 1f, 0f),
+    CenterLeft("Center-Left", 0f, 0.5f),
+    Center("Center", 0.5f, 0.5f),
+    CenterRight("Center-Right", 1f, 0.5f),
+    BottomLeft("Bottom-Left", 0f, 1f),
+    BottomCenter("Bottom-Center", 0.5f, 1f),
+    BottomRight("Bottom-Right", 1f, 1f)
 }
 
 fun NodeKind.isMeshKind(): Boolean = when (this) {
     NodeKind.Cube, NodeKind.Sphere, NodeKind.Cylinder, NodeKind.Capsule, NodeKind.Plane, NodeKind.Empty -> true
+    else -> false
+}
+
+fun NodeKind.is2DKind(): Boolean = when (this) {
+    NodeKind.Sprite2D, NodeKind.Camera2D -> true
+    else -> false
+}
+
+fun NodeKind.isUiKind(): Boolean = when (this) {
+    NodeKind.UiPanel, NodeKind.UiLabel, NodeKind.UiButton, NodeKind.UiProgressBar, NodeKind.UiJoystick -> true
     else -> false
 }
 
@@ -242,6 +283,37 @@ data class TriggerZoneProps(
     val oneShot: Boolean = false
 )
 
+data class Node2DProps(
+    val posX: Float = 0.0f,
+    val posY: Float = 0.0f,
+    val rotDeg: Float = 0.0f,
+    val width: Float = 96.0f,
+    val height: Float = 96.0f,
+    val colorR: Float = 0.35f,
+    val colorG: Float = 0.68f,
+    val colorB: Float = 0.98f,
+    val opacity: Float = 1.0f,
+    val shape: Shape2DStyle = Shape2DStyle.Rect,
+    val zoom: Float = 1.0f
+)
+
+data class UiControlProps(
+    val anchor: UiAnchorPreset = UiAnchorPreset.TopLeft,
+    val offsetX: Float = 16.0f,
+    val offsetY: Float = 16.0f,
+    val width: Float = 120.0f,
+    val height: Float = 40.0f,
+    val text: String = "Label",
+    val fontSizeSp: Float = 14.0f,
+    val colorR: Float = 0.28f,
+    val colorG: Float = 0.45f,
+    val colorB: Float = 0.92f,
+    val opacity: Float = 0.88f,
+    val cornerRadius: Float = 8.0f,
+    val progress: Float = 0.75f,
+    val actionId: Int = 1
+)
+
 data class SceneNode(
     val id: Int,
     val parentId: Int? = null,
@@ -261,7 +333,9 @@ data class SceneNode(
     val mesh: MeshProps? = null,
     val camera: CameraProps? = null,
     val audioSource: AudioSourceProps? = null,
-    val triggerZone: TriggerZoneProps? = null
+    val triggerZone: TriggerZoneProps? = null,
+    val node2d: Node2DProps? = null,
+    val uiControl: UiControlProps? = null
 )
 
 data class EditorUndoSnapshot(
@@ -321,7 +395,8 @@ class EditorStateHolder {
     var showGrid by mutableStateOf(true)
     var viewportProjection by mutableStateOf("Persp")
     var viewportShading by mutableStateOf("Shaded")
-    var is2DMode by mutableStateOf(false)
+    var workspaceMode by mutableStateOf(WorkspaceMode.Mode3D)
+    val is2DMode: Boolean get() = workspaceMode == WorkspaceMode.Mode2D
     var rightPanelTab by mutableStateOf(RightPanelTab.Environment)
     var hierarchyFilter by mutableStateOf("")
     var worldEnvironment by mutableStateOf(EnvironmentProps())
@@ -652,9 +727,121 @@ class EditorStateHolder {
                 kind = kind,
                 mesh = MeshProps(posX = 0f, posY = 0f, posZ = 0f)
             )
+            NodeKind.Sprite2D -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                node2d = Node2DProps(posX = count * 36f, posY = 0f)
+            )
+            NodeKind.Camera2D -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                node2d = Node2DProps(posX = 0f, posY = 0f, width = 160f, height = 90f, zoom = 1.0f)
+            )
+            NodeKind.UiPanel -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                uiControl = UiControlProps(
+                    anchor = UiAnchorPreset.TopLeft,
+                    offsetX = 16f,
+                    offsetY = 16f,
+                    width = 160f,
+                    height = 72f,
+                    colorR = 0.12f,
+                    colorG = 0.15f,
+                    colorB = 0.22f,
+                    opacity = 0.82f
+                )
+            )
+            NodeKind.UiLabel -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                uiControl = UiControlProps(
+                    anchor = UiAnchorPreset.TopLeft,
+                    offsetX = 20f,
+                    offsetY = 18f,
+                    width = 140f,
+                    height = 30f,
+                    text = "Score: 0",
+                    fontSizeSp = 15f,
+                    colorR = 0.95f,
+                    colorG = 0.97f,
+                    colorB = 1.0f,
+                    opacity = 1.0f
+                )
+            )
+            NodeKind.UiButton -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                uiControl = UiControlProps(
+                    anchor = UiAnchorPreset.BottomRight,
+                    offsetX = -20f,
+                    offsetY = -20f,
+                    width = 96f,
+                    height = 42f,
+                    text = "Jump",
+                    fontSizeSp = 14f,
+                    colorR = 0.35f,
+                    colorG = 0.48f,
+                    colorB = 0.96f,
+                    opacity = 0.85f,
+                    cornerRadius = 10f,
+                    actionId = (count + 1).coerceIn(1, 32)
+                )
+            )
+            NodeKind.UiProgressBar -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                uiControl = UiControlProps(
+                    anchor = UiAnchorPreset.TopCenter,
+                    offsetX = 0f,
+                    offsetY = 16f,
+                    width = 160f,
+                    height = 18f,
+                    colorR = 0.25f,
+                    colorG = 0.84f,
+                    colorB = 0.48f,
+                    opacity = 0.92f,
+                    cornerRadius = 9f,
+                    progress = 0.8f
+                )
+            )
+            NodeKind.UiJoystick -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                uiControl = UiControlProps(
+                    anchor = UiAnchorPreset.BottomLeft,
+                    offsetX = 24f,
+                    offsetY = -24f,
+                    width = 92f,
+                    height = 92f,
+                    colorR = 0.65f,
+                    colorG = 0.74f,
+                    colorB = 0.95f,
+                    opacity = 0.62f
+                )
+            )
         }
         nodes.add(newNode)
         selectedNodeId = id
+        if (kind.isUiKind()) {
+            workspaceMode = WorkspaceMode.ModeUI
+        } else if (kind.is2DKind()) {
+            workspaceMode = WorkspaceMode.Mode2D
+        }
         rightPanelTab = if (kind == NodeKind.Environment) RightPanelTab.Environment else RightPanelTab.Inspector
         markDirty()
         log("Added ${newNode.name}")
@@ -868,6 +1055,24 @@ class EditorStateHolder {
         if (idx >= 0) {
             val cur = nodes[idx]
             nodes[idx] = cur.copy(triggerZone = transform(cur.triggerZone ?: TriggerZoneProps()))
+            markDirty()
+        }
+    }
+
+    fun updateSelectedNode2D(transform: (Node2DProps) -> Node2DProps) {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind.is2DKind() }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(node2d = transform(cur.node2d ?: Node2DProps()))
+            markDirty()
+        }
+    }
+
+    fun updateSelectedUiControl(transform: (UiControlProps) -> UiControlProps) {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind.isUiKind() }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(uiControl = transform(cur.uiControl ?: UiControlProps()))
             markDirty()
         }
     }

@@ -95,6 +95,7 @@ object BbeNativeBridge {
     )
     external fun drainPlaytestAudioCues(): FloatArray
     external fun drainPlaytestLogs(): String
+    external fun setPlaytestInput(moveX: Float, moveY: Float, pressedMask: Long)
     external fun focusCameraOn(x: Float, y: Float, z: Float, distance: Float)
     external fun setGizmoMode(mode: Int)
     external fun setSelectedNode(nodeId: Long)

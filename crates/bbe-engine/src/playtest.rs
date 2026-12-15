@@ -213,6 +213,10 @@ impl PlaytestSession {
         self.triggers = triggers;
     }
 
+    pub fn set_input(&mut self, input_x: f32, input_y: f32, pressed_mask: u64) {
+        self.vm.set_host_input(input_x, input_y, pressed_mask);
+    }
+
     pub fn state(&self) -> PlaytestState {
         self.state
     }

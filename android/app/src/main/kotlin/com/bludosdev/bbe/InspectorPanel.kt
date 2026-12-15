@@ -263,6 +263,8 @@ private fun NodeInspectorContent(state: EditorStateHolder) {
             NodeKind.Camera -> CameraInspectorSection(node.camera ?: CameraProps(), state)
             NodeKind.AudioSource -> AudioSourceInspectorSection(node.audioSource ?: AudioSourceProps(), state)
             NodeKind.TriggerZone -> TriggerZoneInspectorSection(node.triggerZone ?: TriggerZoneProps(), state)
+            NodeKind.Sprite2D, NodeKind.Camera2D -> Node2DInspectorSection(node.kind, node.node2d ?: Node2DProps(), state)
+            NodeKind.UiPanel, NodeKind.UiLabel, NodeKind.UiButton, NodeKind.UiProgressBar, NodeKind.UiJoystick -> UiControlInspectorSection(node.kind, node.uiControl ?: UiControlProps(), state)
             NodeKind.Cube, NodeKind.Sphere, NodeKind.Cylinder, NodeKind.Capsule, NodeKind.Plane, NodeKind.Empty -> {
                 MeshInspectorSection(
                     node = node,
@@ -1386,6 +1388,157 @@ private fun MeshInspectorSection(
                     state.updateSelectedMesh { it.copy(physics = it.physics.copy(restitution = v)) }
                 }
             }
+        }
+    }
+}
+
+
+@Composable
+private fun Node2DInspectorSection(
+    kind: NodeKind,
+    props: Node2DProps,
+    state: EditorStateHolder
+) {
+    CollapsibleSection(title = "2D Transform") {
+        CompactSliderRow("Pos X", props.posX, -600f..600f, "%.0f") { v ->
+            state.updateSelectedNode2D { it.copy(posX = v) }
+        }
+        CompactSliderRow("Pos Y", props.posY, -400f..400f, "%.0f") { v ->
+            state.updateSelectedNode2D { it.copy(posY = v) }
+        }
+        CompactSliderRow("Rotation", props.rotDeg, -180f..180f, "%.0f°") { v ->
+            state.updateSelectedNode2D { it.copy(rotDeg = v) }
+        }
+        CompactSliderRow("Width", props.width, 16f..512f, "%.0f") { v ->
+            state.updateSelectedNode2D { it.copy(width = v) }
+        }
+        CompactSliderRow("Height", props.height, 16f..512f, "%.0f") { v ->
+            state.updateSelectedNode2D { it.copy(height = v) }
+        }
+    }
+
+    if (kind == NodeKind.Camera2D) {
+        CollapsibleSection(title = "Camera2D") {
+            CompactSliderRow("Zoom", props.zoom, 0.25f..4.0f, "%.2fx") { v ->
+                state.updateSelectedNode2D { it.copy(zoom = v) }
+            }
+        }
+    } else {
+        CollapsibleSection(title = "Sprite2D Style") {
+            CompactDropdownRow(
+                label = "Shape",
+                selectedLabel = props.shape.label,
+                options = Shape2DStyle.entries.map { it.label },
+                onSelect = { idx ->
+                    state.updateSelectedNode2D { it.copy(shape = Shape2DStyle.entries[idx]) }
+                }
+            )
+            CompactSliderRow("Red", props.colorR, 0f..1f, "%.2f") { v ->
+                state.updateSelectedNode2D { it.copy(colorR = v) }
+            }
+            CompactSliderRow("Green", props.colorG, 0f..1f, "%.2f") { v ->
+                state.updateSelectedNode2D { it.copy(colorG = v) }
+            }
+            CompactSliderRow("Blue", props.colorB, 0f..1f, "%.2f") { v ->
+                state.updateSelectedNode2D { it.copy(colorB = v) }
+            }
+            CompactSliderRow("Opacity", props.opacity, 0.05f..1f, "%.2f") { v ->
+                state.updateSelectedNode2D { it.copy(opacity = v) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UiControlInspectorSection(
+    kind: NodeKind,
+    ui: UiControlProps,
+    state: EditorStateHolder
+) {
+    CollapsibleSection(title = "Control Layout") {
+        CompactDropdownRow(
+            label = "Anchor",
+            selectedLabel = ui.anchor.label,
+            options = UiAnchorPreset.entries.map { it.label },
+            onSelect = { idx ->
+                state.updateSelectedUiControl { it.copy(anchor = UiAnchorPreset.entries[idx]) }
+            }
+        )
+        CompactSliderRow("Offset X", ui.offsetX, -320f..320f, "%.0f") { v ->
+            state.updateSelectedUiControl { it.copy(offsetX = v) }
+        }
+        CompactSliderRow("Offset Y", ui.offsetY, -240f..240f, "%.0f") { v ->
+            state.updateSelectedUiControl { it.copy(offsetY = v) }
+        }
+        CompactSliderRow("Width", ui.width, 24f..360f, "%.0f") { v ->
+            state.updateSelectedUiControl { it.copy(width = v) }
+        }
+        CompactSliderRow("Height", ui.height, 12f..240f, "%.0f") { v ->
+            state.updateSelectedUiControl { it.copy(height = v) }
+        }
+    }
+
+    CollapsibleSection(title = "Control Properties") {
+        if (kind == NodeKind.UiLabel || kind == NodeKind.UiButton) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Text",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.width(56.dp)
+                )
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    BasicTextField(
+                        value = ui.text,
+                        onValueChange = { next ->
+                            state.updateSelectedUiControl { it.copy(text = next) }
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.labelSmall.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    )
+                }
+            }
+            CompactSliderRow("Font Size", ui.fontSizeSp, 10f..36f, "%.0f sp") { v ->
+                state.updateSelectedUiControl { it.copy(fontSizeSp = v) }
+            }
+        }
+        if (kind == NodeKind.UiButton) {
+            CompactSliderRow("Action ID", ui.actionId.toFloat(), 1f..32f, "%.0f") { v ->
+                state.updateSelectedUiControl { it.copy(actionId = v.toInt().coerceIn(1, 32)) }
+            }
+        }
+        if (kind == NodeKind.UiProgressBar) {
+            CompactSliderRow("Progress", ui.progress, 0f..1f, "%.2f") { v ->
+                state.updateSelectedUiControl { it.copy(progress = v) }
+            }
+        }
+        CompactSliderRow("Radius", ui.cornerRadius, 0f..32f, "%.0f") { v ->
+            state.updateSelectedUiControl { it.copy(cornerRadius = v) }
+        }
+        CompactSliderRow("Red", ui.colorR, 0f..1f, "%.2f") { v ->
+            state.updateSelectedUiControl { it.copy(colorR = v) }
+        }
+        CompactSliderRow("Green", ui.colorG, 0f..1f, "%.2f") { v ->
+            state.updateSelectedUiControl { it.copy(colorG = v) }
+        }
+        CompactSliderRow("Blue", ui.colorB, 0f..1f, "%.2f") { v ->
+            state.updateSelectedUiControl { it.copy(colorB = v) }
+        }
+        CompactSliderRow("Opacity", ui.opacity, 0.08f..1f, "%.2f") { v ->
+            state.updateSelectedUiControl { it.copy(opacity = v) }
         }
     }
 }
