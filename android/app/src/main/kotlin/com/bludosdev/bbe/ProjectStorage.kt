@@ -13,6 +13,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+data class ProjectSettings(
+    val appName: String = "MyBbeGame",
+    val packageId: String = "com.bludosdev.mygame",
+    val targetFps: Int = 60,
+    val orientation: String = "Landscape",
+    val rendererPreference: String = "Auto",
+    val defaultScene: String = "main"
+)
+
 data class BbeProject(
     val id: String,
     val name: String,
@@ -21,8 +30,22 @@ data class BbeProject(
     val folderPath: String,
     val nodeCount: Int,
     val createdAt: Long,
-    val updatedAt: Long
-)
+    val updatedAt: Long,
+    val packageId: String = "com.bludosdev.mygame",
+    val targetFps: Int = 60,
+    val orientation: String = "Landscape",
+    val rendererPreference: String = "Auto",
+    val defaultScene: String = "main"
+) {
+    fun toProjectSettings(): ProjectSettings = ProjectSettings(
+        appName = name,
+        packageId = packageId,
+        targetFps = targetFps,
+        orientation = orientation,
+        rendererPreference = rendererPreference,
+        defaultScene = defaultScene
+    )
+}
 
 data class SavedSceneData(
     val sceneName: String,
@@ -106,7 +129,12 @@ object ProjectStorage {
                         folderPath = dir.absolutePath,
                         nodeCount = obj.optInt("nodeCount", 0),
                         createdAt = obj.optLong("createdAt", dir.lastModified()),
-                        updatedAt = obj.optLong("updatedAt", dir.lastModified())
+                        updatedAt = obj.optLong("updatedAt", dir.lastModified()),
+                        packageId = obj.optString("packageId", "com.bludosdev.mygame"),
+                        targetFps = obj.optInt("targetFps", 60),
+                        orientation = obj.optString("orientation", "Landscape"),
+                        rendererPreference = obj.optString("rendererPreference", "Auto"),
+                        defaultScene = obj.optString("defaultScene", "main")
                     )
                 )
             }
@@ -163,34 +191,126 @@ object ProjectStorage {
         project
     }
 
-    fun saveProject(project: BbeProject, state: EditorStateHolder): Result<BbeProject> = runCatching {
+    fun sanitizeSceneName(rawName: String): String {
+        val stripped = rawName.trim().removeSuffix(".scene.json").removeSuffix(".scene")
+        val cleaned = stripped.replace(Regex("[^A-Za-z0-9_-]"), "_").trim('_')
+        return cleaned.ifBlank { "scene" }
+    }
+
+    fun listScenes(project: BbeProject): List<String> {
+        val dir = File(project.folderPath)
+        val scenesDir = File(dir, "scenes")
+        val names = linkedSetOf<String>()
+        val mainInScenes = File(scenesDir, "main.scene.json").exists()
+        val mainInRoot = File(dir, "scene.json").exists()
+        if (mainInScenes || mainInRoot) {
+            names.add("main")
+        }
+        val files = scenesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".scene.json") }.orEmpty()
+        files.map { it.name.removeSuffix(".scene.json") }
+            .filter { it.isNotBlank() }
+            .sorted()
+            .forEach { names.add(it) }
+        if (names.isEmpty()) {
+            names.add("main")
+        }
+        return names.toList()
+    }
+
+    fun saveNamedScene(project: BbeProject, sceneName: String, state: EditorStateHolder): Result<BbeProject> = runCatching {
         val dir = File(project.folderPath)
         val scenesDir = File(dir, "scenes")
         val scriptsDir = File(dir, "scripts")
         scenesDir.mkdirs()
         scriptsDir.mkdirs()
 
+        val cleanName = sanitizeSceneName(sceneName)
+        val settings = state.projectSettings
         val updated = project.copy(
+            name = settings.appName.ifBlank { project.name },
             nodeCount = state.nodes.size,
-            updatedAt = System.currentTimeMillis()
+            updatedAt = System.currentTimeMillis(),
+            packageId = settings.packageId.ifBlank { project.packageId },
+            targetFps = settings.targetFps,
+            orientation = settings.orientation,
+            rendererPreference = settings.rendererPreference,
+            defaultScene = settings.defaultScene.ifBlank { "main" }
         )
         writeProjectMeta(dir, updated)
         val sceneJson = serializeScene(
-            sceneName = state.sceneName,
+            sceneName = "$cleanName.scene",
             showGrid = state.showGrid,
             nodes = state.nodes.toList(),
             worldEnvironment = state.environmentProps,
             worldSun = state.activeSunProps,
             postProcess = state.postProcess
         )
-        File(scenesDir, "main.scene.json").writeText(sceneJson.toString(2), Charsets.UTF_8)
+        val serialized = sceneJson.toString(2)
+        File(scenesDir, "$cleanName.scene.json").writeText(serialized, Charsets.UTF_8)
+        if (cleanName == "main") {
+            File(dir, "scene.json").writeText(serialized, Charsets.UTF_8)
+        }
         File(scriptsDir, "main.bb").writeText(state.scriptSource, Charsets.UTF_8)
         updated
     }
 
+    fun loadNamedScene(project: BbeProject, sceneName: String, state: EditorStateHolder): Boolean {
+        val dir = File(project.folderPath)
+        val cleanName = sanitizeSceneName(sceneName)
+        val primaryFile = File(dir, "scenes/$cleanName.scene.json")
+        val fallbackRoot = File(dir, "scene.json")
+        val sceneFile = when {
+            primaryFile.exists() -> primaryFile
+            cleanName == "main" && fallbackRoot.exists() -> fallbackRoot
+            else -> return false
+        }
+        val scriptFile = File(dir, "scripts/main.bb")
+        val script = if (scriptFile.exists()) scriptFile.readText(Charsets.UTF_8) else DefaultBbScript
+        return runCatching {
+            val data = deserializeScene(JSONObject(sceneFile.readText(Charsets.UTF_8)), script)
+            state.applyLoadedScene(cleanName, data, listScenes(project))
+            true
+        }.getOrDefault(false)
+    }
+
+    fun deleteNamedScene(project: BbeProject, sceneName: String): Boolean {
+        val cleanName = sanitizeSceneName(sceneName)
+        if (cleanName == "main") return false
+        val target = File(File(project.folderPath, "scenes"), "$cleanName.scene.json")
+        return target.exists() && target.delete()
+    }
+
+    fun saveProjectSettings(project: BbeProject, settings: ProjectSettings): Result<BbeProject> = runCatching {
+        val dir = File(project.folderPath)
+        if (!dir.exists()) dir.mkdirs()
+        val updated = project.copy(
+            name = settings.appName.trim().ifBlank { project.name },
+            packageId = settings.packageId.trim().ifBlank { "com.bludosdev.mygame" },
+            targetFps = settings.targetFps,
+            orientation = settings.orientation,
+            rendererPreference = settings.rendererPreference,
+            defaultScene = sanitizeSceneName(settings.defaultScene),
+            updatedAt = System.currentTimeMillis()
+        )
+        writeProjectMeta(dir, updated)
+        updated
+    }
+
+    fun saveProject(project: BbeProject, state: EditorStateHolder): Result<BbeProject> {
+        return saveNamedScene(project, state.activeSceneName, state)
+    }
+
     fun loadProject(project: BbeProject): Result<SavedSceneData> = runCatching {
         val dir = File(project.folderPath)
-        val sceneFile = File(dir, "scenes/main.scene.json")
+        val defaultName = sanitizeSceneName(project.defaultScene.ifBlank { "main" })
+        val defaultFile = File(dir, "scenes/$defaultName.scene.json")
+        val mainFile = File(dir, "scenes/main.scene.json")
+        val rootFile = File(dir, "scene.json")
+        val sceneFile = when {
+            defaultFile.exists() -> defaultFile
+            mainFile.exists() -> mainFile
+            else -> rootFile
+        }
         val scriptFile = File(dir, "scripts/main.bb")
         val script = if (scriptFile.exists()) scriptFile.readText(Charsets.UTF_8) else DefaultBbScript
         if (!sceneFile.exists()) {
@@ -281,6 +401,11 @@ object ProjectStorage {
             put("nodeCount", project.nodeCount)
             put("createdAt", project.createdAt)
             put("updatedAt", project.updatedAt)
+            put("packageId", project.packageId)
+            put("targetFps", project.targetFps)
+            put("orientation", project.orientation)
+            put("rendererPreference", project.rendererPreference)
+            put("defaultScene", project.defaultScene)
             put("engineVersion", "0.1.0")
         }
         File(dir, "project.json").writeText(meta.toString(2), Charsets.UTF_8)

@@ -363,7 +363,9 @@ data class EditorUndoSnapshot(
     val selectedNodeId: Int,
     val worldEnvironment: EnvironmentProps,
     val worldSun: SunLightProps,
-    val postProcess: PostProcessSettings
+    val postProcess: PostProcessSettings,
+    val scriptSource: String = DefaultBbScript,
+    val workspaceMode: WorkspaceMode = WorkspaceMode.Mode3D
 )
 
 data class TimeOfDayStatus(
@@ -408,6 +410,12 @@ class EditorStateHolder {
     val consoleLogs = mutableStateListOf<String>()
 
     var activeProject by mutableStateOf<BbeProject?>(null)
+    var activeSceneName by mutableStateOf("main")
+    val availableScenes = mutableStateListOf("main")
+    var projectSettings by mutableStateOf(ProjectSettings())
+    var showProjectSettingsDialog by mutableStateOf(false)
+    var showProfilerOverlay by mutableStateOf(false)
+    val fpsHistory = mutableStateListOf<Float>()
     var sceneName by mutableStateOf("main.scene")
     var selectedNodeId by mutableIntStateOf(-1)
     var transformMode by mutableStateOf(TransformMode.Translate)
@@ -479,12 +487,23 @@ class EditorStateHolder {
             return worldSun
         }
 
+    fun recordFpsSample(sample: Float) {
+        val clamped = sample.coerceIn(1f, 240f)
+        fps = clamped
+        fpsHistory.add(clamped)
+        if (fpsHistory.size > 24) {
+            fpsHistory.removeAt(0)
+        }
+    }
+
     private fun captureSnapshot(): EditorUndoSnapshot = EditorUndoSnapshot(
         nodes = nodes.toList(),
         selectedNodeId = selectedNodeId,
         worldEnvironment = worldEnvironment,
         worldSun = worldSun,
-        postProcess = postProcess
+        postProcess = postProcess,
+        scriptSource = scriptSource,
+        workspaceMode = workspaceMode
     )
 
     fun pushUndoSnapshot() {
@@ -498,6 +517,9 @@ class EditorStateHolder {
     fun undo() {
         if (undoStack.isEmpty()) return
         redoStack.add(captureSnapshot())
+        if (redoStack.size > 40) {
+            redoStack.removeAt(0)
+        }
         val prev = undoStack.removeAt(undoStack.lastIndex)
         restoreSnapshot(prev)
         log("Undo")
@@ -506,6 +528,9 @@ class EditorStateHolder {
     fun redo() {
         if (redoStack.isEmpty()) return
         undoStack.add(captureSnapshot())
+        if (undoStack.size > 40) {
+            undoStack.removeAt(0)
+        }
         val next = redoStack.removeAt(redoStack.lastIndex)
         restoreSnapshot(next)
         log("Redo")
@@ -518,7 +543,20 @@ class EditorStateHolder {
         worldEnvironment = snap.worldEnvironment
         worldSun = snap.worldSun
         postProcess = snap.postProcess
+        scriptSource = snap.scriptSource
+        workspaceMode = snap.workspaceMode
+        scriptRevision++
         markDirty()
+    }
+
+    fun clearScene() {
+        if (nodes.isEmpty()) return
+        pushUndoSnapshot()
+        nodes.clear()
+        selectedNodeId = -1
+        rightPanelTab = RightPanelTab.Environment
+        markDirty()
+        log("Cleared scene")
     }
 
     fun markDirty() {
@@ -535,7 +573,15 @@ class EditorStateHolder {
 
     fun resetToEmptyScene(project: BbeProject?) {
         activeProject = project
+        projectSettings = project?.toProjectSettings() ?: ProjectSettings()
+        activeSceneName = "main"
         sceneName = "main.scene"
+        availableScenes.clear()
+        if (project != null) {
+            availableScenes.addAll(ProjectStorage.listScenes(project))
+        } else {
+            availableScenes.add("main")
+        }
         nodes.clear()
         undoStack.clear()
         redoStack.clear()
@@ -561,11 +607,26 @@ class EditorStateHolder {
 
     fun loadProjectData(project: BbeProject, data: SavedSceneData) {
         activeProject = project
-        sceneName = data.sceneName
+        projectSettings = project.toProjectSettings()
+        val cleanName = ProjectStorage.sanitizeSceneName(data.sceneName)
+        applyLoadedScene(cleanName, data, ProjectStorage.listScenes(project))
+        log("Loaded project '${project.name}' (${data.nodes.size} nodes)")
+    }
+
+    fun applyLoadedScene(sceneBaseName: String, data: SavedSceneData, scenes: List<String>) {
+        val clean = ProjectStorage.sanitizeSceneName(sceneBaseName)
+        activeSceneName = clean
+        sceneName = "$clean.scene"
+        availableScenes.clear()
+        availableScenes.addAll(scenes)
+        if (clean !in availableScenes) {
+            availableScenes.add(clean)
+        }
         nodes.clear()
         nodes.addAll(data.nodes)
         undoStack.clear()
         redoStack.clear()
+        clearPlaytestLiveOverrides()
         nextNodeId = (data.nodes.maxOfOrNull { it.id } ?: 0) + 1
         selectedNodeId = data.nodes.firstOrNull()?.id ?: -1
         rightPanelTab = if (selectedNodeId >= 0) RightPanelTab.Inspector else RightPanelTab.Environment
@@ -574,7 +635,7 @@ class EditorStateHolder {
         postProcess = data.postProcess
         showGrid = data.showGrid
         scriptSource = data.scriptSource.ifBlank { DefaultBbScript }
-        scriptRevision = 1
+        scriptRevision++
         scriptStatusOk = true
         isPlaying = false
         isPaused = false
@@ -582,7 +643,32 @@ class EditorStateHolder {
         isDirty = false
         saveBannerText = "Loaded"
         surfaceGeneration++
-        log("Loaded project '${project.name}' (${data.nodes.size} nodes)")
+    }
+
+    fun switchToNewEmptyScene(sceneBaseName: String) {
+        val clean = ProjectStorage.sanitizeSceneName(sceneBaseName)
+        activeSceneName = clean
+        sceneName = "$clean.scene"
+        if (clean !in availableScenes) {
+            availableScenes.add(clean)
+        }
+        nodes.clear()
+        undoStack.clear()
+        redoStack.clear()
+        clearPlaytestLiveOverrides()
+        nextNodeId = 1
+        selectedNodeId = -1
+        rightPanelTab = RightPanelTab.Environment
+        worldEnvironment = EnvironmentProps()
+        worldSun = SunLightProps()
+        postProcess = PostProcessSettings()
+        isPlaying = false
+        isPaused = false
+        playtestStatus = "Stopped"
+        isDirty = false
+        saveBannerText = ""
+        surfaceGeneration++
+        log("Created new scene '$clean.scene'")
     }
 
     fun selectNode(id: Int) {
@@ -649,13 +735,15 @@ class EditorStateHolder {
         }
     }
 
-    fun addNode(kind: NodeKind, parentId: Int? = null) {
+    fun addNode(kind: NodeKind, parentId: Int? = null, recordUndo: Boolean = true) {
         if (kind == NodeKind.Environment && nodes.any { it.kind == NodeKind.Environment }) {
             selectedNodeId = nodes.first { it.kind == NodeKind.Environment }.id
             rightPanelTab = RightPanelTab.Environment
             return
         }
-        pushUndoSnapshot()
+        if (recordUndo) {
+            pushUndoSnapshot()
+        }
         val count = nodes.count { it.kind == kind }
         val baseName = if (count == 0) kind.displayLabel else "${kind.displayLabel} ${count + 1}"
         val id = nextNodeId++
@@ -879,26 +967,30 @@ class EditorStateHolder {
         log("Added ${newNode.name}")
     }
 
-    fun duplicateNode(id: Int) {
-        val src = nodes.firstOrNull { it.id == id } ?: return
-        if (src.kind == NodeKind.Environment) return
+    fun duplicateNode(id: Int): SceneNode? {
+        val src = nodes.firstOrNull { it.id == id } ?: return null
+        if (src.kind == NodeKind.Environment) return null
         pushUndoSnapshot()
         val newId = nextNodeId++
         val clone = src.copy(
             id = newId,
             name = "${src.name} Copy",
-            mesh = src.mesh?.copy(posX = src.mesh.posX + 1.2f),
-            pointLight = src.pointLight?.copy(posX = src.pointLight.posX + 1.2f),
-            spotLight = src.spotLight?.copy(posX = src.spotLight.posX + 1.2f),
-            camera = src.camera?.copy(posX = src.camera.posX + 1.2f),
-            audioSource = src.audioSource?.copy(posX = src.audioSource.posX + 1.2f),
-            triggerZone = src.triggerZone?.copy(posX = src.triggerZone.posX + 1.2f)
+            mesh = src.mesh?.copy(posX = src.mesh.posX + 0.5f),
+            pointLight = src.pointLight?.copy(posX = src.pointLight.posX + 0.5f),
+            spotLight = src.spotLight?.copy(posX = src.spotLight.posX + 0.5f),
+            camera = src.camera?.copy(posX = src.camera.posX + 0.5f),
+            audioSource = src.audioSource?.copy(posX = src.audioSource.posX + 0.5f),
+            triggerZone = src.triggerZone?.copy(posX = src.triggerZone.posX + 0.5f),
+            node2d = src.node2d?.copy(posX = src.node2d.posX + 24f, posY = src.node2d.posY + 24f),
+            tilemap2D = src.tilemap2D?.copy(originX = src.tilemap2D.originX + 24f, originY = src.tilemap2D.originY + 24f),
+            uiControl = src.uiControl?.copy(offsetX = src.uiControl.offsetX + 24f, offsetY = src.uiControl.offsetY + 24f)
         )
         nodes.add(clone)
         selectedNodeId = newId
         rightPanelTab = RightPanelTab.Inspector
         markDirty()
         log("Duplicated ${src.name}")
+        return clone
     }
 
     fun moveNodeUp(id: Int) {
@@ -1064,6 +1156,31 @@ class EditorStateHolder {
         }
     }
 
+    fun updateNodeMaterialPreset(
+        name: String,
+        r: Float,
+        g: Float,
+        b: Float,
+        metallic: Float,
+        roughness: Float
+    ) {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind.isMeshKind() }
+        if (idx < 0) return
+        pushUndoSnapshot()
+        val cur = nodes[idx]
+        nodes[idx] = cur.copy(
+            mesh = (cur.mesh ?: MeshProps()).copy(
+                colorR = r,
+                colorG = g,
+                colorB = b,
+                metallic = metallic,
+                roughness = roughness
+            )
+        )
+        markDirty()
+        log("Applied material '$name'")
+    }
+
     fun updateSelectedCamera(transform: (CameraProps) -> CameraProps) {
         val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.Camera }
         if (idx >= 0) {
@@ -1172,10 +1289,10 @@ class EditorStateHolder {
         when (templateId) {
             "3d_sandbox" -> {
                 workspaceMode = WorkspaceMode.Mode3D
-                addNode(NodeKind.Environment)
-                addNode(NodeKind.SunLight)
-                addNode(NodeKind.Plane)
-                addNode(NodeKind.Cube)
+                addNode(kind = NodeKind.Environment, recordUndo = false)
+                addNode(kind = NodeKind.SunLight, recordUndo = false)
+                addNode(kind = NodeKind.Plane, recordUndo = false)
+                addNode(kind = NodeKind.Cube, recordUndo = false)
                 val cubeIdx = nodes.indexOfLast { it.kind == NodeKind.Cube }
                 if (cubeIdx >= 0) {
                     val c = nodes[cubeIdx]
@@ -1186,7 +1303,7 @@ class EditorStateHolder {
                         )
                     )
                 }
-                addNode(NodeKind.Sphere)
+                addNode(kind = NodeKind.Sphere, recordUndo = false)
                 val sphIdx = nodes.indexOfLast { it.kind == NodeKind.Sphere }
                 if (sphIdx >= 0) {
                     val sp = nodes[sphIdx]
@@ -1198,7 +1315,7 @@ class EditorStateHolder {
                         )
                     )
                 }
-                addNode(NodeKind.Camera)
+                addNode(kind = NodeKind.Camera, recordUndo = false)
                 scriptSource = """
                     # 3D Physics Sandbox
                     on once {
@@ -1209,12 +1326,12 @@ class EditorStateHolder {
             }
             "3d_player" -> {
                 workspaceMode = WorkspaceMode.Mode3D
-                addNode(NodeKind.Environment)
-                addNode(NodeKind.SunLight)
-                addNode(NodeKind.Plane)
-                addNode(NodeKind.Cube)
+                addNode(kind = NodeKind.Environment, recordUndo = false)
+                addNode(kind = NodeKind.SunLight, recordUndo = false)
+                addNode(kind = NodeKind.Plane, recordUndo = false)
+                addNode(kind = NodeKind.Cube, recordUndo = false)
                 val playerId = nodes.last { it.kind == NodeKind.Cube }.id
-                addNode(NodeKind.TriggerZone)
+                addNode(kind = NodeKind.TriggerZone, recordUndo = false)
                 val tzIdx = nodes.indexOfLast { it.kind == NodeKind.TriggerZone }
                 if (tzIdx >= 0) {
                     val tz = nodes[tzIdx]
@@ -1222,10 +1339,10 @@ class EditorStateHolder {
                         triggerZone = (tz.triggerZone ?: TriggerZoneProps()).copy(posX = 2.5f, posY = 0.8f, posZ = 0f)
                     )
                 }
-                addNode(NodeKind.AudioSource)
-                addNode(NodeKind.UiJoystick)
-                addNode(NodeKind.UiButton)
-                addNode(NodeKind.UiLabel)
+                addNode(kind = NodeKind.AudioSource, recordUndo = false)
+                addNode(kind = NodeKind.UiJoystick, recordUndo = false)
+                addNode(kind = NodeKind.UiButton, recordUndo = false)
+                addNode(kind = NodeKind.UiLabel, recordUndo = false)
                 val lblId = nodes.last { it.kind == NodeKind.UiLabel }.id
                 workspaceMode = WorkspaceMode.Mode3D
                 scriptSource = """
@@ -1250,11 +1367,11 @@ class EditorStateHolder {
                 log("Loaded template: 3D Playable Starter")
             }
             "2d_arcade" -> {
-                addNode(NodeKind.Sprite2D)
+                addNode(kind = NodeKind.Sprite2D, recordUndo = false)
                 val heroId = nodes.last { it.kind == NodeKind.Sprite2D }.id
-                addNode(NodeKind.Camera2D)
-                addNode(NodeKind.UiJoystick)
-                addNode(NodeKind.UiButton)
+                addNode(kind = NodeKind.Camera2D, recordUndo = false)
+                addNode(kind = NodeKind.UiJoystick, recordUndo = false)
+                addNode(kind = NodeKind.UiButton, recordUndo = false)
                 workspaceMode = WorkspaceMode.Mode2D
                 scriptSource = """
                     # 2D Arcade Starter
@@ -1269,7 +1386,7 @@ class EditorStateHolder {
                 log("Loaded template: 2D Arcade Starter")
             }
             "2d_platformer" -> {
-                addNode(NodeKind.Tilemap2D)
+                addNode(kind = NodeKind.Tilemap2D, recordUndo = false)
                 val tmIdx = nodes.indexOfLast { it.kind == NodeKind.Tilemap2D }
                 if (tmIdx >= 0) {
                     val tmNode = nodes[tmIdx]
@@ -1290,7 +1407,7 @@ class EditorStateHolder {
                         )
                     )
                 }
-                addNode(NodeKind.Sprite2D)
+                addNode(kind = NodeKind.Sprite2D, recordUndo = false)
                 val heroIdx = nodes.indexOfLast { it.kind == NodeKind.Sprite2D }
                 val heroId = nodes[heroIdx].id
                 nodes[heroIdx] = nodes[heroIdx].copy(
@@ -1310,9 +1427,9 @@ class EditorStateHolder {
                         isTrigger = false
                     )
                 )
-                addNode(NodeKind.Camera2D)
-                addNode(NodeKind.UiJoystick)
-                addNode(NodeKind.UiButton)
+                addNode(kind = NodeKind.Camera2D, recordUndo = false)
+                addNode(kind = NodeKind.UiJoystick, recordUndo = false)
+                addNode(kind = NodeKind.UiButton, recordUndo = false)
                 val btnIdx = nodes.indexOfLast { it.kind == NodeKind.UiButton }
                 if (btnIdx >= 0) {
                     val btn = nodes[btnIdx]
@@ -1352,10 +1469,10 @@ class EditorStateHolder {
             }
             "day_night" -> {
                 workspaceMode = WorkspaceMode.Mode3D
-                addNode(NodeKind.Environment)
-                addNode(NodeKind.SunLight)
-                addNode(NodeKind.Cube)
-                addNode(NodeKind.Sphere)
+                addNode(kind = NodeKind.Environment, recordUndo = false)
+                addNode(kind = NodeKind.SunLight, recordUndo = false)
+                addNode(kind = NodeKind.Cube, recordUndo = false)
+                addNode(kind = NodeKind.Sphere, recordUndo = false)
                 scriptSource = """
                     # Dynamic Day/Night Cycle
                     on once {

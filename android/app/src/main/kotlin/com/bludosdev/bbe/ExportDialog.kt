@@ -33,8 +33,14 @@ fun ExportDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    var appName by remember { mutableStateOf("MyBbeGame") }
-    var packageId by remember { mutableStateOf("com.bludosdev.mygame") }
+    var appName by remember(state.projectSettings.appName, state.activeProject?.name) {
+        mutableStateOf(
+            state.projectSettings.appName.ifBlank { state.activeProject?.name ?: "MyBbeGame" }
+        )
+    }
+    var packageId by remember(state.projectSettings.packageId) {
+        mutableStateOf(state.projectSettings.packageId.ifBlank { "com.bludosdev.mygame" })
+    }
     var exportResult by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(

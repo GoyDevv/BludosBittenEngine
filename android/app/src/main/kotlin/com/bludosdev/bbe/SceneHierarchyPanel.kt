@@ -557,6 +557,24 @@ private fun CompactNodeRow(
                 .size(12.dp)
                 .clickable(onClick = onToggleVisible)
         )
+        if (selected && node.kind != NodeKind.Environment) {
+            Icon(
+                imageVector = BbeIcons.get("copy"),
+                contentDescription = "Duplicate",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .size(12.dp)
+                    .clickable(onClick = onDuplicate)
+            )
+            Icon(
+                imageVector = BbeIcons.get("delete"),
+                contentDescription = "Delete",
+                tint = MaterialTheme.colorScheme.error.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .size(12.dp)
+                    .clickable(onClick = onDelete)
+            )
+        }
         if (selected || node.locked) {
             Box {
                 Icon(

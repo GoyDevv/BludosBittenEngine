@@ -239,14 +239,16 @@ private fun NodeInspectorContent(state: EditorStateHolder) {
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = BbeIcons.get("copy"),
-                    contentDescription = "Duplicate",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .size(13.dp)
-                        .clickable { state.duplicateNode(node.id) }
-                )
+                if (node.kind != NodeKind.Environment) {
+                    Icon(
+                        imageVector = BbeIcons.get("copy"),
+                        contentDescription = "Duplicate",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(13.dp)
+                            .clickable { state.duplicateNode(node.id) }
+                    )
+                }
                 Text(
                     text = node.kind.displayLabel,
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
@@ -1327,15 +1329,14 @@ private fun MeshInspectorSection(
                             .weight(1f)
                             .clip(RoundedCornerShape(4.dp))
                             .clickable {
-                                state.updateSelectedMesh {
-                                    it.copy(
-                                        colorR = preset.r,
-                                        colorG = preset.g,
-                                        colorB = preset.b,
-                                        metallic = preset.metallic,
-                                        roughness = preset.roughness
-                                    )
-                                }
+                                state.updateNodeMaterialPreset(
+                                    name = preset.name,
+                                    r = preset.r,
+                                    g = preset.g,
+                                    b = preset.b,
+                                    metallic = preset.metallic,
+                                    roughness = preset.roughness
+                                )
                             }
                     ) {
                         Column(

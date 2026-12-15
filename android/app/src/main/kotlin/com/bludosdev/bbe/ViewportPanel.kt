@@ -4,16 +4,23 @@ import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -27,7 +34,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
@@ -46,24 +56,27 @@ fun ViewportPanel(
 ) {
     var activeGizmoAxis by remember { mutableIntStateOf(0) }
 
+    val is3dViewport = !(state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D) &&
+        !(!state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D) &&
+        !(!state.isPlaying && state.workspaceMode == WorkspaceMode.ModeUI)
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(BbeColors.CanvasBg)
     ) {
-        if (state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D) {
-            Playtest2DViewport(state = state, modifier = Modifier.fillMaxSize())
-            PlaytestUiHudOverlay(state = state, modifier = Modifier.fillMaxSize())
-            return@Box
-        }
-        if (!state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D) {
-            Editor2DCanvas(state = state, modifier = Modifier.fillMaxSize())
-            return@Box
-        }
-        if (!state.isPlaying && state.workspaceMode == WorkspaceMode.ModeUI) {
-            EditorUiCanvas(state = state, modifier = Modifier.fillMaxSize())
-            return@Box
-        }
+        when {
+            state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D -> {
+                Playtest2DViewport(state = state, modifier = Modifier.fillMaxSize())
+                PlaytestUiHudOverlay(state = state, modifier = Modifier.fillMaxSize())
+            }
+            !state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D -> {
+                Editor2DCanvas(state = state, modifier = Modifier.fillMaxSize())
+            }
+            !state.isPlaying && state.workspaceMode == WorkspaceMode.ModeUI -> {
+                EditorUiCanvas(state = state, modifier = Modifier.fillMaxSize())
+            }
+            else -> {
         AndroidExternalSurface(
             modifier = Modifier
                 .fillMaxSize()
@@ -218,16 +231,77 @@ fun ViewportPanel(
             }
         }
 
-        OrientationAxesGizmo(
-            yaw = state.cameraYaw,
-            pitch = state.cameraPitch,
+            }
+        }
+
+        Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(10.dp)
-                .size(60.dp)
-        )
+                .padding(8.dp),
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = if (state.showProfilerOverlay) {
+                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.82f)
+                },
+                border = BorderStroke(
+                    1.dp,
+                    if (state.showProfilerOverlay) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)
+                    }
+                ),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable { state.showProfilerOverlay = !state.showProfilerOverlay }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = BbeIcons.get("insights"),
+                        contentDescription = "Toggle Profiler",
+                        tint = if (state.showProfilerOverlay) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = "Stats",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = if (state.showProfilerOverlay) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
+            }
 
-        if (activeGizmoAxis != 0) {
+            if (state.showProfilerOverlay) {
+                EngineProfilerOverlayCard(state = state)
+            } else if (is3dViewport) {
+                OrientationAxesGizmo(
+                    yaw = state.cameraYaw,
+                    pitch = state.cameraPitch,
+                    modifier = Modifier.size(60.dp)
+                )
+            }
+        }
+
+        if (is3dViewport && activeGizmoAxis != 0) {
             val axisName = when (activeGizmoAxis) {
                 1 -> "X"
                 2 -> "Y"
@@ -255,46 +329,229 @@ fun ViewportPanel(
             }
         }
 
-        Surface(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .padding(8.dp),
-            shape = RoundedCornerShape(6.dp),
-            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.80f),
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+        if (is3dViewport) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(8.dp),
+                shape = RoundedCornerShape(6.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.80f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(5.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (state.fps >= 45f) BbeColors.AccentGreen
+                                else if (state.fps >= 25f) BbeColors.AccentAmber
+                                else BbeColors.AccentRose
+                            )
+                    )
+                    Text(
+                        text = "${state.fps.toInt()} FPS  |  ${state.backendLabel}  |  v$engineVersion",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.5.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            if (state.isPlaying) {
+                PlaytestUiHudOverlay(
+                    state = state,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EngineProfilerOverlayCard(
+    state: EditorStateHolder,
+    modifier: Modifier = Modifier
+) {
+    val safeFps = state.fps.coerceAtLeast(1f)
+    val frameTimeMs = 1000f / safeFps
+    val fpsColor = when {
+        safeFps >= 45f -> BbeColors.AccentGreen
+        safeFps >= 25f -> BbeColors.AccentAmber
+        else -> BbeColors.AccentRose
+    }
+    val backendDisplay = when {
+        state.backendLabel.contains("Vulkan", ignoreCase = true) -> "Vulkan 1.1+"
+        state.backendLabel.contains("GL", ignoreCase = true) -> "GLES 3.0"
+        else -> state.backendLabel
+    }
+    val totalNodes = state.nodes.size
+    val physicsBodies = state.nodes.count {
+        it.mesh?.physics?.bodyEnabled == true || it.node2d?.bodyEnabled == true
+    }
+    val scriptedNodes = state.nodes.count {
+        it.scriptEnabled && it.scriptSource.isNotBlank()
+    }
+    val samples = state.fpsHistory.toList().ifEmpty { listOf(safeFps) }
+
+    Surface(
+        modifier = modifier.width(184.dp),
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0xD910141C),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+    ) {
+        Column(
+            modifier = Modifier.padding(8.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(5.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (state.fps >= 45f) BbeColors.AccentGreen
-                            else if (state.fps >= 25f) BbeColors.AccentAmber
-                            else BbeColors.AccentRose
-                        )
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(fpsColor)
+                    )
+                    Text(
+                        text = "${safeFps.toInt()} FPS",
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp
+                        ),
+                        color = fpsColor
+                    )
+                }
                 Text(
-                    text = "${state.fps.toInt()} FPS  |  ${state.backendLabel}  |  v$engineVersion",
+                    text = "%.1f ms".format(frameTimeMs),
                     style = MaterialTheme.typography.labelSmall.copy(
                         fontFamily = FontFamily.Monospace,
                         fontSize = 9.5.sp
                     ),
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = Color(0xFFCBD5E1)
                 )
             }
-        }
 
-        if (state.isPlaying) {
-            PlaytestUiHudOverlay(
-                state = state,
-                modifier = Modifier.fillMaxSize()
+            FpsSparkline(
+                samples = samples,
+                lineColor = fpsColor,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(28.dp)
             )
+
+            HorizontalDivider(color = Color(0x33FFFFFF), thickness = 1.dp)
+
+            ProfilerStatRow(label = "GPU", value = backendDisplay)
+            ProfilerStatRow(label = "Scene", value = "${state.activeSceneName}.scene")
+            ProfilerStatRow(label = "Nodes", value = "$totalNodes")
+            ProfilerStatRow(label = "Physics", value = "$physicsBodies")
+            ProfilerStatRow(label = "Scripts", value = "$scriptedNodes")
         }
+    }
+}
+
+@Composable
+private fun FpsSparkline(
+    samples: List<Float>,
+    lineColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Canvas(
+        modifier = modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color(0x55000000))
+    ) {
+        val w = size.width
+        val h = size.height
+        if (w <= 1f || h <= 1f) return@Canvas
+
+        val maxFps = 120f
+        val y60 = h - (60f / maxFps).coerceIn(0f, 1f) * h
+        drawLine(
+            color = Color(0x3394A3B8),
+            start = Offset(0f, y60),
+            end = Offset(w, y60),
+            strokeWidth = 1f
+        )
+
+        val padded = if (samples.size < 2) {
+            listOf(samples.firstOrNull() ?: 60f, samples.firstOrNull() ?: 60f)
+        } else {
+            samples.takeLast(24)
+        }
+        val stepX = w / (padded.size - 1).coerceAtLeast(1)
+        val strokePath = Path()
+        val fillPath = Path()
+        padded.forEachIndexed { idx, value ->
+            val x = idx * stepX
+            val norm = (value / maxFps).coerceIn(0.02f, 1f)
+            val y = h - norm * (h - 4f) - 2f
+            if (idx == 0) {
+                strokePath.moveTo(x, y)
+                fillPath.moveTo(x, h)
+                fillPath.lineTo(x, y)
+            } else {
+                strokePath.lineTo(x, y)
+                fillPath.lineTo(x, y)
+            }
+        }
+        fillPath.lineTo(w, h)
+        fillPath.close()
+
+        drawPath(
+            path = fillPath,
+            color = lineColor.copy(alpha = 0.20f)
+        )
+        drawPath(
+            path = strokePath,
+            color = lineColor,
+            style = Stroke(
+                width = 2f,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round
+            )
+        )
+    }
+}
+
+@Composable
+private fun ProfilerStatRow(
+    label: String,
+    value: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+            color = Color(0xFF94A3B8)
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium
+            ),
+            color = Color(0xFFE2E8F0)
+        )
     }
 }
 

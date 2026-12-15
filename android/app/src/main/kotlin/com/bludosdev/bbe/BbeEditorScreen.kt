@@ -29,11 +29,16 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -468,7 +473,9 @@ private fun EditorWorkspaceScreen(
             delay(350L)
             val measured = runCatching { BbeNativeBridge.measuredRenderFps() }.getOrDefault(0f)
             if (measured > 0.5f) {
-                state.fps = measured.coerceIn(1f, 240f)
+                state.recordFpsSample(measured)
+            } else if (state.fpsHistory.isEmpty()) {
+                state.recordFpsSample(state.fps)
             }
             val orient = runCatching { BbeNativeBridge.getCameraOrientation() }.getOrNull()
             if (orient != null && orient.size >= 2) {
@@ -623,10 +630,13 @@ private fun EditorWorkspaceScreen(
         )
     }
 
-    if (state.isSettingsDialogOpen) {
-        EditorSettingsDialog(
+    if (state.showProjectSettingsDialog || state.isSettingsDialogOpen) {
+        ProjectSettingsDialog(
             state = state,
-            onDismiss = { state.isSettingsDialogOpen = false },
+            onDismiss = {
+                state.showProjectSettingsDialog = false
+                state.isSettingsDialogOpen = false
+            },
             onRequestStorage = {
                 runCatching {
                     context.startActivity(ProjectStorage.buildAllFilesPermissionIntent(context))
@@ -646,6 +656,10 @@ private fun EditorTopHeaderBar(
     onBackToProjects: () -> Unit,
     onSave: () -> Unit
 ) {
+    var sceneMenuExpanded by remember { mutableStateOf(false) }
+    var newSceneDialogOpen by remember { mutableStateOf(false) }
+    var newSceneInput by remember { mutableStateOf("") }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -657,7 +671,7 @@ private fun EditorTopHeaderBar(
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Surface(
                 shape = RoundedCornerShape(5.dp),
@@ -689,17 +703,142 @@ private fun EditorTopHeaderBar(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = "•",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = state.sceneName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1
-                )
+                Box {
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .height(23.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .clickable {
+                                val proj = state.activeProject
+                                if (proj != null) {
+                                    val listed = ProjectStorage.listScenes(proj)
+                                    state.availableScenes.clear()
+                                    state.availableScenes.addAll(listed)
+                                    if (state.activeSceneName !in state.availableScenes) {
+                                        state.availableScenes.add(state.activeSceneName)
+                                    }
+                                }
+                                sceneMenuExpanded = true
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "${state.activeSceneName}.scene",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                            Icon(
+                                imageVector = BbeIcons.get("expand_more"),
+                                contentDescription = "Switch Scene",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(12.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = sceneMenuExpanded,
+                        onDismissRequest = { sceneMenuExpanded = false }
+                    ) {
+                        state.availableScenes.toList().forEach { sceneBase ->
+                            val isCurrent = sceneBase == state.activeSceneName
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(
+                                            imageVector = BbeIcons.get(if (isCurrent) "check" else "layers"),
+                                            contentDescription = null,
+                                            tint = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = "$sceneBase.scene",
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal
+                                            ),
+                                            color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (sceneBase != "main") {
+                                            Icon(
+                                                imageVector = BbeIcons.get("delete"),
+                                                contentDescription = "Delete Scene",
+                                                tint = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier
+                                                    .size(14.dp)
+                                                    .clickable {
+                                                        val proj = state.activeProject
+                                                        if (proj != null) {
+                                                            ProjectStorage.deleteNamedScene(proj, sceneBase)
+                                                            state.availableScenes.remove(sceneBase)
+                                                            if (state.activeSceneName == sceneBase) {
+                                                                if (!ProjectStorage.loadNamedScene(proj, "main", state)) {
+                                                                    state.switchToNewEmptyScene("main")
+                                                                }
+                                                            }
+                                                            state.log("Deleted scene '$sceneBase.scene'")
+                                                        }
+                                                        sceneMenuExpanded = false
+                                                    }
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    sceneMenuExpanded = false
+                                    if (!isCurrent) {
+                                        val proj = state.activeProject
+                                        if (proj != null) {
+                                            ProjectStorage.saveNamedScene(proj, state.activeSceneName, state)
+                                                .onSuccess { state.activeProject = it }
+                                            if (ProjectStorage.loadNamedScene(proj, sceneBase, state)) {
+                                                state.log("Switched to '$sceneBase.scene'")
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = BbeIcons.get("add"),
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "+ New Scene",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                }
+                            },
+                            onClick = {
+                                sceneMenuExpanded = false
+                                newSceneInput = "level_${state.availableScenes.size + 1}"
+                                newSceneDialogOpen = true
+                            }
+                        )
+                    }
+                }
             }
 
             Surface(
@@ -739,6 +878,18 @@ private fun EditorTopHeaderBar(
                     )
                 }
             }
+
+            SmallHeaderIconButton(
+                iconKey = "undo",
+                contentDescription = "Undo",
+                enabled = state.canUndo
+            ) { state.undo() }
+
+            SmallHeaderIconButton(
+                iconKey = "redo",
+                contentDescription = "Redo",
+                enabled = state.canRedo
+            ) { state.redo() }
         }
 
         Surface(
@@ -806,8 +957,57 @@ private fun EditorTopHeaderBar(
             }
 
             SmallHeaderIconButton("upload", "Export .bbpak") { state.isExportDialogOpen = true }
-            SmallHeaderIconButton("settings", "Settings") { state.isSettingsDialogOpen = true }
+            SmallHeaderIconButton("settings", "Project Settings") { state.showProjectSettingsDialog = true }
         }
+    }
+
+    if (newSceneDialogOpen) {
+        AlertDialog(
+            onDismissRequest = { newSceneDialogOpen = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("New Scene", style = MaterialTheme.typography.titleMedium) },
+            text = {
+                OutlinedTextField(
+                    value = newSceneInput,
+                    onValueChange = { newSceneInput = it },
+                    singleLine = true,
+                    label = { Text("Scene Name") },
+                    supportingText = { Text("Saved as scenes/<name>.scene.json") },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val clean = ProjectStorage.sanitizeSceneName(newSceneInput)
+                        val proj = state.activeProject
+                        if (proj != null) {
+                            ProjectStorage.saveNamedScene(proj, state.activeSceneName, state)
+                                .onSuccess { state.activeProject = it }
+                            state.switchToNewEmptyScene(clean)
+                            ProjectStorage.saveNamedScene(proj, clean, state)
+                                .onSuccess {
+                                    state.activeProject = it
+                                    state.isDirty = false
+                                    state.saveBannerText = "Saved"
+                                }
+                            val listed = ProjectStorage.listScenes(proj)
+                            state.availableScenes.clear()
+                            state.availableScenes.addAll(listed)
+                        } else {
+                            state.switchToNewEmptyScene(clean)
+                        }
+                        newSceneDialogOpen = false
+                    },
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { newSceneDialogOpen = false }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -860,8 +1060,8 @@ private fun EditorToolStrip(state: EditorStateHolder) {
                 color = MaterialTheme.colorScheme.outlineVariant
             )
 
-            StripIconToggle("undo", "Undo", false) { if (state.canUndo) state.undo() }
-            StripIconToggle("redo", "Redo", false) { if (state.canRedo) state.redo() }
+            StripIconToggle("undo", "Undo", false, enabled = state.canUndo) { state.undo() }
+            StripIconToggle("redo", "Redo", false, enabled = state.canRedo) { state.redo() }
             StripIconToggle("search", "Focus Selected", false) {
                 val pos = state.nodeWorldPosition(state.selectedNodeId) ?: Triple(0f, 0.5f, 0f)
                 safeJni { BbeNativeBridge.focusCameraOn(pos.first, pos.second, pos.third, 6.0f) }
@@ -903,6 +1103,7 @@ private fun StripIconToggle(
     iconKey: String,
     contentDescription: String,
     active: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     Surface(
@@ -915,13 +1116,17 @@ private fun StripIconToggle(
         modifier = Modifier
             .size(width = 28.dp, height = 22.dp)
             .clip(RoundedCornerShape(5.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = BbeIcons.get(iconKey),
                 contentDescription = contentDescription,
-                tint = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = when {
+                    active -> MaterialTheme.colorScheme.onPrimary
+                    enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f)
+                },
                 modifier = Modifier.size(14.dp)
             )
         }
@@ -960,7 +1165,12 @@ private fun StripTextChip(
 }
 
 @Composable
-private fun SmallHeaderIconButton(iconKey: String, contentDescription: String, onClick: () -> Unit) {
+private fun SmallHeaderIconButton(
+    iconKey: String,
+    contentDescription: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit
+) {
     Surface(
         shape = RoundedCornerShape(5.dp),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -968,13 +1178,17 @@ private fun SmallHeaderIconButton(iconKey: String, contentDescription: String, o
         modifier = Modifier
             .size(24.dp)
             .clip(RoundedCornerShape(5.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
     ) {
         Box(contentAlignment = Alignment.Center) {
             Icon(
                 imageVector = BbeIcons.get(iconKey),
                 contentDescription = contentDescription,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = if (enabled) {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f)
+                },
                 modifier = Modifier.size(14.dp)
             )
         }
@@ -1247,16 +1461,14 @@ private fun AssetsStrip(state: EditorStateHolder) {
                         color = MaterialTheme.colorScheme.surfaceContainer,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier.clickable {
-                            state.updateSelectedMesh { m ->
-                                m.copy(
-                                    colorR = rgb.first,
-                                    colorG = rgb.second,
-                                    colorB = rgb.third,
-                                    metallic = mr.first,
-                                    roughness = mr.second
-                                )
-                            }
-                            state.log("Applied material '$name'")
+                            state.updateNodeMaterialPreset(
+                                name = name,
+                                r = rgb.first,
+                                g = rgb.second,
+                                b = rgb.third,
+                                metallic = mr.first,
+                                roughness = mr.second
+                            )
                         }
                     ) {
                         Row(
@@ -1355,27 +1567,131 @@ private fun AssetsStrip(state: EditorStateHolder) {
 }
 
 @Composable
-private fun EditorSettingsDialog(
+private fun ProjectSettingsDialog(
     state: EditorStateHolder,
     onDismiss: () -> Unit,
     onRequestStorage: () -> Unit
 ) {
     val hasStorage = ProjectStorage.hasAllFilesAccess()
+    var appName by remember(state.projectSettings.appName, state.activeProject?.name) {
+        mutableStateOf(state.projectSettings.appName.ifBlank { state.activeProject?.name ?: "MyBbeGame" })
+    }
+    var packageId by remember(state.projectSettings.packageId) {
+        mutableStateOf(state.projectSettings.packageId.ifBlank { "com.bludosdev.mygame" })
+    }
+    var targetFps by remember(state.projectSettings.targetFps) {
+        mutableStateOf(state.projectSettings.targetFps)
+    }
+    var orientation by remember(state.projectSettings.orientation) {
+        mutableStateOf(state.projectSettings.orientation)
+    }
+    var rendererPref by remember(state.projectSettings.rendererPreference) {
+        mutableStateOf(state.projectSettings.rendererPreference)
+    }
+
+    fun persistSettings(
+        nextName: String = appName,
+        nextPackage: String = packageId,
+        nextFps: Int = targetFps,
+        nextOrientation: String = orientation,
+        nextRenderer: String = rendererPref
+    ) {
+        val next = state.projectSettings.copy(
+            appName = nextName.trim().ifBlank { state.activeProject?.name ?: "MyBbeGame" },
+            packageId = nextPackage.trim().ifBlank { "com.bludosdev.mygame" },
+            targetFps = nextFps,
+            orientation = nextOrientation,
+            rendererPreference = nextRenderer
+        )
+        state.projectSettings = next
+        val proj = state.activeProject
+        if (proj != null) {
+            ProjectStorage.saveProjectSettings(proj, next)
+                .onSuccess { state.activeProject = it }
+        }
+    }
+
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            persistSettings()
+            onDismiss()
+        },
+        shape = RoundedCornerShape(24.dp),
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        title = { Text("Editor Settings", style = MaterialTheme.typography.titleMedium) },
+        title = { Text("Project Settings", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = appName,
+                    onValueChange = {
+                        appName = it
+                        persistSettings(nextName = it)
+                    },
+                    label = { Text("App Name") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = packageId,
+                    onValueChange = {
+                        packageId = it
+                        persistSettings(nextPackage = it)
+                    },
+                    label = { Text("Package ID") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                SettingsChoiceRow(
+                    label = "Target FPS",
+                    options = listOf("30", "60", "120"),
+                    selected = targetFps.toString(),
+                    onSelect = { choice ->
+                        val parsed = choice.toIntOrNull() ?: 60
+                        targetFps = parsed
+                        persistSettings(nextFps = parsed)
+                    }
+                )
+
+                SettingsChoiceRow(
+                    label = "Orientation",
+                    options = listOf("Landscape", "Portrait"),
+                    selected = orientation,
+                    onSelect = { choice ->
+                        orientation = choice
+                        persistSettings(nextOrientation = choice)
+                    }
+                )
+
+                SettingsChoiceRow(
+                    label = "Renderer",
+                    options = listOf("Auto", "Vulkan", "GLES"),
+                    selected = rendererPref,
+                    onSelect = { choice ->
+                        rendererPref = choice
+                        persistSettings(nextRenderer = choice)
+                    }
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Material You Dynamic Colors", style = MaterialTheme.typography.bodyMedium)
+                        Text("Material You Dynamic Colors", style = MaterialTheme.typography.bodySmall)
                         Text(
-                            "Tint studio accents from your device wallpaper (Android 12+)",
+                            "Tint studio accents from wallpaper (Android 12+)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1385,14 +1701,14 @@ private fun EditorSettingsDialog(
                         onCheckedChange = { state.useDynamicMaterialYou = it }
                     )
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Documents/BBE/Projects Access", style = MaterialTheme.typography.bodyMedium)
+                        Text("Documents/BBE/Projects Access", style = MaterialTheme.typography.bodySmall)
                         Text(
                             if (hasStorage) "All-Files storage access granted" else "Tap Grant to save in shared Documents",
                             style = MaterialTheme.typography.labelSmall,
@@ -1403,13 +1719,14 @@ private fun EditorSettingsDialog(
                         TextButton(onClick = onRequestStorage) { Text("Grant") }
                     }
                 }
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
                 OutlinedButton(
                     onClick = {
+                        persistSettings()
                         onDismiss()
                         state.isIconCatalogOpen = true
                     },
-                    shape = RoundedCornerShape(6.dp),
+                    shape = RoundedCornerShape(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Icon(BbeIcons.get("apps"), contentDescription = null, modifier = Modifier.size(15.dp))
@@ -1419,9 +1736,65 @@ private fun EditorSettingsDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Done") }
+            Button(
+                onClick = {
+                    persistSettings()
+                    state.log("Saved project settings (${state.projectSettings.packageId}, ${state.projectSettings.targetFps} FPS)")
+                    onDismiss()
+                },
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("Done") }
         }
     )
+}
+
+@Composable
+private fun SettingsChoiceRow(
+    label: String,
+    options: List<String>,
+    selected: String,
+    onSelect: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            options.forEach { option ->
+                val isSelected = option.equals(selected, ignoreCase = true)
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(
+                        1.dp,
+                        if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                    ),
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelect(option) }
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    ) {
+                        Text(
+                            text = option,
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                            ),
+                            color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
