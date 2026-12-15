@@ -9,15 +9,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import kotlin.math.floor
+import kotlin.math.round
 
-enum class NodeKind(val displayLabel: String) {
-    Environment("Environment"),
-    SunLight("SunLight"),
-    PointLight("PointLight"),
-    SpotLight("SpotLight"),
-    Camera("Camera"),
-    Cube("Cube"),
-    Sphere("Sphere")
+enum class NodeKind(val displayLabel: String, val category: String) {
+    Environment("Environment", "World"),
+    SunLight("SunLight", "Lighting"),
+    PointLight("PointLight", "Lighting"),
+    SpotLight("SpotLight", "Lighting"),
+    Camera("Camera", "Camera"),
+    Cube("Cube", "3D Mesh"),
+    Sphere("Sphere", "3D Mesh"),
+    Plane("Plane", "3D Mesh"),
+    Empty("Empty Node", "Utility")
 }
 
 enum class SkyMode(val displayLabel: String) {
@@ -26,11 +29,62 @@ enum class SkyMode(val displayLabel: String) {
     CustomTexture("Custom Texture")
 }
 
-enum class TransformMode(val shortLabel: String) {
-    Translate("Move"),
-    Rotate("Rotate"),
-    Scale("Scale")
+enum class TonemappingMode(val displayLabel: String) {
+    AgX("AgX"),
+    ACES("ACES Filmic"),
+    Reinhard("Reinhard")
 }
+
+enum class TransformMode(val shortLabel: String, val nativeCode: Int) {
+    Select("Select", 3),
+    Translate("Move", 0),
+    Rotate("Rotate", 1),
+    Scale("Scale", 2)
+}
+
+enum class RightPanelTab(val label: String) {
+    Inspector("Inspector"),
+    PostProcess("Post-FX"),
+    Assets("Assets")
+}
+
+enum class PostProcessEffectKind(
+    val displayLabel: String,
+    val iconKey: String,
+    val primaryLabel: String,
+    val primaryDefault: Float,
+    val primaryMin: Float,
+    val primaryMax: Float,
+    val secondaryLabel: String?,
+    val secondaryDefault: Float,
+    val secondaryMin: Float,
+    val secondaryMax: Float
+) {
+    Bloom("Bloom", "bloom", "Intensity", 0.45f, 0f, 2f, "Threshold", 0.90f, 0.1f, 2.5f),
+    Vignette("Vignette", "vignette", "Intensity", 0.30f, 0f, 1f, "Smoothness", 0.45f, 0.05f, 1f),
+    Ssao("Ambient Occlusion", "filter_focus", "Intensity", 0.65f, 0f, 2f, "Radius", 0.50f, 0.1f, 2f),
+    ChromaticAberration("Chromatic Aberration", "photo_filter", "Intensity", 0.18f, 0f, 1f, null, 0f, 0f, 1f),
+    FilmGrain("Film Grain", "grain", "Intensity", 0.15f, 0f, 1f, "Grain Size", 1.0f, 0.5f, 3f),
+    DepthOfField("Depth of Field", "lens_blur", "Focus Dist", 8.0f, 0.5f, 40f, "Aperture", 2.8f, 1.2f, 16f),
+    ColorGrading("Color Grading", "thermostat", "Temperature", 0.0f, -1f, 1f, "Tint", 0.0f, -1f, 1f),
+    MotionBlur("Motion Blur", "shutter_speed", "Intensity", 0.35f, 0f, 1f, "Shutter", 0.50f, 0.1f, 1f),
+    Sharpening("Sharpening (CAS)", "deblur", "Strength", 0.40f, 0f, 1f, null, 0f, 0f, 1f)
+}
+
+data class PostProcessEffectInstance(
+    val kind: PostProcessEffectKind,
+    val enabled: Boolean = true,
+    val primaryValue: Float = kind.primaryDefault,
+    val secondaryValue: Float = kind.secondaryDefault
+)
+
+data class PostProcessSettings(
+    val tonemapping: TonemappingMode = TonemappingMode.AgX,
+    val exposure: Float = 1.00f,
+    val contrast: Float = 1.00f,
+    val saturation: Float = 1.00f,
+    val addedEffects: List<PostProcessEffectInstance> = emptyList()
+)
 
 data class SkyColorPreset(
     val name: String,
@@ -42,46 +96,11 @@ data class SkyColorPreset(
 )
 
 val DefaultSkyPresets = listOf(
-    SkyColorPreset(
-        name = "Clear Day",
-        swatch = Color(0xFF4FC3F7),
-        zenith = Color(0xFF1565C0),
-        horizon = Color(0xFF90CAF9),
-        timeOfDay = 11.5f,
-        turbidity = 2.0f
-    ),
-    SkyColorPreset(
-        name = "Golden Sunset",
-        swatch = Color(0xFFFF8A65),
-        zenith = Color(0xFF3949AB),
-        horizon = Color(0xFFFF7043),
-        timeOfDay = 18.25f,
-        turbidity = 4.2f
-    ),
-    SkyColorPreset(
-        name = "Blue Hour",
-        swatch = Color(0xFF5C6BC0),
-        zenith = Color(0xFF1A237E),
-        horizon = Color(0xFF5C6BC0),
-        timeOfDay = 19.75f,
-        turbidity = 3.0f
-    ),
-    SkyColorPreset(
-        name = "Midnight",
-        swatch = Color(0xFF283593),
-        zenith = Color(0xFF060B1E),
-        horizon = Color(0xFF1A274A),
-        timeOfDay = 23.0f,
-        turbidity = 1.6f
-    ),
-    SkyColorPreset(
-        name = "Overcast",
-        swatch = Color(0xFF90A4AE),
-        zenith = Color(0xFF546E7A),
-        horizon = Color(0xFFB0BEC5),
-        timeOfDay = 13.5f,
-        turbidity = 6.8f
-    )
+    SkyColorPreset("Dawn", Color(0xFFFFB74D), Color(0xFF283593), Color(0xFFFFCC80), 6.5f, 2.6f),
+    SkyColorPreset("Clear Day", Color(0xFF4FC3F7), Color(0xFF1565C0), Color(0xFF90CAF9), 11.5f, 2.0f),
+    SkyColorPreset("Sunset", Color(0xFFFF8A65), Color(0xFF3949AB), Color(0xFFFF7043), 18.25f, 4.2f),
+    SkyColorPreset("Night", Color(0xFF283593), Color(0xFF060B1E), Color(0xFF1A274A), 23.0f, 1.6f),
+    SkyColorPreset("Overcast", Color(0xFF90A4AE), Color(0xFF546E7A), Color(0xFFB0BEC5), 13.5f, 6.8f)
 )
 
 data class EnvironmentProps(
@@ -90,6 +109,8 @@ data class EnvironmentProps(
     val turbidity: Float = 2.0f,
     val giIntensity: Float = 1.0f,
     val agxExposure: Float = 1.0f,
+    val atmosphereDensity: Float = 0.45f,
+    val sunAngleDeg: Float = 38.0f,
     val zenithColor: Color = Color(0xFF1565C0),
     val horizonColor: Color = Color(0xFF90CAF9),
     val activePresetName: String = "Clear Day"
@@ -135,7 +156,7 @@ data class SpotLightProps(
 
 data class MeshProps(
     val posX: Float = 0.0f,
-    val posY: Float = 0.0f,
+    val posY: Float = 0.5f,
     val posZ: Float = 0.0f,
     val rotX: Float = 0.0f,
     val rotY: Float = 0.0f,
@@ -144,8 +165,8 @@ data class MeshProps(
     val scaleY: Float = 1.0f,
     val scaleZ: Float = 1.0f,
     val colorR: Float = 0.78f,
-    val colorG: Float = 0.78f,
-    val colorB: Float = 0.82f,
+    val colorG: Float = 0.80f,
+    val colorB: Float = 0.84f,
     val metallic: Float = 0.15f,
     val roughness: Float = 0.45f
 )
@@ -162,6 +183,8 @@ data class SceneNode(
     val name: String,
     val kind: NodeKind,
     val visible: Boolean = true,
+    val locked: Boolean = false,
+    val iconKey: String = "",
     val environment: EnvironmentProps? = null,
     val sunLight: SunLightProps? = null,
     val pointLight: PointLightProps? = null,
@@ -191,94 +214,58 @@ fun evaluateTimeOfDay(hours: Float): TimeOfDayStatus {
 }
 
 val DefaultBbScript = """
-fn update_patrol(stamina: i32, on_ground: bool, stunned: bool) -> f64 {
-    bite min_stamina = 25
-    bite can_boost = stamina >= min_stamina and (on_ground or stamina >= 50) and not stunned
-    bite mut pos = Vec3(0.0, 1.0, 0.0)
-    bite mut speed = 0.5
-    if can_boost {
-        speed = 1.25
+fn on_update(dt: f64) -> f64 {
+    bite speed: f64 = 45.0
+    bite mut spin: f64 = 0.0
+    repeat 2 times {
+        spin = spin + speed * dt
     }
-    bite step = Vec3(speed, 0.0, 0.25)
-    repeat 4 times {
-        pos = pos + step * 0.016
-    }
-    return vec3_dot(pos, Vec3(1.0, 0.0, 0.0))
+    return spin
 }
 """.trimIndent()
 
-data class BbScriptCheck(
-    val isValid: Boolean,
-    val summary: String
-)
-
-fun inspectBbScript(source: String): BbScriptCheck {
-    var braceDepth = 0
-    var parenDepth = 0
-    for (ch in source) {
-        when (ch) {
-            '{' -> braceDepth++
-            '}' -> braceDepth--
-            '(' -> parenDepth++
-            ')' -> parenDepth--
-        }
-        if (braceDepth < 0 || parenDepth < 0) {
-            return BbScriptCheck(false, "Unmatched delimiter")
-        }
-    }
-    if (braceDepth != 0 || parenDepth != 0) {
-        return BbScriptCheck(false, "Unclosed block or call")
-    }
-    val hasBite = Regex("\\bbite\\b").containsMatchIn(source)
-    return if (hasBite) {
-        BbScriptCheck(true, "Syntax OK")
-    } else {
-        BbScriptCheck(true, "Ready")
-    }
-}
-
 @Stable
 class EditorStateHolder {
-    private var nextId = 4
+    private var nextNodeId = 1
 
-    val nodes = mutableStateListOf(
-        SceneNode(
-            id = 1,
-            name = "Environment",
-            kind = NodeKind.Environment,
-            visible = true,
-            environment = EnvironmentProps()
-        ),
-        SceneNode(
-            id = 2,
-            name = "SunLight",
-            kind = NodeKind.SunLight,
-            visible = true,
-            sunLight = SunLightProps()
-        ),
-        SceneNode(
-            id = 3,
-            name = "Cube",
-            kind = NodeKind.Cube,
-            visible = true,
-            mesh = MeshProps()
-        )
-    )
+    val nodes = mutableStateListOf<SceneNode>()
+    val consoleLogs = mutableStateListOf<String>()
 
-    var selectedNodeId by mutableIntStateOf(1)
-    var isPlaying by mutableStateOf(false)
-    var playtestStatus by mutableStateOf("")
-    var showExportDialog by mutableStateOf(false)
+    var activeProject by mutableStateOf<BbeProject?>(null)
+    var sceneName by mutableStateOf("main.scene")
+    var selectedNodeId by mutableIntStateOf(-1)
     var transformMode by mutableStateOf(TransformMode.Translate)
-    var scriptDrawerOpen by mutableStateOf(false)
-    var scriptText by mutableStateOf(DefaultBbScript)
+    var snapEnabled by mutableStateOf(false)
+    var showGrid by mutableStateOf(true)
+    var viewportProjection by mutableStateOf("Persp")
+    var viewportShading by mutableStateOf("Shaded")
+    var is2DMode by mutableStateOf(false)
+    var rightPanelTab by mutableStateOf(RightPanelTab.Inspector)
+    var hierarchyFilter by mutableStateOf("")
+    var postProcess by mutableStateOf(PostProcessSettings())
+
+    var isPlaying by mutableStateOf(false)
+    var isPaused by mutableStateOf(false)
+    var isScriptDrawerOpen by mutableStateOf(false)
+    var isConsoleOpen by mutableStateOf(false)
+    var isExportDialogOpen by mutableStateOf(false)
+    var isSettingsDialogOpen by mutableStateOf(false)
+    var isIconCatalogOpen by mutableStateOf(false)
+    var useDynamicMaterialYou by mutableStateOf(true)
+
+    var scriptSource by mutableStateOf(DefaultBbScript)
+    var scriptOutput by mutableStateOf("Ready")
+    var scriptStatusOk by mutableStateOf(true)
     var scriptRevision by mutableIntStateOf(1)
-    var liveFps by mutableIntStateOf(60)
-    var frameTimeMs by mutableFloatStateOf(16.6f)
+    var playtestStatus by mutableStateOf("Stopped")
+    var exportStatus by mutableStateOf("")
+
+    var fps by mutableFloatStateOf(60f)
     var backendLabel by mutableStateOf("Vulkan")
-    var showLeftPanel by mutableStateOf(true)
-    var showRightPanel by mutableStateOf(true)
     var surfaceGeneration by mutableIntStateOf(0)
+
+    var isDirty by mutableStateOf(false)
+    var saveBannerText by mutableStateOf("")
 
     val selectedNode: SceneNode?
         get() = nodes.firstOrNull { it.id == selectedNodeId }
@@ -287,152 +274,258 @@ class EditorStateHolder {
         get() = nodes.firstOrNull { it.kind == NodeKind.Environment }
 
     val environmentProps: EnvironmentProps
-        get() = environmentNode?.environment ?: EnvironmentProps()
+        get() = environmentNode?.environment ?: EnvironmentProps(
+            skyMode = SkyMode.Procedural,
+            timeOfDayHours = 0.0f,
+            turbidity = 1.5f,
+            giIntensity = 0.4f,
+            agxExposure = 0.85f
+        )
+
+    val hasEnvironmentNode: Boolean
+        get() = environmentNode != null && environmentNode?.visible == true
+
+    fun markDirty() {
+        isDirty = true
+        saveBannerText = ""
+    }
+
+    fun log(message: String) {
+        consoleLogs.add(message)
+        if (consoleLogs.size > 80) {
+            consoleLogs.removeAt(0)
+        }
+    }
+
+    fun resetToEmptyScene(project: BbeProject?) {
+        activeProject = project
+        sceneName = "main.scene"
+        nodes.clear()
+        nextNodeId = 1
+        selectedNodeId = -1
+        transformMode = TransformMode.Translate
+        postProcess = PostProcessSettings()
+        scriptSource = DefaultBbScript
+        scriptRevision = 1
+        scriptStatusOk = true
+        scriptOutput = "Ready"
+        isPlaying = false
+        isPaused = false
+        playtestStatus = "Stopped"
+        isDirty = false
+        saveBannerText = ""
+        surfaceGeneration++
+        log("Opened empty scene for ${project?.name ?: "Untitled"}")
+    }
+
+    fun loadProjectData(project: BbeProject, data: SavedSceneData) {
+        activeProject = project
+        sceneName = data.sceneName
+        nodes.clear()
+        nodes.addAll(data.nodes)
+        nextNodeId = (data.nodes.maxOfOrNull { it.id } ?: 0) + 1
+        selectedNodeId = data.nodes.firstOrNull()?.id ?: -1
+        postProcess = data.postProcess
+        showGrid = data.showGrid
+        scriptSource = data.scriptSource.ifBlank { DefaultBbScript }
+        scriptRevision = 1
+        scriptStatusOk = true
+        isPlaying = false
+        isPaused = false
+        playtestStatus = "Stopped"
+        isDirty = false
+        saveBannerText = "Loaded"
+        surfaceGeneration++
+        log("Loaded project '${project.name}' (${data.nodes.size} nodes)")
+    }
 
     fun selectNode(id: Int) {
-        if (nodes.any { it.id == id }) {
-            selectedNodeId = id
-        }
-    }
-
-    fun selectEnvironment() {
-        environmentNode?.let { selectedNodeId = it.id }
-    }
-
-    fun addNode(kind: NodeKind) {
-        val count = nodes.count { it.kind == kind }
-        val name = if (count == 0) kind.displayLabel else "${kind.displayLabel} ${count + 1}"
-        val id = nextId++
-        val node = when (kind) {
-            NodeKind.Cube -> SceneNode(
-                id = id,
-                name = name,
-                kind = kind,
-                mesh = MeshProps(posX = count * 1.5f)
-            )
-            NodeKind.Sphere -> SceneNode(
-                id = id,
-                name = name,
-                kind = kind,
-                mesh = MeshProps(posX = -1.5f + count * 1.5f, posY = 0.5f, metallic = 0.6f, roughness = 0.25f)
-            )
-            NodeKind.PointLight -> SceneNode(
-                id = id,
-                name = name,
-                kind = kind,
-                pointLight = PointLightProps()
-            )
-            NodeKind.SpotLight -> SceneNode(
-                id = id,
-                name = name,
-                kind = kind,
-                spotLight = SpotLightProps()
-            )
-            NodeKind.Camera -> SceneNode(
-                id = id,
-                name = name,
-                kind = kind,
-                camera = CameraProps()
-            )
-            NodeKind.SunLight -> SceneNode(
-                id = id,
-                name = name,
-                kind = kind,
-                sunLight = SunLightProps()
-            )
-            NodeKind.Environment -> SceneNode(
-                id = id,
-                name = name,
-                kind = kind,
-                environment = EnvironmentProps()
-            )
-        }
-        nodes.add(node)
         selectedNodeId = id
     }
 
     fun toggleVisibility(id: Int) {
-        val index = nodes.indexOfFirst { it.id == id }
-        if (index >= 0) {
-            val current = nodes[index]
-            nodes[index] = current.copy(visible = !current.visible)
+        val idx = nodes.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(visible = !cur.visible)
+            markDirty()
         }
     }
 
-    fun deleteNode(id: Int) {
-        val index = nodes.indexOfFirst { it.id == id }
-        if (index < 0) return
-        if (nodes[index].kind == NodeKind.Environment) return
-        nodes.removeAt(index)
+    fun toggleLock(id: Int) {
+        val idx = nodes.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(locked = !cur.locked)
+            markDirty()
+        }
+    }
+
+    fun renameNode(id: Int, newName: String) {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return
+        val idx = nodes.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            nodes[idx] = nodes[idx].copy(name = trimmed)
+            markDirty()
+        }
+    }
+
+    fun addNode(kind: NodeKind) {
+        if (kind == NodeKind.Environment && nodes.any { it.kind == NodeKind.Environment }) {
+            selectedNodeId = nodes.first { it.kind == NodeKind.Environment }.id
+            rightPanelTab = RightPanelTab.Inspector
+            return
+        }
+        val count = nodes.count { it.kind == kind }
+        val baseName = if (count == 0) kind.displayLabel else "${kind.displayLabel} ${count + 1}"
+        val id = nextNodeId++
+        val offset = (count * 1.4f) % 4.2f
+        val newNode = when (kind) {
+            NodeKind.Environment -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                environment = EnvironmentProps()
+            )
+            NodeKind.SunLight -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                sunLight = SunLightProps()
+            )
+            NodeKind.PointLight -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                pointLight = PointLightProps(posX = offset, posY = 2.4f, posZ = 0f)
+            )
+            NodeKind.SpotLight -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                spotLight = SpotLightProps(posX = -offset, posY = 3.2f, posZ = 2f)
+            )
+            NodeKind.Camera -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                camera = CameraProps()
+            )
+            NodeKind.Cube -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                mesh = MeshProps(posX = offset, posY = 0.5f, posZ = 0f)
+            )
+            NodeKind.Sphere -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                mesh = MeshProps(posX = offset, posY = 0.6f, posZ = 0f, colorR = 0.55f, colorG = 0.74f, colorB = 0.94f)
+            )
+            NodeKind.Plane -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                mesh = MeshProps(posX = 0f, posY = 0.02f, posZ = 0f, scaleX = 6f, scaleY = 1f, scaleZ = 6f, colorR = 0.32f, colorG = 0.35f, colorB = 0.40f, roughness = 0.85f)
+            )
+            NodeKind.Empty -> SceneNode(
+                id = id,
+                name = baseName,
+                kind = kind,
+                mesh = MeshProps(posX = 0f, posY = 0f, posZ = 0f)
+            )
+        }
+        nodes.add(newNode)
+        selectedNodeId = id
+        rightPanelTab = RightPanelTab.Inspector
+        markDirty()
+        log("Added ${newNode.name}")
+    }
+
+    fun removeNode(id: Int) {
+        val idx = nodes.indexOfFirst { it.id == id }
+        if (idx < 0) return
+        val removed = nodes.removeAt(idx)
         if (selectedNodeId == id) {
             selectedNodeId = nodes.firstOrNull()?.id ?: -1
         }
+        markDirty()
+        log("Removed ${removed.name}")
     }
 
     fun updateEnvironment(transform: (EnvironmentProps) -> EnvironmentProps) {
-        val index = nodes.indexOfFirst { it.kind == NodeKind.Environment }
-        if (index >= 0) {
-            val current = nodes[index]
-            val updated = transform(current.environment ?: EnvironmentProps())
-            nodes[index] = current.copy(environment = updated)
+        val idx = nodes.indexOfFirst { it.kind == NodeKind.Environment }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            val env = cur.environment ?: EnvironmentProps()
+            nodes[idx] = cur.copy(environment = transform(env))
+            markDirty()
         }
     }
 
     fun applySkyPreset(preset: SkyColorPreset) {
         updateEnvironment {
             it.copy(
-                zenithColor = preset.zenith,
-                horizonColor = preset.horizon,
                 timeOfDayHours = preset.timeOfDay,
                 turbidity = preset.turbidity,
+                zenithColor = preset.zenith,
+                horizonColor = preset.horizon,
                 activePresetName = preset.name
             )
         }
     }
 
     fun updateSelectedSunLight(transform: (SunLightProps) -> SunLightProps) {
-        val index = nodes.indexOfFirst { it.id == selectedNodeId }
-        if (index >= 0) {
-            val current = nodes[index]
-            val props = current.sunLight ?: return
-            nodes[index] = current.copy(sunLight = transform(props))
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.SunLight }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(sunLight = transform(cur.sunLight ?: SunLightProps()))
+            markDirty()
         }
     }
 
     fun updateSelectedPointLight(transform: (PointLightProps) -> PointLightProps) {
-        val index = nodes.indexOfFirst { it.id == selectedNodeId }
-        if (index >= 0) {
-            val current = nodes[index]
-            val props = current.pointLight ?: return
-            nodes[index] = current.copy(pointLight = transform(props))
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.PointLight }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(pointLight = transform(cur.pointLight ?: PointLightProps()))
+            markDirty()
         }
     }
 
     fun updateSelectedSpotLight(transform: (SpotLightProps) -> SpotLightProps) {
-        val index = nodes.indexOfFirst { it.id == selectedNodeId }
-        if (index >= 0) {
-            val current = nodes[index]
-            val props = current.spotLight ?: return
-            nodes[index] = current.copy(spotLight = transform(props))
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.SpotLight }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(spotLight = transform(cur.spotLight ?: SpotLightProps()))
+            markDirty()
         }
     }
 
     fun updateSelectedMesh(transform: (MeshProps) -> MeshProps) {
-        val index = nodes.indexOfFirst { it.id == selectedNodeId }
-        if (index >= 0) {
-            val current = nodes[index]
-            val props = current.mesh ?: return
-            nodes[index] = current.copy(mesh = transform(props))
+        val idx = nodes.indexOfFirst {
+            it.id == selectedNodeId && (it.kind == NodeKind.Cube || it.kind == NodeKind.Sphere || it.kind == NodeKind.Plane || it.kind == NodeKind.Empty)
+        }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(mesh = transform(cur.mesh ?: MeshProps()))
+            markDirty()
         }
     }
 
     fun updateSelectedCamera(transform: (CameraProps) -> CameraProps) {
-        val index = nodes.indexOfFirst { it.id == selectedNodeId }
-        if (index >= 0) {
-            val current = nodes[index]
-            val props = current.camera ?: return
-            nodes[index] = current.copy(camera = transform(props))
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.Camera }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(camera = transform(cur.camera ?: CameraProps()))
+            markDirty()
         }
+    }
+
+    private fun maybeSnap(v: Float, step: Float): Float {
+        return if (snapEnabled && step > 0f) round(v / step) * step else v
     }
 
     fun updateSelectedNodeTransform(
@@ -446,64 +539,100 @@ class EditorStateHolder {
         sy: Float,
         sz: Float
     ) {
-        val index = nodes.indexOfFirst { it.id == selectedNodeId }
-        if (index < 0) return
-        val current = nodes[index]
-        when {
-            current.mesh != null -> {
-                nodes[index] = current.copy(
-                    mesh = current.mesh.copy(
-                        posX = px,
-                        posY = py,
-                        posZ = pz,
-                        rotX = rx,
-                        rotY = ry,
-                        rotZ = rz,
-                        scaleX = sx,
-                        scaleY = sy,
-                        scaleZ = sz
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId }
+        if (idx < 0) return
+        val cur = nodes[idx]
+        if (cur.locked) return
+        val spx = maybeSnap(px, 0.25f)
+        val spy = maybeSnap(py, 0.25f)
+        val spz = maybeSnap(pz, 0.25f)
+        val srx = maybeSnap(rx, 15f)
+        val sry = maybeSnap(ry, 15f)
+        val srz = maybeSnap(rz, 15f)
+        val ssx = maybeSnap(sx, 0.25f).coerceAtLeast(0.05f)
+        val ssy = maybeSnap(sy, 0.25f).coerceAtLeast(0.05f)
+        val ssz = maybeSnap(sz, 0.25f).coerceAtLeast(0.05f)
+        when (cur.kind) {
+            NodeKind.Cube, NodeKind.Sphere, NodeKind.Plane, NodeKind.Empty -> {
+                val m = cur.mesh ?: MeshProps()
+                nodes[idx] = cur.copy(
+                    mesh = m.copy(
+                        posX = spx, posY = spy, posZ = spz,
+                        rotX = srx, rotY = sry, rotZ = srz,
+                        scaleX = ssx, scaleY = ssy, scaleZ = ssz
                     )
                 )
+                markDirty()
             }
-            current.pointLight != null -> {
-                nodes[index] = current.copy(
-                    pointLight = current.pointLight.copy(
-                        posX = px,
-                        posY = py,
-                        posZ = pz
+            NodeKind.PointLight -> {
+                val l = cur.pointLight ?: PointLightProps()
+                nodes[idx] = cur.copy(pointLight = l.copy(posX = spx, posY = spy, posZ = spz))
+                markDirty()
+            }
+            NodeKind.SpotLight -> {
+                val l = cur.spotLight ?: SpotLightProps()
+                nodes[idx] = cur.copy(
+                    spotLight = l.copy(
+                        posX = spx, posY = spy, posZ = spz,
+                        rotX = srx, rotY = sry, rotZ = srz
                     )
                 )
+                markDirty()
             }
-            current.spotLight != null -> {
-                nodes[index] = current.copy(
-                    spotLight = current.spotLight.copy(
-                        posX = px,
-                        posY = py,
-                        posZ = pz,
-                        rotX = rx,
-                        rotY = ry,
-                        rotZ = rz
-                    )
-                )
-            }
-            current.camera != null -> {
-                nodes[index] = current.copy(
-                    camera = current.camera.copy(
-                        posX = px,
-                        posY = py,
-                        posZ = pz
-                    )
-                )
-            }
+            else -> Unit
         }
     }
 
-    fun resetScript() {
-        scriptText = DefaultBbScript
-        scriptRevision++
+    fun updatePostProcess(transform: (PostProcessSettings) -> PostProcessSettings) {
+        postProcess = transform(postProcess)
+        markDirty()
     }
 
-    fun applyScript() {
+    fun addPostProcessEffect(kind: PostProcessEffectKind) {
+        if (postProcess.addedEffects.any { it.kind == kind }) return
+        postProcess = postProcess.copy(
+            addedEffects = postProcess.addedEffects + PostProcessEffectInstance(kind = kind)
+        )
+        markDirty()
+        log("Enabled Post-FX: ${kind.displayLabel}")
+    }
+
+    fun removePostProcessEffect(kind: PostProcessEffectKind) {
+        postProcess = postProcess.copy(
+            addedEffects = postProcess.addedEffects.filterNot { it.kind == kind }
+        )
+        markDirty()
+        log("Removed Post-FX: ${kind.displayLabel}")
+    }
+
+    fun updatePostProcessEffect(
+        kind: PostProcessEffectKind,
+        transform: (PostProcessEffectInstance) -> PostProcessEffectInstance
+    ) {
+        postProcess = postProcess.copy(
+            addedEffects = postProcess.addedEffects.map {
+                if (it.kind == kind) transform(it) else it
+            }
+        )
+        markDirty()
+    }
+
+    fun updateScript(newSource: String) {
+        scriptSource = newSource
         scriptRevision++
+        markDirty()
+    }
+
+    fun recordScriptResult(result: String) {
+        scriptOutput = result
+        scriptStatusOk = !result.startsWith("ERR:")
+        log("[.bb] $result")
+    }
+
+    fun updatePlayState(playing: Boolean, paused: Boolean, message: String) {
+        isPlaying = playing
+        isPaused = paused
+        playtestStatus = message
+        log("[Playtest] $message")
     }
 }
