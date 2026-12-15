@@ -62,6 +62,11 @@ impl AtmosphereParams {
                 self.ground_albedo.z,
                 0.0,
             ],
+            post_params_a: [0.0, 1.0, 1.0, 1.0],
+            post_params_b: [0.0, 0.45, 0.0, 0.9],
+            post_params_c: [1.0, 0.0, 0.0, 0.0],
+            post_params_d: [0.0, 0.0, 0.0, 0.0],
+            screen_size: [1280.0, 720.0, 1.0 / 1280.0, 1.0 / 720.0],
         }
     }
 }
@@ -74,6 +79,11 @@ pub struct AtmosphereUniform {
     pub sun_dir_intensity: [f32; 4],
     pub atmosphere_params: [f32; 4],
     pub ground_albedo: [f32; 4],
+    pub post_params_a: [f32; 4],
+    pub post_params_b: [f32; 4],
+    pub post_params_c: [f32; 4],
+    pub post_params_d: [f32; 4],
+    pub screen_size: [f32; 4],
 }
 
 fn ray_sphere_intersect(origin: Vec3, dir: Vec3, radius: f32) -> (f32, f32) {
@@ -310,6 +320,11 @@ struct AtmosphereUniform {
     sun_dir_intensity: vec4<f32>,
     atmosphere_params: vec4<f32>,
     ground_albedo: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    screen_size: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -398,7 +413,57 @@ fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
         radiance = radiance + view_transmittance * (sun_intensity * 0.6 * sun_disk);
     }
 
-    return vec4<f32>(agx_tonemap_srgb(radiance * exposure), 1.0);
+    var hdr = max(radiance * exposure * max(atmo.post_params_a.y, 0.05), vec3<f32>(0.0));
+    let bloom_int = atmo.post_params_b.z;
+    let bloom_thresh = atmo.post_params_b.w;
+    if (bloom_int > 0.001) {
+        let luma = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let excess = max(luma - bloom_thresh, 0.0);
+        let knee = excess / (excess + 0.65);
+        hdr = hdr + hdr * (knee * bloom_int * 1.15);
+    }
+    var col: vec3<f32>;
+    let tm = atmo.post_params_a.x;
+    if (tm > 1.5) {
+        let m = hdr / (hdr + vec3<f32>(1.0));
+        col = pow(clamp(m, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    } else if (tm > 0.5) {
+        let m = clamp((hdr * (2.51 * hdr + 0.03)) / (hdr * (2.43 * hdr + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+        col = pow(m, vec3<f32>(1.0 / 2.2));
+    } else {
+        col = agx_tonemap_srgb(hdr);
+    }
+    let temp = atmo.post_params_c.z;
+    let tint = atmo.post_params_c.w;
+    if (abs(temp) > 0.001 || abs(tint) > 0.001) {
+        let warm = vec3<f32>(1.0 + temp * 0.22, 1.0 + tint * 0.14, 1.0 - temp * 0.22);
+        col = clamp(col * warm, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    col = clamp((col - vec3<f32>(0.5)) * atmo.post_params_a.z + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    let ls = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    col = clamp(mix(vec3<f32>(ls), col, atmo.post_params_a.w), vec3<f32>(0.0), vec3<f32>(1.0));
+    let uv_s = in.pos.xy * atmo.screen_size.zw;
+    let dist_s = length(uv_s - vec2<f32>(0.5, 0.5)) * 1.4142135;
+    let chroma = atmo.post_params_d.x;
+    if (chroma > 0.001) {
+        let fringe = dist_s * chroma * 0.28;
+        col = clamp(vec3<f32>(col.r * (1.0 + fringe), col.g, col.b * (1.0 - fringe * 0.7)), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    let vig_int = atmo.post_params_b.x;
+    let vig_smooth = max(atmo.post_params_b.y, 0.05);
+    if (vig_int > 0.001) {
+        let edge_start = clamp(0.85 - vig_smooth * 0.55, 0.15, 0.85);
+        let vig = smoothstep(edge_start, 1.15, dist_s);
+        col = col * (1.0 - vig * clamp(vig_int, 0.0, 1.0));
+    }
+    let grain_int = atmo.post_params_c.y;
+    if (grain_int > 0.001) {
+        let p3 = fract(vec3<f32>(in.pos.x + atmo.post_params_d.w * 17.0, in.pos.y + atmo.post_params_d.w * 31.0, in.pos.x) * 0.1031);
+        let gd = dot(p3, vec3<f32>(p3.y + 33.33, p3.z + 33.33, p3.x + 33.33));
+        let gn = fract((p3.x + p3.y) * p3.z + gd) - 0.5;
+        col = clamp(col + vec3<f32>(gn * grain_int * 0.16), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return vec4<f32>(col, 1.0);
 }
 "#;
 
@@ -409,6 +474,11 @@ struct AtmosphereUniform {
     sun_dir_intensity: vec4<f32>,
     atmosphere_params: vec4<f32>,
     ground_albedo: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    screen_size: vec4<f32>,
 };
 
 @group(0) @binding(0)

@@ -1,6 +1,8 @@
 use bbe_bb::bytecode::CompiledModule;
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{Diagnostic, LineIndex, Value, Vm, VmError, compile_source};
+use bbe_core::{Quat, Vec3};
+use bbe_physics::{BodyHandle, ColliderDesc, PhysicsWorld, RigidBodyDesc};
 
 const DEFAULT_ROTATION_DEG_PER_SEC: f32 = 45.0;
 
@@ -8,6 +10,30 @@ const DEFAULT_ROTATION_DEG_PER_SEC: f32 = 45.0;
 pub enum PlaytestState {
     Stopped,
     Running,
+    Paused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhysicsBodyConfig {
+    pub shape_kind: u32,
+    pub enabled: bool,
+    pub is_static: bool,
+    pub mass: f32,
+    pub restitution: f32,
+    pub gravity_scale: f32,
+}
+
+impl Default for PhysicsBodyConfig {
+    fn default() -> Self {
+        Self {
+            shape_kind: 0,
+            enabled: false,
+            is_static: false,
+            mass: 1.0,
+            restitution: 0.35,
+            gravity_scale: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -16,6 +42,14 @@ pub struct TransformSnapshot {
     pub position: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
+    pub physics: PhysicsBodyConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BodyTransformUpdate {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +57,7 @@ pub struct PlaytestTickOutput {
     pub script_result: Option<String>,
     pub elapsed_secs: f32,
     pub rotation_delta_y_deg: f32,
+    pub body_updates: Vec<BodyTransformUpdate>,
 }
 
 pub struct PlaytestSession {
@@ -30,6 +65,8 @@ pub struct PlaytestSession {
     module: CompiledModule,
     vm: Vm,
     snapshots: Vec<TransformSnapshot>,
+    physics: PhysicsWorld,
+    physics_bodies: Vec<(u64, BodyHandle)>,
     elapsed_secs: f32,
     on_update_arity: Option<u8>,
     main_arity: Option<u8>,
@@ -58,11 +95,59 @@ impl PlaytestSession {
                 .map_err(|err| format_vm_error("main", err))?;
         }
 
+        let mut physics = PhysicsWorld::default();
+        let mut ground_col = ColliderDesc::cuboid(Vec3::new(500.0, 0.5, 500.0));
+        ground_col.friction = 0.65;
+        ground_col.restitution = 0.25;
+        physics.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ground_col,
+        );
+
+        let mut physics_bodies = Vec::new();
+        for snap in &snapshots {
+            if !snap.physics.enabled {
+                continue;
+            }
+            let pos = Vec3::from_array(snap.position);
+            let rot = euler_deg_to_quat(snap.rotation_deg);
+            let mut body_desc = if snap.physics.is_static {
+                RigidBodyDesc::fixed(pos)
+            } else {
+                let mut d = RigidBodyDesc::dynamic(pos);
+                d.gravity_scale = snap.physics.gravity_scale.clamp(0.0, 5.0);
+                d.linear_damping = 0.05;
+                d.angular_damping = 0.08;
+                d
+            };
+            body_desc.rotation = rot;
+
+            let sx = snap.scale[0].abs().max(0.05);
+            let sy = snap.scale[1].abs().max(0.05);
+            let sz = snap.scale[2].abs().max(0.05);
+            let mut collider = match snap.physics.shape_kind {
+                1 => ColliderDesc::sphere((sx.max(sy).max(sz) * 0.5).max(0.05)),
+                2 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, (sy * 0.05).max(0.05), sz * 0.5)),
+                _ => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
+            };
+            let volume = (sx * sy * sz).max(0.01);
+            collider.density = (snap.physics.mass.max(0.05) / volume).clamp(0.05, 500.0);
+            collider.restitution = snap.physics.restitution.clamp(0.0, 1.0);
+            collider.friction = 0.55;
+
+            let (handle, _) = physics.add_body_with_collider(body_desc, collider);
+            if !snap.physics.is_static {
+                physics_bodies.push((snap.id, handle));
+            }
+        }
+
         Ok(Self {
             state: PlaytestState::Running,
             module,
             vm,
             snapshots,
+            physics,
+            physics_bodies,
             elapsed_secs: 0.0,
             on_update_arity,
             main_arity,
@@ -71,6 +156,20 @@ impl PlaytestSession {
 
     pub fn state(&self) -> PlaytestState {
         self.state
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.state != PlaytestState::Stopped {
+            self.state = if paused {
+                PlaytestState::Paused
+            } else {
+                PlaytestState::Running
+            };
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.state == PlaytestState::Paused
     }
 
     pub fn elapsed_secs(&self) -> f32 {
@@ -85,13 +184,39 @@ impl PlaytestSession {
         &self.snapshots
     }
 
+    pub fn physics_body_count(&self) -> usize {
+        self.physics_bodies.len()
+    }
+
     pub fn step(&mut self, dt: f32) -> Result<PlaytestTickOutput, String> {
+        if self.state == PlaytestState::Paused {
+            return Ok(PlaytestTickOutput {
+                script_result: None,
+                elapsed_secs: self.elapsed_secs,
+                rotation_delta_y_deg: 0.0,
+                body_updates: Vec::new(),
+            });
+        }
         if self.state != PlaytestState::Running {
             return Err("playtest session is not running".to_owned());
         }
 
         let clamped_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         self.elapsed_secs += clamped_dt;
+
+        let mut body_updates = Vec::with_capacity(self.physics_bodies.len());
+        if !self.physics_bodies.is_empty() && clamped_dt > 0.0 {
+            self.physics.step(clamped_dt);
+            for &(node_id, handle) in &self.physics_bodies {
+                if let Some(tr) = self.physics.body_transform(handle) {
+                    body_updates.push(BodyTransformUpdate {
+                        id: node_id,
+                        position: tr.position.to_array(),
+                        rotation_deg: quat_to_euler_deg(tr.rotation),
+                    });
+                }
+            }
+        }
 
         let value = if let Some(arity) = self.on_update_arity {
             match arity {
@@ -144,6 +269,7 @@ impl PlaytestSession {
             script_result,
             elapsed_secs: self.elapsed_secs,
             rotation_delta_y_deg: rotation_speed_deg_per_sec * clamped_dt,
+            body_updates,
         })
     }
 
@@ -151,6 +277,28 @@ impl PlaytestSession {
         self.state = PlaytestState::Stopped;
         self.snapshots
     }
+}
+
+fn euler_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
+    (Quat::from_rotation_y(rot_deg[1].to_radians())
+        * Quat::from_rotation_x(rot_deg[0].to_radians())
+        * Quat::from_rotation_z(rot_deg[2].to_radians()))
+    .normalize()
+}
+
+fn quat_to_euler_deg(q: Quat) -> [f32; 3] {
+    let n = q.normalize();
+    let sinr_cosp = 2.0 * (n.w * n.x + n.y * n.z);
+    let cosr_cosp = 1.0 - 2.0 * (n.x * n.x + n.y * n.y);
+    let rx = sinr_cosp.atan2(cosr_cosp).to_degrees();
+
+    let sinp = (2.0 * (n.w * n.y - n.z * n.x)).clamp(-1.0, 1.0);
+    let ry = sinp.asin().to_degrees();
+
+    let siny_cosp = 2.0 * (n.w * n.z + n.x * n.y);
+    let cosy_cosp = 1.0 - 2.0 * (n.y * n.y + n.z * n.z);
+    let rz = siny_cosp.atan2(cosy_cosp).to_degrees();
+    [rx, ry, rz]
 }
 
 pub(crate) fn format_diagnostics(source: &str, diagnostics: &[Diagnostic]) -> String {
@@ -219,12 +367,14 @@ mod tests {
                 position: [0.0, 1.5, -3.0],
                 rotation_deg: [10.0, 20.0, 30.0],
                 scale: [1.0, 1.0, 1.0],
+                physics: PhysicsBodyConfig::default(),
             },
             TransformSnapshot {
                 id: 2,
                 position: [4.25, 0.0, 2.5],
                 rotation_deg: [0.0, 90.0, 0.0],
                 scale: [2.0, 2.0, 2.0],
+                physics: PhysicsBodyConfig::default(),
             },
         ]
     }
@@ -290,6 +440,45 @@ fn on_update(dt: f64) {
         let tick = session.step(1.0).unwrap();
         assert_eq!(tick.script_result, None);
         assert!((tick.rotation_delta_y_deg - 45.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rigid_body_falls_to_ground_and_pauses_cleanly() {
+        let script = "fn on_update(dt: f64) -> f64 { return 0.0 }\n";
+        let snaps = vec![TransformSnapshot {
+            id: 7,
+            position: [0.0, 4.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig {
+                shape_kind: 0,
+                enabled: true,
+                is_static: false,
+                mass: 1.0,
+                restitution: 0.2,
+                gravity_scale: 1.0,
+            },
+        }];
+        let mut session = PlaytestSession::start(script, snaps.clone()).unwrap();
+        assert_eq!(session.physics_body_count(), 1);
+
+        let mut last_y = 4.0f32;
+        for _ in 0..90 {
+            let tick = session.step(1.0 / 60.0).unwrap();
+            if let Some(u) = tick.body_updates.iter().find(|b| b.id == 7) {
+                last_y = u.position[1];
+            }
+        }
+        assert!(last_y < 1.2 && last_y > 0.35, "expected cube settled near ground, got y={last_y}");
+
+        session.set_paused(true);
+        assert!(session.is_paused());
+        let paused_tick = session.step(1.0 / 60.0).unwrap();
+        assert!(paused_tick.body_updates.is_empty());
+        assert_eq!(paused_tick.rotation_delta_y_deg, 0.0);
+
+        let restored = session.stop();
+        assert_eq!(restored, snaps);
     }
 
     #[test]

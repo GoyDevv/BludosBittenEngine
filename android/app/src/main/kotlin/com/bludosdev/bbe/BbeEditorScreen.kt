@@ -31,6 +31,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -42,7 +43,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -54,7 +54,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 private fun nativeKindForNode(kind: NodeKind): Int? = when (kind) {
     NodeKind.Cube -> 0
@@ -90,6 +90,14 @@ private fun upsertNodeToNative(node: SceneNode, nativeKind: Int) {
                     intensity = 0f,
                     range = 0f,
                     enabled = node.visible
+                )
+                BbeNativeBridge.setNodePhysics(
+                    nodeId = node.id.toLong(),
+                    enabled = node.visible && mesh.physics.bodyEnabled,
+                    isStatic = mesh.physics.isStatic,
+                    mass = mesh.physics.mass,
+                    restitution = mesh.physics.restitution,
+                    gravityScale = mesh.physics.gravityScale
                 )
             }
         }
@@ -199,40 +207,80 @@ private fun EditorWorkspaceScreen(
     val syncedNativeIds = remember { mutableSetOf<Long>() }
 
     val env = state.environmentProps
-    val hasEnv = state.hasEnvironmentNode
-    val ppExposure = state.postProcess.exposure
     LaunchedEffect(
-        hasEnv,
         env.skyMode,
         env.timeOfDayHours,
         env.turbidity,
         env.giIntensity,
         env.agxExposure,
-        ppExposure,
+        env.sunAngleDeg,
+        env.atmosphereDensity,
         state.surfaceGeneration
     ) {
         safeJni {
             BbeNativeBridge.updateEnvironment(
-                skyMode = if (hasEnv) env.skyMode.ordinal else 0,
-                timeOfDayHours = if (hasEnv) env.timeOfDayHours else 0.0f,
+                skyMode = env.skyMode.ordinal,
+                timeOfDayHours = env.timeOfDayHours,
                 turbidity = env.turbidity,
-                giIntensity = if (hasEnv) env.giIntensity else 0.35f,
-                exposure = (env.agxExposure * ppExposure).coerceIn(0.15f, 3.0f)
+                giIntensity = env.giIntensity,
+                exposure = env.agxExposure.coerceIn(0.15f, 3.0f),
+                sunAngleDeg = env.sunAngleDeg,
+                atmosphereDensity = env.atmosphereDensity
             )
         }
     }
 
-    val sunNode = state.nodes.firstOrNull { it.kind == NodeKind.SunLight }
-    val sun = sunNode?.sunLight
-    val sunEnabled = sunNode != null && sunNode.visible && (sun?.enabled == true)
-    val sunIntensity = sun?.intensity ?: 0f
-    val sunCastShadows = sun?.castShadows == true
-    LaunchedEffect(sunEnabled, sunIntensity, sunCastShadows, state.surfaceGeneration) {
+    val pp = state.postProcess
+    LaunchedEffect(pp, state.surfaceGeneration) {
+        val bloom = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.Bloom && it.enabled }
+        val vig = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.Vignette && it.enabled }
+        val ao = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.Ssao && it.enabled }
+        val grain = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.FilmGrain && it.enabled }
+        val grade = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.ColorGrading && it.enabled }
+        val chroma = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.ChromaticAberration && it.enabled }
+        val sharp = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.Sharpening && it.enabled }
+        safeJni {
+            BbeNativeBridge.updatePostProcess(
+                tonemapMode = pp.tonemapping.ordinal,
+                ppExposure = pp.exposure,
+                contrast = pp.contrast,
+                saturation = pp.saturation,
+                vignetteIntensity = vig?.primaryValue ?: 0f,
+                vignetteSmoothness = vig?.secondaryValue ?: 0.45f,
+                bloomIntensity = bloom?.primaryValue ?: 0f,
+                bloomThreshold = bloom?.secondaryValue ?: 0.90f,
+                aoIntensity = ao?.primaryValue ?: 0f,
+                grainIntensity = grain?.primaryValue ?: 0f,
+                temperature = grade?.primaryValue ?: 0f,
+                tint = grade?.secondaryValue ?: 0f,
+                chromaticIntensity = chroma?.primaryValue ?: 0f,
+                sharpenStrength = sharp?.primaryValue ?: 0f
+            )
+        }
+    }
+
+    val sun = state.activeSunProps
+    LaunchedEffect(sun.enabled, sun.intensity, sun.castShadows, state.surfaceGeneration) {
         safeJni {
             BbeNativeBridge.updateSunLight(
-                enabled = sunEnabled,
-                intensity = sunIntensity,
-                castShadows = sunCastShadows
+                enabled = sun.enabled,
+                intensity = sun.intensity,
+                castShadows = sun.castShadows
+            )
+        }
+    }
+
+    val shadingCode = when (state.viewportShading) {
+        "Wire" -> 1
+        "Unlit" -> 2
+        else -> 0
+    }
+    LaunchedEffect(state.viewportProjection, shadingCode, state.snapEnabled, state.surfaceGeneration) {
+        safeJni {
+            BbeNativeBridge.updateViewportOptions(
+                isOrtho = state.viewportProjection == "Ortho",
+                shadingMode = shadingCode,
+                snapEnabled = state.snapEnabled
             )
         }
     }
@@ -285,27 +333,20 @@ private fun EditorWorkspaceScreen(
     }
 
     LaunchedEffect(Unit) {
-        var lastFrameNs = 0L
-        var accumNs = 0L
-        var frames = 0
         while (true) {
-            withFrameNanos { frameNs ->
-                if (lastFrameNs != 0L) {
-                    val deltaNs = (frameNs - lastFrameNs).coerceAtLeast(1L)
-                    accumNs += deltaNs
-                    frames++
-                    if (accumNs >= 500_000_000L) {
-                        val measured = frames * 1_000_000_000f / accumNs.toFloat()
-                        state.fps = measured.roundToInt().coerceIn(1, 144).toFloat()
-                        val backend = runCatching { BbeNativeBridge.activeBackendName() }.getOrDefault("None")
-                        if (backend != "None") {
-                            state.backendLabel = backend
-                        }
-                        accumNs = 0L
-                        frames = 0
-                    }
-                }
-                lastFrameNs = frameNs
+            delay(350L)
+            val measured = runCatching { BbeNativeBridge.measuredRenderFps() }.getOrDefault(0f)
+            if (measured > 0.5f) {
+                state.fps = measured.coerceIn(1f, 240f)
+            }
+            val orient = runCatching { BbeNativeBridge.getCameraOrientation() }.getOrNull()
+            if (orient != null && orient.size >= 2) {
+                state.cameraYaw = orient[0]
+                state.cameraPitch = orient[1]
+            }
+            val backend = runCatching { BbeNativeBridge.activeBackendName() }.getOrDefault("None")
+            if (backend != "None") {
+                state.backendLabel = backend
             }
         }
     }
@@ -340,13 +381,17 @@ private fun EditorWorkspaceScreen(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
+            EditorToolStrip(state = state)
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
+
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
             ) {
-                val leftWidth = (maxWidth * 0.23f).coerceIn(170.dp, 240.dp)
-                val rightWidth = (maxWidth * 0.30f).coerceIn(220.dp, 310.dp)
+                val leftWidth = (maxWidth * 0.19f).coerceIn(148.dp, 192.dp)
+                val rightWidth = (maxWidth * 0.28f).coerceIn(210.dp, 285.dp)
 
                 Row(modifier = Modifier.fillMaxSize()) {
                     SceneHierarchyPanel(
@@ -374,6 +419,9 @@ private fun EditorWorkspaceScreen(
             if (state.isConsoleOpen) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
                 ConsoleStrip(state = state)
+            } else if (state.isAssetsDrawerOpen) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
+                AssetsStrip(state = state)
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
@@ -422,23 +470,23 @@ private fun EditorTopHeaderBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(40.dp)
+            .height(34.dp)
             .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(6.dp),
+                shape = RoundedCornerShape(5.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .size(24.dp)
+                    .clip(RoundedCornerShape(5.dp))
                     .clickable(onClick = onBackToProjects)
             ) {
                 Box(contentAlignment = Alignment.Center) {
@@ -446,18 +494,18 @@ private fun EditorTopHeaderBar(
                         imageVector = BbeIcons.get("home"),
                         contentDescription = "Projects",
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(14.dp)
                     )
                 }
             }
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
                     text = state.activeProject?.name ?: "Project",
-                    style = MaterialTheme.typography.titleSmall,
+                    style = MaterialTheme.typography.labelLarge.copy(fontSize = 11.5.sp),
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -469,14 +517,14 @@ private fun EditorTopHeaderBar(
                 )
                 Text(
                     text = state.sceneName,
-                    style = MaterialTheme.typography.bodySmall,
+                    style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1
                 )
             }
 
             Surface(
-                shape = RoundedCornerShape(6.dp),
+                shape = RoundedCornerShape(5.dp),
                 color = if (state.isDirty) {
                     MaterialTheme.colorScheme.primaryContainer
                 } else {
@@ -487,24 +535,27 @@ private fun EditorTopHeaderBar(
                     if (state.isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
                 ),
                 modifier = Modifier
-                    .height(26.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .height(23.dp)
+                    .clip(RoundedCornerShape(5.dp))
                     .clickable(onClick = onSave)
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 9.dp),
+                    modifier = Modifier.padding(horizontal = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Icon(
                         imageVector = BbeIcons.get("save"),
                         contentDescription = "Save Project",
                         tint = if (state.isDirty) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(12.dp)
                     )
                     Text(
                         text = if (state.isDirty) "Save*" else (state.saveBannerText.ifEmpty { "Save" }),
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 10.sp
+                        ),
                         color = if (state.isDirty) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
                     )
                 }
@@ -512,7 +563,7 @@ private fun EditorTopHeaderBar(
         }
 
         Surface(
-            shape = RoundedCornerShape(7.dp),
+            shape = RoundedCornerShape(6.dp),
             color = MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
         ) {
@@ -539,7 +590,9 @@ private fun EditorTopHeaderBar(
                     activeColor = BbeColors.AccentAmber,
                     onClick = {
                         if (state.isPlaying) {
-                            state.updatePlayState(true, !state.isPaused, if (!state.isPaused) "Paused" else "Playing")
+                            val nextPaused = !state.isPaused
+                            safeJni { BbeNativeBridge.setPlaytestPaused(nextPaused) }
+                            state.updatePlayState(true, nextPaused, if (nextPaused) "Paused" else "Playing")
                         }
                     }
                 )
@@ -559,56 +612,177 @@ private fun EditorTopHeaderBar(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Surface(
-                shape = RoundedCornerShape(6.dp),
+                shape = RoundedCornerShape(5.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
-                Row(modifier = Modifier.padding(2.dp)) {
+                Row(modifier = Modifier.padding(1.dp)) {
                     ModePill("2D", state.is2DMode) { state.is2DMode = true }
                     ModePill("3D", !state.is2DMode) { state.is2DMode = false }
                 }
             }
 
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { state.isExportDialogOpen = true }
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = BbeIcons.get("upload"),
-                        contentDescription = "Export .bbpak",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
-                    )
-                }
+            SmallHeaderIconButton("upload", "Export .bbpak") { state.isExportDialogOpen = true }
+            SmallHeaderIconButton("settings", "Settings") { state.isSettingsDialogOpen = true }
+        }
+    }
+}
+
+@Composable
+private fun EditorToolStrip(state: EditorStateHolder) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(30.dp)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            StripIconToggle("select", "Select", state.transformMode == TransformMode.Select) {
+                state.transformMode = TransformMode.Select
+            }
+            StripIconToggle("move", "Move", state.transformMode == TransformMode.Translate) {
+                state.transformMode = TransformMode.Translate
+            }
+            StripIconToggle("rotate", "Rotate", state.transformMode == TransformMode.Rotate) {
+                state.transformMode = TransformMode.Rotate
+            }
+            StripIconToggle("scale", "Scale", state.transformMode == TransformMode.Scale) {
+                state.transformMode = TransformMode.Scale
+            }
+            StripIconToggle("snap", "Snap", state.snapEnabled) {
+                state.snapEnabled = !state.snapEnabled
             }
 
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            VerticalDivider(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { state.isSettingsDialogOpen = true }
+                    .height(16.dp)
+                    .padding(horizontal = 3.dp),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+
+            StripIconToggle("cube", "Add Cube", false) { state.addNode(NodeKind.Cube) }
+            StripIconToggle("sun_light", "Add SunLight", false) { state.addNode(NodeKind.SunLight) }
+            StripIconToggle("camera", "Add Camera", false) { state.addNode(NodeKind.Camera) }
+        }
+
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            StripTextChip(
+                label = if (state.viewportProjection == "Persp") "Perspective" else "Ortho",
+                active = state.viewportProjection == "Ortho"
             ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = BbeIcons.get("settings"),
-                        contentDescription = "Settings",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
-                    )
+                state.viewportProjection = if (state.viewportProjection == "Persp") "Ortho" else "Persp"
+            }
+            StripTextChip(
+                label = state.viewportShading,
+                active = state.viewportShading != "Shaded"
+            ) {
+                state.viewportShading = when (state.viewportShading) {
+                    "Shaded" -> "Wire"
+                    "Wire" -> "Unlit"
+                    else -> "Shaded"
                 }
             }
+            StripTextChip(
+                label = "# Grid",
+                active = state.showGrid
+            ) {
+                state.showGrid = !state.showGrid
+            }
+        }
+    }
+}
+
+@Composable
+private fun StripIconToggle(
+    iconKey: String,
+    contentDescription: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(
+            1.dp,
+            if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = Modifier
+            .size(width = 28.dp, height = 22.dp)
+            .clip(RoundedCornerShape(5.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = BbeIcons.get(iconKey),
+                contentDescription = contentDescription,
+                tint = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun StripTextChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(
+            1.dp,
+            if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant
+        ),
+        modifier = Modifier
+            .height(22.dp)
+            .clip(RoundedCornerShape(5.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 8.dp)
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
+private fun SmallHeaderIconButton(iconKey: String, contentDescription: String, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(5.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier
+            .size(24.dp)
+            .clip(RoundedCornerShape(5.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = BbeIcons.get(iconKey),
+                contentDescription = contentDescription,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
+            )
         }
     }
 }
@@ -622,9 +796,9 @@ private fun TransportIconButton(
 ) {
     Box(
         modifier = Modifier
-            .size(width = 30.dp, height = 24.dp)
-            .clip(RoundedCornerShape(5.dp))
-            .background(if (active) activeColor.copy(alpha = 0.2f) else Color.Transparent)
+            .size(width = 28.dp, height = 21.dp)
+            .clip(RoundedCornerShape(4.dp))
+            .background(if (active) activeColor.copy(alpha = 0.22f) else Color.Transparent)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
@@ -632,7 +806,7 @@ private fun TransportIconButton(
             imageVector = BbeIcons.get(iconKey),
             contentDescription = iconKey,
             tint = if (active) activeColor else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.size(16.dp)
+            modifier = Modifier.size(15.dp)
         )
     }
 }
@@ -644,13 +818,14 @@ private fun ModePill(label: String, selected: Boolean, onClick: () -> Unit) {
             .clip(RoundedCornerShape(4.dp))
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 3.dp),
+            .padding(horizontal = 7.dp, vertical = 2.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                fontSize = 10.sp
             ),
             color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
         )
@@ -663,31 +838,34 @@ private fun EditorBottomStatusBar(state: EditorStateHolder) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(32.dp)
+            .height(28.dp)
             .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-            .padding(horizontal = 10.dp),
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
             modifier = Modifier.clickable { state.isScriptDrawerOpen = true }
         ) {
             Icon(
                 imageVector = BbeIcons.get("code"),
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(14.dp)
             )
             Text(
                 text = "main.bb",
-                style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp
+                ),
                 color = MaterialTheme.colorScheme.onSurface
             )
             Text(
                 text = "•  $lineCount lines",
-                style = MaterialTheme.typography.labelSmall,
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Surface(
@@ -699,7 +877,7 @@ private fun EditorBottomStatusBar(state: EditorStateHolder) {
                 }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -711,7 +889,7 @@ private fun EditorBottomStatusBar(state: EditorStateHolder) {
                     )
                     Text(
                         text = if (state.scriptStatusOk) "Syntax OK" else "Script Error",
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
                         color = if (state.scriptStatusOk) BbeColors.AccentGreen else BbeColors.AccentRose
                     )
                 }
@@ -720,13 +898,17 @@ private fun EditorBottomStatusBar(state: EditorStateHolder) {
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             FooterButton("Console", state.isConsoleOpen) {
-                state.isConsoleOpen = !state.isConsoleOpen
+                val next = !state.isConsoleOpen
+                state.isConsoleOpen = next
+                if (next) state.isAssetsDrawerOpen = false
             }
-            FooterButton("Assets", state.rightPanelTab == RightPanelTab.Assets) {
-                state.rightPanelTab = RightPanelTab.Assets
+            FooterButton("Assets", state.isAssetsDrawerOpen) {
+                val next = !state.isAssetsDrawerOpen
+                state.isAssetsDrawerOpen = next
+                if (next) state.isConsoleOpen = false
             }
             FooterButton("Open .bb", state.isScriptDrawerOpen, accent = true) {
                 state.isScriptDrawerOpen = true
@@ -743,7 +925,7 @@ private fun FooterButton(
     onClick: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(5.dp),
+        shape = RoundedCornerShape(4.dp),
         color = when {
             active -> MaterialTheme.colorScheme.primaryContainer
             accent -> MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
@@ -754,14 +936,14 @@ private fun FooterButton(
             if (active || accent) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant
         ),
         modifier = Modifier
-            .clip(RoundedCornerShape(5.dp))
+            .clip(RoundedCornerShape(4.dp))
             .clickable(onClick = onClick)
     ) {
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
             color = if (accent || active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
         )
     }
 }
@@ -771,16 +953,16 @@ private fun ConsoleStrip(state: EditorStateHolder) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(92.dp)
+            .height(86.dp)
             .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .padding(horizontal = 10.dp, vertical = 5.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text("Console Output", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Output", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
                 text = "Clear",
                 style = MaterialTheme.typography.labelSmall,
@@ -788,7 +970,7 @@ private fun ConsoleStrip(state: EditorStateHolder) {
                 modifier = Modifier.clickable { state.consoleLogs.clear() }
             )
         }
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(3.dp))
         LazyColumn(modifier = Modifier.fillMaxSize()) {
             items(state.consoleLogs.reversed()) { line ->
                 Text(
@@ -796,6 +978,85 @@ private fun ConsoleStrip(state: EditorStateHolder) {
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
                     color = MaterialTheme.colorScheme.onSurface
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssetsStrip(state: EditorStateHolder) {
+    val files = remember(state.activeProject, state.saveBannerText, state.exportStatus) {
+        ProjectStorage.listProjectFiles(state.activeProject)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(92.dp)
+            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "Project Files (${files.size})",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "Icons (${BbeIcons.Catalog.size}+)",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable { state.isIconCatalogOpen = true }
+            )
+        }
+        if (files.isEmpty()) {
+            Text(
+                text = "Save project to write scene and script files to ${ProjectStorage.displayRootPath()}.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                items(files) { relPath ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable {
+                                if (relPath.endsWith(".bb")) {
+                                    state.isScriptDrawerOpen = true
+                                }
+                            }
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val iconKey = when {
+                            relPath.endsWith(".bb") -> "code"
+                            relPath.endsWith(".json") -> "data_object"
+                            relPath.endsWith(".bbpak") -> "inventory"
+                            else -> "description"
+                        }
+                        Icon(
+                            imageVector = BbeIcons.get(iconKey),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = relPath,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace, fontSize = 10.sp),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
             }
         }
     }
@@ -849,6 +1110,19 @@ private fun EditorSettingsDialog(
                     if (!hasStorage) {
                         TextButton(onClick = onRequestStorage) { Text("Grant") }
                     }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                OutlinedButton(
+                    onClick = {
+                        onDismiss()
+                        state.isIconCatalogOpen = true
+                    },
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(BbeIcons.get("apps"), contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Studio Icon Library (${BbeIcons.Catalog.size}+)", style = MaterialTheme.typography.labelMedium)
                 }
             }
         },

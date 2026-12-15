@@ -1,5 +1,6 @@
 package com.bludosdev.bbe
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -49,6 +50,7 @@ fun SceneHierarchyPanel(
     modifier: Modifier = Modifier
 ) {
     var addMenuExpanded by remember { mutableStateOf(false) }
+    var searchExpanded by remember { mutableStateOf(false) }
     var rootExpanded by remember { mutableStateOf(true) }
 
     val filteredNodes = remember(state.nodes.toList(), state.hierarchyFilter) {
@@ -67,9 +69,9 @@ fun SceneHierarchyPanel(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(36.dp)
+                .height(30.dp)
                 .background(MaterialTheme.colorScheme.surfaceContainer)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -77,70 +79,108 @@ fun SceneHierarchyPanel(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
-                Text(
-                    text = "Scene",
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
+                Icon(
+                    imageVector = BbeIcons.get("layers"),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(13.dp)
                 )
                 Text(
-                    text = "(${state.nodes.size})",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    text = "Hierarchy",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.5.sp
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
 
-            Box {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Box(
                     modifier = Modifier
-                        .size(24.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { addMenuExpanded = true }
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = BbeIcons.get("add"),
-                            contentDescription = "Add Node",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-
-                DropdownMenu(
-                    expanded = addMenuExpanded,
-                    onDismissRequest = { addMenuExpanded = false }
-                ) {
-                    NodeKind.entries.forEach { kind ->
-                        DropdownMenuItem(
-                            text = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(kind.displayLabel, style = MaterialTheme.typography.bodyMedium)
-                                    Text(
-                                        kind.category,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = BbeIcons.forNodeKind(kind),
-                                    contentDescription = null,
-                                    tint = nodeAccentColor(kind),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            },
-                            onClick = {
-                                addMenuExpanded = false
-                                state.addNode(kind)
+                        .size(20.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .background(
+                            if (searchExpanded || state.hierarchyFilter.isNotEmpty()) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                Color.Transparent
                             }
                         )
+                        .clickable {
+                            searchExpanded = !searchExpanded
+                            if (!searchExpanded) state.hierarchyFilter = ""
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = BbeIcons.get("search"),
+                        contentDescription = "Filter",
+                        tint = if (searchExpanded || state.hierarchyFilter.isNotEmpty()) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+
+                Box {
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable { addMenuExpanded = true }
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = BbeIcons.get("add"),
+                                contentDescription = "Add Node",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = addMenuExpanded,
+                        onDismissRequest = { addMenuExpanded = false }
+                    ) {
+                        NodeKind.entries.forEach { kind ->
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(kind.displayLabel, style = MaterialTheme.typography.bodySmall)
+                                        Text(
+                                            kind.category,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = BbeIcons.forNodeKind(kind),
+                                        contentDescription = null,
+                                        tint = nodeAccentColor(kind),
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                onClick = {
+                                    addMenuExpanded = false
+                                    state.addNode(kind)
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -148,82 +188,99 @@ fun SceneHierarchyPanel(
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp)
-                .height(28.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp))
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(
-                imageVector = BbeIcons.get("search"),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(13.dp)
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Box(modifier = Modifier.weight(1f)) {
-                if (state.hierarchyFilter.isEmpty()) {
-                    Text(
-                        text = "Filter...",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+        AnimatedVisibility(visible = searchExpanded) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                    .height(24.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(4.dp))
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    if (state.hierarchyFilter.isEmpty()) {
+                        Text(
+                            text = "Filter...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    BasicTextField(
+                        value = state.hierarchyFilter,
+                        onValueChange = { state.hierarchyFilter = it },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.labelSmall.copy(
+                            color = MaterialTheme.colorScheme.onSurface
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
-                BasicTextField(
-                    value = state.hierarchyFilter,
-                    onValueChange = { state.hierarchyFilter = it },
-                    singleLine = true,
-                    textStyle = MaterialTheme.typography.bodySmall.copy(
-                        color = MaterialTheme.colorScheme.onSurface
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier.fillMaxWidth()
-                )
-            }
-            if (state.hierarchyFilter.isNotEmpty()) {
-                Icon(
-                    imageVector = BbeIcons.get("close"),
-                    contentDescription = "Clear",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .size(13.dp)
-                        .clickable { state.hierarchyFilter = "" }
-                )
+                if (state.hierarchyFilter.isNotEmpty()) {
+                    Icon(
+                        imageVector = BbeIcons.get("close"),
+                        contentDescription = "Clear",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .size(12.dp)
+                            .clickable { state.hierarchyFilter = "" }
+                    )
+                }
             }
         }
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(28.dp)
-                .clickable { rootExpanded = !rootExpanded }
-                .padding(horizontal = 8.dp),
+                .padding(horizontal = 4.dp, vertical = 3.dp)
+                .height(25.dp)
+                .clip(RoundedCornerShape(4.dp))
+                .background(
+                    if (state.selectedNodeId < 0) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                    } else {
+                        Color.Transparent
+                    }
+                )
+                .clickable {
+                    rootExpanded = !rootExpanded
+                    state.selectedNodeId = -1
+                    state.rightPanelTab = RightPanelTab.Environment
+                }
+                .padding(horizontal = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(
                 imageVector = BbeIcons.get(if (rootExpanded) "expand_more" else "chevron_right"),
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(14.dp)
+                modifier = Modifier.size(13.dp)
             )
             Icon(
-                imageVector = BbeIcons.get("scene_root"),
+                imageVector = BbeIcons.get("cube"),
                 contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(14.dp)
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(13.dp)
             )
             Text(
-                text = "Scene Root",
-                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                text = "Scene",
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontWeight = FontWeight.Medium,
+                    fontSize = 11.sp
+                ),
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "${state.nodes.size}",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
@@ -232,29 +289,23 @@ fun SceneHierarchyPanel(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(14.dp),
+                        .padding(10.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(
-                            imageVector = BbeIcons.get("layers"),
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
-                            modifier = Modifier.size(22.dp)
-                        )
                         Text(
                             text = if (state.nodes.isEmpty()) "Empty Scene" else "No Matches",
-                            style = MaterialTheme.typography.labelMedium,
+                            style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         if (state.nodes.isEmpty()) {
                             Text(
-                                text = "Tap + to add nodes",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                text = "Tap + to add",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
                             )
                         }
                     }
@@ -262,17 +313,14 @@ fun SceneHierarchyPanel(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 14.dp, end = 6.dp, top = 2.dp, bottom = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                    contentPadding = PaddingValues(start = 12.dp, end = 4.dp, top = 1.dp, bottom = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
                 ) {
                     items(filteredNodes, key = { it.id }) { node ->
                         CompactNodeRow(
                             node = node,
                             selected = node.id == state.selectedNodeId,
-                            onSelect = {
-                                state.selectNode(node.id)
-                                state.rightPanelTab = RightPanelTab.Inspector
-                            },
+                            onSelect = { state.selectNode(node.id) },
                             onToggleVisible = { state.toggleVisibility(node.id) },
                             onToggleLock = { state.toggleLock(node.id) },
                             onDelete = { state.removeNode(node.id) }
@@ -294,12 +342,7 @@ private fun CompactNodeRow(
     onDelete: () -> Unit
 ) {
     val bgColor = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f)
-    } else {
-        Color.Transparent
-    }
-    val borderColor = if (selected) {
-        MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
     } else {
         Color.Transparent
     }
@@ -308,37 +351,36 @@ private fun CompactNodeRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(30.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .height(25.dp)
+            .clip(RoundedCornerShape(4.dp))
             .background(bgColor)
-            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
             .clickable(onClick = onSelect)
-            .padding(horizontal = 6.dp),
+            .padding(horizontal = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Box(
             modifier = Modifier
-                .width(8.dp)
+                .width(6.dp)
                 .height(1.dp)
-                .background(MaterialTheme.colorScheme.outlineVariant)
+                .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
         )
         Icon(
             imageVector = if (node.iconKey.isNotEmpty()) BbeIcons.get(node.iconKey) else BbeIcons.forNodeKind(node.kind),
             contentDescription = node.kind.displayLabel,
-            tint = if (node.visible) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
-            modifier = Modifier.size(14.dp)
+            tint = if (node.visible) accent else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+            modifier = Modifier.size(13.dp)
         )
         Text(
             text = node.name,
             style = MaterialTheme.typography.bodySmall.copy(
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                fontSize = 11.5.sp
+                fontSize = 11.sp
             ),
             color = if (node.visible) {
                 MaterialTheme.colorScheme.onSurface
             } else {
-                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
             },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -348,28 +390,30 @@ private fun CompactNodeRow(
             imageVector = BbeIcons.get(if (node.visible) "visibility" else "visibility_off"),
             contentDescription = "Visibility",
             tint = if (node.visible) {
-                MaterialTheme.colorScheme.onSurfaceVariant
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
             } else {
-                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f)
             },
             modifier = Modifier
-                .size(14.dp)
+                .size(12.dp)
                 .clickable(onClick = onToggleVisible)
         )
-        Icon(
-            imageVector = BbeIcons.get(if (node.locked) "lock" else "delete_outline"),
-            contentDescription = if (node.locked) "Unlock" else "Delete",
-            tint = if (node.locked) {
-                BbeColors.AccentAmber
-            } else {
-                MaterialTheme.colorScheme.error.copy(alpha = 0.78f)
-            },
-            modifier = Modifier
-                .size(14.dp)
-                .clickable {
-                    if (node.locked) onToggleLock() else onDelete()
-                }
-        )
+        if (selected || node.locked) {
+            Icon(
+                imageVector = BbeIcons.get(if (node.locked) "lock" else "delete_outline"),
+                contentDescription = if (node.locked) "Unlock" else "Delete",
+                tint = if (node.locked) {
+                    BbeColors.AccentAmber
+                } else {
+                    MaterialTheme.colorScheme.error.copy(alpha = 0.78f)
+                },
+                modifier = Modifier
+                    .size(12.dp)
+                    .clickable {
+                        if (node.locked) onToggleLock() else onDelete()
+                    }
+            )
+        }
     }
 }
 

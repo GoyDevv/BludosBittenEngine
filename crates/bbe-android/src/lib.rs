@@ -8,13 +8,14 @@ use bbe_engine::gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
     pick_gizmo_axis, pick_scene_node,
 };
-use bbe_engine::playtest::{PlaytestSession, TransformSnapshot};
+use bbe_engine::playtest::{PhysicsBodyConfig, PlaytestSession, TransformSnapshot};
+use std::collections::HashMap;
 use bbe_engine::scene::SkyMode;
 use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams, PrimitiveShape};
 use jni::EnvUnowned;
 use jni::objects::{JClass, JFloatArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -25,6 +26,7 @@ const BACKEND_VULKAN: u8 = 1;
 const BACKEND_GLES3: u8 = 2;
 
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(BACKEND_NONE);
+static RENDER_FPS_X10: AtomicU32 = AtomicU32::new(0);
 
 enum RenderCmd {
     Create {
@@ -92,6 +94,7 @@ struct SharedEditorScene {
     aspect: f32,
     drag: Option<ActiveDrag>,
     playtest: Option<PlaytestSession>,
+    physics_configs: HashMap<u64, PhysicsBodyConfig>,
 }
 
 impl Default for SharedEditorScene {
@@ -101,6 +104,7 @@ impl Default for SharedEditorScene {
             aspect: 16.0 / 9.0,
             drag: None,
             playtest: None,
+            physics_configs: HashMap::new(),
         }
     }
 }
@@ -108,7 +112,7 @@ impl Default for SharedEditorScene {
 impl SharedEditorScene {
     fn gizmo_scale_for(&self, origin: [f32; 3]) -> f32 {
         let cam_pos = self.params.camera_position();
-        ((cam_pos - Vec3::from_array(origin)).length() * 0.22).clamp(0.55, 4.0)
+        ((cam_pos - Vec3::from_array(origin)).length() * 0.125).clamp(0.30, 2.0)
     }
 
     fn cast_ray(&self, norm_x: f32, norm_y: f32) -> CameraRay {
@@ -192,22 +196,44 @@ impl SharedEditorScene {
                 obj.rotation_deg,
                 obj.scale,
             );
-            obj.position = new_pos;
-            obj.rotation_deg = new_rot;
-            obj.scale = new_scale;
+            let snap = self.params.snap_enabled;
+            let (final_pos, final_rot, final_scale) = if snap {
+                (
+                    [
+                        (new_pos[0] * 4.0).round() / 4.0,
+                        (new_pos[1] * 4.0).round() / 4.0,
+                        (new_pos[2] * 4.0).round() / 4.0,
+                    ],
+                    [
+                        (new_rot[0] / 15.0).round() * 15.0,
+                        (new_rot[1] / 15.0).round() * 15.0,
+                        (new_rot[2] / 15.0).round() * 15.0,
+                    ],
+                    [
+                        ((new_scale[0] * 10.0).round() / 10.0).max(0.1),
+                        ((new_scale[1] * 10.0).round() / 10.0).max(0.1),
+                        ((new_scale[2] * 10.0).round() / 10.0).max(0.1),
+                    ],
+                )
+            } else {
+                (new_pos, new_rot, new_scale)
+            };
+            obj.position = final_pos;
+            obj.rotation_deg = final_rot;
+            obj.scale = final_scale;
             if let Some(d) = self.drag.as_mut() {
                 d.prev_ray = curr_ray;
             }
             return Some([
-                new_pos[0],
-                new_pos[1],
-                new_pos[2],
-                new_rot[0],
-                new_rot[1],
-                new_rot[2],
-                new_scale[0],
-                new_scale[1],
-                new_scale[2],
+                final_pos[0],
+                final_pos[1],
+                final_pos[2],
+                final_rot[0],
+                final_rot[1],
+                final_rot[2],
+                final_scale[0],
+                final_scale[1],
+                final_scale[2],
             ]);
         }
 
@@ -311,9 +337,49 @@ impl SharedEditorScene {
         if node_id != 0 {
             self.params.objects.retain(|o| o.id != node_id);
             self.params.lights.retain(|l| l.id != node_id);
+            self.physics_configs.remove(&node_id);
         }
         if self.params.selected_node_id == Some(node_id) {
             self.params.selected_node_id = None;
+        }
+    }
+
+    fn set_node_physics(
+        &mut self,
+        node_id: u64,
+        enabled: bool,
+        is_static: bool,
+        mass: f32,
+        restitution: f32,
+        gravity_scale: f32,
+    ) {
+        if !enabled {
+            self.physics_configs.remove(&node_id);
+            return;
+        }
+        let shape_kind = self
+            .params
+            .objects
+            .iter()
+            .find(|o| o.id == node_id)
+            .map(|o| o.shape as u32)
+            .unwrap_or(0);
+        self.physics_configs.insert(
+            node_id,
+            PhysicsBodyConfig {
+                shape_kind,
+                enabled: true,
+                is_static,
+                mass: mass.max(0.05),
+                restitution: restitution.clamp(0.0, 1.0),
+                gravity_scale: gravity_scale.clamp(0.0, 5.0),
+            },
+        );
+    }
+
+    fn set_playtest_paused(&mut self, paused: bool) {
+        if let Some(session) = self.playtest.as_mut() {
+            session.set_paused(paused);
         }
     }
 
@@ -324,11 +390,16 @@ impl SharedEditorScene {
                 .objects
                 .iter()
                 .filter(|o| o.id != 0)
-                .map(|o| TransformSnapshot {
-                    id: o.id,
-                    position: o.position,
-                    rotation_deg: o.rotation_deg,
-                    scale: o.scale,
+                .map(|o| {
+                    let mut phys = self.physics_configs.get(&o.id).copied().unwrap_or_default();
+                    phys.shape_kind = o.shape as u32;
+                    TransformSnapshot {
+                        id: o.id,
+                        position: o.position,
+                        rotation_deg: o.rotation_deg,
+                        scale: o.scale,
+                        physics: phys,
+                    }
                 })
                 .collect();
             match PlaytestSession::start(script_source, snapshots) {
@@ -358,12 +429,28 @@ impl SharedEditorScene {
 
     fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
         let session = self.playtest.as_mut()?;
+        if session.is_paused() {
+            return None;
+        }
         match session.step(dt) {
             Ok(tick) => {
+                for update in &tick.body_updates {
+                    if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == update.id) {
+                        obj.position = update.position;
+                        obj.rotation_deg = update.rotation_deg;
+                    }
+                }
                 for obj in &mut self.params.objects {
                     if obj.id != 0 {
-                        obj.rotation_deg[1] =
-                            (obj.rotation_deg[1] + tick.rotation_delta_y_deg).rem_euclid(360.0);
+                        let has_phys = self
+                            .physics_configs
+                            .get(&obj.id)
+                            .map(|p| p.enabled)
+                            .unwrap_or(false);
+                        if !has_phys {
+                            obj.rotation_deg[1] =
+                                (obj.rotation_deg[1] + tick.rotation_delta_y_deg).rem_euclid(360.0);
+                        }
                     }
                 }
                 Some(self.params.clone())
@@ -589,8 +676,11 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
     #[cfg(target_os = "android")]
     let mut active_window: *mut ndk_sys::ANativeWindow = std::ptr::null_mut();
     let mut last_tick = Instant::now();
+    let mut fps_window_start = Instant::now();
+    let mut fps_frame_count: u32 = 0;
 
     loop {
+        let mut pending_params: Option<LiveSceneParams> = None;
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 RenderCmd::Create {
@@ -662,14 +752,7 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                     }
                 }
                 RenderCmd::SyncParams(params) => {
-                    #[cfg(target_os = "android")]
-                    if let Some(r) = renderer.as_mut() {
-                        r.set_params(*params);
-                    }
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        let _ = params;
-                    }
+                    pending_params = Some(*params);
                 }
                 RenderCmd::Destroy => {
                     #[cfg(target_os = "android")]
@@ -682,6 +765,17 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                         }
                     }
                 }
+            }
+        }
+
+        if let Some(params) = pending_params {
+            #[cfg(target_os = "android")]
+            if let Some(r) = renderer.as_mut() {
+                r.set_params(params);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = params;
             }
         }
 
@@ -704,7 +798,19 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
         #[cfg(target_os = "android")]
         if let Some(r) = renderer.as_mut() {
             r.render_frame();
+            fps_frame_count = fps_frame_count.saturating_add(1);
+            let elapsed = fps_window_start.elapsed().as_secs_f32();
+            if elapsed >= 0.5 {
+                let fps_x10 = ((fps_frame_count as f32 / elapsed) * 10.0).round().clamp(0.0, 2400.0) as u32;
+                RENDER_FPS_X10.store(fps_x10, Ordering::Relaxed);
+                fps_frame_count = 0;
+                fps_window_start = Instant::now();
+            }
             continue;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (&mut fps_window_start, &mut fps_frame_count);
         }
 
         thread::sleep(std::time::Duration::from_millis(4));
@@ -800,6 +906,34 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceDestroyed
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_measuredRenderFps<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jfloat {
+    RENDER_FPS_X10.load(Ordering::Relaxed) as f32 * 0.1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getCameraOrientation<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JFloatArray<'local> {
+    let vals = if let Ok(scene) = scene_state().lock() {
+        [scene.params.camera_yaw, scene.params.camera_pitch]
+    } else {
+        [0.0, 0.14]
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_float_array(2)?;
+            arr.set_region(env, 0, &vals)?;
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -808,6 +942,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
     turbidity: jfloat,
     gi_intensity: jfloat,
     exposure: jfloat,
+    sun_angle_deg: jfloat,
+    atmosphere_density: jfloat,
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.sky_mode = sky_mode_to_u32(sky_mode_from_jint(sky_mode));
@@ -815,6 +951,67 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
         scene.params.turbidity = turbidity.clamp(1.0, 10.0);
         scene.params.gi_intensity = gi_intensity.clamp(0.0, 4.0);
         scene.params.exposure = exposure.clamp(0.05, 4.0);
+        scene.params.sun_angle_deg = sun_angle_deg.rem_euclid(360.0);
+        scene.params.atmosphere_density = atmosphere_density.clamp(0.0, 1.0);
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcess<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    tonemap_mode: jint,
+    pp_exposure: jfloat,
+    contrast: jfloat,
+    saturation: jfloat,
+    vignette_intensity: jfloat,
+    vignette_smoothness: jfloat,
+    bloom_intensity: jfloat,
+    bloom_threshold: jfloat,
+    ao_intensity: jfloat,
+    grain_intensity: jfloat,
+    temperature: jfloat,
+    tint: jfloat,
+    chromatic_intensity: jfloat,
+    sharpen_strength: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.tonemap_mode = tonemap_mode.clamp(0, 2) as u32;
+        scene.params.pp_exposure = pp_exposure.clamp(0.1, 3.0);
+        scene.params.contrast = contrast.clamp(0.4, 2.0);
+        scene.params.saturation = saturation.clamp(0.0, 2.5);
+        scene.params.vignette_intensity = vignette_intensity.clamp(0.0, 1.0);
+        scene.params.vignette_smoothness = vignette_smoothness.clamp(0.05, 1.0);
+        scene.params.bloom_intensity = bloom_intensity.clamp(0.0, 2.5);
+        scene.params.bloom_threshold = bloom_threshold.clamp(0.1, 3.0);
+        scene.params.ao_intensity = ao_intensity.clamp(0.0, 2.0);
+        scene.params.grain_intensity = grain_intensity.clamp(0.0, 1.0);
+        scene.params.temperature = temperature.clamp(-1.0, 1.0);
+        scene.params.tint = tint.clamp(-1.0, 1.0);
+        scene.params.chromatic_intensity = chromatic_intensity.clamp(0.0, 1.0);
+        scene.params.sharpen_strength = sharpen_strength.clamp(0.0, 1.0);
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateViewportOptions<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    is_ortho: jboolean,
+    shading_mode: jint,
+    snap_enabled: jboolean,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.is_ortho = is_ortho;
+        scene.params.shading_mode = shading_mode.clamp(0, 2) as u32;
+        scene.params.snap_enabled = snap_enabled;
         let snapshot = scene.params.clone();
         drop(scene);
         send_params_snapshot(snapshot);
@@ -877,7 +1074,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setGizmoMode<'loca
     mode: jint,
 ) {
     if let Ok(mut scene) = scene_state().lock() {
-        scene.params.gizmo_mode = (mode.clamp(0, 2)) as u32;
+        scene.params.gizmo_mode = (mode.clamp(0, 3)) as u32;
         let snapshot = scene.params.clone();
         drop(scene);
         send_params_snapshot(snapshot);
@@ -1088,6 +1285,44 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestMode<'l
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodePhysics<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    enabled: jboolean,
+    is_static: jboolean,
+    mass: jfloat,
+    restitution: jfloat,
+    gravity_scale: jfloat,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.set_node_physics(
+            node_id as u64,
+            enabled,
+            is_static,
+            mass,
+            restitution,
+            gravity_scale,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestPaused<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    paused: jboolean,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.set_playtest_paused(paused);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_exportProjectPak<'local>(
     mut unowned_env: EnvUnowned<'local>,
@@ -1262,6 +1497,36 @@ mod tests {
             .expect("default cube")
             .rotation_deg[1];
         assert!(rot_after.abs() < 1e-4);
+    }
+
+    #[test]
+    fn playtest_simulates_rigid_body_gravity_and_restores_on_stop() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(
+            5,
+            0,
+            [0.0, 4.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.7, 0.7, 0.7],
+            0.1,
+            0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        scene.set_node_physics(5, true, false, 1.0, 0.3, 1.0);
+        assert_eq!(scene.set_playtest_mode(true, "fn on_update(dt: f64) -> f64 { return 0.0 }
+"), "OK: Playing");
+        for _ in 0..60 {
+            let _ = scene.step_playtest_if_active(1.0 / 60.0);
+        }
+        let y_during = scene.params.objects.iter().find(|o| o.id == 5).unwrap().position[1];
+        assert!(y_during < 2.0, "expected rigid body to fall, got y={y_during}");
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        let y_after = scene.params.objects.iter().find(|o| o.id == 5).unwrap().position[1];
+        assert!((y_after - 4.0).abs() < 1e-4, "expected restored y=4.0, got {y_after}");
     }
 
     #[test]

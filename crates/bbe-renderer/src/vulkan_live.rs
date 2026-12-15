@@ -19,7 +19,7 @@ use bbe_core::{Mat4, Vec3};
 use std::f32::consts::TAU;
 use std::ffi::CStr;
 
-const SHADOW_SIZE: u32 = 1024;
+const SHADOW_SIZE: u32 = 2048;
 const SKY_SH_SAMPLES: u32 = 256;
 const FRAMES_IN_FLIGHT: usize = 2;
 const GIZMO_MAX_VERTICES: usize = 4096;
@@ -42,6 +42,25 @@ pub struct LiveSceneParams {
     pub gizmo_mode: u32,
     pub active_gizmo_axis: u32,
     pub selected_node_id: Option<u64>,
+    pub sun_angle_deg: f32,
+    pub atmosphere_density: f32,
+    pub is_ortho: bool,
+    pub shading_mode: u32,
+    pub snap_enabled: bool,
+    pub tonemap_mode: u32,
+    pub pp_exposure: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub vignette_intensity: f32,
+    pub vignette_smoothness: f32,
+    pub bloom_intensity: f32,
+    pub bloom_threshold: f32,
+    pub ao_intensity: f32,
+    pub grain_intensity: f32,
+    pub temperature: f32,
+    pub tint: f32,
+    pub chromatic_intensity: f32,
+    pub sharpen_strength: f32,
     pub objects: Vec<LiveSceneObject>,
     pub lights: Vec<LiveLight>,
 }
@@ -64,6 +83,25 @@ impl Default for LiveSceneParams {
             gizmo_mode: 0,
             active_gizmo_axis: 0,
             selected_node_id: None,
+            sun_angle_deg: 38.0,
+            atmosphere_density: 0.45,
+            is_ortho: false,
+            shading_mode: 0,
+            snap_enabled: false,
+            tonemap_mode: 0,
+            pp_exposure: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            vignette_intensity: 0.0,
+            vignette_smoothness: 0.45,
+            bloom_intensity: 0.0,
+            bloom_threshold: 0.9,
+            ao_intensity: 1.0,
+            grain_intensity: 0.0,
+            temperature: 0.0,
+            tint: 0.0,
+            chromatic_intensity: 0.0,
+            sharpen_strength: 0.0,
             objects: vec![
                 LiveSceneObject {
                     id: 0,
@@ -94,7 +132,7 @@ impl LiveSceneParams {
     pub fn evaluate_celestial(&self) -> CelestialLight {
         let day_fraction = self.time_of_day_hours.rem_euclid(24.0) / 24.0;
         let elevation = (day_fraction - 0.25) * TAU;
-        let az = 38.0_f32.to_radians();
+        let az = self.sun_angle_deg.to_radians();
 
         let sun_y = elevation.sin();
         let sun_horiz = elevation.cos();
@@ -158,8 +196,8 @@ impl LiveSceneParams {
         AtmosphereParams {
             sun_direction: cel.sun_dir,
             sun_intensity: if self.sun_enabled { 22.0 } else { 8.0 },
-            turbidity,
-            mie_g: 0.76,
+            turbidity: (turbidity * (0.55 + self.atmosphere_density.clamp(0.0, 1.0))).clamp(1.0, 10.0),
+            mie_g: (0.65 + self.atmosphere_density.clamp(0.0, 1.0) * 0.22).clamp(0.4, 0.92),
             ground_albedo: Vec3::new(0.18, 0.16, 0.14),
             exposure: (0.25 * self.exposure.max(0.05)).max(0.01),
         }
@@ -168,6 +206,8 @@ impl LiveSceneParams {
     pub fn sky_cache_key_changed(&self, prev: &Self) -> bool {
         (self.time_of_day_hours - prev.time_of_day_hours).abs() > 1e-3
             || (self.turbidity - prev.turbidity).abs() > 1e-3
+            || (self.sun_angle_deg - prev.sun_angle_deg).abs() > 1e-2
+            || (self.atmosphere_density - prev.atmosphere_density).abs() > 1e-3
             || self.sky_mode != prev.sky_mode
             || self.sun_enabled != prev.sun_enabled
     }
@@ -192,7 +232,14 @@ impl LiveSceneParams {
         let camera_pos = self.camera_position();
         let target = self.camera_target();
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
-        let proj = Mat4::perspective_rh(42.0_f32.to_radians(), aspect.max(1e-4), 0.1, 80.0);
+        let asp = aspect.max(1e-4);
+        let proj = if self.is_ortho {
+            let half_h = (self.camera_dist * 0.42).clamp(1.2, 16.0);
+            let half_w = half_h * asp;
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.1, 100.0)
+        } else {
+            Mat4::perspective_rh(42.0_f32.to_radians(), asp, 0.1, 80.0)
+        };
         (proj * view).to_cols_array_2d()
     }
 
@@ -226,6 +273,11 @@ struct SceneUniform {
     point_lights_pos_range: [[f32; 4]; 4],
     point_lights_color_int: [[f32; 4]; 4],
     point_light_count: [u32; 4],
+    post_params_a: [f32; 4],
+    post_params_b: [f32; 4],
+    post_params_c: [f32; 4],
+    post_params_d: [f32; 4],
+    screen_size: [f32; 4],
 }
 
 struct BufferAlloc {
@@ -294,6 +346,7 @@ pub struct VulkanLiveRenderer {
     render_finished: Vec<vk::Semaphore>,
     in_flight: [vk::Fence; FRAMES_IN_FLIGHT],
     frame_index: usize,
+    frame_counter: u64,
     params: LiveSceneParams,
     baked_sky_params: LiveSceneParams,
     baked_objects: Vec<LiveSceneObject>,
@@ -514,7 +567,7 @@ impl VulkanLiveRenderer {
         let atmo_params = initial_params.atmosphere_params();
         let cached_sky_sh =
             bake_atmosphere_sh(&atmo_params, SKY_SH_SAMPLES).convolve_lambertian();
-        let (init_scene, init_atmo) = build_uniforms(&initial_params, extent, &cached_sky_sh);
+        let (init_scene, init_atmo) = build_uniforms(&initial_params, extent, &cached_sky_sh, 0);
 
         let scene_ubos = [
             create_buffer_with_data(
@@ -956,6 +1009,7 @@ impl VulkanLiveRenderer {
             render_finished,
             in_flight,
             frame_index: 0,
+            frame_counter: 0,
             baked_sky_params: initial_params.clone(),
             baked_objects: initial_params.objects.clone(),
             params: initial_params,
@@ -1124,7 +1178,8 @@ impl RenderBackend for VulkanLiveRenderer {
             Err(e) => return Err(RenderError::Vulkan(e)),
         };
 
-        let (scene_u, atmo_u) = build_uniforms(&self.params, self.extent, &self.cached_sky_sh);
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let (scene_u, atmo_u) = build_uniforms(&self.params, self.extent, &self.cached_sky_sh, self.frame_counter);
         write_buffer_data(
             &self.device,
             &self.scene_ubos[fi],
@@ -1140,7 +1195,7 @@ impl RenderBackend for VulkanLiveRenderer {
         if self.params.gizmo_mode < 3 {
             if let Some(origin) = self.params.selected_origin() {
                 let cam_pos = self.params.camera_position();
-                let gizmo_scale = ((cam_pos - Vec3::from_array(origin)).length() * 0.22).clamp(0.55, 4.0);
+                let gizmo_scale = ((cam_pos - Vec3::from_array(origin)).length() * 0.125).clamp(0.30, 2.0);
                 let (verts, indices) = match self.params.gizmo_mode {
                     1 => build_rotate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
                     2 => build_scale_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
@@ -1425,16 +1480,13 @@ impl RenderBackend for VulkanLiveRenderer {
                 .wait_semaphores(&sig_sems)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
+            let _ = suboptimal;
             match self
                 .swapchain_loader
                 .queue_present(self.graphics_queue, &present)
             {
-                Ok(present_suboptimal) => {
-                    if suboptimal || present_suboptimal {
-                        self.recreate_swapchain(self.extent.width, self.extent.height)?;
-                    }
-                }
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) | Err(vk::Result::SUBOPTIMAL_KHR) => {
+                Ok(_) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.recreate_swapchain(self.extent.width, self.extent.height)?;
                 }
                 Err(e) => return Err(RenderError::Vulkan(e)),
@@ -1533,6 +1585,7 @@ fn build_uniforms(
     params: &LiveSceneParams,
     extent: vk::Extent2D,
     sky_sh: &ShL2,
+    frame_counter: u64,
 ) -> (SceneUniform, AtmosphereUniform) {
     let camera_pos = params.camera_position();
     let aspect = extent.width.max(1) as f32 / extent.height.max(1) as f32;
@@ -1542,13 +1595,14 @@ fn build_uniforms(
 
     let cel = params.evaluate_celestial();
     let light_dir = cel.active_light_dir;
-    let light_up = if light_dir.y.abs() > 0.98 {
+    let shadow_dir = Vec3::new(light_dir.x, light_dir.y.max(0.26), light_dir.z).normalize();
+    let light_up = if shadow_dir.y.abs() > 0.98 {
         Vec3::Z
     } else {
         Vec3::Y
     };
-    let light_view = Mat4::look_at_rh(light_dir * 16.0, Vec3::new(0.0, 0.5, 0.0), light_up);
-    let light_proj = Mat4::orthographic_rh(-8.5, 8.5, -8.5, 8.5, 1.0, 34.0);
+    let light_view = Mat4::look_at_rh(shadow_dir * 18.0, Vec3::new(0.0, 0.5, 0.0), light_up);
+    let light_proj = Mat4::orthographic_rh(-9.5, 9.5, -9.5, 9.5, 1.0, 38.0);
     let light_view_proj = light_proj * light_view;
 
     let exposure = params.exposure.max(0.05);
@@ -1578,6 +1632,35 @@ fn build_uniforms(
         ];
     }
 
+    let w_f = extent.width.max(1) as f32;
+    let h_f = extent.height.max(1) as f32;
+    let screen_size = [w_f, h_f, 1.0 / w_f, 1.0 / h_f];
+    let frame_t = (frame_counter % 1024) as f32 * 0.016;
+    let post_params_a = [
+        params.tonemap_mode as f32,
+        params.pp_exposure.clamp(0.1, 3.0),
+        params.contrast.clamp(0.4, 2.0),
+        params.saturation.clamp(0.0, 2.5),
+    ];
+    let post_params_b = [
+        params.vignette_intensity.clamp(0.0, 1.0),
+        params.vignette_smoothness.clamp(0.05, 1.0),
+        params.bloom_intensity.clamp(0.0, 2.5),
+        params.bloom_threshold.clamp(0.1, 3.0),
+    ];
+    let post_params_c = [
+        params.ao_intensity.clamp(0.0, 2.0),
+        params.grain_intensity.clamp(0.0, 1.0),
+        params.temperature.clamp(-1.0, 1.0),
+        params.tint.clamp(-1.0, 1.0),
+    ];
+    let post_params_d = [
+        params.chromatic_intensity.clamp(0.0, 1.0),
+        params.sharpen_strength.clamp(0.0, 1.0),
+        params.shading_mode as f32,
+        frame_t,
+    ];
+
     let sun_col = cel.active_light_color * exposure;
     let scene_u = SceneUniform {
         view_proj: view_proj_arr,
@@ -1590,10 +1673,20 @@ fn build_uniforms(
         point_lights_pos_range,
         point_lights_color_int,
         point_light_count: [light_count as u32, 0, 0, 0],
+        post_params_a,
+        post_params_b,
+        post_params_c,
+        post_params_d,
+        screen_size,
     };
 
     let atmo_params = params.atmosphere_params();
-    let atmo_u = atmo_params.to_uniform(inv_view_proj, camera_pos);
+    let mut atmo_u = atmo_params.to_uniform(inv_view_proj, camera_pos);
+    atmo_u.post_params_a = post_params_a;
+    atmo_u.post_params_b = post_params_b;
+    atmo_u.post_params_c = post_params_c;
+    atmo_u.post_params_d = post_params_d;
+    atmo_u.screen_size = screen_size;
     (scene_u, atmo_u)
 }
 
@@ -2524,7 +2617,7 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 528);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 608);
 
         let mut params = LiveSceneParams::default();
         assert_eq!(params.objects.len(), 1);
@@ -2556,7 +2649,7 @@ mod tests {
             width: 1280,
             height: 720,
         };
-        let (scene_u, _) = build_uniforms(&params, extent, &ShL2::default());
+        let (scene_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0);
         assert_eq!(scene_u.point_light_count[0], 1);
         assert_eq!(scene_u.point_lights_pos_range[0], [1.5, 2.5, -1.0, 9.0]);
         assert!(scene_u.point_lights_color_int[0][3] > 0.0);

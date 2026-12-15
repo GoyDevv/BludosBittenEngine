@@ -242,7 +242,7 @@ pub fn build_translate_gizmo(
     let mut verts = Vec::with_capacity(256);
     let mut indices = Vec::with_capacity(768);
 
-    push_cube(&mut verts, &mut indices, orig, 0.045 * s, COLOR_CENTER);
+    push_cube(&mut verts, &mut indices, orig, 0.028 * s, COLOR_CENTER);
     for axis_id in 1..=3 {
         let (axis, t0, t1) = axis_basis(axis_id);
         let color = axis_color(axis_id, active_axis);
@@ -254,8 +254,8 @@ pub fn build_translate_gizmo(
             t0,
             t1,
             0.0,
-            0.76 * s,
-            0.024 * s,
+            0.78 * s,
+            0.013 * s,
             10,
             color,
         );
@@ -266,9 +266,9 @@ pub fn build_translate_gizmo(
             axis,
             t0,
             t1,
-            0.76 * s,
+            0.78 * s,
             1.0 * s,
-            0.075 * s,
+            0.044 * s,
             12,
             color,
         );
@@ -298,7 +298,7 @@ pub fn build_rotate_gizmo(
             t0,
             t1,
             0.85 * s,
-            0.026 * s,
+            0.014 * s,
             36,
             8,
             color,
@@ -318,7 +318,7 @@ pub fn build_scale_gizmo(
     let mut verts = Vec::with_capacity(256);
     let mut indices = Vec::with_capacity(768);
 
-    push_cube(&mut verts, &mut indices, orig, 0.045 * s, COLOR_CENTER);
+    push_cube(&mut verts, &mut indices, orig, 0.028 * s, COLOR_CENTER);
     for axis_id in 1..=3 {
         let (axis, t0, t1) = axis_basis(axis_id);
         let color = axis_color(axis_id, active_axis);
@@ -331,11 +331,11 @@ pub fn build_scale_gizmo(
             t1,
             0.0,
             0.84 * s,
-            0.024 * s,
+            0.013 * s,
             10,
             color,
         );
-        push_cube(&mut verts, &mut indices, orig + axis * (0.91 * s), 0.068 * s, color);
+        push_cube(&mut verts, &mut indices, orig + axis * (0.91 * s), 0.038 * s, color);
     }
 
     (verts, indices)

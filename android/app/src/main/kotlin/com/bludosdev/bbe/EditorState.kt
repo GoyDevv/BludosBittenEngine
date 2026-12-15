@@ -44,8 +44,7 @@ enum class TransformMode(val shortLabel: String, val nativeCode: Int) {
 
 enum class RightPanelTab(val label: String) {
     Inspector("Inspector"),
-    PostProcess("Post-FX"),
-    Assets("Assets")
+    Environment("Environment")
 }
 
 enum class PostProcessEffectKind(
@@ -154,6 +153,14 @@ data class SpotLightProps(
     val coneAngleDeg: Float = 45.0f
 )
 
+data class PhysicsProps(
+    val bodyEnabled: Boolean = false,
+    val isStatic: Boolean = false,
+    val mass: Float = 1.0f,
+    val restitution: Float = 0.35f,
+    val gravityScale: Float = 1.0f
+)
+
 data class MeshProps(
     val posX: Float = 0.0f,
     val posY: Float = 0.5f,
@@ -168,7 +175,8 @@ data class MeshProps(
     val colorG: Float = 0.80f,
     val colorB: Float = 0.84f,
     val metallic: Float = 0.15f,
-    val roughness: Float = 0.45f
+    val roughness: Float = 0.45f,
+    val physics: PhysicsProps = PhysicsProps()
 )
 
 data class CameraProps(
@@ -240,14 +248,17 @@ class EditorStateHolder {
     var viewportProjection by mutableStateOf("Persp")
     var viewportShading by mutableStateOf("Shaded")
     var is2DMode by mutableStateOf(false)
-    var rightPanelTab by mutableStateOf(RightPanelTab.Inspector)
+    var rightPanelTab by mutableStateOf(RightPanelTab.Environment)
     var hierarchyFilter by mutableStateOf("")
+    var worldEnvironment by mutableStateOf(EnvironmentProps())
+    var worldSun by mutableStateOf(SunLightProps())
     var postProcess by mutableStateOf(PostProcessSettings())
 
     var isPlaying by mutableStateOf(false)
     var isPaused by mutableStateOf(false)
     var isScriptDrawerOpen by mutableStateOf(false)
     var isConsoleOpen by mutableStateOf(false)
+    var isAssetsDrawerOpen by mutableStateOf(false)
     var isExportDialogOpen by mutableStateOf(false)
     var isSettingsDialogOpen by mutableStateOf(false)
     var isIconCatalogOpen by mutableStateOf(false)
@@ -261,6 +272,8 @@ class EditorStateHolder {
     var exportStatus by mutableStateOf("")
 
     var fps by mutableFloatStateOf(60f)
+    var cameraYaw by mutableFloatStateOf(0.75f)
+    var cameraPitch by mutableFloatStateOf(0.45f)
     var backendLabel by mutableStateOf("Vulkan")
     var surfaceGeneration by mutableIntStateOf(0)
 
@@ -274,16 +287,17 @@ class EditorStateHolder {
         get() = nodes.firstOrNull { it.kind == NodeKind.Environment }
 
     val environmentProps: EnvironmentProps
-        get() = environmentNode?.environment ?: EnvironmentProps(
-            skyMode = SkyMode.Procedural,
-            timeOfDayHours = 0.0f,
-            turbidity = 1.5f,
-            giIntensity = 0.4f,
-            agxExposure = 0.85f
-        )
+        get() = environmentNode?.environment ?: worldEnvironment
 
-    val hasEnvironmentNode: Boolean
-        get() = environmentNode != null && environmentNode?.visible == true
+    val activeSunProps: SunLightProps
+        get() {
+            val sunNode = nodes.firstOrNull { it.kind == NodeKind.SunLight }
+            if (sunNode != null) {
+                val props = sunNode.sunLight ?: SunLightProps()
+                return props.copy(enabled = sunNode.visible && props.enabled)
+            }
+            return worldSun
+        }
 
     fun markDirty() {
         isDirty = true
@@ -304,6 +318,9 @@ class EditorStateHolder {
         nextNodeId = 1
         selectedNodeId = -1
         transformMode = TransformMode.Translate
+        rightPanelTab = RightPanelTab.Environment
+        worldEnvironment = EnvironmentProps()
+        worldSun = SunLightProps()
         postProcess = PostProcessSettings()
         scriptSource = DefaultBbScript
         scriptRevision = 1
@@ -325,6 +342,9 @@ class EditorStateHolder {
         nodes.addAll(data.nodes)
         nextNodeId = (data.nodes.maxOfOrNull { it.id } ?: 0) + 1
         selectedNodeId = data.nodes.firstOrNull()?.id ?: -1
+        rightPanelTab = if (selectedNodeId >= 0) RightPanelTab.Inspector else RightPanelTab.Environment
+        worldEnvironment = data.worldEnvironment
+        worldSun = data.worldSun
         postProcess = data.postProcess
         showGrid = data.showGrid
         scriptSource = data.scriptSource.ifBlank { DefaultBbScript }
@@ -341,6 +361,14 @@ class EditorStateHolder {
 
     fun selectNode(id: Int) {
         selectedNodeId = id
+        val node = nodes.firstOrNull { it.id == id }
+        if (node != null) {
+            rightPanelTab = if (node.kind == NodeKind.Environment) {
+                RightPanelTab.Environment
+            } else {
+                RightPanelTab.Inspector
+            }
+        }
     }
 
     fun toggleVisibility(id: Int) {
@@ -374,7 +402,7 @@ class EditorStateHolder {
     fun addNode(kind: NodeKind) {
         if (kind == NodeKind.Environment && nodes.any { it.kind == NodeKind.Environment }) {
             selectedNodeId = nodes.first { it.kind == NodeKind.Environment }.id
-            rightPanelTab = RightPanelTab.Inspector
+            rightPanelTab = RightPanelTab.Environment
             return
         }
         val count = nodes.count { it.kind == kind }
@@ -386,13 +414,13 @@ class EditorStateHolder {
                 id = id,
                 name = baseName,
                 kind = kind,
-                environment = EnvironmentProps()
+                environment = worldEnvironment
             )
             NodeKind.SunLight -> SceneNode(
                 id = id,
                 name = baseName,
                 kind = kind,
-                sunLight = SunLightProps()
+                sunLight = worldSun
             )
             NodeKind.PointLight -> SceneNode(
                 id = id,
@@ -439,7 +467,7 @@ class EditorStateHolder {
         }
         nodes.add(newNode)
         selectedNodeId = id
-        rightPanelTab = RightPanelTab.Inspector
+        rightPanelTab = if (kind == NodeKind.Environment) RightPanelTab.Environment else RightPanelTab.Inspector
         markDirty()
         log("Added ${newNode.name}")
     }
@@ -450,19 +478,34 @@ class EditorStateHolder {
         val removed = nodes.removeAt(idx)
         if (selectedNodeId == id) {
             selectedNodeId = nodes.firstOrNull()?.id ?: -1
+            if (selectedNodeId < 0) {
+                rightPanelTab = RightPanelTab.Environment
+            }
         }
         markDirty()
         log("Removed ${removed.name}")
     }
 
     fun updateEnvironment(transform: (EnvironmentProps) -> EnvironmentProps) {
+        val updated = transform(environmentProps)
+        worldEnvironment = updated
         val idx = nodes.indexOfFirst { it.kind == NodeKind.Environment }
         if (idx >= 0) {
             val cur = nodes[idx]
-            val env = cur.environment ?: EnvironmentProps()
-            nodes[idx] = cur.copy(environment = transform(env))
-            markDirty()
+            nodes[idx] = cur.copy(environment = updated)
         }
+        markDirty()
+    }
+
+    fun updateWorldSun(transform: (SunLightProps) -> SunLightProps) {
+        val updated = transform(activeSunProps)
+        worldSun = updated
+        val idx = nodes.indexOfFirst { it.kind == NodeKind.SunLight }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(sunLight = updated)
+        }
+        markDirty()
     }
 
     fun applySkyPreset(preset: SkyColorPreset) {
@@ -481,7 +524,9 @@ class EditorStateHolder {
         val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.SunLight }
         if (idx >= 0) {
             val cur = nodes[idx]
-            nodes[idx] = cur.copy(sunLight = transform(cur.sunLight ?: SunLightProps()))
+            val updated = transform(cur.sunLight ?: SunLightProps())
+            nodes[idx] = cur.copy(sunLight = updated)
+            worldSun = updated
             markDirty()
         }
     }
@@ -549,9 +594,9 @@ class EditorStateHolder {
         val srx = maybeSnap(rx, 15f)
         val sry = maybeSnap(ry, 15f)
         val srz = maybeSnap(rz, 15f)
-        val ssx = maybeSnap(sx, 0.25f).coerceAtLeast(0.05f)
-        val ssy = maybeSnap(sy, 0.25f).coerceAtLeast(0.05f)
-        val ssz = maybeSnap(sz, 0.25f).coerceAtLeast(0.05f)
+        val ssx = maybeSnap(sx, 0.1f).coerceAtLeast(0.05f)
+        val ssy = maybeSnap(sy, 0.1f).coerceAtLeast(0.05f)
+        val ssz = maybeSnap(sz, 0.1f).coerceAtLeast(0.05f)
         when (cur.kind) {
             NodeKind.Cube, NodeKind.Sphere, NodeKind.Plane, NodeKind.Empty -> {
                 val m = cur.mesh ?: MeshProps()

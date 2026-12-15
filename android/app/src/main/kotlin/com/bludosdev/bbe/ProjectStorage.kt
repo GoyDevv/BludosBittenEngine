@@ -28,6 +28,8 @@ data class SavedSceneData(
     val sceneName: String,
     val showGrid: Boolean,
     val nodes: List<SceneNode>,
+    val worldEnvironment: EnvironmentProps,
+    val worldSun: SunLightProps,
     val postProcess: PostProcessSettings,
     val scriptSource: String
 )
@@ -147,7 +149,14 @@ object ProjectStorage {
 
         writeProjectMeta(projectDir, project)
         File(scenesDir, "main.scene.json").writeText(
-            serializeScene("main.scene", true, emptyList(), PostProcessSettings()).toString(2),
+            serializeScene(
+                sceneName = "main.scene",
+                showGrid = true,
+                nodes = emptyList(),
+                worldEnvironment = EnvironmentProps(),
+                worldSun = SunLightProps(),
+                postProcess = PostProcessSettings()
+            ).toString(2),
             Charsets.UTF_8
         )
         File(scriptsDir, "main.bb").writeText(DefaultBbScript, Charsets.UTF_8)
@@ -170,6 +179,8 @@ object ProjectStorage {
             sceneName = state.sceneName,
             showGrid = state.showGrid,
             nodes = state.nodes.toList(),
+            worldEnvironment = state.environmentProps,
+            worldSun = state.activeSunProps,
             postProcess = state.postProcess
         )
         File(scenesDir, "main.scene.json").writeText(sceneJson.toString(2), Charsets.UTF_8)
@@ -183,7 +194,15 @@ object ProjectStorage {
         val scriptFile = File(dir, "scripts/main.bb")
         val script = if (scriptFile.exists()) scriptFile.readText(Charsets.UTF_8) else DefaultBbScript
         if (!sceneFile.exists()) {
-            return@runCatching SavedSceneData("main.scene", true, emptyList(), PostProcessSettings(), script)
+            return@runCatching SavedSceneData(
+                sceneName = "main.scene",
+                showGrid = true,
+                nodes = emptyList(),
+                worldEnvironment = EnvironmentProps(),
+                worldSun = SunLightProps(),
+                postProcess = PostProcessSettings(),
+                scriptSource = script
+            )
         }
         deserializeScene(JSONObject(sceneFile.readText(Charsets.UTF_8)), script)
     }
@@ -267,15 +286,59 @@ object ProjectStorage {
         File(dir, "project.json").writeText(meta.toString(2), Charsets.UTF_8)
     }
 
+    private fun serializeEnvironment(env: EnvironmentProps): JSONObject = JSONObject().apply {
+        put("skyMode", env.skyMode.name)
+        put("timeOfDayHours", env.timeOfDayHours.toDouble())
+        put("turbidity", env.turbidity.toDouble())
+        put("giIntensity", env.giIntensity.toDouble())
+        put("agxExposure", env.agxExposure.toDouble())
+        put("atmosphereDensity", env.atmosphereDensity.toDouble())
+        put("sunAngleDeg", env.sunAngleDeg.toDouble())
+        put("activePresetName", env.activePresetName)
+    }
+
+    private fun deserializeEnvironment(obj: JSONObject): EnvironmentProps = EnvironmentProps(
+        skyMode = runCatching { SkyMode.valueOf(obj.optString("skyMode", "Atmospheric")) }.getOrDefault(SkyMode.Atmospheric),
+        timeOfDayHours = obj.optDouble("timeOfDayHours", 11.5).toFloat(),
+        turbidity = obj.optDouble("turbidity", 2.0).toFloat(),
+        giIntensity = obj.optDouble("giIntensity", 1.0).toFloat(),
+        agxExposure = obj.optDouble("agxExposure", 1.0).toFloat(),
+        atmosphereDensity = obj.optDouble("atmosphereDensity", 0.45).toFloat(),
+        sunAngleDeg = obj.optDouble("sunAngleDeg", 38.0).toFloat(),
+        zenithColor = Color(0xFF1565C0),
+        horizonColor = Color(0xFF90CAF9),
+        activePresetName = obj.optString("activePresetName", "Clear Day")
+    )
+
+    private fun serializeSun(sun: SunLightProps): JSONObject = JSONObject().apply {
+        put("enabled", sun.enabled)
+        put("followSkyTime", sun.followSkyTime)
+        put("castShadows", sun.castShadows)
+        put("intensity", sun.intensity.toDouble())
+        put("shadowDistance", sun.shadowDistance.toDouble())
+    }
+
+    private fun deserializeSun(obj: JSONObject): SunLightProps = SunLightProps(
+        enabled = obj.optBoolean("enabled", true),
+        followSkyTime = obj.optBoolean("followSkyTime", true),
+        castShadows = obj.optBoolean("castShadows", true),
+        intensity = obj.optDouble("intensity", 3.2).toFloat(),
+        shadowDistance = obj.optDouble("shadowDistance", 80.0).toFloat()
+    )
+
     private fun serializeScene(
         sceneName: String,
         showGrid: Boolean,
         nodes: List<SceneNode>,
+        worldEnvironment: EnvironmentProps,
+        worldSun: SunLightProps,
         postProcess: PostProcessSettings
     ): JSONObject {
         val root = JSONObject()
         root.put("sceneName", sceneName)
         root.put("showGrid", showGrid)
+        root.put("worldEnvironment", serializeEnvironment(worldEnvironment))
+        root.put("worldSun", serializeSun(worldSun))
 
         val ppObj = JSONObject().apply {
             put("tonemapping", postProcess.tonemapping.name)
@@ -306,27 +369,8 @@ object ProjectStorage {
                 put("visible", node.visible)
                 put("locked", node.locked)
                 put("iconKey", node.iconKey)
-                node.environment?.let { env ->
-                    put("environment", JSONObject().apply {
-                        put("skyMode", env.skyMode.name)
-                        put("timeOfDayHours", env.timeOfDayHours.toDouble())
-                        put("turbidity", env.turbidity.toDouble())
-                        put("giIntensity", env.giIntensity.toDouble())
-                        put("agxExposure", env.agxExposure.toDouble())
-                        put("atmosphereDensity", env.atmosphereDensity.toDouble())
-                        put("sunAngleDeg", env.sunAngleDeg.toDouble())
-                        put("activePresetName", env.activePresetName)
-                    })
-                }
-                node.sunLight?.let { sun ->
-                    put("sunLight", JSONObject().apply {
-                        put("enabled", sun.enabled)
-                        put("followSkyTime", sun.followSkyTime)
-                        put("castShadows", sun.castShadows)
-                        put("intensity", sun.intensity.toDouble())
-                        put("shadowDistance", sun.shadowDistance.toDouble())
-                    })
-                }
+                node.environment?.let { put("environment", serializeEnvironment(it)) }
+                node.sunLight?.let { put("sunLight", serializeSun(it)) }
                 node.pointLight?.let { pl ->
                     put("pointLight", JSONObject().apply {
                         put("posX", pl.posX.toDouble())
@@ -375,6 +419,11 @@ object ProjectStorage {
                         put("colorB", m.colorB.toDouble())
                         put("metallic", m.metallic.toDouble())
                         put("roughness", m.roughness.toDouble())
+                        put("bodyEnabled", m.physics.bodyEnabled)
+                        put("isStatic", m.physics.isStatic)
+                        put("mass", m.physics.mass.toDouble())
+                        put("restitution", m.physics.restitution.toDouble())
+                        put("gravityScale", m.physics.gravityScale.toDouble())
                     })
                 }
                 node.camera?.let { c ->
@@ -395,6 +444,8 @@ object ProjectStorage {
     private fun deserializeScene(root: JSONObject, script: String): SavedSceneData {
         val sceneName = root.optString("sceneName", "main.scene")
         val showGrid = root.optBoolean("showGrid", true)
+        val worldEnv = root.optJSONObject("worldEnvironment")?.let { deserializeEnvironment(it) } ?: EnvironmentProps()
+        val worldSun = root.optJSONObject("worldSun")?.let { deserializeSun(it) } ?: SunLightProps()
 
         val ppObj = root.optJSONObject("postProcess")
         val postProcess = if (ppObj != null) {
@@ -447,29 +498,8 @@ object ProjectStorage {
                         visible = nObj.optBoolean("visible", true),
                         locked = nObj.optBoolean("locked", false),
                         iconKey = nObj.optString("iconKey", ""),
-                        environment = envObj?.let {
-                            EnvironmentProps(
-                                skyMode = runCatching { SkyMode.valueOf(it.optString("skyMode", "Atmospheric")) }.getOrDefault(SkyMode.Atmospheric),
-                                timeOfDayHours = it.optDouble("timeOfDayHours", 11.5).toFloat(),
-                                turbidity = it.optDouble("turbidity", 2.0).toFloat(),
-                                giIntensity = it.optDouble("giIntensity", 1.0).toFloat(),
-                                agxExposure = it.optDouble("agxExposure", 1.0).toFloat(),
-                                atmosphereDensity = it.optDouble("atmosphereDensity", 0.45).toFloat(),
-                                sunAngleDeg = it.optDouble("sunAngleDeg", 38.0).toFloat(),
-                                zenithColor = Color(0xFF1565C0),
-                                horizonColor = Color(0xFF90CAF9),
-                                activePresetName = it.optString("activePresetName", "Clear Day")
-                            )
-                        },
-                        sunLight = sunObj?.let {
-                            SunLightProps(
-                                enabled = it.optBoolean("enabled", true),
-                                followSkyTime = it.optBoolean("followSkyTime", true),
-                                castShadows = it.optBoolean("castShadows", true),
-                                intensity = it.optDouble("intensity", 3.2).toFloat(),
-                                shadowDistance = it.optDouble("shadowDistance", 80.0).toFloat()
-                            )
-                        },
+                        environment = envObj?.let { deserializeEnvironment(it) },
+                        sunLight = sunObj?.let { deserializeSun(it) },
                         pointLight = plObj?.let {
                             PointLightProps(
                                 posX = it.optDouble("posX", 0.0).toFloat(),
@@ -517,7 +547,14 @@ object ProjectStorage {
                                 colorG = it.optDouble("colorG", 0.80).toFloat(),
                                 colorB = it.optDouble("colorB", 0.84).toFloat(),
                                 metallic = it.optDouble("metallic", 0.15).toFloat(),
-                                roughness = it.optDouble("roughness", 0.45).toFloat()
+                                roughness = it.optDouble("roughness", 0.45).toFloat(),
+                                physics = PhysicsProps(
+                                    bodyEnabled = it.optBoolean("bodyEnabled", false),
+                                    isStatic = it.optBoolean("isStatic", false),
+                                    mass = it.optDouble("mass", 1.0).toFloat(),
+                                    restitution = it.optDouble("restitution", 0.35).toFloat(),
+                                    gravityScale = it.optDouble("gravityScale", 1.0).toFloat()
+                                )
                             )
                         },
                         camera = cObj?.let {
@@ -532,6 +569,6 @@ object ProjectStorage {
                 )
             }
         }
-        return SavedSceneData(sceneName, showGrid, nodes, postProcess, script)
+        return SavedSceneData(sceneName, showGrid, nodes, worldEnv, worldSun, postProcess, script)
     }
 }

@@ -20,6 +20,8 @@ object BbeNativeBridge {
 
     external fun engineVersion(): String
     external fun activeBackendName(): String
+    external fun measuredRenderFps(): Float
+    external fun getCameraOrientation(): FloatArray
     external fun onSurfaceCreated(surface: Surface, width: Int, height: Int)
     external fun onSurfaceChanged(width: Int, height: Int)
     external fun onSurfaceDestroyed()
@@ -28,7 +30,30 @@ object BbeNativeBridge {
         timeOfDayHours: Float,
         turbidity: Float,
         giIntensity: Float,
-        exposure: Float
+        exposure: Float,
+        sunAngleDeg: Float,
+        atmosphereDensity: Float
+    )
+    external fun updatePostProcess(
+        tonemapMode: Int,
+        ppExposure: Float,
+        contrast: Float,
+        saturation: Float,
+        vignetteIntensity: Float,
+        vignetteSmoothness: Float,
+        bloomIntensity: Float,
+        bloomThreshold: Float,
+        aoIntensity: Float,
+        grainIntensity: Float,
+        temperature: Float,
+        tint: Float,
+        chromaticIntensity: Float,
+        sharpenStrength: Float
+    )
+    external fun updateViewportOptions(
+        isOrtho: Boolean,
+        shadingMode: Int,
+        snapEnabled: Boolean
     )
     external fun updateSunLight(enabled: Boolean, intensity: Float, castShadows: Boolean)
     external fun orbitCamera(deltaYaw: Float, deltaPitch: Float, deltaZoom: Float)
@@ -62,7 +87,16 @@ object BbeNativeBridge {
         enabled: Boolean
     )
     external fun removeSceneNode(nodeId: Long)
+    external fun setNodePhysics(
+        nodeId: Long,
+        enabled: Boolean,
+        isStatic: Boolean,
+        mass: Float,
+        restitution: Float,
+        gravityScale: Float
+    )
     external fun setPlaytestMode(playing: Boolean, scriptSource: String): String
+    external fun setPlaytestPaused(paused: Boolean)
     external fun exportProjectPak(
         appName: String,
         packageId: String,

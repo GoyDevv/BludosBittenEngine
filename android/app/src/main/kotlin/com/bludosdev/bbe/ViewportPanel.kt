@@ -2,34 +2,24 @@ package com.bludosdev.bbe
 
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -37,12 +27,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.cos
 import kotlin.math.hypot
+import kotlin.math.sin
 
 @Composable
 fun ViewportPanel(
@@ -51,465 +45,341 @@ fun ViewportPanel(
     modifier: Modifier = Modifier
 ) {
     var activeGizmoAxis by remember { mutableIntStateOf(0) }
-    var objectModeMenuOpen by remember { mutableStateOf(false) }
-    var objectModeLabel by remember { mutableStateOf("Object") }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(BbeColors.CanvasBg)
     ) {
-        Row(
+        AndroidExternalSurface(
             modifier = Modifier
-                .fillMaxWidth()
-                .height(36.dp)
-                .background(MaterialTheme.colorScheme.surfaceContainer)
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = BbeIcons.get("chevron_left"),
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp)
-                )
-                Text(
-                    text = if (state.is2DMode) "2D VIEWPORT" else "3D VIEWPORT",
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.8.sp
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Icon(
-                    imageVector = BbeIcons.get("chevron_right"),
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp)
-                )
-            }
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                        val heightPx = size.height.toFloat().coerceAtLeast(1f)
+                        val startPos = firstDown.position
+                        val startNormX = (startPos.x / widthPx).coerceIn(0f, 1f)
+                        val startNormY = (startPos.y / heightPx).coerceIn(0f, 1f)
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                ViewportMiniChip(
-                    label = state.viewportProjection,
-                    active = false,
-                    onClick = {
-                        state.viewportProjection = if (state.viewportProjection == "Persp") "Ortho" else "Persp"
-                    }
-                )
-                ViewportMiniChip(
-                    label = state.viewportShading,
-                    active = false,
-                    onClick = {
-                        state.viewportShading = when (state.viewportShading) {
-                            "Shaded" -> "Wire"
-                            "Wire" -> "Unlit"
-                            else -> "Shaded"
-                        }
-                    }
-                )
-                ViewportMiniChip(
-                    label = "# Grid",
-                    active = state.showGrid,
-                    onClick = { state.showGrid = !state.showGrid }
-                )
-            }
-        }
+                        var hitAxis = runCatching {
+                            BbeNativeBridge.onViewportDragStart(startNormX, startNormY)
+                        }.getOrDefault(0)
+                        activeGizmoAxis = hitAxis
 
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
+                        var wasMultiTouch = false
+                        var totalTravel = 0f
+                        var lastSinglePos = startPos
+                        var prevCentroid = Offset.Zero
+                        var prevPinchDist = 0f
+                        var hadTwoPointers = false
 
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(BbeColors.CanvasBg)
-        ) {
-            AndroidExternalSurface(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(Unit) {
-                        awaitEachGesture {
-                            val firstDown = awaitFirstDown(requireUnconsumed = false)
-                            val widthPx = size.width.toFloat().coerceAtLeast(1f)
-                            val heightPx = size.height.toFloat().coerceAtLeast(1f)
-                            val startPos = firstDown.position
-                            val startNormX = (startPos.x / widthPx).coerceIn(0f, 1f)
-                            val startNormY = (startPos.y / heightPx).coerceIn(0f, 1f)
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) break
 
-                            var hitAxis = runCatching {
-                                BbeNativeBridge.onViewportDragStart(startNormX, startNormY)
-                            }.getOrDefault(0)
-                            activeGizmoAxis = hitAxis
+                                if (pressed.size >= 2) {
+                                    if (!wasMultiTouch) {
+                                        wasMultiTouch = true
+                                        if (hitAxis != 0) {
+                                            hitAxis = 0
+                                            activeGizmoAxis = 0
+                                            safeJni { BbeNativeBridge.onViewportDragEnd() }
+                                        }
+                                    }
+                                    val p0 = pressed[0].position
+                                    val p1 = pressed[1].position
+                                    var sumX = 0f
+                                    var sumY = 0f
+                                    for (change in pressed) {
+                                        sumX += change.position.x
+                                        sumY += change.position.y
+                                    }
+                                    val centroid = Offset(sumX / pressed.size, sumY / pressed.size)
+                                    val pinchDist = hypot(p1.x - p0.x, p1.y - p0.y)
 
-                            var wasMultiTouch = false
-                            var totalTravel = 0f
-                            var lastSinglePos = startPos
-                            var prevCentroid = Offset.Zero
-                            var prevPinchDist = 0f
-                            var hadTwoPointers = false
+                                    if (hadTwoPointers) {
+                                        val dx = centroid.x - prevCentroid.x
+                                        val dy = centroid.y - prevCentroid.y
+                                        val pinchDelta = pinchDist - prevPinchDist
+                                        if (dx != 0f || dy != 0f) {
+                                            safeJni {
+                                                BbeNativeBridge.panCamera(-dx * 0.0065f, dy * 0.0065f)
+                                            }
+                                        }
+                                        if (pinchDelta != 0f) {
+                                            safeJni {
+                                                BbeNativeBridge.orbitCamera(0f, 0f, -pinchDelta * 0.012f)
+                                            }
+                                        }
+                                    }
+                                    prevCentroid = centroid
+                                    prevPinchDist = pinchDist
+                                    hadTwoPointers = true
+                                    pressed.forEach { it.consume() }
+                                } else {
+                                    hadTwoPointers = false
+                                    val single = pressed[0]
+                                    if (!wasMultiTouch) {
+                                        val pos = single.position
+                                        val dx = pos.x - lastSinglePos.x
+                                        val dy = pos.y - lastSinglePos.y
+                                        val stepDist = hypot(dx, dy)
+                                        totalTravel += stepDist
+                                        lastSinglePos = pos
 
-                            try {
-                                while (true) {
-                                    val event = awaitPointerEvent()
-                                    val pressed = event.changes.filter { it.pressed }
-                                    if (pressed.isEmpty()) break
-
-                                    if (pressed.size >= 2) {
-                                        if (!wasMultiTouch) {
-                                            wasMultiTouch = true
+                                        if (stepDist > 0f) {
                                             if (hitAxis != 0) {
-                                                hitAxis = 0
-                                                activeGizmoAxis = 0
-                                                safeJni { BbeNativeBridge.onViewportDragEnd() }
-                                            }
-                                        }
-                                        val p0 = pressed[0].position
-                                        val p1 = pressed[1].position
-                                        var sumX = 0f
-                                        var sumY = 0f
-                                        for (change in pressed) {
-                                            sumX += change.position.x
-                                            sumY += change.position.y
-                                        }
-                                        val centroid = Offset(sumX / pressed.size, sumY / pressed.size)
-                                        val pinchDist = hypot(p1.x - p0.x, p1.y - p0.y)
-
-                                        if (hadTwoPointers) {
-                                            val dx = centroid.x - prevCentroid.x
-                                            val dy = centroid.y - prevCentroid.y
-                                            val pinchDelta = pinchDist - prevPinchDist
-                                            if (dx != 0f || dy != 0f) {
+                                                val currNormX = (pos.x / widthPx).coerceIn(0f, 1f)
+                                                val currNormY = (pos.y / heightPx).coerceIn(0f, 1f)
+                                                val updated = runCatching {
+                                                    BbeNativeBridge.onViewportDragMove(currNormX, currNormY)
+                                                }.getOrNull()
+                                                if (updated != null && updated.size >= 9) {
+                                                    state.updateSelectedNodeTransform(
+                                                        px = updated[0],
+                                                        py = updated[1],
+                                                        pz = updated[2],
+                                                        rx = updated[3],
+                                                        ry = updated[4],
+                                                        rz = updated[5],
+                                                        sx = updated[6],
+                                                        sy = updated[7],
+                                                        sz = updated[8]
+                                                    )
+                                                }
+                                            } else {
                                                 safeJni {
-                                                    BbeNativeBridge.panCamera(-dx * 0.0065f, dy * 0.0065f)
+                                                    BbeNativeBridge.orbitCamera(-dx * 0.0075f, -dy * 0.0065f, 0f)
                                                 }
+                                                state.cameraYaw -= dx * 0.0075f
+                                                state.cameraPitch = (state.cameraPitch - dy * 0.0065f).coerceIn(0.08f, 1.48f)
                                             }
-                                            if (pinchDelta != 0f) {
-                                                safeJni {
-                                                    BbeNativeBridge.orbitCamera(0f, 0f, -pinchDelta * 0.012f)
-                                                }
-                                            }
-                                        }
-                                        prevCentroid = centroid
-                                        prevPinchDist = pinchDist
-                                        hadTwoPointers = true
-                                        pressed.forEach { it.consume() }
-                                    } else {
-                                        hadTwoPointers = false
-                                        val single = pressed[0]
-                                        if (!wasMultiTouch) {
-                                            val pos = single.position
-                                            val dx = pos.x - lastSinglePos.x
-                                            val dy = pos.y - lastSinglePos.y
-                                            val stepDist = hypot(dx, dy)
-                                            totalTravel += stepDist
-                                            lastSinglePos = pos
-
-                                            if (stepDist > 0f) {
-                                                if (hitAxis != 0) {
-                                                    val currNormX = (pos.x / widthPx).coerceIn(0f, 1f)
-                                                    val currNormY = (pos.y / heightPx).coerceIn(0f, 1f)
-                                                    val updated = runCatching {
-                                                        BbeNativeBridge.onViewportDragMove(currNormX, currNormY)
-                                                    }.getOrNull()
-                                                    if (updated != null && updated.size >= 9) {
-                                                        state.updateSelectedNodeTransform(
-                                                            px = updated[0],
-                                                            py = updated[1],
-                                                            pz = updated[2],
-                                                            rx = updated[3],
-                                                            ry = updated[4],
-                                                            rz = updated[5],
-                                                            sx = updated[6],
-                                                            sy = updated[7],
-                                                            sz = updated[8]
-                                                        )
-                                                    }
-                                                } else {
-                                                    safeJni {
-                                                        BbeNativeBridge.orbitCamera(dx * 0.0075f, dy * 0.0065f, 0f)
-                                                    }
-                                                }
-                                                single.consume()
-                                            }
+                                            single.consume()
                                         }
                                     }
                                 }
+                            }
 
-                                if (!wasMultiTouch && hitAxis == 0 && totalTravel < 18f) {
-                                    val pickedId = runCatching {
-                                        BbeNativeBridge.onViewportTap(startNormX, startNormY)
-                                    }.getOrDefault(-1L)
-                                    if (pickedId > 0L && state.nodes.any { it.id == pickedId.toInt() }) {
-                                        state.selectNode(pickedId.toInt())
-                                    }
+                            if (!wasMultiTouch && hitAxis == 0 && totalTravel < 18f) {
+                                val pickedId = runCatching {
+                                    BbeNativeBridge.onViewportTap(startNormX, startNormY)
+                                }.getOrDefault(-1L)
+                                if (pickedId > 0L && state.nodes.any { it.id == pickedId.toInt() }) {
+                                    state.selectNode(pickedId.toInt())
                                 }
-                            } finally {
-                                if (hitAxis != 0) {
-                                    activeGizmoAxis = 0
-                                    safeJni { BbeNativeBridge.onViewportDragEnd() }
-                                }
+                            }
+                        } finally {
+                            if (hitAxis != 0) {
+                                activeGizmoAxis = 0
+                                safeJni { BbeNativeBridge.onViewportDragEnd() }
                             }
                         }
                     }
-            ) {
-                onSurface { surface, width, height ->
+                }
+        ) {
+            onSurface { surface, width, height ->
+                safeJni {
+                    BbeNativeBridge.onSurfaceCreated(surface, width, height)
+                    val resolved = BbeNativeBridge.activeBackendName()
+                    if (resolved != "None") {
+                        state.backendLabel = resolved
+                    }
+                }
+                state.surfaceGeneration++
+                surface.onChanged { newWidth, newHeight ->
                     safeJni {
-                        BbeNativeBridge.onSurfaceCreated(surface, width, height)
+                        BbeNativeBridge.onSurfaceChanged(newWidth, newHeight)
                         val resolved = BbeNativeBridge.activeBackendName()
                         if (resolved != "None") {
                             state.backendLabel = resolved
                         }
                     }
-                    state.surfaceGeneration++
-                    surface.onChanged { newWidth, newHeight ->
-                        safeJni {
-                            BbeNativeBridge.onSurfaceChanged(newWidth, newHeight)
-                            val resolved = BbeNativeBridge.activeBackendName()
-                            if (resolved != "None") {
-                                state.backendLabel = resolved
-                            }
-                        }
-                    }
-                    surface.onDestroyed {
-                        safeJni { BbeNativeBridge.onSurfaceDestroyed() }
-                    }
+                }
+                surface.onDestroyed {
+                    safeJni { BbeNativeBridge.onSurfaceDestroyed() }
                 }
             }
+        }
 
-            Column(
+        OrientationAxesGizmo(
+            yaw = state.cameraYaw,
+            pitch = state.cameraPitch,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(10.dp)
+                .size(60.dp)
+        )
+
+        if (activeGizmoAxis != 0) {
+            val axisName = when (activeGizmoAxis) {
+                1 -> "X"
+                2 -> "Y"
+                else -> "Z"
+            }
+            val axisColor = when (activeGizmoAxis) {
+                1 -> BbeColors.AxisX
+                2 -> BbeColors.AxisY
+                else -> BbeColors.AxisZ
+            }
+            Surface(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(10.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                shape = RoundedCornerShape(5.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.9f),
+                border = BorderStroke(1.dp, axisColor)
             ) {
-                Box {
-                    Surface(
-                        shape = RoundedCornerShape(7.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(7.dp))
-                            .clickable { objectModeMenuOpen = true }
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = BbeIcons.get("cube"),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Text(
-                                text = objectModeLabel,
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Icon(
-                                imageVector = BbeIcons.get("expand_more"),
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(14.dp)
-                            )
-                        }
-                    }
-                    DropdownMenu(
-                        expanded = objectModeMenuOpen,
-                        onDismissRequest = { objectModeMenuOpen = false }
-                    ) {
-                        listOf("Object", "Transform", "Lighting").forEach { mode ->
-                            DropdownMenuItem(
-                                text = { Text(mode, style = MaterialTheme.typography.bodySmall) },
-                                onClick = {
-                                    objectModeLabel = mode
-                                    objectModeMenuOpen = false
-                                }
-                            )
-                        }
-                    }
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        RailToolButton(
-                            iconKey = "select",
-                            contentDescription = "Select",
-                            active = state.transformMode == TransformMode.Select,
-                            onClick = { state.transformMode = TransformMode.Select }
-                        )
-                        RailToolButton(
-                            iconKey = "move",
-                            contentDescription = "Move",
-                            active = state.transformMode == TransformMode.Translate,
-                            onClick = { state.transformMode = TransformMode.Translate }
-                        )
-                        RailToolButton(
-                            iconKey = "rotate",
-                            contentDescription = "Rotate",
-                            active = state.transformMode == TransformMode.Rotate,
-                            onClick = { state.transformMode = TransformMode.Rotate }
-                        )
-                        RailToolButton(
-                            iconKey = "scale",
-                            contentDescription = "Scale",
-                            active = state.transformMode == TransformMode.Scale,
-                            onClick = { state.transformMode = TransformMode.Scale }
-                        )
-                        HorizontalDivider(
-                            modifier = Modifier.width(20.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-                        RailToolButton(
-                            iconKey = "snap",
-                            contentDescription = "Snap",
-                            active = state.snapEnabled,
-                            onClick = { state.snapEnabled = !state.snapEnabled }
-                        )
-                    }
-                }
+                Text(
+                    text = "${state.transformMode.shortLabel} $axisName",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = axisColor,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
             }
+        }
 
-            if (activeGizmoAxis != 0) {
-                val axisName = when (activeGizmoAxis) {
-                    1 -> "X"
-                    2 -> "Y"
-                    else -> "Z"
-                }
-                val axisColor = when (activeGizmoAxis) {
-                    1 -> BbeColors.AxisX
-                    2 -> BbeColors.AxisY
-                    else -> BbeColors.AxisZ
-                }
-                Surface(
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(8.dp),
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.80f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp),
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.9f),
-                    border = BorderStroke(1.dp, axisColor)
-                ) {
-                    Text(
-                        text = "${state.transformMode.shortLabel} $axisName",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = axisColor,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-            }
-
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(10.dp),
-                shape = RoundedCornerShape(7.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.86f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(BbeColors.AccentGreen)
-                    )
-                    Text(
-                        text = "${state.fps.toInt()} FPS  |  ${state.backendLabel}  |  v$engineVersion",
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (state.fps >= 45f) BbeColors.AccentGreen
+                            else if (state.fps >= 25f) BbeColors.AccentAmber
+                            else BbeColors.AccentRose
+                        )
+                )
+                Text(
+                    text = "${state.fps.toInt()} FPS  |  ${state.backendLabel}  |  v$engineVersion",
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.5.sp
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
             }
         }
     }
 }
 
-@Composable
-private fun ViewportMiniChip(
-    label: String,
-    active: Boolean,
-    onClick: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = if (active) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f)
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerHigh
-        },
-        border = BorderStroke(
-            1.dp,
-            if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outlineVariant
-        ),
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
-    ) {
-        Text(
-            text = label,
-            style = MaterialTheme.typography.labelSmall,
-            color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-        )
-    }
-}
+private data class AxisProjection(
+    val label: String,
+    val color: Color,
+    val endX: Float,
+    val endY: Float,
+    val depth: Float
+)
 
 @Composable
-private fun RailToolButton(
-    iconKey: String,
-    contentDescription: String,
-    active: Boolean,
-    onClick: () -> Unit
+private fun OrientationAxesGizmo(
+    yaw: Float,
+    pitch: Float,
+    modifier: Modifier = Modifier
 ) {
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = if (active) {
-            MaterialTheme.colorScheme.secondaryContainer
-        } else {
-            Color.Transparent
-        },
-        border = if (active) {
-            BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.7f))
-        } else {
-            null
-        },
-        modifier = Modifier
-            .size(30.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = BbeIcons.get(iconKey),
-                contentDescription = contentDescription,
-                tint = if (active) {
-                    MaterialTheme.colorScheme.secondary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(16.dp)
+    val labelPaint = remember {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            textSize = 24f
+            textAlign = android.graphics.Paint.Align.CENTER
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
+    }
+
+    Canvas(modifier = modifier) {
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.5f
+        val arm = size.minDimension * 0.34f
+
+        val cyw = cos(yaw)
+        val syw = sin(yaw)
+        val cph = cos(pitch)
+        val sph = sin(pitch)
+
+        val rightX = -syw
+        val rightY = 0f
+        val rightZ = cyw
+
+        val fwdX = -cyw * cph
+        val fwdY = -sph
+        val fwdZ = -syw * cph
+
+        val upX = rightY * fwdZ - rightZ * fwdY
+        val upY = rightZ * fwdX - rightX * fwdZ
+        val upZ = rightX * fwdY - rightY * fwdX
+
+        fun projectAxis(vx: Float, vy: Float, vz: Float, label: String, color: Color): AxisProjection {
+            val sx = vx * rightX + vy * rightY + vz * rightZ
+            val sy = vx * upX + vy * upY + vz * upZ
+            val sz = vx * fwdX + vy * fwdY + vz * fwdZ
+            return AxisProjection(
+                label = label,
+                color = color,
+                endX = cx + sx * arm,
+                endY = cy - sy * arm,
+                depth = sz
             )
         }
+
+        val axes = listOf(
+            projectAxis(1f, 0f, 0f, "X", BbeColors.AxisX),
+            projectAxis(0f, 1f, 0f, "Y", BbeColors.AxisY),
+            projectAxis(0f, 0f, 1f, "Z", BbeColors.AxisZ)
+        ).sortedByDescending { it.depth }
+
+        drawCircle(
+            color = Color(0x6612151C),
+            radius = size.minDimension * 0.46f,
+            center = Offset(cx, cy)
+        )
+
+        for (axis in axes) {
+            val end = Offset(axis.endX, axis.endY)
+            drawLine(
+                color = axis.color,
+                start = Offset(cx, cy),
+                end = end,
+                strokeWidth = 3.2f,
+                cap = StrokeCap.Round
+            )
+            drawCircle(
+                color = axis.color,
+                radius = 7.5f,
+                center = end
+            )
+            val dx = axis.endX - cx
+            val dy = axis.endY - cy
+            val len = hypot(dx, dy).coerceAtLeast(1f)
+            val lx = axis.endX + (dx / len) * 13f
+            val ly = axis.endY + (dy / len) * 13f + 7f
+            labelPaint.color = android.graphics.Color.argb(
+                255,
+                (axis.color.red * 255).toInt(),
+                (axis.color.green * 255).toInt(),
+                (axis.color.blue * 255).toInt()
+            )
+            drawContext.canvas.nativeCanvas.drawText(axis.label, lx, ly, labelPaint)
+        }
+
+        drawCircle(
+            color = Color(0xFFE2E8F0),
+            radius = 3.2f,
+            center = Offset(cx, cy)
+        )
     }
 }
