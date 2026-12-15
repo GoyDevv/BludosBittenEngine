@@ -628,6 +628,10 @@ object BbeIcons {
         NodeKind.Cube -> Icons.Rounded.ViewInAr
         NodeKind.Sphere -> Icons.Rounded.Lens
         NodeKind.Plane -> Icons.Rounded.GridOn
+        NodeKind.Cylinder -> Icons.Rounded.Hexagon
+        NodeKind.Capsule -> Icons.Rounded.RoundedCorner
+        NodeKind.AudioSource -> Icons.Rounded.SpatialAudio
+        NodeKind.TriggerZone -> Icons.Rounded.ModeStandby
         NodeKind.Empty -> Icons.Rounded.Adjust
     }
 }

@@ -62,12 +62,14 @@ private fun nativeKindForNode(kind: NodeKind): Int? = when (kind) {
     NodeKind.Plane -> 2
     NodeKind.PointLight -> 3
     NodeKind.SpotLight -> 4
-    NodeKind.Environment, NodeKind.SunLight, NodeKind.Camera, NodeKind.Empty -> null
+    NodeKind.Cylinder -> 5
+    NodeKind.Capsule -> 6
+    NodeKind.Environment, NodeKind.SunLight, NodeKind.Camera, NodeKind.AudioSource, NodeKind.TriggerZone, NodeKind.Empty -> null
 }
 
 private fun upsertNodeToNative(node: SceneNode, nativeKind: Int) {
     when (node.kind) {
-        NodeKind.Cube, NodeKind.Sphere, NodeKind.Plane -> {
+        NodeKind.Cube, NodeKind.Sphere, NodeKind.Plane, NodeKind.Cylinder, NodeKind.Capsule -> {
             val mesh = node.mesh ?: MeshProps()
             safeJni {
                 BbeNativeBridge.upsertSceneNode(
@@ -672,6 +674,20 @@ private fun EditorToolStrip(state: EditorStateHolder) {
             StripIconToggle("cube", "Add Cube", false) { state.addNode(NodeKind.Cube) }
             StripIconToggle("sun_light", "Add SunLight", false) { state.addNode(NodeKind.SunLight) }
             StripIconToggle("camera", "Add Camera", false) { state.addNode(NodeKind.Camera) }
+
+            VerticalDivider(
+                modifier = Modifier
+                    .height(16.dp)
+                    .padding(horizontal = 3.dp),
+                color = MaterialTheme.colorScheme.outlineVariant
+            )
+
+            StripIconToggle("undo", "Undo", false) { if (state.canUndo) state.undo() }
+            StripIconToggle("redo", "Redo", false) { if (state.canRedo) state.redo() }
+            StripIconToggle("search", "Focus Selected", false) {
+                val pos = state.nodeWorldPosition(state.selectedNodeId) ?: Triple(0f, 0.5f, 0f)
+                safeJni { BbeNativeBridge.focusCameraOn(pos.first, pos.second, pos.third, 6.0f) }
+            }
         }
 
         Row(

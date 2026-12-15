@@ -6,6 +6,8 @@ pub enum PrimitiveShape {
     Cube = 0,
     Sphere = 1,
     Plane = 2,
+    Cylinder = 5,
+    Capsule = 6,
 }
 
 impl PrimitiveShape {
@@ -13,6 +15,8 @@ impl PrimitiveShape {
         match value {
             1 => Self::Sphere,
             2 => Self::Plane,
+            5 => Self::Cylinder,
+            6 => Self::Capsule,
             _ => Self::Cube,
         }
     }
@@ -376,6 +380,118 @@ impl SplitMesh {
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
 
+
+    pub fn append_transformed_cylinder(&mut self, obj: &LiveSceneObject, sectors: u32) {
+        let (model, normal_mat) = object_transform_matrices(obj);
+        let radius = 0.5f32;
+        let half_h = 0.5f32;
+
+        let side_base = self.positions.len() as u32;
+        for s_idx in 0..=sectors {
+            let u = s_idx as f32 / sectors as f32;
+            let theta = u * core::f32::consts::TAU;
+            let cx = theta.cos();
+            let cz = theta.sin();
+            let wn = (normal_mat * Vec3::new(cx, 0.0, cz)).normalize_or_zero();
+            for &y in &[-half_h, half_h] {
+                let wp = model.transform_point3(Vec3::new(cx * radius, y, cz * radius));
+                self.positions.push(PositionVertex { pos: wp.to_array() });
+                self.attributes.push(AttributeVertex {
+                    normal: wn.to_array(),
+                    base_color: obj.base_color,
+                    metallic: obj.metallic,
+                    roughness: obj.roughness,
+                });
+            }
+        }
+        for s_idx in 0..sectors {
+            let i0 = side_base + s_idx * 2;
+            let i1 = i0 + 1;
+            let i2 = i0 + 2;
+            let i3 = i0 + 3;
+            self.indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+        }
+
+        for &(y, ny) in &[(half_h, 1.0f32), (-half_h, -1.0f32)] {
+            let center_idx = self.positions.len() as u32;
+            let wn = (normal_mat * Vec3::new(0.0, ny, 0.0)).normalize_or_zero();
+            let wc = model.transform_point3(Vec3::new(0.0, y, 0.0));
+            self.positions.push(PositionVertex { pos: wc.to_array() });
+            self.attributes.push(AttributeVertex {
+                normal: wn.to_array(),
+                base_color: obj.base_color,
+                metallic: obj.metallic,
+                roughness: obj.roughness,
+            });
+            for s_idx in 0..=sectors {
+                let theta = (s_idx as f32 / sectors as f32) * core::f32::consts::TAU;
+                let wp = model.transform_point3(Vec3::new(theta.cos() * radius, y, theta.sin() * radius));
+                self.positions.push(PositionVertex { pos: wp.to_array() });
+                self.attributes.push(AttributeVertex {
+                    normal: wn.to_array(),
+                    base_color: obj.base_color,
+                    metallic: obj.metallic,
+                    roughness: obj.roughness,
+                });
+            }
+            for s_idx in 0..sectors {
+                let a = center_idx + 1 + s_idx;
+                let b = center_idx + 2 + s_idx;
+                if ny > 0.0 {
+                    self.indices.extend_from_slice(&[center_idx, b, a]);
+                } else {
+                    self.indices.extend_from_slice(&[center_idx, a, b]);
+                }
+            }
+        }
+    }
+
+    pub fn append_transformed_capsule(&mut self, obj: &LiveSceneObject, hemi_rings: u32, sectors: u32) {
+        let (model, normal_mat) = object_transform_matrices(obj);
+        let radius = 0.35f32;
+        let cyl_half = 0.35f32;
+        let base_vertex = self.positions.len() as u32;
+        let total_rings = hemi_rings * 2 + 1;
+
+        for r in 0..=total_rings {
+            let (ny, ring_r, y_offset) = if r <= hemi_rings {
+                let v = r as f32 / hemi_rings as f32;
+                let phi = v * core::f32::consts::FRAC_PI_2;
+                (phi.cos(), phi.sin(), cyl_half + phi.cos() * radius)
+            } else {
+                let v = (r - hemi_rings - 1) as f32 / hemi_rings as f32;
+                let phi = core::f32::consts::FRAC_PI_2 + v * core::f32::consts::FRAC_PI_2;
+                (phi.cos(), phi.sin(), -cyl_half + phi.cos() * radius)
+            };
+
+            for s_idx in 0..=sectors {
+                let theta = (s_idx as f32 / sectors as f32) * core::f32::consts::TAU;
+                let nx = ring_r * theta.cos();
+                let nz = ring_r * theta.sin();
+                let wp = model.transform_point3(Vec3::new(nx * radius, y_offset, nz * radius));
+                let wn = (normal_mat * Vec3::new(nx, ny, nz)).normalize_or_zero();
+                self.positions.push(PositionVertex { pos: wp.to_array() });
+                self.attributes.push(AttributeVertex {
+                    normal: wn.to_array(),
+                    base_color: obj.base_color,
+                    metallic: obj.metallic,
+                    roughness: obj.roughness,
+                });
+            }
+        }
+
+        let stride = sectors + 1;
+        for r in 0..total_rings {
+            for s_idx in 0..sectors {
+                let i0 = base_vertex + r * stride + s_idx;
+                let i1 = i0 + 1;
+                let i2 = i0 + stride;
+                let i3 = i2 + 1;
+                self.indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+            }
+        }
+    }
+
     pub fn build_from_objects(objects: &[LiveSceneObject]) -> Self {
         let mut mesh = Self::new();
         for obj in objects {
@@ -383,6 +499,8 @@ impl SplitMesh {
                 PrimitiveShape::Cube => mesh.append_transformed_cube(obj),
                 PrimitiveShape::Sphere => mesh.append_transformed_sphere(obj, 24, 36),
                 PrimitiveShape::Plane => mesh.append_transformed_plane(obj),
+                PrimitiveShape::Cylinder => mesh.append_transformed_cylinder(obj, 28),
+                PrimitiveShape::Capsule => mesh.append_transformed_capsule(obj, 10, 28),
             }
         }
         mesh
@@ -495,6 +613,39 @@ mod tests {
                 base_color: [0.2, 0.6, 0.9],
                 metallic: 0.9,
                 roughness: 0.2,
+            },
+        ];
+
+        let mesh = SplitMesh::build_from_objects(&objects);
+        assert_eq!(mesh.positions.len(), mesh.attributes.len());
+        assert!(!mesh.indices.is_empty());
+        assert_eq!(mesh.indices.len() % 3, 0);
+        let max_idx = mesh.indices.iter().copied().max().unwrap() as usize;
+        assert!(max_idx < mesh.positions.len());
+    }
+
+    #[test]
+    fn build_from_objects_generates_transformed_cylinder_and_capsule() {
+        let objects = [
+            LiveSceneObject {
+                id: 10,
+                shape: PrimitiveShape::Cylinder,
+                position: [0.0, 1.0, 0.0],
+                rotation_deg: [15.0, 30.0, 0.0],
+                scale: [1.0, 2.0, 1.0],
+                base_color: [0.7, 0.7, 0.75],
+                metallic: 0.85,
+                roughness: 0.25,
+            },
+            LiveSceneObject {
+                id: 11,
+                shape: PrimitiveShape::Capsule,
+                position: [2.5, 1.0, -1.0],
+                rotation_deg: [0.0, 0.0, 10.0],
+                scale: [1.0, 1.5, 1.0],
+                base_color: [0.3, 0.7, 0.5],
+                metallic: 0.0,
+                roughness: 0.5,
             },
         ];
 

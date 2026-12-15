@@ -12,15 +12,24 @@ import kotlin.math.floor
 import kotlin.math.round
 
 enum class NodeKind(val displayLabel: String, val category: String) {
-    Environment("Environment", "World"),
+    Cube("Cube", "3D Mesh"),
+    Sphere("Sphere", "3D Mesh"),
+    Cylinder("Cylinder", "3D Mesh"),
+    Capsule("Capsule", "3D Mesh"),
+    Plane("Plane", "3D Mesh"),
     SunLight("SunLight", "Lighting"),
     PointLight("PointLight", "Lighting"),
     SpotLight("SpotLight", "Lighting"),
     Camera("Camera", "Camera"),
-    Cube("Cube", "3D Mesh"),
-    Sphere("Sphere", "3D Mesh"),
-    Plane("Plane", "3D Mesh"),
-    Empty("Empty Node", "Utility")
+    AudioSource("AudioSource", "Audio"),
+    TriggerZone("TriggerZone", "Physics"),
+    Environment("Environment", "World"),
+    Empty("Node3D", "Utility")
+}
+
+fun NodeKind.isMeshKind(): Boolean = when (this) {
+    NodeKind.Cube, NodeKind.Sphere, NodeKind.Cylinder, NodeKind.Capsule, NodeKind.Plane, NodeKind.Empty -> true
+    else -> false
 }
 
 enum class SkyMode(val displayLabel: String) {
@@ -100,6 +109,24 @@ val DefaultSkyPresets = listOf(
     SkyColorPreset("Sunset", Color(0xFFFF8A65), Color(0xFF3949AB), Color(0xFFFF7043), 18.25f, 4.2f),
     SkyColorPreset("Night", Color(0xFF283593), Color(0xFF060B1E), Color(0xFF1A274A), 23.0f, 1.6f),
     SkyColorPreset("Overcast", Color(0xFF90A4AE), Color(0xFF546E7A), Color(0xFFB0BEC5), 13.5f, 6.8f)
+)
+
+data class MaterialPreset(
+    val name: String,
+    val r: Float,
+    val g: Float,
+    val b: Float,
+    val metallic: Float,
+    val roughness: Float
+)
+
+val DefaultMaterialPresets = listOf(
+    MaterialPreset("Matte", 0.78f, 0.80f, 0.84f, 0.0f, 0.85f),
+    MaterialPreset("Plastic", 0.25f, 0.58f, 0.92f, 0.0f, 0.28f),
+    MaterialPreset("Steel", 0.82f, 0.84f, 0.88f, 0.95f, 0.24f),
+    MaterialPreset("Gold", 0.98f, 0.78f, 0.32f, 1.0f, 0.16f),
+    MaterialPreset("Copper", 0.92f, 0.54f, 0.36f, 0.95f, 0.28f),
+    MaterialPreset("Rubber", 0.14f, 0.15f, 0.18f, 0.0f, 0.92f)
 )
 
 data class EnvironmentProps(
@@ -183,22 +210,66 @@ data class CameraProps(
     val posX: Float = 0.0f,
     val posY: Float = 2.0f,
     val posZ: Float = 6.0f,
-    val fovDeg: Float = 60.0f
+    val rotX: Float = -12.0f,
+    val rotY: Float = 0.0f,
+    val rotZ: Float = 0.0f,
+    val fovDeg: Float = 60.0f,
+    val nearClip: Float = 0.1f,
+    val farClip: Float = 250.0f,
+    val isMainCamera: Boolean = true
+)
+
+data class AudioSourceProps(
+    val posX: Float = 0.0f,
+    val posY: Float = 1.0f,
+    val posZ: Float = 0.0f,
+    val clipName: String = "ambient_wind.ogg",
+    val volume: Float = 0.85f,
+    val pitch: Float = 1.0f,
+    val spatialRange: Float = 16.0f,
+    val loop: Boolean = true,
+    val playOnStart: Boolean = true
+)
+
+data class TriggerZoneProps(
+    val posX: Float = 0.0f,
+    val posY: Float = 1.0f,
+    val posZ: Float = 0.0f,
+    val sizeX: Float = 2.0f,
+    val sizeY: Float = 2.0f,
+    val sizeZ: Float = 2.0f,
+    val triggerTag: String = "Player",
+    val oneShot: Boolean = false
 )
 
 data class SceneNode(
     val id: Int,
+    val parentId: Int? = null,
     val name: String,
     val kind: NodeKind,
     val visible: Boolean = true,
     val locked: Boolean = false,
+    val tag: String = "Untagged",
+    val layer: Int = 0,
+    val scriptEnabled: Boolean = false,
+    val scriptHookName: String = "on_update",
     val iconKey: String = "",
     val environment: EnvironmentProps? = null,
     val sunLight: SunLightProps? = null,
     val pointLight: PointLightProps? = null,
     val spotLight: SpotLightProps? = null,
     val mesh: MeshProps? = null,
-    val camera: CameraProps? = null
+    val camera: CameraProps? = null,
+    val audioSource: AudioSourceProps? = null,
+    val triggerZone: TriggerZoneProps? = null
+)
+
+data class EditorUndoSnapshot(
+    val nodes: List<SceneNode>,
+    val selectedNodeId: Int,
+    val worldEnvironment: EnvironmentProps,
+    val worldSun: SunLightProps,
+    val postProcess: PostProcessSettings
 )
 
 data class TimeOfDayStatus(
@@ -235,6 +306,8 @@ fn on_update(dt: f64) -> f64 {
 @Stable
 class EditorStateHolder {
     private var nextNodeId = 1
+    private val undoStack = mutableStateListOf<EditorUndoSnapshot>()
+    private val redoStack = mutableStateListOf<EditorUndoSnapshot>()
 
     val nodes = mutableStateListOf<SceneNode>()
     val consoleLogs = mutableStateListOf<String>()
@@ -280,6 +353,12 @@ class EditorStateHolder {
     var isDirty by mutableStateOf(false)
     var saveBannerText by mutableStateOf("")
 
+    val canUndo: Boolean
+        get() = undoStack.isNotEmpty()
+
+    val canRedo: Boolean
+        get() = redoStack.isNotEmpty()
+
     val selectedNode: SceneNode?
         get() = nodes.firstOrNull { it.id == selectedNodeId }
 
@@ -299,6 +378,48 @@ class EditorStateHolder {
             return worldSun
         }
 
+    private fun captureSnapshot(): EditorUndoSnapshot = EditorUndoSnapshot(
+        nodes = nodes.toList(),
+        selectedNodeId = selectedNodeId,
+        worldEnvironment = worldEnvironment,
+        worldSun = worldSun,
+        postProcess = postProcess
+    )
+
+    fun pushUndoSnapshot() {
+        undoStack.add(captureSnapshot())
+        if (undoStack.size > 40) {
+            undoStack.removeAt(0)
+        }
+        redoStack.clear()
+    }
+
+    fun undo() {
+        if (undoStack.isEmpty()) return
+        redoStack.add(captureSnapshot())
+        val prev = undoStack.removeAt(undoStack.lastIndex)
+        restoreSnapshot(prev)
+        log("Undo")
+    }
+
+    fun redo() {
+        if (redoStack.isEmpty()) return
+        undoStack.add(captureSnapshot())
+        val next = redoStack.removeAt(redoStack.lastIndex)
+        restoreSnapshot(next)
+        log("Redo")
+    }
+
+    private fun restoreSnapshot(snap: EditorUndoSnapshot) {
+        nodes.clear()
+        nodes.addAll(snap.nodes)
+        selectedNodeId = snap.selectedNodeId
+        worldEnvironment = snap.worldEnvironment
+        worldSun = snap.worldSun
+        postProcess = snap.postProcess
+        markDirty()
+    }
+
     fun markDirty() {
         isDirty = true
         saveBannerText = ""
@@ -315,6 +436,8 @@ class EditorStateHolder {
         activeProject = project
         sceneName = "main.scene"
         nodes.clear()
+        undoStack.clear()
+        redoStack.clear()
         nextNodeId = 1
         selectedNodeId = -1
         transformMode = TransformMode.Translate
@@ -340,6 +463,8 @@ class EditorStateHolder {
         sceneName = data.sceneName
         nodes.clear()
         nodes.addAll(data.nodes)
+        undoStack.clear()
+        redoStack.clear()
         nextNodeId = (data.nodes.maxOfOrNull { it.id } ?: 0) + 1
         selectedNodeId = data.nodes.firstOrNull()?.id ?: -1
         rightPanelTab = if (selectedNodeId >= 0) RightPanelTab.Inspector else RightPanelTab.Environment
@@ -371,9 +496,23 @@ class EditorStateHolder {
         }
     }
 
+    fun nodeWorldPosition(id: Int): Triple<Float, Float, Float>? {
+        val node = nodes.firstOrNull { it.id == id } ?: return null
+        return when {
+            node.mesh != null -> Triple(node.mesh.posX, node.mesh.posY, node.mesh.posZ)
+            node.pointLight != null -> Triple(node.pointLight.posX, node.pointLight.posY, node.pointLight.posZ)
+            node.spotLight != null -> Triple(node.spotLight.posX, node.spotLight.posY, node.spotLight.posZ)
+            node.camera != null -> Triple(node.camera.posX, node.camera.posY, node.camera.posZ)
+            node.audioSource != null -> Triple(node.audioSource.posX, node.audioSource.posY, node.audioSource.posZ)
+            node.triggerZone != null -> Triple(node.triggerZone.posX, node.triggerZone.posY, node.triggerZone.posZ)
+            else -> Triple(0f, 0.5f, 0f)
+        }
+    }
+
     fun toggleVisibility(id: Int) {
         val idx = nodes.indexOfFirst { it.id == id }
         if (idx >= 0) {
+            pushUndoSnapshot()
             val cur = nodes[idx]
             nodes[idx] = cur.copy(visible = !cur.visible)
             markDirty()
@@ -383,6 +522,7 @@ class EditorStateHolder {
     fun toggleLock(id: Int) {
         val idx = nodes.indexOfFirst { it.id == id }
         if (idx >= 0) {
+            pushUndoSnapshot()
             val cur = nodes[idx]
             nodes[idx] = cur.copy(locked = !cur.locked)
             markDirty()
@@ -394,17 +534,27 @@ class EditorStateHolder {
         if (trimmed.isEmpty()) return
         val idx = nodes.indexOfFirst { it.id == id }
         if (idx >= 0) {
+            pushUndoSnapshot()
             nodes[idx] = nodes[idx].copy(name = trimmed)
             markDirty()
         }
     }
 
-    fun addNode(kind: NodeKind) {
+    fun updateSelectedNodeMeta(transform: (SceneNode) -> SceneNode) {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId }
+        if (idx >= 0) {
+            nodes[idx] = transform(nodes[idx])
+            markDirty()
+        }
+    }
+
+    fun addNode(kind: NodeKind, parentId: Int? = null) {
         if (kind == NodeKind.Environment && nodes.any { it.kind == NodeKind.Environment }) {
             selectedNodeId = nodes.first { it.kind == NodeKind.Environment }.id
             rightPanelTab = RightPanelTab.Environment
             return
         }
+        pushUndoSnapshot()
         val count = nodes.count { it.kind == kind }
         val baseName = if (count == 0) kind.displayLabel else "${kind.displayLabel} ${count + 1}"
         val id = nextNodeId++
@@ -412,54 +562,91 @@ class EditorStateHolder {
         val newNode = when (kind) {
             NodeKind.Environment -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 environment = worldEnvironment
             )
             NodeKind.SunLight -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 sunLight = worldSun
             )
             NodeKind.PointLight -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 pointLight = PointLightProps(posX = offset, posY = 2.4f, posZ = 0f)
             )
             NodeKind.SpotLight -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 spotLight = SpotLightProps(posX = -offset, posY = 3.2f, posZ = 2f)
             )
             NodeKind.Camera -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 camera = CameraProps()
             )
             NodeKind.Cube -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = offset, posY = 0.5f, posZ = 0f)
             )
             NodeKind.Sphere -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = offset, posY = 0.6f, posZ = 0f, colorR = 0.55f, colorG = 0.74f, colorB = 0.94f)
             )
+            NodeKind.Cylinder -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                mesh = MeshProps(posX = offset, posY = 0.5f, posZ = 0f, colorR = 0.88f, colorG = 0.72f, colorB = 0.45f)
+            )
+            NodeKind.Capsule -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                mesh = MeshProps(posX = offset, posY = 0.7f, posZ = 0f, colorR = 0.56f, colorG = 0.84f, colorB = 0.66f)
+            )
             NodeKind.Plane -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = 0f, posY = 0.02f, posZ = 0f, scaleX = 6f, scaleY = 1f, scaleZ = 6f, colorR = 0.32f, colorG = 0.35f, colorB = 0.40f, roughness = 0.85f)
             )
+            NodeKind.AudioSource -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                audioSource = AudioSourceProps(posX = offset, posY = 1.0f, posZ = 0f)
+            )
+            NodeKind.TriggerZone -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                triggerZone = TriggerZoneProps(posX = offset, posY = 1.0f, posZ = 0f)
+            )
             NodeKind.Empty -> SceneNode(
                 id = id,
+                parentId = parentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = 0f, posY = 0f, posZ = 0f)
@@ -472,18 +659,116 @@ class EditorStateHolder {
         log("Added ${newNode.name}")
     }
 
-    fun removeNode(id: Int) {
+    fun duplicateNode(id: Int) {
+        val src = nodes.firstOrNull { it.id == id } ?: return
+        if (src.kind == NodeKind.Environment) return
+        pushUndoSnapshot()
+        val newId = nextNodeId++
+        val clone = src.copy(
+            id = newId,
+            name = "${src.name} Copy",
+            mesh = src.mesh?.copy(posX = src.mesh.posX + 1.2f),
+            pointLight = src.pointLight?.copy(posX = src.pointLight.posX + 1.2f),
+            spotLight = src.spotLight?.copy(posX = src.spotLight.posX + 1.2f),
+            camera = src.camera?.copy(posX = src.camera.posX + 1.2f),
+            audioSource = src.audioSource?.copy(posX = src.audioSource.posX + 1.2f),
+            triggerZone = src.triggerZone?.copy(posX = src.triggerZone.posX + 1.2f)
+        )
+        nodes.add(clone)
+        selectedNodeId = newId
+        rightPanelTab = RightPanelTab.Inspector
+        markDirty()
+        log("Duplicated ${src.name}")
+    }
+
+    fun moveNodeUp(id: Int) {
+        val idx = nodes.indexOfFirst { it.id == id }
+        if (idx <= 0) return
+        pushUndoSnapshot()
+        val item = nodes.removeAt(idx)
+        nodes.add(idx - 1, item)
+        markDirty()
+    }
+
+    fun moveNodeDown(id: Int) {
+        val idx = nodes.indexOfFirst { it.id == id }
+        if (idx < 0 || idx >= nodes.lastIndex) return
+        pushUndoSnapshot()
+        val item = nodes.removeAt(idx)
+        nodes.add(idx + 1, item)
+        markDirty()
+    }
+
+    fun reparentNode(id: Int, newParentId: Int?) {
+        if (id == newParentId) return
         val idx = nodes.indexOfFirst { it.id == id }
         if (idx < 0) return
-        val removed = nodes.removeAt(idx)
-        if (selectedNodeId == id) {
+        var cursor = newParentId
+        while (cursor != null) {
+            if (cursor == id) return
+            cursor = nodes.firstOrNull { it.id == cursor }?.parentId
+        }
+        pushUndoSnapshot()
+        nodes[idx] = nodes[idx].copy(parentId = newParentId)
+        markDirty()
+    }
+
+    fun removeNode(id: Int) {
+        val target = nodes.firstOrNull { it.id == id } ?: return
+        pushUndoSnapshot()
+        val toRemove = mutableSetOf(id)
+        var grew = true
+        while (grew) {
+            grew = false
+            for (n in nodes) {
+                if (n.parentId in toRemove && n.id !in toRemove) {
+                    toRemove.add(n.id)
+                    grew = true
+                }
+            }
+        }
+        nodes.removeAll { it.id in toRemove }
+        if (selectedNodeId in toRemove) {
             selectedNodeId = nodes.firstOrNull()?.id ?: -1
             if (selectedNodeId < 0) {
                 rightPanelTab = RightPanelTab.Environment
             }
         }
         markDirty()
-        log("Removed ${removed.name}")
+        log("Removed ${target.name}")
+    }
+
+    fun resetSelectedTransform() {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId }
+        if (idx < 0) return
+        val cur = nodes[idx]
+        if (cur.locked) return
+        pushUndoSnapshot()
+        when {
+            cur.mesh != null -> nodes[idx] = cur.copy(
+                mesh = cur.mesh.copy(
+                    posX = 0f, posY = 0.5f, posZ = 0f,
+                    rotX = 0f, rotY = 0f, rotZ = 0f,
+                    scaleX = 1f, scaleY = 1f, scaleZ = 1f
+                )
+            )
+            cur.pointLight != null -> nodes[idx] = cur.copy(
+                pointLight = cur.pointLight.copy(posX = 0f, posY = 2.5f, posZ = 0f)
+            )
+            cur.spotLight != null -> nodes[idx] = cur.copy(
+                spotLight = cur.spotLight.copy(posX = 0f, posY = 3.5f, posZ = 2f, rotX = -35f, rotY = 0f, rotZ = 0f)
+            )
+            cur.camera != null -> nodes[idx] = cur.copy(
+                camera = cur.camera.copy(posX = 0f, posY = 2f, posZ = 6f, rotX = -12f, rotY = 0f, rotZ = 0f)
+            )
+            cur.audioSource != null -> nodes[idx] = cur.copy(
+                audioSource = cur.audioSource.copy(posX = 0f, posY = 1f, posZ = 0f)
+            )
+            cur.triggerZone != null -> nodes[idx] = cur.copy(
+                triggerZone = cur.triggerZone.copy(posX = 0f, posY = 1f, posZ = 0f, sizeX = 2f, sizeY = 2f, sizeZ = 2f)
+            )
+        }
+        markDirty()
     }
 
     fun updateEnvironment(transform: (EnvironmentProps) -> EnvironmentProps) {
@@ -509,6 +794,7 @@ class EditorStateHolder {
     }
 
     fun applySkyPreset(preset: SkyColorPreset) {
+        pushUndoSnapshot()
         updateEnvironment {
             it.copy(
                 timeOfDayHours = preset.timeOfDay,
@@ -550,9 +836,7 @@ class EditorStateHolder {
     }
 
     fun updateSelectedMesh(transform: (MeshProps) -> MeshProps) {
-        val idx = nodes.indexOfFirst {
-            it.id == selectedNodeId && (it.kind == NodeKind.Cube || it.kind == NodeKind.Sphere || it.kind == NodeKind.Plane || it.kind == NodeKind.Empty)
-        }
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind.isMeshKind() }
         if (idx >= 0) {
             val cur = nodes[idx]
             nodes[idx] = cur.copy(mesh = transform(cur.mesh ?: MeshProps()))
@@ -565,6 +849,24 @@ class EditorStateHolder {
         if (idx >= 0) {
             val cur = nodes[idx]
             nodes[idx] = cur.copy(camera = transform(cur.camera ?: CameraProps()))
+            markDirty()
+        }
+    }
+
+    fun updateSelectedAudioSource(transform: (AudioSourceProps) -> AudioSourceProps) {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.AudioSource }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(audioSource = transform(cur.audioSource ?: AudioSourceProps()))
+            markDirty()
+        }
+    }
+
+    fun updateSelectedTriggerZone(transform: (TriggerZoneProps) -> TriggerZoneProps) {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.TriggerZone }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(triggerZone = transform(cur.triggerZone ?: TriggerZoneProps()))
             markDirty()
         }
     }
@@ -597,8 +899,8 @@ class EditorStateHolder {
         val ssx = maybeSnap(sx, 0.1f).coerceAtLeast(0.05f)
         val ssy = maybeSnap(sy, 0.1f).coerceAtLeast(0.05f)
         val ssz = maybeSnap(sz, 0.1f).coerceAtLeast(0.05f)
-        when (cur.kind) {
-            NodeKind.Cube, NodeKind.Sphere, NodeKind.Plane, NodeKind.Empty -> {
+        when {
+            cur.kind.isMeshKind() -> {
                 val m = cur.mesh ?: MeshProps()
                 nodes[idx] = cur.copy(
                     mesh = m.copy(
@@ -609,12 +911,12 @@ class EditorStateHolder {
                 )
                 markDirty()
             }
-            NodeKind.PointLight -> {
+            cur.kind == NodeKind.PointLight -> {
                 val l = cur.pointLight ?: PointLightProps()
                 nodes[idx] = cur.copy(pointLight = l.copy(posX = spx, posY = spy, posZ = spz))
                 markDirty()
             }
-            NodeKind.SpotLight -> {
+            cur.kind == NodeKind.SpotLight -> {
                 val l = cur.spotLight ?: SpotLightProps()
                 nodes[idx] = cur.copy(
                     spotLight = l.copy(
@@ -635,6 +937,7 @@ class EditorStateHolder {
 
     fun addPostProcessEffect(kind: PostProcessEffectKind) {
         if (postProcess.addedEffects.any { it.kind == kind }) return
+        pushUndoSnapshot()
         postProcess = postProcess.copy(
             addedEffects = postProcess.addedEffects + PostProcessEffectInstance(kind = kind)
         )
@@ -643,6 +946,7 @@ class EditorStateHolder {
     }
 
     fun removePostProcessEffect(kind: PostProcessEffectKind) {
+        pushUndoSnapshot()
         postProcess = postProcess.copy(
             addedEffects = postProcess.addedEffects.filterNot { it.kind == kind }
         )

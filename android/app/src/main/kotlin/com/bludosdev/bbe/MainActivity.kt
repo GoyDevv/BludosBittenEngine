@@ -59,6 +59,7 @@ object BbeNativeBridge {
     external fun orbitCamera(deltaYaw: Float, deltaPitch: Float, deltaZoom: Float)
     external fun runBbScript(source: String): String
     external fun panCamera(deltaRight: Float, deltaUp: Float)
+    external fun focusCameraOn(x: Float, y: Float, z: Float, distance: Float)
     external fun setGizmoMode(mode: Int)
     external fun setSelectedNode(nodeId: Long)
     external fun onViewportTap(normX: Float, normY: Float): Long

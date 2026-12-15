@@ -364,10 +364,15 @@ object ProjectStorage {
         for (node in nodes) {
             val nObj = JSONObject().apply {
                 put("id", node.id)
+                if (node.parentId != null) put("parentId", node.parentId)
                 put("name", node.name)
                 put("kind", node.kind.name)
                 put("visible", node.visible)
                 put("locked", node.locked)
+                put("tag", node.tag)
+                put("layer", node.layer)
+                put("scriptEnabled", node.scriptEnabled)
+                put("scriptHookName", node.scriptHookName)
                 put("iconKey", node.iconKey)
                 node.environment?.let { put("environment", serializeEnvironment(it)) }
                 node.sunLight?.let { put("sunLight", serializeSun(it)) }
@@ -431,7 +436,38 @@ object ProjectStorage {
                         put("posX", c.posX.toDouble())
                         put("posY", c.posY.toDouble())
                         put("posZ", c.posZ.toDouble())
+                        put("rotX", c.rotX.toDouble())
+                        put("rotY", c.rotY.toDouble())
+                        put("rotZ", c.rotZ.toDouble())
                         put("fovDeg", c.fovDeg.toDouble())
+                        put("nearClip", c.nearClip.toDouble())
+                        put("farClip", c.farClip.toDouble())
+                        put("isMainCamera", c.isMainCamera)
+                    })
+                }
+                node.audioSource?.let { a ->
+                    put("audioSource", JSONObject().apply {
+                        put("posX", a.posX.toDouble())
+                        put("posY", a.posY.toDouble())
+                        put("posZ", a.posZ.toDouble())
+                        put("clipName", a.clipName)
+                        put("volume", a.volume.toDouble())
+                        put("pitch", a.pitch.toDouble())
+                        put("spatialRange", a.spatialRange.toDouble())
+                        put("loop", a.loop)
+                        put("playOnStart", a.playOnStart)
+                    })
+                }
+                node.triggerZone?.let { t ->
+                    put("triggerZone", JSONObject().apply {
+                        put("posX", t.posX.toDouble())
+                        put("posY", t.posY.toDouble())
+                        put("posZ", t.posZ.toDouble())
+                        put("sizeX", t.sizeX.toDouble())
+                        put("sizeY", t.sizeY.toDouble())
+                        put("sizeZ", t.sizeZ.toDouble())
+                        put("triggerTag", t.triggerTag)
+                        put("oneShot", t.oneShot)
                     })
                 }
             }
@@ -490,13 +526,20 @@ object ProjectStorage {
                 val slObj = nObj.optJSONObject("spotLight")
                 val mObj = nObj.optJSONObject("mesh")
                 val cObj = nObj.optJSONObject("camera")
+                val aObj = nObj.optJSONObject("audioSource")
+                val tObj = nObj.optJSONObject("triggerZone")
                 nodes.add(
                     SceneNode(
                         id = nObj.optInt("id", i + 1),
+                        parentId = if (nObj.has("parentId")) nObj.optInt("parentId") else null,
                         name = nObj.optString("name", kind.displayLabel),
                         kind = kind,
                         visible = nObj.optBoolean("visible", true),
                         locked = nObj.optBoolean("locked", false),
+                        tag = nObj.optString("tag", "Untagged"),
+                        layer = nObj.optInt("layer", 0),
+                        scriptEnabled = nObj.optBoolean("scriptEnabled", false),
+                        scriptHookName = nObj.optString("scriptHookName", "on_update"),
                         iconKey = nObj.optString("iconKey", ""),
                         environment = envObj?.let { deserializeEnvironment(it) },
                         sunLight = sunObj?.let { deserializeSun(it) },
@@ -562,7 +605,38 @@ object ProjectStorage {
                                 posX = it.optDouble("posX", 0.0).toFloat(),
                                 posY = it.optDouble("posY", 2.0).toFloat(),
                                 posZ = it.optDouble("posZ", 6.0).toFloat(),
-                                fovDeg = it.optDouble("fovDeg", 60.0).toFloat()
+                                rotX = it.optDouble("rotX", -12.0).toFloat(),
+                                rotY = it.optDouble("rotY", 0.0).toFloat(),
+                                rotZ = it.optDouble("rotZ", 0.0).toFloat(),
+                                fovDeg = it.optDouble("fovDeg", 60.0).toFloat(),
+                                nearClip = it.optDouble("nearClip", 0.1).toFloat(),
+                                farClip = it.optDouble("farClip", 250.0).toFloat(),
+                                isMainCamera = it.optBoolean("isMainCamera", true)
+                            )
+                        },
+                        audioSource = aObj?.let {
+                            AudioSourceProps(
+                                posX = it.optDouble("posX", 0.0).toFloat(),
+                                posY = it.optDouble("posY", 1.0).toFloat(),
+                                posZ = it.optDouble("posZ", 0.0).toFloat(),
+                                clipName = it.optString("clipName", "ambient_wind.ogg"),
+                                volume = it.optDouble("volume", 0.85).toFloat(),
+                                pitch = it.optDouble("pitch", 1.0).toFloat(),
+                                spatialRange = it.optDouble("spatialRange", 16.0).toFloat(),
+                                loop = it.optBoolean("loop", true),
+                                playOnStart = it.optBoolean("playOnStart", true)
+                            )
+                        },
+                        triggerZone = tObj?.let {
+                            TriggerZoneProps(
+                                posX = it.optDouble("posX", 0.0).toFloat(),
+                                posY = it.optDouble("posY", 1.0).toFloat(),
+                                posZ = it.optDouble("posZ", 0.0).toFloat(),
+                                sizeX = it.optDouble("sizeX", 2.0).toFloat(),
+                                sizeY = it.optDouble("sizeY", 2.0).toFloat(),
+                                sizeZ = it.optDouble("sizeZ", 2.0).toFloat(),
+                                triggerTag = it.optString("triggerTag", "Player"),
+                                oneShot = it.optBoolean("oneShot", false)
                             )
                         }
                     )

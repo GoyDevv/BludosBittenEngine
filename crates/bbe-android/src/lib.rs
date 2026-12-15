@@ -289,7 +289,7 @@ impl SharedEditorScene {
         enabled: bool,
     ) {
         match kind {
-            0 | 1 | 2 => {
+            0 | 1 | 2 | 5 | 6 => {
                 if !enabled {
                     self.params.objects.retain(|o| o.id != node_id);
                     return;
@@ -1046,6 +1046,25 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_orbitCamera<'local
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.orbit(delta_yaw, delta_pitch, delta_zoom);
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_focusCameraOn<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    x: jfloat,
+    y: jfloat,
+    z: jfloat,
+    distance: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.camera_target = [x, y, z];
+        scene.params.camera_dist = distance.clamp(2.0, 28.0);
         let snapshot = scene.params.clone();
         drop(scene);
         send_params_snapshot(snapshot);

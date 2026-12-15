@@ -25,16 +25,19 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -56,6 +59,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+
+private val NodeTags = listOf("Untagged", "Player", "Enemy", "Ground", "Prop", "Trigger", "Light")
 
 @Composable
 fun InspectorPanel(
@@ -151,6 +156,8 @@ private fun InspectorTabButton(
 @Composable
 private fun NodeInspectorContent(state: EditorStateHolder) {
     val node = state.selectedNode
+    var renameOpen by remember { mutableStateOf(false) }
+
     if (node == null) {
         Box(
             modifier = Modifier
@@ -204,7 +211,9 @@ private fun NodeInspectorContent(state: EditorStateHolder) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable { renameOpen = true }
             ) {
                 Icon(
                     imageVector = BbeIcons.forNodeKind(node.kind),
@@ -219,12 +228,31 @@ private fun NodeInspectorContent(state: EditorStateHolder) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                Icon(
+                    imageVector = BbeIcons.get("edit"),
+                    contentDescription = "Rename",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.size(11.dp)
+                )
             }
-            Text(
-                text = node.kind.displayLabel,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = BbeIcons.get("copy"),
+                    contentDescription = "Duplicate",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .size(13.dp)
+                        .clickable { state.duplicateNode(node.id) }
+                )
+                Text(
+                    text = node.kind.displayLabel,
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
         }
 
         when (node.kind) {
@@ -233,12 +261,116 @@ private fun NodeInspectorContent(state: EditorStateHolder) {
             NodeKind.PointLight -> PointLightInspectorSection(node.pointLight ?: PointLightProps(), state)
             NodeKind.SpotLight -> SpotLightInspectorSection(node.spotLight ?: SpotLightProps(), state)
             NodeKind.Camera -> CameraInspectorSection(node.camera ?: CameraProps(), state)
-            NodeKind.Cube, NodeKind.Sphere, NodeKind.Plane, NodeKind.Empty -> {
+            NodeKind.AudioSource -> AudioSourceInspectorSection(node.audioSource ?: AudioSourceProps(), state)
+            NodeKind.TriggerZone -> TriggerZoneInspectorSection(node.triggerZone ?: TriggerZoneProps(), state)
+            NodeKind.Cube, NodeKind.Sphere, NodeKind.Cylinder, NodeKind.Capsule, NodeKind.Plane, NodeKind.Empty -> {
                 MeshInspectorSection(
                     node = node,
                     mesh = node.mesh ?: MeshProps(),
                     state = state,
                     showMaterial = node.kind != NodeKind.Empty
+                )
+            }
+        }
+
+        if (node.kind != NodeKind.Environment) {
+            NodeMetadataAndScriptSections(node = node, state = state)
+        }
+    }
+
+    if (renameOpen) {
+        var draft by remember(node.id) { mutableStateOf(node.name) }
+        AlertDialog(
+            onDismissRequest = { renameOpen = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Rename Node", style = MaterialTheme.typography.titleSmall) },
+            text = {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    singleLine = true,
+                    label = { Text("Name") }
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        state.renameNode(node.id, draft)
+                        renameOpen = false
+                    }
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameOpen = false }) { Text("Cancel") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun NodeMetadataAndScriptSections(
+    node: SceneNode,
+    state: EditorStateHolder
+) {
+    CollapsibleSection(title = "Visibility & Meta", initiallyExpanded = false) {
+        CompactToggleRow("Visible", node.visible) { state.toggleVisibility(node.id) }
+        CompactToggleRow("Locked", node.locked) { state.toggleLock(node.id) }
+        CompactDropdownRow(
+            label = "Tag",
+            selectedLabel = node.tag,
+            options = NodeTags,
+            onSelect = { idx ->
+                state.updateSelectedNodeMeta { it.copy(tag = NodeTags[idx]) }
+            }
+        )
+        CompactDropdownRow(
+            label = "Layer",
+            selectedLabel = "Layer ${node.layer}",
+            options = (0..7).map { "Layer $it" },
+            onSelect = { idx ->
+                state.updateSelectedNodeMeta { it.copy(layer = idx) }
+            }
+        )
+    }
+
+    CollapsibleSection(title = "Process (.bb Script)", initiallyExpanded = false) {
+        CompactToggleRow("Run Script", node.scriptEnabled) { enabled ->
+            state.updateSelectedNodeMeta { it.copy(scriptEnabled = enabled) }
+        }
+        CompactDropdownRow(
+            label = "Hook",
+            selectedLabel = node.scriptHookName,
+            options = listOf("on_update", "main", "on_trigger"),
+            onSelect = { idx ->
+                val hook = listOf("on_update", "main", "on_trigger")[idx]
+                state.updateSelectedNodeMeta { it.copy(scriptHookName = hook) }
+            }
+        )
+        Surface(
+            shape = RoundedCornerShape(4.dp),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(4.dp))
+                .clickable { state.isScriptDrawerOpen = true }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = BbeIcons.get("code"),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "Edit main.bb",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
                 )
             }
         }
@@ -957,7 +1089,17 @@ private fun SunLightInspectorSection(sun: SunLightProps, state: EditorStateHolde
 
 @Composable
 private fun PointLightInspectorSection(pl: PointLightProps, state: EditorStateHolder) {
-    CollapsibleSection(title = "Transform") {
+    CollapsibleSection(
+        title = "Transform",
+        trailingAction = {
+            Text(
+                text = "Reset",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable { state.resetSelectedTransform() }
+            )
+        }
+    ) {
         Vec3Row("Position", pl.posX, pl.posY, pl.posZ) { x, y, z ->
             state.updateSelectedPointLight { it.copy(posX = x, posY = y, posZ = z) }
         }
@@ -966,6 +1108,7 @@ private fun PointLightInspectorSection(pl: PointLightProps, state: EditorStateHo
         CompactToggleRow("Enabled", pl.enabled) { v -> state.updateSelectedPointLight { it.copy(enabled = v) } }
         CompactSliderRow("Intensity", pl.intensity, 0f..15f) { v -> state.updateSelectedPointLight { it.copy(intensity = v) } }
         CompactSliderRow("Range", pl.range, 1f..30f, suffix = "m", decimals = 1) { v -> state.updateSelectedPointLight { it.copy(range = v) } }
+        ColorSwatchRow("Color", pl.colorR, pl.colorG, pl.colorB)
         CompactSliderRow("Red", pl.colorR, 0f..1f) { v -> state.updateSelectedPointLight { it.copy(colorR = v) } }
         CompactSliderRow("Green", pl.colorG, 0f..1f) { v -> state.updateSelectedPointLight { it.copy(colorG = v) } }
         CompactSliderRow("Blue", pl.colorB, 0f..1f) { v -> state.updateSelectedPointLight { it.copy(colorB = v) } }
@@ -974,7 +1117,17 @@ private fun PointLightInspectorSection(pl: PointLightProps, state: EditorStateHo
 
 @Composable
 private fun SpotLightInspectorSection(sl: SpotLightProps, state: EditorStateHolder) {
-    CollapsibleSection(title = "Transform") {
+    CollapsibleSection(
+        title = "Transform",
+        trailingAction = {
+            Text(
+                text = "Reset",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable { state.resetSelectedTransform() }
+            )
+        }
+    ) {
         Vec3Row("Position", sl.posX, sl.posY, sl.posZ) { x, y, z ->
             state.updateSelectedSpotLight { it.copy(posX = x, posY = y, posZ = z) }
         }
@@ -987,20 +1140,135 @@ private fun SpotLightInspectorSection(sl: SpotLightProps, state: EditorStateHold
         CompactSliderRow("Intensity", sl.intensity, 0f..20f) { v -> state.updateSelectedSpotLight { it.copy(intensity = v) } }
         CompactSliderRow("Range", sl.range, 1f..40f, suffix = "m", decimals = 1) { v -> state.updateSelectedSpotLight { it.copy(range = v) } }
         CompactSliderRow("Cone", sl.coneAngleDeg, 5f..85f, suffix = "°", decimals = 0) { v -> state.updateSelectedSpotLight { it.copy(coneAngleDeg = v) } }
+        ColorSwatchRow("Color", sl.colorR, sl.colorG, sl.colorB)
+        CompactSliderRow("Red", sl.colorR, 0f..1f) { v -> state.updateSelectedSpotLight { it.copy(colorR = v) } }
+        CompactSliderRow("Green", sl.colorG, 0f..1f) { v -> state.updateSelectedSpotLight { it.copy(colorG = v) } }
+        CompactSliderRow("Blue", sl.colorB, 0f..1f) { v -> state.updateSelectedSpotLight { it.copy(colorB = v) } }
     }
 }
 
 @Composable
 private fun CameraInspectorSection(cam: CameraProps, state: EditorStateHolder) {
-    CollapsibleSection(title = "Transform") {
+    CollapsibleSection(
+        title = "Transform",
+        trailingAction = {
+            Text(
+                text = "Reset",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable { state.resetSelectedTransform() }
+            )
+        }
+    ) {
         Vec3Row("Position", cam.posX, cam.posY, cam.posZ) { x, y, z ->
             state.updateSelectedCamera { it.copy(posX = x, posY = y, posZ = z) }
         }
+        Vec3Row("Rotation", cam.rotX, cam.rotY, cam.rotZ, step = 1.0f) { x, y, z ->
+            state.updateSelectedCamera { it.copy(rotX = x, rotY = y, rotZ = z) }
+        }
     }
     CollapsibleSection(title = "Camera") {
+        CompactToggleRow("Main Camera", cam.isMainCamera) { v ->
+            state.updateSelectedCamera { it.copy(isMainCamera = v) }
+        }
         CompactSliderRow("FOV", cam.fovDeg, 25f..110f, suffix = "°", decimals = 0) { v ->
             state.updateSelectedCamera { it.copy(fovDeg = v) }
         }
+        CompactSliderRow("Near Clip", cam.nearClip, 0.01f..2.0f) { v ->
+            state.updateSelectedCamera { it.copy(nearClip = v) }
+        }
+        CompactSliderRow("Far Clip", cam.farClip, 20f..1000f, suffix = "m", decimals = 0) { v ->
+            state.updateSelectedCamera { it.copy(farClip = v) }
+        }
+    }
+}
+
+@Composable
+private fun AudioSourceInspectorSection(audio: AudioSourceProps, state: EditorStateHolder) {
+    CollapsibleSection(title = "Transform") {
+        Vec3Row("Position", audio.posX, audio.posY, audio.posZ) { x, y, z ->
+            state.updateSelectedAudioSource { it.copy(posX = x, posY = y, posZ = z) }
+        }
+    }
+    CollapsibleSection(title = "Spatial Audio Source") {
+        CompactDropdownRow(
+            label = "Audio Clip",
+            selectedLabel = audio.clipName,
+            options = listOf("ambient_wind.ogg", "footstep_stone.wav", "engine_hum.ogg", "ui_click.wav"),
+            onSelect = { idx ->
+                val clip = listOf("ambient_wind.ogg", "footstep_stone.wav", "engine_hum.ogg", "ui_click.wav")[idx]
+                state.updateSelectedAudioSource { it.copy(clipName = clip) }
+            }
+        )
+        CompactSliderRow("Volume", audio.volume, 0f..1f) { v ->
+            state.updateSelectedAudioSource { it.copy(volume = v) }
+        }
+        CompactSliderRow("Pitch", audio.pitch, 0.5f..2.0f) { v ->
+            state.updateSelectedAudioSource { it.copy(pitch = v) }
+        }
+        CompactSliderRow("Range", audio.spatialRange, 1f..60f, suffix = "m", decimals = 0) { v ->
+            state.updateSelectedAudioSource { it.copy(spatialRange = v) }
+        }
+        CompactToggleRow("Loop", audio.loop) { v ->
+            state.updateSelectedAudioSource { it.copy(loop = v) }
+        }
+        CompactToggleRow("Play On Start", audio.playOnStart) { v ->
+            state.updateSelectedAudioSource { it.copy(playOnStart = v) }
+        }
+    }
+}
+
+@Composable
+private fun TriggerZoneInspectorSection(zone: TriggerZoneProps, state: EditorStateHolder) {
+    CollapsibleSection(title = "Transform") {
+        Vec3Row("Position", zone.posX, zone.posY, zone.posZ) { x, y, z ->
+            state.updateSelectedTriggerZone { it.copy(posX = x, posY = y, posZ = z) }
+        }
+        Vec3Row("Size", zone.sizeX, zone.sizeY, zone.sizeZ) { x, y, z ->
+            state.updateSelectedTriggerZone {
+                it.copy(
+                    sizeX = x.coerceAtLeast(0.1f),
+                    sizeY = y.coerceAtLeast(0.1f),
+                    sizeZ = z.coerceAtLeast(0.1f)
+                )
+            }
+        }
+    }
+    CollapsibleSection(title = "Trigger Sensor") {
+        CompactDropdownRow(
+            label = "Target Tag",
+            selectedLabel = zone.triggerTag,
+            options = NodeTags,
+            onSelect = { idx ->
+                state.updateSelectedTriggerZone { it.copy(triggerTag = NodeTags[idx]) }
+            }
+        )
+        CompactToggleRow("One Shot", zone.oneShot) { v ->
+            state.updateSelectedTriggerZone { it.copy(oneShot = v) }
+        }
+    }
+}
+
+@Composable
+private fun ColorSwatchRow(label: String, r: Float, g: Float, b: Float) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Box(
+            modifier = Modifier
+                .width(44.dp)
+                .height(14.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Color(r.coerceIn(0f, 1f), g.coerceIn(0f, 1f), b.coerceIn(0f, 1f), 1f))
+                .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(3.dp))
+        )
     }
 }
 
@@ -1011,7 +1279,18 @@ private fun MeshInspectorSection(
     state: EditorStateHolder,
     showMaterial: Boolean
 ) {
-    CollapsibleSection(title = "Transform", initiallyExpanded = true) {
+    CollapsibleSection(
+        title = "Transform",
+        initiallyExpanded = true,
+        trailingAction = {
+            Text(
+                text = "Reset",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable { state.resetSelectedTransform() }
+            )
+        }
+    ) {
         Vec3Row("Position", mesh.posX, mesh.posY, mesh.posZ, step = 0.05f) { x, y, z ->
             state.updateSelectedMesh { it.copy(posX = x, posY = y, posZ = z) }
         }
@@ -1029,31 +1308,53 @@ private fun MeshInspectorSection(
         }
     }
 
-    CollapsibleSection(title = "Visibility", initiallyExpanded = false) {
-        CompactToggleRow("Visible", node.visible) { state.toggleVisibility(node.id) }
-        CompactToggleRow("Locked", node.locked) { state.toggleLock(node.id) }
-    }
-
     if (showMaterial) {
         CollapsibleSection(title = "PBR Material", initiallyExpanded = false) {
+            ColorSwatchRow("Base Color", mesh.colorR, mesh.colorG, mesh.colorB)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Text(
-                    text = "Base Color",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Box(
-                    modifier = Modifier
-                        .width(44.dp)
-                        .height(14.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(Color(mesh.colorR, mesh.colorG, mesh.colorB, 1f))
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(3.dp))
-                )
+                DefaultMaterialPresets.forEach { preset ->
+                    Surface(
+                        shape = RoundedCornerShape(4.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(4.dp))
+                            .clickable {
+                                state.updateSelectedMesh {
+                                    it.copy(
+                                        colorR = preset.r,
+                                        colorG = preset.g,
+                                        colorB = preset.b,
+                                        metallic = preset.metallic,
+                                        roughness = preset.roughness
+                                    )
+                                }
+                            }
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(vertical = 3.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(preset.r, preset.g, preset.b, 1f))
+                            )
+                            Text(
+                                text = preset.name,
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 7.5.sp),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
             CompactSliderRow("Albedo R", mesh.colorR, 0f..1f) { v -> state.updateSelectedMesh { it.copy(colorR = v) } }
             CompactSliderRow("Albedo G", mesh.colorG, 0f..1f) { v -> state.updateSelectedMesh { it.copy(colorG = v) } }
@@ -1063,25 +1364,27 @@ private fun MeshInspectorSection(
         }
     }
 
-    CollapsibleSection(title = "Physics", initiallyExpanded = false) {
-        val phys = mesh.physics
-        CompactToggleRow("Rigid Body", phys.bodyEnabled) { v ->
-            state.updateSelectedMesh { it.copy(physics = it.physics.copy(bodyEnabled = v)) }
-        }
-        if (phys.bodyEnabled) {
-            CompactToggleRow("Static Body", phys.isStatic) { v ->
-                state.updateSelectedMesh { it.copy(physics = it.physics.copy(isStatic = v)) }
+    if (node.kind != NodeKind.Empty) {
+        CollapsibleSection(title = "Physics", initiallyExpanded = false) {
+            val phys = mesh.physics
+            CompactToggleRow("Rigid Body", phys.bodyEnabled) { v ->
+                state.updateSelectedMesh { it.copy(physics = it.physics.copy(bodyEnabled = v)) }
             }
-            if (!phys.isStatic) {
-                CompactSliderRow("Mass", phys.mass, 0.1f..50f, suffix = "kg", decimals = 1) { v ->
-                    state.updateSelectedMesh { it.copy(physics = it.physics.copy(mass = v)) }
+            if (phys.bodyEnabled) {
+                CompactToggleRow("Static Body", phys.isStatic) { v ->
+                    state.updateSelectedMesh { it.copy(physics = it.physics.copy(isStatic = v)) }
                 }
-                CompactSliderRow("Gravity", phys.gravityScale, 0f..3f) { v ->
-                    state.updateSelectedMesh { it.copy(physics = it.physics.copy(gravityScale = v)) }
+                if (!phys.isStatic) {
+                    CompactSliderRow("Mass", phys.mass, 0.1f..50f, suffix = "kg", decimals = 1) { v ->
+                        state.updateSelectedMesh { it.copy(physics = it.physics.copy(mass = v)) }
+                    }
+                    CompactSliderRow("Gravity", phys.gravityScale, 0f..3f) { v ->
+                        state.updateSelectedMesh { it.copy(physics = it.physics.copy(gravityScale = v)) }
+                    }
                 }
-            }
-            CompactSliderRow("Bounce", phys.restitution, 0f..1f) { v ->
-                state.updateSelectedMesh { it.copy(physics = it.physics.copy(restitution = v)) }
+                CompactSliderRow("Bounce", phys.restitution, 0f..1f) { v ->
+                    state.updateSelectedMesh { it.copy(physics = it.physics.copy(restitution = v)) }
+                }
             }
         }
     }

@@ -128,6 +128,7 @@ impl PlaytestSession {
             let mut collider = match snap.physics.shape_kind {
                 1 => ColliderDesc::sphere((sx.max(sy).max(sz) * 0.5).max(0.05)),
                 2 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, (sy * 0.05).max(0.05), sz * 0.5)),
+                6 => ColliderDesc::capsule_y((sy * 0.35).max(0.05), (sx.max(sz) * 0.35).max(0.05)),
                 _ => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
             };
             let volume = (sx * sy * sz).max(0.01);
