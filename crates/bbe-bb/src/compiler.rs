@@ -118,6 +118,212 @@ impl<'a> FnCompiler<'a> {
             .expect("missing typed expr")
     }
 
+    fn patch_jump(&mut self, idx: usize, target: usize) {
+        let ins = self.code[idx];
+        let offset = (target as isize - idx as isize - 1) as i16;
+        self.code[idx] = (ins & 0xFFFF_0000) | (offset as u16 as u32);
+    }
+
+    fn is_pure_i32_cmp(&self, expr: &Expr) -> bool {
+        let ExprKind::Binary { op, left, right } = &expr.kind else {
+            return false;
+        };
+        if !matches!(
+            op,
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Neq
+        ) {
+            return false;
+        }
+        if !matches!(self.expr_ty(left), Ty::I32) || !matches!(self.expr_ty(right), Ty::I32) {
+            return false;
+        }
+        matches!(left.kind, ExprKind::Ident(_) | ExprKind::Int(_))
+            && matches!(right.kind, ExprKind::Ident(_) | ExprKind::Int(_))
+    }
+
+    fn compile_branch(&mut self, cond: &Expr, jump_if_true: bool) -> usize {
+        if let ExprKind::Binary { op, left, right } = &cond.kind {
+            if matches!(self.expr_ty(left), Ty::I32) && matches!(self.expr_ty(right), Ty::I32) {
+                let saved = self.next_reg;
+                let emitted = match op {
+                    BinOp::Lt => {
+                        if let ExprKind::Int(v) = right.kind {
+                            if let Ok(imm) = i8::try_from(v) {
+                                let lr = self.compile_expr_temp(left);
+                                self.code.push(encode_abc(
+                                    Op::LtImmJmpI,
+                                    lr,
+                                    imm as u8,
+                                    u8::from(jump_if_true),
+                                ));
+                                true
+                            } else {
+                                let lr = self.compile_expr_temp(left);
+                                let rr = self.compile_expr_temp(right);
+                                self.code.push(encode_abc(
+                                    Op::LtJmpI,
+                                    lr,
+                                    rr,
+                                    u8::from(jump_if_true),
+                                ));
+                                true
+                            }
+                        } else {
+                            let lr = self.compile_expr_temp(left);
+                            let rr = self.compile_expr_temp(right);
+                            self.code.push(encode_abc(
+                                Op::LtJmpI,
+                                lr,
+                                rr,
+                                u8::from(jump_if_true),
+                            ));
+                            true
+                        }
+                    }
+                    BinOp::Le => {
+                        if let ExprKind::Int(v) = right.kind {
+                            if let Ok(imm) = i8::try_from(v) {
+                                let lr = self.compile_expr_temp(left);
+                                self.code.push(encode_abc(
+                                    Op::LeImmJmpI,
+                                    lr,
+                                    imm as u8,
+                                    u8::from(jump_if_true),
+                                ));
+                                true
+                            } else {
+                                let lr = self.compile_expr_temp(left);
+                                let rr = self.compile_expr_temp(right);
+                                self.code.push(encode_abc(
+                                    Op::LeJmpI,
+                                    lr,
+                                    rr,
+                                    u8::from(jump_if_true),
+                                ));
+                                true
+                            }
+                        } else {
+                            let lr = self.compile_expr_temp(left);
+                            let rr = self.compile_expr_temp(right);
+                            self.code.push(encode_abc(
+                                Op::LeJmpI,
+                                lr,
+                                rr,
+                                u8::from(jump_if_true),
+                            ));
+                            true
+                        }
+                    }
+                    BinOp::Gt => {
+                        if let ExprKind::Int(v) = right.kind {
+                            if let Ok(imm) = i8::try_from(v) {
+                                let lr = self.compile_expr_temp(left);
+                                self.code.push(encode_abc(
+                                    Op::LeImmJmpI,
+                                    lr,
+                                    imm as u8,
+                                    u8::from(!jump_if_true),
+                                ));
+                                true
+                            } else {
+                                let lr = self.compile_expr_temp(left);
+                                let rr = self.compile_expr_temp(right);
+                                self.code.push(encode_abc(
+                                    Op::LtJmpI,
+                                    rr,
+                                    lr,
+                                    u8::from(jump_if_true),
+                                ));
+                                true
+                            }
+                        } else {
+                            let lr = self.compile_expr_temp(left);
+                            let rr = self.compile_expr_temp(right);
+                            self.code.push(encode_abc(
+                                Op::LtJmpI,
+                                rr,
+                                lr,
+                                u8::from(jump_if_true),
+                            ));
+                            true
+                        }
+                    }
+                    BinOp::Ge => {
+                        if let ExprKind::Int(v) = right.kind {
+                            if let Ok(imm) = i8::try_from(v) {
+                                let lr = self.compile_expr_temp(left);
+                                self.code.push(encode_abc(
+                                    Op::LtImmJmpI,
+                                    lr,
+                                    imm as u8,
+                                    u8::from(!jump_if_true),
+                                ));
+                                true
+                            } else {
+                                let lr = self.compile_expr_temp(left);
+                                let rr = self.compile_expr_temp(right);
+                                self.code.push(encode_abc(
+                                    Op::LeJmpI,
+                                    rr,
+                                    lr,
+                                    u8::from(jump_if_true),
+                                ));
+                                true
+                            }
+                        } else {
+                            let lr = self.compile_expr_temp(left);
+                            let rr = self.compile_expr_temp(right);
+                            self.code.push(encode_abc(
+                                Op::LeJmpI,
+                                rr,
+                                lr,
+                                u8::from(jump_if_true),
+                            ));
+                            true
+                        }
+                    }
+                    BinOp::Eq => {
+                        let lr = self.compile_expr_temp(left);
+                        let rr = self.compile_expr_temp(right);
+                        self.code.push(encode_abc(
+                            Op::EqJmpI,
+                            lr,
+                            rr,
+                            u8::from(jump_if_true),
+                        ));
+                        true
+                    }
+                    BinOp::Neq => {
+                        let lr = self.compile_expr_temp(left);
+                        let rr = self.compile_expr_temp(right);
+                        self.code.push(encode_abc(
+                            Op::EqJmpI,
+                            lr,
+                            rr,
+                            u8::from(!jump_if_true),
+                        ));
+                        true
+                    }
+                    _ => false,
+                };
+                self.next_reg = saved;
+                if emitted {
+                    let jmp_idx = self.code.len();
+                    self.code.push(encode_asbx(Op::Jmp, 0, 0));
+                    return jmp_idx;
+                }
+            }
+        }
+
+        debug_assert!(!jump_if_true);
+        let saved = self.next_reg;
+        let cond_r = self.compile_expr_temp(cond);
+        let jmp_idx = self.code.len();
+        self.code.push(encode_asbx(Op::JmpIfFalse, cond_r, 0));
+        self.next_reg = saved;
+        jmp_idx
+    }
+
     fn compile_fn(&mut self, f: &FnDecl) {
         for p in &f.params {
             let r = self.alloc_reg();
@@ -156,11 +362,7 @@ impl<'a> FnCompiler<'a> {
                 then_block,
                 else_block,
             } => {
-                let saved = self.next_reg;
-                let cond_r = self.compile_expr_temp(cond);
-                let jmp_false_idx = self.code.len();
-                self.code.push(0);
-                self.next_reg = saved;
+                let jmp_false_idx = self.compile_branch(cond, false);
 
                 self.push_scope();
                 for s in then_block {
@@ -170,9 +372,8 @@ impl<'a> FnCompiler<'a> {
 
                 if let Some(eb) = else_block {
                     let jmp_end_idx = self.code.len();
-                    self.code.push(0);
-                    let else_offset = (self.code.len() as isize - jmp_false_idx as isize - 1) as i16;
-                    self.code[jmp_false_idx] = encode_asbx(Op::JmpIfFalse, cond_r, else_offset);
+                    self.code.push(encode_asbx(Op::Jmp, 0, 0));
+                    self.patch_jump(jmp_false_idx, self.code.len());
 
                     self.push_scope();
                     for s in eb {
@@ -180,31 +381,39 @@ impl<'a> FnCompiler<'a> {
                     }
                     self.pop_scope();
 
-                    let end_offset = (self.code.len() as isize - jmp_end_idx as isize - 1) as i16;
-                    self.code[jmp_end_idx] = encode_asbx(Op::Jmp, 0, end_offset);
+                    self.patch_jump(jmp_end_idx, self.code.len());
                 } else {
-                    let end_offset = (self.code.len() as isize - jmp_false_idx as isize - 1) as i16;
-                    self.code[jmp_false_idx] = encode_asbx(Op::JmpIfFalse, cond_r, end_offset);
+                    self.patch_jump(jmp_false_idx, self.code.len());
                 }
             }
             StmtKind::While { cond, body } => {
-                let loop_start = self.code.len();
-                let saved = self.next_reg;
-                let cond_r = self.compile_expr_temp(cond);
-                let jmp_exit = self.code.len();
-                self.code.push(0);
-                self.next_reg = saved;
+                if self.is_pure_i32_cmp(cond) {
+                    let jmp_exit = self.compile_branch(cond, false);
+                    let loop_body = self.code.len();
 
-                self.push_scope();
-                for s in body {
-                    self.compile_stmt(s);
+                    self.push_scope();
+                    for s in body {
+                        self.compile_stmt(s);
+                    }
+                    self.pop_scope();
+
+                    let jmp_back = self.compile_branch(cond, true);
+                    self.patch_jump(jmp_back, loop_body);
+                    self.patch_jump(jmp_exit, self.code.len());
+                } else {
+                    let loop_start = self.code.len();
+                    let jmp_exit = self.compile_branch(cond, false);
+
+                    self.push_scope();
+                    for s in body {
+                        self.compile_stmt(s);
+                    }
+                    self.pop_scope();
+
+                    let back_offset = (loop_start as isize - self.code.len() as isize - 1) as i16;
+                    self.code.push(encode_asbx(Op::Jmp, 0, back_offset));
+                    self.patch_jump(jmp_exit, self.code.len());
                 }
-                self.pop_scope();
-
-                let back_offset = (loop_start as isize - self.code.len() as isize - 1) as i16;
-                self.code.push(encode_asbx(Op::Jmp, 0, back_offset));
-                let exit_offset = (self.code.len() as isize - jmp_exit as isize - 1) as i16;
-                self.code[jmp_exit] = encode_asbx(Op::JmpIfFalse, cond_r, exit_offset);
             }
             StmtKind::ForRange {
                 var,
@@ -212,17 +421,16 @@ impl<'a> FnCompiler<'a> {
                 end,
                 body,
             } => {
+                let saved_for = self.next_reg;
                 let idx_r = self.alloc_reg();
                 let limit_r = self.alloc_reg();
+                debug_assert_eq!(limit_r, idx_r + 1);
                 self.compile_expr_into(start, idx_r);
                 self.compile_expr_into(end, limit_r);
 
-                let loop_check = self.code.len();
-                let cmp_r = self.alloc_reg();
-                self.code.push(encode_abc(Op::LtII, cmp_r, idx_r, limit_r));
-                let jmp_exit = self.code.len();
-                self.code.push(0);
-                self.next_reg -= 1;
+                let prep_idx = self.code.len();
+                self.code.push(encode_asbx(Op::ForPrepI, idx_r, 0));
+                let loop_body = self.code.len();
 
                 self.push_scope();
                 self.define(var.clone(), idx_r);
@@ -231,17 +439,18 @@ impl<'a> FnCompiler<'a> {
                 }
                 self.pop_scope();
 
-                let back_offset = (loop_check as isize - self.code.len() as isize - 1) as i16;
+                let back_offset = (loop_body as isize - self.code.len() as isize - 1) as i16;
                 self.code
                     .push(encode_asbx(Op::ForStepI, idx_r, back_offset));
-                let exit_offset = (self.code.len() as isize - jmp_exit as isize - 1) as i16;
-                self.code[jmp_exit] = encode_asbx(Op::JmpIfFalse, cmp_r, exit_offset);
+                self.patch_jump(prep_idx, self.code.len());
+                self.next_reg = saved_for;
             }
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
                     let saved = self.next_reg;
                     let r = self.compile_expr_temp(e);
-                    self.code.push(encode_abc(Op::Ret, r, 0, 0));
+                    let is_vec3 = u8::from(matches!(self.expr_ty(e), Ty::Vec3));
+                    self.code.push(encode_abc(Op::Ret, r, is_vec3, 0));
                     self.next_reg = saved;
                 } else {
                     self.code.push(encode_abc(Op::RetVoid, 0, 0, 0));
@@ -295,7 +504,8 @@ impl<'a> FnCompiler<'a> {
             ExprKind::Ident(name) => {
                 let src = self.lookup(name).unwrap();
                 if src != dst {
-                    self.code.push(encode_abc(Op::Move, dst, src, 0));
+                    let is_vec3 = u8::from(matches!(self.expr_ty(expr), Ty::Vec3));
+                    self.code.push(encode_abc(Op::Move, dst, src, is_vec3));
                 }
             }
             ExprKind::Unary { op, expr: inner } => {
@@ -315,6 +525,43 @@ impl<'a> FnCompiler<'a> {
                 let saved = self.next_reg;
                 let lt = self.expr_ty(left).clone();
                 let rt = self.expr_ty(right).clone();
+
+                if matches!(lt, Ty::I32) && matches!(rt, Ty::I32) {
+                    match op {
+                        BinOp::Add => {
+                            if let ExprKind::Int(v) = right.kind {
+                                if let Ok(imm) = i8::try_from(v) {
+                                    let lr = self.compile_expr_temp(left);
+                                    self.code.push(encode_abc(Op::AddImmI, dst, lr, imm as u8));
+                                    self.next_reg = saved;
+                                    return;
+                                }
+                            }
+                            if let ExprKind::Int(v) = left.kind {
+                                if let Ok(imm) = i8::try_from(v) {
+                                    let rr = self.compile_expr_temp(right);
+                                    self.code.push(encode_abc(Op::AddImmI, dst, rr, imm as u8));
+                                    self.next_reg = saved;
+                                    return;
+                                }
+                            }
+                        }
+                        BinOp::Sub => {
+                            if let ExprKind::Int(v) = right.kind {
+                                if let Some(neg) = v.checked_neg() {
+                                    if let Ok(imm) = i8::try_from(neg) {
+                                        let lr = self.compile_expr_temp(left);
+                                        self.code.push(encode_abc(Op::AddImmI, dst, lr, imm as u8));
+                                        self.next_reg = saved;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+
                 let lr = self.compile_expr_temp(left);
                 let rr = self.compile_expr_temp(right);
                 match (op, &lt, &rt) {

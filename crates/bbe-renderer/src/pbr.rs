@@ -4,6 +4,7 @@ use crate::{RenderError, compile_wgsl};
 use ash::vk;
 use bbe_core::{Mat4, Vec3};
 use std::ffi::CStr;
+use std::time::Instant;
 
 const SHADOW_SIZE: u32 = 2048;
 
@@ -27,6 +28,16 @@ struct ImageAlloc {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
+}
+
+#[derive(Clone, Debug)]
+pub struct SteadyStateTimings {
+    pub setup_ms: f64,
+    pub warmup_ms: f64,
+    pub frame_ms: Vec<f64>,
+    pub avg_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
 }
 
 pub struct VulkanPbrOffscreenRenderer {
@@ -133,12 +144,37 @@ impl VulkanPbrOffscreenRenderer {
         self.render_mesh(&mesh, width, height)
     }
 
+    pub fn benchmark_showcase_steady_state(
+        &self,
+        width: u32,
+        height: u32,
+        warmup_frames: usize,
+        measured_frames: usize,
+    ) -> Result<(Vec<u8>, SteadyStateTimings), RenderError> {
+        let mesh = SplitMesh::build_pbr_showcase();
+        self.benchmark_mesh_steady_state(&mesh, width, height, warmup_frames, measured_frames)
+    }
+
     pub fn render_mesh(
         &self,
         mesh: &SplitMesh,
         width: u32,
         height: u32,
     ) -> Result<Vec<u8>, RenderError> {
+        self.benchmark_mesh_steady_state(mesh, width, height, 0, 1)
+            .map(|(pixels, _)| pixels)
+    }
+
+    pub fn benchmark_mesh_steady_state(
+        &self,
+        mesh: &SplitMesh,
+        width: u32,
+        height: u32,
+        warmup_frames: usize,
+        measured_frames: usize,
+    ) -> Result<(Vec<u8>, SteadyStateTimings), RenderError> {
+        assert!(measured_frames > 0);
+        let setup_t0 = Instant::now();
         let shadow_spv = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
         let sky_spv = compile_wgsl(SKY_WGSL, "vs_sky", "fs_sky")?;
         let pbr_spv = compile_wgsl(PBR_WGSL, "vs_pbr", "fs_pbr")?;
@@ -343,144 +379,178 @@ impl VulkanPbrOffscreenRenderer {
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(RenderError::Vulkan)?
         };
+        let setup_ms = setup_t0.elapsed().as_secs_f64() * 1000.0;
 
-        unsafe {
-            self.device
-                .begin_command_buffer(
-                    cmd,
-                    &vk::CommandBufferBeginInfo::default()
-                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
-                )
-                .map_err(RenderError::Vulkan)?;
+        let index_count = mesh.indices.len() as u32;
+        let run_single_frame = |reset_first: bool| -> Result<f64, RenderError> {
+            let frame_t0 = Instant::now();
+            unsafe {
+                if reset_first {
+                    self.device
+                        .reset_fences(&[fence])
+                        .map_err(RenderError::Vulkan)?;
+                    self.device
+                        .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                        .map_err(RenderError::Vulkan)?;
+                }
 
-            let shadow_clear = [vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: 1.0,
-                    stencil: 0,
-                },
-            }];
-            let shadow_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(shadow_rp)
-                .framebuffer(shadow_fb)
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D {
-                        width: SHADOW_SIZE,
-                        height: SHADOW_SIZE,
-                    },
-                })
-                .clear_values(&shadow_clear);
-            self.device
-                .cmd_begin_render_pass(cmd, &shadow_begin, vk::SubpassContents::INLINE);
-            self.device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, shadow_pipe);
-            self.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                pipeline_layout,
-                0,
-                &[descriptor_set],
-                &[],
-            );
-            self.device
-                .cmd_bind_vertex_buffers(cmd, 0, &[pos_buf.buffer], &[0]);
-            self.device
-                .cmd_bind_index_buffer(cmd, idx_buf.buffer, 0, vk::IndexType::UINT32);
-            self.device
-                .cmd_draw_indexed(cmd, mesh.indices.len() as u32, 1, 0, 0, 0);
-            self.device.cmd_end_render_pass(cmd);
+                self.device
+                    .begin_command_buffer(
+                        cmd,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(RenderError::Vulkan)?;
 
-            let main_clears = [
-                vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: [0.05, 0.08, 0.12, 1.0],
-                    },
-                },
-                vk::ClearValue {
+                let shadow_clear = [vk::ClearValue {
                     depth_stencil: vk::ClearDepthStencilValue {
                         depth: 1.0,
                         stencil: 0,
                     },
-                },
-            ];
-            let main_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(main_rp)
-                .framebuffer(main_fb)
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D { width, height },
-                })
-                .clear_values(&main_clears);
-            self.device
-                .cmd_begin_render_pass(cmd, &main_begin, vk::SubpassContents::INLINE);
+                }];
+                let shadow_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(shadow_rp)
+                    .framebuffer(shadow_fb)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: SHADOW_SIZE,
+                            height: SHADOW_SIZE,
+                        },
+                    })
+                    .clear_values(&shadow_clear);
+                self.device
+                    .cmd_begin_render_pass(cmd, &shadow_begin, vk::SubpassContents::INLINE);
+                self.device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, shadow_pipe);
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline_layout,
+                    0,
+                    &[descriptor_set],
+                    &[],
+                );
+                self.device
+                    .cmd_bind_vertex_buffers(cmd, 0, &[pos_buf.buffer], &[0]);
+                self.device
+                    .cmd_bind_index_buffer(cmd, idx_buf.buffer, 0, vk::IndexType::UINT32);
+                self.device
+                    .cmd_draw_indexed(cmd, index_count, 1, 0, 0, 0);
+                self.device.cmd_end_render_pass(cmd);
 
-            self.device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, sky_pipe);
-            self.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                pipeline_layout,
-                0,
-                &[descriptor_set],
-                &[],
-            );
-            self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                let main_clears = [
+                    vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: [0.05, 0.08, 0.12, 1.0],
+                        },
+                    },
+                    vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: 1.0,
+                            stencil: 0,
+                        },
+                    },
+                ];
+                let main_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(main_rp)
+                    .framebuffer(main_fb)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D { width, height },
+                    })
+                    .clear_values(&main_clears);
+                self.device
+                    .cmd_begin_render_pass(cmd, &main_begin, vk::SubpassContents::INLINE);
 
-            self.device
-                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pbr_pipe);
-            self.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                pipeline_layout,
-                0,
-                &[descriptor_set],
-                &[],
-            );
-            self.device.cmd_bind_vertex_buffers(
-                cmd,
-                0,
-                &[pos_buf.buffer, attr_buf.buffer],
-                &[0, 0],
-            );
-            self.device
-                .cmd_bind_index_buffer(cmd, idx_buf.buffer, 0, vk::IndexType::UINT32);
-            self.device
-                .cmd_draw_indexed(cmd, mesh.indices.len() as u32, 1, 0, 0, 0);
-            self.device.cmd_end_render_pass(cmd);
+                self.device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, sky_pipe);
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline_layout,
+                    0,
+                    &[descriptor_set],
+                    &[],
+                );
+                self.device.cmd_draw(cmd, 3, 1, 0, 0);
 
-            let region = vk::BufferImageCopy::default()
-                .image_subresource(vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: 0,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-                .image_extent(vk::Extent3D {
-                    width,
-                    height,
-                    depth: 1,
-                });
-            self.device.cmd_copy_image_to_buffer(
-                cmd,
-                color_img.image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                readback_buf.buffer,
-                &[region],
-            );
+                self.device
+                    .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pbr_pipe);
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    pipeline_layout,
+                    0,
+                    &[descriptor_set],
+                    &[],
+                );
+                self.device.cmd_bind_vertex_buffers(
+                    cmd,
+                    0,
+                    &[pos_buf.buffer, attr_buf.buffer],
+                    &[0, 0],
+                );
+                self.device
+                    .cmd_bind_index_buffer(cmd, idx_buf.buffer, 0, vk::IndexType::UINT32);
+                self.device
+                    .cmd_draw_indexed(cmd, index_count, 1, 0, 0, 0);
+                self.device.cmd_end_render_pass(cmd);
 
-            self.device
-                .end_command_buffer(cmd)
-                .map_err(RenderError::Vulkan)?;
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width,
+                        height,
+                        depth: 1,
+                    });
+                self.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    color_img.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    readback_buf.buffer,
+                    &[region],
+                );
 
-            let cmds = [cmd];
-            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
-            self.device
-                .queue_submit(self.queue, &submit, fence)
-                .map_err(RenderError::Vulkan)?;
-            self.device
-                .wait_for_fences(&[fence], true, u64::MAX)
-                .map_err(RenderError::Vulkan)?;
+                self.device
+                    .end_command_buffer(cmd)
+                    .map_err(RenderError::Vulkan)?;
+
+                let cmds = [cmd];
+                let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+                self.device
+                    .queue_submit(self.queue, &submit, fence)
+                    .map_err(RenderError::Vulkan)?;
+                self.device
+                    .wait_for_fences(&[fence], true, u64::MAX)
+                    .map_err(RenderError::Vulkan)?;
+            }
+            Ok(frame_t0.elapsed().as_secs_f64() * 1000.0)
+        };
+
+        let mut executed = 0usize;
+        let mut warmup_ms = 0.0f64;
+        for _ in 0..warmup_frames {
+            warmup_ms += run_single_frame(executed > 0)?;
+            executed += 1;
         }
+
+        let mut frame_ms = Vec::with_capacity(measured_frames);
+        for _ in 0..measured_frames {
+            let ms = run_single_frame(executed > 0)?;
+            frame_ms.push(ms);
+            executed += 1;
+        }
+
+        let sum_ms: f64 = frame_ms.iter().sum();
+        let avg_ms = sum_ms / (frame_ms.len() as f64);
+        let min_ms = frame_ms.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_ms = frame_ms.iter().copied().fold(0.0f64, f64::max);
 
         let mut pixels = vec![0u8; readback_size as usize];
         unsafe {
@@ -517,7 +587,17 @@ impl VulkanPbrOffscreenRenderer {
             self.destroy_buffer(pos_buf);
         }
 
-        Ok(pixels)
+        Ok((
+            pixels,
+            SteadyStateTimings {
+                setup_ms,
+                warmup_ms,
+                frame_ms,
+                avg_ms,
+                min_ms,
+                max_ms,
+            },
+        ))
     }
 
     fn find_memory_type(
@@ -1095,6 +1175,19 @@ mod tests {
         let renderer = VulkanPbrOffscreenRenderer::new().unwrap();
         let pixels = renderer.render_showcase(160, 90).unwrap();
         assert_eq!(pixels.len(), 160 * 90 * 4);
+        let non_black = pixels.chunks_exact(4).filter(|p| p[0] > 5 || p[1] > 5 || p[2] > 5).count();
+        assert!(non_black > 1000);
+    }
+
+    #[test]
+    fn vulkan_pbr_steady_state_reuses_pipelines_across_frames() {
+        let renderer = VulkanPbrOffscreenRenderer::new().unwrap();
+        let (pixels, timings) = renderer.benchmark_showcase_steady_state(160, 90, 1, 5).unwrap();
+        assert_eq!(pixels.len(), 160 * 90 * 4);
+        assert_eq!(timings.frame_ms.len(), 5);
+        assert!(timings.setup_ms >= 0.0);
+        assert!(timings.warmup_ms >= 0.0);
+        assert!(timings.min_ms <= timings.avg_ms && timings.avg_ms <= timings.max_ms);
         let non_black = pixels.chunks_exact(4).filter(|p| p[0] > 5 || p[1] > 5 || p[2] > 5).count();
         assert!(non_black > 1000);
     }

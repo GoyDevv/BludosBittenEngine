@@ -1,17 +1,25 @@
 #![deny(warnings)]
 
+pub mod csm;
+pub mod gi;
 pub mod gles;
 pub mod mesh;
 pub mod pbr;
 pub mod pbr_shader;
 pub mod quirks;
 pub mod shader;
+pub mod skybox;
 pub mod vulkan;
 
+pub use gi::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2};
 pub use mesh::{AttributeVertex, PositionVertex, SplitMesh};
 pub use pbr::VulkanPbrOffscreenRenderer;
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use shader::{CompiledShader, compile_wgsl};
+pub use skybox::{
+    ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, bake_atmosphere_sh, bake_sky_sh,
+    evaluate_sky_radiance,
+};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BackendKind {

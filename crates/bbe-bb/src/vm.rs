@@ -5,6 +5,57 @@ use crate::heap::{Heap, ObjKind};
 use crate::value::Value;
 use std::time::Duration;
 
+const OP_LOAD_NIL: u8 = Op::LoadNil as u8;
+const OP_LOAD_BOOL: u8 = Op::LoadBool as u8;
+const OP_LOAD_I16: u8 = Op::LoadI16 as u8;
+const OP_LOAD_K: u8 = Op::LoadK as u8;
+const OP_MOVE: u8 = Op::Move as u8;
+const OP_ADD_II: u8 = Op::AddII as u8;
+const OP_SUB_II: u8 = Op::SubII as u8;
+const OP_MUL_II: u8 = Op::MulII as u8;
+const OP_DIV_II: u8 = Op::DivII as u8;
+const OP_MOD_II: u8 = Op::ModII as u8;
+const OP_NEG_I: u8 = Op::NegI as u8;
+const OP_ADD_FF: u8 = Op::AddFF as u8;
+const OP_SUB_FF: u8 = Op::SubFF as u8;
+const OP_MUL_FF: u8 = Op::MulFF as u8;
+const OP_DIV_FF: u8 = Op::DivFF as u8;
+const OP_NEG_F: u8 = Op::NegF as u8;
+const OP_NOT: u8 = Op::Not as u8;
+const OP_EQ_II: u8 = Op::EqII as u8;
+const OP_LT_II: u8 = Op::LtII as u8;
+const OP_LE_II: u8 = Op::LeII as u8;
+const OP_EQ_FF: u8 = Op::EqFF as u8;
+const OP_LT_FF: u8 = Op::LtFF as u8;
+const OP_LE_FF: u8 = Op::LeFF as u8;
+const OP_JMP: u8 = Op::Jmp as u8;
+const OP_JMP_IF_FALSE: u8 = Op::JmpIfFalse as u8;
+const OP_FOR_STEP_I: u8 = Op::ForStepI as u8;
+const OP_CALL: u8 = Op::Call as u8;
+const OP_RET: u8 = Op::Ret as u8;
+const OP_RET_VOID: u8 = Op::RetVoid as u8;
+const OP_NEW_LIST: u8 = Op::NewList as u8;
+const OP_LIST_GET: u8 = Op::ListGet as u8;
+const OP_LIST_SET: u8 = Op::ListSet as u8;
+const OP_LIST_LEN: u8 = Op::ListLen as u8;
+const OP_VEC3_NEW: u8 = Op::Vec3New as u8;
+const OP_VEC3_ADD: u8 = Op::Vec3Add as u8;
+const OP_VEC3_SUB: u8 = Op::Vec3Sub as u8;
+const OP_VEC3_MUL_S: u8 = Op::Vec3MulS as u8;
+const OP_VEC3_DOT: u8 = Op::Vec3Dot as u8;
+const OP_VEC3_FIELD: u8 = Op::Vec3Field as u8;
+const OP_BUILTIN_SQRT: u8 = Op::BuiltinSqrt as u8;
+const OP_BUILTIN_ABS: u8 = Op::BuiltinAbs as u8;
+const OP_FOR_PREP_I: u8 = Op::ForPrepI as u8;
+const OP_ADD_IMM_I: u8 = Op::AddImmI as u8;
+const OP_LT_JMP_I: u8 = Op::LtJmpI as u8;
+const OP_LE_JMP_I: u8 = Op::LeJmpI as u8;
+const OP_EQ_JMP_I: u8 = Op::EqJmpI as u8;
+const OP_LT_IMM_JMP_I: u8 = Op::LtImmJmpI as u8;
+const OP_LE_IMM_JMP_I: u8 = Op::LeImmJmpI as u8;
+
+const REG_FRAME_GUARD: usize = 512;
+
 #[derive(Debug)]
 pub enum VmError {
     FunctionNotFound(String),
@@ -13,11 +64,21 @@ pub enum VmError {
     InvalidOpcode(u8),
 }
 
+#[derive(Copy, Clone)]
 struct CallFrame {
     fn_id: usize,
     pc: usize,
     base: usize,
     ret_reg: usize,
+}
+
+impl CallFrame {
+    const EMPTY: Self = Self {
+        fn_id: 0,
+        pc: 0,
+        base: 0,
+        ret_reg: 0,
+    };
 }
 
 pub struct Vm {
@@ -34,7 +95,7 @@ impl Vm {
             module,
             regs: vec![Value::NIL; 4096],
             simd_regs: vec![[0.0; 4]; 4096],
-            frames: Vec::with_capacity(128),
+            frames: vec![CallFrame::EMPTY; 256],
             heap: Heap::new(),
         }
     }
@@ -42,7 +103,6 @@ impl Vm {
     pub fn hot_reload(&mut self, mut new_module: CompiledModule) {
         new_module.version = self.module.version + 1;
         self.module = new_module;
-        self.frames.clear();
     }
 
     pub fn module_version(&self) -> u64 {
@@ -59,33 +119,38 @@ impl Vm {
             .fn_lookup
             .get(fn_name)
             .ok_or_else(|| VmError::FunctionNotFound(fn_name.to_string()))?;
-        let proto = &self.module.functions[fn_id as usize];
-        let needed = proto.max_regs as usize + 64;
+        let needed = REG_FRAME_GUARD;
         if self.regs.len() < needed {
             self.regs.resize(needed, Value::NIL);
             self.simd_regs.resize(needed, [0.0; 4]);
         }
+        if self.frames.len() < 256 {
+            self.frames.resize(256, CallFrame::EMPTY);
+        }
         for (i, &arg) in args.iter().enumerate() {
             self.regs[i] = arg;
         }
-        self.frames.clear();
-        self.frames.push(CallFrame {
-            fn_id: fn_id as usize,
-            pc: 0,
-            base: 0,
-            ret_reg: 0,
-        });
-        self.run_loop()
+        self.run_loop(fn_id as usize)
     }
 
-    fn run_loop(&mut self) -> Result<Value, VmError> {
+    fn run_loop(&mut self, entry_fn_id: usize) -> Result<Value, VmError> {
+        let funcs = self.module.functions.as_ptr();
+        let consts = self.module.constants.as_ptr();
+        let mut regs = self.regs.as_mut_ptr();
+        let mut simd = self.simd_regs.as_mut_ptr();
+        let mut frames_ptr = self.frames.as_mut_ptr();
+        let mut frames_cap = self.frames.len();
+
+        let mut fn_id = entry_fn_id;
+        let mut base: usize = 0;
+        let mut pc: usize = 0;
+        let mut sp: usize = 0;
+        let mut code = unsafe { (*funcs.add(fn_id)).code.as_ptr() };
+
         loop {
-            let frame_idx = self.frames.len() - 1;
-            let fn_id = self.frames[frame_idx].fn_id;
-            let base = self.frames[frame_idx].base;
-            let pc = self.frames[frame_idx].pc;
-            let ins = self.module.functions[fn_id].code[pc];
-            self.frames[frame_idx].pc = pc + 1;
+            debug_assert!(pc < unsafe { (*funcs.add(fn_id)).code.len() });
+            let ins = unsafe { *code.add(pc) };
+            pc += 1;
 
             let op = decode_op(ins);
             let a = decode_a(ins);
@@ -93,184 +158,281 @@ impl Vm {
             let c = decode_c(ins);
 
             match op {
-                x if x == Op::LoadNil as u8 => {
-                    self.regs[base + a] = Value::NIL;
-                }
-                x if x == Op::LoadBool as u8 => {
-                    self.regs[base + a] = Value::from_bool(b != 0);
-                }
-                x if x == Op::LoadI16 as u8 => {
+                OP_LOAD_NIL => unsafe {
+                    *regs.add(base + a) = Value::NIL;
+                },
+                OP_LOAD_BOOL => unsafe {
+                    *regs.add(base + a) = Value::from_bool(b != 0);
+                },
+                OP_LOAD_I16 => unsafe {
                     let sbx = decode_sbx(ins) as i32;
-                    self.regs[base + a] = Value::from_i32(sbx);
-                }
-                x if x == Op::LoadK as u8 => {
+                    *regs.add(base + a) = Value::from_i32(sbx);
+                },
+                OP_LOAD_K => unsafe {
                     let bx = decode_bx(ins);
-                    self.regs[base + a] = self.module.constants[bx];
-                }
-                x if x == Op::Move as u8 => {
-                    self.regs[base + a] = self.regs[base + b];
-                    self.simd_regs[base + a] = self.simd_regs[base + b];
-                }
-                x if x == Op::AddII as u8 => {
-                    let lv = self.regs[base + b].as_i32_unchecked();
-                    let rv = self.regs[base + c].as_i32_unchecked();
-                    self.regs[base + a] = Value::from_i32(lv.wrapping_add(rv));
-                }
-                x if x == Op::SubII as u8 => {
-                    let lv = self.regs[base + b].as_i32_unchecked();
-                    let rv = self.regs[base + c].as_i32_unchecked();
-                    self.regs[base + a] = Value::from_i32(lv.wrapping_sub(rv));
-                }
-                x if x == Op::MulII as u8 => {
-                    let lv = self.regs[base + b].as_i32_unchecked();
-                    let rv = self.regs[base + c].as_i32_unchecked();
-                    self.regs[base + a] = Value::from_i32(lv.wrapping_mul(rv));
-                }
-                x if x == Op::DivII as u8 => {
-                    let lv = self.regs[base + b].as_i32_unchecked();
-                    let rv = self.regs[base + c].as_i32_unchecked();
+                    *regs.add(base + a) = *consts.add(bx);
+                },
+                OP_MOVE => unsafe {
+                    *regs.add(base + a) = *regs.add(base + b);
+                    if c != 0 {
+                        *simd.add(base + a) = *simd.add(base + b);
+                    }
+                },
+                OP_ADD_II => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let rv = (*regs.add(base + c)).as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_i32(lv.wrapping_add(rv));
+                },
+                OP_ADD_IMM_I => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let imm = c as u8 as i8 as i32;
+                    *regs.add(base + a) = Value::from_i32(lv.wrapping_add(imm));
+                },
+                OP_SUB_II => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let rv = (*regs.add(base + c)).as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_i32(lv.wrapping_sub(rv));
+                },
+                OP_MUL_II => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let rv = (*regs.add(base + c)).as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_i32(lv.wrapping_mul(rv));
+                },
+                OP_DIV_II => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let rv = (*regs.add(base + c)).as_i32_unchecked();
                     if rv == 0 {
                         return Err(VmError::DivisionByZero);
                     }
-                    self.regs[base + a] = Value::from_i32(lv.wrapping_div(rv));
-                }
-                x if x == Op::ModII as u8 => {
-                    let lv = self.regs[base + b].as_i32_unchecked();
-                    let rv = self.regs[base + c].as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_i32(lv.wrapping_div(rv));
+                },
+                OP_MOD_II => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let rv = (*regs.add(base + c)).as_i32_unchecked();
                     if rv == 0 {
                         return Err(VmError::DivisionByZero);
                     }
-                    self.regs[base + a] = Value::from_i32(lv.wrapping_rem(rv));
-                }
-                x if x == Op::NegI as u8 => {
-                    let v = self.regs[base + b].as_i32_unchecked();
-                    self.regs[base + a] = Value::from_i32(v.wrapping_neg());
-                }
-                x if x == Op::AddFF as u8 => {
-                    let lv = self.regs[base + b].as_f64_unchecked();
-                    let rv = self.regs[base + c].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_f64(lv + rv);
-                }
-                x if x == Op::SubFF as u8 => {
-                    let lv = self.regs[base + b].as_f64_unchecked();
-                    let rv = self.regs[base + c].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_f64(lv - rv);
-                }
-                x if x == Op::MulFF as u8 => {
-                    let lv = self.regs[base + b].as_f64_unchecked();
-                    let rv = self.regs[base + c].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_f64(lv * rv);
-                }
-                x if x == Op::DivFF as u8 => {
-                    let lv = self.regs[base + b].as_f64_unchecked();
-                    let rv = self.regs[base + c].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_f64(lv / rv);
-                }
-                x if x == Op::NegF as u8 => {
-                    let v = self.regs[base + b].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_f64(-v);
-                }
-                x if x == Op::Not as u8 => {
-                    let v = self.regs[base + b].as_bool_unchecked();
-                    self.regs[base + a] = Value::from_bool(!v);
-                }
-                x if x == Op::EqII as u8 => {
-                    let lv = self.regs[base + b].as_i32_unchecked();
-                    let rv = self.regs[base + c].as_i32_unchecked();
-                    self.regs[base + a] = Value::from_bool(lv == rv);
-                }
-                x if x == Op::LtII as u8 => {
-                    let lv = self.regs[base + b].as_i32_unchecked();
-                    let rv = self.regs[base + c].as_i32_unchecked();
-                    self.regs[base + a] = Value::from_bool(lv < rv);
-                }
-                x if x == Op::LeII as u8 => {
-                    let lv = self.regs[base + b].as_i32_unchecked();
-                    let rv = self.regs[base + c].as_i32_unchecked();
-                    self.regs[base + a] = Value::from_bool(lv <= rv);
-                }
-                x if x == Op::EqFF as u8 => {
-                    let lv = self.regs[base + b].as_f64_unchecked();
-                    let rv = self.regs[base + c].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_bool(lv == rv);
-                }
-                x if x == Op::LtFF as u8 => {
-                    let lv = self.regs[base + b].as_f64_unchecked();
-                    let rv = self.regs[base + c].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_bool(lv < rv);
-                }
-                x if x == Op::LeFF as u8 => {
-                    let lv = self.regs[base + b].as_f64_unchecked();
-                    let rv = self.regs[base + c].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_bool(lv <= rv);
-                }
-                x if x == Op::Jmp as u8 => {
+                    *regs.add(base + a) = Value::from_i32(lv.wrapping_rem(rv));
+                },
+                OP_NEG_I => unsafe {
+                    let v = (*regs.add(base + b)).as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_i32(v.wrapping_neg());
+                },
+                OP_ADD_FF => unsafe {
+                    let lv = (*regs.add(base + b)).as_f64_unchecked();
+                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(lv + rv);
+                },
+                OP_SUB_FF => unsafe {
+                    let lv = (*regs.add(base + b)).as_f64_unchecked();
+                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(lv - rv);
+                },
+                OP_MUL_FF => unsafe {
+                    let lv = (*regs.add(base + b)).as_f64_unchecked();
+                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(lv * rv);
+                },
+                OP_DIV_FF => unsafe {
+                    let lv = (*regs.add(base + b)).as_f64_unchecked();
+                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(lv / rv);
+                },
+                OP_NEG_F => unsafe {
+                    let v = (*regs.add(base + b)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(-v);
+                },
+                OP_NOT => unsafe {
+                    let v = (*regs.add(base + b)).as_bool_unchecked();
+                    *regs.add(base + a) = Value::from_bool(!v);
+                },
+                OP_EQ_II => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let rv = (*regs.add(base + c)).as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_bool(lv == rv);
+                },
+                OP_LT_II => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let rv = (*regs.add(base + c)).as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_bool(lv < rv);
+                },
+                OP_LE_II => unsafe {
+                    let lv = (*regs.add(base + b)).as_i32_unchecked();
+                    let rv = (*regs.add(base + c)).as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_bool(lv <= rv);
+                },
+                OP_EQ_FF => unsafe {
+                    let lv = (*regs.add(base + b)).as_f64_unchecked();
+                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_bool(lv == rv);
+                },
+                OP_LT_FF => unsafe {
+                    let lv = (*regs.add(base + b)).as_f64_unchecked();
+                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_bool(lv < rv);
+                },
+                OP_LE_FF => unsafe {
+                    let lv = (*regs.add(base + b)).as_f64_unchecked();
+                    let rv = (*regs.add(base + c)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_bool(lv <= rv);
+                },
+                OP_JMP => {
                     let sbx = decode_sbx(ins);
-                    self.frames[frame_idx].pc = (self.frames[frame_idx].pc as isize + sbx) as usize;
+                    pc = (pc as isize + sbx) as usize;
                 }
-                x if x == Op::JmpIfFalse as u8 => {
-                    let cond = self.regs[base + a].as_bool_unchecked();
+                OP_JMP_IF_FALSE => unsafe {
+                    let cond = (*regs.add(base + a)).as_bool_unchecked();
                     if !cond {
                         let sbx = decode_sbx(ins);
-                        self.frames[frame_idx].pc =
-                            (self.frames[frame_idx].pc as isize + sbx) as usize;
+                        pc = (pc as isize + sbx) as usize;
                     }
-                }
-                x if x == Op::ForStepI as u8 => {
-                    let cur = self.regs[base + a].as_i32_unchecked();
-                    self.regs[base + a] = Value::from_i32(cur.wrapping_add(1));
-                    let sbx = decode_sbx(ins);
-                    self.frames[frame_idx].pc = (self.frames[frame_idx].pc as isize + sbx) as usize;
-                }
-                x if x == Op::Call as u8 => {
+                },
+                OP_FOR_PREP_I => unsafe {
+                    let cur = (*regs.add(base + a)).as_i32_unchecked();
+                    let limit = (*regs.add(base + a + 1)).as_i32_unchecked();
+                    if cur >= limit {
+                        let sbx = decode_sbx(ins);
+                        pc = (pc as isize + sbx) as usize;
+                    }
+                },
+                OP_FOR_STEP_I => unsafe {
+                    let next = (*regs.add(base + a)).as_i32_unchecked().wrapping_add(1);
+                    let limit = (*regs.add(base + a + 1)).as_i32_unchecked();
+                    *regs.add(base + a) = Value::from_i32(next);
+                    if next < limit {
+                        let sbx = decode_sbx(ins);
+                        pc = (pc as isize + sbx) as usize;
+                    }
+                },
+                OP_LT_JMP_I => unsafe {
+                    let lv = (*regs.add(base + a)).as_i32_unchecked();
+                    let rv = (*regs.add(base + b)).as_i32_unchecked();
+                    if (lv < rv) == (c != 0) {
+                        let jmp_ins = *code.add(pc);
+                        pc = ((pc + 1) as isize + decode_sbx(jmp_ins)) as usize;
+                    } else {
+                        pc += 1;
+                    }
+                },
+                OP_LE_JMP_I => unsafe {
+                    let lv = (*regs.add(base + a)).as_i32_unchecked();
+                    let rv = (*regs.add(base + b)).as_i32_unchecked();
+                    if (lv <= rv) == (c != 0) {
+                        let jmp_ins = *code.add(pc);
+                        pc = ((pc + 1) as isize + decode_sbx(jmp_ins)) as usize;
+                    } else {
+                        pc += 1;
+                    }
+                },
+                OP_EQ_JMP_I => unsafe {
+                    let lv = (*regs.add(base + a)).as_i32_unchecked();
+                    let rv = (*regs.add(base + b)).as_i32_unchecked();
+                    if (lv == rv) == (c != 0) {
+                        let jmp_ins = *code.add(pc);
+                        pc = ((pc + 1) as isize + decode_sbx(jmp_ins)) as usize;
+                    } else {
+                        pc += 1;
+                    }
+                },
+                OP_LT_IMM_JMP_I => unsafe {
+                    let lv = (*regs.add(base + a)).as_i32_unchecked();
+                    let rv = b as u8 as i8 as i32;
+                    if (lv < rv) == (c != 0) {
+                        let jmp_ins = *code.add(pc);
+                        pc = ((pc + 1) as isize + decode_sbx(jmp_ins)) as usize;
+                    } else {
+                        pc += 1;
+                    }
+                },
+                OP_LE_IMM_JMP_I => unsafe {
+                    let lv = (*regs.add(base + a)).as_i32_unchecked();
+                    let rv = b as u8 as i8 as i32;
+                    if (lv <= rv) == (c != 0) {
+                        let jmp_ins = *code.add(pc);
+                        pc = ((pc + 1) as isize + decode_sbx(jmp_ins)) as usize;
+                    } else {
+                        pc += 1;
+                    }
+                },
+                OP_CALL => {
                     let new_base = base + b;
                     let callee_id = c;
-                    let max_r = self.module.functions[callee_id].max_regs as usize;
-                    if new_base + max_r + 16 > self.regs.len() {
-                        self.regs.resize(new_base + max_r + 64, Value::NIL);
-                        self.simd_regs.resize(new_base + max_r + 64, [0.0; 4]);
+                    if new_base + REG_FRAME_GUARD > self.regs.len() {
+                        let new_len = (new_base + REG_FRAME_GUARD).max(self.regs.len() * 2);
+                        self.regs.resize(new_len, Value::NIL);
+                        self.simd_regs.resize(new_len, [0.0; 4]);
+                        regs = self.regs.as_mut_ptr();
+                        simd = self.simd_regs.as_mut_ptr();
                     }
-                    self.frames.push(CallFrame {
-                        fn_id: callee_id,
-                        pc: 0,
-                        base: new_base,
-                        ret_reg: base + a,
-                    });
+                    if sp >= frames_cap {
+                        self.frames.resize(frames_cap * 2, CallFrame::EMPTY);
+                        frames_ptr = self.frames.as_mut_ptr();
+                        frames_cap = self.frames.len();
+                    }
+                    unsafe {
+                        *frames_ptr.add(sp) = CallFrame {
+                            fn_id,
+                            pc,
+                            base,
+                            ret_reg: base + a,
+                        };
+                    }
+                    sp += 1;
+                    fn_id = callee_id;
+                    base = new_base;
+                    pc = 0;
+                    code = unsafe { (*funcs.add(callee_id)).code.as_ptr() };
                 }
-                x if x == Op::Ret as u8 => {
-                    let ret_val = self.regs[base + a];
-                    let ret_simd = self.simd_regs[base + a];
-                    let finished = self.frames.pop().unwrap();
-                    if self.frames.is_empty() {
+                OP_RET => unsafe {
+                    let ret_val = *regs.add(base + a);
+                    if sp == 0 {
                         return Ok(ret_val);
                     }
-                    self.regs[finished.ret_reg] = ret_val;
-                    self.simd_regs[finished.ret_reg] = ret_simd;
-                }
-                x if x == Op::RetVoid as u8 => {
-                    self.frames.pop();
-                    if self.frames.is_empty() {
+                    let ret_simd = if b != 0 { *simd.add(base + a) } else { [0.0; 4] };
+                    sp -= 1;
+                    let prev = *frames_ptr.add(sp);
+                    *regs.add(prev.ret_reg) = ret_val;
+                    if b != 0 {
+                        *simd.add(prev.ret_reg) = ret_simd;
+                    }
+                    fn_id = prev.fn_id;
+                    base = prev.base;
+                    pc = prev.pc;
+                    code = (*funcs.add(fn_id)).code.as_ptr();
+                },
+                OP_RET_VOID => {
+                    if sp == 0 {
                         return Ok(Value::NIL);
                     }
+                    sp -= 1;
+                    let prev = unsafe { *frames_ptr.add(sp) };
+                    fn_id = prev.fn_id;
+                    base = prev.base;
+                    pc = prev.pc;
+                    code = unsafe { (*funcs.add(fn_id)).code.as_ptr() };
                 }
-                x if x == Op::NewList as u8 => {
+                OP_NEW_LIST => {
                     let items = self.regs[base + b..base + b + c].to_vec();
                     let h = self.heap.alloc_list(items);
-                    self.regs[base + a] = Value::from_handle(h);
+                    unsafe {
+                        *regs.add(base + a) = Value::from_handle(h);
+                    }
                 }
-                x if x == Op::ListGet as u8 => {
-                    let h = self.regs[base + b].as_handle().unwrap();
-                    let idx = self.regs[base + c].as_i32_unchecked() as usize;
+                OP_LIST_GET => {
+                    let h = unsafe { (*regs.add(base + b)).as_handle().unwrap() };
+                    let idx = unsafe { (*regs.add(base + c)).as_i32_unchecked() as usize };
                     let Some(ObjKind::List(items)) = self.heap.get(h) else {
                         return Err(VmError::IndexOutOfBounds);
                     };
                     let val = *items.get(idx).ok_or(VmError::IndexOutOfBounds)?;
-                    self.regs[base + a] = val;
+                    unsafe {
+                        *regs.add(base + a) = val;
+                    }
                 }
-                x if x == Op::ListSet as u8 => {
-                    let h = self.regs[base + a].as_handle().unwrap();
-                    let idx = self.regs[base + b].as_i32_unchecked() as usize;
-                    let val = self.regs[base + c];
+                OP_LIST_SET => {
+                    let h = unsafe { (*regs.add(base + a)).as_handle().unwrap() };
+                    let idx = unsafe { (*regs.add(base + b)).as_i32_unchecked() as usize };
+                    let val = unsafe { *regs.add(base + c) };
                     self.heap.write_barrier(h, val);
                     let list = self
                         .heap
@@ -281,52 +443,54 @@ impl Vm {
                     }
                     list[idx] = val;
                 }
-                x if x == Op::ListLen as u8 => {
-                    let h = self.regs[base + b].as_handle().unwrap();
+                OP_LIST_LEN => {
+                    let h = unsafe { (*regs.add(base + b)).as_handle().unwrap() };
                     let Some(ObjKind::List(items)) = self.heap.get(h) else {
                         return Err(VmError::IndexOutOfBounds);
                     };
-                    self.regs[base + a] = Value::from_i32(items.len() as i32);
+                    unsafe {
+                        *regs.add(base + a) = Value::from_i32(items.len() as i32);
+                    }
                 }
-                x if x == Op::Vec3New as u8 => {
-                    let vx = self.regs[base + b].as_f64_unchecked() as f32;
-                    let vy = self.regs[base + b + 1].as_f64_unchecked() as f32;
-                    let vz = self.regs[base + b + 2].as_f64_unchecked() as f32;
-                    self.simd_regs[base + a] = [vx, vy, vz, 0.0];
-                }
-                x if x == Op::Vec3Add as u8 => {
-                    let l = self.simd_regs[base + b];
-                    let r = self.simd_regs[base + c];
-                    self.simd_regs[base + a] = [l[0] + r[0], l[1] + r[1], l[2] + r[2], 0.0];
-                }
-                x if x == Op::Vec3Sub as u8 => {
-                    let l = self.simd_regs[base + b];
-                    let r = self.simd_regs[base + c];
-                    self.simd_regs[base + a] = [l[0] - r[0], l[1] - r[1], l[2] - r[2], 0.0];
-                }
-                x if x == Op::Vec3MulS as u8 => {
-                    let l = self.simd_regs[base + b];
-                    let s = self.regs[base + c].as_f64_unchecked() as f32;
-                    self.simd_regs[base + a] = [l[0] * s, l[1] * s, l[2] * s, 0.0];
-                }
-                x if x == Op::Vec3Dot as u8 => {
-                    let l = self.simd_regs[base + b];
-                    let r = self.simd_regs[base + c];
+                OP_VEC3_NEW => unsafe {
+                    let vx = (*regs.add(base + b)).as_f64_unchecked() as f32;
+                    let vy = (*regs.add(base + b + 1)).as_f64_unchecked() as f32;
+                    let vz = (*regs.add(base + b + 2)).as_f64_unchecked() as f32;
+                    *simd.add(base + a) = [vx, vy, vz, 0.0];
+                },
+                OP_VEC3_ADD => unsafe {
+                    let l = *simd.add(base + b);
+                    let r = *simd.add(base + c);
+                    *simd.add(base + a) = [l[0] + r[0], l[1] + r[1], l[2] + r[2], 0.0];
+                },
+                OP_VEC3_SUB => unsafe {
+                    let l = *simd.add(base + b);
+                    let r = *simd.add(base + c);
+                    *simd.add(base + a) = [l[0] - r[0], l[1] - r[1], l[2] - r[2], 0.0];
+                },
+                OP_VEC3_MUL_S => unsafe {
+                    let l = *simd.add(base + b);
+                    let s = (*regs.add(base + c)).as_f64_unchecked() as f32;
+                    *simd.add(base + a) = [l[0] * s, l[1] * s, l[2] * s, 0.0];
+                },
+                OP_VEC3_DOT => unsafe {
+                    let l = *simd.add(base + b);
+                    let r = *simd.add(base + c);
                     let dot = (l[0] * r[0] + l[1] * r[1] + l[2] * r[2]) as f64;
-                    self.regs[base + a] = Value::from_f64(dot);
-                }
-                x if x == Op::Vec3Field as u8 => {
-                    let v = self.simd_regs[base + b][c];
-                    self.regs[base + a] = Value::from_f64(v as f64);
-                }
-                x if x == Op::BuiltinSqrt as u8 => {
-                    let v = self.regs[base + b].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_f64(v.sqrt());
-                }
-                x if x == Op::BuiltinAbs as u8 => {
-                    let v = self.regs[base + b].as_f64_unchecked();
-                    self.regs[base + a] = Value::from_f64(v.abs());
-                }
+                    *regs.add(base + a) = Value::from_f64(dot);
+                },
+                OP_VEC3_FIELD => unsafe {
+                    let v = (*simd.add(base + b))[c];
+                    *regs.add(base + a) = Value::from_f64(v as f64);
+                },
+                OP_BUILTIN_SQRT => unsafe {
+                    let v = (*regs.add(base + b)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(v.sqrt());
+                },
+                OP_BUILTIN_ABS => unsafe {
+                    let v = (*regs.add(base + b)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(v.abs());
+                },
                 other => return Err(VmError::InvalidOpcode(other)),
             }
         }
@@ -336,6 +500,7 @@ impl Vm {
 #[cfg(test)]
 mod tests {
     use super::Vm;
+    use crate::bytecode::{Op, decode_op};
     use crate::compiler::compile_source;
     use crate::fmt::format_source;
     use crate::span::LineIndex;
@@ -365,6 +530,77 @@ fn vec_test() -> f64 {
 
         let vres = vm.call("vec_test", &[]).unwrap();
         assert!((vres.as_f64_unchecked() - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bb_fused_for_and_while_loops() {
+        let src = r#"
+fn sum_for(n: i32) -> i32 {
+    var s = 0
+    for i in 0..n {
+        s = s + i
+    }
+    return s
+}
+
+fn sum_while(n: i32) -> i32 {
+    var s = 0
+    var i = 0
+    while i < n {
+        s = s + i
+        i = i + 1
+    }
+    return s
+}
+
+fn countdown(n: i32) -> i32 {
+    var s = 0
+    var i = n
+    while i > 0 {
+        s = s + i
+        i = i - 1
+    }
+    return s
+}
+
+fn nested_for(a: i32, b: i32) -> i32 {
+    var total = 0
+    for i in 0..a {
+        for j in 0..b {
+            total = total + 1
+        }
+    }
+    return total
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let for_ops: Vec<u8> = module.functions[0].code.iter().map(|&ins| decode_op(ins)).collect();
+        assert!(for_ops.contains(&(Op::ForPrepI as u8)));
+        assert!(for_ops.contains(&(Op::ForStepI as u8)));
+        assert!(!for_ops.contains(&(Op::LtII as u8)));
+
+        let while_ops: Vec<u8> = module.functions[1].code.iter().map(|&ins| decode_op(ins)).collect();
+        assert!(while_ops.contains(&(Op::AddImmI as u8)));
+        assert!(while_ops.contains(&(Op::LtJmpI as u8)));
+
+        let mut vm = Vm::new(module);
+        assert_eq!(vm.call("sum_for", &[Value::from_i32(0)]).unwrap().as_i32_unchecked(), 0);
+        assert_eq!(vm.call("sum_for", &[Value::from_i32(-5)]).unwrap().as_i32_unchecked(), 0);
+        assert_eq!(vm.call("sum_for", &[Value::from_i32(100)]).unwrap().as_i32_unchecked(), 4950);
+
+        assert_eq!(vm.call("sum_while", &[Value::from_i32(0)]).unwrap().as_i32_unchecked(), 0);
+        assert_eq!(vm.call("sum_while", &[Value::from_i32(-3)]).unwrap().as_i32_unchecked(), 0);
+        assert_eq!(vm.call("sum_while", &[Value::from_i32(100)]).unwrap().as_i32_unchecked(), 4950);
+
+        assert_eq!(vm.call("countdown", &[Value::from_i32(0)]).unwrap().as_i32_unchecked(), 0);
+        assert_eq!(vm.call("countdown", &[Value::from_i32(10)]).unwrap().as_i32_unchecked(), 55);
+
+        assert_eq!(
+            vm.call("nested_for", &[Value::from_i32(7), Value::from_i32(9)])
+                .unwrap()
+                .as_i32_unchecked(),
+            63
+        );
     }
 
     #[test]

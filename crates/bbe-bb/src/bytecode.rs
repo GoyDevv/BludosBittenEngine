@@ -45,6 +45,13 @@ pub enum Op {
     Vec3Field = 38,
     BuiltinSqrt = 39,
     BuiltinAbs = 40,
+    ForPrepI = 41,
+    AddImmI = 42,
+    LtJmpI = 43,
+    LeJmpI = 44,
+    EqJmpI = 45,
+    LtImmJmpI = 46,
+    LeImmJmpI = 47,
 }
 
 #[inline]

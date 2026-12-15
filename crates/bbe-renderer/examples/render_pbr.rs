@@ -84,21 +84,49 @@ fn main() {
     let height = 720u32;
 
     let renderer = VulkanPbrOffscreenRenderer::new().expect("init VulkanPbrOffscreenRenderer");
-    let t0 = Instant::now();
+
+    let cold_t0 = Instant::now();
     let rgba = renderer
         .render_showcase(width, height)
         .expect("render showcase");
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let cold_ms = cold_t0.elapsed().as_secs_f64() * 1000.0;
 
     let png = encode_png_rgba(width, height, &rgba);
     let mut file = File::create(&out_path).expect("create output PNG");
     file.write_all(&png).expect("write PNG");
     println!(
-        "Rendered {}x{} PBR frame on Vulkan device '{}' in {:.2} ms -> {}",
+        "Cold-start {}x{} PBR frame on Vulkan device '{}': {:.2} ms -> {}",
         width,
         height,
         renderer.device_name(),
-        elapsed_ms,
+        cold_ms,
         out_path
+    );
+
+    let (_, steady) = renderer
+        .benchmark_showcase_steady_state(width, height, 1, 5)
+        .expect("benchmark showcase steady state");
+    let frames_fmt: Vec<String> = steady
+        .frame_ms
+        .iter()
+        .map(|ms| format!("{:.2}", ms))
+        .collect();
+    let steady_fps = if steady.avg_ms > 0.0 {
+        1000.0 / steady.avg_ms
+    } else {
+        0.0
+    };
+    println!(
+        "Steady-state {}x{} on '{}' (1 warmup + 5 reused-pipeline frames): setup={:.2} ms, warmup={:.2} ms, frames=[{}] ms, avg={:.2} ms ({:.2} FPS), min={:.2} ms, max={:.2} ms",
+        width,
+        height,
+        renderer.device_name(),
+        steady.setup_ms,
+        steady.warmup_ms,
+        frames_fmt.join(", "),
+        steady.avg_ms,
+        steady_fps,
+        steady.min_ms,
+        steady.max_ms
     );
 }

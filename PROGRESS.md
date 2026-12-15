@@ -1,22 +1,26 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M2 Renderer, Android JNI & Local APK Build (`TESTED` Locally)
+## Current Status: M3 PBR, Atmospheric Skybox, L2 SH GI, Reverse-Z CSM & `.bb` VM Optimization (`TESTED` Locally)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
 - [x] `TESTED` (Local): M0 workspace, living docs, Android M3 Expressive project (`com.bludosdev.bbe`), `.github/workflows/ci.yml`.
-- [x] `TESTED` (Local): M1 `bbe-core` (2/2), `bbe-ecs` (3/3, 12.99 µs/10k), `bbe-bb` (3/3), `bbe-bb-bench` (2/2 + Criterion vs Lua 5.4).
-- [x] `TESTED` (Local): M2 `bbe-renderer` (`naga` WGSL -> SPIR-V + GLES 3.00 compiler, `DeviceQuirks` for Mali-G52 & Adreno 6xx, `VulkanTriangleRenderer` with Vulkan 1.1+, `VK_KHR_android_surface`, `preTransform`, per-image `render_finished` semaphores, `VkRenderPass`, pipeline, command buffers, fences, `glow` GLES fallback) — 3/3 tests passing, 13/13 workspace tests passing.
-- [x] `TESTED` (Local): M2 `bbe-android` (`jni 0.22.5` `EnvUnowned` surface lifecycle exports, dedicated lock-free render thread, `ANativeWindow_fromSurface` / `ANativeWindow_release`, `VulkanTriangleRenderer::new_android`).
-- [x] `TESTED` (Local Android Toolchain): Cross-compiled `libbbe_android.so` via `cargo-ndk 4.1.2` + NDK `28.2.13676358` for `arm64-v8a` (2.2 MB), `armeabi-v7a` (1.5 MB), and `x86_64` (2.5 MB). Verified all `LOAD` segments aligned to `0x4000` (16 KB) via `llvm-readelf`.
-- [x] `TESTED` (Local Gradle): Built `app-debug.apk` (46 MB) with AGP `9.5.3`, Gradle `9.9.4`, Kotlin `2.5.0`, Android SDK `37.2`, Compose BOM `2026.12.00`, Material 3 `1.5.0`, Filament `1.81.2`. Verified 16 KB APK alignment via `zipalign -c -P 16 -v 4` (`Verification successful`).
-- [x] `TESTED` (Local Hygiene): Zero code comments across all `.rs`, `.kt`, and `.kts` files.
+- [x] `TESTED` (Local): M1 `bbe-core` (2/2), `bbe-ecs` (3/3, 12.99 µs/10k), `bbe-bb` (4/4), `bbe-bb-bench` (2/2).
+- [x] `TESTED` (Local `.bb` VM Optimization): Added `ForPrepI`, fused `ForStepI`, `AddImmI`, and fused compare-and-jump (`LtJmpI`, `LeJmpI`, `EqJmpI`, `LtImmJmpI`, `LeImmJmpI`) + local-state dispatch loop. `.bb` now beats Lua 5.4 across all 3 benchmarks (`sum_10k` **1.69x faster** at 23.92 µs, `fib_24` **2.30x faster** at 1.29 ms, `vec3_10k` **1.57x faster** at 168.31 µs).
+- [x] `TESTED` (Local): M2 `bbe-renderer` + `bbe-android` (`jni 0.22.5` `EnvUnowned`, dedicated lock-free render thread, Vulkan 1.1+ swapchain + automatic GLES 3.0 EGL fallback via `khronos-egl` + `glow`).
+- [x] `TESTED` (Local Android Toolchain): Cross-compiled `libbbe_android.so` via `cargo-ndk 4.1.2` + NDK `28.2.13676358` for `arm64-v8a`, `armeabi-v7a`, and `x86_64`, verified `0x4000` (16 KB) ELF `LOAD` alignment, and built `app-debug.apk` (46 MB, `zipalign -c -P 16 -v 4` verified).
+- [x] `TESTED` (Local M3 Renderer):
+  - `pbr.rs` + `pbr_shader.rs` + `mesh.rs`: Split position-only & attribute streams, 2048x2048 PCF shadow pass, Cook-Torrance GGX + multiscattering energy compensation, hemisphere IBL, AgX tonemapping. Steady-state 1280x720 on CPU `llvmpipe`: **64.21 ms avg (15.57 FPS)**, min 62.98 ms.
+  - `gi.rs`: Pure-Rust L2 Spherical Harmonics (`ShL2`), 3D `IrradianceProbeGrid` with trilinear interpolation, and 128x128 importance-sampled GGX split-sum DFG BRDF LUT (`RGBA16F` / `RGBA32F`).
+  - `skybox.rs`: Physical Rayleigh + Mie atmospheric skybox WGSL shader (`ATMOSPHERIC_SKYBOX_WGSL`, verified SPIR-V + GLES 3.00) + `bake_sky_sh`.
+  - `csm.rs`: 2-cascade Reverse-Z Cascaded Shadow Maps with practical splits and origin-anchored texel snapping (`< 1e-3` texel shimmer).
+  - **26/26** host workspace tests passing (`cargo test --workspace`), **0** code comments across `.rs`, `.kt`, and `.kts`.
 
 ### Unverified / Blocked
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52 (APK built locally, not yet installed on hardware).
 - `UNVERIFIED`: GitHub push from sandbox is blocked because Rostudio GitHub MCP `ALLOWED_REPOS` excludes `GoyDevv/BludosBittenEngine` and sandbox bash policy blocks raw `ghp_` tokens in shell commands.
 
 ### Exact Next Step
-1. Start M3: PBR Cook-Torrance GGX + split-sum IBL + 2-cascade CSM + Vulkan `gpu-allocator` mesh/texture buffers + side-by-side Filament `v1.81.2` benchmark Activity (`Sponza` / PBR stress scene).
-2. Optimize `.bb` VM (`ForStepI` fused loop superinstruction + fast register dispatch) to beat Lua 5.4 on scalar loops as well as `vec3`.
-3. Add GLES 3.0 EGL fallback path to `bbe-android` render thread for devices without Vulkan 1.1.
+1. Wire `gi.rs` (SH irradiance probes + 128x128 DFG LUT), `skybox.rs` (Rayleigh-Mie skybox), and `csm.rs` (2-cascade Reverse-Z CSM) directly into `VulkanPbrOffscreenRenderer` and Android's live `VulkanTriangleRenderer` / `GlesFallbackRenderer` so the Android app renders the full PBR + GI + atmospheric skybox scene on-device.
+2. Build updated 3-ABI `.so` + `app-debug.apk` for Helio G85 / Mali-G52 testing.
+3. Begin M4 (`bbe-assets` `.bbpak` zero-copy cooker, `bbe-anim` GPU skinning, `bbe-physics` `rapier3d`, `bbe-audio` `libaaudio.so`, `bbe-input`).

@@ -1,0 +1,475 @@
+use bbe_core::{Mat4, Vec3, Vec4};
+
+pub const CASCADE_COUNT: usize = 2;
+
+#[derive(Copy, Clone, Debug)]
+pub struct CsmConfig {
+    pub shadow_map_resolution: u32,
+    pub split_lambda: f32,
+    pub near_plane: f32,
+    pub shadow_distance: f32,
+    pub z_pullback: f32,
+}
+
+impl Default for CsmConfig {
+    fn default() -> Self {
+        Self {
+            shadow_map_resolution: 1024,
+            split_lambda: 0.75,
+            near_plane: 0.1,
+            shadow_distance: 80.0,
+            z_pullback: 25.0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct CascadeSlice {
+    pub split_near: f32,
+    pub split_far: f32,
+    pub view_proj: Mat4,
+    pub light_view: Mat4,
+    pub light_proj: Mat4,
+    pub texel_world_size: f32,
+    pub bounding_radius: f32,
+    pub snapped_center_ls: Vec3,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub struct CsmData {
+    pub cascades: [CascadeSlice; CASCADE_COUNT],
+    pub split_depths: [f32; CASCADE_COUNT],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct CsmGpuUniform {
+    pub light_view_proj: [[[f32; 4]; 4]; CASCADE_COUNT],
+    pub split_depths: [f32; 4],
+}
+
+pub fn compute_practical_splits(
+    near_plane: f32,
+    far_plane: f32,
+    lambda: f32,
+) -> [f32; CASCADE_COUNT] {
+    assert!(near_plane > 0.0);
+    assert!(far_plane > near_plane);
+    assert!((0.0..=1.0).contains(&lambda));
+
+    let mut splits = [0.0f32; CASCADE_COUNT];
+    let ratio = far_plane / near_plane;
+    let range = far_plane - near_plane;
+
+    for (index, slot) in splits.iter_mut().enumerate() {
+        let p = (index + 1) as f32 / CASCADE_COUNT as f32;
+        let log_split = near_plane * ratio.powf(p);
+        let uniform_split = near_plane + range * p;
+        *slot = lambda * log_split + (1.0 - lambda) * uniform_split;
+    }
+
+    splits[CASCADE_COUNT - 1] = far_plane;
+    splits
+}
+
+pub fn reverse_z_orthographic_rh(
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+    near: f32,
+    far: f32,
+) -> Mat4 {
+    assert!(right > left);
+    assert!(top > bottom);
+    assert!(far > near);
+    Mat4::orthographic_rh(left, right, bottom, top, far, near)
+}
+
+fn view_space_frustum_corners(
+    fov_y_rad: f32,
+    aspect: f32,
+    slice_near: f32,
+    slice_far: f32,
+) -> [Vec3; 8] {
+    let tan_half_fov = (fov_y_rad * 0.5).tan();
+    let near_h = slice_near * tan_half_fov;
+    let near_w = near_h * aspect;
+    let far_h = slice_far * tan_half_fov;
+    let far_w = far_h * aspect;
+
+    [
+        Vec3::new(-near_w, -near_h, -slice_near),
+        Vec3::new(near_w, -near_h, -slice_near),
+        Vec3::new(-near_w, near_h, -slice_near),
+        Vec3::new(near_w, near_h, -slice_near),
+        Vec3::new(-far_w, -far_h, -slice_far),
+        Vec3::new(far_w, -far_h, -slice_far),
+        Vec3::new(-far_w, far_h, -slice_far),
+        Vec3::new(far_w, far_h, -slice_far),
+    ]
+}
+
+fn light_up_vector(sun_dir: Vec3) -> Vec3 {
+    if sun_dir.y.abs() > 0.99 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    }
+}
+
+impl CsmData {
+    pub fn compute(
+        camera_view: Mat4,
+        fov_y_rad: f32,
+        aspect: f32,
+        sun_dir_to_light: Vec3,
+        config: CsmConfig,
+    ) -> Self {
+        assert!(config.shadow_map_resolution > 0);
+        assert!(fov_y_rad > 0.0 && fov_y_rad < std::f32::consts::PI);
+        assert!(aspect > 0.0);
+
+        let sun_dir = sun_dir_to_light.normalize();
+        assert!(sun_dir.is_finite());
+
+        let up = light_up_vector(sun_dir);
+        let light_basis = Mat4::look_at_rh(Vec3::ZERO, -sun_dir, up);
+        let inv_light_basis = light_basis.inverse();
+        let inv_camera_view = camera_view.inverse();
+
+        let split_depths = compute_practical_splits(
+            config.near_plane,
+            config.shadow_distance,
+            config.split_lambda,
+        );
+
+        let resolution = config.shadow_map_resolution as f32;
+        let mut cascades = [CascadeSlice {
+            split_near: 0.0,
+            split_far: 0.0,
+            view_proj: Mat4::IDENTITY,
+            light_view: Mat4::IDENTITY,
+            light_proj: Mat4::IDENTITY,
+            texel_world_size: 0.0,
+            bounding_radius: 0.0,
+            snapped_center_ls: Vec3::ZERO,
+        }; CASCADE_COUNT];
+
+        let mut prev_split = config.near_plane;
+        for (i, &split_far) in split_depths.iter().enumerate() {
+            let view_corners = view_space_frustum_corners(fov_y_rad, aspect, prev_split, split_far);
+
+            let mut view_center = Vec3::ZERO;
+            for corner in &view_corners {
+                view_center += *corner;
+            }
+            view_center /= 8.0;
+
+            let mut raw_radius = 0.0f32;
+            for corner in &view_corners {
+                raw_radius = raw_radius.max(corner.distance(view_center));
+            }
+            let padded_radius = raw_radius * (1.0 + 2.0 / resolution);
+            let bounding_radius = (padded_radius * 16.0).ceil() / 16.0;
+            let texel_world_size = (2.0 * bounding_radius) / resolution;
+
+            let center_ws = inv_camera_view.transform_point3(view_center);
+            let center_ls = light_basis.transform_point3(center_ws);
+
+            let snapped_x = (center_ls.x / texel_world_size).round() * texel_world_size;
+            let snapped_y = (center_ls.y / texel_world_size).round() * texel_world_size;
+            let snapped_center_ls = Vec3::new(snapped_x, snapped_y, center_ls.z);
+            let snapped_center_ws = inv_light_basis.transform_point3(snapped_center_ls);
+
+            let light_eye = snapped_center_ws + sun_dir * (bounding_radius + config.z_pullback);
+            let light_view = Mat4::look_at_rh(light_eye, snapped_center_ws, up);
+
+            let ortho_near = 0.0;
+            let ortho_far = 2.0 * bounding_radius + config.z_pullback;
+            let light_proj = reverse_z_orthographic_rh(
+                -bounding_radius,
+                bounding_radius,
+                -bounding_radius,
+                bounding_radius,
+                ortho_near,
+                ortho_far,
+            );
+
+            let view_proj = light_proj * light_view;
+
+            cascades[i] = CascadeSlice {
+                split_near: prev_split,
+                split_far,
+                view_proj,
+                light_view,
+                light_proj,
+                texel_world_size,
+                bounding_radius,
+                snapped_center_ls,
+            };
+
+            prev_split = split_far;
+        }
+
+        Self {
+            cascades,
+            split_depths,
+        }
+    }
+
+    pub fn select_cascade(&self, view_depth: f32) -> Option<usize> {
+        if view_depth < self.cascades[0].split_near {
+            return None;
+        }
+        for (i, &far_depth) in self.split_depths.iter().enumerate() {
+            if view_depth <= far_depth {
+                return Some(i);
+            }
+        }
+        None
+    }
+
+    pub fn to_gpu_uniform(&self) -> CsmGpuUniform {
+        CsmGpuUniform {
+            light_view_proj: [
+                self.cascades[0].view_proj.to_cols_array_2d(),
+                self.cascades[1].view_proj.to_cols_array_2d(),
+            ],
+            split_depths: [
+                self.split_depths[0],
+                self.split_depths[1],
+                self.cascades[0].texel_world_size,
+                self.cascades[1].texel_world_size,
+            ],
+        }
+    }
+}
+
+pub fn project_world_to_shadow_ndc(view_proj: Mat4, world_pos: Vec3) -> Vec3 {
+    let clip = view_proj * Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+    Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CASCADE_COUNT, CsmConfig, CsmData, compute_practical_splits, project_world_to_shadow_ndc,
+        view_space_frustum_corners,
+    };
+    use bbe_core::{Mat4, Vec3};
+
+    #[test]
+    fn practical_splits_are_monotonic_and_match_endpoints() {
+        let uniform = compute_practical_splits(0.1, 80.0, 0.0);
+        assert_eq!(uniform.len(), CASCADE_COUNT);
+        assert!((uniform[0] - 40.05).abs() < 1e-4);
+        assert!((uniform[1] - 80.0).abs() < 1e-4);
+
+        let logarithmic = compute_practical_splits(0.1, 80.0, 1.0);
+        let expected_log_mid = 0.1_f32 * (80.0_f32 / 0.1_f32).sqrt();
+        assert!((logarithmic[0] - expected_log_mid).abs() < 1e-4);
+        assert!((logarithmic[1] - 80.0).abs() < 1e-4);
+
+        let practical = compute_practical_splits(0.1, 80.0, 0.75);
+        assert!(practical[0] > 0.1);
+        assert!(practical[0] > logarithmic[0]);
+        assert!(practical[0] < uniform[0]);
+        assert!(practical[0] < practical[1]);
+        assert!((practical[1] - 80.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cascade_bounds_contain_frustum_and_use_reverse_z() {
+        let config = CsmConfig {
+            shadow_map_resolution: 1024,
+            split_lambda: 0.75,
+            near_plane: 0.1,
+            shadow_distance: 80.0,
+            z_pullback: 25.0,
+        };
+        let fov_y = 60.0_f32.to_radians();
+        let aspect = 16.0 / 9.0;
+        let camera_view = Mat4::look_at_rh(
+            Vec3::new(4.0, 3.5, 10.0),
+            Vec3::new(-1.0, 1.0, -5.0),
+            Vec3::Y,
+        );
+        let sun_dir = Vec3::new(0.58, 0.68, 0.45).normalize();
+
+        let csm = CsmData::compute(camera_view, fov_y, aspect, sun_dir, config);
+        let inv_view = camera_view.inverse();
+
+        assert!((csm.cascades[0].split_near - config.near_plane).abs() < 1e-5);
+        assert!((csm.cascades[0].split_far - csm.cascades[1].split_near).abs() < 1e-5);
+        assert!((csm.cascades[1].split_far - config.shadow_distance).abs() < 1e-5);
+        assert!(csm.cascades[0].bounding_radius < csm.cascades[1].bounding_radius);
+        assert!(csm.cascades[0].texel_world_size < csm.cascades[1].texel_world_size);
+
+        for cascade in &csm.cascades {
+            let corners_vs = view_space_frustum_corners(
+                fov_y,
+                aspect,
+                cascade.split_near,
+                cascade.split_far,
+            );
+            for corner_vs in &corners_vs {
+                let corner_ws = inv_view.transform_point3(*corner_vs);
+                let ndc = project_world_to_shadow_ndc(cascade.view_proj, corner_ws);
+                assert!(
+                    ndc.x >= -1.0001 && ndc.x <= 1.0001,
+                    "x out of bounds: {}",
+                    ndc.x
+                );
+                assert!(
+                    ndc.y >= -1.0001 && ndc.y <= 1.0001,
+                    "y out of bounds: {}",
+                    ndc.y
+                );
+                assert!(
+                    ndc.z >= -0.0001 && ndc.z <= 1.0001,
+                    "z out of bounds: {}",
+                    ndc.z
+                );
+            }
+
+            let center_ws = inv_view.transform_point3(Vec3::new(
+                0.0,
+                0.0,
+                -0.5 * (cascade.split_near + cascade.split_far),
+            ));
+            let closer_to_sun = center_ws + sun_dir * 2.0;
+            let farther_from_sun = center_ws - sun_dir * 2.0;
+            let ndc_closer = project_world_to_shadow_ndc(cascade.view_proj, closer_to_sun);
+            let ndc_farther = project_world_to_shadow_ndc(cascade.view_proj, farther_from_sun);
+            assert!(
+                ndc_closer.z > ndc_farther.z,
+                "Reverse-Z violated: closer z={} <= farther z={}",
+                ndc_closer.z,
+                ndc_farther.z
+            );
+        }
+    }
+
+    #[test]
+    fn texel_snapping_eliminates_subtexel_shimmer_across_camera_motion() {
+        let config = CsmConfig {
+            shadow_map_resolution: 1024,
+            split_lambda: 0.75,
+            near_plane: 0.1,
+            shadow_distance: 64.0,
+            z_pullback: 20.0,
+        };
+        let fov_y = 50.0_f32.to_radians();
+        let aspect = 16.0 / 9.0;
+        let sun_dir = Vec3::new(0.42, 0.81, 0.41).normalize();
+
+        let view_a = Mat4::look_at_rh(Vec3::new(0.0, 2.0, 8.0), Vec3::new(0.0, 1.0, 0.0), Vec3::Y);
+        let view_b = Mat4::look_at_rh(
+            Vec3::new(0.137, 2.083, 7.621),
+            Vec3::new(0.45, 1.2, -0.35),
+            Vec3::Y,
+        );
+        let view_c = Mat4::look_at_rh(
+            Vec3::new(-1.842, 3.119, 6.204),
+            Vec3::new(2.1, 0.75, -4.5),
+            Vec3::Y,
+        );
+
+        let csm_a = CsmData::compute(view_a, fov_y, aspect, sun_dir, config);
+        let csm_b = CsmData::compute(view_b, fov_y, aspect, sun_dir, config);
+        let csm_c = CsmData::compute(view_c, fov_y, aspect, sun_dir, config);
+
+        let probe_points = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.25, 0.5, -2.75),
+            Vec3::new(-3.1, 2.4, -6.2),
+        ];
+        let res = config.shadow_map_resolution as f32;
+
+        for cascade_idx in 0..CASCADE_COUNT {
+            assert!(
+                (csm_a.cascades[cascade_idx].texel_world_size
+                    - csm_b.cascades[cascade_idx].texel_world_size)
+                    .abs()
+                    < 1e-6
+            );
+            assert!(
+                (csm_a.cascades[cascade_idx].texel_world_size
+                    - csm_c.cascades[cascade_idx].texel_world_size)
+                    .abs()
+                    < 1e-6
+            );
+
+            for &world_pt in &probe_points {
+                let ndc_a =
+                    project_world_to_shadow_ndc(csm_a.cascades[cascade_idx].view_proj, world_pt);
+                let texel_a_x = (ndc_a.x * 0.5 + 0.5) * res;
+                let texel_a_y = (ndc_a.y * 0.5 + 0.5) * res;
+
+                for csm_other in [&csm_b, &csm_c] {
+                    let ndc_o = project_world_to_shadow_ndc(
+                        csm_other.cascades[cascade_idx].view_proj,
+                        world_pt,
+                    );
+                    let texel_o_x = (ndc_o.x * 0.5 + 0.5) * res;
+                    let texel_o_y = (ndc_o.y * 0.5 + 0.5) * res;
+
+                    let delta_x = texel_o_x - texel_a_x;
+                    let delta_y = texel_o_y - texel_a_y;
+                    let frac_err_x = (delta_x - delta_x.round()).abs();
+                    let frac_err_y = (delta_y - delta_y.round()).abs();
+
+                    assert!(
+                        frac_err_x < 1e-3,
+                        "cascade {} sub-texel X shimmer detected: delta_x={}, err={}",
+                        cascade_idx,
+                        delta_x,
+                        frac_err_x
+                    );
+                    assert!(
+                        frac_err_y < 1e-3,
+                        "cascade {} sub-texel Y shimmer detected: delta_y={}, err={}",
+                        cascade_idx,
+                        delta_y,
+                        frac_err_y
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn select_cascade_and_gpu_uniform_match_splits() {
+        let config = CsmConfig::default();
+        let view = Mat4::look_at_rh(Vec3::new(0.0, 2.0, 8.0), Vec3::ZERO, Vec3::Y);
+        let csm = CsmData::compute(
+            view,
+            45.0_f32.to_radians(),
+            16.0 / 9.0,
+            Vec3::new(0.5, 0.8, 0.3),
+            config,
+        );
+
+        assert_eq!(csm.select_cascade(0.05), None);
+        assert_eq!(csm.select_cascade(0.5), Some(0));
+        assert_eq!(csm.select_cascade(csm.split_depths[0]), Some(0));
+        assert_eq!(csm.select_cascade(csm.split_depths[0] + 0.5), Some(1));
+        assert_eq!(csm.select_cascade(csm.split_depths[1]), Some(1));
+        assert_eq!(csm.select_cascade(csm.split_depths[1] + 0.1), None);
+
+        let gpu = csm.to_gpu_uniform();
+        assert_eq!(gpu.split_depths[0], csm.split_depths[0]);
+        assert_eq!(gpu.split_depths[1], csm.split_depths[1]);
+        assert_eq!(gpu.split_depths[2], csm.cascades[0].texel_world_size);
+        assert_eq!(gpu.split_depths[3], csm.cascades[1].texel_world_size);
+        assert_eq!(
+            gpu.light_view_proj[0],
+            csm.cascades[0].view_proj.to_cols_array_2d()
+        );
+        assert_eq!(
+            gpu.light_view_proj[1],
+            csm.cascades[1].view_proj.to_cols_array_2d()
+        );
+    }
+}

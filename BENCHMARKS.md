@@ -8,10 +8,10 @@ All benchmarks are strictly measured and reproducible. Entries without executed 
 
 | Benchmark | `.bb` VM (Median) | Lua 5.4 (Median) | Ratio | Status / Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| `vec3_10k` | **239.10 µs** | 284.10 µs | **1.19x faster (`.bb`)** | `TESTED` — Dual-bank `[f32; 4]` SIMD registers avoid Lua table/scalar overhead |
-| `fib_24` | 4.39 ms | **2.89 ms** | 1.52x slower (`.bb`) | `TESTED` — Lua 5.4 uses C computed-goto; `.bb` needs unsafe-checked register indexing & inline frame stack |
-| `sum_10k` | 99.01 µs | **35.40 µs** | 2.80x slower (`.bb`) | `TESTED` — `.bb` currently dispatches 4 ops/iter vs Lua 5.4's fused `FORLOOP` superinstruction |
-| `ecs_transform_10k` | **12.99 µs** | — | — | `TESTED` — `bbe-ecs` SoA 10,000-entity transform update (0.013 ms per frame) |
+| `vec3_10k` | **168.31 µs** | 264.73 µs | **1.57x faster (`.bb`)** | `TESTED` — Dual-bank `[f32; 4]` SIMD registers + fused `ForPrepI`/`ForStepI` loop + unchecked pointer dispatch (-29.82% vs prior 239.10 µs) |
+| `fib_24` | **1.29 ms** | 2.97 ms | **2.30x faster (`.bb`)** | `TESTED` — Fused `LeImmJmpI`/`AddImmI` + inline frame stack + unchecked register pointers (-70.68% vs prior 4.39 ms) |
+| `sum_10k` | **23.92 µs** | 40.38 µs | **1.69x faster (`.bb`)** | `TESTED` — Fused `ForPrepI`/`ForStepI` cuts loop to 2 ops/iter + unchecked register dispatch (-75.82% vs prior 99.01 µs) |
+| `ecs_transform_10k` | **13.16 µs** | — | — | `TESTED` — `bbe-ecs` SoA 10,000-entity transform update (0.013 ms per frame) |
 
 ## 2. BBE Renderer vs. Google Filament `v1.81.2`
 - **Status**: `UNVERIFIED` (Pending M3 implementation and Vivo Y27 Helio G85 / Mali-G52 device run)
