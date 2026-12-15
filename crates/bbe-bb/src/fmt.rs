@@ -18,11 +18,11 @@ fn fmt_program(prog: &Program) -> String {
         match item {
             Item::Fn(f) => fmt_fn(&mut out, f),
             Item::Struct(s) => {
-                out.push_str(&format!("shape {}\n", s.name));
+                out.push_str(&format!("shape {} {{\n", s.name));
                 for field in &s.fields {
                     out.push_str(&format!("    {}: {}\n", field.name, fmt_ty(&field.ty)));
                 }
-                out.push_str("end\n");
+                out.push_str("}\n");
             }
         }
     }
@@ -49,11 +49,11 @@ fn fmt_fn(out: &mut String, f: &FnDecl) {
     if !matches!(f.ret, TypeAnn::Void | TypeAnn::Inferred) {
         out.push_str(&format!(": {}", fmt_ty(&f.ret)));
     }
-    out.push('\n');
+    out.push_str(" {\n");
     for s in &f.body {
         fmt_stmt(out, s, 1);
     }
-    out.push_str("end\n");
+    out.push_str("}\n");
 }
 
 fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
@@ -80,19 +80,19 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             then_block,
             else_block,
         } => {
-            out.push_str(&format!("{}if {}\n", pad, fmt_expr(cond)));
+            out.push_str(&format!("{}if {} {{\n", pad, fmt_expr(cond)));
             for st in then_block {
                 fmt_stmt(out, st, indent + 1);
             }
             fmt_else_chain(out, else_block.as_deref(), indent);
-            out.push_str(&format!("{}end\n", pad));
+            out.push_str(&format!("{}}}\n", pad));
         }
         StmtKind::While { cond, body } => {
-            out.push_str(&format!("{}while {}\n", pad, fmt_expr(cond)));
+            out.push_str(&format!("{}while {} {{\n", pad, fmt_expr(cond)));
             for st in body {
                 fmt_stmt(out, st, indent + 1);
             }
-            out.push_str(&format!("{}end\n", pad));
+            out.push_str(&format!("{}}}\n", pad));
         }
         StmtKind::ForRange {
             var,
@@ -101,7 +101,7 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             body,
         } => {
             out.push_str(&format!(
-                "{}for {} in {}..{}\n",
+                "{}for {} in {}..{} {{\n",
                 pad,
                 var,
                 fmt_expr(start),
@@ -110,14 +110,14 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             for st in body {
                 fmt_stmt(out, st, indent + 1);
             }
-            out.push_str(&format!("{}end\n", pad));
+            out.push_str(&format!("{}}}\n", pad));
         }
         StmtKind::Repeat { count, body } => {
-            out.push_str(&format!("{}repeat {} times\n", pad, fmt_expr(count)));
+            out.push_str(&format!("{}repeat {} times {{\n", pad, fmt_expr(count)));
             for st in body {
                 fmt_stmt(out, st, indent + 1);
             }
-            out.push_str(&format!("{}end\n", pad));
+            out.push_str(&format!("{}}}\n", pad));
         }
         StmtKind::Return(opt) => {
             if let Some(e) = opt {
@@ -144,7 +144,7 @@ fn fmt_else_chain(out: &mut String, else_block: Option<&[Stmt]>, indent: usize) 
             else_block: nested_else,
         } = &eb[0].kind
         {
-            out.push_str(&format!("{}elif {}\n", pad, fmt_expr(cond)));
+            out.push_str(&format!("{}}} elif {} {{\n", pad, fmt_expr(cond)));
             for st in then_block {
                 fmt_stmt(out, st, indent + 1);
             }
@@ -152,7 +152,7 @@ fn fmt_else_chain(out: &mut String, else_block: Option<&[Stmt]>, indent: usize) 
             return;
         }
     }
-    out.push_str(&format!("{}else\n", pad));
+    out.push_str(&format!("{}}} else {{\n", pad));
     for st in eb {
         fmt_stmt(out, st, indent + 1);
     }

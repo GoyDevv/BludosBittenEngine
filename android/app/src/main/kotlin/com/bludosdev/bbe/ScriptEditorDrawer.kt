@@ -40,12 +40,12 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
 private val BbQuickSnippets = listOf(
-    "on update" to "\non update(dt)\n    give dt\nend\n",
-    "act" to "\nact helper(x)\n    give x\nend\n",
+    "on update" to "\non update(dt) {\n    give dt\n}\n",
+    "act" to "\nact helper(x) {\n    give x\n}\n",
     "bite" to "\n    bite speed = 10.0",
     "lock" to "\n    lock MAX = 100",
-    "if" to "\n    if speed > 0.0\n        speed += 1.0\n    end",
-    "repeat" to "\n    repeat 3 times\n        speed += 1.0\n    end",
+    "if" to "\n    if speed > 0.0 {\n        speed += 1.0\n    }",
+    "repeat" to "\n    repeat 3 times {\n        speed += 1.0\n    }",
     "give" to "\n    give speed"
 )
 

@@ -20,21 +20,21 @@ BludosBittenEngine (`com.bludosdev.bbe`) combines a custom pure-Rust Vulkan PBR 
 
 - **Pure-Rust PBR & Dynamic Sky** — Vulkan 1.1+ primary renderer with automatic GLES 3.0 fallback, Cook-Torrance GGX shading, L2 Spherical Harmonics global illumination, 64×32 Rayleigh-Mie sky LUT, AgX tonemapping, and real-time shadows.
 - **Scene-Driven Lighting & Gizmos** — `Environment`, `SunLight`, `PointLight`, `SpotLight`, `Camera`, `AudioSource`, `TriggerZone`, and 5 procedural PBR mesh types live directly in the scene tree, with live 0–24h sun/moon cycles, 3D Translate/Rotate/Scale gizmos, ray-picked tap selection, and multi-touch orbit/pan/zoom.
-- **BludosBitten (`.bb`) Scripting** — Original, mobile-friendly language easier to learn than Luau (`on update`, `act`, `bite`, `lock`, `give`, `elif`, `repeat N times`, `end`—no braces, no `local`, no `mut`, no mandatory types) running on a NaN-boxed bytecode VM with zero JIT/W^X issues and verified 1.57×–2.30× speedups over Lua 5.4 in host benchmarks.
+- **BludosBitten (`.bb`) Scripting** — Original, readable language easier to learn than Luau (`on update`, `act`, `bite`, `lock`, `give`, `elif`, `repeat N times`, clear `{ }` blocks—no `local`, no `then`/`do`, no `mut`, no mandatory types) running on a NaN-boxed bytecode VM with zero JIT/W^X issues and verified 1.57×–2.30× speedups over Lua 5.4 in host benchmarks.
 - **On-Device Playtest & 16 KB `.bbpak` Export** — Run `.bb` scripts and Rapier3D physics live on the active scene with automatic transform restore on Stop, and package projects into 16 KB page-aligned, FNV-1a verified `.bbpak` bundles.
 
 ## BludosBitten (`.bb`) at a Glance
 
 ```bb
 # BludosBitten Script
-on update(dt)
+on update(dt) {
     bite speed = 45.0
     bite spin = 0.0
-    repeat 3 times
+    repeat 3 times {
         spin += speed * dt
-    end
+    }
     give spin
-end
+}
 ```
 
 See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCHMARKS.md`](BENCHMARKS.md) for measured `.bb` vs. Lua 5.4 Criterion numbers.

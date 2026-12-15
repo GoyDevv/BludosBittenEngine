@@ -1,6 +1,6 @@
 # BludosBitten (`.bb`) Language Specification (v1.0)
 
-BludosBitten (`.bb`) is an original, mobile-first game scripting language designed to be **easier to read and write than Luau**—no `local`, no `then`, no `do`, no `mut`, no `{ }` braces, and no mandatory type annotations—while compiling to a zero-overhead 32-bit register bytecode VM that runs fast on Android without JIT.
+BludosBitten (`.bb`) is an original, beginner-friendly game scripting language designed to be **easier to read and write than Luau**—clean `{ }` blocks so scopes are always clear, with no `local`, no `then`, no `do`, no `end` spam, no `mut`, and no mandatory type annotations—while compiling to a zero-overhead 32-bit register bytecode VM that runs fast on Android without JIT.
 
 ## 1. Why `.bb` Is Easier Than Luau
 
@@ -8,12 +8,12 @@ BludosBitten (`.bb`) is an original, mobile-first game scripting language design
 | :--- | :--- | :--- |
 | Mutable variable | `local speed = 45` | `bite speed = 45` |
 | Constant | *(no built-in keyword)* | `lock MAX_HP = 100` |
-| Game event hook | `function onUpdate(dt)` ... `end` | `on update(dt)` ... `end` |
-| Function | `local function jump(p)` ... `end` | `act jump(p)` ... `end` |
+| Game event hook | `function onUpdate(dt) ... end` | `on update(dt) { ... }` |
+| Function | `local function jump(p) ... end` | `act jump(p) { ... }` |
 | Return value | `return boost` | `give boost` |
-| Branching | `if a then ... elseif b then ... end` | `if a` ... `elif b` ... `end` |
-| Repeat N times | `for i = 1, 5 do ... end` | `repeat 5 times` ... `end` |
-| While / For | `while hp > 0 do ... end` | `while hp > 0` ... `end` |
+| Branching | `if a then ... elseif b then ... end` | `if a { ... } elif b { ... }` |
+| Repeat N times | `for i = 1, 5 do ... end` | `repeat 5 times { ... }` |
+| While / For | `while hp > 0 do ... end` | `while hp > 0 { ... }` |
 | Equality / Not equal | `==` / `~=` | `is` / `isnt` (or `==` / `!=`) |
 | Comments | `-- comment` | `# comment` (or `//`) |
 
@@ -24,57 +24,57 @@ BludosBitten (`.bb`) is an original, mobile-first game scripting language design
 - **`lock name = value`** — declares a read-only constant. Trying to modify it produces a friendly compile-time error.
 
 ### Game Hooks & Actions (Functions)
-- **`on <event>(params)` ... `end`** — lifecycle and gameplay hooks (`on update(dt)`, `on start()`, `on touch(other)`). Automatically binds to `on_<event>` in the engine.
-- **`act <name>(params)` ... `end`** — reusable helper actions.
+- **`on <event>(params) { ... }`** — lifecycle and gameplay hooks (`on update(dt)`, `on start()`, `on touch(other)`). Automatically binds to `on_<event>` in the engine.
+- **`act <name>(params) { ... }`** — reusable helper actions.
 - **Optional Types**: Unannotated parameters default to `num` (`f64`), and return types are automatically inferred from `give` statements. Add `: type` only when you want strict type checking (`int`, `num`, `bool`, `text`, `vec3`, `list<T>`, `none`).
 
 ### Control Flow & Logic
-- **`if` / `elif` / `else` / `end`** — no `then` or braces needed.
-- **`repeat count times` ... `end`** — lowers directly to the same zero-overhead `ForPrepI` / `ForStepI` integer loop bytecode as `for`.
-- **`for i in start..end` ... `end`** and **`while cond` ... `end`** — no `do` keyword required.
+- **`if` / `elif` / `else` `{ ... }`** — clear curly-brace scopes with no `then` needed.
+- **`repeat count times { ... }`** — lowers directly to the same zero-overhead `ForPrepI` / `ForStepI` integer loop bytecode as `for`.
+- **`for i in start..end { ... }`** and **`while cond { ... }`** — no `do` keyword required.
 - **Readable Logic**: `and`, `or`, `not`, `is` (`==`), `isnt` (`!=`) with short-circuit evaluation for `and` and `or`.
 - **Compound Assignment**: `+=`, `-=`, `*=`, `/=`.
-- **Data Shapes**: `shape Player` ... `end` defines structured data.
+- **Data Shapes**: `shape Player { ... }` defines structured data.
 
 ## 3. Examples
 
 ### Frame Update Hook (`main.bb`)
 ```bb
 # BludosBitten Script
-on update(dt)
+on update(dt) {
     bite speed = 45.0
     bite spin = 0.0
-    repeat 3 times
+    repeat 3 times {
         spin += speed * dt
-    end
+    }
     give spin
-end
+}
 ```
 
 ### Readable Conditions & `elif`
 ```bb
-act dash_power(stamina: int, on_ground: bool, stunned: bool)
+act dash_power(stamina: int, on_ground: bool, stunned: bool) {
     lock min_stamina = 25
-    if stunned or stamina < min_stamina
+    if stunned or stamina < min_stamina {
         give 0
-    elif on_ground and stamina >= 50
+    } elif on_ground and stamina >= 50 {
         give 100
-    else
+    } else {
         give 50
-    end
-end
+    }
+}
 ```
 
 ### SIMD `vec3` Motion Step
 ```bb
-act step_patrol(steps: int)
+act step_patrol(steps: int) {
     bite pos = vec3(0.0, 1.0, 0.0)
     lock velocity = vec3(0.5, 0.0, 0.25)
-    repeat steps times
+    repeat steps times {
         pos += velocity * 0.016
-    end
+    }
     give vec3_dot(pos, vec3(1.0, 0.0, 0.0))
-end
+}
 ```
 
 ## 4. Built-in Intrinsics

@@ -618,11 +618,11 @@ fn nested_for(a: i32, b: i32) -> i32 {
 
     #[test]
     fn bb_hot_reload_and_formatter() {
-        let v1 = "act tick(): int\n    give 1\nend\n";
+        let v1 = "act tick(): int {\n    give 1\n}\n";
         let formatted = format_source(v1).unwrap();
-        assert!(formatted.contains("act tick(): int"));
+        assert!(formatted.contains("act tick(): int {"));
         assert!(formatted.contains("give 1"));
-        assert!(formatted.contains("end"));
+        assert!(formatted.contains("}"));
         assert_eq!(format_source(&formatted).unwrap(), formatted);
 
         let m1 = compile_source(v1).unwrap();
@@ -774,18 +774,18 @@ fn on_play(a: bool, b: bool, n: i32) -> i32 {
 }
 "#;
         let formatted = format_source(raw).unwrap();
-        assert!(formatted.contains("on play(a: bool, b: bool, n: int): int
+        assert!(formatted.contains("on play(a: bool, b: bool, n: int): int {
 "));
         assert!(formatted.contains("    lock base = 10
 "));
         assert!(formatted.contains("    bite total = 0
 "));
         assert!(formatted.contains("((a and not b) or b)"));
-        assert!(formatted.contains("        repeat n times
+        assert!(formatted.contains("        repeat n times {
 "));
         assert!(formatted.contains("    give total
 "));
-        assert!(formatted.contains("end
+        assert!(formatted.contains("}
 "));
         assert!(!formatted.contains("fn "));
         assert!(!formatted.contains("let "));
@@ -796,29 +796,29 @@ fn on_play(a: bool, b: bool, n: i32) -> i32 {
     #[test]
     fn bb_v1_clean_syntax_on_act_elif_compound_and_inferred_return() {
         let src = r#"
-# Clean BludosBitten v1.0 script (no braces, no mut, no mandatory types)
-act grade(score: int)
-    if score >= 90
+# Clean BludosBitten v1.0 script (clear braces, no mut, no mandatory types)
+act grade(score: int) {
+    if score >= 90 {
         give 3
-    elif score >= 60
+    } elif score >= 60 {
         give 2
-    else
+    } else {
         give 1
-    end
-end
+    }
+}
 
-on update(dt)
+on update(dt) {
     bite speed = 30.0
     bite spin = 0.0
     lock boost = 2.0
-    if boost is 2.0 and speed isnt 0.0
-        repeat 2 times
+    if boost is 2.0 and speed isnt 0.0 {
+        repeat 2 times {
             spin += speed * dt
-        end
+        }
         spin *= boost
-    end
+    }
     give spin
-end
+}
 "#;
         let module = compile_source(src).unwrap();
         let mut vm = Vm::new(module);
