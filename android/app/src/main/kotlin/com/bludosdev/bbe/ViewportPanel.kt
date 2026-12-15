@@ -3,6 +3,7 @@ package com.bludosdev.bbe
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -24,10 +25,15 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -41,6 +47,11 @@ fun ViewportPanel(
     modifier: Modifier = Modifier
 ) {
     val tod = evaluateTimeOfDay(state.environmentProps.timeOfDayHours)
+    var activeBackend by remember {
+        mutableStateOf(
+            runCatching { BbeNativeBridge.activeBackendName() }.getOrDefault(state.backendLabel)
+        )
+    }
 
     Box(
         modifier = modifier
@@ -48,15 +59,40 @@ fun ViewportPanel(
             .background(Color.Black)
     ) {
         AndroidExternalSurface(
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectDragGestures { change, dragAmount ->
+                        change.consume()
+                        runCatching {
+                            BbeNativeBridge.orbitCamera(
+                                dragAmount.x * 0.008f,
+                                dragAmount.y * 0.008f,
+                                0f
+                            )
+                        }
+                    }
+                },
             onInit = {
                 onSurface { surface, width, height ->
-                    BbeNativeBridge.onSurfaceCreated(surface, width, height)
+                    runCatching {
+                        BbeNativeBridge.onSurfaceCreated(surface, width, height)
+                        val resolvedBackend = BbeNativeBridge.activeBackendName()
+                        activeBackend = resolvedBackend
+                        state.backendLabel = resolvedBackend
+                    }
                     surface.onChanged { newWidth, newHeight ->
-                        BbeNativeBridge.onSurfaceChanged(newWidth, newHeight)
+                        runCatching {
+                            BbeNativeBridge.onSurfaceChanged(newWidth, newHeight)
+                            val resolvedBackend = BbeNativeBridge.activeBackendName()
+                            activeBackend = resolvedBackend
+                            state.backendLabel = resolvedBackend
+                        }
                     }
                     surface.onDestroyed {
-                        BbeNativeBridge.onSurfaceDestroyed()
+                        runCatching {
+                            BbeNativeBridge.onSurfaceDestroyed()
+                        }
                     }
                 }
             }
@@ -207,7 +243,7 @@ fun ViewportPanel(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "${state.backendLabel}  v$engineVersion",
+                    text = "$activeBackend  v$engineVersion",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

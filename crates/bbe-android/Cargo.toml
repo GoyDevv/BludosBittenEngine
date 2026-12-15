@@ -9,6 +9,7 @@ authors.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+bbe-bb = { workspace = true }
 bbe-core = { workspace = true }
 bbe-engine = { workspace = true }
 bbe-renderer = { workspace = true }

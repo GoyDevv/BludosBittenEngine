@@ -12,9 +12,20 @@ object BbeNativeBridge {
     }
 
     external fun engineVersion(): String
+    external fun activeBackendName(): String
     external fun onSurfaceCreated(surface: Surface, width: Int, height: Int)
     external fun onSurfaceChanged(width: Int, height: Int)
     external fun onSurfaceDestroyed()
+    external fun updateEnvironment(
+        skyMode: Int,
+        timeOfDayHours: Float,
+        turbidity: Float,
+        giIntensity: Float,
+        exposure: Float
+    )
+    external fun updateSunLight(enabled: Boolean, intensity: Float, castShadows: Boolean)
+    external fun orbitCamera(deltaYaw: Float, deltaPitch: Float, deltaZoom: Float)
+    external fun runBbScript(source: String): String
 }
 
 class MainActivity : ComponentActivity() {

@@ -28,6 +28,40 @@ fun BbeEditorApp() {
         runCatching { BbeNativeBridge.engineVersion() }.getOrDefault("0.1.0")
     }
 
+    val env = state.environmentProps
+    LaunchedEffect(
+        env.skyMode,
+        env.timeOfDayHours,
+        env.turbidity,
+        env.giIntensity,
+        env.agxExposure
+    ) {
+        runCatching {
+            BbeNativeBridge.updateEnvironment(
+                skyMode = env.skyMode.ordinal,
+                timeOfDayHours = env.timeOfDayHours,
+                turbidity = env.turbidity,
+                giIntensity = env.giIntensity,
+                exposure = env.agxExposure
+            )
+        }
+    }
+
+    val sunNode = state.nodes.firstOrNull { it.kind == NodeKind.SunLight }
+    val sun = sunNode?.sunLight
+    val sunEnabled = sunNode != null && sunNode.visible && (sun?.enabled == true)
+    val sunIntensity = sun?.intensity ?: 0f
+    val sunCastShadows = sun?.castShadows == true
+    LaunchedEffect(sunEnabled, sunIntensity, sunCastShadows) {
+        runCatching {
+            BbeNativeBridge.updateSunLight(
+                enabled = sunEnabled,
+                intensity = sunIntensity,
+                castShadows = sunCastShadows
+            )
+        }
+    }
+
     LaunchedEffect(Unit) {
         var lastFrameNs = 0L
         var accumNs = 0L
@@ -44,9 +78,9 @@ fun BbeEditorApp() {
                             ?.sunLight?.followSkyTime == true
                         if (sunFollows) {
                             val deltaSec = deltaNs / 1_000_000_000f
-                            state.updateEnvironment { env ->
-                                val nextHour = (env.timeOfDayHours + deltaSec * 0.35f) % 24f
-                                env.copy(timeOfDayHours = nextHour)
+                            state.updateEnvironment { currentEnv ->
+                                val nextHour = (currentEnv.timeOfDayHours + deltaSec * 0.35f) % 24f
+                                currentEnv.copy(timeOfDayHours = nextHour)
                             }
                         }
                     }

@@ -10,6 +10,7 @@ pub mod quirks;
 pub mod shader;
 pub mod skybox;
 pub mod vulkan;
+pub mod vulkan_live;
 
 pub use gi::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2};
 pub use mesh::{AttributeVertex, PositionVertex, SplitMesh};
@@ -20,6 +21,7 @@ pub use skybox::{
     ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT, SKY_LUT_WIDTH,
     SKYBOX_LUT_WGSL, SkyLut, bake_atmosphere_sh, bake_sky_sh, evaluate_sky_radiance,
 };
+pub use vulkan_live::{LiveSceneParams, VulkanLiveRenderer};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BackendKind {

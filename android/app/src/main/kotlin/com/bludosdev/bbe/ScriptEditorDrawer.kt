@@ -26,6 +26,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -33,6 +37,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -43,6 +48,10 @@ fun ScriptEditorDrawer(
 ) {
     val lines = state.scriptText.lines()
     val check = inspectBbScript(state.scriptText)
+    var vmOutput by remember { mutableStateOf<String?>(null) }
+
+    val statusText = vmOutput ?: check.summary
+    val statusIsOk = vmOutput?.startsWith("OK") ?: check.isValid
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -61,6 +70,9 @@ fun ScriptEditorDrawer(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -85,20 +97,22 @@ fun ScriptEditorDrawer(
                     )
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = if (check.isValid) {
+                        color = if (statusIsOk) {
                             MaterialTheme.colorScheme.tertiaryContainer
                         } else {
                             MaterialTheme.colorScheme.errorContainer
                         }
                     ) {
                         Text(
-                            text = check.summary,
+                            text = statusText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (check.isValid) {
+                            color = if (statusIsOk) {
                                 MaterialTheme.colorScheme.onTertiaryContainer
                             } else {
                                 MaterialTheme.colorScheme.onErrorContainer
                             },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                         )
                     }
@@ -110,18 +124,28 @@ fun ScriptEditorDrawer(
                 ) {
                     if (state.scriptDrawerOpen) {
                         FilledTonalButton(
-                            onClick = { state.applyScript() },
+                            onClick = {
+                                state.applyScript()
+                                vmOutput = runCatching {
+                                    BbeNativeBridge.runBbScript(state.scriptText)
+                                }.getOrElse { error ->
+                                    "ERR: ${error.message ?: "Native bridge unavailable"}"
+                                }
+                            },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.height(28.dp)
                         ) {
                             Text(
-                                text = "Apply",
+                                text = "Run .bb",
                                 style = MaterialTheme.typography.labelSmall
                             )
                         }
                         FilledTonalButton(
-                            onClick = { state.resetScript() },
+                            onClick = {
+                                state.resetScript()
+                                vmOutput = null
+                            },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier.height(28.dp)
