@@ -7,3 +7,6 @@ authors.workspace = true
 
 [dependencies]
 bbe-core = { workspace = true }
+rtrb = "0.3.3"
+hound = "3.5.1"
+lewton = "0.10.2"

@@ -57,7 +57,7 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
             ty,
             init,
         } => {
-            let kw = if *mutable { "var" } else { "let" };
+            let kw = if *mutable { "bite mut" } else { "bite" };
             let ty_str = ty
                 .as_ref()
                 .map(|t| format!(": {}", fmt_ty(t)))
@@ -104,6 +104,13 @@ fn fmt_stmt(out: &mut String, s: &Stmt, indent: usize) {
                 fmt_expr(start),
                 fmt_expr(end)
             ));
+            for st in body {
+                fmt_stmt(out, st, indent + 1);
+            }
+            out.push_str(&format!("{}}}\n", pad));
+        }
+        StmtKind::Repeat { count, body } => {
+            out.push_str(&format!("{}repeat {} times {{\n", pad, fmt_expr(count)));
             for st in body {
                 fmt_stmt(out, st, indent + 1);
             }

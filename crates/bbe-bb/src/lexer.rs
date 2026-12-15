@@ -2,6 +2,8 @@ use crate::span::Span;
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum TokenKind {
+    Bite,
+    Mut,
     Let,
     Var,
     Fn,
@@ -11,6 +13,8 @@ pub enum TokenKind {
     While,
     For,
     In,
+    Repeat,
+    Times,
     Return,
     True,
     False,
@@ -123,6 +127,8 @@ pub fn lex(src: &str) -> Vec<Token> {
             }
             let word = &src[start as usize..i];
             let kind = match word {
+                "bite" => TokenKind::Bite,
+                "mut" => TokenKind::Mut,
                 "let" => TokenKind::Let,
                 "var" => TokenKind::Var,
                 "fn" => TokenKind::Fn,
@@ -132,6 +138,8 @@ pub fn lex(src: &str) -> Vec<Token> {
                 "while" => TokenKind::While,
                 "for" => TokenKind::For,
                 "in" => TokenKind::In,
+                "repeat" => TokenKind::Repeat,
+                "times" => TokenKind::Times,
                 "return" => TokenKind::Return,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
@@ -155,8 +163,11 @@ pub fn lex(src: &str) -> Vec<Token> {
             (b'!', Some(b'=')) => (TokenKind::BangEq, 2),
             (b'<', Some(b'=')) => (TokenKind::LtEq, 2),
             (b'>', Some(b'=')) => (TokenKind::GtEq, 2),
+            (b'&', Some(b'&')) => (TokenKind::And, 2),
+            (b'|', Some(b'|')) => (TokenKind::Or, 2),
             (b'-', Some(b'>')) => (TokenKind::Arrow, 2),
             (b'.', Some(b'.')) => (TokenKind::DotDot, 2),
+            (b'!', _) => (TokenKind::Not, 1),
             (b'+', _) => (TokenKind::Plus, 1),
             (b'-', _) => (TokenKind::Minus, 1),
             (b'*', _) => (TokenKind::Star, 1),

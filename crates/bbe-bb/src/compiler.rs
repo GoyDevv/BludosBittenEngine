@@ -445,6 +445,30 @@ impl<'a> FnCompiler<'a> {
                 self.patch_jump(prep_idx, self.code.len());
                 self.next_reg = saved_for;
             }
+            StmtKind::Repeat { count, body } => {
+                let saved_for = self.next_reg;
+                let idx_r = self.alloc_reg();
+                let limit_r = self.alloc_reg();
+                debug_assert_eq!(limit_r, idx_r + 1);
+                self.code.push(encode_asbx(Op::LoadI16, idx_r, 0));
+                self.compile_expr_into(count, limit_r);
+
+                let prep_idx = self.code.len();
+                self.code.push(encode_asbx(Op::ForPrepI, idx_r, 0));
+                let loop_body = self.code.len();
+
+                self.push_scope();
+                for s in body {
+                    self.compile_stmt(s);
+                }
+                self.pop_scope();
+
+                let back_offset = (loop_body as isize - self.code.len() as isize - 1) as i16;
+                self.code
+                    .push(encode_asbx(Op::ForStepI, idx_r, back_offset));
+                self.patch_jump(prep_idx, self.code.len());
+                self.next_reg = saved_for;
+            }
             StmtKind::Return(opt) => {
                 if let Some(e) = opt {
                     let saved = self.next_reg;
@@ -523,6 +547,32 @@ impl<'a> FnCompiler<'a> {
             }
             ExprKind::Binary { op, left, right } => {
                 let saved = self.next_reg;
+                if matches!(op, BinOp::And) {
+                    let tmp = self.compile_expr_temp(left);
+                    let jmp_false = self.code.len();
+                    self.code.push(encode_asbx(Op::JmpIfFalse, tmp, 0));
+                    self.compile_expr_into(right, dst);
+                    let jmp_end = self.code.len();
+                    self.code.push(encode_asbx(Op::Jmp, 0, 0));
+                    self.patch_jump(jmp_false, self.code.len());
+                    self.code.push(encode_abc(Op::LoadBool, dst, 0, 0));
+                    self.patch_jump(jmp_end, self.code.len());
+                    self.next_reg = saved;
+                    return;
+                }
+                if matches!(op, BinOp::Or) {
+                    let tmp = self.compile_expr_temp(left);
+                    let jmp_eval_right = self.code.len();
+                    self.code.push(encode_asbx(Op::JmpIfFalse, tmp, 0));
+                    self.code.push(encode_abc(Op::LoadBool, dst, 1, 0));
+                    let jmp_end = self.code.len();
+                    self.code.push(encode_asbx(Op::Jmp, 0, 0));
+                    self.patch_jump(jmp_eval_right, self.code.len());
+                    self.compile_expr_into(right, dst);
+                    self.patch_jump(jmp_end, self.code.len());
+                    self.next_reg = saved;
+                    return;
+                }
                 let lt = self.expr_ty(left).clone();
                 let rt = self.expr_ty(right).clone();
 
@@ -594,11 +644,9 @@ impl<'a> FnCompiler<'a> {
                         self.code.push(encode_abc(Op::EqFF, dst, lr, rr));
                         self.code.push(encode_abc(Op::Not, dst, dst, 0));
                     }
-                    (BinOp::And, Ty::Bool, Ty::Bool) => {
-                        self.code.push(encode_abc(Op::MulII, dst, lr, rr));
-                    }
-                    (BinOp::Or, Ty::Bool, Ty::Bool) => {
-                        self.code.push(encode_abc(Op::AddII, dst, lr, rr));
+                    (BinOp::Neq, Ty::Bool, Ty::Bool) => {
+                        self.code.push(encode_abc(Op::EqII, dst, lr, rr));
+                        self.code.push(encode_abc(Op::Not, dst, dst, 0));
                     }
                     _ => {
                         let opcode = match (op, &lt) {
@@ -607,7 +655,7 @@ impl<'a> FnCompiler<'a> {
                             (BinOp::Mul, Ty::I32) => Op::MulII,
                             (BinOp::Div, Ty::I32) => Op::DivII,
                             (BinOp::Mod, Ty::I32) => Op::ModII,
-                            (BinOp::Eq, Ty::I32) => Op::EqII,
+                            (BinOp::Eq, Ty::I32 | Ty::Bool) => Op::EqII,
                             (BinOp::Lt, Ty::I32) => Op::LtII,
                             (BinOp::Le, Ty::I32) => Op::LeII,
                             (BinOp::Add, Ty::F64) => Op::AddFF,

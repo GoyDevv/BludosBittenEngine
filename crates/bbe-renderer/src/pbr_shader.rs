@@ -6,6 +6,7 @@ struct SceneUniform {
     camera_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
 };
 
 @group(0) @binding(0)
@@ -22,97 +23,6 @@ fn fs_shadow() -> @location(0) vec4<f32> {
 }
 "#;
 
-pub const SKY_WGSL: &str = r#"
-struct SceneUniform {
-    view_proj: mat4x4<f32>,
-    light_view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    camera_pos: vec4<f32>,
-    sun_dir: vec4<f32>,
-    sun_color: vec4<f32>,
-};
-
-@group(0) @binding(0)
-var<uniform> scene: SceneUniform;
-
-struct SkyOut {
-    @builtin(position) pos: vec4<f32>,
-    @location(0) ndc: vec2<f32>,
-};
-
-@vertex
-fn vs_sky(@builtin(vertex_index) vid: u32) -> SkyOut {
-    var verts = array<vec2<f32>, 3>(
-        vec2<f32>(-1.0, -1.0),
-        vec2<f32>(3.0, -1.0),
-        vec2<f32>(-1.0, 3.0)
-    );
-    var out: SkyOut;
-    let p = verts[vid];
-    out.pos = vec4<f32>(p, 0.9999, 1.0);
-    out.ndc = p;
-    return out;
-}
-
-fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - 0.00232;
-}
-
-fn agx_tonemap_srgb(color: vec3<f32>) -> vec3<f32> {
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
-    );
-    let agx_mat_inv = mat3x3<f32>(
-        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116)
-    );
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-    var val = agx_mat * max(color, vec3<f32>(1e-6));
-    val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
-    val = agx_default_contrast_approx(val);
-    val = agx_mat_inv * val;
-    return clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-@fragment
-fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
-    let far_clip = vec4<f32>(in.ndc.x, in.ndc.y, 1.0, 1.0);
-    let world_far = scene.inv_view_proj * far_clip;
-    let dir = normalize(world_far.xyz / world_far.w - scene.camera_pos.xyz);
-    let sun_dir = normalize(scene.sun_dir.xyz);
-
-    let y = clamp(dir.y, -1.0, 1.0);
-    let zenith = vec3<f32>(0.05, 0.14, 0.42);
-    let horizon = vec3<f32>(0.68, 0.72, 0.80);
-    let ground = vec3<f32>(0.06, 0.07, 0.08);
-
-    let up_t = pow(clamp(y, 0.0, 1.0), 0.48);
-    let sky_up = mix(horizon, zenith, up_t);
-    let down_t = pow(clamp(-y, 0.0, 1.0), 0.45);
-    var col = select(mix(horizon * 0.4, ground, down_t), sky_up, y >= 0.0);
-
-    let sun_dot = max(dot(dir, sun_dir), 0.0);
-    let mie = pow(sun_dot, 10.0) * 0.35 + pow(sun_dot, 96.0) * 1.2;
-    let sun_disk = smoothstep(0.9985, 0.9996, sun_dot) * 12.0;
-    col = col + scene.sun_color.xyz * (mie * 0.3 + sun_disk);
-
-    return vec4<f32>(agx_tonemap_srgb(col * 0.85), 1.0);
-}
-"#;
-
 pub const PBR_WGSL: &str = r#"
 struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -121,6 +31,7 @@ struct SceneUniform {
     camera_pos: vec4<f32>,
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
 };
 
 @group(0) @binding(0)
@@ -131,6 +42,12 @@ var shadow_tex: texture_depth_2d;
 
 @group(0) @binding(2)
 var shadow_sampler: sampler;
+
+@group(0) @binding(3)
+var dfg_lut_tex: texture_2d<f32>;
+
+@group(0) @binding(4)
+var dfg_lut_sampler: sampler;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -177,12 +94,20 @@ fn f_schlick(v_dot_h: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * f;
 }
 
-fn env_brdf_approx(roughness: f32, n_dot_v: f32) -> vec2<f32> {
-    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
-    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
-    let r = roughness * c0 + c1;
-    let a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
-    return vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
+    let x = n.x;
+    let y = n.y;
+    let z = n.z;
+    var result = scene.sh_irradiance[0].xyz * 0.2820948;
+    result = result + scene.sh_irradiance[1].xyz * (0.48860252 * y);
+    result = result + scene.sh_irradiance[2].xyz * (0.48860252 * z);
+    result = result + scene.sh_irradiance[3].xyz * (0.48860252 * x);
+    result = result + scene.sh_irradiance[4].xyz * (1.0925485 * x * y);
+    result = result + scene.sh_irradiance[5].xyz * (1.0925485 * y * z);
+    result = result + scene.sh_irradiance[6].xyz * (0.31539157 * (3.0 * z * z - 1.0));
+    result = result + scene.sh_irradiance[7].xyz * (1.0925485 * x * z);
+    result = result + scene.sh_irradiance[8].xyz * (0.54627424 * (x * x - y * y));
+    return max(result, vec3<f32>(0.0));
 }
 
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
@@ -292,7 +217,8 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let v_dot_h = max(dot(v, h), 0.0);
 
     let f0 = mix(vec3<f32>(0.04), albedo, metal);
-    let dfg = env_brdf_approx(rough, n_dot_v);
+    let dfg_uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0));
+    let dfg = textureSample(dfg_lut_tex, dfg_lut_sampler, dfg_uv).rg;
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
 
     let d = d_ggx(n_dot_h, a);
@@ -308,13 +234,12 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 
     let r_dir = reflect(-v, n);
     let prefiltered = sample_sky_ibl(r_dir, rough);
-    let spec_ibl = prefiltered * (f0 * dfg.x + vec3<f32>(dfg.y)) * energy_comp;
+    let f_env = f0 * dfg.x + vec3<f32>(dfg.y);
+    let spec_ibl = prefiltered * f_env * energy_comp;
 
-    let sky_irrad = vec3<f32>(0.18, 0.28, 0.48);
-    let ground_irrad = vec3<f32>(0.10, 0.09, 0.08);
-    let hemi = n.y * 0.5 + 0.5;
-    let irradiance = mix(ground_irrad, sky_irrad, hemi);
-    let diff_ibl = (1.0 - metal) * albedo * irradiance * 0.85;
+    let irradiance = eval_sh_irradiance(n) * 0.25;
+    let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
+    let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
     let height_ao = clamp(0.40 + 0.60 * clamp(in.world_pos.y * 0.9 + 0.25, 0.0, 1.0), 0.40, 1.0);
     let ibl = (diff_ibl + spec_ibl) * height_ao;

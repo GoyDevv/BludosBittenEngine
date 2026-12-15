@@ -203,9 +203,16 @@ impl<'a> Parser<'a> {
 
     fn parse_stmt(&mut self) -> Option<Stmt> {
         match self.peek_kind() {
-            TokenKind::Let | TokenKind::Var => {
+            TokenKind::Bite | TokenKind::Let | TokenKind::Var => {
                 let start = self.advance();
-                let mutable = start.kind == TokenKind::Var;
+                let mutable = if start.kind == TokenKind::Var {
+                    true
+                } else if self.peek_kind() == TokenKind::Mut {
+                    self.advance();
+                    true
+                } else {
+                    false
+                };
                 let name_tok = self.expect(TokenKind::Ident, "expected variable name")?;
                 let name = self.slice(name_tok.span).to_string();
                 let ty = if self.peek_kind() == TokenKind::Colon {
@@ -256,6 +263,16 @@ impl<'a> Parser<'a> {
                         end: end_expr,
                         body,
                     },
+                    span: start.merge(end),
+                })
+            }
+            TokenKind::Repeat => {
+                let start = self.advance().span;
+                let count = self.parse_expr(0)?;
+                self.expect(TokenKind::Times, "expected `times` after repeat count")?;
+                let (body, end) = self.parse_block()?;
+                Some(Stmt {
+                    kind: StmtKind::Repeat { count, body },
                     span: start.merge(end),
                 })
             }

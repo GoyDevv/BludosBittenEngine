@@ -633,4 +633,155 @@ fn nested_for(a: i32, b: i32) -> i32 {
         assert_eq!(vm.module_version(), 2);
         assert_eq!(vm.call("tick", &[]).unwrap().as_i32_unchecked(), 42);
     }
+
+    #[test]
+    fn bb_bite_and_bite_mut_bindings() {
+        let src = r#"
+fn calc(start: i32) -> i32 {
+    bite step = 4
+    bite mut acc: i32 = start
+    let legacy_bonus = 2
+    var legacy_mut = 1
+    acc = acc + step + legacy_bonus + legacy_mut
+    legacy_mut = 3
+    return acc + legacy_mut
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        assert_eq!(vm.call("calc", &[Value::from_i32(10)]).unwrap().as_i32_unchecked(), 20);
+
+        let bad = r#"
+fn immutable_err() -> i32 {
+    bite score = 10
+    score = 20
+    return score
+}
+"#;
+        let diags = compile_source(bad).unwrap_err();
+        assert!(!diags.is_empty());
+        assert!(diags[0].message.contains("cannot assign to immutable binding"));
+        assert!(diags[0].help.as_deref().unwrap_or("").contains("bite mut"));
+    }
+
+    #[test]
+    fn bb_logical_keywords_and_symbolic_aliases() {
+        let src = r#"
+fn logic_words(a: bool, b: bool) -> bool {
+    bite both = a and b
+    bite either = a or b
+    return (either and not both) or (a and b)
+}
+
+fn logic_symbols(a: bool, b: bool) -> bool {
+    return (a || b) && !(!a && !b)
+}
+
+fn short_circuit_safe() -> bool {
+    bite a = false and (1 / 0 == 0)
+    bite b = true or (1 / 0 == 0)
+    return not a and b
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        for (a, b, expected) in [
+            (false, false, false),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true),
+        ] {
+            let w = vm
+                .call("logic_words", &[Value::from_bool(a), Value::from_bool(b)])
+                .unwrap();
+            assert!(w.is_bool());
+            assert_eq!(w.as_bool_unchecked(), expected);
+
+            let s = vm
+                .call("logic_symbols", &[Value::from_bool(a), Value::from_bool(b)])
+                .unwrap();
+            assert!(s.is_bool());
+            assert_eq!(s.as_bool_unchecked(), expected);
+        }
+        let sc = vm.call("short_circuit_safe", &[]).unwrap();
+        assert!(sc.is_bool());
+        assert!(sc.as_bool_unchecked());
+    }
+
+    #[test]
+    fn bb_repeat_times_lowers_to_for_bytecode() {
+        let src = r#"
+fn repeat_add(n: i32) -> i32 {
+    bite mut total = 0
+    repeat n times {
+        total = total + 3
+    }
+    return total
+}
+
+fn repeat_nested(a: i32, b: i32) -> i32 {
+    bite mut hits = 0
+    repeat a + 1 times {
+        repeat b times {
+            hits = hits + 1
+        }
+    }
+    return hits
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let ops: Vec<u8> = module.functions[0].code.iter().map(|&ins| decode_op(ins)).collect();
+        assert!(ops.contains(&(Op::ForPrepI as u8)));
+        assert!(ops.contains(&(Op::ForStepI as u8)));
+        assert!(!ops.contains(&(Op::LtII as u8)));
+
+        let mut vm = Vm::new(module);
+        assert_eq!(vm.call("repeat_add", &[Value::from_i32(0)]).unwrap().as_i32_unchecked(), 0);
+        assert_eq!(vm.call("repeat_add", &[Value::from_i32(-4)]).unwrap().as_i32_unchecked(), 0);
+        assert_eq!(vm.call("repeat_add", &[Value::from_i32(7)]).unwrap().as_i32_unchecked(), 21);
+        assert_eq!(
+            vm.call("repeat_nested", &[Value::from_i32(4), Value::from_i32(6)])
+                .unwrap()
+                .as_i32_unchecked(),
+            30
+        );
+
+        let bad = r#"
+fn bad_repeat() -> i32 {
+    repeat true times {
+        return 1
+    }
+    return 0
+}
+"#;
+        let diags = compile_source(bad).unwrap_err();
+        assert!(diags[0].message.contains("repeat count must be `i32`"));
+    }
+
+    #[test]
+    fn bb_canonical_formatter_emits_bite_logic_and_repeat() {
+        let raw = r#"
+fn play(a: bool, b: bool, n: i32) -> i32 {
+    let base = 10
+    var total = 0
+    if (a && !b) || b {
+        repeat n times {
+            total = total + base
+        }
+    }
+    return total
+}
+"#;
+        let formatted = format_source(raw).unwrap();
+        assert!(formatted.contains("    bite base = 10
+"));
+        assert!(formatted.contains("    bite mut total = 0
+"));
+        assert!(formatted.contains("((a and not b) or b)"));
+        assert!(formatted.contains("        repeat n times {
+"));
+        assert!(!formatted.contains("let "));
+        assert!(!formatted.contains("var "));
+        assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
 }

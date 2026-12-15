@@ -111,6 +111,10 @@ pub enum StmtKind {
         end: Expr,
         body: Vec<Stmt>,
     },
+    Repeat {
+        count: Expr,
+        body: Vec<Stmt>,
+    },
     Return(Option<Expr>),
     Expr(Expr),
 }

@@ -1,5 +1,7 @@
+use crate::gi::DfgLut;
 use crate::mesh::{AttributeVertex, PositionVertex, SplitMesh};
-use crate::pbr_shader::{PBR_WGSL, SHADOW_WGSL, SKY_WGSL};
+use crate::pbr_shader::{PBR_WGSL, SHADOW_WGSL};
+use crate::skybox::{ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, bake_sky_sh};
 use crate::{RenderError, compile_wgsl};
 use ash::vk;
 use bbe_core::{Mat4, Vec3};
@@ -7,6 +9,7 @@ use std::ffi::CStr;
 use std::time::Instant;
 
 const SHADOW_SIZE: u32 = 2048;
+const SKY_SH_SAMPLES: u32 = 512;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -17,6 +20,7 @@ struct SceneUniform {
     camera_pos: [f32; 4],
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
+    sh_irradiance: [[f32; 4]; 9],
 }
 
 struct BufferAlloc {
@@ -176,7 +180,7 @@ impl VulkanPbrOffscreenRenderer {
         assert!(measured_frames > 0);
         let setup_t0 = Instant::now();
         let shadow_spv = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
-        let sky_spv = compile_wgsl(SKY_WGSL, "vs_sky", "fs_sky")?;
+        let sky_spv = compile_wgsl(ATMOSPHERIC_SKYBOX_WGSL, "vs_skybox", "fs_skybox")?;
         let pbr_spv = compile_wgsl(PBR_WGSL, "vs_pbr", "fs_pbr")?;
 
         let camera_pos = Vec3::new(0.0, 2.35, 8.4);
@@ -191,6 +195,10 @@ impl VulkanPbrOffscreenRenderer {
         let light_proj = Mat4::orthographic_rh(-8.5, 8.5, -8.5, 8.5, 1.0, 34.0);
         let light_view_proj = light_proj * light_view;
 
+        let atmo_params = AtmosphereParams::from_sun_and_turbidity(sun_dir, 2.0);
+        let atmo_uniform = atmo_params.to_uniform(inv_view_proj, camera_pos);
+        let sky_sh = bake_sky_sh(sun_dir, atmo_params.turbidity, SKY_SH_SAMPLES).convolve_lambertian();
+
         let uniform = SceneUniform {
             view_proj: view_proj.to_cols_array_2d(),
             light_view_proj: light_view_proj.to_cols_array_2d(),
@@ -198,6 +206,7 @@ impl VulkanPbrOffscreenRenderer {
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
             sun_color: [1.0, 0.94, 0.84, 1.0],
+            sh_irradiance: sky_sh.to_gpu_vec4_array(),
         };
 
         let pos_buf = self.create_buffer_with_data(
@@ -216,6 +225,13 @@ impl VulkanPbrOffscreenRenderer {
             std::slice::from_ref(&uniform),
             vk::BufferUsageFlags::UNIFORM_BUFFER,
         )?;
+        let atmo_ubo_buf = self.create_buffer_with_data(
+            std::slice::from_ref(&atmo_uniform),
+            vk::BufferUsageFlags::UNIFORM_BUFFER,
+        )?;
+
+        let dfg_lut = DfgLut::generate_default();
+        let dfg_img = self.upload_dfg_lut_image(&dfg_lut)?;
 
         let readback_size = (width as u64) * (height as u64) * 4;
         let readback_buf = self.create_buffer(
@@ -246,7 +262,7 @@ impl VulkanPbrOffscreenRenderer {
             vk::ImageAspectFlags::DEPTH,
         )?;
 
-        let sampler_info = vk::SamplerCreateInfo::default()
+        let shadow_sampler_info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::NEAREST)
             .min_filter(vk::Filter::NEAREST)
             .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
@@ -254,7 +270,19 @@ impl VulkanPbrOffscreenRenderer {
             .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
         let shadow_sampler = unsafe {
             self.device
-                .create_sampler(&sampler_info, None)
+                .create_sampler(&shadow_sampler_info, None)
+                .map_err(RenderError::Vulkan)?
+        };
+
+        let dfg_sampler_info = vk::SamplerCreateInfo::default()
+            .mag_filter(vk::Filter::LINEAR)
+            .min_filter(vk::Filter::LINEAR)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        let dfg_sampler = unsafe {
+            self.device
+                .create_sampler(&dfg_sampler_info, None)
                 .map_err(RenderError::Vulkan)?
         };
 
@@ -274,6 +302,16 @@ impl VulkanPbrOffscreenRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let ds_layout_info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let ds_layout = unsafe {
@@ -282,22 +320,35 @@ impl VulkanPbrOffscreenRenderer {
                 .map_err(RenderError::Vulkan)?
         };
 
+        let sky_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+        let sky_ds_layout_info =
+            vk::DescriptorSetLayoutCreateInfo::default().bindings(&sky_bindings);
+        let sky_ds_layout = unsafe {
+            self.device
+                .create_descriptor_set_layout(&sky_ds_layout_info, None)
+                .map_err(RenderError::Vulkan)?
+        };
+
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: 1,
+                descriptor_count: 2,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: 1,
+                descriptor_count: 2,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: 1,
+                descriptor_count: 2,
             },
         ];
         let ds_pool_info = vk::DescriptorPoolCreateInfo::default()
-            .max_sets(1)
+            .max_sets(2)
             .pool_sizes(&pool_sizes);
         let ds_pool = unsafe {
             self.device
@@ -305,24 +356,34 @@ impl VulkanPbrOffscreenRenderer {
                 .map_err(RenderError::Vulkan)?
         };
 
-        let layouts = [ds_layout];
+        let alloc_layouts = [ds_layout, sky_ds_layout];
         let alloc_ds = vk::DescriptorSetAllocateInfo::default()
             .descriptor_pool(ds_pool)
-            .set_layouts(&layouts);
-        let descriptor_set = unsafe {
+            .set_layouts(&alloc_layouts);
+        let allocated_sets = unsafe {
             self.device
                 .allocate_descriptor_sets(&alloc_ds)
-                .map_err(RenderError::Vulkan)?[0]
+                .map_err(RenderError::Vulkan)?
         };
+        let descriptor_set = allocated_sets[0];
+        let sky_descriptor_set = allocated_sets[1];
 
         let buf_info = [vk::DescriptorBufferInfo::default()
             .buffer(ubo_buf.buffer)
             .offset(0)
             .range(std::mem::size_of::<SceneUniform>() as u64)];
-        let img_info = [vk::DescriptorImageInfo::default()
+        let shadow_img_info = [vk::DescriptorImageInfo::default()
             .image_view(shadow_img.view)
             .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
-        let smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_sampler)];
+        let shadow_smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_sampler)];
+        let dfg_img_info = [vk::DescriptorImageInfo::default()
+            .image_view(dfg_img.view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let dfg_smp_info = [vk::DescriptorImageInfo::default().sampler(dfg_sampler)];
+        let atmo_buf_info = [vk::DescriptorBufferInfo::default()
+            .buffer(atmo_ubo_buf.buffer)
+            .offset(0)
+            .range(std::mem::size_of::<AtmosphereUniform>() as u64)];
 
         let writes = [
             vk::WriteDescriptorSet::default()
@@ -334,19 +395,44 @@ impl VulkanPbrOffscreenRenderer {
                 .dst_set(descriptor_set)
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&img_info),
+                .image_info(&shadow_img_info),
             vk::WriteDescriptorSet::default()
                 .dst_set(descriptor_set)
                 .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&smp_info),
+                .image_info(&shadow_smp_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&dfg_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(descriptor_set)
+                .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&dfg_smp_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(sky_descriptor_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&atmo_buf_info),
         ];
         unsafe { self.device.update_descriptor_sets(&writes, &[]) };
 
-        let pipe_layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts);
+        let pbr_layouts = [ds_layout];
+        let pipe_layout_info = vk::PipelineLayoutCreateInfo::default().set_layouts(&pbr_layouts);
         let pipeline_layout = unsafe {
             self.device
                 .create_pipeline_layout(&pipe_layout_info, None)
+                .map_err(RenderError::Vulkan)?
+        };
+
+        let sky_layouts = [sky_ds_layout];
+        let sky_pipe_layout_info =
+            vk::PipelineLayoutCreateInfo::default().set_layouts(&sky_layouts);
+        let sky_pipeline_layout = unsafe {
+            self.device
+                .create_pipeline_layout(&sky_pipe_layout_info, None)
                 .map_err(RenderError::Vulkan)?
         };
 
@@ -361,7 +447,7 @@ impl VulkanPbrOffscreenRenderer {
         let pbr_mod = self.create_shader_module(&pbr_spv.spirv)?;
 
         let shadow_pipe = self.create_shadow_pipeline(shadow_rp, pipeline_layout, shadow_mod)?;
-        let sky_pipe = self.create_sky_pipeline(main_rp, pipeline_layout, sky_mod, width, height)?;
+        let sky_pipe = self.create_sky_pipeline(main_rp, sky_pipeline_layout, sky_mod, width, height)?;
         let pbr_pipe = self.create_pbr_pipeline(main_rp, pipeline_layout, pbr_mod, width, height)?;
 
         let cmd_alloc = vk::CommandBufferAllocateInfo::default()
@@ -468,9 +554,9 @@ impl VulkanPbrOffscreenRenderer {
                 self.device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    pipeline_layout,
+                    sky_pipeline_layout,
                     0,
-                    &[descriptor_set],
+                    &[sky_descriptor_set],
                     &[],
                 );
                 self.device.cmd_draw(cmd, 3, 1, 0, 0);
@@ -573,14 +659,19 @@ impl VulkanPbrOffscreenRenderer {
             self.device.destroy_framebuffer(shadow_fb, None);
             self.device.destroy_render_pass(main_rp, None);
             self.device.destroy_render_pass(shadow_rp, None);
+            self.device.destroy_pipeline_layout(sky_pipeline_layout, None);
             self.device.destroy_pipeline_layout(pipeline_layout, None);
             self.device.destroy_descriptor_pool(ds_pool, None);
+            self.device.destroy_descriptor_set_layout(sky_ds_layout, None);
             self.device.destroy_descriptor_set_layout(ds_layout, None);
+            self.device.destroy_sampler(dfg_sampler, None);
             self.device.destroy_sampler(shadow_sampler, None);
             self.destroy_image(depth_img);
             self.destroy_image(color_img);
             self.destroy_image(shadow_img);
+            self.destroy_image(dfg_img);
             self.destroy_buffer(readback_buf);
+            self.destroy_buffer(atmo_ubo_buf);
             self.destroy_buffer(ubo_buf);
             self.destroy_buffer(idx_buf);
             self.destroy_buffer(attr_buf);
@@ -598,6 +689,135 @@ impl VulkanPbrOffscreenRenderer {
                 max_ms,
             },
         ))
+    }
+
+    fn upload_dfg_lut_image(&self, lut: &DfgLut) -> Result<ImageAlloc, RenderError> {
+        let width = lut.width();
+        let height = lut.height();
+        let bytes = lut.to_rgba16f_bytes();
+        assert_eq!(bytes.len(), (width as usize) * (height as usize) * 8);
+
+        let staging = self.create_buffer_with_data(&bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        let img = self.create_image(
+            width,
+            height,
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::COLOR,
+        )?;
+
+        let cmd_alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(self.command_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cmd = unsafe {
+            self.device
+                .allocate_command_buffers(&cmd_alloc)
+                .map_err(RenderError::Vulkan)?[0]
+        };
+        let fence = unsafe {
+            self.device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(RenderError::Vulkan)?
+        };
+
+        let subresource_range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+
+        unsafe {
+            self.device
+                .begin_command_buffer(
+                    cmd,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(RenderError::Vulkan)?;
+
+            let to_transfer = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::UNDEFINED)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(img.image)
+                .subresource_range(subresource_range)
+                .src_access_mask(vk::AccessFlags::empty())
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_transfer,
+            );
+
+            let region = vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .buffer_row_length(0)
+                .buffer_image_height(0)
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width,
+                    height,
+                    depth: 1,
+                });
+            self.device.cmd_copy_buffer_to_image(
+                cmd,
+                staging.buffer,
+                img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+
+            let to_shader_read = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(img.image)
+                .subresource_range(subresource_range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &to_shader_read,
+            );
+
+            self.device
+                .end_command_buffer(cmd)
+                .map_err(RenderError::Vulkan)?;
+
+            let cmds = [cmd];
+            let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+            self.device
+                .queue_submit(self.queue, &submit, fence)
+                .map_err(RenderError::Vulkan)?;
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(RenderError::Vulkan)?;
+
+            self.device.destroy_fence(fence, None);
+            self.device.free_command_buffers(self.command_pool, &[cmd]);
+        }
+
+        self.destroy_buffer(staging);
+        Ok(img)
     }
 
     fn find_memory_type(
@@ -970,8 +1190,8 @@ impl VulkanPbrOffscreenRenderer {
         width: u32,
         height: u32,
     ) -> Result<vk::Pipeline, RenderError> {
-        let vs_name = c"vs_sky";
-        let fs_name = c"fs_sky";
+        let vs_name = c"vs_skybox";
+        let fs_name = c"fs_skybox";
         let stages = [
             vk::PipelineShaderStageCreateInfo::default()
                 .stage(vk::ShaderStageFlags::VERTEX)
@@ -1169,6 +1389,19 @@ impl Drop for VulkanPbrOffscreenRenderer {
 #[cfg(test)]
 mod tests {
     use super::VulkanPbrOffscreenRenderer;
+    use crate::compile_wgsl;
+    use crate::pbr_shader::{PBR_WGSL, SHADOW_WGSL};
+
+    #[test]
+    fn naga_compiles_pbr_and_shadow_wgsl_with_sh_and_dfg_lut() {
+        let pbr = compile_wgsl(PBR_WGSL, "vs_pbr", "fs_pbr").unwrap();
+        assert_eq!(pbr.spirv.first().copied(), Some(0x0723_0203));
+        assert!(pbr.glsl_vs.contains("#version 300 es"));
+        assert!(pbr.glsl_fs.contains("#version 300 es"));
+
+        let shadow = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow").unwrap();
+        assert_eq!(shadow.spirv.first().copied(), Some(0x0723_0203));
+    }
 
     #[test]
     fn vulkan_pbr_offscreen_renders_non_empty_frame() {
@@ -1177,6 +1410,16 @@ mod tests {
         assert_eq!(pixels.len(), 160 * 90 * 4);
         let non_black = pixels.chunks_exact(4).filter(|p| p[0] > 5 || p[1] > 5 || p[2] > 5).count();
         assert!(non_black > 1000);
+
+        let top_row_center = (2 * 160 + 80) * 4;
+        let sky_r = pixels[top_row_center];
+        let sky_b = pixels[top_row_center + 2];
+        assert!(
+            sky_b > sky_r,
+            "atmospheric Rayleigh sky at upper frame should be bluer than red: R={} B={}",
+            sky_r,
+            sky_b
+        );
     }
 
     #[test]

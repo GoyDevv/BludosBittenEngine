@@ -207,7 +207,7 @@ impl Checker {
                                         target.span,
                                         format!("cannot assign to immutable binding `{}`", name),
                                     )
-                                    .with_help("declare the binding with `var` instead of `let`"),
+                                    .with_help("declare the binding with `bite mut` instead of `bite`"),
                                 );
                             } else if b.ty != val_ty {
                                 self.diags.push(Diagnostic::error(
@@ -309,6 +309,20 @@ impl Checker {
                 }
                 self.push_scope();
                 self.define(var.clone(), Ty::I32, false);
+                for s in body {
+                    self.check_stmt(s);
+                }
+                self.pop_scope();
+            }
+            StmtKind::Repeat { count, body } => {
+                let ct = self.check_expr(count);
+                if ct != Ty::I32 {
+                    self.diags.push(Diagnostic::error(
+                        count.span,
+                        "repeat count must be `i32`",
+                    ));
+                }
+                self.push_scope();
                 for s in body {
                     self.check_stmt(s);
                 }
