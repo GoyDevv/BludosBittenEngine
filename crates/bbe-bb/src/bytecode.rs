@@ -1,0 +1,110 @@
+use crate::value::Value;
+use std::collections::HashMap;
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum Op {
+    LoadNil = 0,
+    LoadBool = 1,
+    LoadI16 = 2,
+    LoadK = 3,
+    Move = 4,
+    AddII = 5,
+    SubII = 6,
+    MulII = 7,
+    DivII = 8,
+    ModII = 9,
+    NegI = 10,
+    AddFF = 11,
+    SubFF = 12,
+    MulFF = 13,
+    DivFF = 14,
+    NegF = 15,
+    Not = 16,
+    EqII = 17,
+    LtII = 18,
+    LeII = 19,
+    EqFF = 20,
+    LtFF = 21,
+    LeFF = 22,
+    Jmp = 23,
+    JmpIfFalse = 24,
+    ForStepI = 25,
+    Call = 26,
+    Ret = 27,
+    RetVoid = 28,
+    NewList = 29,
+    ListGet = 30,
+    ListSet = 31,
+    ListLen = 32,
+    Vec3New = 33,
+    Vec3Add = 34,
+    Vec3Sub = 35,
+    Vec3MulS = 36,
+    Vec3Dot = 37,
+    Vec3Field = 38,
+    BuiltinSqrt = 39,
+    BuiltinAbs = 40,
+}
+
+#[inline]
+pub const fn encode_abc(op: Op, a: u8, b: u8, c: u8) -> u32 {
+    ((op as u32) << 24) | ((a as u32) << 16) | ((b as u32) << 8) | (c as u32)
+}
+
+#[inline]
+pub const fn encode_abx(op: Op, a: u8, bx: u16) -> u32 {
+    ((op as u32) << 24) | ((a as u32) << 16) | (bx as u32)
+}
+
+#[inline]
+pub const fn encode_asbx(op: Op, a: u8, sbx: i16) -> u32 {
+    encode_abx(op, a, sbx as u16)
+}
+
+#[inline]
+pub const fn decode_op(ins: u32) -> u8 {
+    (ins >> 24) as u8
+}
+
+#[inline]
+pub const fn decode_a(ins: u32) -> usize {
+    ((ins >> 16) & 0xFF) as usize
+}
+
+#[inline]
+pub const fn decode_b(ins: u32) -> usize {
+    ((ins >> 8) & 0xFF) as usize
+}
+
+#[inline]
+pub const fn decode_c(ins: u32) -> usize {
+    (ins & 0xFF) as usize
+}
+
+#[inline]
+pub const fn decode_bx(ins: u32) -> usize {
+    (ins & 0xFFFF) as usize
+}
+
+#[inline]
+pub const fn decode_sbx(ins: u32) -> isize {
+    ((ins & 0xFFFF) as u16 as i16) as isize
+}
+
+#[derive(Clone, Debug)]
+pub struct FunctionProto {
+    pub name: String,
+    pub arity: u8,
+    pub max_regs: u8,
+    pub code: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CompiledModule {
+    pub constants: Vec<Value>,
+    pub string_constants: Vec<String>,
+    pub functions: Vec<FunctionProto>,
+    pub fn_lookup: HashMap<String, u16>,
+    pub version: u64,
+}
