@@ -16,4 +16,4 @@ pub use compiler::compile_source;
 pub use fmt::format_source;
 pub use span::{Diagnostic, LineIndex, Severity, Span};
 pub use value::Value;
-pub use vm::{Vm, VmError};
+pub use vm::{HostCommand, Vm, VmError};

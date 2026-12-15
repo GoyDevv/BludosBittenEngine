@@ -340,9 +340,9 @@ private fun NodeMetadataAndScriptSections(
         CompactDropdownRow(
             label = "Hook",
             selectedLabel = node.scriptHookName,
-            options = listOf("on_update", "main", "on_trigger"),
+            options = listOf("on_repeat", "on_once", "on_trigger"),
             onSelect = { idx ->
-                val hook = listOf("on_update", "main", "on_trigger")[idx]
+                val hook = listOf("on_repeat", "on_once", "on_trigger")[idx]
                 state.updateSelectedNodeMeta { it.copy(scriptHookName = hook) }
             }
         )

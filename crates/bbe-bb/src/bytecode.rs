@@ -52,6 +52,25 @@ pub enum Op {
     EqJmpI = 45,
     LtImmJmpI = 46,
     LeImmJmpI = 47,
+    BuiltinSin = 48,
+    BuiltinCos = 49,
+    HostCall = 50,
+}
+
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum HostFn {
+    MoveNode = 0,
+    SetPos = 1,
+    RotateNode = 2,
+    SetRot = 3,
+    SetScale = 4,
+    GetPosX = 5,
+    GetPosY = 6,
+    GetPosZ = 7,
+    SetTime = 8,
+    LogValue = 9,
+    PlaySound = 10,
 }
 
 #[inline]

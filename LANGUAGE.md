@@ -8,7 +8,8 @@ BludosBitten (`.bb`) is an original, beginner-friendly game scripting language d
 | :--- | :--- | :--- |
 | Mutable variable | `local speed = 45` | `bite speed = 45` |
 | Constant | *(no built-in keyword)* | `lock MAX_HP = 100` |
-| Game event hook | `function onUpdate(dt) ... end` | `on update(dt) { ... }` |
+| Run on world launch | `function onStart() ... end` | `on once { ... }` |
+| Run every frame | `function onUpdate(dt) ... end` | `on repeat(dt) { ... }` |
 | Function | `local function jump(p) ... end` | `act jump(p) { ... }` |
 | Return value | `return boost` | `give boost` |
 | Branching | `if a then ... elseif b then ... end` | `if a { ... } elif b { ... }` |
@@ -24,7 +25,9 @@ BludosBitten (`.bb`) is an original, beginner-friendly game scripting language d
 - **`lock name = value`** — declares a read-only constant. Trying to modify it produces a friendly compile-time error.
 
 ### Game Hooks & Actions (Functions)
-- **`on <event>(params) { ... }`** — lifecycle and gameplay hooks (`on update(dt)`, `on start()`, `on touch(other)`). Automatically binds to `on_<event>` in the engine.
+- **`on once { ... }`** — runs once automatically when the world launches.
+- **`on repeat(dt) { ... }`** (or `on repeat { ... }`) — runs every frame while the world is playing (receives `dt` in seconds).
+- **`on <custom>(params) { ... }`** — add any custom event hook (`on trigger()`, `on hit(dmg)`). Automatically binds to `on_<name>` in the engine.
 - **`act <name>(params) { ... }`** — reusable helper actions.
 - **Optional Types**: Unannotated parameters default to `num` (`f64`), and return types are automatically inferred from `give` statements. Add `: type` only when you want strict type checking (`int`, `num`, `bool`, `text`, `vec3`, `list<T>`, `none`).
 
@@ -38,18 +41,32 @@ BludosBitten (`.bb`) is an original, beginner-friendly game scripting language d
 
 ## 3. Examples
 
-### Frame Update Hook (`main.bb`)
+### World Launch & Per-Frame Loop (`main.bb`)
 ```bb
 # BludosBitten Script
-on update(dt) {
+on once {
+    set_pos(0.0, 1.0, 0.0)
+}
+
+on repeat(dt) {
     bite speed = 45.0
-    bite spin = 0.0
-    repeat 3 times {
-        spin += speed * dt
-    }
-    give spin
+    rotate(0.0, speed * dt, 0.0)
 }
 ```
+
+### Built-in Engine Functions
+| Function | Description |
+| :--- | :--- |
+| `move(dx, dy, dz)` | Move the node by a delta offset |
+| `set_pos(x, y, z)` | Set the node's local position |
+| `rotate(rx, ry, rz)` | Add rotation in degrees |
+| `set_rot(rx, ry, rz)` | Set the node's local rotation in degrees |
+| `set_scale(sx, sy, sz)` | Set the node's local scale |
+| `get_pos_x()`, `get_pos_y()`, `get_pos_z()` | Read the node's current position |
+| `set_time(hours)` | Set the world's sky time of day (`0.0`–`24.0`) |
+| `log(value)` | Print a numeric value to the Playtest console |
+| `play_sound(id)` | Trigger a sound effect cue |
+| `sin(rad)`, `cos(rad)` | Trigonometric helpers |
 
 ### Readable Conditions & `elif`
 ```bb

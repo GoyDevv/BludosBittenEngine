@@ -1,6 +1,6 @@
 use bbe_bb::bytecode::CompiledModule;
 use bbe_bb::heap::ObjKind;
-use bbe_bb::{Diagnostic, LineIndex, Value, Vm, VmError, compile_source};
+use bbe_bb::{Diagnostic, HostCommand, LineIndex, Value, Vm, VmError, compile_source};
 use bbe_core::{Quat, Vec3};
 use bbe_physics::{BodyHandle, ColliderDesc, PhysicsWorld, RigidBodyDesc};
 
@@ -58,6 +58,7 @@ pub struct PlaytestTickOutput {
     pub elapsed_secs: f32,
     pub rotation_delta_y_deg: f32,
     pub body_updates: Vec<BodyTransformUpdate>,
+    pub host_commands: Vec<HostCommand>,
 }
 
 pub struct PlaytestSession {
@@ -68,8 +69,10 @@ pub struct PlaytestSession {
     physics: PhysicsWorld,
     physics_bodies: Vec<(u64, BodyHandle)>,
     elapsed_secs: f32,
+    on_repeat_arity: Option<u8>,
     on_update_arity: Option<u8>,
     main_arity: Option<u8>,
+    pending_commands: Vec<HostCommand>,
 }
 
 impl PlaytestSession {
@@ -80,6 +83,14 @@ impl PlaytestSession {
         let module = compile_source(script_source)
             .map_err(|diags| format_diagnostics(script_source, &diags))?;
 
+        let on_once_arity = module
+            .fn_lookup
+            .get("on_once")
+            .map(|&id| module.functions[id as usize].arity);
+        let on_repeat_arity = module
+            .fn_lookup
+            .get("on_repeat")
+            .map(|&id| module.functions[id as usize].arity);
         let on_update_arity = module
             .fn_lookup
             .get("on_update")
@@ -90,10 +101,18 @@ impl PlaytestSession {
             .map(|&id| module.functions[id as usize].arity);
 
         let mut vm = Vm::new(module.clone());
+        for snap in &snapshots {
+            vm.set_host_position(snap.id, snap.position);
+        }
+        if on_once_arity == Some(0) {
+            vm.call("on_once", &[])
+                .map_err(|err| format_vm_error("on_once", err))?;
+        }
         if main_arity == Some(0) {
             vm.call("main", &[])
                 .map_err(|err| format_vm_error("main", err))?;
         }
+        let pending_commands = vm.drain_host_commands();
 
         let mut physics = PhysicsWorld::default();
         let mut ground_col = ColliderDesc::cuboid(Vec3::new(500.0, 0.5, 500.0));
@@ -150,8 +169,10 @@ impl PlaytestSession {
             physics,
             physics_bodies,
             elapsed_secs: 0.0,
+            on_repeat_arity,
             on_update_arity,
             main_arity,
+            pending_commands,
         })
     }
 
@@ -196,6 +217,7 @@ impl PlaytestSession {
                 elapsed_secs: self.elapsed_secs,
                 rotation_delta_y_deg: 0.0,
                 body_updates: Vec::new(),
+                host_commands: Vec::new(),
             });
         }
         if self.state != PlaytestState::Running {
@@ -210,41 +232,51 @@ impl PlaytestSession {
             self.physics.step(clamped_dt);
             for &(node_id, handle) in &self.physics_bodies {
                 if let Some(tr) = self.physics.body_transform(handle) {
+                    let pos = tr.position.to_array();
+                    self.vm.set_host_position(node_id, pos);
                     body_updates.push(BodyTransformUpdate {
                         id: node_id,
-                        position: tr.position.to_array(),
+                        position: pos,
                         rotation_deg: quat_to_euler_deg(tr.rotation),
                     });
                 }
             }
         }
 
-        let value = if let Some(arity) = self.on_update_arity {
+        let tick_hook = if let Some(arity) = self.on_repeat_arity {
+            Some(("on_repeat", arity))
+        } else if let Some(arity) = self.on_update_arity {
+            Some(("on_update", arity))
+        } else {
+            None
+        };
+
+        let value = if let Some((hook_name, arity)) = tick_hook {
             match arity {
                 0 => Some(
                     self.vm
-                        .call("on_update", &[])
-                        .map_err(|err| format_vm_error("on_update", err))?,
+                        .call(hook_name, &[])
+                        .map_err(|err| format_vm_error(hook_name, err))?,
                 ),
                 1 => Some(
                     self.vm
-                        .call("on_update", &[Value::from_f64(f64::from(clamped_dt))])
-                        .map_err(|err| format_vm_error("on_update", err))?,
+                        .call(hook_name, &[Value::from_f64(f64::from(clamped_dt))])
+                        .map_err(|err| format_vm_error(hook_name, err))?,
                 ),
                 2 => Some(
                     self.vm
                         .call(
-                            "on_update",
+                            hook_name,
                             &[
                                 Value::from_f64(f64::from(clamped_dt)),
                                 Value::from_f64(f64::from(self.elapsed_secs)),
                             ],
                         )
-                        .map_err(|err| format_vm_error("on_update", err))?,
+                        .map_err(|err| format_vm_error(hook_name, err))?,
                 ),
                 other => {
                     return Err(format!(
-                        "unsupported on_update arity {other}: expected 0, 1, or 2 parameters"
+                        "unsupported {hook_name} arity {other}: expected 0, 1, or 2 parameters"
                     ));
                 }
             }
@@ -258,12 +290,36 @@ impl PlaytestSession {
             None
         };
 
+        let mut host_commands = std::mem::take(&mut self.pending_commands);
+        host_commands.extend(self.vm.drain_host_commands());
+        let has_transform_cmds = host_commands.iter().any(|c| {
+            matches!(
+                c,
+                HostCommand::MoveNode { .. }
+                    | HostCommand::SetPos { .. }
+                    | HostCommand::RotateNode { .. }
+                    | HostCommand::SetRot { .. }
+                    | HostCommand::SetScale { .. }
+            )
+        });
+
         let (script_result, rotation_speed_deg_per_sec) = match value {
-            Some(val) => (
-                format_value(&self.vm, val),
-                extract_rotation_speed(val).unwrap_or(DEFAULT_ROTATION_DEG_PER_SEC),
+            Some(val) => {
+                let speed = if has_transform_cmds && extract_rotation_speed(val).is_none() {
+                    0.0
+                } else {
+                    extract_rotation_speed(val).unwrap_or(DEFAULT_ROTATION_DEG_PER_SEC)
+                };
+                (format_value(&self.vm, val), speed)
+            }
+            None => (
+                None,
+                if has_transform_cmds {
+                    0.0
+                } else {
+                    DEFAULT_ROTATION_DEG_PER_SEC
+                },
             ),
-            None => (None, DEFAULT_ROTATION_DEG_PER_SEC),
         };
 
         Ok(PlaytestTickOutput {
@@ -271,6 +327,7 @@ impl PlaytestSession {
             elapsed_secs: self.elapsed_secs,
             rotation_delta_y_deg: rotation_speed_deg_per_sec * clamped_dt,
             body_updates,
+            host_commands,
         })
     }
 
@@ -516,5 +573,44 @@ end
             Err(err) => err,
         };
         assert!(err.contains("division by zero"));
+    }
+
+    #[test]
+    fn on_once_and_on_repeat_emit_live_host_commands() {
+        let script = r#"
+on once {
+    set_pos(1, 0.0, 3.0, 0.0)
+    set_time(17.5)
+}
+
+on repeat(dt) {
+    move(1, 2.0 * dt, 0.0, 0.0)
+    rotate(1, 0.0, 90.0 * dt, 0.0)
+}
+"#;
+        let snaps = vec![TransformSnapshot {
+            id: 1,
+            position: [0.0, 1.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start(script, snaps).unwrap();
+        let tick = session.step(0.5).unwrap();
+        assert_eq!(tick.rotation_delta_y_deg, 0.0);
+        assert_eq!(tick.host_commands.len(), 4);
+        assert_eq!(
+            tick.host_commands[0],
+            HostCommand::SetPos { id: 1, pos: [0.0, 3.0, 0.0] }
+        );
+        assert_eq!(tick.host_commands[1], HostCommand::SetTime { hours: 17.5 });
+        assert_eq!(
+            tick.host_commands[2],
+            HostCommand::MoveNode { id: 1, delta: [1.0, 0.0, 0.0] }
+        );
+        assert_eq!(
+            tick.host_commands[3],
+            HostCommand::RotateNode { id: 1, delta_deg: [0.0, 45.0, 0.0] }
+        );
     }
 }

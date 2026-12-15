@@ -82,6 +82,19 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
             ret: Ty::I32,
         },
     );
+    checker.fn_sigs.insert("sin".into(), FnSig { params: vec![Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("cos".into(), FnSig { params: vec![Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("move".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_pos".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("rotate".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_rot".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_scale".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_pos_x".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_pos_y".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_pos_z".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_time".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("log".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("play_sound".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
 
     for item in &program.items {
         match item {

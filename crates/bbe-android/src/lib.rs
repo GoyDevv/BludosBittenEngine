@@ -1,5 +1,7 @@
 #![deny(warnings)]
 
+use bbe_bb::HostCommand;
+
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{LineIndex, Value, Vm, compile_source};
 use bbe_core::Vec3;
@@ -95,6 +97,8 @@ struct SharedEditorScene {
     drag: Option<ActiveDrag>,
     playtest: Option<PlaytestSession>,
     physics_configs: HashMap<u64, PhysicsBodyConfig>,
+    parent_map: HashMap<u64, u64>,
+    saved_time_of_day: Option<f32>,
 }
 
 impl Default for SharedEditorScene {
@@ -105,6 +109,8 @@ impl Default for SharedEditorScene {
             drag: None,
             playtest: None,
             physics_configs: HashMap::new(),
+            parent_map: HashMap::new(),
+            saved_time_of_day: None,
         }
     }
 }
@@ -383,6 +389,67 @@ impl SharedEditorScene {
         }
     }
 
+    fn set_node_parent(&mut self, id: u64, parent_id: Option<u64>) {
+        match parent_id {
+            Some(pid) if pid != 0 && pid != id => {
+                self.parent_map.insert(id, pid);
+            }
+            _ => {
+                self.parent_map.remove(&id);
+            }
+        }
+    }
+
+    fn render_params(&self) -> LiveSceneParams {
+        let mut out = self.params.clone();
+        if self.parent_map.is_empty() {
+            return out;
+        }
+        let by_id: HashMap<u64, &LiveSceneObject> =
+            self.params.objects.iter().map(|o| (o.id, o)).collect();
+        for obj in &mut out.objects {
+            if obj.id == 0 {
+                continue;
+            }
+            let mut chain = Vec::new();
+            let mut cur = obj.id;
+            let mut depth = 0usize;
+            while let Some(&pid) = self.parent_map.get(&cur) {
+                if depth >= 16 || pid == obj.id {
+                    break;
+                }
+                if let Some(p_obj) = by_id.get(&pid) {
+                    chain.push(*p_obj);
+                    cur = pid;
+                    depth += 1;
+                } else {
+                    break;
+                }
+            }
+            if chain.is_empty() {
+                continue;
+            }
+            let mut world_pos = obj.position;
+            let mut world_rot = obj.rotation_deg;
+            let mut world_scale = obj.scale;
+            for parent in chain {
+                world_pos[0] = parent.position[0] + world_pos[0] * parent.scale[0];
+                world_pos[1] = parent.position[1] + world_pos[1] * parent.scale[1];
+                world_pos[2] = parent.position[2] + world_pos[2] * parent.scale[2];
+                world_rot[0] = (parent.rotation_deg[0] + world_rot[0]).rem_euclid(360.0);
+                world_rot[1] = (parent.rotation_deg[1] + world_rot[1]).rem_euclid(360.0);
+                world_rot[2] = (parent.rotation_deg[2] + world_rot[2]).rem_euclid(360.0);
+                world_scale[0] *= parent.scale[0];
+                world_scale[1] *= parent.scale[1];
+                world_scale[2] *= parent.scale[2];
+            }
+            obj.position = world_pos;
+            obj.rotation_deg = world_rot;
+            obj.scale = world_scale;
+        }
+        out
+    }
+
     fn set_playtest_mode(&mut self, playing: bool, script_source: &str) -> String {
         if playing {
             let snapshots: Vec<TransformSnapshot> = self
@@ -404,6 +471,7 @@ impl SharedEditorScene {
                 .collect();
             match PlaytestSession::start(script_source, snapshots) {
                 Ok(session) => {
+                    self.saved_time_of_day = Some(self.params.time_of_day_hours);
                     self.playtest = Some(session);
                     "OK: Playing".to_string()
                 }
@@ -423,8 +491,16 @@ impl SharedEditorScene {
                     }
                 }
             }
+            if let Some(t) = self.saved_time_of_day.take() {
+                self.params.time_of_day_hours = t;
+            }
             "OK: Stopped".to_string()
         }
+    }
+
+    #[cfg(test)]
+    fn step_playtest_frame_for_test(&mut self, dt: f32) -> Option<LiveSceneParams> {
+        self.step_playtest_if_active(dt)
     }
 
     fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
@@ -440,20 +516,73 @@ impl SharedEditorScene {
                         obj.rotation_deg = update.rotation_deg;
                     }
                 }
-                for obj in &mut self.params.objects {
-                    if obj.id != 0 {
-                        let has_phys = self
-                            .physics_configs
-                            .get(&obj.id)
-                            .map(|p| p.enabled)
-                            .unwrap_or(false);
-                        if !has_phys {
-                            obj.rotation_deg[1] =
-                                (obj.rotation_deg[1] + tick.rotation_delta_y_deg).rem_euclid(360.0);
+                for cmd in &tick.host_commands {
+                    match *cmd {
+                        HostCommand::MoveNode { id, delta } => {
+                            for obj in &mut self.params.objects {
+                                if obj.id != 0 && (id == 0 || obj.id == id) {
+                                    obj.position[0] += delta[0];
+                                    obj.position[1] += delta[1];
+                                    obj.position[2] += delta[2];
+                                }
+                            }
+                        }
+                        HostCommand::SetPos { id, pos } => {
+                            for obj in &mut self.params.objects {
+                                if obj.id != 0 && (id == 0 || obj.id == id) {
+                                    obj.position = pos;
+                                }
+                            }
+                        }
+                        HostCommand::RotateNode { id, delta_deg } => {
+                            for obj in &mut self.params.objects {
+                                if obj.id != 0 && (id == 0 || obj.id == id) {
+                                    obj.rotation_deg[0] = (obj.rotation_deg[0] + delta_deg[0]).rem_euclid(360.0);
+                                    obj.rotation_deg[1] = (obj.rotation_deg[1] + delta_deg[1]).rem_euclid(360.0);
+                                    obj.rotation_deg[2] = (obj.rotation_deg[2] + delta_deg[2]).rem_euclid(360.0);
+                                }
+                            }
+                        }
+                        HostCommand::SetRot { id, rot_deg } => {
+                            for obj in &mut self.params.objects {
+                                if obj.id != 0 && (id == 0 || obj.id == id) {
+                                    obj.rotation_deg = rot_deg;
+                                }
+                            }
+                        }
+                        HostCommand::SetScale { id, scale } => {
+                            for obj in &mut self.params.objects {
+                                if obj.id != 0 && (id == 0 || obj.id == id) {
+                                    obj.scale = [
+                                        scale[0].max(0.05),
+                                        scale[1].max(0.05),
+                                        scale[2].max(0.05),
+                                    ];
+                                }
+                            }
+                        }
+                        HostCommand::SetTime { hours } => {
+                            self.params.time_of_day_hours = hours.rem_euclid(24.0);
+                        }
+                        HostCommand::LogValue { .. } | HostCommand::PlaySound { .. } => {}
+                    }
+                }
+                if tick.rotation_delta_y_deg.abs() > 1e-6 {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 {
+                            let has_phys = self
+                                .physics_configs
+                                .get(&obj.id)
+                                .map(|p| p.enabled)
+                                .unwrap_or(false);
+                            if !has_phys {
+                                obj.rotation_deg[1] =
+                                    (obj.rotation_deg[1] + tick.rotation_delta_y_deg).rem_euclid(360.0);
+                            }
                         }
                     }
                 }
-                Some(self.params.clone())
+                Some(self.render_params())
             }
             Err(_) => {
                 self.playtest = None;
@@ -953,7 +1082,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
         scene.params.exposure = exposure.clamp(0.05, 4.0);
         scene.params.sun_angle_deg = sun_angle_deg.rem_euclid(360.0);
         scene.params.atmosphere_density = atmosphere_density.clamp(0.0, 1.0);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -994,7 +1123,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcess<
         scene.params.tint = tint.clamp(-1.0, 1.0);
         scene.params.chromatic_intensity = chromatic_intensity.clamp(0.0, 1.0);
         scene.params.sharpen_strength = sharpen_strength.clamp(0.0, 1.0);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1012,7 +1141,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateViewportOpti
         scene.params.is_ortho = is_ortho;
         scene.params.shading_mode = shading_mode.clamp(0, 2) as u32;
         scene.params.snap_enabled = snap_enabled;
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1030,7 +1159,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateSunLight<'lo
         scene.params.sun_enabled = enabled;
         scene.params.sun_intensity = intensity.clamp(0.0, 4.0);
         scene.params.cast_shadows = cast_shadows;
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1046,12 +1175,28 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_orbitCamera<'local
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.orbit(delta_yaw, delta_pitch, delta_zoom);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
 }
 
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodeParent<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jlong,
+    parent_id: jlong,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        let parent = if parent_id > 0 { Some(parent_id as u64) } else { None };
+        scene.set_node_parent(id.max(0) as u64, parent);
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_focusCameraOn<'local>(
@@ -1065,7 +1210,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_focusCameraOn<'loc
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.camera_target = [x, y, z];
         scene.params.camera_dist = distance.clamp(2.0, 28.0);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1080,7 +1225,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_panCamera<'local>(
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.pan_camera(delta_right, delta_up);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1094,7 +1239,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setGizmoMode<'loca
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.gizmo_mode = (mode.clamp(0, 3)) as u32;
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1112,7 +1257,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setSelectedNode<'l
         } else {
             None
         };
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1128,7 +1273,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportTap<'loc
     if let Ok(mut scene) = scene_state().lock() {
         if let Some(hit_id) = scene.pick_node(norm_x, norm_y) {
             scene.params.selected_node_id = Some(hit_id);
-            let snapshot = scene.params.clone();
+            let snapshot = scene.render_params();
             drop(scene);
             send_params_snapshot(snapshot);
             return hit_id as jlong;
@@ -1147,7 +1292,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragStar
     if let Ok(mut scene) = scene_state().lock() {
         let axis = scene.start_drag(norm_x, norm_y);
         if axis != 0 {
-            let snapshot = scene.params.clone();
+            let snapshot = scene.render_params();
             drop(scene);
             send_params_snapshot(snapshot);
         }
@@ -1166,7 +1311,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragMove
     let updated = if let Ok(mut scene) = scene_state().lock() {
         let res = scene.move_drag(norm_x, norm_y);
         if res.is_some() {
-            let snapshot = scene.params.clone();
+            let snapshot = scene.render_params();
             drop(scene);
             send_params_snapshot(snapshot);
         }
@@ -1194,7 +1339,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragEnd<
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.end_drag();
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1242,7 +1387,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertSceneNode<'l
             range,
             enabled,
         );
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1259,7 +1404,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_removeSceneNode<'l
     }
     if let Ok(mut scene) = scene_state().lock() {
         scene.remove_node(node_id as u64);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1292,7 +1437,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestMode<'l
             let src = script_source.try_to_string(env)?;
             let result = if let Ok(mut scene) = scene_state().lock() {
                 let msg = scene.set_playtest_mode(playing, &src);
-                let snapshot = scene.params.clone();
+                let snapshot = scene.render_params();
                 drop(scene);
                 send_params_snapshot(snapshot);
                 msg
@@ -1564,5 +1709,40 @@ mod tests {
         let meta = std::fs::metadata(&tmp_path).expect("exported file exists");
         assert!(meta.len() >= 16384);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn parent_child_world_transform_and_on_once_on_repeat_commands_work() {
+        let mut scene = SharedEditorScene::default();
+        let initial_time = scene.params.time_of_day_hours;
+        scene.upsert_node(1, 0, [2.0, 1.0, 0.0], [0.0, 45.0, 0.0], [2.0, 2.0, 2.0], [1.0, 1.0, 1.0], 0.0, 0.5, 1.0, 10.0, true);
+        scene.upsert_node(2, 0, [1.0, 0.5, 0.0], [0.0, 15.0, 0.0], [0.5, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, 0.5, 1.0, 10.0, true);
+        scene.set_node_parent(2, Some(1));
+
+        let composed = scene.render_params();
+        let child = composed.objects.iter().find(|o| o.id == 2).unwrap();
+        assert!((child.position[0] - 4.0).abs() < 1e-4);
+        assert!((child.position[1] - 2.0).abs() < 1e-4);
+        assert!((child.rotation_deg[1] - 60.0).abs() < 1e-4);
+        assert!((child.scale[0] - 1.0).abs() < 1e-4);
+
+        let script = r#"
+on once {
+    set_time(18.0)
+}
+on repeat(dt) {
+    move(1, 4.0 * dt, 0.0, 0.0)
+}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+        let after = scene.step_playtest_frame_for_test(0.5).unwrap();
+        assert!((after.time_of_day_hours - 18.0).abs() < 1e-4);
+        let parent_after = after.objects.iter().find(|o| o.id == 1).unwrap();
+        let child_after = after.objects.iter().find(|o| o.id == 2).unwrap();
+        assert!((parent_after.position[0] - 4.0).abs() < 1e-4);
+        assert!((child_after.position[0] - 6.0).abs() < 1e-4);
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!((scene.params.time_of_day_hours - initial_time).abs() < 1e-4);
     }
 }

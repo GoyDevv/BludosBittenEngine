@@ -106,7 +106,11 @@ impl<'a> Parser<'a> {
     fn parse_fn(&mut self) -> Option<FnDecl> {
         let kw = self.advance();
         let is_on_hook = kw.kind == TokenKind::On;
-        let name_tok = self.expect(TokenKind::Ident, "expected action or event name")?;
+        let name_tok = if is_on_hook && self.peek_kind() == TokenKind::Repeat {
+            self.advance()
+        } else {
+            self.expect(TokenKind::Ident, "expected action or event name")?
+        };
         let raw_name = self.slice(name_tok.span);
         let name = if is_on_hook {
             if raw_name.starts_with("on_") {

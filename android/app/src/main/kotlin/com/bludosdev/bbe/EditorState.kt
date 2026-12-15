@@ -252,7 +252,7 @@ data class SceneNode(
     val tag: String = "Untagged",
     val layer: Int = 0,
     val scriptEnabled: Boolean = false,
-    val scriptHookName: String = "on_update",
+    val scriptHookName: String = "on_repeat",
     val iconKey: String = "",
     val environment: EnvironmentProps? = null,
     val sunLight: SunLightProps? = null,
@@ -294,13 +294,13 @@ fun evaluateTimeOfDay(hours: Float): TimeOfDayStatus {
 
 val DefaultBbScript = """
 # BludosBitten Script
-on update(dt) {
+on once {
+    set_pos(0.0, 1.0, 0.0)
+}
+
+on repeat(dt) {
     bite speed = 45.0
-    bite spin = 0.0
-    repeat 3 times {
-        spin += speed * dt
-    }
-    give spin
+    rotate(0.0, speed * dt, 0.0)
 }
 """.trimIndent()
 

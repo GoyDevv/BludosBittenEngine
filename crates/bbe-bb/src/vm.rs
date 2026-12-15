@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use crate::bytecode::HostFn;
 use crate::bytecode::{
     CompiledModule, Op, decode_a, decode_b, decode_bx, decode_c, decode_op, decode_sbx,
 };
@@ -53,6 +55,21 @@ const OP_LE_JMP_I: u8 = Op::LeJmpI as u8;
 const OP_EQ_JMP_I: u8 = Op::EqJmpI as u8;
 const OP_LT_IMM_JMP_I: u8 = Op::LtImmJmpI as u8;
 const OP_LE_IMM_JMP_I: u8 = Op::LeImmJmpI as u8;
+const OP_BUILTIN_SIN: u8 = Op::BuiltinSin as u8;
+const OP_BUILTIN_COS: u8 = Op::BuiltinCos as u8;
+const OP_HOST_CALL: u8 = Op::HostCall as u8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostCommand {
+    MoveNode { id: u64, delta: [f32; 3] },
+    SetPos { id: u64, pos: [f32; 3] },
+    RotateNode { id: u64, delta_deg: [f32; 3] },
+    SetRot { id: u64, rot_deg: [f32; 3] },
+    SetScale { id: u64, scale: [f32; 3] },
+    SetTime { hours: f32 },
+    LogValue { value: f64 },
+    PlaySound { id: u64 },
+}
 
 const REG_FRAME_GUARD: usize = 512;
 
@@ -87,6 +104,8 @@ pub struct Vm {
     simd_regs: Vec<[f32; 4]>,
     frames: Vec<CallFrame>,
     pub heap: Heap,
+    host_positions: HashMap<u64, [f32; 3]>,
+    host_commands: Vec<HostCommand>,
 }
 
 impl Vm {
@@ -97,6 +116,8 @@ impl Vm {
             simd_regs: vec![[0.0; 4]; 4096],
             frames: vec![CallFrame::EMPTY; 256],
             heap: Heap::new(),
+            host_positions: HashMap::new(),
+            host_commands: Vec::new(),
         }
     }
 
@@ -111,6 +132,27 @@ impl Vm {
 
     pub fn gc_step(&mut self, budget: Duration) {
         self.heap.gc_step(&[], budget);
+    }
+
+    pub fn set_host_position(&mut self, id: u64, pos: [f32; 3]) {
+        self.host_positions.insert(id, pos);
+    }
+
+    pub fn clear_host_positions(&mut self) {
+        self.host_positions.clear();
+    }
+
+    pub fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+        std::mem::take(&mut self.host_commands)
+    }
+
+    pub fn has_function(&self, name: &str) -> bool {
+        self.module.fn_lookup.contains_key(name)
+    }
+
+    pub fn function_arity(&self, name: &str) -> Option<u8> {
+        let &id = self.module.fn_lookup.get(name)?;
+        Some(self.module.functions[id as usize].arity)
     }
 
     pub fn call(&mut self, fn_name: &str, args: &[Value]) -> Result<Value, VmError> {
@@ -491,6 +533,99 @@ impl Vm {
                     let v = (*regs.add(base + b)).as_f64_unchecked();
                     *regs.add(base + a) = Value::from_f64(v.abs());
                 },
+                OP_BUILTIN_SIN => unsafe {
+                    let v = (*regs.add(base + b)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(v.sin());
+                },
+                OP_BUILTIN_COS => unsafe {
+                    let v = (*regs.add(base + b)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(v.cos());
+                },
+                OP_HOST_CALL => unsafe {
+                    let arg0 = *regs.add(base + b);
+                    let id_u64 = if arg0.is_i32() {
+                        arg0.as_i32_unchecked().max(0) as u64
+                    } else if arg0.is_f64() {
+                        arg0.as_f64_unchecked().max(0.0) as u64
+                    } else {
+                        0
+                    };
+                    let f32_at = |offset: usize| -> f32 {
+                        let v = *regs.add(base + b + offset);
+                        if v.is_f64() {
+                            v.as_f64_unchecked() as f32
+                        } else if v.is_i32() {
+                            v.as_i32_unchecked() as f32
+                        } else {
+                            0.0
+                        }
+                    };
+                    match c as u8 {
+                        x if x == HostFn::MoveNode as u8 => {
+                            let delta = [f32_at(1), f32_at(2), f32_at(3)];
+                            let entry = self.host_positions.entry(id_u64).or_insert([0.0; 3]);
+                            entry[0] += delta[0];
+                            entry[1] += delta[1];
+                            entry[2] += delta[2];
+                            self.host_commands.push(HostCommand::MoveNode { id: id_u64, delta });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetPos as u8 => {
+                            let pos = [f32_at(1), f32_at(2), f32_at(3)];
+                            self.host_positions.insert(id_u64, pos);
+                            self.host_commands.push(HostCommand::SetPos { id: id_u64, pos });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::RotateNode as u8 => {
+                            let delta_deg = [f32_at(1), f32_at(2), f32_at(3)];
+                            self.host_commands.push(HostCommand::RotateNode { id: id_u64, delta_deg });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetRot as u8 => {
+                            let rot_deg = [f32_at(1), f32_at(2), f32_at(3)];
+                            self.host_commands.push(HostCommand::SetRot { id: id_u64, rot_deg });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetScale as u8 => {
+                            let scale = [f32_at(1), f32_at(2), f32_at(3)];
+                            self.host_commands.push(HostCommand::SetScale { id: id_u64, scale });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetPosX as u8 => {
+                            let p = self.host_positions.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(p[0] as f64);
+                        }
+                        x if x == HostFn::GetPosY as u8 => {
+                            let p = self.host_positions.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(p[1] as f64);
+                        }
+                        x if x == HostFn::GetPosZ as u8 => {
+                            let p = self.host_positions.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(p[2] as f64);
+                        }
+                        x if x == HostFn::SetTime as u8 => {
+                            let hours = f32_at(0);
+                            self.host_commands.push(HostCommand::SetTime { hours });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::LogValue as u8 => {
+                            let value = if arg0.is_f64() {
+                                arg0.as_f64_unchecked()
+                            } else if arg0.is_i32() {
+                                arg0.as_i32_unchecked() as f64
+                            } else {
+                                0.0
+                            };
+                            self.host_commands.push(HostCommand::LogValue { value });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::PlaySound as u8 => {
+                            self.host_commands.push(HostCommand::PlaySound { id: id_u64 });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
+                    }
+                },
                 other => return Err(VmError::InvalidOpcode(other)),
             }
         }
@@ -827,5 +962,44 @@ on update(dt) {
         assert_eq!(vm.call("grade", &[Value::from_i32(10)]).unwrap().as_i32_unchecked(), 1);
         let spin = vm.call("on_update", &[Value::from_f64(0.5)]).unwrap().as_f64_unchecked();
         assert!((spin - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bb_on_once_on_repeat_and_engine_host_calls() {
+        let src = r#"
+on once {
+    set_pos(1, 0.0, 2.0, 0.0)
+    set_time(14.5)
+    play_sound(3)
+}
+
+on repeat(dt) {
+    bite y = get_pos_y(1)
+    bite bob = sin(y) * dt
+    move(1, 0.0, bob, 0.0)
+    rotate(1, 0.0, 45.0 * dt, 0.0)
+    log(y)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        assert!(vm.has_function("on_once"));
+        assert!(vm.has_function("on_repeat"));
+        assert_eq!(vm.function_arity("on_once"), Some(0));
+        assert_eq!(vm.function_arity("on_repeat"), Some(1));
+
+        vm.call("on_once", &[]).unwrap();
+        let cmds_once = vm.drain_host_commands();
+        assert_eq!(cmds_once.len(), 3);
+        assert_eq!(cmds_once[0], super::HostCommand::SetPos { id: 1, pos: [0.0, 2.0, 0.0] });
+        assert_eq!(cmds_once[1], super::HostCommand::SetTime { hours: 14.5 });
+        assert_eq!(cmds_once[2], super::HostCommand::PlaySound { id: 3 });
+
+        vm.call("on_repeat", &[Value::from_f64(0.5)]).unwrap();
+        let cmds_rep = vm.drain_host_commands();
+        assert_eq!(cmds_rep.len(), 3);
+        assert!(matches!(cmds_rep[0], super::HostCommand::MoveNode { id: 1, .. }));
+        assert!(matches!(cmds_rep[1], super::HostCommand::RotateNode { id: 1, .. }));
+        assert_eq!(cmds_rep[2], super::HostCommand::LogValue { value: 2.0 });
     }
 }

@@ -157,6 +157,9 @@ private fun upsertNodeToNative(node: SceneNode, nativeKind: Int) {
         }
         else -> Unit
     }
+    safeJni {
+        BbeNativeBridge.setNodeParent(node.id.toLong(), (node.parentId ?: 0).toLong())
+    }
 }
 
 @Composable

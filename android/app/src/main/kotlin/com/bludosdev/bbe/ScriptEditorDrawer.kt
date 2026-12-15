@@ -40,8 +40,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
 private val BbQuickSnippets = listOf(
-    "on update" to "\non update(dt) {\n    give dt\n}\n",
+    "on once" to "\non once {\n    set_pos(0.0, 1.0, 0.0)\n}\n",
+    "on repeat" to "\non repeat(dt) {\n    rotate(0.0, 45.0 * dt, 0.0)\n}\n",
     "act" to "\nact helper(x) {\n    give x\n}\n",
+    "move" to "\n    move(0.0, 0.0, 1.0 * dt)",
+    "rotate" to "\n    rotate(0.0, 45.0 * dt, 0.0)",
     "bite" to "\n    bite speed = 10.0",
     "lock" to "\n    lock MAX = 100",
     "if" to "\n    if speed > 0.0 {\n        speed += 1.0\n    }",
