@@ -268,6 +268,13 @@ fun BbeEditorApp() {
 
                     ScriptEditorDrawer(state = state)
                 }
+
+                if (state.showExportDialog) {
+                    ExportDialog(
+                        state = state,
+                        onDismiss = { state.showExportDialog = false }
+                    )
+                }
             }
         }
     }

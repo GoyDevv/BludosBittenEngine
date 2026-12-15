@@ -267,6 +267,8 @@ class EditorStateHolder {
 
     var selectedNodeId by mutableIntStateOf(1)
     var isPlaying by mutableStateOf(false)
+    var playtestStatus by mutableStateOf("")
+    var showExportDialog by mutableStateOf(false)
     var transformMode by mutableStateOf(TransformMode.Translate)
     var scriptDrawerOpen by mutableStateOf(false)
     var scriptText by mutableStateOf(DefaultBbScript)

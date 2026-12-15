@@ -62,6 +62,15 @@ object BbeNativeBridge {
         enabled: Boolean
     )
     external fun removeSceneNode(nodeId: Long)
+    external fun setPlaytestMode(playing: Boolean, scriptSource: String): String
+    external fun exportProjectPak(
+        appName: String,
+        packageId: String,
+        outputPath: String,
+        scriptSource: String
+    ): String
+    external fun getActiveLightCount(): Int
+    external fun getDynamicObjectCount(): Int
 }
 
 class MainActivity : ComponentActivity() {

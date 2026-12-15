@@ -3,19 +3,22 @@
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{LineIndex, Value, Vm, compile_source};
 use bbe_core::Vec3;
+use bbe_engine::export::{ExportConfig, export_project_bbpak};
 use bbe_engine::gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
     pick_gizmo_axis, pick_scene_node,
 };
+use bbe_engine::playtest::{PlaytestSession, TransformSnapshot};
 use bbe_engine::scene::SkyMode;
 use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams, PrimitiveShape};
 use jni::EnvUnowned;
-use jni::objects::{JClass, JObject, JString, JFloatArray};
+use jni::objects::{JClass, JFloatArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 
 const BACKEND_NONE: u8 = 0;
 const BACKEND_VULKAN: u8 = 1;
@@ -88,6 +91,7 @@ struct SharedEditorScene {
     params: LiveSceneParams,
     aspect: f32,
     drag: Option<ActiveDrag>,
+    playtest: Option<PlaytestSession>,
 }
 
 impl Default for SharedEditorScene {
@@ -96,6 +100,7 @@ impl Default for SharedEditorScene {
             params: LiveSceneParams::default(),
             aspect: 16.0 / 9.0,
             drag: None,
+            playtest: None,
         }
     }
 }
@@ -307,6 +312,164 @@ impl SharedEditorScene {
             self.params.selected_node_id = None;
         }
     }
+
+    fn set_playtest_mode(&mut self, playing: bool, script_source: &str) -> String {
+        if playing {
+            let snapshots: Vec<TransformSnapshot> = self
+                .params
+                .objects
+                .iter()
+                .filter(|o| o.id != 0)
+                .map(|o| TransformSnapshot {
+                    id: o.id,
+                    position: o.position,
+                    rotation_deg: o.rotation_deg,
+                    scale: o.scale,
+                })
+                .collect();
+            match PlaytestSession::start(script_source, snapshots) {
+                Ok(session) => {
+                    self.playtest = Some(session);
+                    "OK: Playing".to_string()
+                }
+                Err(err) => {
+                    self.playtest = None;
+                    err
+                }
+            }
+        } else {
+            if let Some(session) = self.playtest.take() {
+                let restored = session.stop();
+                for snap in restored {
+                    if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == snap.id) {
+                        obj.position = snap.position;
+                        obj.rotation_deg = snap.rotation_deg;
+                        obj.scale = snap.scale;
+                    }
+                }
+            }
+            "OK: Stopped".to_string()
+        }
+    }
+
+    fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
+        let session = self.playtest.as_mut()?;
+        match session.step(dt) {
+            Ok(tick) => {
+                for obj in &mut self.params.objects {
+                    if obj.id != 0 {
+                        obj.rotation_deg[1] =
+                            (obj.rotation_deg[1] + tick.rotation_delta_y_deg).rem_euclid(360.0);
+                    }
+                }
+                Some(self.params.clone())
+            }
+            Err(_) => {
+                self.playtest = None;
+                None
+            }
+        }
+    }
+
+    fn serialize_scene_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"environment\":{\"sky_mode\":");
+        out.push_str(&self.params.sky_mode.to_string());
+        out.push_str(",\"time_of_day_hours\":");
+        out.push_str(&format!("{:.3}", self.params.time_of_day_hours));
+        out.push_str(",\"turbidity\":");
+        out.push_str(&format!("{:.3}", self.params.turbidity));
+        out.push_str(",\"gi_intensity\":");
+        out.push_str(&format!("{:.3}", self.params.gi_intensity));
+        out.push_str(",\"exposure\":");
+        out.push_str(&format!("{:.3}", self.params.exposure));
+        out.push_str("},\"sun_light\":{\"enabled\":");
+        out.push_str(if self.params.sun_enabled { "true" } else { "false" });
+        out.push_str(",\"intensity\":");
+        out.push_str(&format!("{:.3}", self.params.sun_intensity));
+        out.push_str(",\"cast_shadows\":");
+        out.push_str(if self.params.cast_shadows { "true" } else { "false" });
+        out.push_str("},\"objects\":[");
+        for (idx, obj) in self.params.objects.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":{},\"shape\":{},\"pos\":[{:.3},{:.3},{:.3}],\"rot\":[{:.3},{:.3},{:.3}],\"scale\":[{:.3},{:.3},{:.3}],\"metallic\":{:.3},\"roughness\":{:.3}}}",
+                obj.id,
+                obj.shape as u32,
+                obj.position[0],
+                obj.position[1],
+                obj.position[2],
+                obj.rotation_deg[0],
+                obj.rotation_deg[1],
+                obj.rotation_deg[2],
+                obj.scale[0],
+                obj.scale[1],
+                obj.scale[2],
+                obj.metallic,
+                obj.roughness
+            ));
+        }
+        out.push_str("],\"lights\":[");
+        for (idx, light) in self.params.lights.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!(
+                "{{\"id\":{},\"pos\":[{:.3},{:.3},{:.3}],\"color\":[{:.3},{:.3},{:.3}],\"intensity\":{:.3},\"range\":{:.3}}}",
+                light.id,
+                light.position[0],
+                light.position[1],
+                light.position[2],
+                light.color[0],
+                light.color[1],
+                light.color[2],
+                light.intensity,
+                light.range
+            ));
+        }
+        out.push_str("]}");
+        out
+    }
+
+    fn export_project_pak(
+        &self,
+        app_name: &str,
+        package_id: &str,
+        output_path: &str,
+        script_source: &str,
+    ) -> String {
+        let config = ExportConfig {
+            app_name: app_name.to_string(),
+            package_id: package_id.to_string(),
+            version_name: "0.1.0".to_string(),
+            target_abis: vec![
+                "arm64-v8a".to_string(),
+                "armeabi-v7a".to_string(),
+                "x86_64".to_string(),
+            ],
+        };
+        let scene_json = self.serialize_scene_json();
+        match export_project_bbpak(&config, &scene_json, script_source) {
+            Ok((bytes, report)) => match std::fs::write(output_path, &bytes) {
+                Ok(()) => format!(
+                    "OK: {} bytes ({} assets, 16KB aligned: {})",
+                    report.total_bytes, report.asset_count, report.page_aligned_16kb
+                ),
+                Err(io_err) => format!("Export write error: {}", io_err),
+            },
+            Err(err) => format!("Export error: {}", err),
+        }
+    }
+
+    fn dynamic_object_count(&self) -> i32 {
+        self.params.objects.iter().filter(|o| o.id != 0).count() as i32
+    }
+
+    fn active_light_count(&self) -> i32 {
+        self.params.lights.len() as i32
+    }
 }
 
 struct RenderThreadHost {
@@ -421,6 +584,7 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
     let mut renderer: Option<LiveBackend> = None;
     #[cfg(target_os = "android")]
     let mut active_window: *mut ndk_sys::ANativeWindow = std::ptr::null_mut();
+    let mut last_tick = Instant::now();
 
     loop {
         while let Ok(cmd) = rx.try_recv() {
@@ -513,6 +677,22 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                             active_window = std::ptr::null_mut();
                         }
                     }
+                }
+            }
+        }
+
+        let now = Instant::now();
+        let dt = (now - last_tick).as_secs_f32().clamp(0.0, 0.1);
+        last_tick = now;
+        if let Ok(mut scene) = scene_state().try_lock() {
+            if let Some(updated_params) = scene.step_playtest_if_active(dt) {
+                #[cfg(target_os = "android")]
+                if let Some(r) = renderer.as_mut() {
+                    r.set_params(updated_params);
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    let _ = updated_params;
                 }
             }
         }
@@ -880,6 +1060,77 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_runBbScript<'local
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestMode<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    playing: jboolean,
+    script_source: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| {
+            let src = script_source.try_to_string(env)?;
+            let result = if let Ok(mut scene) = scene_state().lock() {
+                let msg = scene.set_playtest_mode(playing, &src);
+                let snapshot = scene.params.clone();
+                drop(scene);
+                send_params_snapshot(snapshot);
+                msg
+            } else {
+                "Playtest lock error".to_string()
+            };
+            env.new_string(result)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_exportProjectPak<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    app_name: JString<'local>,
+    package_id: JString<'local>,
+    output_path: JString<'local>,
+    script_source: JString<'local>,
+) -> JString<'local> {
+    unowned_env
+        .with_env(|env| {
+            let name = app_name.try_to_string(env)?;
+            let pkg = package_id.try_to_string(env)?;
+            let path = output_path.try_to_string(env)?;
+            let src = script_source.try_to_string(env)?;
+            let result = if let Ok(scene) = scene_state().lock() {
+                scene.export_project_pak(&name, &pkg, &path, &src)
+            } else {
+                "Export lock error".to_string()
+            };
+            env.new_string(result)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getActiveLightCount<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jint {
+    if let Ok(scene) = scene_state().lock() {
+        return scene.active_light_count();
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getDynamicObjectCount<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jint {
+    if let Ok(scene) = scene_state().lock() {
+        return scene.dynamic_object_count();
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SharedEditorScene, active_backend_label, execute_bb_script};
@@ -960,8 +1211,57 @@ mod tests {
             8.0,
             true,
         );
-        assert_eq!(scene.params.lights.len(), 1);
+        assert_eq!(scene.active_light_count(), 1);
         scene.remove_node(10);
-        assert!(scene.params.lights.is_empty());
+        assert_eq!(scene.active_light_count(), 0);
+    }
+
+    #[test]
+    fn playtest_steps_scene_and_restores_transforms_on_stop() {
+        let mut scene = SharedEditorScene::default();
+        let script = "fn on_update(dt: f64) -> f64 {
+    return 90.0 * dt
+}
+";
+        let res = scene.set_playtest_mode(true, script);
+        assert_eq!(res, "OK: Playing");
+        assert!(scene.step_playtest_if_active(0.5).is_some());
+        let rot_during = scene
+            .params
+            .objects
+            .iter()
+            .find(|o| o.id == 3)
+            .expect("default cube")
+            .rotation_deg[1];
+        assert!(rot_during > 1.0);
+
+        let stopped = scene.set_playtest_mode(false, script);
+        assert_eq!(stopped, "OK: Stopped");
+        let rot_after = scene
+            .params
+            .objects
+            .iter()
+            .find(|o| o.id == 3)
+            .expect("default cube")
+            .rotation_deg[1];
+        assert!(rot_after.abs() < 1e-4);
+    }
+
+    #[test]
+    fn export_project_pak_writes_verified_16kb_archive() {
+        let scene = SharedEditorScene::default();
+        let tmp_path = std::env::temp_dir().join("bbe_android_test_export.bbpak");
+        let path_str = tmp_path.to_str().expect("utf8 path");
+        let script = "fn main() -> i32 {
+    bite score: i32 = 100
+    return score
+}
+";
+        let msg = scene.export_project_pak("TestGame", "com.bludosdev.testgame", path_str, script);
+        assert!(msg.starts_with("OK:"), "unexpected export msg: {}", msg);
+        assert!(msg.contains("16KB aligned: true"));
+        let meta = std::fs::metadata(&tmp_path).expect("exported file exists");
+        assert!(meta.len() >= 16384);
+        let _ = std::fs::remove_file(&tmp_path);
     }
 }

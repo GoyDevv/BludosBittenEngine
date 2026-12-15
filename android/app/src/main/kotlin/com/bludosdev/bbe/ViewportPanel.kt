@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
@@ -36,11 +38,44 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlin.math.hypot
+
+private val ExportIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "Export",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        path(
+            stroke = SolidColor(Color.White),
+            strokeLineWidth = 1.8f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round
+        ) {
+            moveTo(12f, 15f)
+            verticalLineTo(4f)
+            moveTo(8f, 8f)
+            lineTo(12f, 4f)
+            lineTo(16f, 8f)
+            moveTo(4f, 15f)
+            verticalLineTo(19f)
+            horizontalLineTo(20f)
+            verticalLineTo(15f)
+        }
+    }.build()
+}
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -234,7 +269,21 @@ fun ViewportPanel(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 FilledTonalButton(
-                    onClick = { state.isPlaying = !state.isPlaying },
+                    onClick = {
+                        val nextPlaying = !state.isPlaying
+                        val result = runCatching {
+                            BbeNativeBridge.setPlaytestMode(nextPlaying, state.scriptText)
+                        }.getOrElse { error ->
+                            "ERR: ${error.message ?: "Native bridge unavailable"}"
+                        }
+                        if (result.startsWith("OK:")) {
+                            state.isPlaying = nextPlaying
+                            state.playtestStatus = result
+                        } else {
+                            state.isPlaying = false
+                            state.playtestStatus = result
+                        }
+                    },
                     colors = if (state.isPlaying) {
                         ButtonDefaults.filledTonalButtonColors(
                             containerColor = MaterialTheme.colorScheme.errorContainer,
@@ -301,46 +350,127 @@ fun ViewportPanel(
                         )
                     }
                 }
+
+                FilledTonalButton(
+                    onClick = { state.showExportDialog = true },
+                    colors = ButtonDefaults.filledTonalButtonColors(
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                    ),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Icon(
+                        imageVector = ExportIcon,
+                        contentDescription = "Export",
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "Export",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
         }
 
-        if (activeGizmoAxis in 1..3) {
-            val axisLabel = when (activeGizmoAxis) {
-                1 -> "X"
-                2 -> "Y"
-                else -> "Z"
-            }
-            val axisColor = when (activeGizmoAxis) {
-                1 -> Color(0xFFEF5350)
-                2 -> Color(0xFF66BB6A)
-                else -> Color(0xFF42A5F5)
-            }
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
-                tonalElevation = 4.dp,
+        val hasPlaytestError = state.playtestStatus.isNotBlank() && !state.playtestStatus.startsWith("OK:")
+        if (state.isPlaying || hasPlaytestError || activeGizmoAxis in 1..3) {
+            Column(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 58.dp)
+                    .padding(top = 58.dp, start = 12.dp, end = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
+                if (state.isPlaying) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.92f),
+                        tonalElevation = 4.dp
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF66BB6A))
+                            )
+                            Text(
+                                text = "PLAYING",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer
+                            )
+                        }
+                    }
+                }
+
+                if (hasPlaytestError) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.94f),
+                        tonalElevation = 4.dp,
                         modifier = Modifier
-                            .size(8.dp)
-                            .clip(CircleShape)
-                            .background(axisColor)
-                    )
-                    Text(
-                        text = axisLabel,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        color = axisColor
-                    )
+                            .widthIn(max = 360.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { state.playtestStatus = "" }
+                    ) {
+                        Text(
+                            text = state.playtestStatus,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+
+                if (activeGizmoAxis in 1..3) {
+                    val axisLabel = when (activeGizmoAxis) {
+                        1 -> "X"
+                        2 -> "Y"
+                        else -> "Z"
+                    }
+                    val axisColor = when (activeGizmoAxis) {
+                        1 -> Color(0xFFEF5350)
+                        2 -> Color(0xFF66BB6A)
+                        else -> Color(0xFF42A5F5)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
+                        tonalElevation = 4.dp
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(axisColor)
+                            )
+                            Text(
+                                text = axisLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                color = axisColor
+                            )
+                        }
+                    }
                 }
             }
         }
