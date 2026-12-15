@@ -2,11 +2,16 @@
 
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{LineIndex, Value, Vm, compile_source};
+use bbe_core::Vec3;
+use bbe_engine::gizmo::{
+    CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
+    pick_gizmo_axis, pick_scene_node,
+};
 use bbe_engine::scene::SkyMode;
-use bbe_renderer::LiveSceneParams;
+use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams, PrimitiveShape};
 use jni::EnvUnowned;
-use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jfloat, jint};
+use jni::objects::{JClass, JObject, JString, JFloatArray};
+use jni::sys::{jboolean, jfloat, jint, jlong};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
@@ -23,28 +28,13 @@ enum RenderCmd {
         window: usize,
         width: u32,
         height: u32,
+        params: Box<LiveSceneParams>,
     },
     Resize {
         width: u32,
         height: u32,
     },
-    UpdateEnvironment {
-        sky_mode: SkyMode,
-        time_of_day_hours: f32,
-        turbidity: f32,
-        gi_intensity: f32,
-        exposure: f32,
-    },
-    UpdateSunLight {
-        enabled: bool,
-        intensity: f32,
-        cast_shadows: bool,
-    },
-    OrbitCamera {
-        delta_yaw: f32,
-        delta_pitch: f32,
-        delta_zoom: f32,
-    },
+    SyncParams(Box<LiveSceneParams>),
     Destroy,
 }
 
@@ -87,12 +77,249 @@ impl LiveBackend {
     }
 }
 
+struct ActiveDrag {
+    node_id: u64,
+    axis: GizmoAxis,
+    mode: GizmoMode,
+    prev_ray: CameraRay,
+}
+
+struct SharedEditorScene {
+    params: LiveSceneParams,
+    aspect: f32,
+    drag: Option<ActiveDrag>,
+}
+
+impl Default for SharedEditorScene {
+    fn default() -> Self {
+        Self {
+            params: LiveSceneParams::default(),
+            aspect: 16.0 / 9.0,
+            drag: None,
+        }
+    }
+}
+
+impl SharedEditorScene {
+    fn gizmo_scale_for(&self, origin: [f32; 3]) -> f32 {
+        let cam_pos = self.params.camera_position();
+        ((cam_pos - Vec3::from_array(origin)).length() * 0.16).clamp(0.4, 3.0)
+    }
+
+    fn cast_ray(&self, norm_x: f32, norm_y: f32) -> CameraRay {
+        let inv_vp = self.params.inv_view_proj_matrix(self.aspect);
+        camera_ray_from_norm(norm_x, norm_y, inv_vp)
+    }
+
+    fn pick_node(&self, norm_x: f32, norm_y: f32) -> Option<u64> {
+        let ray = self.cast_ray(norm_x, norm_y);
+        let mut pickables = Vec::with_capacity(self.params.objects.len() + self.params.lights.len());
+        for obj in &self.params.objects {
+            if obj.id == 0 {
+                continue;
+            }
+            pickables.push(PickableNode {
+                id: obj.id,
+                position: obj.position,
+                half_extents: [
+                    (obj.scale[0].abs() * 0.5).max(0.25),
+                    (obj.scale[1].abs() * 0.5).max(0.25),
+                    (obj.scale[2].abs() * 0.5).max(0.25),
+                ],
+            });
+        }
+        for light in &self.params.lights {
+            pickables.push(PickableNode {
+                id: light.id,
+                position: light.position,
+                half_extents: [0.35, 0.35, 0.35],
+            });
+        }
+        pick_scene_node(ray, &pickables)
+    }
+
+    fn start_drag(&mut self, norm_x: f32, norm_y: f32) -> i32 {
+        self.drag = None;
+        let Some(node_id) = self.params.selected_node_id else {
+            return 0;
+        };
+        let Some(origin) = self.params.selected_origin() else {
+            return 0;
+        };
+        let ray = self.cast_ray(norm_x, norm_y);
+        let mode = GizmoMode::from_u32(self.params.gizmo_mode);
+        let scale = self.gizmo_scale_for(origin);
+        let axis = pick_gizmo_axis(ray, origin, scale, mode);
+        if axis == GizmoAxis::None {
+            self.params.active_gizmo_axis = 0;
+            return 0;
+        }
+        self.params.active_gizmo_axis = axis as u32;
+        self.drag = Some(ActiveDrag {
+            node_id,
+            axis,
+            mode,
+            prev_ray: ray,
+        });
+        axis as i32
+    }
+
+    fn move_drag(&mut self, norm_x: f32, norm_y: f32) -> Option<[f32; 9]> {
+        let drag = self.drag.as_ref()?;
+        let node_id = drag.node_id;
+        let axis = drag.axis;
+        let mode = drag.mode;
+        let prev_ray = drag.prev_ray;
+        let curr_ray = self.cast_ray(norm_x, norm_y);
+
+        if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
+            let (new_pos, new_rot, new_scale) = drag_gizmo(
+                axis,
+                mode,
+                prev_ray,
+                curr_ray,
+                obj.position,
+                obj.position,
+                obj.rotation_deg,
+                obj.scale,
+            );
+            obj.position = new_pos;
+            obj.rotation_deg = new_rot;
+            obj.scale = new_scale;
+            if let Some(d) = self.drag.as_mut() {
+                d.prev_ray = curr_ray;
+            }
+            return Some([
+                new_pos[0],
+                new_pos[1],
+                new_pos[2],
+                new_rot[0],
+                new_rot[1],
+                new_rot[2],
+                new_scale[0],
+                new_scale[1],
+                new_scale[2],
+            ]);
+        }
+
+        if let Some(light) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
+            let (new_pos, _, _) = drag_gizmo(
+                axis,
+                GizmoMode::Translate,
+                prev_ray,
+                curr_ray,
+                light.position,
+                light.position,
+                [0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0],
+            );
+            light.position = new_pos;
+            if let Some(d) = self.drag.as_mut() {
+                d.prev_ray = curr_ray;
+            }
+            return Some([
+                new_pos[0],
+                new_pos[1],
+                new_pos[2],
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                1.0,
+                1.0,
+            ]);
+        }
+
+        None
+    }
+
+    fn end_drag(&mut self) {
+        self.drag = None;
+        self.params.active_gizmo_axis = 0;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_node(
+        &mut self,
+        node_id: u64,
+        kind: i32,
+        pos: [f32; 3],
+        rot: [f32; 3],
+        scale: [f32; 3],
+        color: [f32; 3],
+        metallic: f32,
+        roughness: f32,
+        intensity: f32,
+        range: f32,
+        enabled: bool,
+    ) {
+        match kind {
+            0 | 1 | 2 => {
+                if !enabled {
+                    self.params.objects.retain(|o| o.id != node_id);
+                    return;
+                }
+                let shape = PrimitiveShape::from_u32(kind as u32);
+                let obj = LiveSceneObject {
+                    id: node_id,
+                    shape,
+                    position: pos,
+                    rotation_deg: rot,
+                    scale: [scale[0].max(0.05), scale[1].max(0.05), scale[2].max(0.05)],
+                    base_color: color,
+                    metallic: metallic.clamp(0.0, 1.0),
+                    roughness: roughness.clamp(0.04, 1.0),
+                };
+                if let Some(existing) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
+                    *existing = obj;
+                } else {
+                    self.params.objects.push(obj);
+                }
+            }
+            3 | 4 => {
+                if !enabled {
+                    self.params.lights.retain(|l| l.id != node_id);
+                    return;
+                }
+                let light = LiveLight {
+                    id: node_id,
+                    position: pos,
+                    color,
+                    intensity: intensity.max(0.0),
+                    range: range.max(0.5),
+                };
+                if let Some(existing) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
+                    *existing = light;
+                } else {
+                    self.params.lights.push(light);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn remove_node(&mut self, node_id: u64) {
+        if node_id != 0 {
+            self.params.objects.retain(|o| o.id != node_id);
+            self.params.lights.retain(|l| l.id != node_id);
+        }
+        if self.params.selected_node_id == Some(node_id) {
+            self.params.selected_node_id = None;
+        }
+    }
+}
+
 struct RenderThreadHost {
     tx: Sender<RenderCmd>,
     _handle: JoinHandle<()>,
 }
 
 static HOST: OnceLock<Mutex<RenderThreadHost>> = OnceLock::new();
+static SCENE: OnceLock<Mutex<SharedEditorScene>> = OnceLock::new();
+
+fn scene_state() -> &'static Mutex<SharedEditorScene> {
+    SCENE.get_or_init(|| Mutex::new(SharedEditorScene::default()))
+}
 
 fn ensure_host() -> &'static Mutex<RenderThreadHost> {
     HOST.get_or_init(|| {
@@ -106,6 +333,12 @@ fn ensure_host() -> &'static Mutex<RenderThreadHost> {
             _handle: handle,
         })
     })
+}
+
+fn send_params_snapshot(params: LiveSceneParams) {
+    if let Ok(host) = ensure_host().lock() {
+        let _ = host.tx.send(RenderCmd::SyncParams(Box::new(params)));
+    }
 }
 
 pub fn active_backend_label() -> &'static str {
@@ -184,7 +417,6 @@ pub fn execute_bb_script(source: &str) -> String {
 }
 
 fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
-    let mut scene_params = LiveSceneParams::default();
     #[cfg(target_os = "android")]
     let mut renderer: Option<LiveBackend> = None;
     #[cfg(target_os = "android")]
@@ -197,6 +429,7 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                     window,
                     width,
                     height,
+                    params,
                 } => {
                     #[cfg(target_os = "android")]
                     {
@@ -213,7 +446,7 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                                     win_ptr,
                                     width,
                                     height,
-                                    scene_params,
+                                    *params,
                                 )
                             };
                             match vk_res {
@@ -247,7 +480,7 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                     }
                     #[cfg(not(target_os = "android"))]
                     {
-                        let _ = (window, width, height);
+                        let _ = (window, width, height, params);
                     }
                 }
                 RenderCmd::Resize { width, height } => {
@@ -260,45 +493,14 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                         let _ = (width, height);
                     }
                 }
-                RenderCmd::UpdateEnvironment {
-                    sky_mode,
-                    time_of_day_hours,
-                    turbidity,
-                    gi_intensity,
-                    exposure,
-                } => {
-                    scene_params.sky_mode = sky_mode_to_u32(sky_mode);
-                    scene_params.time_of_day_hours = time_of_day_hours.rem_euclid(24.0);
-                    scene_params.turbidity = turbidity.clamp(1.0, 10.0);
-                    scene_params.gi_intensity = gi_intensity.clamp(0.0, 4.0);
-                    scene_params.exposure = exposure.clamp(0.05, 4.0);
+                RenderCmd::SyncParams(params) => {
                     #[cfg(target_os = "android")]
                     if let Some(r) = renderer.as_mut() {
-                        r.set_params(scene_params);
+                        r.set_params(*params);
                     }
-                }
-                RenderCmd::UpdateSunLight {
-                    enabled,
-                    intensity,
-                    cast_shadows,
-                } => {
-                    scene_params.sun_enabled = enabled;
-                    scene_params.sun_intensity = intensity.clamp(0.0, 4.0);
-                    scene_params.cast_shadows = cast_shadows;
-                    #[cfg(target_os = "android")]
-                    if let Some(r) = renderer.as_mut() {
-                        r.set_params(scene_params);
-                    }
-                }
-                RenderCmd::OrbitCamera {
-                    delta_yaw,
-                    delta_pitch,
-                    delta_zoom,
-                } => {
-                    scene_params.orbit(delta_yaw, delta_pitch, delta_zoom);
-                    #[cfg(target_os = "android")]
-                    if let Some(r) = renderer.as_mut() {
-                        r.set_params(scene_params);
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = params;
                     }
                 }
                 RenderCmd::Destroy => {
@@ -367,11 +569,21 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceCreated<'
         0usize
     };
 
+    let w = width.max(1) as u32;
+    let h = height.max(1) as u32;
+    let params = if let Ok(mut scene) = scene_state().lock() {
+        scene.aspect = w as f32 / h as f32;
+        scene.params.clone()
+    } else {
+        LiveSceneParams::default()
+    };
+
     if let Ok(host) = ensure_host().lock() {
         let _ = host.tx.send(RenderCmd::Create {
             window: window_addr,
-            width: width.max(1) as u32,
-            height: height.max(1) as u32,
+            width: w,
+            height: h,
+            params: Box::new(params),
         });
     }
 }
@@ -383,11 +595,13 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceChanged<'
     width: jint,
     height: jint,
 ) {
+    let w = width.max(1) as u32;
+    let h = height.max(1) as u32;
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.aspect = w as f32 / h as f32;
+    }
     if let Ok(host) = ensure_host().lock() {
-        let _ = host.tx.send(RenderCmd::Resize {
-            width: width.max(1) as u32,
-            height: height.max(1) as u32,
-        });
+        let _ = host.tx.send(RenderCmd::Resize { width: w, height: h });
     }
 }
 
@@ -411,14 +625,15 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
     gi_intensity: jfloat,
     exposure: jfloat,
 ) {
-    if let Ok(host) = ensure_host().lock() {
-        let _ = host.tx.send(RenderCmd::UpdateEnvironment {
-            sky_mode: sky_mode_from_jint(sky_mode),
-            time_of_day_hours,
-            turbidity,
-            gi_intensity,
-            exposure,
-        });
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.sky_mode = sky_mode_to_u32(sky_mode_from_jint(sky_mode));
+        scene.params.time_of_day_hours = time_of_day_hours.rem_euclid(24.0);
+        scene.params.turbidity = turbidity.clamp(1.0, 10.0);
+        scene.params.gi_intensity = gi_intensity.clamp(0.0, 4.0);
+        scene.params.exposure = exposure.clamp(0.05, 4.0);
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
     }
 }
 
@@ -430,12 +645,13 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateSunLight<'lo
     intensity: jfloat,
     cast_shadows: jboolean,
 ) {
-    if let Ok(host) = ensure_host().lock() {
-        let _ = host.tx.send(RenderCmd::UpdateSunLight {
-            enabled,
-            intensity,
-            cast_shadows,
-        });
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.sun_enabled = enabled;
+        scene.params.sun_intensity = intensity.clamp(0.0, 4.0);
+        scene.params.cast_shadows = cast_shadows;
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
     }
 }
 
@@ -447,12 +663,205 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_orbitCamera<'local
     delta_pitch: jfloat,
     delta_zoom: jfloat,
 ) {
-    if let Ok(host) = ensure_host().lock() {
-        let _ = host.tx.send(RenderCmd::OrbitCamera {
-            delta_yaw,
-            delta_pitch,
-            delta_zoom,
-        });
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.orbit(delta_yaw, delta_pitch, delta_zoom);
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_panCamera<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    delta_right: jfloat,
+    delta_up: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.pan_camera(delta_right, delta_up);
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setGizmoMode<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    mode: jint,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.gizmo_mode = (mode.clamp(0, 2)) as u32;
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setSelectedNode<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.selected_node_id = if node_id >= 0 {
+            Some(node_id as u64)
+        } else {
+            None
+        };
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportTap<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    norm_x: jfloat,
+    norm_y: jfloat,
+) -> jlong {
+    if let Ok(mut scene) = scene_state().lock() {
+        if let Some(hit_id) = scene.pick_node(norm_x, norm_y) {
+            scene.params.selected_node_id = Some(hit_id);
+            let snapshot = scene.params.clone();
+            drop(scene);
+            send_params_snapshot(snapshot);
+            return hit_id as jlong;
+        }
+    }
+    -1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragStart<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    norm_x: jfloat,
+    norm_y: jfloat,
+) -> jint {
+    if let Ok(mut scene) = scene_state().lock() {
+        let axis = scene.start_drag(norm_x, norm_y);
+        if axis != 0 {
+            let snapshot = scene.params.clone();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+        return axis;
+    }
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragMove<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    norm_x: jfloat,
+    norm_y: jfloat,
+) -> JFloatArray<'local> {
+    let updated = if let Ok(mut scene) = scene_state().lock() {
+        let res = scene.move_drag(norm_x, norm_y);
+        if res.is_some() {
+            let snapshot = scene.params.clone();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+        res
+    } else {
+        None
+    };
+
+    unowned_env
+        .with_env(|env| match updated {
+            Some(vals) => {
+                let arr = env.new_float_array(9)?;
+                arr.set_region(env, 0, &vals)?;
+                Ok(arr)
+            }
+            None => env.new_float_array(0),
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragEnd<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.end_drag();
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertSceneNode<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    kind: jint,
+    px: jfloat,
+    py: jfloat,
+    pz: jfloat,
+    rx: jfloat,
+    ry: jfloat,
+    rz: jfloat,
+    sx: jfloat,
+    sy: jfloat,
+    sz: jfloat,
+    r: jfloat,
+    g: jfloat,
+    b: jfloat,
+    metallic: jfloat,
+    roughness: jfloat,
+    intensity: jfloat,
+    range: jfloat,
+    enabled: jboolean,
+) {
+    if node_id < 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_node(
+            node_id as u64,
+            kind,
+            [px, py, pz],
+            [rx, ry, rz],
+            [sx, sy, sz],
+            [r, g, b],
+            metallic,
+            roughness,
+            intensity,
+            range,
+            enabled,
+        );
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_removeSceneNode<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+) {
+    if node_id < 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.remove_node(node_id as u64);
+        let snapshot = scene.params.clone();
+        drop(scene);
+        send_params_snapshot(snapshot);
     }
 }
 
@@ -473,21 +882,25 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_runBbScript<'local
 
 #[cfg(test)]
 mod tests {
-    use super::{active_backend_label, execute_bb_script};
+    use super::{SharedEditorScene, active_backend_label, execute_bb_script};
 
     #[test]
     fn execute_bb_script_runs_main_and_reports_errors() {
-        let ok = execute_bb_script("fn main() -> i32 {
+        let ok = execute_bb_script(
+            "fn main() -> i32 {
     bite x: i32 = 40
     return x + 2
 }
-");
+",
+        );
         assert_eq!(ok, "OK: 42");
 
-        let err = execute_bb_script("fn main() -> i32 {
+        let err = execute_bb_script(
+            "fn main() -> i32 {
     return true
 }
-");
+",
+        );
         assert!(!err.starts_with("OK:"));
         assert!(err.contains("2:"));
     }
@@ -496,5 +909,59 @@ mod tests {
     fn active_backend_label_is_valid() {
         let label = active_backend_label();
         assert!(matches!(label, "None" | "Vulkan 1.1+" | "GLES 3.0"));
+    }
+
+    #[test]
+    fn shared_scene_tap_pick_and_gizmo_drag_update_node() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(
+            3,
+            0,
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.8, 0.2, 0.2],
+            0.2,
+            0.4,
+            0.0,
+            0.0,
+            true,
+        );
+        let picked = scene.pick_node(0.5, 0.5);
+        assert_eq!(picked, Some(3));
+
+        scene.params.selected_node_id = picked;
+        let vp = bbe_core::Mat4::from_cols_array_2d(&scene.params.view_proj_matrix(scene.aspect));
+        let clip = vp * bbe_core::Vec4::new(0.7, 0.5, 0.0, 1.0);
+        let nx = (clip.x / clip.w) * 0.5 + 0.5;
+        let ny = (1.0 - (clip.y / clip.w)) * 0.5;
+        let axis = scene.start_drag(nx, ny);
+        assert_eq!(axis, 1);
+        let moved = scene.move_drag(nx + 0.08, ny);
+        let vals = moved.expect("gizmo drag should return updated TRS");
+        assert!(vals[0] > 0.1);
+        scene.end_drag();
+        assert_eq!(scene.params.active_gizmo_axis, 0);
+    }
+
+    #[test]
+    fn shared_scene_upsert_and_remove_lights() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(
+            10,
+            3,
+            [2.0, 1.5, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 0.8, 0.5],
+            0.0,
+            0.0,
+            4.5,
+            8.0,
+            true,
+        );
+        assert_eq!(scene.params.lights.len(), 1);
+        scene.remove_node(10);
+        assert!(scene.params.lights.is_empty());
     }
 }

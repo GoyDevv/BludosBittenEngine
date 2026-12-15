@@ -104,6 +104,12 @@ data class SunLightProps(
 )
 
 data class PointLightProps(
+    val posX: Float = 0.0f,
+    val posY: Float = 2.5f,
+    val posZ: Float = 0.0f,
+    val colorR: Float = 1.0f,
+    val colorG: Float = 0.92f,
+    val colorB: Float = 0.80f,
     val enabled: Boolean = true,
     val castShadows: Boolean = false,
     val intensity: Float = 2.5f,
@@ -111,6 +117,15 @@ data class PointLightProps(
 )
 
 data class SpotLightProps(
+    val posX: Float = 0.0f,
+    val posY: Float = 3.5f,
+    val posZ: Float = 2.0f,
+    val rotX: Float = -35.0f,
+    val rotY: Float = 0.0f,
+    val rotZ: Float = 0.0f,
+    val colorR: Float = 1.0f,
+    val colorG: Float = 0.96f,
+    val colorB: Float = 0.88f,
     val enabled: Boolean = true,
     val castShadows: Boolean = true,
     val intensity: Float = 4.0f,
@@ -122,6 +137,15 @@ data class MeshProps(
     val posX: Float = 0.0f,
     val posY: Float = 0.0f,
     val posZ: Float = 0.0f,
+    val rotX: Float = 0.0f,
+    val rotY: Float = 0.0f,
+    val rotZ: Float = 0.0f,
+    val scaleX: Float = 1.0f,
+    val scaleY: Float = 1.0f,
+    val scaleZ: Float = 1.0f,
+    val colorR: Float = 0.78f,
+    val colorG: Float = 0.78f,
+    val colorB: Float = 0.82f,
     val metallic: Float = 0.15f,
     val roughness: Float = 0.45f
 )
@@ -252,6 +276,7 @@ class EditorStateHolder {
     var backendLabel by mutableStateOf("Vulkan")
     var showLeftPanel by mutableStateOf(true)
     var showRightPanel by mutableStateOf(true)
+    var surfaceGeneration by mutableIntStateOf(0)
 
     val selectedNode: SceneNode?
         get() = nodes.firstOrNull { it.id == selectedNodeId }
@@ -405,6 +430,69 @@ class EditorStateHolder {
             val current = nodes[index]
             val props = current.camera ?: return
             nodes[index] = current.copy(camera = transform(props))
+        }
+    }
+
+    fun updateSelectedNodeTransform(
+        px: Float,
+        py: Float,
+        pz: Float,
+        rx: Float,
+        ry: Float,
+        rz: Float,
+        sx: Float,
+        sy: Float,
+        sz: Float
+    ) {
+        val index = nodes.indexOfFirst { it.id == selectedNodeId }
+        if (index < 0) return
+        val current = nodes[index]
+        when {
+            current.mesh != null -> {
+                nodes[index] = current.copy(
+                    mesh = current.mesh.copy(
+                        posX = px,
+                        posY = py,
+                        posZ = pz,
+                        rotX = rx,
+                        rotY = ry,
+                        rotZ = rz,
+                        scaleX = sx,
+                        scaleY = sy,
+                        scaleZ = sz
+                    )
+                )
+            }
+            current.pointLight != null -> {
+                nodes[index] = current.copy(
+                    pointLight = current.pointLight.copy(
+                        posX = px,
+                        posY = py,
+                        posZ = pz
+                    )
+                )
+            }
+            current.spotLight != null -> {
+                nodes[index] = current.copy(
+                    spotLight = current.spotLight.copy(
+                        posX = px,
+                        posY = py,
+                        posZ = pz,
+                        rotX = rx,
+                        rotY = ry,
+                        rotZ = rz
+                    )
+                )
+            }
+            current.camera != null -> {
+                nodes[index] = current.copy(
+                    camera = current.camera.copy(
+                        posX = px,
+                        posY = py,
+                        posZ = pz
+                    )
+                )
+            }
         }
     }
 

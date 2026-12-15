@@ -1,5 +1,11 @@
 use crate::gi::{DfgLut, ShL2};
-use crate::mesh::{AttributeVertex, PositionVertex, SplitMesh};
+use crate::gizmo_mesh::{
+    GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo, build_scale_gizmo,
+    build_translate_gizmo,
+};
+use crate::mesh::{
+    AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape, SplitMesh,
+};
 use crate::pbr_shader::{PBR_WGSL, SHADOW_WGSL};
 use crate::quirks::{DeviceQuirks, DeviceTier};
 use crate::skybox::{
@@ -16,8 +22,10 @@ use std::ffi::CStr;
 const SHADOW_SIZE: u32 = 1024;
 const SKY_SH_SAMPLES: u32 = 256;
 const FRAMES_IN_FLIGHT: usize = 2;
+const GIZMO_MAX_VERTICES: usize = 4096;
+const GIZMO_MAX_INDICES: usize = 16384;
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiveSceneParams {
     pub time_of_day_hours: f32,
     pub turbidity: f32,
@@ -30,6 +38,12 @@ pub struct LiveSceneParams {
     pub camera_yaw: f32,
     pub camera_pitch: f32,
     pub camera_dist: f32,
+    pub camera_target: [f32; 3],
+    pub gizmo_mode: u32,
+    pub active_gizmo_axis: u32,
+    pub selected_node_id: Option<u64>,
+    pub objects: Vec<LiveSceneObject>,
+    pub lights: Vec<LiveLight>,
 }
 
 impl Default for LiveSceneParams {
@@ -46,6 +60,33 @@ impl Default for LiveSceneParams {
             camera_yaw: 0.0,
             camera_pitch: 0.14,
             camera_dist: 8.8,
+            camera_target: [0.0, 0.75, 0.0],
+            gizmo_mode: 0,
+            active_gizmo_axis: 0,
+            selected_node_id: None,
+            objects: vec![
+                LiveSceneObject {
+                    id: 0,
+                    shape: PrimitiveShape::Plane,
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [28.0, 1.0, 28.0],
+                    base_color: [0.34, 0.36, 0.39],
+                    metallic: 0.0,
+                    roughness: 0.78,
+                },
+                LiveSceneObject {
+                    id: 3,
+                    shape: PrimitiveShape::Cube,
+                    position: [0.0, 0.5, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    base_color: [0.75, 0.78, 0.82],
+                    metallic: 0.0,
+                    roughness: 0.45,
+                },
+            ],
+            lights: Vec::new(),
         }
     }
 }
@@ -99,7 +140,7 @@ impl LiveSceneParams {
     }
 
     pub fn camera_target(&self) -> Vec3 {
-        Vec3::new(0.0, 1.25, -0.4)
+        Vec3::from_array(self.camera_target)
     }
 
     pub fn camera_position(&self) -> Vec3 {
@@ -146,6 +187,40 @@ impl LiveSceneParams {
         self.camera_pitch = (self.camera_pitch + delta_pitch).clamp(-0.08, 1.40);
         self.camera_dist = (self.camera_dist + delta_zoom).clamp(2.5, 28.0);
     }
+
+    pub fn pan_camera(&mut self, delta_right: f32, delta_up: f32) {
+        let pos = self.camera_position();
+        let target = self.camera_target();
+        let forward = (target - pos).normalize_or_zero();
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        let next = target + right * delta_right + up * delta_up;
+        self.camera_target = next.to_array();
+    }
+
+    pub fn view_proj_matrix(&self, aspect: f32) -> [[f32; 4]; 4] {
+        let camera_pos = self.camera_position();
+        let target = self.camera_target();
+        let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
+        let proj = Mat4::perspective_rh(42.0_f32.to_radians(), aspect.max(1e-4), 0.1, 80.0);
+        (proj * view).to_cols_array_2d()
+    }
+
+    pub fn inv_view_proj_matrix(&self, aspect: f32) -> [[f32; 4]; 4] {
+        let vp = Mat4::from_cols_array_2d(&self.view_proj_matrix(aspect));
+        vp.inverse().to_cols_array_2d()
+    }
+
+    pub fn selected_origin(&self) -> Option<[f32; 3]> {
+        let id = self.selected_node_id?;
+        if let Some(obj) = self.objects.iter().find(|o| o.id == id) {
+            return Some(obj.position);
+        }
+        if let Some(light) = self.lights.iter().find(|l| l.id == id) {
+            return Some(light.position);
+        }
+        None
+    }
 }
 
 #[repr(C)]
@@ -158,6 +233,9 @@ struct SceneUniform {
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
     sh_irradiance: [[f32; 4]; 9],
+    point_lights_pos_range: [[f32; 4]; 4],
+    point_lights_color_int: [[f32; 4]; 4],
+    point_light_count: [u32; 4],
 }
 
 struct BufferAlloc {
@@ -193,20 +271,27 @@ pub struct VulkanLiveRenderer {
     main_rp: vk::RenderPass,
     pbr_ds_layout: vk::DescriptorSetLayout,
     sky_ds_layout: vk::DescriptorSetLayout,
+    gizmo_ds_layout: vk::DescriptorSetLayout,
     ds_pool: vk::DescriptorPool,
     pbr_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     sky_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    gizmo_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     pbr_pipeline_layout: vk::PipelineLayout,
     sky_pipeline_layout: vk::PipelineLayout,
+    gizmo_pipeline_layout: vk::PipelineLayout,
     shadow_pipeline: vk::Pipeline,
     sky_pipeline: vk::Pipeline,
     pbr_pipeline: vk::Pipeline,
+    gizmo_pipeline: vk::Pipeline,
     pos_buf: BufferAlloc,
     attr_buf: BufferAlloc,
     idx_buf: BufferAlloc,
     index_count: u32,
     scene_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     atmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
+    gizmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
+    gizmo_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    gizmo_ibs: [BufferAlloc; FRAMES_IN_FLIGHT],
     dfg_img: ImageAlloc,
     sky_lut_img: ImageAlloc,
     sky_lut_staging: BufferAlloc,
@@ -221,8 +306,10 @@ pub struct VulkanLiveRenderer {
     frame_index: usize,
     params: LiveSceneParams,
     baked_sky_params: LiveSceneParams,
+    baked_objects: Vec<LiveSceneObject>,
     cached_sky_sh: ShL2,
     sky_lut_dirty: bool,
+    mesh_dirty: bool,
     pub quirks: DeviceQuirks,
 }
 
@@ -284,6 +371,7 @@ impl VulkanLiveRenderer {
         let shadow_spv = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
         let pbr_spv = compile_wgsl(PBR_WGSL, "vs_pbr", "fs_pbr")?;
+        let gizmo_spv = compile_wgsl(GIZMO_WGSL, "vs_gizmo", "fs_gizmo")?;
 
         let physical_devices = unsafe { instance.enumerate_physical_devices() }
             .map_err(RenderError::Vulkan)?;
@@ -409,7 +497,7 @@ impl VulkanLiveRenderer {
             SHADOW_SIZE,
         )?;
 
-        let mesh = SplitMesh::build_pbr_showcase();
+        let mesh = build_scene_mesh(&initial_params.objects);
         let index_count = mesh.indices.len() as u32;
         let pos_buf = create_buffer_with_data(
             &instance,
@@ -468,6 +556,65 @@ impl VulkanLiveRenderer {
                 &device,
                 std::slice::from_ref(&init_atmo),
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+        ];
+        let init_gizmo = GizmoUniform {
+            view_proj: init_scene.view_proj,
+        };
+        let gizmo_ubos = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                std::slice::from_ref(&init_gizmo),
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                std::slice::from_ref(&init_gizmo),
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+        ];
+        let gizmo_vb_size = (GIZMO_MAX_VERTICES * std::mem::size_of::<GizmoVertex>()) as u64;
+        let gizmo_ib_size = (GIZMO_MAX_INDICES * std::mem::size_of::<u32>()) as u64;
+        let host_props =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let gizmo_vbs = [
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                gizmo_vb_size,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                host_props,
+            )?,
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                gizmo_vb_size,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                host_props,
+            )?,
+        ];
+        let gizmo_ibs = [
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                gizmo_ib_size,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+                host_props,
+            )?,
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                gizmo_ib_size,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+                host_props,
             )?,
         ];
 
@@ -570,10 +717,24 @@ impl VulkanLiveRenderer {
                 .map_err(RenderError::Vulkan)?
         };
 
+        let gizmo_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX)];
+        let gizmo_ds_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&gizmo_bindings),
+                    None,
+                )
+                .map_err(RenderError::Vulkan)?
+        };
+
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 2) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 3) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -588,14 +749,21 @@ impl VulkanLiveRenderer {
             device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets((FRAMES_IN_FLIGHT * 2) as u32)
+                        .max_sets((FRAMES_IN_FLIGHT * 3) as u32)
                         .pool_sizes(&pool_sizes),
                     None,
                 )
                 .map_err(RenderError::Vulkan)?
         };
 
-        let alloc_layouts = [pbr_ds_layout, pbr_ds_layout, sky_ds_layout, sky_ds_layout];
+        let alloc_layouts = [
+            pbr_ds_layout,
+            pbr_ds_layout,
+            sky_ds_layout,
+            sky_ds_layout,
+            gizmo_ds_layout,
+            gizmo_ds_layout,
+        ];
         let sets = unsafe {
             device
                 .allocate_descriptor_sets(
@@ -607,6 +775,7 @@ impl VulkanLiveRenderer {
         };
         let pbr_sets = [sets[0], sets[1]];
         let sky_sets = [sets[2], sets[3]];
+        let gizmo_sets = [sets[4], sets[5]];
 
         for i in 0..FRAMES_IN_FLIGHT {
             let scene_info = [vk::DescriptorBufferInfo::default()
@@ -629,6 +798,10 @@ impl VulkanLiveRenderer {
                 .image_view(sky_lut_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sky_smp_info = [vk::DescriptorImageInfo::default().sampler(sky_lut_sampler)];
+            let gizmo_info = [vk::DescriptorBufferInfo::default()
+                .buffer(gizmo_ubos[i].buffer)
+                .offset(0)
+                .range(std::mem::size_of::<GizmoUniform>() as u64)];
 
             let writes = [
                 vk::WriteDescriptorSet::default()
@@ -671,6 +844,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(2)
                     .descriptor_type(vk::DescriptorType::SAMPLER)
                     .image_info(&sky_smp_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(gizmo_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&gizmo_info),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
@@ -693,20 +871,33 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
+        let gizmo_layouts = [gizmo_ds_layout];
+        let gizmo_pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&gizmo_layouts),
+                    None,
+                )
+                .map_err(RenderError::Vulkan)?
+        };
 
         let shadow_mod = create_shader_module(&device, &shadow_spv.spirv)?;
         let sky_mod = create_shader_module(&device, &sky_spv.spirv)?;
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
+        let gizmo_mod = create_shader_module(&device, &gizmo_spv.spirv)?;
 
         let shadow_pipeline =
             create_shadow_pipeline(&device, shadow_rp, pbr_pipeline_layout, shadow_mod)?;
         let sky_pipeline = create_sky_pipeline(&device, main_rp, sky_pipeline_layout, sky_mod)?;
         let pbr_pipeline = create_pbr_pipeline(&device, main_rp, pbr_pipeline_layout, pbr_mod)?;
+        let gizmo_pipeline =
+            create_gizmo_pipeline(&device, main_rp, gizmo_pipeline_layout, gizmo_mod)?;
 
         unsafe {
             device.destroy_shader_module(shadow_mod, None);
             device.destroy_shader_module(sky_mod, None);
             device.destroy_shader_module(pbr_mod, None);
+            device.destroy_shader_module(gizmo_mod, None);
         }
 
         let sem_ci = vk::SemaphoreCreateInfo::default();
@@ -742,20 +933,27 @@ impl VulkanLiveRenderer {
             main_rp,
             pbr_ds_layout,
             sky_ds_layout,
+            gizmo_ds_layout,
             ds_pool,
             pbr_sets,
             sky_sets,
+            gizmo_sets,
             pbr_pipeline_layout,
             sky_pipeline_layout,
+            gizmo_pipeline_layout,
             shadow_pipeline,
             sky_pipeline,
             pbr_pipeline,
+            gizmo_pipeline,
             pos_buf,
             attr_buf,
             idx_buf,
             index_count,
             scene_ubos,
             atmo_ubos,
+            gizmo_ubos,
+            gizmo_vbs,
+            gizmo_ibs,
             dfg_img,
             sky_lut_img,
             sky_lut_staging,
@@ -768,23 +966,28 @@ impl VulkanLiveRenderer {
             render_finished,
             in_flight,
             frame_index: 0,
+            baked_sky_params: initial_params.clone(),
+            baked_objects: initial_params.objects.clone(),
             params: initial_params,
-            baked_sky_params: initial_params,
             cached_sky_sh,
             sky_lut_dirty: false,
+            mesh_dirty: false,
             quirks,
         })
     }
 
     pub fn set_params(&mut self, params: LiveSceneParams) {
-        self.params = params;
         if params.sky_cache_key_changed(&self.baked_sky_params) {
             self.sky_lut_dirty = true;
         }
+        if params.objects != self.baked_objects {
+            self.mesh_dirty = true;
+        }
+        self.params = params;
     }
 
     pub fn params(&self) -> LiveSceneParams {
-        self.params
+        self.params.clone()
     }
 
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
@@ -869,9 +1072,50 @@ impl RenderBackend for VulkanLiveRenderer {
             write_buffer_data(&self.device, &self.sky_lut_staging, &sky_bytes)?;
             self.cached_sky_sh =
                 bake_atmosphere_sh(&atmo_params, SKY_SH_SAMPLES).convolve_lambertian();
-            self.baked_sky_params = self.params;
+            self.baked_sky_params = self.params.clone();
             self.sky_lut_dirty = false;
             upload_sky_lut = true;
+        }
+
+        if self.mesh_dirty {
+            unsafe {
+                self.device
+                    .wait_for_fences(&self.in_flight, true, u64::MAX)
+                    .map_err(RenderError::Vulkan)?;
+            }
+            let mesh = build_scene_mesh(&self.params.objects);
+            let new_pos = create_buffer_with_data(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                &mesh.positions,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            let new_attr = create_buffer_with_data(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                &mesh.attributes,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+            )?;
+            let new_idx = create_buffer_with_data(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                &mesh.indices,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+            )?;
+            unsafe {
+                destroy_buffer(&self.device, &self.idx_buf);
+                destroy_buffer(&self.device, &self.attr_buf);
+                destroy_buffer(&self.device, &self.pos_buf);
+            }
+            self.pos_buf = new_pos;
+            self.attr_buf = new_attr;
+            self.idx_buf = new_idx;
+            self.index_count = mesh.indices.len() as u32;
+            self.baked_objects = self.params.objects.clone();
+            self.mesh_dirty = false;
         }
 
         let (img_idx, suboptimal) = match unsafe {
@@ -901,6 +1145,30 @@ impl RenderBackend for VulkanLiveRenderer {
             &self.atmo_ubos[fi],
             std::slice::from_ref(&atmo_u),
         )?;
+
+        let mut gizmo_index_count = 0u32;
+        if let Some(origin) = self.params.selected_origin() {
+            let cam_pos = self.params.camera_position();
+            let gizmo_scale = ((cam_pos - Vec3::from_array(origin)).length() * 0.16).clamp(0.4, 3.0);
+            let (verts, indices) = match self.params.gizmo_mode {
+                1 => build_rotate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
+                2 => build_scale_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
+                _ => build_translate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
+            };
+            if verts.len() <= GIZMO_MAX_VERTICES && indices.len() <= GIZMO_MAX_INDICES && !indices.is_empty() {
+                let gizmo_u = GizmoUniform {
+                    view_proj: scene_u.view_proj,
+                };
+                write_buffer_data(
+                    &self.device,
+                    &self.gizmo_ubos[fi],
+                    std::slice::from_ref(&gizmo_u),
+                )?;
+                write_buffer_data(&self.device, &self.gizmo_vbs[fi], &verts)?;
+                write_buffer_data(&self.device, &self.gizmo_ibs[fi], &indices)?;
+                gizmo_index_count = indices.len() as u32;
+            }
+        }
 
         unsafe {
             self.device
@@ -1110,6 +1378,36 @@ impl RenderBackend for VulkanLiveRenderer {
             );
             self.device
                 .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+
+            if gizmo_index_count > 0 {
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gizmo_pipeline,
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.gizmo_pipeline_layout,
+                    0,
+                    &[self.gizmo_sets[fi]],
+                    &[],
+                );
+                self.device.cmd_bind_vertex_buffers(
+                    cmd,
+                    0,
+                    &[self.gizmo_vbs[fi].buffer],
+                    &[0],
+                );
+                self.device.cmd_bind_index_buffer(
+                    cmd,
+                    self.gizmo_ibs[fi].buffer,
+                    0,
+                    vk::IndexType::UINT32,
+                );
+                self.device
+                    .cmd_draw_indexed(cmd, gizmo_index_count, 1, 0, 0, 0);
+            }
             self.device.cmd_end_render_pass(cmd);
 
             self.device
@@ -1174,14 +1472,19 @@ impl Drop for VulkanLiveRenderer {
                 self.device.destroy_framebuffer(fb, None);
             }
             self.device.destroy_framebuffer(self.shadow_fb, None);
+            self.device.destroy_pipeline(self.gizmo_pipeline, None);
             self.device.destroy_pipeline(self.pbr_pipeline, None);
             self.device.destroy_pipeline(self.sky_pipeline, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
+            self.device
+                .destroy_pipeline_layout(self.gizmo_pipeline_layout, None);
             self.device
                 .destroy_pipeline_layout(self.sky_pipeline_layout, None);
             self.device
                 .destroy_pipeline_layout(self.pbr_pipeline_layout, None);
             self.device.destroy_descriptor_pool(self.ds_pool, None);
+            self.device
+                .destroy_descriptor_set_layout(self.gizmo_ds_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.sky_ds_layout, None);
             self.device
@@ -1196,6 +1499,15 @@ impl Drop for VulkanLiveRenderer {
             destroy_image(&self.device, &self.sky_lut_img);
             destroy_image(&self.device, &self.dfg_img);
             destroy_buffer(&self.device, &self.sky_lut_staging);
+            for b in &self.gizmo_ibs {
+                destroy_buffer(&self.device, b);
+            }
+            for b in &self.gizmo_vbs {
+                destroy_buffer(&self.device, b);
+            }
+            for b in &self.gizmo_ubos {
+                destroy_buffer(&self.device, b);
+            }
             for b in &self.atmo_ubos {
                 destroy_buffer(&self.device, b);
             }
@@ -1217,18 +1529,24 @@ impl Drop for VulkanLiveRenderer {
     }
 }
 
+fn build_scene_mesh(objects: &[LiveSceneObject]) -> SplitMesh {
+    if objects.is_empty() {
+        SplitMesh::build_pbr_showcase()
+    } else {
+        SplitMesh::build_from_objects(objects)
+    }
+}
+
 fn build_uniforms(
     params: &LiveSceneParams,
     extent: vk::Extent2D,
     sky_sh: &ShL2,
 ) -> (SceneUniform, AtmosphereUniform) {
     let camera_pos = params.camera_position();
-    let target = params.camera_target();
     let aspect = extent.width.max(1) as f32 / extent.height.max(1) as f32;
-    let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
-    let proj = Mat4::perspective_rh(42.0_f32.to_radians(), aspect, 0.1, 80.0);
-    let view_proj = proj * view;
-    let inv_view_proj = view_proj.inverse();
+    let view_proj_arr = params.view_proj_matrix(aspect);
+    let inv_view_proj_arr = params.inv_view_proj_matrix(aspect);
+    let inv_view_proj = Mat4::from_cols_array_2d(&inv_view_proj_arr);
 
     let cel = params.evaluate_celestial();
     let light_dir = cel.active_light_dir;
@@ -1250,15 +1568,36 @@ fn build_uniforms(
         scaled_sh.coeffs[0] += night_ambient;
     }
 
+    let mut point_lights_pos_range = [[0.0f32; 4]; 4];
+    let mut point_lights_color_int = [[0.0f32; 4]; 4];
+    let light_count = params.lights.len().min(4);
+    for (idx, light) in params.lights.iter().take(4).enumerate() {
+        point_lights_pos_range[idx] = [
+            light.position[0],
+            light.position[1],
+            light.position[2],
+            light.range.max(0.0),
+        ];
+        point_lights_color_int[idx] = [
+            light.color[0],
+            light.color[1],
+            light.color[2],
+            light.intensity.max(0.0) * exposure,
+        ];
+    }
+
     let sun_col = cel.active_light_color * exposure;
     let scene_u = SceneUniform {
-        view_proj: view_proj.to_cols_array_2d(),
+        view_proj: view_proj_arr,
         light_view_proj: light_view_proj.to_cols_array_2d(),
-        inv_view_proj: inv_view_proj.to_cols_array_2d(),
+        inv_view_proj: inv_view_proj_arr,
         camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
         sun_dir: [light_dir.x, light_dir.y, light_dir.z, 0.0],
         sun_color: [sun_col.x, sun_col.y, sun_col.z, 1.0],
         sh_irradiance: scaled_sh.to_gpu_vec4_array(),
+        point_lights_pos_range,
+        point_lights_color_int,
+        point_light_count: [light_count as u32, 0, 0, 0],
     };
 
     let atmo_params = params.atmosphere_params();
@@ -2066,9 +2405,93 @@ fn create_pbr_pipeline(
     }
 }
 
+fn create_gizmo_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    module: vk::ShaderModule,
+) -> Result<vk::Pipeline, RenderError> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(module)
+            .name(c"vs_gizmo"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(module)
+            .name(c"fs_gizmo"),
+    ];
+    let bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: std::mem::size_of::<GizmoVertex>() as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let attrs = [
+        vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 12,
+        },
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(false)
+        .depth_write_enable(false);
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(0)];
+    unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+            .map(|v| v[0])
+            .map_err(|(_, e)| RenderError::Vulkan(e))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::LiveSceneParams;
+    use super::{LiveSceneParams, SceneUniform, build_uniforms};
+    use crate::gi::ShL2;
+    use crate::mesh::LiveLight;
+    use ash::vk;
+    use bbe_core::Mat4;
 
     #[test]
     fn live_scene_params_celestial_arc_moves_sun_and_toggles_moonlight() {
@@ -2098,12 +2521,52 @@ mod tests {
     #[test]
     fn live_scene_params_camera_orbit_and_sky_dirty_detection() {
         let base = LiveSceneParams::default();
-        let mut moved = base;
+        let mut moved = base.clone();
         moved.orbit(0.5, 0.2, -1.5);
         assert_ne!(moved.camera_position(), base.camera_position());
         assert!(!moved.sky_cache_key_changed(&base));
 
         moved.time_of_day_hours = 18.0;
         assert!(moved.sky_cache_key_changed(&base));
+    }
+
+    #[test]
+    fn live_scene_params_pan_matrices_and_dynamic_lights() {
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 528);
+
+        let mut params = LiveSceneParams::default();
+        assert_eq!(params.objects.len(), 2);
+        let initial_target = params.camera_target();
+        params.pan_camera(1.2, 0.5);
+        assert_ne!(params.camera_target(), initial_target);
+
+        let vp = Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let inv_vp = Mat4::from_cols_array_2d(&params.inv_view_proj_matrix(16.0 / 9.0));
+        let prod = vp * inv_vp;
+        for c in 0..4 {
+            for r in 0..4 {
+                let expected = if c == r { 1.0 } else { 0.0 };
+                assert!((prod.col(c)[r] - expected).abs() < 1e-4);
+            }
+        }
+
+        params.lights.push(LiveLight {
+            id: 10,
+            position: [1.5, 2.5, -1.0],
+            color: [1.0, 0.6, 0.2],
+            intensity: 12.0,
+            range: 9.0,
+        });
+        params.selected_node_id = Some(10);
+        assert_eq!(params.selected_origin(), Some([1.5, 2.5, -1.0]));
+
+        let extent = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let (scene_u, _) = build_uniforms(&params, extent, &ShL2::default());
+        assert_eq!(scene_u.point_light_count[0], 1);
+        assert_eq!(scene_u.point_lights_pos_range[0], [1.5, 2.5, -1.0, 9.0]);
+        assert!(scene_u.point_lights_color_int[0][3] > 0.0);
     }
 }

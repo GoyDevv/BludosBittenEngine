@@ -2,6 +2,7 @@
 
 pub mod csm;
 pub mod gi;
+pub mod gizmo_mesh;
 pub mod gles;
 pub mod mesh;
 pub mod pbr;
@@ -13,7 +14,13 @@ pub mod vulkan;
 pub mod vulkan_live;
 
 pub use gi::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2};
-pub use mesh::{AttributeVertex, PositionVertex, SplitMesh};
+pub use gizmo_mesh::{
+    GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo, build_scale_gizmo,
+    build_translate_gizmo,
+};
+pub use mesh::{
+    AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape, SplitMesh,
+};
 pub use pbr::VulkanPbrOffscreenRenderer;
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use shader::{CompiledShader, compile_wgsl};

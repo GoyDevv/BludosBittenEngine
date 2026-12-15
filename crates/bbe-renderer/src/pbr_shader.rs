@@ -7,6 +7,9 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
+    point_lights_pos_range: array<vec4<f32>, 4>,
+    point_lights_color_int: array<vec4<f32>, 4>,
+    point_light_count: vec4<u32>,
 };
 
 @group(0) @binding(0)
@@ -32,6 +35,9 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
+    point_lights_pos_range: array<vec4<f32>, 4>,
+    point_lights_color_int: array<vec4<f32>, 4>,
+    point_light_count: vec4<u32>,
 };
 
 @group(0) @binding(0)
@@ -230,7 +236,37 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 
     let shadow = sample_shadow(in.world_pos, n, l);
     let sun_radiance = scene.sun_color.xyz * 4.2;
-    let direct = (diff_direct + spec_direct) * sun_radiance * n_dot_l * shadow;
+    var direct = (diff_direct + spec_direct) * sun_radiance * n_dot_l * shadow;
+
+    let light_count = min(scene.point_light_count.x, 4u);
+    for (var li: u32 = 0u; li < 4u; li = li + 1u) {
+        if (li < light_count) {
+            let lpos = scene.point_lights_pos_range[li].xyz;
+            let lrange = scene.point_lights_pos_range[li].w;
+            let lcol = scene.point_lights_color_int[li].xyz;
+            let lint = scene.point_lights_color_int[li].w;
+            let to_light = lpos - in.world_pos;
+            let dist = length(to_light);
+            if (lrange > 0.0 && dist < lrange && dist > 1e-4) {
+                let pl = to_light / dist;
+                let ph = normalize(v + pl);
+                let pn_dot_l = max(dot(n, pl), 0.0);
+                let pn_dot_h = max(dot(n, ph), 0.0);
+                let pv_dot_h = max(dot(v, ph), 0.0);
+                let ratio = dist / lrange;
+                let r2 = ratio * ratio;
+                let window = max(1.0 - r2 * r2, 0.0);
+                let atten = (window * window) / (dist * dist + 1.0);
+                let pd = d_ggx(pn_dot_h, a);
+                let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
+                let pf = f_schlick(pv_dot_h, f0);
+                let pspec = (pd * pvis) * pf * energy_comp;
+                let pkd = (vec3<f32>(1.0) - pf) * (1.0 - metal);
+                let pdiff = pkd * albedo / 3.14159265;
+                direct = direct + (pdiff + pspec) * (lcol * lint * atten) * pn_dot_l;
+            }
+        }
+    }
 
     let r_dir = reflect(-v, n);
     let prefiltered = sample_sky_ibl(r_dir, rough);

@@ -21,6 +21,9 @@ struct SceneUniform {
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
     sh_irradiance: [[f32; 4]; 9],
+    point_lights_pos_range: [[f32; 4]; 4],
+    point_lights_color_int: [[f32; 4]; 4],
+    point_light_count: [u32; 4],
 }
 
 struct BufferAlloc {
@@ -207,6 +210,9 @@ impl VulkanPbrOffscreenRenderer {
             sun_dir: [sun_dir.x, sun_dir.y, sun_dir.z, 0.0],
             sun_color: [1.0, 0.94, 0.84, 1.0],
             sh_irradiance: sky_sh.to_gpu_vec4_array(),
+            point_lights_pos_range: [[0.0; 4]; 4],
+            point_lights_color_int: [[0.0; 4]; 4],
+            point_light_count: [0; 4],
         };
 
         let pos_buf = self.create_buffer_with_data(

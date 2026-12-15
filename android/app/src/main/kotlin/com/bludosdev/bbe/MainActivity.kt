@@ -6,6 +6,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 
+internal inline fun safeJni(block: () -> Unit) {
+    try {
+        block()
+    } catch (_: Throwable) {
+    }
+}
+
 object BbeNativeBridge {
     init {
         System.loadLibrary("bbe_android")
@@ -26,6 +33,35 @@ object BbeNativeBridge {
     external fun updateSunLight(enabled: Boolean, intensity: Float, castShadows: Boolean)
     external fun orbitCamera(deltaYaw: Float, deltaPitch: Float, deltaZoom: Float)
     external fun runBbScript(source: String): String
+    external fun panCamera(deltaRight: Float, deltaUp: Float)
+    external fun setGizmoMode(mode: Int)
+    external fun setSelectedNode(nodeId: Long)
+    external fun onViewportTap(normX: Float, normY: Float): Long
+    external fun onViewportDragStart(normX: Float, normY: Float): Int
+    external fun onViewportDragMove(normX: Float, normY: Float): FloatArray
+    external fun onViewportDragEnd()
+    external fun upsertSceneNode(
+        nodeId: Long,
+        kind: Int,
+        px: Float,
+        py: Float,
+        pz: Float,
+        rx: Float,
+        ry: Float,
+        rz: Float,
+        sx: Float,
+        sy: Float,
+        sz: Float,
+        r: Float,
+        g: Float,
+        b: Float,
+        metallic: Float,
+        roughness: Float,
+        intensity: Float,
+        range: Float,
+        enabled: Boolean
+    )
+    external fun removeSceneNode(nodeId: Long)
 }
 
 class MainActivity : ComponentActivity() {

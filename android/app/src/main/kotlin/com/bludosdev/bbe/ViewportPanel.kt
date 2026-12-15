@@ -3,7 +3,8 @@ package com.bludosdev.bbe
 import androidx.compose.foundation.AndroidExternalSurface
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
@@ -26,17 +27,20 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlin.math.hypot
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -52,6 +56,7 @@ fun ViewportPanel(
             runCatching { BbeNativeBridge.activeBackendName() }.getOrDefault(state.backendLabel)
         )
     }
+    var activeGizmoAxis by remember { mutableIntStateOf(0) }
 
     Box(
         modifier = modifier
@@ -62,27 +67,147 @@ fun ViewportPanel(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        change.consume()
-                        runCatching {
-                            BbeNativeBridge.orbitCamera(
-                                dragAmount.x * 0.008f,
-                                dragAmount.y * 0.008f,
-                                0f
-                            )
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val widthPx = size.width.toFloat().coerceAtLeast(1f)
+                        val heightPx = size.height.toFloat().coerceAtLeast(1f)
+                        val startPos = firstDown.position
+                        val startNormX = (startPos.x / widthPx).coerceIn(0f, 1f)
+                        val startNormY = (startPos.y / heightPx).coerceIn(0f, 1f)
+
+                        var hitAxis = runCatching {
+                            BbeNativeBridge.onViewportDragStart(startNormX, startNormY)
+                        }.getOrDefault(0)
+                        activeGizmoAxis = hitAxis
+
+                        var wasMultiTouch = false
+                        var totalTravel = 0f
+                        var lastSinglePos = startPos
+                        var prevCentroid = Offset.Zero
+                        var prevPinchDist = 0f
+                        var hadTwoPointers = false
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.filter { it.pressed }
+                                if (pressed.isEmpty()) {
+                                    break
+                                }
+
+                                if (pressed.size >= 2) {
+                                    if (!wasMultiTouch) {
+                                        wasMultiTouch = true
+                                        if (hitAxis != 0) {
+                                            hitAxis = 0
+                                            activeGizmoAxis = 0
+                                            safeJni { BbeNativeBridge.onViewportDragEnd() }
+                                        }
+                                    }
+                                    val p0 = pressed[0].position
+                                    val p1 = pressed[1].position
+                                    var sumX = 0f
+                                    var sumY = 0f
+                                    for (change in pressed) {
+                                        sumX += change.position.x
+                                        sumY += change.position.y
+                                    }
+                                    val centroid = Offset(sumX / pressed.size, sumY / pressed.size)
+                                    val pinchDist = hypot(p1.x - p0.x, p1.y - p0.y)
+
+                                    if (hadTwoPointers) {
+                                        val dx = centroid.x - prevCentroid.x
+                                        val dy = centroid.y - prevCentroid.y
+                                        val pinchDelta = pinchDist - prevPinchDist
+                                        if (dx != 0f || dy != 0f) {
+                                            safeJni {
+                                                BbeNativeBridge.panCamera(-dx * 0.006f, dy * 0.006f)
+                                            }
+                                        }
+                                        if (pinchDelta != 0f) {
+                                            safeJni {
+                                                BbeNativeBridge.orbitCamera(0f, 0f, -pinchDelta * 0.012f)
+                                            }
+                                        }
+                                    }
+                                    prevCentroid = centroid
+                                    prevPinchDist = pinchDist
+                                    hadTwoPointers = true
+                                    pressed.forEach { it.consume() }
+                                } else {
+                                    hadTwoPointers = false
+                                    val single = pressed[0]
+                                    if (!wasMultiTouch) {
+                                        val pos = single.position
+                                        val dx = pos.x - lastSinglePos.x
+                                        val dy = pos.y - lastSinglePos.y
+                                        val stepDist = hypot(dx, dy)
+                                        totalTravel += stepDist
+                                        lastSinglePos = pos
+
+                                        if (stepDist > 0f) {
+                                            if (hitAxis != 0) {
+                                                val currNormX = (pos.x / widthPx).coerceIn(0f, 1f)
+                                                val currNormY = (pos.y / heightPx).coerceIn(0f, 1f)
+                                                val updated = runCatching {
+                                                    BbeNativeBridge.onViewportDragMove(currNormX, currNormY)
+                                                }.getOrNull()
+                                                if (updated != null && updated.size >= 9) {
+                                                    state.updateSelectedNodeTransform(
+                                                        px = updated[0],
+                                                        py = updated[1],
+                                                        pz = updated[2],
+                                                        rx = updated[3],
+                                                        ry = updated[4],
+                                                        rz = updated[5],
+                                                        sx = updated[6],
+                                                        sy = updated[7],
+                                                        sz = updated[8]
+                                                    )
+                                                }
+                                            } else {
+                                                safeJni {
+                                                    BbeNativeBridge.orbitCamera(
+                                                        dx * 0.008f,
+                                                        dy * 0.008f,
+                                                        0f
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        single.consume()
+                                    } else {
+                                        lastSinglePos = single.position
+                                        single.consume()
+                                    }
+                                }
+                            }
+                        } finally {
+                            activeGizmoAxis = 0
+                            safeJni { BbeNativeBridge.onViewportDragEnd() }
+                        }
+
+                        if (!wasMultiTouch && totalTravel < 14f) {
+                            val pickedId = runCatching {
+                                BbeNativeBridge.onViewportTap(startNormX, startNormY)
+                            }.getOrDefault(-1L)
+                            if (pickedId >= 0L) {
+                                state.selectNode(pickedId.toInt())
+                            }
                         }
                     }
                 },
             onInit = {
                 onSurface { surface, width, height ->
-                    runCatching {
+                    safeJni {
                         BbeNativeBridge.onSurfaceCreated(surface, width, height)
                         val resolvedBackend = BbeNativeBridge.activeBackendName()
                         activeBackend = resolvedBackend
                         state.backendLabel = resolvedBackend
+                        state.surfaceGeneration++
                     }
                     surface.onChanged { newWidth, newHeight ->
-                        runCatching {
+                        safeJni {
                             BbeNativeBridge.onSurfaceChanged(newWidth, newHeight)
                             val resolvedBackend = BbeNativeBridge.activeBackendName()
                             activeBackend = resolvedBackend
@@ -90,7 +215,7 @@ fun ViewportPanel(
                         }
                     }
                     surface.onDestroyed {
-                        runCatching {
+                        safeJni {
                             BbeNativeBridge.onSurfaceDestroyed()
                         }
                     }
@@ -140,7 +265,10 @@ fun ViewportPanel(
 
                 TransformModeSelector(
                     selected = state.transformMode,
-                    onSelect = { state.transformMode = it }
+                    onSelect = { mode ->
+                        state.transformMode = mode
+                        safeJni { BbeNativeBridge.setGizmoMode(mode.ordinal) }
+                    }
                 )
 
                 Surface(
@@ -172,6 +300,47 @@ fun ViewportPanel(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
+                }
+            }
+        }
+
+        if (activeGizmoAxis in 1..3) {
+            val axisLabel = when (activeGizmoAxis) {
+                1 -> "X"
+                2 -> "Y"
+                else -> "Z"
+            }
+            val axisColor = when (activeGizmoAxis) {
+                1 -> Color(0xFFEF5350)
+                2 -> Color(0xFF66BB6A)
+                else -> Color(0xFF42A5F5)
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.88f),
+                tonalElevation = 4.dp,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 58.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(axisColor)
+                    )
+                    Text(
+                        text = axisLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        color = axisColor
+                    )
                 }
             }
         }
