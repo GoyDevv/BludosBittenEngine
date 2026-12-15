@@ -165,7 +165,7 @@ pub fn pick_gizmo_axis(
 
     match mode {
         GizmoMode::Translate | GizmoMode::Scale => {
-            let hit_radius = 0.14 * gizmo_scale;
+            let hit_radius = 0.24 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
             let mut best_dist = f32::INFINITY;
             let mut best_t = f32::INFINITY;
@@ -183,7 +183,7 @@ pub fn pick_gizmo_axis(
         }
         GizmoMode::Rotate => {
             let ring_radius = 0.85 * gizmo_scale;
-            let tolerance = 0.15 * gizmo_scale;
+            let tolerance = 0.24 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
             let mut best_t = f32::INFINITY;
 

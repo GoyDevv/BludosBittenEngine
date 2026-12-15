@@ -142,7 +142,7 @@ fun ExportDialog(
                             appName = trimmedName,
                             packageId = trimmedPackage,
                             outputPath = outputPath,
-                            scriptSource = state.scriptText
+                            scriptSource = state.scriptSource
                         )
                     }.getOrElse { error ->
                         "ERR: ${error.message ?: "Native bridge unavailable"}"

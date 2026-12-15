@@ -1,416 +1,157 @@
 package com.bludosdev.bbe
 
+import android.os.Build
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.MaterialExpressiveTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 
-val BbeDarkColorScheme = darkColorScheme(
-    primary = Color(0xFF90CAF9),
-    onPrimary = Color(0xFF062E4E),
-    primaryContainer = Color(0xFF17456E),
-    onPrimaryContainer = Color(0xFFD2E9FF),
-    secondary = Color(0xFFFFB74D),
-    onSecondary = Color(0xFF442700),
-    secondaryContainer = Color(0xFF5D3A00),
-    onSecondaryContainer = Color(0xFFFFE0B2),
-    tertiary = Color(0xFF80CBC4),
-    onTertiary = Color(0xFF003733),
-    tertiaryContainer = Color(0xFF00504B),
-    onTertiaryContainer = Color(0xFFB2DFDB),
-    background = Color(0xFF0E1117),
+object BbeColors {
+    val CanvasBg = Color(0xFF0E1117)
+    val PanelBg = Color(0xFF131720)
+    val PanelHeaderBg = Color(0xFF171C27)
+    val CardBg = Color(0xFF1B2130)
+    val InputBg = Color(0xFF151A25)
+    val Hairline = Color(0xFF283042)
+    val SubtleText = Color(0xFF8A94A8)
+    val AccentGreen = Color(0xFF34D399)
+    val AccentAmber = Color(0xFFF5B851)
+    val AccentCyan = Color(0xFF5CE1E6)
+    val AccentRose = Color(0xFFF87171)
+    val AxisX = Color(0xFFEF5350)
+    val AxisY = Color(0xFF66BB6A)
+    val AxisZ = Color(0xFF42A5F5)
+}
+
+private val StudioFallbackDarkScheme = darkColorScheme(
+    primary = Color(0xFF8AB4F8),
+    onPrimary = Color(0xFF0A192F),
+    primaryContainer = Color(0xFF1D2D48),
+    onPrimaryContainer = Color(0xFFD8E6FF),
+    secondary = Color(0xFFF5B851),
+    onSecondary = Color(0xFF241700),
+    secondaryContainer = Color(0xFF3A2D18),
+    onSecondaryContainer = Color(0xFFFFE0A6),
+    tertiary = Color(0xFF5CE1E6),
+    onTertiary = Color(0xFF002022),
+    tertiaryContainer = Color(0xFF14353A),
+    onTertiaryContainer = Color(0xFFBDF7FA),
+    background = BbeColors.CanvasBg,
     onBackground = Color(0xFFE6ECF5),
-    surface = Color(0xFF131821),
+    surface = BbeColors.PanelBg,
     onSurface = Color(0xFFE6ECF5),
-    surfaceVariant = Color(0xFF1C2330),
-    onSurfaceVariant = Color(0xFFB4C0D3),
+    surfaceVariant = BbeColors.CardBg,
+    onSurfaceVariant = Color(0xFF98A3B8),
     surfaceContainerLowest = Color(0xFF0B0E14),
-    surfaceContainerLow = Color(0xFF121720),
-    surfaceContainer = Color(0xFF171D28),
-    surfaceContainerHigh = Color(0xFF1E2634),
-    surfaceContainerHighest = Color(0xFF263042),
-    outline = Color(0xFF424E63),
-    outlineVariant = Color(0xFF2A3446),
-    error = Color(0xFFFF8A80),
-    onError = Color(0xFF5A0B0A),
-    errorContainer = Color(0xFF7D1614),
-    onErrorContainer = Color(0xFFFFDAD6)
+    surfaceContainerLow = BbeColors.PanelBg,
+    surfaceContainer = BbeColors.PanelHeaderBg,
+    surfaceContainerHigh = BbeColors.CardBg,
+    surfaceContainerHighest = Color(0xFF232B3D),
+    outline = Color(0xFF3A445C),
+    outlineVariant = BbeColors.Hairline,
+    error = Color(0xFFF87171),
+    onError = Color(0xFF3B0808)
 )
 
-object BbeIcons {
-    val Environment: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Environment",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(12f, 3f)
-                arcTo(9f, 9f, 0f, true, true, 11.99f, 3f)
-                moveTo(3.5f, 12f)
-                horizontalLineTo(20.5f)
-                moveTo(12f, 3f)
-                curveTo(14.8f, 6f, 14.8f, 18f, 12f, 21f)
-                moveTo(12f, 3f)
-                curveTo(9.2f, 6f, 9.2f, 18f, 12f, 21f)
-            }
-        }.build()
+private fun blendWithStudioSurfaces(dynamicScheme: ColorScheme): ColorScheme {
+    val tint = dynamicScheme.primary
+    return dynamicScheme.copy(
+        background = lerp(BbeColors.CanvasBg, tint, 0.03f),
+        surface = lerp(BbeColors.PanelBg, tint, 0.04f),
+        surfaceVariant = lerp(BbeColors.CardBg, tint, 0.06f),
+        surfaceContainerLowest = lerp(Color(0xFF0B0E14), tint, 0.02f),
+        surfaceContainerLow = lerp(BbeColors.PanelBg, tint, 0.04f),
+        surfaceContainer = lerp(BbeColors.PanelHeaderBg, tint, 0.05f),
+        surfaceContainerHigh = lerp(BbeColors.CardBg, tint, 0.07f),
+        surfaceContainerHighest = lerp(Color(0xFF242C3E), tint, 0.09f),
+        outline = lerp(Color(0xFF3A445C), tint, 0.14f),
+        outlineVariant = lerp(BbeColors.Hairline, tint, 0.10f)
+    )
+}
+
+val BbeStudioShapes = Shapes(
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(6.dp),
+    medium = RoundedCornerShape(8.dp),
+    large = RoundedCornerShape(12.dp),
+    extraLarge = RoundedCornerShape(16.dp)
+)
+
+val BbeStudioTypography = Typography(
+    titleMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 14.sp,
+        lineHeight = 18.sp
+    ),
+    titleSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 12.sp,
+        lineHeight = 16.sp
+    ),
+    bodyMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 12.sp,
+        lineHeight = 16.sp
+    ),
+    bodySmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 11.sp,
+        lineHeight = 14.sp
+    ),
+    labelLarge = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 12.sp,
+        lineHeight = 16.sp
+    ),
+    labelMedium = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 14.sp
+    ),
+    labelSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 10.sp,
+        lineHeight = 12.sp
+    )
+)
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+fun BbeStudioTheme(
+    useDynamicMaterialYou: Boolean = true,
+    content: @Composable () -> Unit
+) {
+    val context = LocalContext.current
+    val colorScheme = if (useDynamicMaterialYou && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        blendWithStudioSurfaces(dynamicDarkColorScheme(context))
+    } else {
+        StudioFallbackDarkScheme
     }
 
-    val Sun: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Sun",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(12f, 7.5f)
-                arcTo(4.5f, 4.5f, 0f, true, true, 11.99f, 7.5f)
-                moveTo(12f, 2.5f)
-                verticalLineTo(4.5f)
-                moveTo(12f, 19.5f)
-                verticalLineTo(21.5f)
-                moveTo(2.5f, 12f)
-                horizontalLineTo(4.5f)
-                moveTo(19.5f, 12f)
-                horizontalLineTo(21.5f)
-                moveTo(5.3f, 5.3f)
-                lineTo(6.7f, 6.7f)
-                moveTo(17.3f, 17.3f)
-                lineTo(18.7f, 18.7f)
-                moveTo(18.7f, 5.3f)
-                lineTo(17.3f, 6.7f)
-                moveTo(6.7f, 17.3f)
-                lineTo(5.3f, 18.7f)
-            }
-        }.build()
-    }
-
-    val Moon: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Moon",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(19.5f, 14.2f)
-                arcTo(7.5f, 7.5f, 0f, true, true, 9.8f, 4.5f)
-                arcTo(6f, 6f, 0f, false, false, 19.5f, 14.2f)
-                close()
-            }
-        }.build()
-    }
-
-    val PointLight: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "PointLight",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(9f, 18f)
-                horizontalLineTo(15f)
-                moveTo(10f, 21f)
-                horizontalLineTo(14f)
-                moveTo(12f, 3f)
-                arcTo(5.5f, 5.5f, 0f, false, true, 15.5f, 12.8f)
-                lineTo(14.5f, 15f)
-                horizontalLineTo(9.5f)
-                lineTo(8.5f, 12.8f)
-                arcTo(5.5f, 5.5f, 0f, false, true, 12f, 3f)
-            }
-        }.build()
-    }
-
-    val SpotLight: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "SpotLight",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(12f, 4f)
-                lineTo(5f, 18f)
-                horizontalLineTo(19f)
-                close()
-                moveTo(8f, 20f)
-                horizontalLineTo(16f)
-            }
-        }.build()
-    }
-
-    val Camera: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Camera",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(3f, 8f)
-                horizontalLineTo(15f)
-                verticalLineTo(17f)
-                horizontalLineTo(3f)
-                close()
-                moveTo(15f, 10.5f)
-                lineTo(21f, 7.5f)
-                verticalLineTo(17.5f)
-                lineTo(15f, 14.5f)
-            }
-        }.build()
-    }
-
-    val Cube: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Cube",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(12f, 3f)
-                lineTo(20f, 7.5f)
-                verticalLineTo(16.5f)
-                lineTo(12f, 21f)
-                lineTo(4f, 16.5f)
-                verticalLineTo(7.5f)
-                close()
-                moveTo(12f, 12f)
-                lineTo(20f, 7.5f)
-                moveTo(12f, 12f)
-                lineTo(4f, 7.5f)
-                moveTo(12f, 12f)
-                verticalLineTo(21f)
-            }
-        }.build()
-    }
-
-    val Sphere: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Sphere",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(12f, 3.5f)
-                arcTo(8.5f, 8.5f, 0f, true, true, 11.99f, 3.5f)
-                moveTo(4f, 12f)
-                curveTo(6.5f, 14.5f, 17.5f, 14.5f, 20f, 12f)
-            }
-        }.build()
-    }
-
-    val Play: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Play",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(fill = SolidColor(Color.White)) {
-                moveTo(7f, 5f)
-                lineTo(19f, 12f)
-                lineTo(7f, 19f)
-                close()
-            }
-        }.build()
-    }
-
-    val Stop: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Stop",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(fill = SolidColor(Color.White)) {
-                moveTo(6f, 6f)
-                horizontalLineTo(18f)
-                verticalLineTo(18f)
-                horizontalLineTo(6f)
-                close()
-            }
-        }.build()
-    }
-
-    val Visible: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Visible",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(2.5f, 12f)
-                curveTo(5f, 7f, 19f, 7f, 21.5f, 12f)
-                curveTo(19f, 17f, 5f, 17f, 2.5f, 12f)
-                close()
-                moveTo(12f, 9.5f)
-                arcTo(2.5f, 2.5f, 0f, true, true, 11.99f, 9.5f)
-            }
-        }.build()
-    }
-
-    val Hidden: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Hidden",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(3f, 12f)
-                curveTo(5.5f, 8f, 18.5f, 8f, 21f, 12f)
-                moveTo(4f, 4f)
-                lineTo(20f, 20f)
-            }
-        }.build()
-    }
-
-    val Delete: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Delete",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(4f, 6f)
-                horizontalLineTo(20f)
-                moveTo(9f, 6f)
-                verticalLineTo(4f)
-                horizontalLineTo(15f)
-                verticalLineTo(6f)
-                moveTo(6.5f, 6f)
-                lineTo(7.5f, 20f)
-                horizontalLineTo(16.5f)
-                lineTo(17.5f, 6f)
-            }
-        }.build()
-    }
-
-    val Add: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Add",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 2f,
-                strokeLineCap = StrokeCap.Round
-            ) {
-                moveTo(12f, 5f)
-                verticalLineTo(19f)
-                moveTo(5f, 12f)
-                horizontalLineTo(19f)
-            }
-        }.build()
-    }
-
-    val Code: ImageVector by lazy {
-        ImageVector.Builder(
-            name = "Code",
-            defaultWidth = 24.dp,
-            defaultHeight = 24.dp,
-            viewportWidth = 24f,
-            viewportHeight = 24f
-        ).apply {
-            path(
-                stroke = SolidColor(Color.White),
-                strokeLineWidth = 1.8f,
-                strokeLineCap = StrokeCap.Round,
-                strokeLineJoin = StrokeJoin.Round
-            ) {
-                moveTo(8f, 7f)
-                lineTo(3f, 12f)
-                lineTo(8f, 17f)
-                moveTo(16f, 7f)
-                lineTo(21f, 12f)
-                lineTo(16f, 17f)
-                moveTo(13.5f, 5f)
-                lineTo(10.5f, 19f)
-            }
-        }.build()
-    }
+    MaterialExpressiveTheme(
+        colorScheme = colorScheme,
+        shapes = BbeStudioShapes,
+        typography = BbeStudioTypography,
+        content = content
+    )
 }

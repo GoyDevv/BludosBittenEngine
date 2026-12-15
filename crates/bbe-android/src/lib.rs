@@ -108,7 +108,7 @@ impl Default for SharedEditorScene {
 impl SharedEditorScene {
     fn gizmo_scale_for(&self, origin: [f32; 3]) -> f32 {
         let cam_pos = self.params.camera_position();
-        ((cam_pos - Vec3::from_array(origin)).length() * 0.16).clamp(0.4, 3.0)
+        ((cam_pos - Vec3::from_array(origin)).length() * 0.22).clamp(0.55, 4.0)
     }
 
     fn cast_ray(&self, norm_x: f32, norm_y: f32) -> CameraRay {
@@ -145,6 +145,10 @@ impl SharedEditorScene {
 
     fn start_drag(&mut self, norm_x: f32, norm_y: f32) -> i32 {
         self.drag = None;
+        if self.params.gizmo_mode >= 3 {
+            self.params.active_gizmo_axis = 0;
+            return 0;
+        }
         let Some(node_id) = self.params.selected_node_id else {
             return 0;
         };
@@ -1219,6 +1223,19 @@ mod tests {
     #[test]
     fn playtest_steps_scene_and_restores_transforms_on_stop() {
         let mut scene = SharedEditorScene::default();
+        scene.upsert_node(
+            3,
+            0,
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.75, 0.78, 0.82],
+            0.0,
+            0.45,
+            0.0,
+            0.0,
+            true,
+        );
         let script = "fn on_update(dt: f64) -> f64 {
     return 90.0 * dt
 }
