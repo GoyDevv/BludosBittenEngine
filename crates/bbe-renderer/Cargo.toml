@@ -1,0 +1,15 @@
+[package]
+name = "bbe-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+bbe-core = { workspace = true }
+ash = "0.38.0"
+gpu-allocator = "0.28.0"
+glow = "0.18.0"
+khronos-egl = { version = "6.0.0", features = ["dynamic"] }
+libloading = "0.8.9"
+naga = { version = "29.0.1", features = ["wgsl-in", "spv-out", "glsl-out"] }
