@@ -3,11 +3,120 @@
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::jint;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
-static SURFACE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static SURFACE_WIDTH: AtomicU32 = AtomicU32::new(0);
-static SURFACE_HEIGHT: AtomicU32 = AtomicU32::new(0);
+enum RenderCmd {
+    Create {
+        window: usize,
+        width: u32,
+        height: u32,
+    },
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    Destroy,
+}
+
+struct RenderThreadHost {
+    tx: Sender<RenderCmd>,
+    _handle: JoinHandle<()>,
+}
+
+static HOST: OnceLock<Mutex<RenderThreadHost>> = OnceLock::new();
+
+fn ensure_host() -> &'static Mutex<RenderThreadHost> {
+    HOST.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<RenderCmd>();
+        let handle = thread::Builder::new()
+            .name("bbe-render".into())
+            .spawn(move || render_thread_main(rx))
+            .expect("failed to spawn render thread");
+        Mutex::new(RenderThreadHost {
+            tx,
+            _handle: handle,
+        })
+    })
+}
+
+fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
+    #[cfg(target_os = "android")]
+    let mut renderer: Option<bbe_renderer::vulkan::VulkanTriangleRenderer> = None;
+    #[cfg(target_os = "android")]
+    let mut active_window: *mut ndk_sys::ANativeWindow = std::ptr::null_mut();
+
+    loop {
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                RenderCmd::Create {
+                    window,
+                    width,
+                    height,
+                } => {
+                    #[cfg(target_os = "android")]
+                    {
+                        renderer = None;
+                        if !active_window.is_null() {
+                            unsafe { ndk_sys::ANativeWindow_release(active_window) };
+                        }
+                        active_window = window as *mut ndk_sys::ANativeWindow;
+                        if !active_window.is_null() {
+                            if let Ok(shader) = bbe_renderer::compile_wgsl(
+                                bbe_renderer::shader::TRIANGLE_WGSL,
+                                "vs_main",
+                                "fs_main",
+                            ) {
+                                renderer = unsafe {
+                                    bbe_renderer::vulkan::VulkanTriangleRenderer::new_android(
+                                        active_window as *mut std::ffi::c_void,
+                                        width,
+                                        height,
+                                        &shader.spirv,
+                                    )
+                                    .ok()
+                                };
+                            }
+                        }
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = (window, width, height);
+                    }
+                }
+                RenderCmd::Resize { width, height } => {
+                    #[cfg(target_os = "android")]
+                    if let Some(r) = renderer.as_mut() {
+                        let _ = bbe_renderer::RenderBackend::resize(r, width, height);
+                    }
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        let _ = (width, height);
+                    }
+                }
+                RenderCmd::Destroy => {
+                    #[cfg(target_os = "android")]
+                    {
+                        renderer = None;
+                        if !active_window.is_null() {
+                            unsafe { ndk_sys::ANativeWindow_release(active_window) };
+                            active_window = std::ptr::null_mut();
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(target_os = "android")]
+        if let Some(r) = renderer.as_mut() {
+            let _ = bbe_renderer::RenderBackend::render_frame(r);
+            continue;
+        }
+
+        thread::sleep(std::time::Duration::from_millis(4));
+    }
+}
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_engineVersion<'local>(
@@ -21,15 +130,30 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_engineVersion<'loc
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceCreated<'local>(
-    _env: EnvUnowned<'local>,
+    unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
-    _surface: JObject<'local>,
+    surface: JObject<'local>,
     width: jint,
     height: jint,
 ) {
-    SURFACE_WIDTH.store(width.max(1) as u32, Ordering::Release);
-    SURFACE_HEIGHT.store(height.max(1) as u32, Ordering::Release);
-    SURFACE_ACTIVE.store(true, Ordering::Release);
+    #[cfg(target_os = "android")]
+    let window_addr = unsafe {
+        let win = ndk_sys::ANativeWindow_fromSurface(unowned_env.as_raw() as *mut _, surface.as_raw() as _);
+        win as usize
+    };
+    #[cfg(not(target_os = "android"))]
+    let window_addr = {
+        let _ = (unowned_env, surface);
+        0usize
+    };
+
+    if let Ok(host) = ensure_host().lock() {
+        let _ = host.tx.send(RenderCmd::Create {
+            window: window_addr,
+            width: width.max(1) as u32,
+            height: height.max(1) as u32,
+        });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -39,8 +163,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceChanged<'
     width: jint,
     height: jint,
 ) {
-    SURFACE_WIDTH.store(width.max(1) as u32, Ordering::Release);
-    SURFACE_HEIGHT.store(height.max(1) as u32, Ordering::Release);
+    if let Ok(host) = ensure_host().lock() {
+        let _ = host.tx.send(RenderCmd::Resize {
+            width: width.max(1) as u32,
+            height: height.max(1) as u32,
+        });
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -48,5 +176,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceDestroyed
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) {
-    SURFACE_ACTIVE.store(false, Ordering::Release);
+    if let Ok(host) = ensure_host().lock() {
+        let _ = host.tx.send(RenderCmd::Destroy);
+    }
 }
