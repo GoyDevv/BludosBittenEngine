@@ -68,6 +68,8 @@ on repeat(dt) {
 | `play_sound(id)` | Trigger a sound effect cue |
 | `input_x()`, `input_y()` | Read `-1.0`..`1.0` axes from any user-placed `Joystick` in UI Mode |
 | `is_pressed(action_id)` | Returns `1.0` while a user-placed `Button` with `action_id` is held |
+| `set_ui_value(node_id, val)` | Live-updates a `UiLabel` numeric display during Playtest |
+| `set_ui_progress(node_id, 0..1)` | Live-updates a `UiProgressBar` fill during Playtest |
 | `sin(rad)`, `cos(rad)` | Trigonometric helpers |
 
 ### Readable Conditions & `elif`

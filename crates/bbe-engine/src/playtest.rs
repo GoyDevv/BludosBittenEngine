@@ -68,6 +68,20 @@ pub struct TriggerEvent {
     pub entered_node_id: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeScriptAttachment {
+    pub node_id: u64,
+    pub source: String,
+}
+
+struct NodeScriptRuntime {
+    node_id: u64,
+    vm: Vm,
+    on_repeat_arity: Option<u8>,
+    on_update_arity: Option<u8>,
+    on_trigger_arity: Option<u8>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaytestTickOutput {
     pub script_result: Option<String>,
@@ -95,6 +109,7 @@ pub struct PlaytestSession {
     triggers: Vec<TriggerZoneConfig>,
     active_overlaps: HashSet<(u64, u64)>,
     fired_one_shots: HashSet<u64>,
+    node_scripts: Vec<NodeScriptRuntime>,
 }
 
 impl PlaytestSession {
@@ -206,6 +221,7 @@ impl PlaytestSession {
             triggers: Vec::new(),
             active_overlaps: HashSet::new(),
             fired_one_shots: HashSet::new(),
+            node_scripts: Vec::new(),
         })
     }
 
@@ -215,6 +231,46 @@ impl PlaytestSession {
 
     pub fn set_input(&mut self, input_x: f32, input_y: f32, pressed_mask: u64) {
         self.vm.set_host_input(input_x, input_y, pressed_mask);
+        for ns in &mut self.node_scripts {
+            ns.vm.set_host_input(input_x, input_y, pressed_mask);
+        }
+    }
+
+    pub fn attach_node_scripts(&mut self, scripts: Vec<NodeScriptAttachment>) -> Result<(), String> {
+        self.node_scripts.clear();
+        for att in scripts {
+            if att.source.trim().is_empty() {
+                continue;
+            }
+            let module = compile_source(&att.source)
+                .map_err(|diags| format!("Node #{}: {}", att.node_id, format_diagnostics(&att.source, &diags)))?;
+            let on_once_arity = module.fn_lookup.get("on_once").map(|&id| module.functions[id as usize].arity);
+            let on_repeat_arity = module.fn_lookup.get("on_repeat").map(|&id| module.functions[id as usize].arity);
+            let on_update_arity = module.fn_lookup.get("on_update").map(|&id| module.functions[id as usize].arity);
+            let on_trigger_arity = module.fn_lookup.get("on_trigger").map(|&id| module.functions[id as usize].arity);
+            let mut vm = Vm::new(module);
+            for (&nid, &pos) in &self.node_positions {
+                vm.set_host_position(nid, pos);
+                if nid == att.node_id {
+                    vm.set_host_position(0, pos);
+                }
+            }
+            if on_once_arity == Some(0) {
+                vm.call("on_once", &[])
+                    .map_err(|err| format!("Node #{}: {}", att.node_id, format_vm_error("on_once", err)))?;
+            }
+            for cmd in vm.drain_host_commands() {
+                self.pending_commands.push(retarget_node_cmd(cmd, att.node_id));
+            }
+            self.node_scripts.push(NodeScriptRuntime {
+                node_id: att.node_id,
+                vm,
+                on_repeat_arity,
+                on_update_arity,
+                on_trigger_arity,
+            });
+        }
+        Ok(())
     }
 
     pub fn state(&self) -> PlaytestState {
@@ -336,6 +392,48 @@ impl PlaytestSession {
         let mut host_commands = std::mem::take(&mut self.pending_commands);
         host_commands.extend(self.vm.drain_host_commands());
 
+        for ns in &mut self.node_scripts {
+            for (&nid, &pos) in &self.node_positions {
+                ns.vm.set_host_position(nid, pos);
+                if nid == ns.node_id {
+                    ns.vm.set_host_position(0, pos);
+                }
+            }
+            let hook = if let Some(a) = ns.on_repeat_arity {
+                Some(("on_repeat", a))
+            } else if let Some(a) = ns.on_update_arity {
+                Some(("on_update", a))
+            } else {
+                None
+            };
+            if let Some((hook_name, arity)) = hook {
+                match arity {
+                    0 => {
+                        ns.vm.call(hook_name, &[])
+                            .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error(hook_name, err)))?;
+                    }
+                    1 => {
+                        ns.vm.call(hook_name, &[Value::from_f64(f64::from(clamped_dt))])
+                            .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error(hook_name, err)))?;
+                    }
+                    2 => {
+                        ns.vm.call(
+                            hook_name,
+                            &[
+                                Value::from_f64(f64::from(clamped_dt)),
+                                Value::from_f64(f64::from(self.elapsed_secs)),
+                            ],
+                        )
+                        .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error(hook_name, err)))?;
+                    }
+                    _ => {}
+                }
+                for cmd in ns.vm.drain_host_commands() {
+                    host_commands.push(retarget_node_cmd(cmd, ns.node_id));
+                }
+            }
+        }
+
         for cmd in &host_commands {
             match *cmd {
                 HostCommand::MoveNode { id, delta } => {
@@ -432,6 +530,38 @@ impl PlaytestSession {
                 host_commands.extend(self.vm.drain_host_commands());
             }
         }
+        if !trigger_events.is_empty() {
+            for ns in &mut self.node_scripts {
+                if let Some(arity) = ns.on_trigger_arity {
+                    for ev in &trigger_events {
+                        match arity {
+                            0 => {
+                                ns.vm.call("on_trigger", &[])
+                                    .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error("on_trigger", err)))?;
+                            }
+                            1 => {
+                                ns.vm.call("on_trigger", &[Value::from_f64(ev.entered_node_id as f64)])
+                                    .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error("on_trigger", err)))?;
+                            }
+                            2 => {
+                                ns.vm.call(
+                                    "on_trigger",
+                                    &[
+                                        Value::from_f64(ev.zone_node_id as f64),
+                                        Value::from_f64(ev.entered_node_id as f64),
+                                    ],
+                                )
+                                .map_err(|err| format!("Node #{}: {}", ns.node_id, format_vm_error("on_trigger", err)))?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for cmd in ns.vm.drain_host_commands() {
+                        host_commands.push(retarget_node_cmd(cmd, ns.node_id));
+                    }
+                }
+            }
+        }
         let has_transform_cmds = host_commands.iter().any(|c| {
             matches!(
                 c,
@@ -510,6 +640,17 @@ pub(crate) fn format_diagnostics(source: &str, diagnostics: &[Diagnostic]) -> St
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
+    match cmd {
+        HostCommand::MoveNode { id: 0, delta } => HostCommand::MoveNode { id: owner_id, delta },
+        HostCommand::SetPos { id: 0, pos } => HostCommand::SetPos { id: owner_id, pos },
+        HostCommand::RotateNode { id: 0, delta_deg } => HostCommand::RotateNode { id: owner_id, delta_deg },
+        HostCommand::SetRot { id: 0, rot_deg } => HostCommand::SetRot { id: owner_id, rot_deg },
+        HostCommand::SetScale { id: 0, scale } => HostCommand::SetScale { id: owner_id, scale },
+        other => other,
+    }
 }
 
 fn format_vm_error(entry: &str, err: VmError) -> String {
@@ -794,5 +935,43 @@ on trigger(other) {
 
         let tick3 = session.step(0.1).expect("tick3");
         assert!(tick3.trigger_events.is_empty());
+    }
+
+    #[test]
+    fn per_node_script_retargets_self_and_updates_ui() {
+        let snaps = vec![TransformSnapshot {
+            id: 5,
+            position: [0.0, 1.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start("on once { }", snaps).expect("start");
+        session
+            .attach_node_scripts(vec![NodeScriptAttachment {
+                node_id: 5,
+                source: r#"
+on repeat(dt) {
+    rotate(0, 0.0, 90.0 * dt, 0.0)
+    set_ui_value(12, 42.0)
+    set_ui_progress(13, 0.65)
+}
+"#.to_owned(),
+            }])
+            .expect("attach");
+
+        let tick = session.step(0.5).expect("step");
+        assert!(tick.host_commands.iter().any(|c| matches!(
+            c,
+            HostCommand::RotateNode { id: 5, delta_deg } if (delta_deg[1] - 45.0).abs() < 1e-4
+        )));
+        assert!(tick.host_commands.iter().any(|c| matches!(
+            c,
+            HostCommand::SetUiValue { id: 12, value } if (*value - 42.0).abs() < 1e-4
+        )));
+        assert!(tick.host_commands.iter().any(|c| matches!(
+            c,
+            HostCommand::SetUiProgress { id: 13, progress } if (*progress - 0.65).abs() < 1e-4
+        )));
     }
 }

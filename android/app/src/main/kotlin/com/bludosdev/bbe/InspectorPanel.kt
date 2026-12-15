@@ -355,7 +355,7 @@ private fun NodeMetadataAndScriptSections(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(4.dp))
-                .clickable { state.isScriptDrawerOpen = true }
+                .clickable { state.editingScriptNodeId = node.id; state.isScriptDrawerOpen = true }
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),

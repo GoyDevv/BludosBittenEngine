@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -27,6 +28,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,6 +52,9 @@ private val BbQuickSnippets = listOf(
     "move" to "\n    move(0, 0.0, 0.0, 1.0 * dt)",
     "rotate" to "\n    rotate(0, 0.0, 45.0 * dt, 0.0)",
     "input" to "\n    move(0, input_x() * 5.0 * dt, 0.0, input_y() * 5.0 * dt)",
+    "ui value" to "\n    set_ui_value(1, 100.0)",
+    "ui bar" to "\n    set_ui_progress(1, 0.75)",
+    "sound" to "\n    play_sound(1)",
     "bite" to "\n    bite speed = 10.0",
     "lock" to "\n    lock MAX = 100",
     "if" to "\n    if speed > 0.0 {\n        speed += 1.0\n    }",
@@ -54,25 +62,60 @@ private val BbQuickSnippets = listOf(
     "give" to "\n    give speed"
 )
 
+private val BbQuickRefItems = listOf(
+    "on once { ... }" to "Runs once when Playtest starts",
+    "on repeat(dt) { ... }" to "Runs every frame (dt = seconds)",
+    "on trigger(other) { ... }" to "Fires when a node enters a TriggerZone",
+    "bite x = 10 / lock MAX = 100" to "Mutable variable / read-only constant",
+    "move(id, dx, dy, dz)" to "Move node (0 = self or all scene nodes)",
+    "set_pos(id, x, y, z)" to "Set node position",
+    "rotate(id, rx, ry, rz)" to "Add rotation in degrees",
+    "input_x() / input_y()" to "Read -1..1 from UI Joystick",
+    "is_pressed(action_id)" to "Returns 1.0 while UI Button is held",
+    "set_ui_value(id, val)" to "Update UI Label numeric value live",
+    "set_ui_progress(id, 0..1)" to "Update UI ProgressBar fill live",
+    "play_sound(id) / set_time(h)" to "Play SFX cue / set sky hour (0..24)"
+)
+
 @Composable
 fun ScriptEditorDrawer(
     state: EditorStateHolder,
     onDismiss: () -> Unit
 ) {
+    var showRef by remember { mutableStateOf(false) }
+    val selectedNode = state.selectedNode
+    val editingNode = state.editingScriptNodeId?.let { id ->
+        state.nodes.firstOrNull { it.id == id }
+    }
+    val activeSource = if (editingNode != null) {
+        editingNode.scriptSource.ifBlank {
+            "# ${editingNode.name} (.bb)\non repeat(dt) {\n    rotate(0, 0.0, 45.0 * dt, 0.0)\n}\n"
+        }
+    } else {
+        state.scriptSource
+    }
+    fun updateActiveSource(next: String) {
+        if (editingNode != null) {
+            state.updateNodeScriptSource(editingNode.id, next)
+        } else {
+            state.updateScript(next)
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.86f)
-                .padding(16.dp),
+                .fillMaxWidth(0.90f)
+                .padding(14.dp),
             shape = RoundedCornerShape(12.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
         ) {
             Column(
-                modifier = Modifier.padding(14.dp),
+                modifier = Modifier.padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
@@ -82,7 +125,7 @@ fun ScriptEditorDrawer(
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Icon(
                             imageVector = BbeIcons.get("code"),
@@ -90,114 +133,240 @@ fun ScriptEditorDrawer(
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(18.dp)
                         )
-                        Text(
-                            text = "BludosBitten Script  •  main.bb  (rev ${state.scriptRevision})",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (editingNode == null) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerHighest
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (editingNode == null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier.clickable { state.editingScriptNodeId = null }
+                        ) {
+                            Text(
+                                text = "main.bb",
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = if (editingNode == null) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        if (selectedNode != null && selectedNode.kind != NodeKind.Environment) {
+                            val isNodeTab = editingNode?.id == selectedNode.id
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (isNodeTab) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest
+                                },
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isNodeTab) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                ),
+                                modifier = Modifier.clickable { state.editingScriptNodeId = selectedNode.id }
+                            ) {
+                                Text(
+                                    text = "${selectedNode.name}.bb",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = if (isNodeTab) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (state.scriptStatusOk) {
+                                BbeColors.AccentGreen.copy(alpha = 0.16f)
+                            } else {
+                                BbeColors.AccentRose.copy(alpha = 0.16f)
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (state.scriptStatusOk) BbeColors.AccentGreen else BbeColors.AccentRose
+                            )
+                        ) {
+                            Text(
+                                text = if (state.scriptStatusOk) "OK" else "Error",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (state.scriptStatusOk) BbeColors.AccentGreen else BbeColors.AccentRose,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
                         OutlinedButton(
-                            onClick = { state.updateScript(DefaultBbScript) },
-                            shape = RoundedCornerShape(7.dp),
+                            onClick = { showRef = !showRef },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
-                            Text("Reset", style = MaterialTheme.typography.labelSmall)
+                            Text(if (showRef) "Editor" else "Quick Ref", style = MaterialTheme.typography.labelMedium)
                         }
                         Button(
                             onClick = {
                                 val res = runCatching {
-                                    BbeNativeBridge.runBbScript(state.scriptSource)
-                                }.getOrDefault("ERR: Native bridge unavailable")
-                                state.recordScriptResult(res)
+                                    BbeNativeBridge.runBbScript(activeSource)
+                                }.getOrElse { "ERR: ${it.message}" }
+                                val ok = !res.startsWith("ERR:")
+                                state.scriptStatusOk = ok
+                                state.scriptOutput = res
+                                state.log("Script check: $res")
                             },
-                            shape = RoundedCornerShape(7.dp),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
-                            Icon(BbeIcons.get("play"), contentDescription = null, modifier = Modifier.size(14.dp))
+                            Icon(
+                                imageVector = BbeIcons.get("play"),
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text("Run .bb", style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold))
+                            Text("Run & Check", style = MaterialTheme.typography.labelMedium)
                         }
                         TextButton(
                             onClick = onDismiss,
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
-                            Text("Close", style = MaterialTheme.typography.labelSmall)
+                            Text("Close", style = MaterialTheme.typography.labelMedium)
                         }
                     }
                 }
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = ".bb:",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    BbQuickSnippets.forEach { (label, snippet) ->
-                        Surface(
-                            shape = RoundedCornerShape(6.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.clickable {
-                                state.updateScript(state.scriptSource.trimEnd() + snippet + "\n")
+                if (showRef) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(220.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "BludosBitten (.bb) v1.0 Quick Reference",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        BbQuickRefItems.forEach { (syntax, desc) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = syntax,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.weight(0.46f)
+                                )
+                                Text(
+                                    text = desc,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.weight(0.54f)
+                                )
                             }
-                        ) {
-                            Text(
-                                text = "+ $label",
-                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                                color = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
                         }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        BbQuickSnippets.forEach { (label, snippet) ->
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.clickable {
+                                    updateActiveSource(activeSource.trimEnd() + snippet + "\n")
+                                }
+                            ) {
+                                Text(
+                                    text = "+ $label",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                    val lineCount = activeSource.count { it == '\n' } + 1
+                    val gutterText = remember(lineCount) {
+                        (1..lineCount).joinToString("\n") { it.toString().padStart(2, ' ') }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(210.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest)
+                            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
+                            .verticalScroll(rememberScrollState())
+                            .padding(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = gutterText,
+                            style = TextStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+                            )
+                        )
+                        BasicTextField(
+                            value = activeSource,
+                            onValueChange = { updateActiveSource(it) },
+                            textStyle = TextStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = MaterialTheme.colorScheme.onSurface
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
 
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-                BasicTextField(
-                    value = state.scriptSource,
-                    onValueChange = { state.updateScript(it) },
-                    textStyle = TextStyle(
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        color = MaterialTheme.colorScheme.onSurface
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(175.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.surfaceContainerLowest)
-                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(8.dp))
-                        .padding(10.dp)
+                Text(
+                    text = "Output: ${state.scriptOutput}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                    color = if (state.scriptStatusOk) MaterialTheme.colorScheme.onSurfaceVariant else BbeColors.AccentRose,
+                    maxLines = 2
                 )
-
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                    border = BorderStroke(
-                        1.dp,
-                        if (state.scriptStatusOk) BbeColors.AccentGreen.copy(alpha = 0.45f) else BbeColors.AccentRose.copy(alpha = 0.55f)
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        text = state.scriptOutput,
-                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                        color = if (state.scriptStatusOk) BbeColors.AccentGreen else BbeColors.AccentRose,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                    )
-                }
             }
         }
     }

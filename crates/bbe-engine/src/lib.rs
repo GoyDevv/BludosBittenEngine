@@ -10,7 +10,7 @@ pub use gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
     pick_gizmo_axis, pick_scene_node,
 };
-pub use playtest::{PlaytestSession, PlaytestState, PlaytestTickOutput, TransformSnapshot, TriggerEvent, TriggerZoneConfig};
+pub use playtest::{NodeScriptAttachment, PlaytestSession, PlaytestState, PlaytestTickOutput, TransformSnapshot, TriggerEvent, TriggerZoneConfig};
 pub use scene::{
     CelestialState, EnvironmentNode, MeshNode, NodeKind, PointLightNode, ResolvedDirectionalLight,
     SceneNode, SceneTree, SkyMode, SpotLightNode, SunLightNode,

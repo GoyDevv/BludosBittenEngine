@@ -11,7 +11,7 @@ use bbe_engine::gizmo::{
     pick_gizmo_axis, pick_scene_node,
 };
 use bbe_engine::playtest::{
-    PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerZoneConfig,
+    NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerZoneConfig,
 };
 use std::collections::HashMap;
 use bbe_engine::scene::SkyMode;
@@ -124,6 +124,21 @@ struct AudioCueEvent {
     looping: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct UiUpdateEvent {
+    node_id: u64,
+    is_progress: bool,
+    value: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Node2DState {
+    pos_x: f32,
+    pos_y: f32,
+    rot_deg: f32,
+    enabled: bool,
+}
+
 struct SharedEditorScene {
     params: LiveSceneParams,
     aspect: f32,
@@ -140,6 +155,10 @@ struct SharedEditorScene {
     input_x: f32,
     input_y: f32,
     input_pressed_mask: u64,
+    node_scripts: HashMap<u64, String>,
+    pending_ui_updates: Vec<UiUpdateEvent>,
+    nodes_2d: HashMap<u64, Node2DState>,
+    saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
 }
 
 impl Default for SharedEditorScene {
@@ -160,6 +179,10 @@ impl Default for SharedEditorScene {
             input_x: 0.0,
             input_y: 0.0,
             input_pressed_mask: 0,
+            node_scripts: HashMap::new(),
+            pending_ui_updates: Vec::new(),
+            nodes_2d: HashMap::new(),
+            saved_nodes_2d: None,
         }
     }
 }
@@ -397,6 +420,8 @@ impl SharedEditorScene {
             self.camera_nodes.remove(&node_id);
             self.trigger_zones.remove(&node_id);
             self.audio_sources.remove(&node_id);
+            self.node_scripts.remove(&node_id);
+            self.nodes_2d.remove(&node_id);
         }
         if self.params.selected_node_id == Some(node_id) {
             self.params.selected_node_id = None;
@@ -575,7 +600,7 @@ impl SharedEditorScene {
 
     fn set_playtest_mode(&mut self, playing: bool, script_source: &str) -> String {
         if playing {
-            let snapshots: Vec<TransformSnapshot> = self
+            let mut snapshots: Vec<TransformSnapshot> = self
                 .params
                 .objects
                 .iter()
@@ -592,14 +617,39 @@ impl SharedEditorScene {
                     }
                 })
                 .collect();
+            for (&nid, n2) in &self.nodes_2d {
+                if n2.enabled {
+                    snapshots.push(TransformSnapshot {
+                        id: nid,
+                        position: [n2.pos_x, n2.pos_y, 0.0],
+                        rotation_deg: [0.0, 0.0, n2.rot_deg],
+                        scale: [1.0, 1.0, 1.0],
+                        physics: PhysicsBodyConfig::default(),
+                    });
+                }
+            }
             match PlaytestSession::start(script_source, snapshots) {
                 Ok(mut session) => {
                     let triggers: Vec<TriggerZoneConfig> =
                         self.trigger_zones.values().copied().collect();
                     session.set_triggers(triggers);
                     self.saved_time_of_day = Some(self.params.time_of_day_hours);
+                    let attachments: Vec<NodeScriptAttachment> = self
+                        .node_scripts
+                        .iter()
+                        .map(|(&nid, src)| NodeScriptAttachment {
+                            node_id: nid,
+                            source: src.clone(),
+                        })
+                        .collect();
+                    if let Err(err) = session.attach_node_scripts(attachments) {
+                        self.playtest = None;
+                        return format!("ERR: {err}");
+                    }
+                    self.saved_nodes_2d = Some(self.nodes_2d.clone());
                     self.pending_audio_cues.clear();
                     self.pending_console_logs.clear();
+                    self.pending_ui_updates.clear();
                     for (&nid, src) in &self.audio_sources {
                         if src.enabled && src.play_on_start {
                             self.pending_audio_cues.push(AudioCueEvent {
@@ -632,7 +682,11 @@ impl SharedEditorScene {
             if let Some(t) = self.saved_time_of_day.take() {
                 self.params.time_of_day_hours = t;
             }
+            if let Some(saved2d) = self.saved_nodes_2d.take() {
+                self.nodes_2d = saved2d;
+            }
             self.pending_audio_cues.clear();
+            self.pending_ui_updates.clear();
             self.input_x = 0.0;
             self.input_y = 0.0;
             self.input_pressed_mask = 0;
@@ -672,11 +726,23 @@ impl SharedEditorScene {
                                     obj.position[2] += delta[2];
                                 }
                             }
+                            for (&nid, n2) in &mut self.nodes_2d {
+                                if n2.enabled && (id == 0 || nid == id) {
+                                    n2.pos_x += delta[0];
+                                    n2.pos_y += delta[1];
+                                }
+                            }
                         }
                         HostCommand::SetPos { id, pos } => {
                             for obj in &mut self.params.objects {
                                 if obj.id != 0 && (id == 0 || obj.id == id) {
                                     obj.position = pos;
+                                }
+                            }
+                            for (&nid, n2) in &mut self.nodes_2d {
+                                if n2.enabled && (id == 0 || nid == id) {
+                                    n2.pos_x = pos[0];
+                                    n2.pos_y = pos[1];
                                 }
                             }
                         }
@@ -688,11 +754,22 @@ impl SharedEditorScene {
                                     obj.rotation_deg[2] = (obj.rotation_deg[2] + delta_deg[2]).rem_euclid(360.0);
                                 }
                             }
+                            for (&nid, n2) in &mut self.nodes_2d {
+                                if n2.enabled && (id == 0 || nid == id) {
+                                    let d = if delta_deg[2].abs() > 1e-5 { delta_deg[2] } else { delta_deg[1] };
+                                    n2.rot_deg = (n2.rot_deg + d).rem_euclid(360.0);
+                                }
+                            }
                         }
                         HostCommand::SetRot { id, rot_deg } => {
                             for obj in &mut self.params.objects {
                                 if obj.id != 0 && (id == 0 || obj.id == id) {
                                     obj.rotation_deg = rot_deg;
+                                }
+                            }
+                            for (&nid, n2) in &mut self.nodes_2d {
+                                if n2.enabled && (id == 0 || nid == id) {
+                                    n2.rot_deg = rot_deg[2].rem_euclid(360.0);
                                 }
                             }
                         }
@@ -733,6 +810,20 @@ impl SharedEditorScene {
                                 volume,
                                 pitch,
                                 looping,
+                            });
+                        }
+                        HostCommand::SetUiValue { id, value } => {
+                            self.pending_ui_updates.push(UiUpdateEvent {
+                                node_id: id,
+                                is_progress: false,
+                                value: value as f32,
+                            });
+                        }
+                        HostCommand::SetUiProgress { id, progress } => {
+                            self.pending_ui_updates.push(UiUpdateEvent {
+                                node_id: id,
+                                is_progress: true,
+                                value: progress.clamp(0.0, 1.0),
                             });
                         }
                     }
@@ -1865,6 +1956,128 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestLogs<
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodeScript<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    enabled: jboolean,
+    source: JString<'local>,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    let src_text = unowned_env
+        .with_env(|env| {
+            let s = source.to_string();
+            let _ = env;
+            Ok::<_, jni::errors::Error>(s)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    if let Ok(mut scene) = scene_state().lock() {
+        if enabled && !src_text.trim().is_empty() {
+            scene.node_scripts.insert(node_id as u64, src_text);
+        } else {
+            scene.node_scripts.remove(&(node_id as u64));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertNode2D<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    pos_x: jfloat,
+    pos_y: jfloat,
+    rot_deg: jfloat,
+    enabled: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.nodes_2d.insert(
+            node_id as u64,
+            Node2DState {
+                pos_x,
+                pos_y,
+                rot_deg,
+                enabled,
+            },
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestUiUpdates<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JFloatArray<'local> {
+    let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
+        let updates = std::mem::take(&mut scene.pending_ui_updates);
+        let mut out = Vec::with_capacity(updates.len() * 3);
+        for u in updates {
+            out.push(u.node_id as f32);
+            out.push(if u.is_progress { 1.0 } else { 0.0 });
+            out.push(u.value);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_float_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytest2DTransforms<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JFloatArray<'local> {
+    let packed: Vec<f32> = if let Ok(scene) = scene_state().lock() {
+        let mut out = Vec::with_capacity(scene.nodes_2d.len() * 4);
+        for (&nid, n2) in &scene.nodes_2d {
+            if n2.enabled {
+                out.push(nid as f32);
+                out.push(n2.pos_x);
+                out.push(n2.pos_y);
+                out.push(n2.rot_deg);
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_float_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_stepPlaytest2D<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    dt: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        let _ = scene.step_playtest_if_active(dt.clamp(0.0, 0.05));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SharedEditorScene, active_backend_label, execute_bb_script};
@@ -2167,5 +2380,42 @@ on repeat(dt) {
         let cues = scene.drain_audio_cues();
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].sound_id, 2);
+    }
+
+    #[test]
+    fn playtest_2d_node_scripts_and_ui_updates_work_and_restore() {
+        let mut scene = SharedEditorScene::default();
+        scene.nodes_2d.insert(
+            7,
+            crate::Node2DState {
+                pos_x: 10.0,
+                pos_y: 20.0,
+                rot_deg: 0.0,
+                enabled: true,
+            },
+        );
+        scene.node_scripts.insert(
+            7,
+            r#"
+on repeat(dt) {
+    move(0, 100.0 * dt, 50.0 * dt, 0.0)
+    rotate(0, 0.0, 0.0, 90.0 * dt)
+    set_ui_value(11, 250.0)
+    set_ui_progress(12, 0.4)
+}
+"#.to_owned(),
+        );
+        assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
+        let _ = scene.step_playtest_frame_for_test(0.5).unwrap();
+        let n2 = scene.nodes_2d.get(&7).unwrap();
+        assert!((n2.pos_x - 60.0).abs() < 1e-3);
+        assert!((n2.pos_y - 45.0).abs() < 1e-3);
+        assert!((n2.rot_deg - 45.0).abs() < 1e-3);
+        assert_eq!(scene.pending_ui_updates.len(), 2);
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        let restored = scene.nodes_2d.get(&7).unwrap();
+        assert!((restored.pos_x - 10.0).abs() < 1e-3);
+        assert!((restored.pos_y - 20.0).abs() < 1e-3);
     }
 }

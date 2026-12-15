@@ -51,6 +51,11 @@ fun ViewportPanel(
             .fillMaxSize()
             .background(BbeColors.CanvasBg)
     ) {
+        if (state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D) {
+            Playtest2DViewport(state = state, modifier = Modifier.fillMaxSize())
+            PlaytestUiHudOverlay(state = state, modifier = Modifier.fillMaxSize())
+            return@Box
+        }
         if (!state.isPlaying && state.workspaceMode == WorkspaceMode.Mode2D) {
             Editor2DCanvas(state = state, modifier = Modifier.fillMaxSize())
             return@Box

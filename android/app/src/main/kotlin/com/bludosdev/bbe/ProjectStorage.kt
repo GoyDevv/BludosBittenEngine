@@ -373,6 +373,7 @@ object ProjectStorage {
                 put("layer", node.layer)
                 put("scriptEnabled", node.scriptEnabled)
                 put("scriptHookName", node.scriptHookName)
+                put("scriptSource", node.scriptSource)
                 put("iconKey", node.iconKey)
                 node.environment?.let { put("environment", serializeEnvironment(it)) }
                 node.sunLight?.let { put("sunLight", serializeSun(it)) }
@@ -574,7 +575,8 @@ object ProjectStorage {
                         tag = nObj.optString("tag", "Untagged"),
                         layer = nObj.optInt("layer", 0),
                         scriptEnabled = nObj.optBoolean("scriptEnabled", false),
-                        scriptHookName = nObj.optString("scriptHookName", "on_update"),
+                        scriptHookName = nObj.optString("scriptHookName", "on_repeat"),
+                        scriptSource = nObj.optString("scriptSource", ""),
                         iconKey = nObj.optString("iconKey", ""),
                         environment = envObj?.let { deserializeEnvironment(it) },
                         sunLight = sunObj?.let { deserializeSun(it) },

@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
@@ -325,6 +326,7 @@ data class SceneNode(
     val layer: Int = 0,
     val scriptEnabled: Boolean = false,
     val scriptHookName: String = "on_repeat",
+    val scriptSource: String = "",
     val iconKey: String = "",
     val environment: EnvironmentProps? = null,
     val sunLight: SunLightProps? = null,
@@ -427,6 +429,10 @@ class EditorStateHolder {
     var surfaceGeneration by mutableIntStateOf(0)
 
     var isDirty by mutableStateOf(false)
+    var editingScriptNodeId by mutableStateOf<Int?>(null)
+    val liveUiValues = mutableStateMapOf<Int, Float>()
+    val liveUiProgress = mutableStateMapOf<Int, Float>()
+    val live2DTransforms = mutableStateMapOf<Int, Triple<Float, Float, Float>>()
     var saveBannerText by mutableStateOf("")
 
     val canUndo: Boolean
@@ -1075,6 +1081,148 @@ class EditorStateHolder {
             nodes[idx] = cur.copy(uiControl = transform(cur.uiControl ?: UiControlProps()))
             markDirty()
         }
+    }
+
+    fun updateNodeScriptSource(nodeId: Int, source: String) {
+        val idx = nodes.indexOfFirst { it.id == nodeId }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(scriptEnabled = source.isNotBlank(), scriptSource = source)
+            scriptRevision++
+            markDirty()
+        }
+    }
+
+    fun clearPlaytestLiveOverrides() {
+        liveUiValues.clear()
+        liveUiProgress.clear()
+        live2DTransforms.clear()
+    }
+
+    fun applyStarterTemplate(templateId: String) {
+        pushUndoSnapshot()
+        nodes.clear()
+        nextNodeId = 1
+        clearPlaytestLiveOverrides()
+        when (templateId) {
+            "3d_sandbox" -> {
+                workspaceMode = WorkspaceMode.Mode3D
+                addNode(NodeKind.Environment)
+                addNode(NodeKind.SunLight)
+                addNode(NodeKind.Plane)
+                addNode(NodeKind.Cube)
+                val cubeIdx = nodes.indexOfLast { it.kind == NodeKind.Cube }
+                if (cubeIdx >= 0) {
+                    val c = nodes[cubeIdx]
+                    nodes[cubeIdx] = c.copy(
+                        mesh = (c.mesh ?: MeshProps()).copy(
+                            posY = 3.2f,
+                            physics = PhysicsProps(bodyEnabled = true, isStatic = false, mass = 1.5f, restitution = 0.45f)
+                        )
+                    )
+                }
+                addNode(NodeKind.Sphere)
+                val sphIdx = nodes.indexOfLast { it.kind == NodeKind.Sphere }
+                if (sphIdx >= 0) {
+                    val sp = nodes[sphIdx]
+                    nodes[sphIdx] = sp.copy(
+                        mesh = (sp.mesh ?: MeshProps()).copy(
+                            posX = 1.6f,
+                            posY = 4.6f,
+                            physics = PhysicsProps(bodyEnabled = true, isStatic = false, mass = 1.0f, restitution = 0.7f)
+                        )
+                    )
+                }
+                addNode(NodeKind.Camera)
+                scriptSource = """
+                    # 3D Physics Sandbox
+                    on once {
+                        log(1.0)
+                    }
+                """.trimIndent()
+                log("Loaded template: 3D Physics Sandbox")
+            }
+            "3d_player" -> {
+                workspaceMode = WorkspaceMode.Mode3D
+                addNode(NodeKind.Environment)
+                addNode(NodeKind.SunLight)
+                addNode(NodeKind.Plane)
+                addNode(NodeKind.Cube)
+                val playerId = nodes.last { it.kind == NodeKind.Cube }.id
+                addNode(NodeKind.TriggerZone)
+                val tzIdx = nodes.indexOfLast { it.kind == NodeKind.TriggerZone }
+                if (tzIdx >= 0) {
+                    val tz = nodes[tzIdx]
+                    nodes[tzIdx] = tz.copy(
+                        triggerZone = (tz.triggerZone ?: TriggerZoneProps()).copy(posX = 2.5f, posY = 0.8f, posZ = 0f)
+                    )
+                }
+                addNode(NodeKind.AudioSource)
+                addNode(NodeKind.UiJoystick)
+                addNode(NodeKind.UiButton)
+                addNode(NodeKind.UiLabel)
+                val lblId = nodes.last { it.kind == NodeKind.UiLabel }.id
+                workspaceMode = WorkspaceMode.Mode3D
+                scriptSource = """
+                    # Playable 3D Starter
+                    on once {
+                        set_ui_value($lblId, 0.0)
+                    }
+
+                    on repeat(dt) {
+                        move($playerId, input_x() * 4.5 * dt, 0.0, -input_y() * 4.5 * dt)
+                        if is_pressed(1) > 0.0 {
+                            rotate($playerId, 0.0, 180.0 * dt, 0.0)
+                        }
+                    }
+
+                    on trigger(other) {
+                        play_sound(1)
+                        set_ui_value($lblId, 10.0)
+                    }
+                """.trimIndent()
+                selectedNodeId = playerId
+                log("Loaded template: 3D Playable Starter")
+            }
+            "2d_arcade" -> {
+                addNode(NodeKind.Sprite2D)
+                val heroId = nodes.last { it.kind == NodeKind.Sprite2D }.id
+                addNode(NodeKind.Camera2D)
+                addNode(NodeKind.UiJoystick)
+                addNode(NodeKind.UiButton)
+                workspaceMode = WorkspaceMode.Mode2D
+                scriptSource = """
+                    # 2D Arcade Starter
+                    on repeat(dt) {
+                        move($heroId, input_x() * 180.0 * dt, input_y() * 180.0 * dt, 0.0)
+                        if is_pressed(1) > 0.0 {
+                            rotate($heroId, 0.0, 0.0, 240.0 * dt)
+                        }
+                    }
+                """.trimIndent()
+                selectedNodeId = heroId
+                log("Loaded template: 2D Arcade Starter")
+            }
+            "day_night" -> {
+                workspaceMode = WorkspaceMode.Mode3D
+                addNode(NodeKind.Environment)
+                addNode(NodeKind.SunLight)
+                addNode(NodeKind.Cube)
+                addNode(NodeKind.Sphere)
+                scriptSource = """
+                    # Dynamic Day/Night Cycle
+                    on once {
+                        set_time(6.5)
+                    }
+
+                    on repeat(dt) {
+                        rotate(0, 0.0, 35.0 * dt, 0.0)
+                    }
+                """.trimIndent()
+                log("Loaded template: Day/Night Demo")
+            }
+        }
+        markDirty()
     }
 
     private fun maybeSnap(v: Float, step: Float): Float {

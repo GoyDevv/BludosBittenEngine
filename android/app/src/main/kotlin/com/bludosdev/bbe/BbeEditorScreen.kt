@@ -381,8 +381,28 @@ private fun EditorWorkspaceScreen(
                             )
                         }
                     }
+                    NodeKind.Sprite2D, NodeKind.Camera2D -> {
+                        val n2 = node.node2d ?: Node2DProps()
+                        currentIds.add(nodeId)
+                        safeJni {
+                            BbeNativeBridge.upsertNode2D(
+                                nodeId = nodeId,
+                                posX = n2.posX,
+                                posY = n2.posY,
+                                rotDeg = n2.rotDeg,
+                                enabled = node.visible
+                            )
+                        }
+                    }
                     else -> Unit
                 }
+            }
+            safeJni {
+                BbeNativeBridge.setNodeScript(
+                    nodeId = nodeId,
+                    enabled = node.scriptEnabled && node.scriptSource.isNotBlank(),
+                    source = node.scriptSource
+                )
             }
         }
         val removedIds = syncedNativeIds - currentIds
@@ -417,6 +437,7 @@ private fun EditorWorkspaceScreen(
     LaunchedEffect(state.isPlaying, state.isPaused) {
         if (!state.isPlaying) {
             BbeAudioPlayer.stopAll()
+            state.clearPlaytestLiveOverrides()
             return@LaunchedEffect
         }
         while (state.isPlaying) {
@@ -438,6 +459,21 @@ private fun EditorWorkspaceScreen(
                 if (logs.isNotBlank()) {
                     logs.lineSequence().filter { it.isNotBlank() }.forEach { line ->
                         state.log(line)
+                    }
+                }
+                val uiUps = runCatching { BbeNativeBridge.drainPlaytestUiUpdates() }.getOrNull()
+                if (uiUps != null && uiUps.size >= 3) {
+                    var u = 0
+                    while (u + 2 < uiUps.size) {
+                        val targetId = uiUps[u].toInt()
+                        val isProg = uiUps[u + 1] > 0.5f
+                        val value = uiUps[u + 2]
+                        if (isProg) {
+                            state.liveUiProgress[targetId] = value
+                        } else {
+                            state.liveUiValues[targetId] = value
+                        }
+                        u += 3
                     }
                 }
             }
@@ -1095,27 +1131,54 @@ private fun ConsoleStrip(state: EditorStateHolder) {
 
 @Composable
 private fun AssetsStrip(state: EditorStateHolder) {
+    var activeTab by remember { mutableStateOf(0) }
     val files = remember(state.activeProject, state.saveBannerText, state.exportStatus) {
         ProjectStorage.listProjectFiles(state.activeProject)
+    }
+    val materialLibrary = remember {
+        listOf(
+            Triple("Gold", Color(0xFFFFCA28), Triple(1.0f, 0.78f, 0.22f) to (0.95f to 0.22f)),
+            Triple("Chrome", Color(0xFFE0E6ED), Triple(0.92f, 0.94f, 0.96f) to (1.0f to 0.08f)),
+            Triple("Cyan Neon", Color(0xFF26C6DA), Triple(0.15f, 0.85f, 0.95f) to (0.15f to 0.18f)),
+            Triple("Emerald", Color(0xFF4CAF50), Triple(0.18f, 0.78f, 0.42f) to (0.35f to 0.25f)),
+            Triple("Lava Red", Color(0xFFEF5350), Triple(0.92f, 0.24f, 0.18f) to (0.1f to 0.45f)),
+            Triple("Matte Clay", Color(0xFFBCAAA4), Triple(0.72f, 0.65f, 0.62f) to (0.0f to 0.92f)),
+            Triple("Obsidian", Color(0xFF263238), Triple(0.10f, 0.12f, 0.16f) to (0.65f to 0.15f))
+        )
+    }
+    val templates = remember {
+        listOf(
+            "3d_sandbox" to "3D Physics Sandbox",
+            "3d_player" to "3D Playable Starter",
+            "2d_arcade" to "2D Arcade Starter",
+            "day_night" to "Day/Night Demo"
+        )
     }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .height(92.dp)
+            .height(96.dp)
             .background(MaterialTheme.colorScheme.surfaceContainerLowest)
             .padding(horizontal = 10.dp, vertical = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(
-                text = "Project Files (${files.size})",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                listOf("Materials", "Templates", "Files (${files.size})").forEachIndexed { idx, label ->
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = if (activeTab == idx) FontWeight.Bold else FontWeight.Normal
+                        ),
+                        color = if (activeTab == idx) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.clickable { activeTab = idx }
+                    )
+                }
+            }
             Text(
                 text = "Icons (${BbeIcons.Catalog.size}+)",
                 style = MaterialTheme.typography.labelSmall,
@@ -1123,6 +1186,74 @@ private fun AssetsStrip(state: EditorStateHolder) {
                 modifier = Modifier.clickable { state.isIconCatalogOpen = true }
             )
         }
+        if (activeTab == 0) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                materialLibrary.forEach { (name, swatch, spec) ->
+                    val (rgb, mr) = spec
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.clickable {
+                            state.updateSelectedMesh { m ->
+                                m.copy(
+                                    colorR = rgb.first,
+                                    colorG = rgb.second,
+                                    colorB = rgb.third,
+                                    metallic = mr.first,
+                                    roughness = mr.second
+                                )
+                            }
+                            state.log("Applied material '$name'")
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(swatch)
+                            )
+                            Text(
+                                text = name,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            }
+        } else if (activeTab == 1) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                templates.forEach { (tid, label) ->
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        modifier = Modifier.clickable {
+                            state.applyStarterTemplate(tid)
+                        }
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        } else
         if (files.isEmpty()) {
             Text(
                 text = "Save project to write scene and script files to ${ProjectStorage.displayRootPath()}.",

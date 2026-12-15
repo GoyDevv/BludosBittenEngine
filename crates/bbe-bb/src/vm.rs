@@ -69,6 +69,8 @@ pub enum HostCommand {
     SetTime { hours: f32 },
     LogValue { value: f64 },
     PlaySound { id: u64 },
+    SetUiValue { id: u64, value: f64 },
+    SetUiProgress { id: u64, progress: f32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -645,6 +647,16 @@ impl Vm {
                             let bit = id_u64.min(63);
                             let pressed = ((self.host_pressed_mask >> bit) & 1) != 0;
                             *regs.add(base + a) = Value::from_f64(if pressed { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::SetUiValue as u8 => {
+                            let val = f64::from(f32_at(1));
+                            self.host_commands.push(HostCommand::SetUiValue { id: id_u64, value: val });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetUiProgress as u8 => {
+                            let prog = f32_at(1).clamp(0.0, 1.0);
+                            self.host_commands.push(HostCommand::SetUiProgress { id: id_u64, progress: prog });
+                            *regs.add(base + a) = Value::NIL;
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }

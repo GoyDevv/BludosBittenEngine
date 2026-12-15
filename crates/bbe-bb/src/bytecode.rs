@@ -74,6 +74,8 @@ pub enum HostFn {
     InputX = 11,
     InputY = 12,
     IsPressed = 13,
+    SetUiValue = 14,
+    SetUiProgress = 15,
 }
 
 #[inline]

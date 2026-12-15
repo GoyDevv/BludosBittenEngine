@@ -53,6 +53,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.delay
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -530,7 +531,24 @@ fun PlaytestUiHudOverlay(
                         }
                     }
                     else -> {
-                        UiControlVisual(node = node, ui = ui, selected = false, interactive = true)
+                        val liveVal = state.liveUiValues[node.id]
+                        val liveProg = state.liveUiProgress[node.id]
+                        val effectiveUi = when {
+                            node.kind == NodeKind.UiLabel && liveVal != null -> {
+                                val numStr = if (kotlin.math.abs(liveVal - liveVal.roundToInt()) < 1e-3f) {
+                                    liveVal.roundToInt().toString()
+                                } else {
+                                    String.format("%.1f", liveVal)
+                                }
+                                val base = ui.text.substringBefore(":").trim().ifBlank { node.name }
+                                ui.copy(text = "$base: $numStr")
+                            }
+                            node.kind == NodeKind.UiProgressBar && liveProg != null -> {
+                                ui.copy(progress = liveProg.coerceIn(0f, 1f))
+                            }
+                            else -> ui
+                        }
+                        UiControlVisual(node = node, ui = effectiveUi, selected = false, interactive = true)
                     }
                 }
             }
@@ -663,5 +681,87 @@ private fun UiJoystickVisual(
                 .background(Color.White.copy(alpha = 0.78f))
                 .border(1.dp, ringCol, CircleShape)
         )
+    }
+}
+
+
+@Composable
+fun Playtest2DViewport(
+    state: EditorStateHolder,
+    modifier: Modifier = Modifier
+) {
+    LaunchedEffect(state.isPlaying, state.isPaused) {
+        while (state.isPlaying) {
+            if (!state.isPaused) {
+                safeJni { BbeNativeBridge.stepPlaytest2D(1f / 60f) }
+                val raw = runCatching { BbeNativeBridge.drainPlaytest2DTransforms() }.getOrNull()
+                if (raw != null && raw.size >= 4) {
+                    var i = 0
+                    while (i + 3 < raw.size) {
+                        val nid = raw[i].toInt()
+                        state.live2DTransforms[nid] = Triple(raw[i + 1], raw[i + 2], raw[i + 3])
+                        i += 4
+                    }
+                }
+            }
+            delay(16L)
+        }
+    }
+
+    val nodes2D = state.nodes.filter { it.kind == NodeKind.Sprite2D && it.visible }
+    val activeCam2D = state.nodes.firstOrNull { it.kind == NodeKind.Camera2D && it.visible }?.node2d
+    val camZoom = (activeCam2D?.zoom ?: 1.0f).coerceIn(0.25f, 4.0f)
+    val camX = activeCam2D?.posX ?: 0f
+    val camY = activeCam2D?.posY ?: 0f
+
+    Canvas(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xFF10131A))
+    ) {
+        val cx = size.width * 0.5f - camX * camZoom
+        val cy = size.height * 0.5f + camY * camZoom
+        for (node in nodes2D) {
+            val p = node.node2d ?: Node2DProps()
+            val live = state.live2DTransforms[node.id]
+            val px = live?.first ?: p.posX
+            val py = live?.second ?: p.posY
+            val rot = live?.third ?: p.rotDeg
+            val nx = cx + px * camZoom
+            val ny = cy - py * camZoom
+            val w = (p.width * camZoom).coerceAtLeast(8f)
+            val h = (p.height * camZoom).coerceAtLeast(8f)
+            val fill = Color(
+                red = p.colorR.coerceIn(0f, 1f),
+                green = p.colorG.coerceIn(0f, 1f),
+                blue = p.colorB.coerceIn(0f, 1f),
+                alpha = p.opacity.coerceIn(0.05f, 1f)
+            )
+            rotate(degrees = -rot, pivot = Offset(nx, ny)) {
+                when (p.shape) {
+                    Shape2DStyle.Rect -> drawRoundRect(
+                        color = fill,
+                        topLeft = Offset(nx - w * 0.5f, ny - h * 0.5f),
+                        size = Size(w, h),
+                        cornerRadius = CornerRadius(6f, 6f)
+                    )
+                    Shape2DStyle.Circle -> drawOval(
+                        color = fill,
+                        topLeft = Offset(nx - w * 0.5f, ny - h * 0.5f),
+                        size = Size(w, h)
+                    )
+                    Shape2DStyle.Diamond -> {
+                        val path = Path().apply {
+                            moveTo(nx, ny - h * 0.5f)
+                            lineTo(nx + w * 0.5f, ny)
+                            lineTo(nx, ny + h * 0.5f)
+                            lineTo(nx - w * 0.5f, ny)
+                            close()
+                        }
+                        drawPath(path, color = fill)
+                    }
+                }
+            }
+        }
     }
 }
