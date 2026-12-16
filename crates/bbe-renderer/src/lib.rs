@@ -1,18 +1,21 @@
 #![deny(warnings)]
 
 pub mod csm;
+pub mod egui_pass;
 pub mod gi;
 pub mod gizmo_mesh;
 pub mod gles;
 pub mod mesh;
 pub mod pbr;
 pub mod pbr_shader;
+pub mod postfx_pass;
 pub mod quirks;
 pub mod shader;
 pub mod skybox;
 pub mod vulkan;
 pub mod vulkan_live;
 
+pub use egui_pass::{EGUI_WGSL, EguiVulkanPass};
 pub use gi::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2};
 pub use gizmo_mesh::{
     GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo, build_scale_gizmo,
@@ -22,6 +25,7 @@ pub use mesh::{
     AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape, SplitMesh,
 };
 pub use pbr::VulkanPbrOffscreenRenderer;
+pub use postfx_pass::{POSTFX_WGSL, PostFxUniform};
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use shader::{CompiledShader, compile_wgsl};
 pub use skybox::{

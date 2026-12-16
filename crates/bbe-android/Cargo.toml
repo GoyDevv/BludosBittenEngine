@@ -11,10 +11,11 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 bbe-bb = { workspace = true }
 bbe-core = { workspace = true }
+bbe-editor-ui = { path = "../bbe-editor-ui" }
 bbe-engine = { workspace = true }
 bbe-renderer = { workspace = true }
+egui = { workspace = true }
 jni = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-ndk = { version = "0.9.0", features = ["api-level-30"] }
 ndk-sys = "0.6.0"

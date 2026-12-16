@@ -1,0 +1,270 @@
+#![deny(warnings)]
+
+mod bottom_dock;
+mod explorer;
+pub mod model;
+mod playtest;
+mod properties;
+pub mod studio;
+pub mod theme;
+mod viewport;
+
+pub use model::*;
+pub use studio::{BbeStudioUi, BottomTab, ConsoleEntry, ConsoleLevel, ScriptTab, StudioAction, StudioFrameOutput};
+pub use theme::{Palette, apply_studio_theme};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bbe_renderer::vulkan_live::LiveSceneParams;
+    use egui::{RawInput, Rect, pos2, vec2};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_storage_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("bbe_editor_ui_test_{tag}_{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn run_headless_frame(
+        studio: &mut BbeStudioUi,
+        ctx: &egui::Context,
+        screen_px: [u32; 2],
+        ppp: f32,
+    ) -> StudioFrameOutput {
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(screen_px[0] as f32 / ppp, screen_px[1] as f32 / ppp),
+        ));
+        let mut frame_out = StudioFrameOutput {
+            viewport_rect_px: None,
+            wants_keyboard: false,
+            actions: Vec::new(),
+        };
+        let _ = ctx.run(raw, |c| {
+            frame_out = studio.update_frame(c, screen_px, ppp, 60.0, "Vulkan", 0.4, 0.2);
+        });
+        frame_out
+    }
+
+    #[test]
+    fn hierarchy_root_invariant_environment_and_screen_gui_siblings() {
+        let mut doc = SceneDocument::from_template("Test", "empty_3d");
+        let env_id = doc.environment_id().expect("Environment root must exist");
+        assert_eq!(doc.node_by_id(env_id).unwrap().parent_id, None);
+        assert!(!doc.remove_node(env_id));
+
+        let btn_id = doc.add_node(NodeKind::UiButton, Some(env_id));
+        let gui_id = doc.screen_gui_id().expect("ScreenGUI root must be created");
+        assert_eq!(doc.node_by_id(gui_id).unwrap().parent_id, None);
+        assert_ne!(gui_id, env_id);
+        assert_eq!(doc.node_by_id(btn_id).unwrap().parent_id, Some(gui_id));
+
+        let frame_id = doc.add_node(NodeKind::UiPanel, Some(gui_id));
+        assert_eq!(doc.node_by_id(frame_id).unwrap().parent_id, Some(gui_id));
+        let lbl_id = doc.add_node(NodeKind::UiLabel, Some(frame_id));
+        assert_eq!(doc.node_by_id(lbl_id).unwrap().parent_id, Some(frame_id));
+
+        let mut props = doc.node_by_id(btn_id).unwrap().ui.clone();
+        props.offset_x_pct = 999.0;
+        props.offset_y_pct = -50.0;
+        props.clamp_to_viewport();
+        assert!(props.offset_x_pct <= 100.0 - props.width_pct);
+        assert!(props.offset_y_pct >= 0.0);
+    }
+
+    #[test]
+    fn storage_roundtrip_projects_scenes_and_prefabs() {
+        let root = temp_storage_dir("storage");
+        let storage = StorageManager::new(root.clone());
+
+        let settings = storage
+            .create_project("AlphaGame", "3d_physics")
+            .expect("create project");
+        assert_eq!(settings.app_name, "AlphaGame");
+        assert!(storage.list_projects().contains(&"AlphaGame".to_string()));
+        assert!(storage.list_scenes("AlphaGame").contains(&"Main".to_string()));
+
+        let mut loaded = storage.load_scene("AlphaGame", "Main").expect("load scene");
+        loaded.post_process.bloom_enabled = true;
+        loaded.post_process.dof_enabled = true;
+        loaded.post_process.motion_blur_enabled = true;
+        let cube_id = loaded.add_node(NodeKind::Cube, None);
+        storage
+            .save_scene("AlphaGame", "Level2", &loaded)
+            .expect("save scene");
+        let reloaded = storage
+            .load_scene("AlphaGame", "Level2")
+            .expect("reload scene");
+        assert_eq!(reloaded.post_process.bloom_enabled, true);
+        assert_eq!(reloaded.post_process.dof_enabled, true);
+        assert_eq!(reloaded.post_process.motion_blur_enabled, true);
+        assert!(reloaded.node_by_id(cube_id).is_some());
+
+        let prefab_node = reloaded.node_by_id(cube_id).unwrap().clone();
+        storage
+            .save_prefab("AlphaGame", "CratePrefab", &prefab_node)
+            .expect("save prefab");
+        assert!(
+            storage
+                .list_prefabs("AlphaGame")
+                .contains(&"CratePrefab".to_string())
+        );
+        let loaded_prefab = storage
+            .load_prefab("AlphaGame", "CratePrefab")
+            .expect("load prefab");
+        assert_eq!(loaded_prefab.kind, NodeKind::Cube);
+
+        storage.delete_prefab("AlphaGame", "CratePrefab").expect("delete prefab");
+        assert!(!storage.list_prefabs("AlphaGame").contains(&"CratePrefab".to_string()));
+
+        storage.delete_scene("AlphaGame", "Level2").expect("delete scene");
+        assert!(!storage.list_scenes("AlphaGame").contains(&"Level2".to_string()));
+
+        storage.delete_project("AlphaGame").expect("delete project");
+        assert!(!storage.list_projects().contains(&"AlphaGame".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headless_egui_modes_docks_ui_overlay_and_playtest() {
+        let root = temp_storage_dir("headless");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let screen = [1920, 1080];
+        let ppp = 1.5;
+
+        let pm_out = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        assert_eq!(pm_out.viewport_rect_px, Some([0.0, 0.0, 0.0, 0.0]));
+
+        studio
+            .storage
+            .create_project("DemoProj", "day_night")
+            .expect("create project");
+        studio.open_project("DemoProj");
+        let _btn = studio.add_node_and_select(NodeKind::UiButton);
+        assert!(studio.ui_overlay_enabled);
+
+        let edit_3d_full = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        let r_full = edit_3d_full.viewport_rect_px.expect("3D viewport rect");
+        assert!(r_full[2] > 200.0 && r_full[3] > 200.0);
+
+        studio.explorer_minimized = true;
+        studio.properties_minimized = true;
+        let edit_3d_min = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        let r_min = edit_3d_min.viewport_rect_px.expect("minimized 3D viewport rect");
+        assert!(r_min[2] > r_full[2]);
+
+        studio.explorer_minimized = false;
+        studio.properties_minimized = false;
+        studio.workspace_mode = WorkspaceMode::Mode2D;
+        let edit_2d = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        assert_eq!(edit_2d.viewport_rect_px, Some([0.0, 0.0, 0.0, 0.0]));
+
+        studio.workspace_mode = WorkspaceMode::Mode3D;
+        studio.playtest_running = true;
+        studio.playtest_window_mode = PlaytestWindowMode::Fullscreen;
+        let pt_full = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        assert_eq!(pt_full.viewport_rect_px, Some([0.0, 0.0, 1920.0, 1080.0]));
+
+        studio.playtest_window_mode = PlaytestWindowMode::Windowed;
+        let pt_win = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        let r_win = pt_win.viewport_rect_px.expect("windowed playtest rect");
+        assert!(r_win[2] > 100.0 && r_win[3] > 80.0);
+
+        let mut live = LiveSceneParams::default();
+        studio.scene.post_process.tonemap_mode = 2;
+        studio.scene.post_process.dof_enabled = true;
+        studio.scene.post_process.dof_aperture = 0.6;
+        studio.scene.post_process.motion_blur_enabled = true;
+        studio.scene.post_process.motion_blur_intensity = 0.4;
+        studio.sync_to_live_params(&mut live);
+        assert_eq!(live.tonemap_mode, 2);
+        assert!((live.dof_aperture - 0.6).abs() < 1e-4);
+        assert!((live.motion_blur_intensity - 0.4).abs() < 1e-4);
+        assert!(!live.objects.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effectively_visible_respects_ancestors_and_cycles() {
+        let mut doc = SceneDocument::from_template("VisTest", "empty_3d");
+        let gui_id = doc.ensure_screen_gui_root();
+        let frame_id = doc.add_node(NodeKind::UiPanel, Some(gui_id));
+        let btn_id = doc.add_node(NodeKind::UiButton, Some(frame_id));
+        let cube_id = doc.add_node(NodeKind::Cube, None);
+
+        assert!(doc.is_effectively_visible(gui_id));
+        assert!(doc.is_effectively_visible(frame_id));
+        assert!(doc.is_effectively_visible(btn_id));
+        assert!(doc.is_effectively_visible(cube_id));
+
+        doc.node_by_id_mut(frame_id).unwrap().visible = false;
+        assert!(!doc.is_effectively_visible(frame_id));
+        assert!(!doc.is_effectively_visible(btn_id));
+        assert!(doc.is_effectively_visible(gui_id));
+
+        doc.node_by_id_mut(frame_id).unwrap().visible = true;
+        doc.node_by_id_mut(gui_id).unwrap().visible = false;
+        assert!(!doc.is_effectively_visible(btn_id));
+
+        doc.node_by_id_mut(gui_id).unwrap().visible = true;
+        doc.node_by_id_mut(frame_id).unwrap().parent_id = Some(btn_id);
+        assert!(!doc.is_effectively_visible(btn_id));
+        assert!(!doc.is_effectively_visible(999_999));
+    }
+
+    #[test]
+    fn start_playtest_resets_window_mode_to_fullscreen_and_stop_releases_inputs() {
+        let root = temp_storage_dir("playtest_reset");
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio.playtest_window_mode = PlaytestWindowMode::Windowed;
+
+        let mut actions = Vec::new();
+        studio.start_playtest(&mut actions);
+        assert!(studio.playtest_running);
+        assert!(!studio.playtest_paused);
+        assert_eq!(studio.playtest_window_mode, PlaytestWindowMode::Fullscreen);
+        assert!(actions.contains(&StudioAction::StartPlaytest));
+
+        studio.joystick_axis = [0.75, -0.5];
+        studio.pressed_ui_buttons.insert(42);
+        let mut stop_actions = Vec::new();
+        studio.stop_playtest(&mut stop_actions);
+        assert!(!studio.playtest_running);
+        assert!(studio.pressed_ui_buttons.is_empty());
+        assert_eq!(studio.joystick_axis, [0.0, 0.0]);
+        assert!(stop_actions.contains(&StudioAction::UiInputAxis(0.0, 0.0)));
+        assert!(stop_actions.contains(&StudioAction::UiButtonState(42, false)));
+        assert!(stop_actions.contains(&StudioAction::StopPlaytest));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ao_disabled_syncs_zero_intensity() {
+        let root = temp_storage_dir("ao_sync");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let mut live = LiveSceneParams::default();
+
+        studio.scene.post_process.ao_enabled = false;
+        studio.scene.post_process.ao_intensity = 1.4;
+        studio.sync_to_live_params(&mut live);
+        assert_eq!(live.ao_intensity, 0.0);
+
+        studio.scene.post_process.ao_enabled = true;
+        studio.scene.post_process.ao_intensity = 0.85;
+        studio.sync_to_live_params(&mut live);
+        assert!((live.ao_intensity - 0.85).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -121,7 +121,7 @@ fn fs_grid(in: GridVsOut) -> GridFsOut {
     let cam_vec = world_pos - scene.camera_pos.xyz;
     let cam_dist = length(cam_vec);
     let view_dir = cam_vec / max(cam_dist, 1e-4);
-    let dist_fade = exp(-cam_dist * 0.028) * smoothstep(95.0, 10.0, cam_dist);
+    let dist_fade = exp(-cam_dist * 0.028) * (1.0 - smoothstep(10.0, 95.0, cam_dist));
     let angle_fade = smoothstep(0.015, 0.14, abs(view_dir.y));
     let fade = dist_fade * angle_fade;
 
@@ -295,7 +295,7 @@ fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
             let off = vec2<f32>(f32(dx), f32(dy)) * texel * 1.35;
-            let s_depth = textureSample(shadow_tex, shadow_sampler, uv + off);
+            let s_depth = textureSampleLevel(shadow_tex, shadow_sampler, uv + off, 0);
             if (depth - bias <= s_depth) {
                 vis = vis + 1.0;
             }
@@ -303,181 +303,6 @@ fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     }
     let raw_vis = vis / 9.0;
     return mix(1.0, raw_vis, horizon_fade);
-}
-
-fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - 0.00232;
-}
-
-fn agx_tonemap_srgb(color: vec3<f32>) -> vec3<f32> {
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
-    );
-    let agx_mat_inv = mat3x3<f32>(
-        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116)
-    );
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-    var val = agx_mat * max(color, vec3<f32>(1e-6));
-    val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
-    val = agx_default_contrast_approx(val);
-    val = agx_mat_inv * val;
-    return clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn aces_tonemap_srgb(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    let mapped = clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
-    return pow(mapped, vec3<f32>(1.0 / 2.2));
-}
-
-fn reinhard_tonemap_srgb(x: vec3<f32>) -> vec3<f32> {
-    let mapped = x / (x + vec3<f32>(1.0));
-    return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
-}
-
-fn linear_tonemap_srgb(x: vec3<f32>) -> vec3<f32> {
-    return clamp(pow(max(x, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
-}
-
-fn hash12(p: vec2<f32>) -> f32 {
-    let p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
-    let d = dot(p3, vec3<f32>(p3.y + 33.33, p3.z + 33.33, p3.x + 33.33));
-    return fract((p3.x + p3.y) * p3.z + d);
-}
-
-fn apply_post_process(hdr_in: vec3<f32>, frag_xy: vec2<f32>, cam_dist: f32) -> vec3<f32> {
-    let tonemap_mode = scene.post_params_a.x;
-    let pp_exposure = max(scene.post_params_a.y, 0.05);
-    let contrast = scene.post_params_a.z;
-    let saturation = scene.post_params_a.w;
-
-    let vig_int = scene.post_params_b.x;
-    let vig_smooth = max(scene.post_params_b.y, 0.05);
-    let bloom_int = scene.post_params_b.z;
-    let bloom_thresh = scene.post_params_b.w;
-
-    let grain_int = scene.post_params_c.y;
-    let temp = scene.post_params_c.z;
-    let tint = scene.post_params_c.w;
-
-    let chroma = scene.post_params_d.x;
-    let sharpen = scene.post_params_d.y;
-    let frame_t = scene.post_params_d.w;
-
-    let dof_focus = scene.post_params_e.x;
-    let dof_aperture = scene.post_params_e.y;
-    let mb_int = scene.post_params_e.z;
-    let mb_shutter = scene.post_params_e.w;
-
-    var hdr = max(hdr_in, vec3<f32>(0.0)) * pp_exposure;
-
-    var bloom_lift = vec3<f32>(0.0);
-    if (bloom_int > 0.001) {
-        let luma = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let excess = max(luma - bloom_thresh * 0.45, 0.0);
-        let knee = excess / (excess + 0.45);
-        hdr = hdr + hdr * (knee * bloom_int * 1.45);
-        bloom_lift = hdr * (knee * bloom_int * 0.24);
-    }
-
-    var col: vec3<f32>;
-    if (tonemap_mode > 2.5) {
-        col = linear_tonemap_srgb(hdr);
-    } else if (tonemap_mode > 1.5) {
-        col = reinhard_tonemap_srgb(hdr);
-    } else if (tonemap_mode > 0.5) {
-        col = aces_tonemap_srgb(hdr);
-    } else {
-        col = agx_tonemap_srgb(hdr);
-    }
-
-    col = clamp(col + bloom_lift, vec3<f32>(0.0), vec3<f32>(1.0));
-
-    let gx = dpdx(col);
-    let gy = dpdy(col);
-
-    if (dof_aperture > 0.01) {
-        let coc = clamp(abs(cam_dist - dof_focus) / max(dof_aperture * 2.2, 0.5), 0.0, 1.0)
-            * smoothstep(0.01, 0.25, dof_aperture);
-        if (coc > 0.001) {
-            let defocus_luma = vec3<f32>(dot(col, vec3<f32>(0.2126, 0.7152, 0.0722)));
-            let haze_col = mix(defocus_luma, vec3<f32>(0.52, 0.58, 0.68), 0.35);
-            let softened = col - (gx + gy) * (coc * 0.55);
-            col = clamp(mix(softened, haze_col, coc * 0.48), vec3<f32>(0.0), vec3<f32>(1.0));
-        }
-    }
-
-    let vel_speed = scene.camera_velocity.z;
-    if (mb_int > 0.001 && vel_speed > 0.0005) {
-        let vel_dir = scene.camera_velocity.xy / max(vel_speed, 1e-4);
-        let smear = (gx * vel_dir.x + gy * vel_dir.y) * clamp(vel_speed * 22.0, 0.0, 1.5) * (mb_int * mb_shutter * 1.6);
-        col = clamp(col - smear, vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-
-    if (sharpen > 0.001) {
-        let edge_boost = (gx + gy) * (sharpen * 1.45);
-        let luma_sh = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
-        col = clamp(col + edge_boost + (col - vec3<f32>(luma_sh)) * (sharpen * 0.18), vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-
-    if (abs(temp) > 0.001 || abs(tint) > 0.001) {
-        let warm = vec3<f32>(1.0 + temp * 0.28, 1.0 + tint * 0.18, 1.0 - temp * 0.28);
-        col = clamp(col * warm, vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-
-    col = clamp((col - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
-    let luma_s = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
-    col = clamp(mix(vec3<f32>(luma_s), col, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
-
-    let uv = frag_xy * scene.screen_size.zw;
-    let centered = uv - vec2<f32>(0.5, 0.5);
-    let dist = length(centered) * 1.4142135;
-
-    if (chroma > 0.001) {
-        let r_shift = (gx.r * centered.x + gy.r * centered.y) * (chroma * 16.0);
-        let b_shift = (gx.b * centered.x + gy.b * centered.y) * (chroma * 16.0);
-        let fringe = dist * chroma * 0.26;
-        col = clamp(
-            vec3<f32>(
-                col.r * (1.0 + fringe) + r_shift,
-                col.g,
-                col.b * (1.0 - fringe * 0.75) - b_shift
-            ),
-            vec3<f32>(0.0),
-            vec3<f32>(1.0)
-        );
-    }
-
-    if (vig_int > 0.001) {
-        let edge_start = clamp(0.76 - vig_smooth * 0.56, 0.10, 0.78);
-        let vig = pow(smoothstep(edge_start, 1.04, dist), 1.15);
-        col = col * (1.0 - vig * clamp(vig_int, 0.0, 1.0));
-    }
-
-    if (grain_int > 0.001) {
-        let n = hash12(frag_xy + vec2<f32>(frame_t * 17.0, frame_t * 31.0)) - 0.5;
-        col = clamp(col + vec3<f32>(n * grain_int * 0.24), vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-
-    return col;
 }
 
 @fragment
@@ -495,7 +320,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 
     let shading_mode = scene.post_params_d.z;
     if (shading_mode > 1.5) {
-        return vec4<f32>(apply_post_process(albedo, in.clip_pos.xy, cam_dist), 1.0);
+        return vec4<f32>(max(albedo, vec3<f32>(0.0)), 1.0);
     }
 
     let a = rough * rough;
@@ -575,6 +400,6 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color * 0.35, vec3<f32>(0.35, 0.78, 1.0), wire);
     }
 
-    return vec4<f32>(apply_post_process(color * 0.95, in.clip_pos.xy, cam_dist), 1.0);
+    return vec4<f32>(max(color * 0.95, vec3<f32>(0.0)), 1.0);
 }
 "#;

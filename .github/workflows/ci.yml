@@ -17,7 +17,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
       - name: Check zero code comments in Rust and Kotlin
         run: |
-          if grep -rnE '(^|\s)(//|/\*)' crates/ android/app/src/main/kotlin/ --include='*.rs' --include='*.kt'; then
+          if grep -rnE '(^|\s)(//|/\*)' crates/ android/app/src/main/kotlin/ android/build.gradle.kts android/app/build.gradle.kts android/settings.gradle.kts --include='*.rs' --include='*.kt' --include='*.kts'; then
             echo "Code comments are forbidden by AGENT_RULES.md"
             exit 1
           fi
@@ -60,7 +60,27 @@ jobs:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.2.13676358
         run: |
           cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -P 30 -o android/app/src/main/jniLibs build --release -p bbe-android
-          ${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf -l android/app/src/main/jniLibs/arm64-v8a/libbbe_android.so | grep -E 'LOAD|0x4000'
+          READELF="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          for ABI in arm64-v8a x86_64; do
+            SO="android/app/src/main/jniLibs/${ABI}/libbbe_android.so"
+            "${READELF}" -W -l "${SO}" | awk '
+              $1 == "LOAD" {
+                found = 1
+                print
+                if ($NF != "0x4000") {
+                  printf "ERROR: %s LOAD segment alignment is %s (expected 0x4000)\n", so, $NF > "/dev/stderr"
+                  bad = 1
+                }
+              }
+              END {
+                if (!found) {
+                  printf "ERROR: no LOAD segments found in %s\n", so > "/dev/stderr"
+                  exit 1
+                }
+                if (bad) exit 1
+              }
+            ' so="${SO}"
+          done
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:

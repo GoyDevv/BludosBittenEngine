@@ -1,187 +1,424 @@
 package com.bludosdev.bbe
 
+import android.app.Activity
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
+import android.text.InputType
+import android.view.Choreographer
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.Surface
-import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-
-internal inline fun safeJni(block: () -> Unit) {
-    try {
-        block()
-    } catch (_: Throwable) {
-    }
-}
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
+import java.io.File
 
 object BbeNativeBridge {
     init {
         System.loadLibrary("bbe_android")
     }
 
-    external fun engineVersion(): String
-    external fun activeBackendName(): String
-    external fun measuredRenderFps(): Float
-    external fun getCameraOrientation(): FloatArray
-    external fun onSurfaceCreated(surface: Surface, width: Int, height: Int)
-    external fun onSurfaceChanged(width: Int, height: Int)
-    external fun onSurfaceDestroyed()
-    external fun updateEnvironment(
-        skyMode: Int,
-        timeOfDayHours: Float,
-        turbidity: Float,
-        giIntensity: Float,
-        exposure: Float,
-        sunAngleDeg: Float,
-        atmosphereDensity: Float
-    )
-    external fun updatePostProcess(
-        tonemapMode: Int,
-        ppExposure: Float,
-        contrast: Float,
-        saturation: Float,
-        vignetteIntensity: Float,
-        vignetteSmoothness: Float,
-        bloomIntensity: Float,
-        bloomThreshold: Float,
-        aoIntensity: Float,
-        grainIntensity: Float,
-        temperature: Float,
-        tint: Float,
-        chromaticIntensity: Float,
-        sharpenStrength: Float
-    )
-    external fun updatePostProcessExtended(
-        dofFocusDist: Float,
-        dofAperture: Float,
-        motionBlurIntensity: Float,
-        motionBlurShutter: Float
-    )
-    external fun updateViewportOptions(
-        isOrtho: Boolean,
-        shadingMode: Int,
-        snapEnabled: Boolean
-    )
-    external fun updateSunLight(enabled: Boolean, intensity: Float, castShadows: Boolean)
-    external fun orbitCamera(deltaYaw: Float, deltaPitch: Float, deltaZoom: Float)
-    external fun runBbScript(source: String): String
-    external fun panCamera(deltaRight: Float, deltaUp: Float)
-    external fun setNodeParent(id: Long, parentId: Long)
-    external fun upsertCameraNode(
-        nodeId: Long,
-        px: Float,
-        py: Float,
-        pz: Float,
-        rx: Float,
-        ry: Float,
-        rz: Float,
-        fovDeg: Float,
-        nearClip: Float,
-        farClip: Float,
-        isMain: Boolean,
-        enabled: Boolean
-    )
-    external fun upsertTriggerZone(
-        nodeId: Long,
-        px: Float,
-        py: Float,
-        pz: Float,
-        sx: Float,
-        sy: Float,
-        sz: Float,
-        oneShot: Boolean,
-        enabled: Boolean
-    )
-    external fun upsertAudioSource(
-        nodeId: Long,
-        volume: Float,
-        pitch: Float,
-        looping: Boolean,
-        playOnStart: Boolean,
-        enabled: Boolean
-    )
+    external fun studioSetStorageRoot(path: String)
+    external fun studioOnSurfaceCreated(surface: Surface, width: Int, height: Int, density: Float)
+    external fun studioOnSurfaceChanged(width: Int, height: Int, density: Float)
+    external fun studioOnSurfaceDestroyed()
+    external fun studioOnPointerEvent(action: Int, xPx: Float, yPx: Float, pointerId: Int)
+    external fun studioOnPinchZoom(scaleFactor: Float, panDxPx: Float, panDyPx: Float)
+    external fun studioOnTextInput(text: String)
+    external fun studioOnKeyEvent(androidKeyCode: Int, pressed: Boolean)
+    external fun studioRenderFrame(): Boolean
     external fun drainPlaytestAudioCues(): FloatArray
-    external fun drainPlaytestLogs(): String
-    external fun setPlaytestInput(moveX: Float, moveY: Float, pressedMask: Long)
-    external fun setNodeScript(nodeId: Long, enabled: Boolean, source: String)
-    external fun upsertNode2D(nodeId: Long, posX: Float, posY: Float, rotDeg: Float, enabled: Boolean)
-    external fun setNode2DPhysics(
-        nodeId: Long,
-        bodyEnabled: Boolean,
-        isStatic: Boolean,
-        gravityScale: Float,
-        restitution: Float,
-        isTrigger: Boolean
-    )
-    external fun upsertTilemap2D(
-        nodeId: Long,
-        originX: Float,
-        originY: Float,
-        tileSize: Float,
-        collisionEnabled: Boolean,
-        flatCells: IntArray
-    )
-    external fun removeTilemap2D(nodeId: Long)
-    external fun drainPlaytestUiUpdates(): FloatArray
-    external fun drainPlaytest2DTransforms(): FloatArray
-    external fun drainPlaytestParticleBursts(): IntArray
-    external fun drainPlaytestSceneLoads(): IntArray
-    external fun drainPlaytestVisibilityUpdates(): IntArray
-    external fun stepPlaytest2D(dt: Float)
-    external fun focusCameraOn(x: Float, y: Float, z: Float, distance: Float)
-    external fun setGizmoMode(mode: Int)
-    external fun setSelectedNode(nodeId: Long)
-    external fun onViewportTap(normX: Float, normY: Float): Long
-    external fun onViewportDragStart(normX: Float, normY: Float): Int
-    external fun onViewportDragMove(normX: Float, normY: Float): FloatArray
-    external fun onViewportDragEnd()
-    external fun upsertSceneNode(
-        nodeId: Long,
-        kind: Int,
-        px: Float,
-        py: Float,
-        pz: Float,
-        rx: Float,
-        ry: Float,
-        rz: Float,
-        sx: Float,
-        sy: Float,
-        sz: Float,
-        r: Float,
-        g: Float,
-        b: Float,
-        metallic: Float,
-        roughness: Float,
-        intensity: Float,
-        range: Float,
-        enabled: Boolean
-    )
-    external fun removeSceneNode(nodeId: Long)
-    external fun setNodePhysics(
-        nodeId: Long,
-        enabled: Boolean,
-        isStatic: Boolean,
-        mass: Float,
-        restitution: Float,
-        gravityScale: Float
-    )
-    external fun setPlaytestMode(playing: Boolean, scriptSource: String): String
-    external fun setPlaytestPaused(paused: Boolean)
-    external fun exportProjectPak(
-        appName: String,
-        packageId: String,
-        outputPath: String,
-        scriptSource: String
-    ): String
-    external fun getActiveLightCount(): Int
-    external fun getDynamicObjectCount(): Int
 }
 
-class MainActivity : ComponentActivity() {
+private class StudioSurfaceView(context: Context) : SurfaceView(context) {
+    private var multiTouchActive = false
+    private var hasLastCentroid = false
+    private var lastCx = 0f
+    private var lastCy = 0f
+
+    private val scaleDetector = ScaleGestureDetector(
+        context,
+        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                val sf = detector.scaleFactor
+                if (sf.isFinite() && sf > 0f) {
+                    BbeNativeBridge.studioOnPinchZoom(sf, 0f, 0f)
+                }
+                return true
+            }
+        }
+    )
+
+    init {
+        isFocusable = true
+        isFocusableInTouchMode = true
+        scaleDetector.isQuickScaleEnabled = false
+    }
+
+    override fun onCheckIsTextEditor(): Boolean = true
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection {
+        outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
+            InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+            InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
+        return object : BaseInputConnection(this, false) {
+            private var composingLength = 0
+
+            private fun clearComposing() {
+                for (i in 0 until composingLength) {
+                    BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_DEL, true)
+                    BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_DEL, false)
+                }
+                composingLength = 0
+            }
+
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                clearComposing()
+                val s = text?.toString().orEmpty()
+                if (s.isNotEmpty()) {
+                    BbeNativeBridge.studioOnTextInput(s)
+                }
+                return true
+            }
+
+            override fun setComposingText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                clearComposing()
+                val s = text?.toString().orEmpty()
+                if (s.isNotEmpty()) {
+                    BbeNativeBridge.studioOnTextInput(s)
+                    composingLength = s.codePointCount(0, s.length)
+                }
+                return true
+            }
+
+            override fun finishComposingText(): Boolean {
+                composingLength = 0
+                return super.finishComposingText()
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                val count = beforeLength.coerceAtLeast(1)
+                composingLength = (composingLength - count).coerceAtLeast(0)
+                for (i in 0 until count) {
+                    BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_DEL, true)
+                    BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_DEL, false)
+                }
+                return true
+            }
+
+            override fun performEditorAction(editorAction: Int): Boolean {
+                clearComposing()
+                BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ENTER, true)
+                BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ENTER, false)
+                return true
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                val pressed = event.action == KeyEvent.ACTION_DOWN
+                if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+                    if (pressed && event.keyCode == KeyEvent.KEYCODE_DEL && composingLength > 0) {
+                        composingLength -= 1
+                    }
+                    BbeNativeBridge.studioOnKeyEvent(event.keyCode, pressed)
+                }
+                return true
+            }
+        }
+    }
+
+    private fun isStudioKey(keyCode: Int, event: KeyEvent): Boolean {
+        return when (keyCode) {
+            KeyEvent.KEYCODE_DEL,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER,
+            KeyEvent.KEYCODE_FORWARD_DEL,
+            KeyEvent.KEYCODE_TAB,
+            KeyEvent.KEYCODE_ESCAPE,
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_DPAD_RIGHT -> true
+            else -> event.unicodeChar >= 32
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (!isStudioKey(keyCode, event)) {
+            return super.onKeyDown(keyCode, event)
+        }
+        BbeNativeBridge.studioOnKeyEvent(keyCode, true)
+        val uni = event.unicodeChar
+        if (uni >= 32) {
+            BbeNativeBridge.studioOnTextInput(uni.toChar().toString())
+        }
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (!isStudioKey(keyCode, event)) {
+            return super.onKeyUp(keyCode, event)
+        }
+        BbeNativeBridge.studioOnKeyEvent(keyCode, false)
+        return true
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        val masked = event.actionMasked
+        if (masked == MotionEvent.ACTION_DOWN) {
+            multiTouchActive = false
+            hasLastCentroid = false
+        } else if (masked == MotionEvent.ACTION_POINTER_DOWN || masked == MotionEvent.ACTION_POINTER_UP) {
+            hasLastCentroid = false
+        }
+        if (event.pointerCount >= 2) {
+            if (!multiTouchActive) {
+                multiTouchActive = true
+                BbeNativeBridge.studioOnPointerEvent(3, event.x, event.y, event.getPointerId(0))
+            }
+            if (masked == MotionEvent.ACTION_POINTER_DOWN || masked == MotionEvent.ACTION_POINTER_UP) {
+                return true
+            }
+            val cx = (event.getX(0) + event.getX(1)) * 0.5f
+            val cy = (event.getY(0) + event.getY(1)) * 0.5f
+            if (masked == MotionEvent.ACTION_MOVE && hasLastCentroid) {
+                val dx = cx - lastCx
+                val dy = cy - lastCy
+                if (dx != 0f || dy != 0f) {
+                    BbeNativeBridge.studioOnPinchZoom(1.0f, dx, dy)
+                }
+            }
+            lastCx = cx
+            lastCy = cy
+            hasLastCentroid = true
+            return true
+        }
+
+        if (multiTouchActive) {
+            if (masked == MotionEvent.ACTION_UP || masked == MotionEvent.ACTION_CANCEL) {
+                multiTouchActive = false
+                hasLastCentroid = false
+            }
+            return true
+        }
+
+        val mappedAction = when (masked) {
+            MotionEvent.ACTION_DOWN -> 0
+            MotionEvent.ACTION_MOVE -> 2
+            MotionEvent.ACTION_UP -> 1
+            MotionEvent.ACTION_CANCEL -> 3
+            else -> -1
+        }
+        if (mappedAction >= 0) {
+            BbeNativeBridge.studioOnPointerEvent(mappedAction, event.x, event.y, event.getPointerId(0))
+        }
+        return true
+    }
+}
+
+class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCallback {
+    private lateinit var surfaceView: StudioSurfaceView
+    private var surfaceReady = false
+    private var resumed = false
+    private var frameScheduled = false
+    private var lastWantsKeyboard = false
+    private var backInvokedCallback: OnBackInvokedCallback? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
-        setContent {
-            BbeEditorApp()
+        applyStorageRoot()
+        requestAllFilesAccessIfNeeded()
+
+        surfaceView = StudioSurfaceView(this)
+        surfaceView.holder.addCallback(this)
+        surfaceView.setOnApplyWindowInsetsListener { view, insets ->
+            if (!insets.isVisible(WindowInsets.Type.ime())) {
+                lastWantsKeyboard = false
+            }
+            view.onApplyWindowInsets(insets)
+        }
+        setContentView(surfaceView)
+        enableImmersiveMode()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val callback = OnBackInvokedCallback {
+                dispatchEscapeKey()
+            }
+            backInvokedCallback = callback
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                callback
+            )
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        applyStorageRoot()
+        enableImmersiveMode()
+        scheduleFrameLoop()
+    }
+
+    override fun onPause() {
+        resumed = false
+        stopFrameLoop()
+        toggleSoftKeyboard(false)
+        lastWantsKeyboard = false
+        BbeAudioPlayer.stopAll()
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        stopFrameLoop()
+        surfaceView.holder.removeCallback(this)
+        BbeAudioPlayer.stopAll()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback?.let { callback ->
+                onBackInvokedDispatcher.unregisterOnBackInvokedCallback(callback)
+            }
+            backInvokedCallback = null
+        }
+        super.onDestroy()
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        dispatchEscapeKey()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            enableImmersiveMode()
+        }
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        val frame = holder.surfaceFrame
+        val w = frame.width().coerceAtLeast(1)
+        val h = frame.height().coerceAtLeast(1)
+        val density = resources.displayMetrics.density
+        BbeNativeBridge.studioOnSurfaceCreated(holder.surface, w, h, density)
+        surfaceReady = true
+        scheduleFrameLoop()
+    }
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        val density = resources.displayMetrics.density
+        BbeNativeBridge.studioOnSurfaceChanged(width.coerceAtLeast(1), height.coerceAtLeast(1), density)
+    }
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceReady = false
+        stopFrameLoop()
+        BbeNativeBridge.studioOnSurfaceDestroyed()
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        frameScheduled = false
+        if (!resumed || !surfaceReady) {
+            return
+        }
+        val wantsKb = BbeNativeBridge.studioRenderFrame()
+        if (wantsKb != lastWantsKeyboard) {
+            lastWantsKeyboard = wantsKb
+            toggleSoftKeyboard(wantsKb)
+        }
+        val cues = BbeNativeBridge.drainPlaytestAudioCues()
+        var idx = 0
+        while (idx + 3 < cues.size) {
+            BbeAudioPlayer.playCue(
+                soundId = cues[idx].toInt(),
+                volume = cues[idx + 1],
+                pitch = cues[idx + 2],
+                looping = cues[idx + 3] > 0.5f
+            )
+            idx += 4
+        }
+        scheduleFrameLoop()
+    }
+
+    private fun dispatchEscapeKey() {
+        BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, true)
+        BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, false)
+    }
+
+    private fun scheduleFrameLoop() {
+        if (!frameScheduled && resumed && surfaceReady) {
+            frameScheduled = true
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    private fun stopFrameLoop() {
+        if (frameScheduled) {
+            frameScheduled = false
+            Choreographer.getInstance().removeFrameCallback(this)
+        }
+    }
+
+    private fun toggleSoftKeyboard(show: Boolean) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager ?: return
+        if (show) {
+            surfaceView.post {
+                surfaceView.requestFocus()
+                imm.showSoftInput(surfaceView, InputMethodManager.SHOW_IMPLICIT)
+            }
+        } else {
+            imm.hideSoftInputFromWindow(surfaceView.windowToken, 0)
+        }
+    }
+
+    private fun applyStorageRoot() {
+        val root = if (Environment.isExternalStorageManager()) {
+            File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "BBE")
+        } else {
+            File(getExternalFilesDir(null) ?: filesDir, "BBE")
+        }
+        root.mkdirs()
+        BbeNativeBridge.studioSetStorageRoot(root.absolutePath)
+    }
+
+    private fun requestAllFilesAccessIfNeeded() {
+        val prefs = getSharedPreferences("bbe_prefs", Context.MODE_PRIVATE)
+        val alreadyRequested = prefs.getBoolean("requested_storage_once", false)
+        if (!alreadyRequested && !Environment.isExternalStorageManager()) {
+            prefs.edit().putBoolean("requested_storage_once", true).apply()
+            val openedPerApp = runCatching {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                startActivity(intent)
+            }.isSuccess
+            if (!openedPerApp) {
+                runCatching {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
+            }
+        }
+    }
+
+    private fun enableImmersiveMode() {
+        window.insetsController?.let { controller ->
+            controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            controller.systemBarsBehavior =
+                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         }
     }
 }

@@ -1,5 +1,8 @@
 #![deny(warnings)]
 
+mod studio_host;
+pub use studio_host::*;
+
 use bbe_bb::HostCommand;
 
 use bbe_bb::heap::ObjKind;
@@ -81,6 +84,24 @@ impl LiveBackend {
         match self {
             Self::Vulkan(v) => {
                 let _ = v.render_frame();
+            }
+            Self::Gles(g) => {
+                let _ = g.render_frame();
+            }
+        }
+    }
+
+    fn render_frame_with_egui(
+        &mut self,
+        params: &LiveSceneParams,
+        pixels_per_point: f32,
+        textures_delta: &egui::TexturesDelta,
+        primitives: &[egui::ClippedPrimitive],
+    ) {
+        use bbe_renderer::RenderBackend;
+        match self {
+            Self::Vulkan(v) => {
+                let _ = v.render_frame_with_egui(params, pixels_per_point, textures_delta, primitives);
             }
             Self::Gles(g) => {
                 let _ = g.render_frame();
@@ -576,15 +597,38 @@ impl SharedEditorScene {
         std::mem::take(&mut self.pending_visibility_updates)
     }
 
-    fn upsert_node_2d(&mut self, node_id: u64, pos_x: f32, pos_y: f32, rot_deg: f32, enabled: bool) {
+    fn upsert_node_2d(
+        &mut self,
+        node_id: u64,
+        pos_x: f32,
+        pos_y: f32,
+        rot_deg: f32,
+        enabled: bool,
+        half_w: f32,
+        half_h: f32,
+    ) {
+        let hw = if half_w.is_finite() && half_w > 0.0 {
+            half_w
+        } else {
+            48.0
+        };
+        let hh = if half_h.is_finite() && half_h > 0.0 {
+            half_h
+        } else {
+            48.0
+        };
         if let Some(existing) = self.nodes_2d.get_mut(&node_id) {
             existing.pos_x = pos_x;
             existing.pos_y = pos_y;
             existing.rot_deg = rot_deg;
             existing.enabled = enabled;
+            existing.half_w = hw;
+            existing.half_h = hh;
         } else {
-            self.nodes_2d
-                .insert(node_id, Node2DState::new(pos_x, pos_y, rot_deg, enabled));
+            let mut state = Node2DState::new(pos_x, pos_y, rot_deg, enabled);
+            state.half_w = hw;
+            state.half_h = hh;
+            self.nodes_2d.insert(node_id, state);
         }
     }
 
@@ -1174,7 +1218,9 @@ impl SharedEditorScene {
                 }
                 Some(self.render_params())
             }
-            Err(_) => {
+            Err(e) => {
+                self.pending_console_logs
+                    .push(format!("Playtest runtime error: {e}"));
                 self.playtest = None;
                 None
             }
@@ -2311,11 +2357,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodeScript<'loc
         return;
     }
     let src_text = unowned_env
-        .with_env(|env| {
-            let s = source.to_string();
-            let _ = env;
-            Ok::<_, jni::errors::Error>(s)
-        })
+        .with_env(|env| source.try_to_string(env))
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     if let Ok(mut scene) = scene_state().lock() {
         if enabled && !src_text.trim().is_empty() {
@@ -2340,7 +2382,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertNode2D<'loca
         return;
     }
     if let Ok(mut scene) = scene_state().lock() {
-        scene.upsert_node_2d(node_id as u64, pos_x, pos_y, rot_deg, enabled);
+        scene.upsert_node_2d(node_id as u64, pos_x, pos_y, rot_deg, enabled, 48.0, 48.0);
     }
 }
 
@@ -3032,7 +3074,7 @@ on repeat(dt) {
     #[test]
     fn playtest_2d_node_scripts_and_ui_updates_work_and_restore() {
         let mut scene = SharedEditorScene::default();
-        scene.upsert_node_2d(7, 10.0, 20.0, 0.0, true);
+        scene.upsert_node_2d(7, 10.0, 20.0, 0.0, true, 48.0, 48.0);
         scene.node_scripts.insert(
             7,
             r#"
@@ -3061,12 +3103,12 @@ on repeat(dt) {
     #[test]
     fn playtest_2d_gravity_tilemap_collision_impulse_trigger_and_restore() {
         let mut scene = SharedEditorScene::default();
-        scene.upsert_node_2d(10, 16.0, 0.0, 0.0, true);
+        scene.upsert_node_2d(10, 16.0, 0.0, 0.0, true, 48.0, 48.0);
         scene.set_node_2d_physics(10, true, false, 1.0, 0.0, false);
 
         scene.upsert_tilemap_2d(20, 0.0, 128.0, 32.0, true, &[0, 0, 1, 0, -1, 0]);
 
-        scene.upsert_node_2d(30, 16.0, 80.0, 0.0, true);
+        scene.upsert_node_2d(30, 16.0, 80.0, 0.0, true, 48.0, 48.0);
         scene.set_node_2d_physics(30, false, true, 0.0, 0.0, true);
 
         let script = r#"
@@ -3153,7 +3195,7 @@ on once {
     #[test]
     fn playtest_per_node_set_visible_load_scene_and_elapsed_work() {
         let mut scene = SharedEditorScene::default();
-        scene.upsert_node_2d(55, 0.0, 0.0, 0.0, true);
+        scene.upsert_node_2d(55, 0.0, 0.0, 0.0, true, 48.0, 48.0);
         scene.node_scripts.insert(
             55,
             r#"

@@ -11,7 +11,8 @@ import kotlin.math.sin
 
 object BbeAudioPlayer {
     private const val SAMPLE_RATE = 22050
-    private val executor = Executors.newCachedThreadPool()
+    private const val MAX_ACTIVE_TRACKS = 8
+    private val executor = Executors.newFixedThreadPool(MAX_ACTIVE_TRACKS)
     private val activeTracks = CopyOnWriteArrayList<AudioTrack>()
 
     fun playCue(soundId: Int, volume: Float, pitch: Float, looping: Boolean) {
@@ -35,26 +36,38 @@ object BbeAudioPlayer {
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                     .build()
-                val mode = if (looping) AudioTrack.MODE_STATIC else AudioTrack.MODE_STATIC
                 val track = AudioTrack.Builder()
                     .setAudioAttributes(attrs)
                     .setAudioFormat(format)
                     .setBufferSizeInBytes(minBuf.coerceAtLeast(pcm.size * 2))
-                    .setTransferMode(mode)
+                    .setTransferMode(AudioTrack.MODE_STATIC)
                     .build()
                 track.write(pcm, 0, pcm.size)
                 if (looping) {
                     track.setLoopPoints(0, pcm.size, -1)
                 }
-                activeTracks.add(track)
+                synchronized(activeTracks) {
+                    while (activeTracks.size >= MAX_ACTIVE_TRACKS) {
+                        val oldest = activeTracks.removeAt(0)
+                        runCatching {
+                            oldest.stop()
+                            oldest.release()
+                        }
+                    }
+                    activeTracks.add(track)
+                }
                 track.play()
                 if (!looping) {
                     val durationMs = ((pcm.size.toLong() * 1000L) / SAMPLE_RATE) + 60L
                     Thread.sleep(durationMs)
-                    activeTracks.remove(track)
-                    runCatching {
-                        track.stop()
-                        track.release()
+                    val removed = synchronized(activeTracks) {
+                        activeTracks.remove(track)
+                    }
+                    if (removed) {
+                        runCatching {
+                            track.stop()
+                            track.release()
+                        }
                     }
                 }
             }
@@ -62,8 +75,11 @@ object BbeAudioPlayer {
     }
 
     fun stopAll() {
-        val snapshot = activeTracks.toList()
-        activeTracks.clear()
+        val snapshot = synchronized(activeTracks) {
+            val copy = activeTracks.toList()
+            activeTracks.clear()
+            copy
+        }
         for (track in snapshot) {
             runCatching {
                 track.stop()

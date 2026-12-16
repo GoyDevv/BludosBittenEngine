@@ -12,7 +12,7 @@ pub struct CompiledShader {
 pub fn compile_wgsl(source: &str, vs_entry: &str, fs_entry: &str) -> Result<CompiledShader, RenderError> {
     let module = wgsl::parse_str(source)
         .map_err(|e| RenderError::ShaderCompile(e.emit_to_string(source)))?;
-    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+    let mut validator = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES);
     let info = validator
         .validate(&module)
         .map_err(|e| RenderError::ShaderCompile(format!("{:?}", e)))?;

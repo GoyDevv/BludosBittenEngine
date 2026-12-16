@@ -5,8 +5,6 @@ use bbe_bb::{Diagnostic, HostCommand, LineIndex, Value, Vm, VmError, compile_sou
 use bbe_core::{Quat, Vec3};
 use bbe_physics::{BodyHandle, ColliderDesc, PhysicsWorld, RigidBodyDesc};
 
-const DEFAULT_ROTATION_DEG_PER_SEC: f32 = 45.0;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaytestState {
     Stopped,
@@ -679,36 +677,12 @@ impl PlaytestSession {
             let new_cmds = host_commands[frame_cmd_start..].to_vec();
             self.apply_physics_commands(&new_cmds);
         }
-        let has_transform_cmds = host_commands.iter().any(|c| {
-            matches!(
-                c,
-                HostCommand::MoveNode { .. }
-                    | HostCommand::SetPos { .. }
-                    | HostCommand::RotateNode { .. }
-                    | HostCommand::SetRot { .. }
-                    | HostCommand::SetScale { .. }
-                    | HostCommand::SetVelocity { .. }
-                    | HostCommand::ApplyImpulse { .. }
-            )
-        });
-
         let (script_result, rotation_speed_deg_per_sec) = match value {
-            Some(val) => {
-                let speed = if has_transform_cmds && extract_rotation_speed(val).is_none() {
-                    0.0
-                } else {
-                    extract_rotation_speed(val).unwrap_or(DEFAULT_ROTATION_DEG_PER_SEC)
-                };
-                (format_value(&self.vm, val), speed)
-            }
-            None => (
-                None,
-                if has_transform_cmds {
-                    0.0
-                } else {
-                    DEFAULT_ROTATION_DEG_PER_SEC
-                },
+            Some(val) => (
+                format_value(&self.vm, val),
+                extract_rotation_speed(val).unwrap_or(0.0),
             ),
+            None => (None, 0.0),
         };
 
         Ok(PlaytestTickOutput {
@@ -909,7 +883,7 @@ fn main() -> i32 {
     }
 
     #[test]
-    fn void_script_uses_default_rotation_speed() {
+    fn void_script_keeps_static_scene_stationary() {
         let script = r#"
 on update(dt)
     bite unused = dt
@@ -918,7 +892,7 @@ end
         let mut session = PlaytestSession::start(script, Vec::new()).unwrap();
         let tick = session.step(1.0).unwrap();
         assert_eq!(tick.script_result, None);
-        assert!((tick.rotation_delta_y_deg - 45.0).abs() < 1e-5);
+        assert_eq!(tick.rotation_delta_y_deg, 0.0);
     }
 
     #[test]

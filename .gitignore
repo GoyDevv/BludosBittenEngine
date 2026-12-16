@@ -5,10 +5,12 @@
 *.keystore
 *.jks
 *.p12
+*.so
 .gradle/
 android/.gradle/
 android/build/
 android/app/build/
+android/app/src/main/jniLibs/
 android/local.properties
 .idea/
 *.iml

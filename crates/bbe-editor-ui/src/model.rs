@@ -1,0 +1,1454 @@
+use bbe_renderer::mesh::PrimitiveShape;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const MAX_UNDO_STEPS: usize = 40;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NodeKind {
+    Environment,
+    ScreenGui,
+    Cube,
+    Sphere,
+    Cylinder,
+    Capsule,
+    Plane,
+    SunLight,
+    PointLight,
+    SpotLight,
+    Camera,
+    AudioSource,
+    TriggerZone,
+    Node3D,
+    Sprite2D,
+    Camera2D,
+    Tilemap2D,
+    ParticleEmitter,
+    UiPanel,
+    UiLabel,
+    UiButton,
+    UiProgressBar,
+    UiJoystick,
+}
+
+impl NodeKind {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Environment => "Environment",
+            Self::ScreenGui => "ScreenGUI",
+            Self::Cube => "Cube",
+            Self::Sphere => "Sphere",
+            Self::Cylinder => "Cylinder",
+            Self::Capsule => "Capsule",
+            Self::Plane => "Plane",
+            Self::SunLight => "SunLight",
+            Self::PointLight => "PointLight",
+            Self::SpotLight => "SpotLight",
+            Self::Camera => "Camera",
+            Self::AudioSource => "AudioSource",
+            Self::TriggerZone => "TriggerZone",
+            Self::Node3D => "Node3D",
+            Self::Sprite2D => "Sprite2D",
+            Self::Camera2D => "Camera2D",
+            Self::Tilemap2D => "Tilemap2D",
+            Self::ParticleEmitter => "ParticleEmitter",
+            Self::UiPanel => "Frame",
+            Self::UiLabel => "UiLabel",
+            Self::UiButton => "UiButton",
+            Self::UiProgressBar => "UiProgressBar",
+            Self::UiJoystick => "UiJoystick",
+        }
+    }
+
+    pub fn badge(self) -> &'static str {
+        match self {
+            Self::Environment => "ENV",
+            Self::ScreenGui => "GUI",
+            Self::Cube => "BOX",
+            Self::Sphere => "SPH",
+            Self::Cylinder => "CYL",
+            Self::Capsule => "CAP",
+            Self::Plane => "PLN",
+            Self::SunLight => "SUN",
+            Self::PointLight => "PNT",
+            Self::SpotLight => "SPT",
+            Self::Camera => "CAM",
+            Self::AudioSource => "AUD",
+            Self::TriggerZone => "TRG",
+            Self::Node3D => "N3D",
+            Self::Sprite2D => "S2D",
+            Self::Camera2D => "C2D",
+            Self::Tilemap2D => "TIL",
+            Self::ParticleEmitter => "VFX",
+            Self::UiPanel => "FRM",
+            Self::UiLabel => "TXT",
+            Self::UiButton => "BTN",
+            Self::UiProgressBar => "BAR",
+            Self::UiJoystick => "JOY",
+        }
+    }
+
+    pub fn is_ui(self) -> bool {
+        matches!(
+            self,
+            Self::UiPanel
+                | Self::UiLabel
+                | Self::UiButton
+                | Self::UiProgressBar
+                | Self::UiJoystick
+        )
+    }
+
+    pub fn is_ui_or_root(self) -> bool {
+        self == Self::ScreenGui || self.is_ui()
+    }
+
+    pub fn is_2d(self) -> bool {
+        matches!(self, Self::Sprite2D | Self::Camera2D | Self::Tilemap2D)
+    }
+
+    pub fn is_3d_mesh(self) -> bool {
+        matches!(
+            self,
+            Self::Cube | Self::Sphere | Self::Cylinder | Self::Capsule | Self::Plane
+        )
+    }
+
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::SunLight | Self::PointLight | Self::SpotLight)
+    }
+
+    pub fn is_deletable(self) -> bool {
+        self != Self::Environment
+    }
+
+    pub fn primitive_shape(self) -> Option<PrimitiveShape> {
+        match self {
+            Self::Cube => Some(PrimitiveShape::Cube),
+            Self::Sphere => Some(PrimitiveShape::Sphere),
+            Self::Plane => Some(PrimitiveShape::Plane),
+            Self::Cylinder => Some(PrimitiveShape::Cylinder),
+            Self::Capsule => Some(PrimitiveShape::Capsule),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Transform3DProps {
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+impl Default for Transform3DProps {
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.5, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MaterialProps {
+    pub base_color: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: f32,
+}
+
+impl Default for MaterialProps {
+    fn default() -> Self {
+        Self {
+            base_color: [0.78, 0.80, 0.85],
+            metallic: 0.05,
+            roughness: 0.45,
+            emissive: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Physics3DProps {
+    pub enabled: bool,
+    pub is_static: bool,
+    pub mass: f32,
+    pub restitution: f32,
+    pub gravity_scale: f32,
+}
+
+impl Default for Physics3DProps {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            is_static: false,
+            mass: 1.0,
+            restitution: 0.35,
+            gravity_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LightProps {
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    pub cast_shadows: bool,
+    pub spot_angle_deg: f32,
+    pub enabled: bool,
+}
+
+impl Default for LightProps {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.96, 0.88],
+            intensity: 2.5,
+            range: 12.0,
+            cast_shadows: true,
+            spot_angle_deg: 35.0,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CameraProps {
+    pub fov_deg: f32,
+    pub near_clip: f32,
+    pub far_clip: f32,
+    pub is_active: bool,
+}
+
+impl Default for CameraProps {
+    fn default() -> Self {
+        Self {
+            fov_deg: 60.0,
+            near_clip: 0.1,
+            far_clip: 500.0,
+            is_active: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TriggerZoneProps {
+    pub half_extents: [f32; 3],
+    pub one_shot: bool,
+    pub enabled: bool,
+}
+
+impl Default for TriggerZoneProps {
+    fn default() -> Self {
+        Self {
+            half_extents: [1.5, 1.5, 1.5],
+            one_shot: false,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AudioSourceProps {
+    pub clip_name: String,
+    pub volume: f32,
+    pub pitch: f32,
+    pub looping: bool,
+    pub spatial: bool,
+    pub max_distance: f32,
+}
+
+impl Default for AudioSourceProps {
+    fn default() -> Self {
+        Self {
+            clip_name: "sfx_click.wav".to_string(),
+            volume: 0.8,
+            pitch: 1.0,
+            looping: false,
+            spatial: true,
+            max_distance: 25.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Node2DProps {
+    pub position: [f32; 2],
+    pub rotation_deg: f32,
+    pub size: [f32; 2],
+    pub color: [f32; 4],
+    pub z_index: i32,
+    pub physics_enabled: bool,
+    pub is_static: bool,
+    pub mass: f32,
+    pub gravity_scale: f32,
+    pub velocity: [f32; 2],
+    pub camera_zoom: f32,
+}
+
+impl Default for Node2DProps {
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.0],
+            rotation_deg: 0.0,
+            size: [48.0, 48.0],
+            color: [0.23, 0.51, 0.96, 1.0],
+            z_index: 0,
+            physics_enabled: false,
+            is_static: false,
+            mass: 1.0,
+            gravity_scale: 1.0,
+            velocity: [0.0, 0.0],
+            camera_zoom: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tilemap2DProps {
+    pub origin: [f32; 2],
+    pub tile_size: f32,
+    pub collision_enabled: bool,
+    pub color: [f32; 4],
+    pub cells: Vec<(i32, i32)>,
+}
+
+impl Default for Tilemap2DProps {
+    fn default() -> Self {
+        Self {
+            origin: [0.0, 0.0],
+            tile_size: 32.0,
+            collision_enabled: true,
+            color: [0.34, 0.42, 0.54, 1.0],
+            cells: vec![(-2, 2), (-1, 2), (0, 2), (1, 2), (2, 2)],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ParticleEmitterProps {
+    pub emission_rate: f32,
+    pub lifetime: f32,
+    pub speed: f32,
+    pub size: f32,
+    pub spread_deg: f32,
+    pub gravity: f32,
+    pub color: [f32; 4],
+    pub burst_count: u32,
+    pub playing: bool,
+}
+
+impl Default for ParticleEmitterProps {
+    fn default() -> Self {
+        Self {
+            emission_rate: 24.0,
+            lifetime: 1.2,
+            speed: 3.5,
+            size: 0.2,
+            spread_deg: 25.0,
+            gravity: -4.9,
+            color: [0.96, 0.62, 0.04, 1.0],
+            burst_count: 16,
+            playing: true,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UiAnchor {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    CenterLeft,
+    Center,
+    CenterRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl UiAnchor {
+    pub const ALL: [UiAnchor; 9] = [
+        UiAnchor::TopLeft,
+        UiAnchor::TopCenter,
+        UiAnchor::TopRight,
+        UiAnchor::CenterLeft,
+        UiAnchor::Center,
+        UiAnchor::CenterRight,
+        UiAnchor::BottomLeft,
+        UiAnchor::BottomCenter,
+        UiAnchor::BottomRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Top-Left",
+            Self::TopCenter => "Top-Center",
+            Self::TopRight => "Top-Right",
+            Self::CenterLeft => "Center-Left",
+            Self::Center => "Center",
+            Self::CenterRight => "Center-Right",
+            Self::BottomLeft => "Bottom-Left",
+            Self::BottomCenter => "Bottom-Center",
+            Self::BottomRight => "Bottom-Right",
+        }
+    }
+
+    pub fn normalized_origin(self) -> [f32; 2] {
+        match self {
+            Self::TopLeft => [0.0, 0.0],
+            Self::TopCenter => [0.5, 0.0],
+            Self::TopRight => [1.0, 0.0],
+            Self::CenterLeft => [0.0, 0.5],
+            Self::Center => [0.5, 0.5],
+            Self::CenterRight => [1.0, 0.5],
+            Self::BottomLeft => [0.0, 1.0],
+            Self::BottomCenter => [0.5, 1.0],
+            Self::BottomRight => [1.0, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UiControlProps {
+    pub anchor: UiAnchor,
+    pub offset_x_pct: f32,
+    pub offset_y_pct: f32,
+    pub width_pct: f32,
+    pub height_pct: f32,
+    pub text: String,
+    pub value: f32,
+    pub color: [f32; 4],
+    pub action_id: String,
+}
+
+impl UiControlProps {
+    pub fn clamp_to_viewport(&mut self) {
+        self.width_pct = self.width_pct.clamp(4.0, 100.0);
+        self.height_pct = self.height_pct.clamp(3.0, 100.0);
+        let max_x = (100.0 - self.width_pct).max(0.0);
+        let max_y = (100.0 - self.height_pct).max(0.0);
+        self.offset_x_pct = self.offset_x_pct.clamp(0.0, max_x);
+        self.offset_y_pct = self.offset_y_pct.clamp(0.0, max_y);
+    }
+
+    pub fn snap_to_anchor(&mut self, anchor: UiAnchor) {
+        self.anchor = anchor;
+        self.width_pct = self.width_pct.clamp(4.0, 100.0);
+        self.height_pct = self.height_pct.clamp(3.0, 100.0);
+        let max_x = (100.0 - self.width_pct).max(0.0);
+        let max_y = (100.0 - self.height_pct).max(0.0);
+        let [ox, oy] = anchor.normalized_origin();
+        let pad: f32 = 4.0;
+        self.offset_x_pct = if ox <= 0.01 {
+            pad.min(max_x)
+        } else if ox >= 0.99 {
+            (max_x - pad).max(0.0)
+        } else {
+            max_x * 0.5
+        };
+        self.offset_y_pct = if oy <= 0.01 {
+            pad.min(max_y)
+        } else if oy >= 0.99 {
+            (max_y - pad).max(0.0)
+        } else {
+            max_y * 0.5
+        };
+        self.clamp_to_viewport();
+    }
+}
+
+impl Default for UiControlProps {
+    fn default() -> Self {
+        Self {
+            anchor: UiAnchor::Center,
+            offset_x_pct: 40.0,
+            offset_y_pct: 45.0,
+            width_pct: 20.0,
+            height_pct: 10.0,
+            text: "Label".to_string(),
+            value: 0.75,
+            color: [0.18, 0.22, 0.30, 0.88],
+            action_id: "action_primary".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneNode {
+    pub id: u32,
+    pub parent_id: Option<u32>,
+    pub name: String,
+    pub kind: NodeKind,
+    pub visible: bool,
+    pub script_source: String,
+    pub transform: Transform3DProps,
+    pub material: MaterialProps,
+    pub physics: Physics3DProps,
+    pub light: LightProps,
+    pub camera: CameraProps,
+    pub trigger: TriggerZoneProps,
+    pub audio: AudioSourceProps,
+    pub node_2d: Node2DProps,
+    pub tilemap_2d: Tilemap2DProps,
+    pub particles: ParticleEmitterProps,
+    pub ui: UiControlProps,
+}
+
+impl SceneNode {
+    pub fn new(id: u32, parent_id: Option<u32>, kind: NodeKind, name: impl Into<String>) -> Self {
+        let mut node = Self {
+            id,
+            parent_id,
+            name: name.into(),
+            kind,
+            visible: true,
+            script_source: String::new(),
+            transform: Transform3DProps::default(),
+            material: MaterialProps::default(),
+            physics: Physics3DProps::default(),
+            light: LightProps::default(),
+            camera: CameraProps::default(),
+            trigger: TriggerZoneProps::default(),
+            audio: AudioSourceProps::default(),
+            node_2d: Node2DProps::default(),
+            tilemap_2d: Tilemap2DProps::default(),
+            particles: ParticleEmitterProps::default(),
+            ui: UiControlProps::default(),
+        };
+        match kind {
+            NodeKind::Plane => {
+                node.transform.position = [0.0, 0.0, 0.0];
+                node.transform.scale = [8.0, 1.0, 8.0];
+                node.material.base_color = [0.35, 0.38, 0.43];
+                node.material.roughness = 0.8;
+                node.physics.is_static = true;
+            }
+            NodeKind::SunLight => {
+                node.transform.position = [0.0, 10.0, 0.0];
+                node.light.intensity = 1.0;
+                node.light.cast_shadows = true;
+            }
+            NodeKind::PointLight | NodeKind::SpotLight => {
+                node.transform.position = [2.0, 3.0, 2.0];
+            }
+            NodeKind::Camera => {
+                node.transform.position = [0.0, 2.5, 7.0];
+                node.transform.rotation_deg = [-12.0, 0.0, 0.0];
+            }
+            NodeKind::UiPanel => {
+                node.ui.anchor = UiAnchor::TopLeft;
+                node.ui.offset_x_pct = 4.0;
+                node.ui.offset_y_pct = 6.0;
+                node.ui.width_pct = 26.0;
+                node.ui.height_pct = 18.0;
+                node.ui.text = String::new();
+                node.ui.color = [0.12, 0.15, 0.21, 0.85];
+            }
+            NodeKind::UiLabel => {
+                node.ui.anchor = UiAnchor::TopCenter;
+                node.ui.offset_x_pct = 38.0;
+                node.ui.offset_y_pct = 5.0;
+                node.ui.width_pct = 24.0;
+                node.ui.height_pct = 8.0;
+                node.ui.text = "Score: 0".to_string();
+                node.ui.color = [0.90, 0.92, 0.96, 1.0];
+            }
+            NodeKind::UiButton => {
+                node.ui.anchor = UiAnchor::BottomRight;
+                node.ui.offset_x_pct = 80.0;
+                node.ui.offset_y_pct = 82.0;
+                node.ui.width_pct = 16.0;
+                node.ui.height_pct = 11.0;
+                node.ui.text = "JUMP".to_string();
+                node.ui.color = [0.23, 0.51, 0.96, 0.92];
+                node.ui.action_id = "jump".to_string();
+            }
+            NodeKind::UiProgressBar => {
+                node.ui.anchor = UiAnchor::TopLeft;
+                node.ui.offset_x_pct = 4.0;
+                node.ui.offset_y_pct = 6.0;
+                node.ui.width_pct = 24.0;
+                node.ui.height_pct = 5.0;
+                node.ui.text = "HP".to_string();
+                node.ui.value = 0.82;
+                node.ui.color = [0.13, 0.77, 0.37, 0.95];
+            }
+            NodeKind::UiJoystick => {
+                node.ui.anchor = UiAnchor::BottomLeft;
+                node.ui.offset_x_pct = 5.0;
+                node.ui.offset_y_pct = 64.0;
+                node.ui.width_pct = 18.0;
+                node.ui.height_pct = 30.0;
+                node.ui.text = "Move".to_string();
+                node.ui.color = [0.23, 0.51, 0.96, 0.65];
+                node.ui.action_id = "move_stick".to_string();
+            }
+            _ => {}
+        }
+        node
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EnvironmentSettings {
+    pub sky_mode: u32,
+    pub time_of_day: f32,
+    pub turbidity: f32,
+    pub atmosphere: f32,
+    pub sun_angle: f32,
+    pub gi_intensity: f32,
+    pub exposure: f32,
+}
+
+impl Default for EnvironmentSettings {
+    fn default() -> Self {
+        Self {
+            sky_mode: 1,
+            time_of_day: 10.5,
+            turbidity: 2.0,
+            atmosphere: 0.45,
+            sun_angle: 38.0,
+            gi_intensity: 1.0,
+            exposure: 0.95,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PostProcessSettings {
+    pub tonemap_mode: u32,
+    pub exposure: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub bloom_enabled: bool,
+    pub bloom_intensity: f32,
+    pub bloom_threshold: f32,
+    pub vignette_enabled: bool,
+    pub vignette_intensity: f32,
+    pub vignette_smoothness: f32,
+    pub ao_enabled: bool,
+    pub ao_intensity: f32,
+    pub chroma_enabled: bool,
+    pub chroma_intensity: f32,
+    pub grain_enabled: bool,
+    pub grain_intensity: f32,
+    pub dof_enabled: bool,
+    pub dof_focus_dist: f32,
+    pub dof_aperture: f32,
+    pub color_grading_enabled: bool,
+    pub temperature: f32,
+    pub tint: f32,
+    pub motion_blur_enabled: bool,
+    pub motion_blur_intensity: f32,
+    pub motion_blur_shutter: f32,
+    pub sharpen_enabled: bool,
+    pub sharpen_strength: f32,
+}
+
+impl Default for PostProcessSettings {
+    fn default() -> Self {
+        Self {
+            tonemap_mode: 0,
+            exposure: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            bloom_enabled: false,
+            bloom_intensity: 0.25,
+            bloom_threshold: 0.9,
+            vignette_enabled: false,
+            vignette_intensity: 0.22,
+            vignette_smoothness: 0.45,
+            ao_enabled: true,
+            ao_intensity: 1.0,
+            chroma_enabled: false,
+            chroma_intensity: 0.15,
+            grain_enabled: false,
+            grain_intensity: 0.08,
+            dof_enabled: false,
+            dof_focus_dist: 8.0,
+            dof_aperture: 0.35,
+            color_grading_enabled: false,
+            temperature: 0.0,
+            tint: 0.0,
+            motion_blur_enabled: false,
+            motion_blur_intensity: 0.25,
+            motion_blur_shutter: 0.5,
+            sharpen_enabled: false,
+            sharpen_strength: 0.2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectSettings {
+    pub app_name: String,
+    pub package_id: String,
+    pub target_fps: u32,
+    pub orientation: String,
+    pub renderer_preference: String,
+}
+
+impl Default for ProjectSettings {
+    fn default() -> Self {
+        Self {
+            app_name: "NewBbeGame".to_string(),
+            package_id: "com.bbe.newgame".to_string(),
+            target_fps: 60,
+            orientation: "Landscape".to_string(),
+            renderer_preference: "Vulkan".to_string(),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorkspaceMode {
+    Mode3D,
+    Mode2D,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GizmoMode {
+    Select,
+    Move,
+    Rotate,
+    Scale,
+}
+
+impl GizmoMode {
+    pub fn as_u32(self) -> u32 {
+        match self {
+            Self::Select => 0,
+            Self::Move => 1,
+            Self::Rotate => 2,
+            Self::Scale => 3,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaytestWindowMode {
+    Fullscreen,
+    Windowed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneDocument {
+    pub name: String,
+    pub next_node_id: u32,
+    pub main_script: String,
+    pub environment: EnvironmentSettings,
+    pub post_process: PostProcessSettings,
+    pub nodes: Vec<SceneNode>,
+}
+
+impl Default for SceneDocument {
+    fn default() -> Self {
+        Self::from_template("Main", "empty_3d")
+    }
+}
+
+impl SceneDocument {
+    pub fn default_main_script() -> String {
+        "fn on_once() {\n    let ready = 1;\n}\n\nfn on_repeat(dt: f32) {\n    let step = dt * 1.0;\n}\n"
+            .to_string()
+    }
+
+    pub fn from_template(scene_name: &str, template: &str) -> Self {
+        let mut doc = Self {
+            name: scene_name.to_string(),
+            next_node_id: 2,
+            main_script: Self::default_main_script(),
+            environment: EnvironmentSettings::default(),
+            post_process: PostProcessSettings::default(),
+            nodes: vec![SceneNode::new(1, None, NodeKind::Environment, "Environment")],
+        };
+
+        match template {
+            "3d_physics" => {
+                let sun = doc.add_node(NodeKind::SunLight, Some(1));
+                if let Some(n) = doc.node_by_id_mut(sun) {
+                    n.name = "SunLight".to_string();
+                }
+                let floor = doc.add_node(NodeKind::Plane, Some(1));
+                if let Some(n) = doc.node_by_id_mut(floor) {
+                    n.name = "Ground".to_string();
+                    n.transform.scale = [12.0, 1.0, 12.0];
+                    n.physics.enabled = true;
+                    n.physics.is_static = true;
+                }
+                let cube = doc.add_node(NodeKind::Cube, Some(1));
+                if let Some(n) = doc.node_by_id_mut(cube) {
+                    n.name = "PhysicsCrate".to_string();
+                    n.transform.position = [0.0, 3.5, 0.0];
+                    n.material.base_color = [0.88, 0.45, 0.18];
+                    n.physics.enabled = true;
+                    n.physics.is_static = false;
+                    n.physics.mass = 2.0;
+                    n.physics.restitution = 0.45;
+                }
+                let sphere = doc.add_node(NodeKind::Sphere, Some(1));
+                if let Some(n) = doc.node_by_id_mut(sphere) {
+                    n.name = "BouncyOrb".to_string();
+                    n.transform.position = [1.4, 5.2, 0.0];
+                    n.material.base_color = [0.22, 0.62, 0.96];
+                    n.material.metallic = 0.35;
+                    n.material.roughness = 0.2;
+                    n.physics.enabled = true;
+                    n.physics.restitution = 0.75;
+                }
+            }
+            "2d_platformer" => {
+                let cam = doc.add_node(NodeKind::Camera2D, Some(1));
+                if let Some(n) = doc.node_by_id_mut(cam) {
+                    n.name = "MainCamera2D".to_string();
+                }
+                let map = doc.add_node(NodeKind::Tilemap2D, Some(1));
+                if let Some(n) = doc.node_by_id_mut(map) {
+                    n.name = "LevelTiles".to_string();
+                    n.tilemap_2d.cells = vec![
+                        (-4, 2),
+                        (-3, 2),
+                        (-2, 2),
+                        (-1, 2),
+                        (0, 2),
+                        (1, 2),
+                        (2, 2),
+                        (3, 2),
+                        (4, 2),
+                        (2, 0),
+                        (3, 0),
+                    ];
+                }
+                let player = doc.add_node(NodeKind::Sprite2D, Some(1));
+                if let Some(n) = doc.node_by_id_mut(player) {
+                    n.name = "Player2D".to_string();
+                    n.node_2d.position = [0.0, -32.0];
+                    n.node_2d.size = [32.0, 44.0];
+                    n.node_2d.color = [0.96, 0.62, 0.04, 1.0];
+                    n.node_2d.physics_enabled = true;
+                }
+                let _joy = doc.add_node(NodeKind::UiJoystick, None);
+                let _btn = doc.add_node(NodeKind::UiButton, None);
+            }
+            "day_night" => {
+                doc.environment.time_of_day = 17.6;
+                doc.environment.turbidity = 3.2;
+                doc.environment.atmosphere = 0.62;
+                doc.post_process.bloom_enabled = true;
+                doc.post_process.bloom_intensity = 0.35;
+                doc.post_process.vignette_enabled = true;
+                doc.post_process.vignette_intensity = 0.24;
+                let sun = doc.add_node(NodeKind::SunLight, Some(1));
+                if let Some(n) = doc.node_by_id_mut(sun) {
+                    n.name = "SunLight".to_string();
+                }
+                let ground = doc.add_node(NodeKind::Plane, Some(1));
+                if let Some(n) = doc.node_by_id_mut(ground) {
+                    n.name = "PlazaFloor".to_string();
+                    n.transform.scale = [14.0, 1.0, 14.0];
+                    n.material.base_color = [0.24, 0.26, 0.30];
+                    n.material.roughness = 0.35;
+                }
+                let pillar = doc.add_node(NodeKind::Cylinder, Some(1));
+                if let Some(n) = doc.node_by_id_mut(pillar) {
+                    n.name = "BeaconPillar".to_string();
+                    n.transform.position = [0.0, 1.5, 0.0];
+                    n.transform.scale = [0.6, 3.0, 0.6];
+                    n.material.metallic = 0.85;
+                    n.material.roughness = 0.18;
+                }
+                let lamp = doc.add_node(NodeKind::PointLight, Some(1));
+                if let Some(n) = doc.node_by_id_mut(lamp) {
+                    n.name = "WarmLamp".to_string();
+                    n.transform.position = [2.2, 2.4, 1.5];
+                    n.light.color = [1.0, 0.68, 0.32];
+                    n.light.intensity = 4.5;
+                    n.light.range = 14.0;
+                }
+            }
+            _ => {
+                let sun = doc.add_node(NodeKind::SunLight, Some(1));
+                if let Some(n) = doc.node_by_id_mut(sun) {
+                    n.name = "SunLight".to_string();
+                }
+                let floor = doc.add_node(NodeKind::Plane, Some(1));
+                if let Some(n) = doc.node_by_id_mut(floor) {
+                    n.name = "Floor".to_string();
+                }
+                let cube = doc.add_node(NodeKind::Cube, Some(1));
+                if let Some(n) = doc.node_by_id_mut(cube) {
+                    n.name = "HeroCube".to_string();
+                    n.transform.position = [0.0, 0.5, 0.0];
+                    n.material.base_color = [0.23, 0.51, 0.96];
+                    n.material.metallic = 0.2;
+                    n.material.roughness = 0.35;
+                }
+            }
+        }
+
+        doc.ensure_hierarchy_roots();
+        doc
+    }
+
+    pub fn environment_id(&self) -> Option<u32> {
+        self.nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Environment)
+            .map(|n| n.id)
+    }
+
+    pub fn screen_gui_id(&self) -> Option<u32> {
+        self.nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::ScreenGui)
+            .map(|n| n.id)
+    }
+
+    pub fn alloc_id(&mut self) -> u32 {
+        let max_existing = self.nodes.iter().map(|n| n.id).max().unwrap_or(0);
+        if self.next_node_id <= max_existing {
+            self.next_node_id = max_existing + 1;
+        }
+        let id = self.next_node_id;
+        self.next_node_id += 1;
+        id
+    }
+
+    pub fn ensure_hierarchy_roots(&mut self) -> u32 {
+        let env_id = if let Some(id) = self.environment_id() {
+            if let Some(node) = self.node_by_id_mut(id) {
+                node.parent_id = None;
+            }
+            id
+        } else {
+            let id = self.alloc_id();
+            self.nodes
+                .insert(0, SceneNode::new(id, None, NodeKind::Environment, "Environment"));
+            id
+        };
+
+        let has_ui = self.nodes.iter().any(|n| n.kind.is_ui());
+        let gui_id = if let Some(id) = self.screen_gui_id() {
+            if let Some(node) = self.node_by_id_mut(id) {
+                node.parent_id = None;
+            }
+            Some(id)
+        } else if has_ui {
+            let id = self.alloc_id();
+            self.nodes
+                .push(SceneNode::new(id, None, NodeKind::ScreenGui, "ScreenGUI"));
+            Some(id)
+        } else {
+            None
+        };
+
+        let valid_ids: HashSet<u32> = self.nodes.iter().map(|n| n.id).collect();
+        let kind_map: HashMap<u32, NodeKind> = self.nodes.iter().map(|n| (n.id, n.kind)).collect();
+
+        for node in &mut self.nodes {
+            match node.kind {
+                NodeKind::Environment | NodeKind::ScreenGui => {
+                    node.parent_id = None;
+                }
+                k if k.is_ui() => {
+                    let valid_ui_parent = node.parent_id.is_some_and(|pid| {
+                        pid != node.id
+                            && valid_ids.contains(&pid)
+                            && matches!(
+                                kind_map.get(&pid),
+                                Some(NodeKind::ScreenGui | NodeKind::UiPanel)
+                            )
+                    });
+                    if !valid_ui_parent {
+                        node.parent_id = gui_id;
+                    }
+                }
+                _ => {
+                    let valid_world_parent = node.parent_id.is_some_and(|pid| {
+                        pid != node.id
+                            && valid_ids.contains(&pid)
+                            && !kind_map.get(&pid).is_some_and(|pk| pk.is_ui_or_root())
+                    });
+                    if !valid_world_parent {
+                        node.parent_id = Some(env_id);
+                    }
+                }
+            }
+        }
+
+        env_id
+    }
+
+    pub fn ensure_screen_gui_root(&mut self) -> u32 {
+        self.ensure_hierarchy_roots();
+        if let Some(id) = self.screen_gui_id() {
+            if let Some(node) = self.node_by_id_mut(id) {
+                node.parent_id = None;
+            }
+            return id;
+        }
+        let id = self.alloc_id();
+        self.nodes
+            .push(SceneNode::new(id, None, NodeKind::ScreenGui, "ScreenGUI"));
+        id
+    }
+
+    pub fn unique_name(&self, base: &str) -> String {
+        if !self.nodes.iter().any(|n| n.name == base) {
+            return base.to_string();
+        }
+        let mut idx = 2u32;
+        loop {
+            let candidate = format!("{base}_{idx}");
+            if !self.nodes.iter().any(|n| n.name == candidate) {
+                return candidate;
+            }
+            idx += 1;
+        }
+    }
+
+    pub fn add_node(&mut self, kind: NodeKind, selected_id: Option<u32>) -> u32 {
+        let env_id = self.ensure_hierarchy_roots();
+        if kind == NodeKind::Environment {
+            return env_id;
+        }
+        if kind == NodeKind::ScreenGui {
+            return self.ensure_screen_gui_root();
+        }
+
+        let parent_id = if kind.is_ui() {
+            let gui_id = self.ensure_screen_gui_root();
+            let chosen = selected_id.filter(|pid| {
+                self.node_by_id(*pid)
+                    .is_some_and(|n| matches!(n.kind, NodeKind::ScreenGui | NodeKind::UiPanel))
+            });
+            Some(chosen.unwrap_or(gui_id))
+        } else {
+            let chosen = selected_id.filter(|pid| {
+                self.node_by_id(*pid)
+                    .is_some_and(|n| !n.kind.is_ui_or_root())
+            });
+            Some(chosen.unwrap_or(env_id))
+        };
+
+        let id = self.alloc_id();
+        let name = self.unique_name(kind.display_name());
+        let node = SceneNode::new(id, parent_id, kind, name);
+        self.nodes.push(node);
+        self.ensure_hierarchy_roots();
+        id
+    }
+
+    pub fn remove_node(&mut self, id: u32) -> bool {
+        let Some(node) = self.node_by_id(id) else {
+            return false;
+        };
+        if !node.kind.is_deletable() {
+            return false;
+        }
+
+        let mut to_remove = HashSet::new();
+        to_remove.insert(id);
+        loop {
+            let mut added = false;
+            for n in &self.nodes {
+                if !to_remove.contains(&n.id)
+                    && n.parent_id.is_some_and(|pid| to_remove.contains(&pid))
+                {
+                    to_remove.insert(n.id);
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        self.nodes.retain(|n| !to_remove.contains(&n.id));
+        self.ensure_hierarchy_roots();
+        true
+    }
+
+    pub fn duplicate_node(&mut self, id: u32) -> Option<u32> {
+        let root = self.node_by_id(id)?.clone();
+        if matches!(root.kind, NodeKind::Environment | NodeKind::ScreenGui) {
+            return None;
+        }
+
+        let mut subtree_ids = vec![id];
+        let mut cursor = 0;
+        while cursor < subtree_ids.len() {
+            let pid = subtree_ids[cursor];
+            cursor += 1;
+            for n in &self.nodes {
+                if n.parent_id == Some(pid) {
+                    subtree_ids.push(n.id);
+                }
+            }
+        }
+
+        let mut id_map = HashMap::new();
+        for old_id in &subtree_ids {
+            id_map.insert(*old_id, self.alloc_id());
+        }
+
+        let mut clones = Vec::with_capacity(subtree_ids.len());
+        for old_id in &subtree_ids {
+            if let Some(orig) = self.node_by_id(*old_id) {
+                let mut copy = orig.clone();
+                copy.id = id_map[old_id];
+                if *old_id == id {
+                    copy.name = self.unique_name(&orig.name);
+                    if orig.kind.is_ui() {
+                        copy.ui.offset_x_pct += 3.0;
+                        copy.ui.offset_y_pct += 3.0;
+                        copy.ui.clamp_to_viewport();
+                    } else if orig.kind.is_2d() {
+                        copy.node_2d.position[0] += 24.0;
+                        copy.node_2d.position[1] += 24.0;
+                    } else {
+                        copy.transform.position[0] += 1.0;
+                    }
+                } else {
+                    copy.parent_id = orig.parent_id.and_then(|p| id_map.get(&p).copied());
+                }
+                clones.push(copy);
+            }
+        }
+
+        let new_root_id = id_map[&id];
+        self.nodes.extend(clones);
+        self.ensure_hierarchy_roots();
+        Some(new_root_id)
+    }
+
+    pub fn insert_prefab(&mut self, mut node: SceneNode, selected_id: Option<u32>) -> u32 {
+        let env_id = self.ensure_hierarchy_roots();
+        let id = self.alloc_id();
+        node.id = id;
+        node.name = self.unique_name(&node.name);
+        node.parent_id = if node.kind.is_ui() {
+            let gui_id = self.ensure_screen_gui_root();
+            Some(
+                selected_id
+                    .filter(|pid| {
+                        self.node_by_id(*pid).is_some_and(|n| {
+                            matches!(n.kind, NodeKind::ScreenGui | NodeKind::UiPanel)
+                        })
+                    })
+                    .unwrap_or(gui_id),
+            )
+        } else {
+            Some(
+                selected_id
+                    .filter(|pid| {
+                        self.node_by_id(*pid)
+                            .is_some_and(|n| !n.kind.is_ui_or_root())
+                    })
+                    .unwrap_or(env_id),
+            )
+        };
+        self.nodes.push(node);
+        self.ensure_hierarchy_roots();
+        id
+    }
+
+    pub fn node_by_id(&self, id: u32) -> Option<&SceneNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    pub fn node_by_id_mut(&mut self, id: u32) -> Option<&mut SceneNode> {
+        self.nodes.iter_mut().find(|n| n.id == id)
+    }
+
+    pub fn children_of(&self, parent_id: Option<u32>) -> Vec<u32> {
+        self.nodes
+            .iter()
+            .filter(|n| n.parent_id == parent_id)
+            .map(|n| n.id)
+            .collect()
+    }
+
+    pub fn is_effectively_visible(&self, node_id: u32) -> bool {
+        let mut current = Some(node_id);
+        let mut steps = 0usize;
+        while let Some(id) = current {
+            if steps > self.nodes.len() {
+                return false;
+            }
+            steps += 1;
+            let Some(node) = self.node_by_id(id) else {
+                return false;
+            };
+            if !node.visible {
+                return false;
+            }
+            current = node.parent_id;
+        }
+        true
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UndoStack {
+    undo: Vec<SceneDocument>,
+    redo: Vec<SceneDocument>,
+}
+
+impl UndoStack {
+    pub fn push(&mut self, snapshot: SceneDocument) {
+        if self.undo.last().is_some_and(|last| last == &snapshot) {
+            return;
+        }
+        self.undo.push(snapshot);
+        if self.undo.len() > MAX_UNDO_STEPS {
+            let overflow = self.undo.len() - MAX_UNDO_STEPS;
+            self.undo.drain(0..overflow);
+        }
+        self.redo.clear();
+    }
+
+    pub fn undo(&mut self, current: SceneDocument) -> Option<SceneDocument> {
+        let prev = self.undo.pop()?;
+        self.redo.push(current);
+        if self.redo.len() > MAX_UNDO_STEPS {
+            self.redo.remove(0);
+        }
+        Some(prev)
+    }
+
+    pub fn redo(&mut self, current: SceneDocument) -> Option<SceneDocument> {
+        let next = self.redo.pop()?;
+        self.undo.push(current);
+        if self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        Some(next)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StorageManager {
+    storage_root: PathBuf,
+}
+
+impl StorageManager {
+    pub fn new(storage_root: PathBuf) -> Self {
+        Self { storage_root }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.storage_root
+    }
+
+    pub fn set_root(&mut self, root: PathBuf) {
+        self.storage_root = root;
+    }
+
+    fn sanitize_name(raw: &str) -> String {
+        let cleaned: String = raw
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+            .collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            "Untitled".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    }
+
+    fn projects_dir(&self) -> PathBuf {
+        self.storage_root.join("projects")
+    }
+
+    pub fn project_dir(&self, project: &str) -> PathBuf {
+        self.projects_dir().join(Self::sanitize_name(project))
+    }
+
+    fn scenes_dir(&self, project: &str) -> PathBuf {
+        self.project_dir(project).join("scenes")
+    }
+
+    fn prefabs_dir(&self, project: &str) -> PathBuf {
+        self.project_dir(project).join("prefabs")
+    }
+
+    pub fn list_projects(&self) -> Vec<String> {
+        let dir = self.projects_dir();
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        names.sort();
+        names
+    }
+
+    pub fn create_project(&self, name: &str, template: &str) -> Result<ProjectSettings, String> {
+        let safe_name = Self::sanitize_name(name);
+        let pdir = self.project_dir(&safe_name);
+        fs::create_dir_all(self.scenes_dir(&safe_name)).map_err(|e| e.to_string())?;
+        fs::create_dir_all(self.prefabs_dir(&safe_name)).map_err(|e| e.to_string())?;
+
+        let pkg_slug: String = safe_name
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        let settings = ProjectSettings {
+            app_name: safe_name.clone(),
+            package_id: format!(
+                "com.bbe.{}",
+                if pkg_slug.is_empty() { "game" } else { &pkg_slug }
+            ),
+            ..ProjectSettings::default()
+        };
+        self.save_project_settings(&safe_name, &settings)?;
+
+        let doc = SceneDocument::from_template("Main", template);
+        self.save_scene(&safe_name, "Main", &doc)?;
+
+        let _ = pdir;
+        Ok(settings)
+    }
+
+    pub fn delete_project(&self, name: &str) -> Result<(), String> {
+        let dir = self.project_dir(name);
+        if dir.exists() {
+            fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn load_project_settings(&self, project: &str) -> ProjectSettings {
+        let path = self.project_dir(project).join("project.json");
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| ProjectSettings {
+                app_name: Self::sanitize_name(project),
+                ..ProjectSettings::default()
+            })
+    }
+
+    pub fn save_project_settings(
+        &self,
+        project: &str,
+        settings: &ProjectSettings,
+    ) -> Result<(), String> {
+        let dir = self.project_dir(project);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        fs::write(dir.join("project.json"), json).map_err(|e| e.to_string())
+    }
+
+    pub fn list_scenes(&self, project: &str) -> Vec<String> {
+        Self::list_json_stems(&self.scenes_dir(project))
+    }
+
+    pub fn save_scene(
+        &self,
+        project: &str,
+        scene_name: &str,
+        doc: &SceneDocument,
+    ) -> Result<(), String> {
+        let dir = self.scenes_dir(project);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let safe = Self::sanitize_name(scene_name);
+        let json = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+        fs::write(dir.join(format!("{safe}.json")), json).map_err(|e| e.to_string())
+    }
+
+    pub fn load_scene(&self, project: &str, scene_name: &str) -> Result<SceneDocument, String> {
+        let safe = Self::sanitize_name(scene_name);
+        let path = self.scenes_dir(project).join(format!("{safe}.json"));
+        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut doc: SceneDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        doc.ensure_hierarchy_roots();
+        Ok(doc)
+    }
+
+    pub fn delete_scene(&self, project: &str, scene_name: &str) -> Result<(), String> {
+        let safe = Self::sanitize_name(scene_name);
+        let path = self.scenes_dir(project).join(format!("{safe}.json"));
+        if path.exists() {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn list_prefabs(&self, project: &str) -> Vec<String> {
+        Self::list_json_stems(&self.prefabs_dir(project))
+    }
+
+    pub fn save_prefab(
+        &self,
+        project: &str,
+        name: &str,
+        node: &SceneNode,
+    ) -> Result<(), String> {
+        let dir = self.prefabs_dir(project);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let safe = Self::sanitize_name(name);
+        let json = serde_json::to_string_pretty(node).map_err(|e| e.to_string())?;
+        fs::write(dir.join(format!("{safe}.json")), json).map_err(|e| e.to_string())
+    }
+
+    pub fn load_prefab(&self, project: &str, name: &str) -> Result<SceneNode, String> {
+        let safe = Self::sanitize_name(name);
+        let path = self.prefabs_dir(project).join(format!("{safe}.json"));
+        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())
+    }
+
+    pub fn delete_prefab(&self, project: &str, name: &str) -> Result<(), String> {
+        let safe = Self::sanitize_name(name);
+        let path = self.prefabs_dir(project).join(format!("{safe}.json"));
+        if path.exists() {
+            fs::remove_file(path).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn list_json_stems(dir: &Path) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("json") {
+                    p.file_stem().and_then(|s| s.to_str()).map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        names
+    }
+}

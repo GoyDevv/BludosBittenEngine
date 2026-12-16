@@ -1,3 +1,4 @@
+use crate::egui_pass::EguiVulkanPass;
 use crate::gi::{DfgLut, ShL2};
 use crate::gizmo_mesh::{
     GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo, build_scale_gizmo,
@@ -5,6 +6,9 @@ use crate::gizmo_mesh::{
 };
 use crate::mesh::{AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, SplitMesh};
 use crate::pbr_shader::{GRID_WGSL, PBR_WGSL, SHADOW_WGSL};
+use crate::postfx_pass::{
+    POSTFX_WGSL, PostFxUniform, is_srgb_format, select_hdr_format, select_sampled_depth_format,
+};
 use crate::quirks::{DeviceQuirks, DeviceTier};
 use crate::skybox::{
     AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT, SKY_LUT_WIDTH, SKYBOX_LUT_WGSL, SkyLut,
@@ -74,6 +78,7 @@ pub struct LiveSceneParams {
     pub motion_blur_shutter: f32,
     pub show_grid: bool,
     pub active_camera_override: Option<PlaytestCameraOverride>,
+    pub viewport_rect_px: Option<[f32; 4]>,
     pub objects: Vec<LiveSceneObject>,
     pub lights: Vec<LiveLight>,
 }
@@ -121,6 +126,7 @@ impl Default for LiveSceneParams {
             motion_blur_shutter: 0.5,
             show_grid: true,
             active_camera_override: None,
+            viewport_rect_px: None,
             objects: Vec::new(),
             lights: Vec::new(),
         }
@@ -336,30 +342,39 @@ pub struct VulkanLiveRenderer {
     swapchain_loader: ash::khr::swapchain::Device,
     swapchain: vk::SwapchainKHR,
     surface_format: vk::SurfaceFormatKHR,
+    hdr_format: vk::Format,
     depth_format: vk::Format,
     extent: vk::Extent2D,
     image_views: Vec<vk::ImageView>,
-    depth_img: ImageAlloc,
     framebuffers: Vec<vk::Framebuffer>,
+    hdr_color_img: ImageAlloc,
+    hdr_depth_img: ImageAlloc,
+    scene_rp: vk::RenderPass,
+    scene_fb: vk::Framebuffer,
     shadow_img: ImageAlloc,
     shadow_rp: vk::RenderPass,
     shadow_fb: vk::Framebuffer,
-    main_rp: vk::RenderPass,
+    swapchain_rp: vk::RenderPass,
     pbr_ds_layout: vk::DescriptorSetLayout,
     sky_ds_layout: vk::DescriptorSetLayout,
     gizmo_ds_layout: vk::DescriptorSetLayout,
+    postfx_ds_layout: vk::DescriptorSetLayout,
     ds_pool: vk::DescriptorPool,
     pbr_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     sky_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     gizmo_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    postfx_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     pbr_pipeline_layout: vk::PipelineLayout,
     sky_pipeline_layout: vk::PipelineLayout,
     gizmo_pipeline_layout: vk::PipelineLayout,
+    postfx_pipeline_layout: vk::PipelineLayout,
     shadow_pipeline: vk::Pipeline,
     sky_pipeline: vk::Pipeline,
     pbr_pipeline: vk::Pipeline,
     grid_pipeline: vk::Pipeline,
     gizmo_pipeline: vk::Pipeline,
+    postfx_pipeline: vk::Pipeline,
+    egui_pass: EguiVulkanPass,
     pos_buf: BufferAlloc,
     attr_buf: BufferAlloc,
     idx_buf: BufferAlloc,
@@ -367,6 +382,7 @@ pub struct VulkanLiveRenderer {
     scene_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     atmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
+    postfx_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_ibs: [BufferAlloc; FRAMES_IN_FLIGHT],
     dfg_img: ImageAlloc,
@@ -375,6 +391,7 @@ pub struct VulkanLiveRenderer {
     shadow_sampler: vk::Sampler,
     dfg_sampler: vk::Sampler,
     sky_lut_sampler: vk::Sampler,
+    postfx_sampler: vk::Sampler,
     command_pool: vk::CommandPool,
     command_buffers: [vk::CommandBuffer; FRAMES_IN_FLIGHT],
     image_available: [vk::Semaphore; FRAMES_IN_FLIGHT],
@@ -454,6 +471,7 @@ impl VulkanLiveRenderer {
         let pbr_spv = compile_wgsl(PBR_WGSL, "vs_pbr", "fs_pbr")?;
         let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
         let gizmo_spv = compile_wgsl(GIZMO_WGSL, "vs_gizmo", "fs_gizmo")?;
+        let postfx_spv = compile_wgsl(POSTFX_WGSL, "vs_postfx", "fs_postfx")?;
 
         let physical_devices = unsafe { instance.enumerate_physical_devices() }
             .map_err(RenderError::Vulkan)?;
@@ -527,7 +545,8 @@ impl VulkanLiveRenderer {
         let prefer_16bit_shadow = matches!(quirks.tier, DeviceTier::Low);
         let shadow_depth_format =
             select_depth_format(&instance, physical_device, prefer_16bit_shadow);
-        let depth_format = select_depth_format(&instance, physical_device, false);
+        let hdr_format = select_hdr_format(&instance, physical_device);
+        let depth_format = select_sampled_depth_format(&instance, physical_device);
 
         let pool_ci = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
@@ -543,23 +562,32 @@ impl VulkanLiveRenderer {
         let command_buffers = [cmd_vec[0], cmd_vec[1]];
 
         let shadow_rp = create_shadow_render_pass(&device, shadow_depth_format)?;
-        let main_rp = create_main_render_pass(&device, surface_format.format, depth_format)?;
+        let scene_rp = create_offscreen_scene_render_pass(&device, hdr_format, depth_format)?;
+        let swapchain_rp = create_swapchain_render_pass(&device, surface_format.format)?;
 
-        let (swapchain, extent, image_views, depth_img, framebuffers, render_finished) =
+        let (swapchain, extent, image_views, framebuffers, render_finished) =
             create_swapchain_bundle(
-                &instance,
-                physical_device,
-                &device,
                 &surface_loader,
                 &swapchain_loader,
+                physical_device,
+                &device,
                 surface,
                 surface_format,
-                depth_format,
-                main_rp,
+                swapchain_rp,
                 width.max(1),
                 height.max(1),
                 vk::SwapchainKHR::null(),
             )?;
+
+        let (hdr_color_img, hdr_depth_img, scene_fb) = create_offscreen_scene_target(
+            &instance,
+            physical_device,
+            &device,
+            scene_rp,
+            hdr_format,
+            depth_format,
+            extent,
+        )?;
 
         let shadow_img = create_image(
             &instance,
@@ -659,6 +687,30 @@ impl VulkanLiveRenderer {
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
             )?,
         ];
+        let init_postfx = build_postfx_uniform(
+            &initial_params,
+            extent,
+            resolve_viewport_3d(initial_params.viewport_rect_px, extent),
+            surface_format.format,
+            0,
+            [0.0; 4],
+        );
+        let postfx_ubos = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                std::slice::from_ref(&init_postfx),
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                std::slice::from_ref(&init_postfx),
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+        ];
         let gizmo_vb_size = (GIZMO_MAX_VERTICES * std::mem::size_of::<GizmoVertex>()) as u64;
         let gizmo_ib_size = (GIZMO_MAX_INDICES * std::mem::size_of::<u32>()) as u64;
         let host_props =
@@ -736,6 +788,7 @@ impl VulkanLiveRenderer {
         let shadow_sampler = create_sampler(&device, vk::Filter::NEAREST)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
         let sky_lut_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
+        let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
 
         let pbr_bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -813,25 +866,56 @@ impl VulkanLiveRenderer {
                 .map_err(RenderError::Vulkan)?
         };
 
+        let postfx_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let postfx_ds_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&postfx_bindings),
+                    None,
+                )
+                .map_err(RenderError::Vulkan)?
+        };
+
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 3) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 4) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * 3) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 5) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 3) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 4) as u32,
             },
         ];
         let ds_pool = unsafe {
             device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
-                        .max_sets((FRAMES_IN_FLIGHT * 3) as u32)
+                        .max_sets((FRAMES_IN_FLIGHT * 4) as u32)
                         .pool_sizes(&pool_sizes),
                     None,
                 )
@@ -845,6 +929,8 @@ impl VulkanLiveRenderer {
             sky_ds_layout,
             gizmo_ds_layout,
             gizmo_ds_layout,
+            postfx_ds_layout,
+            postfx_ds_layout,
         ];
         let sets = unsafe {
             device
@@ -858,6 +944,7 @@ impl VulkanLiveRenderer {
         let pbr_sets = [sets[0], sets[1]];
         let sky_sets = [sets[2], sets[3]];
         let gizmo_sets = [sets[4], sets[5]];
+        let postfx_sets = [sets[6], sets[7]];
 
         for i in 0..FRAMES_IN_FLIGHT {
             let scene_info = [vk::DescriptorBufferInfo::default()
@@ -934,6 +1021,14 @@ impl VulkanLiveRenderer {
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
+        update_postfx_descriptor_sets(
+            &device,
+            &postfx_sets,
+            hdr_color_img.view,
+            hdr_depth_img.view,
+            postfx_sampler,
+            &postfx_ubos,
+        );
 
         let pbr_layouts = [pbr_ds_layout];
         let pbr_pipeline_layout = unsafe {
@@ -962,20 +1057,32 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
+        let postfx_layouts = [postfx_ds_layout];
+        let postfx_pipeline_layout = unsafe {
+            device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&postfx_layouts),
+                    None,
+                )
+                .map_err(RenderError::Vulkan)?
+        };
 
         let shadow_mod = create_shader_module(&device, &shadow_spv.spirv)?;
         let sky_mod = create_shader_module(&device, &sky_spv.spirv)?;
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
         let gizmo_mod = create_shader_module(&device, &gizmo_spv.spirv)?;
+        let postfx_mod = create_shader_module(&device, &postfx_spv.spirv)?;
 
         let shadow_pipeline =
             create_shadow_pipeline(&device, shadow_rp, pbr_pipeline_layout, shadow_mod)?;
-        let sky_pipeline = create_sky_pipeline(&device, main_rp, sky_pipeline_layout, sky_mod)?;
-        let pbr_pipeline = create_pbr_pipeline(&device, main_rp, pbr_pipeline_layout, pbr_mod)?;
-        let grid_pipeline = create_grid_pipeline(&device, main_rp, pbr_pipeline_layout, grid_mod)?;
+        let sky_pipeline = create_sky_pipeline(&device, scene_rp, sky_pipeline_layout, sky_mod)?;
+        let pbr_pipeline = create_pbr_pipeline(&device, scene_rp, pbr_pipeline_layout, pbr_mod)?;
+        let grid_pipeline = create_grid_pipeline(&device, scene_rp, pbr_pipeline_layout, grid_mod)?;
         let gizmo_pipeline =
-            create_gizmo_pipeline(&device, main_rp, gizmo_pipeline_layout, gizmo_mod)?;
+            create_gizmo_pipeline(&device, scene_rp, gizmo_pipeline_layout, gizmo_mod)?;
+        let postfx_pipeline =
+            create_postfx_pipeline(&device, swapchain_rp, postfx_pipeline_layout, postfx_mod)?;
 
         unsafe {
             device.destroy_shader_module(shadow_mod, None);
@@ -983,6 +1090,7 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(pbr_mod, None);
             device.destroy_shader_module(grid_mod, None);
             device.destroy_shader_module(gizmo_mod, None);
+            device.destroy_shader_module(postfx_mod, None);
         }
 
         let sem_ci = vk::SemaphoreCreateInfo::default();
@@ -996,6 +1104,15 @@ impl VulkanLiveRenderer {
             unsafe { device.create_fence(&fence_ci, None) }.map_err(RenderError::Vulkan)?,
         ];
 
+        let egui_pass = EguiVulkanPass::new(
+            &instance,
+            physical_device,
+            &device,
+            swapchain_rp,
+            surface_format.format,
+        )
+        .map_err(RenderError::ShaderCompile)?;
+
         Ok(Self {
             _entry: entry,
             instance,
@@ -1007,30 +1124,39 @@ impl VulkanLiveRenderer {
             swapchain_loader,
             swapchain,
             surface_format,
+            hdr_format,
             depth_format,
             extent,
             image_views,
-            depth_img,
             framebuffers,
+            hdr_color_img,
+            hdr_depth_img,
+            scene_rp,
+            scene_fb,
             shadow_img,
             shadow_rp,
             shadow_fb,
-            main_rp,
+            swapchain_rp,
             pbr_ds_layout,
             sky_ds_layout,
             gizmo_ds_layout,
+            postfx_ds_layout,
             ds_pool,
             pbr_sets,
             sky_sets,
             gizmo_sets,
+            postfx_sets,
             pbr_pipeline_layout,
             sky_pipeline_layout,
             gizmo_pipeline_layout,
+            postfx_pipeline_layout,
             shadow_pipeline,
             sky_pipeline,
             pbr_pipeline,
             grid_pipeline,
             gizmo_pipeline,
+            postfx_pipeline,
+            egui_pass,
             pos_buf,
             attr_buf,
             idx_buf,
@@ -1038,6 +1164,7 @@ impl VulkanLiveRenderer {
             scene_ubos,
             atmo_ubos,
             gizmo_ubos,
+            postfx_ubos,
             gizmo_vbs,
             gizmo_ibs,
             dfg_img,
@@ -1046,6 +1173,7 @@ impl VulkanLiveRenderer {
             shadow_sampler,
             dfg_sampler,
             sky_lut_sampler,
+            postfx_sampler,
             command_pool,
             command_buffers,
             image_available,
@@ -1080,6 +1208,18 @@ impl VulkanLiveRenderer {
         self.params.clone()
     }
 
+    pub fn render_frame_with_egui(
+        &mut self,
+        params: &LiveSceneParams,
+        pixels_per_point: f32,
+        textures_delta: &egui::TexturesDelta,
+        primitives: &[egui::ClippedPrimitive],
+    ) -> Result<(), String> {
+        self.set_params(params.clone());
+        self.render_frame_internal(pixels_per_point, textures_delta, primitives)
+            .map_err(|e| format!("{:?}", e))
+    }
+
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         if width == 0 || height == 0 {
             return Ok(());
@@ -1091,23 +1231,34 @@ impl VulkanLiveRenderer {
         }
 
         let old_swapchain = self.swapchain;
-        let (new_swapchain, new_extent, new_views, new_depth, new_fbs, new_sems) =
+        let (new_swapchain, new_extent, new_views, new_fbs, new_sems) =
             create_swapchain_bundle(
-                &self.instance,
-                self.physical_device,
-                &self.device,
                 &self.surface_loader,
                 &self.swapchain_loader,
+                self.physical_device,
+                &self.device,
                 self.surface,
                 self.surface_format,
-                self.depth_format,
-                self.main_rp,
+                self.swapchain_rp,
                 width,
                 height,
                 old_swapchain,
             )?;
 
+        let (new_hdr_color, new_hdr_depth, new_scene_fb) = create_offscreen_scene_target(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            self.scene_rp,
+            self.hdr_format,
+            self.depth_format,
+            new_extent,
+        )?;
+
         unsafe {
+            self.device.destroy_framebuffer(self.scene_fb, None);
+            destroy_image(&self.device, &self.hdr_depth_img);
+            destroy_image(&self.device, &self.hdr_color_img);
             for &fb in &self.framebuffers {
                 self.device.destroy_framebuffer(fb, None);
             }
@@ -1117,16 +1268,25 @@ impl VulkanLiveRenderer {
             for &s in &self.render_finished {
                 self.device.destroy_semaphore(s, None);
             }
-            destroy_image(&self.device, &self.depth_img);
             self.swapchain_loader.destroy_swapchain(old_swapchain, None);
         }
 
         self.swapchain = new_swapchain;
         self.extent = new_extent;
         self.image_views = new_views;
-        self.depth_img = new_depth;
         self.framebuffers = new_fbs;
         self.render_finished = new_sems;
+        self.hdr_color_img = new_hdr_color;
+        self.hdr_depth_img = new_hdr_depth;
+        self.scene_fb = new_scene_fb;
+        update_postfx_descriptor_sets(
+            &self.device,
+            &self.postfx_sets,
+            self.hdr_color_img.view,
+            self.hdr_depth_img.view,
+            self.postfx_sampler,
+            &self.postfx_ubos,
+        );
         Ok(())
     }
 }
@@ -1141,12 +1301,46 @@ impl RenderBackend for VulkanLiveRenderer {
     }
 
     fn render_frame(&mut self) -> Result<(), RenderError> {
+        let empty_delta = egui::TexturesDelta::default();
+        self.render_frame_internal(1.0, &empty_delta, &[])
+    }
+}
+
+impl VulkanLiveRenderer {
+    fn render_frame_internal(
+        &mut self,
+        pixels_per_point: f32,
+        textures_delta: &egui::TexturesDelta,
+        primitives: &[egui::ClippedPrimitive],
+    ) -> Result<(), RenderError> {
         let fi = self.frame_index;
         let fence = self.in_flight[fi];
         unsafe {
             self.device
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(RenderError::Vulkan)?;
+        }
+
+        self.egui_pass.flush_pending_frees(&self.device, fi);
+
+        if !textures_delta.set.is_empty() {
+            unsafe {
+                self.device
+                    .wait_for_fences(&self.in_flight, true, u64::MAX)
+                    .map_err(RenderError::Vulkan)?;
+            }
+            self.egui_pass
+                .apply_texture_sets(
+                    &self.device,
+                    self.physical_device,
+                    self.command_pool,
+                    self.graphics_queue,
+                    &textures_delta.set,
+                )
+                .map_err(RenderError::ShaderCompile)?;
+        }
+        if !textures_delta.free.is_empty() {
+            self.egui_pass.queue_texture_frees(fi, &textures_delta.free);
         }
 
         let mut upload_sky_lut = false;
@@ -1240,10 +1434,19 @@ impl RenderBackend for VulkanLiveRenderer {
             + self.smooth_vel[1] * self.smooth_vel[1])
             .sqrt();
         let cam_vel = [self.smooth_vel[0], self.smooth_vel[1], vel_mag, 0.0];
+        let viewport_3d = resolve_viewport_3d(self.params.viewport_rect_px, self.extent);
         let (scene_u, atmo_u) = build_uniforms(
             &self.params,
             self.extent,
             &self.cached_sky_sh,
+            self.frame_counter,
+            cam_vel,
+        );
+        let postfx_u = build_postfx_uniform(
+            &self.params,
+            self.extent,
+            viewport_3d,
+            self.surface_format.format,
             self.frame_counter,
             cam_vel,
         );
@@ -1256,6 +1459,11 @@ impl RenderBackend for VulkanLiveRenderer {
             &self.device,
             &self.atmo_ubos[fi],
             std::slice::from_ref(&atmo_u),
+        )?;
+        write_buffer_data(
+            &self.device,
+            &self.postfx_ubos[fi],
+            std::slice::from_ref(&postfx_u),
         )?;
 
         let mut gizmo_index_count = 0u32;
@@ -1365,182 +1573,281 @@ impl RenderBackend for VulkanLiveRenderer {
                 );
             }
 
-            let shadow_clear = [vk::ClearValue {
-                depth_stencil: vk::ClearDepthStencilValue {
-                    depth: 1.0,
-                    stencil: 0,
-                },
-            }];
-            let shadow_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(self.shadow_rp)
-                .framebuffer(self.shadow_fb)
-                .render_area(vk::Rect2D {
-                    offset: vk::Offset2D { x: 0, y: 0 },
-                    extent: vk::Extent2D {
-                        width: SHADOW_SIZE,
-                        height: SHADOW_SIZE,
-                    },
-                })
-                .clear_values(&shadow_clear);
-            self.device
-                .cmd_begin_render_pass(cmd, &shadow_begin, vk::SubpassContents::INLINE);
-            if self.params.cast_shadows && self.params.sun_enabled && self.index_count > 0 {
-                self.device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.shadow_pipeline,
-                );
-                self.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pbr_pipeline_layout,
-                    0,
-                    &[self.pbr_sets[fi]],
-                    &[],
-                );
-                self.device
-                    .cmd_bind_vertex_buffers(cmd, 0, &[self.pos_buf.buffer], &[0]);
-                self.device.cmd_bind_index_buffer(
-                    cmd,
-                    self.idx_buf.buffer,
-                    0,
-                    vk::IndexType::UINT32,
-                );
-                self.device
-                    .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
-            }
-            self.device.cmd_end_render_pass(cmd);
-
-            let main_clears = [
-                vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: [0.02, 0.03, 0.05, 1.0],
-                    },
-                },
-                vk::ClearValue {
+            if let Some((vp, sc)) = viewport_3d {
+                let shadow_clear = [vk::ClearValue {
                     depth_stencil: vk::ClearDepthStencilValue {
                         depth: 1.0,
                         stencil: 0,
                     },
+                }];
+                let shadow_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.shadow_rp)
+                    .framebuffer(self.shadow_fb)
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: SHADOW_SIZE,
+                            height: SHADOW_SIZE,
+                        },
+                    })
+                    .clear_values(&shadow_clear);
+
+                self.device.cmd_begin_render_pass(
+                    cmd,
+                    &shadow_begin,
+                    vk::SubpassContents::INLINE,
+                );
+                if self.params.cast_shadows && self.params.sun_enabled && self.index_count > 0 {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.shadow_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline_layout,
+                        0,
+                        &[self.pbr_sets[fi]],
+                        &[],
+                    );
+                    self.device
+                        .cmd_bind_vertex_buffers(cmd, 0, &[self.pos_buf.buffer], &[0]);
+                    self.device.cmd_bind_index_buffer(
+                        cmd,
+                        self.idx_buf.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.device
+                        .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+                }
+                self.device.cmd_end_render_pass(cmd);
+
+                let scene_clears = [
+                    vk::ClearValue {
+                        color: vk::ClearColorValue {
+                            float32: [0.0, 0.0, 0.0, 1.0],
+                        },
+                    },
+                    vk::ClearValue {
+                        depth_stencil: vk::ClearDepthStencilValue {
+                            depth: 1.0,
+                            stencil: 0,
+                        },
+                    },
+                ];
+                let scene_begin = vk::RenderPassBeginInfo::default()
+                    .render_pass(self.scene_rp)
+                    .framebuffer(self.scene_fb)
+                    .render_area(sc)
+                    .clear_values(&scene_clears);
+                self.device.cmd_begin_render_pass(
+                    cmd,
+                    &scene_begin,
+                    vk::SubpassContents::INLINE,
+                );
+
+                let viewport = [vp];
+                let scissor = [sc];
+                self.device.cmd_set_viewport(cmd, 0, &viewport);
+                self.device.cmd_set_scissor(cmd, 0, &scissor);
+
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.sky_pipeline,
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.sky_pipeline_layout,
+                    0,
+                    &[self.sky_sets[fi]],
+                    &[],
+                );
+                self.device.cmd_draw(cmd, 3, 1, 0, 0);
+
+                if self.index_count > 0 {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline_layout,
+                        0,
+                        &[self.pbr_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[self.pos_buf.buffer, self.attr_buf.buffer],
+                        &[0, 0],
+                    );
+                    self.device.cmd_bind_index_buffer(
+                        cmd,
+                        self.idx_buf.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.device
+                        .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+                }
+
+                if self.params.show_grid {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.grid_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline_layout,
+                        0,
+                        &[self.pbr_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                }
+
+                if gizmo_index_count > 0 {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.gizmo_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.gizmo_pipeline_layout,
+                        0,
+                        &[self.gizmo_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[self.gizmo_vbs[fi].buffer],
+                        &[0],
+                    );
+                    self.device.cmd_bind_index_buffer(
+                        cmd,
+                        self.gizmo_ibs[fi].buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.device
+                        .cmd_draw_indexed(cmd, gizmo_index_count, 1, 0, 0, 0);
+                }
+
+                self.device.cmd_end_render_pass(cmd);
+
+                let depth_aspect = if matches!(
+                    self.depth_format,
+                    vk::Format::D32_SFLOAT_S8_UINT | vk::Format::D24_UNORM_S8_UINT
+                ) {
+                    vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL
+                } else {
+                    vk::ImageAspectFlags::DEPTH
+                };
+                let post_barriers = [
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(self.hdr_color_img.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                    vk::ImageMemoryBarrier::default()
+                        .old_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                        .new_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(self.hdr_depth_img.image)
+                        .subresource_range(vk::ImageSubresourceRange {
+                            aspect_mask: depth_aspect,
+                            base_mip_level: 0,
+                            level_count: 1,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::SHADER_READ),
+                ];
+                self.device.cmd_pipeline_barrier(
+                    cmd,
+                    vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                        | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &post_barriers,
+                );
+            }
+
+            let swap_clears = [vk::ClearValue {
+                color: vk::ClearColorValue {
+                    float32: [0.02, 0.03, 0.05, 1.0],
                 },
-            ];
-            let main_begin = vk::RenderPassBeginInfo::default()
-                .render_pass(self.main_rp)
+            }];
+            let swap_begin = vk::RenderPassBeginInfo::default()
+                .render_pass(self.swapchain_rp)
                 .framebuffer(self.framebuffers[img_idx as usize])
                 .render_area(vk::Rect2D {
                     offset: vk::Offset2D { x: 0, y: 0 },
                     extent: self.extent,
                 })
-                .clear_values(&main_clears);
+                .clear_values(&swap_clears);
             self.device
-                .cmd_begin_render_pass(cmd, &main_begin, vk::SubpassContents::INLINE);
+                .cmd_begin_render_pass(cmd, &swap_begin, vk::SubpassContents::INLINE);
 
-            let viewport = [vk::Viewport {
-                x: 0.0,
-                y: 0.0,
-                width: self.extent.width as f32,
-                height: self.extent.height as f32,
-                min_depth: 0.0,
-                max_depth: 1.0,
-            }];
-            let scissor = [vk::Rect2D {
-                offset: vk::Offset2D { x: 0, y: 0 },
-                extent: self.extent,
-            }];
-            self.device.cmd_set_viewport(cmd, 0, &viewport);
-            self.device.cmd_set_scissor(cmd, 0, &scissor);
-
-            self.device.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.sky_pipeline,
-            );
-            self.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.sky_pipeline_layout,
-                0,
-                &[self.sky_sets[fi]],
-                &[],
-            );
-            self.device.cmd_draw(cmd, 3, 1, 0, 0);
-
-            if self.index_count > 0 {
+            if let Some((vp, sc)) = viewport_3d {
+                let viewport = [vp];
+                let scissor = [sc];
+                self.device.cmd_set_viewport(cmd, 0, &viewport);
+                self.device.cmd_set_scissor(cmd, 0, &scissor);
                 self.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.pbr_pipeline,
+                    self.postfx_pipeline,
                 );
                 self.device.cmd_bind_descriptor_sets(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
-                    self.pbr_pipeline_layout,
+                    self.postfx_pipeline_layout,
                     0,
-                    &[self.pbr_sets[fi]],
-                    &[],
-                );
-                self.device.cmd_bind_vertex_buffers(
-                    cmd,
-                    0,
-                    &[self.pos_buf.buffer, self.attr_buf.buffer],
-                    &[0, 0],
-                );
-                self.device.cmd_bind_index_buffer(
-                    cmd,
-                    self.idx_buf.buffer,
-                    0,
-                    vk::IndexType::UINT32,
-                );
-                self.device
-                    .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
-            }
-
-            if self.params.show_grid {
-                self.device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.grid_pipeline,
-                );
-                self.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.pbr_pipeline_layout,
-                    0,
-                    &[self.pbr_sets[fi]],
+                    &[self.postfx_sets[fi]],
                     &[],
                 );
                 self.device.cmd_draw(cmd, 3, 1, 0, 0);
             }
 
-            if gizmo_index_count > 0 {
-                self.device.cmd_bind_pipeline(
+            self.egui_pass
+                .draw(
+                    &self.device,
+                    self.physical_device,
                     cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.gizmo_pipeline,
-                );
-                self.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.gizmo_pipeline_layout,
-                    0,
-                    &[self.gizmo_sets[fi]],
-                    &[],
-                );
-                self.device.cmd_bind_vertex_buffers(
-                    cmd,
-                    0,
-                    &[self.gizmo_vbs[fi].buffer],
-                    &[0],
-                );
-                self.device.cmd_bind_index_buffer(
-                    cmd,
-                    self.gizmo_ibs[fi].buffer,
-                    0,
-                    vk::IndexType::UINT32,
-                );
-                self.device
-                    .cmd_draw_indexed(cmd, gizmo_index_count, 1, 0, 0, 0);
-            }
+                    self.extent,
+                    fi,
+                    pixels_per_point,
+                    primitives,
+                )
+                .map_err(RenderError::ShaderCompile)?;
+
             self.device.cmd_end_render_pass(cmd);
 
             self.device
@@ -1566,16 +1873,16 @@ impl RenderBackend for VulkanLiveRenderer {
                 .wait_semaphores(&sig_sems)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
-            let _ = suboptimal;
-            match self
+            let present_suboptimal = match self
                 .swapchain_loader
                 .queue_present(self.graphics_queue, &present)
             {
-                Ok(_) | Err(vk::Result::SUBOPTIMAL_KHR) => {}
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                    self.recreate_swapchain(self.extent.width, self.extent.height)?;
-                }
+                Ok(is_suboptimal) => is_suboptimal,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR) => true,
                 Err(e) => return Err(RenderError::Vulkan(e)),
+            };
+            if suboptimal || present_suboptimal {
+                self.recreate_swapchain(self.extent.width, self.extent.height)?;
             }
         }
 
@@ -1588,6 +1895,7 @@ impl Drop for VulkanLiveRenderer {
     fn drop(&mut self) {
         unsafe {
             let _ = self.device.device_wait_idle();
+            self.egui_pass.destroy(&self.device);
             for f in self.in_flight {
                 self.device.destroy_fence(f, None);
             }
@@ -1601,12 +1909,16 @@ impl Drop for VulkanLiveRenderer {
             for &fb in &self.framebuffers {
                 self.device.destroy_framebuffer(fb, None);
             }
+            self.device.destroy_framebuffer(self.scene_fb, None);
             self.device.destroy_framebuffer(self.shadow_fb, None);
+            self.device.destroy_pipeline(self.postfx_pipeline, None);
             self.device.destroy_pipeline(self.gizmo_pipeline, None);
             self.device.destroy_pipeline(self.grid_pipeline, None);
             self.device.destroy_pipeline(self.pbr_pipeline, None);
             self.device.destroy_pipeline(self.sky_pipeline, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
+            self.device
+                .destroy_pipeline_layout(self.postfx_pipeline_layout, None);
             self.device
                 .destroy_pipeline_layout(self.gizmo_pipeline_layout, None);
             self.device
@@ -1615,21 +1927,29 @@ impl Drop for VulkanLiveRenderer {
                 .destroy_pipeline_layout(self.pbr_pipeline_layout, None);
             self.device.destroy_descriptor_pool(self.ds_pool, None);
             self.device
+                .destroy_descriptor_set_layout(self.postfx_ds_layout, None);
+            self.device
                 .destroy_descriptor_set_layout(self.gizmo_ds_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.sky_ds_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.pbr_ds_layout, None);
-            self.device.destroy_render_pass(self.main_rp, None);
+            self.device.destroy_render_pass(self.swapchain_rp, None);
+            self.device.destroy_render_pass(self.scene_rp, None);
             self.device.destroy_render_pass(self.shadow_rp, None);
+            self.device.destroy_sampler(self.postfx_sampler, None);
             self.device.destroy_sampler(self.sky_lut_sampler, None);
             self.device.destroy_sampler(self.dfg_sampler, None);
             self.device.destroy_sampler(self.shadow_sampler, None);
-            destroy_image(&self.device, &self.depth_img);
+            destroy_image(&self.device, &self.hdr_depth_img);
+            destroy_image(&self.device, &self.hdr_color_img);
             destroy_image(&self.device, &self.shadow_img);
             destroy_image(&self.device, &self.sky_lut_img);
             destroy_image(&self.device, &self.dfg_img);
             destroy_buffer(&self.device, &self.sky_lut_staging);
+            for b in &self.postfx_ubos {
+                destroy_buffer(&self.device, b);
+            }
             for b in &self.gizmo_ibs {
                 destroy_buffer(&self.device, b);
             }
@@ -1664,6 +1984,73 @@ fn build_scene_mesh(objects: &[LiveSceneObject]) -> SplitMesh {
     SplitMesh::build_from_objects(objects)
 }
 
+fn resolve_viewport_3d(
+    viewport_rect_px: Option<[f32; 4]>,
+    extent: vk::Extent2D,
+) -> Option<(vk::Viewport, vk::Rect2D)> {
+    match viewport_rect_px {
+        None => {
+            if extent.width <= 1 || extent.height <= 1 {
+                return None;
+            }
+            Some((
+                vk::Viewport {
+                    x: 0.0,
+                    y: 0.0,
+                    width: extent.width as f32,
+                    height: extent.height as f32,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: 0, y: 0 },
+                    extent,
+                },
+            ))
+        }
+        Some([vx, vy, vw, vh]) => {
+            if vw <= 1.0 || vh <= 1.0 || !vx.is_finite() || !vy.is_finite() || !vw.is_finite() || !vh.is_finite() {
+                return None;
+            }
+            let max_w = extent.width as f32;
+            let max_h = extent.height as f32;
+            let sx0 = vx.floor().clamp(0.0, max_w) as i32;
+            let sy0 = vy.floor().clamp(0.0, max_h) as i32;
+            let sx1 = (vx + vw).ceil().clamp(0.0, max_w) as i32;
+            let sy1 = (vy + vh).ceil().clamp(0.0, max_h) as i32;
+            if sx1 <= sx0 || sy1 <= sy0 {
+                return None;
+            }
+            let cx0 = vx.clamp(0.0, max_w);
+            let cy0 = vy.clamp(0.0, max_h);
+            let cx1 = (vx + vw).clamp(cx0, max_w);
+            let cy1 = (vy + vh).clamp(cy0, max_h);
+            let cw = cx1 - cx0;
+            let ch = cy1 - cy0;
+            if cw <= 0.0 || ch <= 0.0 {
+                return None;
+            }
+            Some((
+                vk::Viewport {
+                    x: cx0,
+                    y: cy0,
+                    width: cw,
+                    height: ch,
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                },
+                vk::Rect2D {
+                    offset: vk::Offset2D { x: sx0, y: sy0 },
+                    extent: vk::Extent2D {
+                        width: (sx1 - sx0) as u32,
+                        height: (sy1 - sy0) as u32,
+                    },
+                },
+            ))
+        }
+    }
+}
+
 fn build_uniforms(
     params: &LiveSceneParams,
     extent: vk::Extent2D,
@@ -1672,7 +2059,11 @@ fn build_uniforms(
     camera_velocity: [f32; 4],
 ) -> (SceneUniform, AtmosphereUniform) {
     let camera_pos = params.camera_position();
-    let aspect = extent.width.max(1) as f32 / extent.height.max(1) as f32;
+    let (vp_w, vp_h) = match params.viewport_rect_px {
+        Some([_, _, vw, vh]) if vw > 1.0 && vh > 1.0 => (vw, vh),
+        _ => (extent.width.max(1) as f32, extent.height.max(1) as f32),
+    };
+    let aspect = vp_w / vp_h;
     let view_proj_arr = params.view_proj_matrix(aspect);
     let inv_view_proj_arr = params.inv_view_proj_matrix(aspect);
     let inv_view_proj = Mat4::from_cols_array_2d(&inv_view_proj_arr);
@@ -1716,9 +2107,7 @@ fn build_uniforms(
         ];
     }
 
-    let w_f = extent.width.max(1) as f32;
-    let h_f = extent.height.max(1) as f32;
-    let screen_size = [w_f, h_f, 1.0 / w_f, 1.0 / h_f];
+    let screen_size = [vp_w, vp_h, 1.0 / vp_w, 1.0 / vp_h];
     let frame_t = (frame_counter % 1024) as f32 * 0.016;
     let post_params_a = [
         params.tonemap_mode as f32,
@@ -1784,17 +2173,168 @@ fn build_uniforms(
     (scene_u, atmo_u)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_swapchain_bundle(
+fn build_postfx_uniform(
+    params: &LiveSceneParams,
+    extent: vk::Extent2D,
+    viewport_3d: Option<(vk::Viewport, vk::Rect2D)>,
+    surface_format: vk::Format,
+    frame_counter: u64,
+    camera_velocity: [f32; 4],
+) -> PostFxUniform {
+    let w = extent.width.max(1) as f32;
+    let h = extent.height.max(1) as f32;
+    let viewport_uv_min_max = match viewport_3d {
+        Some((vp, _)) => {
+            let u0 = (vp.x / w).clamp(0.0, 1.0);
+            let v0 = (vp.y / h).clamp(0.0, 1.0);
+            let u1 = ((vp.x + vp.width) / w).clamp(u0, 1.0);
+            let v1 = ((vp.y + vp.height) / h).clamp(v0, 1.0);
+            [u0, v0, u1, v1]
+        }
+        None => [0.0, 0.0, 1.0, 1.0],
+    };
+    let (near_plane, far_plane, is_ortho) = if let Some(cam) = params.active_camera_override {
+        let near = cam.near_clip.clamp(0.01, 10.0);
+        let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
+        (near, far, 0.0)
+    } else {
+        (0.1, 400.0, if params.is_ortho { 1.0 } else { 0.0 })
+    };
+    let frame_t = (frame_counter % 1024) as f32 * 0.016;
+    PostFxUniform {
+        post_params_a: [
+            params.tonemap_mode as f32,
+            params.pp_exposure.clamp(0.1, 3.0),
+            params.contrast.clamp(0.4, 2.0),
+            params.saturation.clamp(0.0, 2.5),
+        ],
+        post_params_b: [
+            params.vignette_intensity.clamp(0.0, 1.0),
+            params.vignette_smoothness.clamp(0.05, 1.0),
+            params.bloom_intensity.clamp(0.0, 2.5),
+            params.bloom_threshold.clamp(0.1, 3.0),
+        ],
+        post_params_c: [
+            params.ao_intensity.clamp(0.0, 2.0),
+            params.grain_intensity.clamp(0.0, 1.0),
+            params.temperature.clamp(-1.0, 1.0),
+            params.tint.clamp(-1.0, 1.0),
+        ],
+        post_params_d: [
+            params.chromatic_intensity.clamp(0.0, 1.0),
+            params.sharpen_strength.clamp(0.0, 1.0),
+            if is_srgb_format(surface_format) { 1.0 } else { 0.0 },
+            frame_t,
+        ],
+        post_params_e: [
+            params.dof_focus_dist.clamp(0.5, 200.0),
+            params.dof_aperture.clamp(0.0, 2.0),
+            params.motion_blur_intensity.clamp(0.0, 1.0),
+            params.motion_blur_shutter.clamp(0.05, 1.0),
+        ],
+        camera_velocity: [
+            camera_velocity[0],
+            camera_velocity[1],
+            camera_velocity[2],
+            is_ortho,
+        ],
+        viewport_uv_min_max,
+        texel_size: [1.0 / w, 1.0 / h],
+        near_plane,
+        far_plane,
+    }
+}
+
+fn update_postfx_descriptor_sets(
+    device: &ash::Device,
+    postfx_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    hdr_view: vk::ImageView,
+    depth_view: vk::ImageView,
+    sampler: vk::Sampler,
+    postfx_ubos: &[BufferAlloc; FRAMES_IN_FLIGHT],
+) {
+    for i in 0..FRAMES_IN_FLIGHT {
+        let hdr_info = [vk::DescriptorImageInfo::default()
+            .image_view(hdr_view)
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        let smp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+        let depth_info = [vk::DescriptorImageInfo::default()
+            .image_view(depth_view)
+            .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+        let ubo_info = [vk::DescriptorBufferInfo::default()
+            .buffer(postfx_ubos[i].buffer)
+            .offset(0)
+            .range(std::mem::size_of::<PostFxUniform>() as u64)];
+        let writes = [
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&hdr_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&smp_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&depth_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(3)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&ubo_info),
+        ];
+        unsafe { device.update_descriptor_sets(&writes, &[]) };
+    }
+}
+
+fn create_offscreen_scene_target(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     device: &ash::Device,
+    scene_rp: vk::RenderPass,
+    hdr_format: vk::Format,
+    depth_format: vk::Format,
+    extent: vk::Extent2D,
+) -> Result<(ImageAlloc, ImageAlloc, vk::Framebuffer), RenderError> {
+    let w = extent.width.max(1);
+    let h = extent.height.max(1);
+    let hdr_color = create_image(
+        instance,
+        physical_device,
+        device,
+        w,
+        h,
+        hdr_format,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageAspectFlags::COLOR,
+    )?;
+    let hdr_depth = create_image(
+        instance,
+        physical_device,
+        device,
+        w,
+        h,
+        depth_format,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageAspectFlags::DEPTH,
+    )?;
+    let fb = create_framebuffer(device, scene_rp, &[hdr_color.view, hdr_depth.view], w, h)?;
+    Ok((hdr_color, hdr_depth, fb))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_swapchain_bundle(
     surface_loader: &ash::khr::surface::Instance,
     swapchain_loader: &ash::khr::swapchain::Device,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
     surface: vk::SurfaceKHR,
     surface_format: vk::SurfaceFormatKHR,
-    depth_format: vk::Format,
-    main_rp: vk::RenderPass,
+    swapchain_rp: vk::RenderPass,
     width: u32,
     height: u32,
     old_swapchain: vk::SwapchainKHR,
@@ -1803,7 +2343,6 @@ fn create_swapchain_bundle(
         vk::SwapchainKHR,
         vk::Extent2D,
         Vec<vk::ImageView>,
-        ImageAlloc,
         Vec<vk::Framebuffer>,
         Vec<vk::Semaphore>,
     ),
@@ -1876,23 +2415,12 @@ fn create_swapchain_bundle(
         image_views.push(view);
     }
 
-    let depth_img = create_image(
-        instance,
-        physical_device,
-        device,
-        extent.width.max(1),
-        extent.height.max(1),
-        depth_format,
-        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
-        vk::ImageAspectFlags::DEPTH,
-    )?;
-
     let mut framebuffers = Vec::with_capacity(image_views.len());
     for &view in &image_views {
         let fb = create_framebuffer(
             device,
-            main_rp,
-            &[view, depth_img.view],
+            swapchain_rp,
+            &[view],
             extent.width.max(1),
             extent.height.max(1),
         )?;
@@ -1911,7 +2439,6 @@ fn create_swapchain_bundle(
         swapchain,
         extent,
         image_views,
-        depth_img,
         framebuffers,
         render_finished,
     ))
@@ -2252,13 +2779,22 @@ fn create_shadow_render_pass(
     let subpass = [vk::SubpassDescription::default()
         .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
         .depth_stencil_attachment(&depth_ref)];
-    let deps = [vk::SubpassDependency::default()
-        .src_subpass(0)
-        .dst_subpass(vk::SUBPASS_EXTERNAL)
-        .src_stage_mask(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
-        .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
-        .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
-        .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+    let deps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .dst_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&depth_att)
         .subpasses(&subpass)
@@ -2266,26 +2802,26 @@ fn create_shadow_render_pass(
     unsafe { device.create_render_pass(&info, None) }.map_err(RenderError::Vulkan)
 }
 
-fn create_main_render_pass(
+fn create_offscreen_scene_render_pass(
     device: &ash::Device,
-    color_format: vk::Format,
+    hdr_format: vk::Format,
     depth_format: vk::Format,
 ) -> Result<vk::RenderPass, RenderError> {
     let attachments = [
         vk::AttachmentDescription::default()
-            .format(color_format)
+            .format(hdr_format)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::CLEAR)
             .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
-            .final_layout(vk::ImageLayout::PRESENT_SRC_KHR),
+            .final_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
         vk::AttachmentDescription::default()
             .format(depth_format)
             .samples(vk::SampleCountFlags::TYPE_1)
             .load_op(vk::AttachmentLoadOp::CLEAR)
-            .store_op(vk::AttachmentStoreOp::DONT_CARE)
+            .store_op(vk::AttachmentStoreOp::STORE)
             .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
             .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
             .initial_layout(vk::ImageLayout::UNDEFINED)
@@ -2307,17 +2843,52 @@ fn create_main_render_pass(
         .src_subpass(vk::SUBPASS_EXTERNAL)
         .dst_subpass(0)
         .src_stage_mask(
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
-                | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
+            vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+                | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
         )
         .dst_stage_mask(
             vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                 | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS,
         )
+        .src_access_mask(vk::AccessFlags::SHADER_READ)
         .dst_access_mask(
             vk::AccessFlags::COLOR_ATTACHMENT_WRITE
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(&subpass)
+        .dependencies(&deps);
+    unsafe { device.create_render_pass(&info, None) }.map_err(RenderError::Vulkan)
+}
+
+fn create_swapchain_render_pass(
+    device: &ash::Device,
+    color_format: vk::Format,
+) -> Result<vk::RenderPass, RenderError> {
+    let attachments = [vk::AttachmentDescription::default()
+        .format(color_format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
+    let color_ref = [vk::AttachmentReference {
+        attachment: 0,
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    }];
+    let subpass = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&color_ref)];
+    let deps = [vk::SubpassDependency::default()
+        .src_subpass(vk::SUBPASS_EXTERNAL)
+        .dst_subpass(0)
+        .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+        .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
         .subpasses(&subpass)
@@ -2730,6 +3301,64 @@ fn create_gizmo_pipeline(
     }
 }
 
+fn create_postfx_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    module: vk::ShaderModule,
+) -> Result<vk::Pipeline, RenderError> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(module)
+            .name(c"vs_postfx"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(module)
+            .name(c"fs_postfx"),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(false)
+        .depth_write_enable(false);
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(0)];
+    unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+            .map(|v| v[0])
+            .map_err(|(_, e)| RenderError::Vulkan(e))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{LiveSceneParams, SceneUniform, build_uniforms};
@@ -2862,5 +3491,96 @@ mod tests {
         assert_eq!(params.camera_position(), bbe_core::Vec3::new(0.0, 3.0, 10.0));
         let play_vp = params.view_proj_matrix(16.0 / 9.0);
         assert_ne!(editor_vp, play_vp);
+    }
+
+    #[test]
+    fn viewport_sub_rect_sets_aspect_and_skips_collapsed_rect() {
+        let extent = vk::Extent2D {
+            width: 1920,
+            height: 1080,
+        };
+        let full = super::resolve_viewport_3d(None, extent).unwrap();
+        assert_eq!(full.0.width, 1920.0);
+        assert_eq!(full.0.height, 1080.0);
+
+        let sub = super::resolve_viewport_3d(Some([200.0, 48.0, 1200.0, 800.0]), extent).unwrap();
+        assert_eq!(sub.0.x, 200.0);
+        assert_eq!(sub.0.y, 48.0);
+        assert_eq!(sub.0.width, 1200.0);
+        assert_eq!(sub.0.height, 800.0);
+        assert_eq!(sub.1.offset.x, 200);
+        assert_eq!(sub.1.offset.y, 48);
+        assert_eq!(sub.1.extent.width, 1200);
+        assert_eq!(sub.1.extent.height, 800);
+
+        assert!(super::resolve_viewport_3d(Some([0.0, 0.0, 0.0, 800.0]), extent).is_none());
+        assert!(super::resolve_viewport_3d(Some([0.0, 0.0, 800.0, 1.0]), extent).is_none());
+
+        let mut params = LiveSceneParams::default();
+        let (full_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4]);
+        params.viewport_rect_px = Some([200.0, 48.0, 600.0, 800.0]);
+        let (sub_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4]);
+        assert_ne!(full_u.view_proj, sub_u.view_proj);
+        assert_eq!(sub_u.screen_size[0], 600.0);
+        assert_eq!(sub_u.screen_size[1], 800.0);
+    }
+
+    #[test]
+    fn postfx_uniform_maps_viewport_uv_clip_planes_and_srgb_flag() {
+        let extent = vk::Extent2D {
+            width: 1920,
+            height: 1080,
+        };
+        let mut params = LiveSceneParams::default();
+        params.dof_focus_dist = 12.0;
+        params.dof_aperture = 0.6;
+        params.bloom_intensity = 1.1;
+        params.bloom_threshold = 0.8;
+        params.chromatic_intensity = 0.4;
+        params.sharpen_strength = 0.5;
+        params.is_ortho = true;
+
+        let full_vp = super::resolve_viewport_3d(None, extent);
+        let full_pfx = super::build_postfx_uniform(
+            &params,
+            extent,
+            full_vp,
+            vk::Format::R8G8B8A8_UNORM,
+            5,
+            [0.02, -0.01, 0.022, 0.0],
+        );
+        assert_eq!(full_pfx.viewport_uv_min_max, [0.0, 0.0, 1.0, 1.0]);
+        assert!((full_pfx.texel_size[0] - 1.0 / 1920.0).abs() < 1e-7);
+        assert!((full_pfx.texel_size[1] - 1.0 / 1080.0).abs() < 1e-7);
+        assert_eq!(full_pfx.near_plane, 0.1);
+        assert_eq!(full_pfx.far_plane, 400.0);
+        assert_eq!(full_pfx.post_params_d[2], 0.0);
+        assert_eq!(full_pfx.camera_velocity[3], 1.0);
+
+        params.viewport_rect_px = Some([240.0, 54.0, 960.0, 540.0]);
+        params.active_camera_override = Some(super::PlaytestCameraOverride {
+            position: [0.0, 2.0, 6.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            fov_deg: 60.0,
+            near_clip: 0.25,
+            far_clip: 250.0,
+        });
+        let sub_vp = super::resolve_viewport_3d(params.viewport_rect_px, extent);
+        let sub_pfx = super::build_postfx_uniform(
+            &params,
+            extent,
+            sub_vp,
+            vk::Format::R8G8B8A8_SRGB,
+            10,
+            [0.0, 0.0, 0.0, 0.0],
+        );
+        assert!((sub_pfx.viewport_uv_min_max[0] - 0.125).abs() < 1e-5);
+        assert!((sub_pfx.viewport_uv_min_max[1] - 0.05).abs() < 1e-5);
+        assert!((sub_pfx.viewport_uv_min_max[2] - 0.625).abs() < 1e-5);
+        assert!((sub_pfx.viewport_uv_min_max[3] - 0.55).abs() < 1e-5);
+        assert_eq!(sub_pfx.near_plane, 0.25);
+        assert_eq!(sub_pfx.far_plane, 250.0);
+        assert_eq!(sub_pfx.post_params_d[2], 1.0);
+        assert_eq!(sub_pfx.camera_velocity[3], 0.0);
     }
 }
