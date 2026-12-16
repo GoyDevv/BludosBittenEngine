@@ -6,6 +6,28 @@ use std::sync::Arc;
 
 const INTER_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/inter.ttf");
 
+pub struct DockMetrics;
+
+impl DockMetrics {
+    pub const GAP: f32 = 6.0;
+    pub const COLLAPSED_RAIL_W: f32 = 34.0;
+    pub const SPLITTER_HIT_THICKNESS: f32 = 14.0;
+    pub const EXPLORER_DEFAULT_W: f32 = 196.0;
+    pub const EXPLORER_MIN_W: f32 = 140.0;
+    pub const EXPLORER_MAX_W: f32 = 360.0;
+    pub const EXPLORER_COLLAPSE_THRESHOLD: f32 = 84.0;
+    pub const PROPERTIES_DEFAULT_W: f32 = 248.0;
+    pub const PROPERTIES_MIN_W: f32 = 196.0;
+    pub const PROPERTIES_MAX_W: f32 = 420.0;
+    pub const PROPERTIES_COLLAPSE_THRESHOLD: f32 = 110.0;
+    pub const BOTTOM_DEFAULT_H: f32 = 168.0;
+    pub const BOTTOM_MIN_H: f32 = 104.0;
+    pub const BOTTOM_MAX_FRAC: f32 = 0.65;
+    pub const BOTTOM_COLLAPSE_THRESHOLD: f32 = 64.0;
+    pub const VIEWPORT_MIN_W: f32 = 160.0;
+    pub const VIEWPORT_MIN_H: f32 = 110.0;
+}
+
 pub struct Palette;
 
 impl Palette {

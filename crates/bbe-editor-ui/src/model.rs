@@ -31,6 +31,7 @@ pub enum NodeKind {
     UiButton,
     UiProgressBar,
     UiJoystick,
+    Script,
 }
 
 impl NodeKind {
@@ -59,6 +60,7 @@ impl NodeKind {
             Self::UiButton => "UiButton",
             Self::UiProgressBar => "UiProgressBar",
             Self::UiJoystick => "UiJoystick",
+            Self::Script => "Script",
         }
     }
 
@@ -87,6 +89,7 @@ impl NodeKind {
             Self::UiButton => "BTN",
             Self::UiProgressBar => "BAR",
             Self::UiJoystick => "JOY",
+            Self::Script => "SCR",
         }
     }
 
@@ -118,6 +121,10 @@ impl NodeKind {
 
     pub fn is_light(self) -> bool {
         matches!(self, Self::SunLight | Self::PointLight | Self::SpotLight)
+    }
+
+    pub fn is_script(self) -> bool {
+        self == Self::Script
     }
 
     pub fn is_deletable(self) -> bool {
@@ -606,6 +613,9 @@ impl SceneNode {
                 node.ui.color = [0.23, 0.51, 0.96, 0.65];
                 node.ui.action_id = "move_stick".to_string();
             }
+            NodeKind::Script => {
+                node.script_source = "on once {\n}\n\non repeat(dt: num) {\n}\n".to_string();
+            }
             _ => {}
         }
         node
@@ -696,16 +706,16 @@ impl Default for PostProcessSettings {
         Self {
             tonemap_mode: 0,
             exposure: 1.0,
-            contrast: 1.0,
-            saturation: 1.0,
-            bloom_enabled: false,
-            bloom_intensity: 0.25,
-            bloom_threshold: 0.9,
-            vignette_enabled: false,
-            vignette_intensity: 0.22,
-            vignette_smoothness: 0.45,
+            contrast: 1.03,
+            saturation: 1.04,
+            bloom_enabled: true,
+            bloom_intensity: 0.08,
+            bloom_threshold: 1.05,
+            vignette_enabled: true,
+            vignette_intensity: 0.14,
+            vignette_smoothness: 0.70,
             ao_enabled: true,
-            ao_intensity: 1.0,
+            ao_intensity: 0.50,
             chroma_enabled: false,
             chroma_intensity: 0.15,
             grain_enabled: false,
@@ -719,8 +729,8 @@ impl Default for PostProcessSettings {
             motion_blur_enabled: false,
             motion_blur_intensity: 0.25,
             motion_blur_shutter: 0.5,
-            sharpen_enabled: false,
-            sharpen_strength: 0.2,
+            sharpen_enabled: true,
+            sharpen_strength: 0.15,
         }
     }
 }
@@ -791,7 +801,14 @@ pub struct SceneDocument {
 
 impl Default for SceneDocument {
     fn default() -> Self {
-        Self::default_3d()
+        Self {
+            name: "Main".to_string(),
+            next_node_id: 1,
+            main_script: Self::default_main_script(),
+            environment: EnvironmentSettings::default(),
+            post_process: PostProcessSettings::default(),
+            nodes: Vec::new(),
+        }
     }
 }
 
@@ -1020,51 +1037,40 @@ impl SceneDocument {
             id
         };
 
-        let has_ui = self.nodes.iter().any(|n| n.kind.is_ui());
-        let gui_id = if let Some(id) = self.screen_gui_id() {
-            if let Some(node) = self.node_by_id_mut(id) {
-                node.parent_id = None;
-            }
-            Some(id)
-        } else if has_ui {
-            let id = self.alloc_id();
-            self.nodes
-                .push(SceneNode::new(id, None, NodeKind::ScreenGui, "ScreenGUI"));
-            Some(id)
-        } else {
-            None
-        };
-
         let valid_ids: HashSet<u32> = self.nodes.iter().map(|n| n.id).collect();
-        let kind_map: HashMap<u32, NodeKind> = self.nodes.iter().map(|n| (n.id, n.kind)).collect();
-
         for node in &mut self.nodes {
-            match node.kind {
-                NodeKind::Environment | NodeKind::ScreenGui => {
-                    node.parent_id = None;
+            if node.kind == NodeKind::Environment {
+                node.parent_id = None;
+            } else {
+                let valid_parent = match node.parent_id {
+                    None => node.kind == NodeKind::ScreenGui,
+                    Some(pid) => pid != node.id && valid_ids.contains(&pid),
+                };
+                if !valid_parent {
+                    node.parent_id = Some(env_id);
                 }
-                k if k.is_ui() => {
-                    let valid_ui_parent = node.parent_id.is_some_and(|pid| {
-                        pid != node.id
-                            && valid_ids.contains(&pid)
-                            && matches!(
-                                kind_map.get(&pid),
-                                Some(NodeKind::ScreenGui | NodeKind::UiPanel)
-                            )
-                    });
-                    if !valid_ui_parent {
-                        node.parent_id = gui_id;
-                    }
+            }
+        }
+
+        let node_ids: Vec<u32> = self.nodes.iter().map(|n| n.id).collect();
+        for nid in node_ids {
+            if nid == env_id {
+                continue;
+            }
+            let mut visited = HashSet::new();
+            visited.insert(nid);
+            let mut cur = self.node_by_id(nid).and_then(|n| n.parent_id);
+            let mut cyclic = false;
+            while let Some(pid) = cur {
+                if !visited.insert(pid) {
+                    cyclic = true;
+                    break;
                 }
-                _ => {
-                    let valid_world_parent = node.parent_id.is_some_and(|pid| {
-                        pid != node.id
-                            && valid_ids.contains(&pid)
-                            && !kind_map.get(&pid).is_some_and(|pk| pk.is_ui_or_root())
-                    });
-                    if !valid_world_parent {
-                        node.parent_id = Some(env_id);
-                    }
+                cur = self.node_by_id(pid).and_then(|n| n.parent_id);
+            }
+            if cyclic {
+                if let Some(node) = self.node_by_id_mut(nid) {
+                    node.parent_id = Some(env_id);
                 }
             }
         }
@@ -1075,15 +1081,55 @@ impl SceneDocument {
     pub fn ensure_screen_gui_root(&mut self) -> u32 {
         self.ensure_hierarchy_roots();
         if let Some(id) = self.screen_gui_id() {
-            if let Some(node) = self.node_by_id_mut(id) {
-                node.parent_id = None;
-            }
             return id;
         }
         let id = self.alloc_id();
         self.nodes
             .push(SceneNode::new(id, None, NodeKind::ScreenGui, "ScreenGUI"));
         id
+    }
+
+    pub fn is_descendant(&self, candidate_id: u32, ancestor_id: u32) -> bool {
+        let mut current = Some(candidate_id);
+        let mut steps = 0usize;
+        while let Some(id) = current {
+            if id == ancestor_id {
+                return true;
+            }
+            if steps > self.nodes.len() {
+                return false;
+            }
+            steps += 1;
+            current = self.node_by_id(id).and_then(|n| n.parent_id);
+        }
+        false
+    }
+
+    pub fn can_reparent(&self, node_id: u32, new_parent_id: u32) -> bool {
+        if node_id == new_parent_id {
+            return false;
+        }
+        let Some(node) = self.node_by_id(node_id) else {
+            return false;
+        };
+        if node.kind == NodeKind::Environment {
+            return false;
+        }
+        if self.node_by_id(new_parent_id).is_none() {
+            return false;
+        }
+        !self.is_descendant(new_parent_id, node_id)
+    }
+
+    pub fn reparent_node(&mut self, node_id: u32, new_parent_id: u32) -> bool {
+        if !self.can_reparent(node_id, new_parent_id) {
+            return false;
+        }
+        if let Some(node) = self.node_by_id_mut(node_id) {
+            node.parent_id = Some(new_parent_id);
+            return true;
+        }
+        false
     }
 
     pub fn unique_name(&self, base: &str) -> String {
@@ -1105,24 +1151,10 @@ impl SceneDocument {
         if kind == NodeKind::Environment {
             return env_id;
         }
-        if kind == NodeKind::ScreenGui {
-            return self.ensure_screen_gui_root();
-        }
 
-        let parent_id = if kind.is_ui() {
-            let gui_id = self.ensure_screen_gui_root();
-            let chosen = selected_id.filter(|pid| {
-                self.node_by_id(*pid)
-                    .is_some_and(|n| matches!(n.kind, NodeKind::ScreenGui | NodeKind::UiPanel))
-            });
-            Some(chosen.unwrap_or(gui_id))
-        } else {
-            let chosen = selected_id.filter(|pid| {
-                self.node_by_id(*pid)
-                    .is_some_and(|n| !n.kind.is_ui_or_root())
-            });
-            Some(chosen.unwrap_or(env_id))
-        };
+        let parent_id = selected_id
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
 
         let id = self.alloc_id();
         let name = self.unique_name(kind.display_name());
@@ -1164,7 +1196,7 @@ impl SceneDocument {
 
     pub fn duplicate_node(&mut self, id: u32) -> Option<u32> {
         let root = self.node_by_id(id)?.clone();
-        if matches!(root.kind, NodeKind::Environment | NodeKind::ScreenGui) {
+        if root.kind == NodeKind::Environment {
             return None;
         }
 
@@ -1174,7 +1206,7 @@ impl SceneDocument {
             let pid = subtree_ids[cursor];
             cursor += 1;
             for n in &self.nodes {
-                if n.parent_id == Some(pid) {
+                if n.parent_id == Some(pid) && !subtree_ids.contains(&n.id) {
                     subtree_ids.push(n.id);
                 }
             }
@@ -1185,13 +1217,28 @@ impl SceneDocument {
             id_map.insert(*old_id, self.alloc_id());
         }
 
+        let mut used_names: HashSet<String> = self.nodes.iter().map(|n| n.name.clone()).collect();
         let mut clones = Vec::with_capacity(subtree_ids.len());
         for old_id in &subtree_ids {
             if let Some(orig) = self.node_by_id(*old_id) {
                 let mut copy = orig.clone();
                 copy.id = id_map[old_id];
+                let base = &orig.name;
+                let mut unique = base.clone();
+                if used_names.contains(&unique) {
+                    let mut idx = 2u32;
+                    loop {
+                        let candidate = format!("{base}_{idx}");
+                        if !used_names.contains(&candidate) {
+                            unique = candidate;
+                            break;
+                        }
+                        idx += 1;
+                    }
+                }
+                used_names.insert(unique.clone());
+                copy.name = unique;
                 if *old_id == id {
-                    copy.name = self.unique_name(&orig.name);
                     if orig.kind.is_ui() {
                         copy.ui.offset_x_pct += 3.0;
                         copy.ui.offset_y_pct += 3.0;
@@ -1199,7 +1246,7 @@ impl SceneDocument {
                     } else if orig.kind.is_2d() {
                         copy.node_2d.position[0] += 24.0;
                         copy.node_2d.position[1] += 24.0;
-                    } else {
+                    } else if !orig.kind.is_script() && orig.kind != NodeKind::ScreenGui {
                         copy.transform.position[0] += 1.0;
                     }
                 } else {
@@ -1220,27 +1267,9 @@ impl SceneDocument {
         let id = self.alloc_id();
         node.id = id;
         node.name = self.unique_name(&node.name);
-        node.parent_id = if node.kind.is_ui() {
-            let gui_id = self.ensure_screen_gui_root();
-            Some(
-                selected_id
-                    .filter(|pid| {
-                        self.node_by_id(*pid).is_some_and(|n| {
-                            matches!(n.kind, NodeKind::ScreenGui | NodeKind::UiPanel)
-                        })
-                    })
-                    .unwrap_or(gui_id),
-            )
-        } else {
-            Some(
-                selected_id
-                    .filter(|pid| {
-                        self.node_by_id(*pid)
-                            .is_some_and(|n| !n.kind.is_ui_or_root())
-                    })
-                    .unwrap_or(env_id),
-            )
-        };
+        node.parent_id = selected_id
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
         self.nodes.push(node);
         self.ensure_hierarchy_roots();
         id
@@ -1395,9 +1424,27 @@ impl StorageManager {
         names
     }
 
+    fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+        let tmp_name = format!(
+            "{}.tmp",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        fs::write(&tmp_path, content).map_err(|e| e.to_string())?;
+        fs::rename(&tmp_path, path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            e.to_string()
+        })
+    }
+
     pub fn create_project(&self, name: &str, template: &str) -> Result<ProjectSettings, String> {
         let safe_name = Self::sanitize_name(name);
         let pdir = self.project_dir(&safe_name);
+        if pdir.exists() {
+            return Err(format!("Project '{safe_name}' already exists"));
+        }
         fs::create_dir_all(self.scenes_dir(&safe_name)).map_err(|e| e.to_string())?;
         fs::create_dir_all(self.prefabs_dir(&safe_name)).map_err(|e| e.to_string())?;
 
@@ -1473,10 +1520,14 @@ impl StorageManager {
 
     pub fn project_is_2d(&self, project: &str) -> bool {
         let scenes = self.list_scenes(project);
-        let Some(first) = scenes.first() else {
+        let target = if scenes.iter().any(|s| s == "Main") {
+            "Main"
+        } else if let Some(first) = scenes.first() {
+            first.as_str()
+        } else {
             return false;
         };
-        let Ok(doc) = self.load_scene(project, first) else {
+        let Ok(doc) = self.load_scene(project, target) else {
             return false;
         };
         let has_2d = doc.nodes.iter().any(|n| n.kind.is_2d());
@@ -1518,7 +1569,7 @@ impl StorageManager {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-        fs::write(dir.join("project.json"), json).map_err(|e| e.to_string())
+        Self::write_atomic(&dir.join("project.json"), &json)
     }
 
     pub fn list_scenes(&self, project: &str) -> Vec<String> {
@@ -1535,7 +1586,7 @@ impl StorageManager {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let safe = Self::sanitize_name(scene_name);
         let json = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
-        fs::write(dir.join(format!("{safe}.json")), json).map_err(|e| e.to_string())
+        Self::write_atomic(&dir.join(format!("{safe}.json")), &json)
     }
 
     pub fn scene_path(&self, project: &str, scene_name: &str) -> PathBuf {
@@ -1548,9 +1599,13 @@ impl StorageManager {
         let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut doc: SceneDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
         if doc.main_script.contains("fn on_once()")
-            && doc.main_script.contains("fn on_repeat(dt: f32)")
+            || doc.main_script.contains("fn on_repeat(dt: f32)")
         {
-            doc.main_script = SceneDocument::default_main_script();
+            let migrated = doc
+                .main_script
+                .replace("fn on_once()", "on once")
+                .replace("fn on_repeat(dt: f32)", "on repeat(dt: num)");
+            doc.main_script = migrated;
         }
         doc.ensure_hierarchy_roots();
         Ok(doc)
@@ -1579,7 +1634,7 @@ impl StorageManager {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let safe = Self::sanitize_name(name);
         let json = serde_json::to_string_pretty(node).map_err(|e| e.to_string())?;
-        fs::write(dir.join(format!("{safe}.json")), json).map_err(|e| e.to_string())
+        Self::write_atomic(&dir.join(format!("{safe}.json")), &json)
     }
 
     pub fn load_prefab(&self, project: &str, name: &str) -> Result<SceneNode, String> {

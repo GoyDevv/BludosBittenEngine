@@ -404,8 +404,9 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
     sky_col = sky_col + vec3<f32>(1.45, 0.68, 0.24) * sun_glow_horiz * sun_scale;
 
     let sun_above = smoothstep(-0.06, 0.06, y) * smoothstep(-0.08, 0.05, sun_y);
-    let sun_disc = smoothstep(0.9991, 0.99985, cos_theta) * sun_above;
-    sky_col = sky_col + sun_tint * (sun_intensity * 0.55 * sun_disc);
+    let sun_core = smoothstep(0.99955, 0.99990, cos_theta) * sun_above;
+    let sun_corona = pow(max(cos_theta, 0.0), 384.0) * sun_above;
+    sky_col = sky_col + sun_tint * (sun_intensity * (3.2 * sun_core + 0.45 * sun_corona));
 
     let ground_base = atmo.ground_albedo.xyz * mix(0.25, 1.35, day_factor) * sun_scale;
     let ground_nadir = ground_base * 0.55;

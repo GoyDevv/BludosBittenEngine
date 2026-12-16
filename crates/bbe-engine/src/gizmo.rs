@@ -1,4 +1,5 @@
-use bbe_core::{Mat4, Vec3, Vec4};
+use bbe_core::{Mat4, Quat, Vec3, Vec4};
+use std::f32::consts::TAU;
 
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -14,6 +15,15 @@ impl GizmoMode {
             1 => Self::Rotate,
             2 => Self::Scale,
             _ => Self::Translate,
+        }
+    }
+
+    pub fn from_wire_u32(v: u32) -> Option<Self> {
+        match v {
+            1 => Some(Self::Translate),
+            2 => Some(Self::Rotate),
+            3 => Some(Self::Scale),
+            _ => None,
         }
     }
 }
@@ -142,6 +152,14 @@ fn ray_plane_intersect(ray_o: Vec3, ray_d: Vec3, plane_p: Vec3, plane_n: Vec3) -
     Some((t, ray_o + ray_d * t))
 }
 
+fn ring_basis(axis: GizmoAxis) -> (Vec3, Vec3) {
+    match axis {
+        GizmoAxis::X => (Vec3::Y, Vec3::Z),
+        GizmoAxis::Y => (Vec3::Z, Vec3::X),
+        _ => (Vec3::X, Vec3::Y),
+    }
+}
+
 pub fn pick_gizmo_axis(
     ray: CameraRay,
     origin: [f32; 3],
@@ -165,15 +183,18 @@ pub fn pick_gizmo_axis(
 
     match mode {
         GizmoMode::Translate | GizmoMode::Scale => {
-            let hit_radius = 0.24 * gizmo_scale;
+            let hit_radius = 0.15 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
             let mut best_dist = f32::INFINITY;
             let mut best_t = f32::INFINITY;
 
             for (axis, dir) in axes {
+                let seg_start = orig + dir * (0.12 * gizmo_scale);
                 let seg_end = orig + dir * gizmo_scale;
-                let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, orig, seg_end);
-                if dist <= hit_radius && (dist < best_dist - 1e-5 || ((dist - best_dist).abs() <= 1e-5 && t < best_t)) {
+                let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, seg_start, seg_end);
+                if dist <= hit_radius
+                    && (dist < best_dist - 1e-5 || ((dist - best_dist).abs() <= 1e-5 && t < best_t))
+                {
                     best_dist = dist;
                     best_t = t;
                     best_axis = axis;
@@ -182,16 +203,40 @@ pub fn pick_gizmo_axis(
             best_axis
         }
         GizmoMode::Rotate => {
+            const RING_SEGMENTS: u32 = 32;
             let ring_radius = 0.85 * gizmo_scale;
-            let tolerance = 0.24 * gizmo_scale;
+            let hit_radius = 0.14 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
+            let mut best_score = f32::INFINITY;
             let mut best_t = f32::INFINITY;
 
             for (axis, normal) in axes {
-                if let Some((t, hit)) = ray_plane_intersect(ray_o, ray_d, orig, normal) {
-                    let radial = (hit - orig).length();
-                    if (radial - ring_radius).abs() <= tolerance && t < best_t {
-                        best_t = t;
+                let (t0, t1) = ring_basis(axis);
+                let mut ring_min_dist = f32::INFINITY;
+                let mut ring_min_t = f32::INFINITY;
+
+                for i in 0..RING_SEGMENTS {
+                    let a0 = (i as f32 / RING_SEGMENTS as f32) * TAU;
+                    let a1 = ((i + 1) as f32 / RING_SEGMENTS as f32) * TAU;
+                    let p0 = orig + (t0 * a0.cos() + t1 * a0.sin()) * ring_radius;
+                    let p1 = orig + (t0 * a1.cos() + t1 * a1.sin()) * ring_radius;
+                    let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, p0, p1);
+                    if dist < ring_min_dist - 1e-5
+                        || ((dist - ring_min_dist).abs() <= 1e-5 && t < ring_min_t)
+                    {
+                        ring_min_dist = dist;
+                        ring_min_t = t;
+                    }
+                }
+
+                if ring_min_dist <= hit_radius {
+                    let face_bias = (1.0 - ray_d.dot(normal).abs()) * 0.04 * gizmo_scale;
+                    let score = ring_min_dist + face_bias;
+                    if score < best_score - 1e-5
+                        || ((score - best_score).abs() <= 1e-5 && ring_min_t < best_t)
+                    {
+                        best_score = score;
+                        best_t = ring_min_t;
                         best_axis = axis;
                     }
                 }
@@ -254,6 +299,40 @@ pub fn pick_scene_node(ray: CameraRay, nodes: &[PickableNode]) -> Option<u64> {
         let center = Vec3::from_array(node.position);
         let half = Vec3::from_array(node.half_extents).abs();
         if let Some(t) = ray_aabb_intersect(ray_o, ray_d, center, half) {
+            if t < best_t {
+                best_t = t;
+                best_id = Some(node.id);
+            }
+        }
+    }
+    best_id
+}
+
+pub fn pick_node_obb(
+    ray: CameraRay,
+    nodes: &[PickableNode],
+    rotations_deg: &[[f32; 3]],
+) -> Option<u64> {
+    let ray_o = Vec3::from_array(ray.origin);
+    let ray_d = Vec3::from_array(ray.dir).normalize_or_zero();
+    if ray_d.length_squared() <= 1e-8 {
+        return None;
+    }
+
+    let mut best_id = None;
+    let mut best_t = f32::INFINITY;
+
+    for (idx, node) in nodes.iter().enumerate() {
+        let center = Vec3::from_array(node.position);
+        let half = Vec3::from_array(node.half_extents).abs();
+        let rot_deg = rotations_deg.get(idx).copied().unwrap_or([0.0, 0.0, 0.0]);
+        let rot = Quat::from_rotation_z(rot_deg[2].to_radians())
+            * Quat::from_rotation_y(rot_deg[1].to_radians())
+            * Quat::from_rotation_x(rot_deg[0].to_radians());
+        let inv_rot = rot.conjugate();
+        let local_o = inv_rot * (ray_o - center);
+        let local_d = (inv_rot * ray_d).normalize_or_zero();
+        if let Some(t) = ray_aabb_intersect(local_o, local_d, Vec3::ZERO, half) {
             if t < best_t {
                 best_t = t;
                 best_id = Some(node.id);
@@ -327,22 +406,46 @@ pub fn drag_gizmo(
             }
         }
         GizmoMode::Rotate => {
-            if let (Some((_, p0)), Some((_, p1))) = (
-                ray_plane_intersect(prev_o, prev_d, orig, axis_vec),
-                ray_plane_intersect(curr_o, curr_d, orig, axis_vec),
-            ) {
-                let v0 = (p0 - orig).normalize_or_zero();
-                let v1 = (p1 - orig).normalize_or_zero();
-                if v0.length_squared() > 1e-6 && v1.length_squared() > 1e-6 {
-                    let sin_a = axis_vec.dot(v0.cross(v1));
-                    let cos_a = v0.dot(v1);
-                    let delta_deg = sin_a.atan2(cos_a).to_degrees();
-                    match axis {
-                        GizmoAxis::X => rot[0] += delta_deg,
-                        GizmoAxis::Y => rot[1] += delta_deg,
-                        GizmoAxis::Z => rot[2] += delta_deg,
-                        GizmoAxis::None => {}
+            let grazing = prev_d.dot(axis_vec).abs() < 0.15 || curr_d.dot(axis_vec).abs() < 0.15;
+            let mut delta_deg = 0.0_f32;
+            let mut computed = false;
+
+            if !grazing {
+                if let (Some((_, p0)), Some((_, p1))) = (
+                    ray_plane_intersect(prev_o, prev_d, orig, axis_vec),
+                    ray_plane_intersect(curr_o, curr_d, orig, axis_vec),
+                ) {
+                    let v0 = (p0 - orig).normalize_or_zero();
+                    let v1 = (p1 - orig).normalize_or_zero();
+                    if v0.length_squared() > 1e-6 && v1.length_squared() > 1e-6 {
+                        let sin_a = axis_vec.dot(v0.cross(v1));
+                        let cos_a = v0.dot(v1);
+                        delta_deg = sin_a.atan2(cos_a).to_degrees();
+                        computed = true;
                     }
+                }
+            }
+
+            if !computed {
+                let tangent = axis_vec.cross(curr_d).normalize_or_zero();
+                if tangent.length_squared() > 1e-6 {
+                    let t0 = (orig - prev_o).dot(prev_d).max(0.1);
+                    let t1 = (orig - curr_o).dot(curr_d).max(0.1);
+                    let p0 = prev_o + prev_d * t0;
+                    let p1 = curr_o + curr_d * t1;
+                    let dist = (orig - curr_o).length().max(0.5);
+                    let ring_r = (dist * 0.125).clamp(0.30, 2.0) * 0.85;
+                    let world_delta = (p1 - p0).dot(tangent);
+                    delta_deg = (world_delta / ring_r.max(0.25)).to_degrees().clamp(-45.0, 45.0);
+                }
+            }
+
+            if delta_deg.is_finite() {
+                match axis {
+                    GizmoAxis::X => rot[0] += delta_deg,
+                    GizmoAxis::Y => rot[1] += delta_deg,
+                    GizmoAxis::Z => rot[2] += delta_deg,
+                    GizmoAxis::None => {}
                 }
             }
         }
@@ -355,7 +458,7 @@ pub fn drag_gizmo(
 mod tests {
     use super::{
         CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
-        pick_gizmo_axis, pick_scene_node,
+        pick_gizmo_axis, pick_node_obb, pick_scene_node,
     };
     use bbe_core::{Mat4, Vec3};
 
@@ -371,6 +474,16 @@ mod tests {
             origin: eye.to_array(),
             dir: dir.to_array(),
         }
+    }
+
+    #[test]
+    fn gizmo_mode_from_wire_u32_maps_canonical_ids() {
+        assert_eq!(GizmoMode::from_wire_u32(0), None);
+        assert_eq!(GizmoMode::from_wire_u32(1), Some(GizmoMode::Translate));
+        assert_eq!(GizmoMode::from_wire_u32(2), Some(GizmoMode::Rotate));
+        assert_eq!(GizmoMode::from_wire_u32(3), Some(GizmoMode::Scale));
+        assert_eq!(GizmoMode::from_wire_u32(4), None);
+        assert_eq!(GizmoMode::from_wire_u32(u32::MAX), None);
     }
 
     #[test]
@@ -449,7 +562,7 @@ mod tests {
             GizmoMode::Rotate,
         );
         let rot_miss = pick_gizmo_axis(
-            ray_toward(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 0.0)),
+            ray_toward(Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.4, 0.4, 0.0)),
             origin,
             1.0,
             GizmoMode::Rotate,
@@ -459,6 +572,35 @@ mod tests {
         assert_eq!(rot_y, GizmoAxis::Y);
         assert_eq!(rot_z, GizmoAxis::Z);
         assert_eq!(rot_miss, GizmoAxis::None);
+    }
+
+    #[test]
+    fn pick_and_drag_rotate_ring_works_at_grazing_angles() {
+        let origin = [0.0, 0.0, 0.0];
+        let eye_edge_y = Vec3::new(0.0, 0.0, 5.0);
+        let target_on_y_ring = Vec3::new(0.601, 0.0, 0.601);
+        let picked = pick_gizmo_axis(
+            ray_toward(eye_edge_y, target_on_y_ring),
+            origin,
+            1.0,
+            GizmoMode::Rotate,
+        );
+        assert_eq!(picked, GizmoAxis::Y);
+
+        let prev_r = ray_toward(eye_edge_y, Vec3::new(-0.3, 0.0, 0.0));
+        let curr_r = ray_toward(eye_edge_y, Vec3::new(0.3, 0.0, 0.0));
+        let (_, next_rot, _) = drag_gizmo(
+            GizmoAxis::Y,
+            GizmoMode::Rotate,
+            prev_r,
+            curr_r,
+            origin,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        );
+        assert!(next_rot[1].is_finite());
+        assert!(next_rot[1].abs() > 1.0 && next_rot[1].abs() <= 45.0);
     }
 
     #[test]
@@ -481,6 +623,22 @@ mod tests {
 
         let miss_ray = ray_toward(Vec3::new(0.0, 0.0, 5.0), Vec3::new(5.0, 5.0, 0.0));
         assert_eq!(pick_scene_node(miss_ray, &nodes), None);
+    }
+
+    #[test]
+    fn pick_node_obb_respects_node_rotation() {
+        let nodes = [PickableNode {
+            id: 77,
+            position: [0.0, 0.0, 0.0],
+            half_extents: [2.0, 0.25, 0.25],
+        }];
+        let rots = [[0.0, 90.0, 0.0]];
+
+        let hit_rotated = ray_toward(Vec3::new(5.0, 0.0, 1.5), Vec3::new(0.0, 0.0, 1.5));
+        assert_eq!(pick_node_obb(hit_rotated, &nodes, &rots), Some(77));
+
+        let miss_rotated = ray_toward(Vec3::new(1.5, 0.0, 5.0), Vec3::new(1.5, 0.0, 0.0));
+        assert_eq!(pick_node_obb(miss_rotated, &nodes, &rots), None);
     }
 
     #[test]

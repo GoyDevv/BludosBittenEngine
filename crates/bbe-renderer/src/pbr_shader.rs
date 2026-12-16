@@ -301,7 +301,7 @@ fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
         return 1.0;
     }
 
-    let texel = 1.0 / 2048.0;
+    let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
     let bias = max(0.0012 * (1.0 - ndl), 0.0005);
     var vis = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
@@ -404,14 +404,8 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
-    let ao_strength = clamp(scene.post_params_c.x, 0.0, 2.0);
-    let hemi_ao = 0.55 + 0.45 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
-    let contact_ao = smoothstep(-0.35, 1.35, in.world_pos.y);
-    let base_ao = clamp(0.26 + 0.74 * contact_ao * hemi_ao, 0.14, 1.0);
-    let ao_factor = clamp(mix(1.0, base_ao, ao_strength), 0.10, 1.0);
-    let ibl = (diff_ibl + spec_ibl) * ao_factor;
-
-    var color = (direct * mix(1.0, ao_factor, 0.35) + ibl) * 0.95 + emissive;
+    let ibl = diff_ibl + spec_ibl;
+    var color = (direct + ibl) * 0.95 + emissive;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);

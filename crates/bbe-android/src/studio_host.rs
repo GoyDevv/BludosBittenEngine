@@ -71,6 +71,9 @@ struct StudioHost {
     wants_keyboard: bool,
     gizmo_drag_tried: bool,
     saved_playtest_doc: Option<SceneDocument>,
+    saved_playtest_scene_name: Option<String>,
+    saved_playtest_dirty: bool,
+    pending_storage_root: Option<PathBuf>,
     stop_audio_requested: bool,
     playtest_pointers: HashMap<i32, (f32, f32)>,
     last_viewport_rect_logical: [f32; 4],
@@ -95,6 +98,9 @@ impl StudioHost {
             wants_keyboard: false,
             gizmo_drag_tried: false,
             saved_playtest_doc: None,
+            saved_playtest_scene_name: None,
+            saved_playtest_dirty: false,
+            pending_storage_root: None,
             stop_audio_requested: false,
             playtest_pointers: HashMap::new(),
             last_viewport_rect_logical: [0.0, 0.0, 640.0, 360.0],
@@ -122,6 +128,15 @@ impl StudioHost {
         if let Some(sel) = self.ui.selected_node_id {
             if self.ui.scene.node_by_id(sel).is_none() {
                 self.ui.selected_node_id = self.ui.scene.environment_id();
+            }
+        }
+    }
+
+    fn apply_pending_storage_root_if_idle(&mut self) {
+        if self.ui.active_project.is_none() {
+            if let Some(root_path) = self.pending_storage_root.take() {
+                let _ = std::fs::create_dir_all(root_path.join("projects"));
+                self.ui.set_storage_root(root_path);
             }
         }
     }
@@ -258,14 +273,16 @@ impl StudioHost {
             }
             3 => {
                 let offscreen = egui::pos2(-10_000.0, -10_000.0);
-                self.pending_events.push(egui::Event::PointerMoved(offscreen));
+                self.pending_events.push(egui::Event::PointerGone);
                 self.pending_events.push(egui::Event::PointerButton {
                     pos: offscreen,
                     button: egui::PointerButton::Primary,
                     pressed: false,
                     modifiers: egui::Modifiers::NONE,
                 });
-                self.pending_events.push(egui::Event::PointerGone);
+                self.ui.gizmo_drag_start = None;
+                self.ui.ui_drag_state = None;
+                self.ui.panel_layout.active_splitter = None;
             }
             _ => {}
         }
@@ -274,7 +291,7 @@ impl StudioHost {
     fn push_key_event(&mut self, android_key_code: i32, pressed: bool) {
         let key = match android_key_code {
             67 => Some(egui::Key::Backspace),
-            66 => Some(egui::Key::Enter),
+            66 | 160 => Some(egui::Key::Enter),
             112 => Some(egui::Key::Delete),
             61 => Some(egui::Key::Tab),
             111 => Some(egui::Key::Escape),
@@ -312,7 +329,14 @@ impl StudioHost {
                 scene.set_node_parent(nid, Some(pid as u64));
             }
             if !node.script_source.trim().is_empty() {
-                scene.node_scripts.insert(nid, node.script_source.clone());
+                if node.kind == NodeKind::Script {
+                    if self.ui.scene.is_effectively_visible(node.id) {
+                        let target_id = node.parent_id.map(u64::from).unwrap_or(nid);
+                        scene.node_scripts.insert(target_id, node.script_source.clone());
+                    }
+                } else {
+                    scene.node_scripts.insert(nid, node.script_source.clone());
+                }
             }
             if node.kind.is_3d_mesh() && node.physics.enabled {
                 scene.set_node_physics(
@@ -424,6 +448,16 @@ impl StudioHost {
                     scene.params.camera_yaw = yaw;
                     scene.params.camera_pitch = pitch.clamp(-1.553, 1.553);
                 }
+                StudioAction::FocusNode(node_id) => {
+                    if let Some(node) = self.ui.scene.node_by_id(node_id) {
+                        scene.params.camera_target = node.transform.position;
+                        let max_scale = node.transform.scale[0]
+                            .abs()
+                            .max(node.transform.scale[1].abs())
+                            .max(node.transform.scale[2].abs());
+                        scene.params.camera_dist = (max_scale * 3.5).clamp(2.5, 25.0);
+                    }
+                }
                 StudioAction::TapPick3D(nx, ny) => {
                     let hit = scene.pick_node(nx, ny);
                     self.ui.selected_node_id = hit.map(|id| id as u32);
@@ -438,6 +472,15 @@ impl StudioHost {
                     if scene.drag.is_none() && !self.gizmo_drag_tried {
                         self.gizmo_drag_tried = true;
                         if scene.start_drag(start_nx, start_ny) != 0 {
+                            if let (Some(sel_id), Some(drag)) =
+                                (self.ui.selected_node_id, scene.drag.as_mut())
+                            {
+                                if let Some(node) = self.ui.scene.node_by_id(sel_id) {
+                                    drag.start_pos = node.transform.position;
+                                    drag.start_rot = node.transform.rotation_deg;
+                                    drag.start_scale = node.transform.scale;
+                                }
+                            }
                             self.ui.push_undo();
                         }
                     }
@@ -458,6 +501,8 @@ impl StudioHost {
                 }
                 StudioAction::StartPlaytest => {
                     self.saved_playtest_doc = Some(self.ui.scene.clone());
+                    self.saved_playtest_scene_name = Some(self.ui.active_scene_name.clone());
+                    self.saved_playtest_dirty = self.ui.dirty;
                     self.sync_scene_metadata_for_playtest(scene);
                     let script = self.ui.scene.main_script.clone();
                     let msg = scene.set_playtest_mode(true, &script);
@@ -470,6 +515,11 @@ impl StudioHost {
                         if let Some(doc) = self.saved_playtest_doc.take() {
                             self.ui.scene = doc;
                         }
+                        if let Some(name) = self.saved_playtest_scene_name.take() {
+                            self.ui.active_scene_name = name;
+                        }
+                        self.ui.dirty = self.saved_playtest_dirty;
+                        self.saved_playtest_dirty = false;
                         self.revalidate_selected_node();
                     }
                 }
@@ -483,6 +533,11 @@ impl StudioHost {
                     if let Some(doc) = self.saved_playtest_doc.take() {
                         self.ui.scene = doc;
                     }
+                    if let Some(name) = self.saved_playtest_scene_name.take() {
+                        self.ui.active_scene_name = name;
+                    }
+                    self.ui.dirty = self.saved_playtest_dirty;
+                    self.saved_playtest_dirty = false;
                     self.revalidate_selected_node();
                 }
                 StudioAction::UiInputAxis(ax, ay) => {
@@ -513,6 +568,26 @@ impl StudioHost {
                     if let Some(parent) = out_path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
+                    let saved_scene = if self.ui.active_project.is_none() {
+                        let proj_name = out_path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str());
+                        proj_name.and_then(|proj| {
+                            let scenes = self.ui.storage.list_scenes(proj);
+                            let first_scene = scenes
+                                .first()
+                                .cloned()
+                                .unwrap_or_else(|| "MainScene".to_owned());
+                            self.ui
+                                .storage
+                                .load_scene(proj, &first_scene)
+                                .ok()
+                                .map(|doc| std::mem::replace(&mut self.ui.scene, doc))
+                        })
+                    } else {
+                        None
+                    };
                     self.ui.sync_to_live_params(&mut scene.params);
                     let out_str = out_path.to_string_lossy().to_string();
                     let msg = scene.export_project_pak(
@@ -521,6 +596,9 @@ impl StudioHost {
                         &out_str,
                         &self.ui.scene.main_script,
                     );
+                    if let Some(orig_scene) = saved_scene {
+                        self.ui.scene = orig_scene;
+                    }
                     if msg.starts_with("OK:") {
                         self.ui.log_info(format!("Exported {out_str}: {msg}"));
                     } else {
@@ -786,7 +864,35 @@ impl StudioHost {
                 scene.aspect = screen_w as f32 / screen_h as f32;
             }
 
+            scene.params.gizmo_mode = if self.ui.playtest_running {
+                0
+            } else {
+                self.ui.gizmo_mode.as_u32()
+            };
+            scene.params.snap_enabled = self.ui.snap_enabled;
+            scene.params.selected_node_id = if self.ui.playtest_running {
+                None
+            } else {
+                self.ui.selected_node_id.map(|id| id as u64)
+            };
+            scene.params.selected_origin = if self.ui.playtest_running {
+                None
+            } else {
+                self.ui
+                    .selected_node_id
+                    .and_then(|id| self.ui.scene.node_by_id(id))
+                    .filter(|n| {
+                        !matches!(
+                            n.kind,
+                            NodeKind::Environment | NodeKind::Script | NodeKind::ScreenGui
+                        ) && !n.kind.is_ui()
+                            && !n.kind.is_2d()
+                    })
+                    .map(|n| n.transform.position)
+            };
+
             self.apply_studio_actions(&mut scene, frame_out.actions);
+            self.apply_pending_storage_root_if_idle();
 
             if self.ui.playtest_running {
                 if !self.ui.playtest_paused && !self.playtest_pointers.is_empty() {
@@ -807,6 +913,11 @@ impl StudioHost {
                     if let Some(doc) = self.saved_playtest_doc.take() {
                         self.ui.scene = doc;
                     }
+                    if let Some(name) = self.saved_playtest_scene_name.take() {
+                        self.ui.active_scene_name = name;
+                    }
+                    self.ui.dirty = self.saved_playtest_dirty;
+                    self.saved_playtest_dirty = false;
                     self.revalidate_selected_node();
                     self.ui.sync_to_live_params(&mut scene.params);
                 }
@@ -891,10 +1002,13 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetStorageRo
         return;
     }
     if let Ok(mut host) = studio_host().lock() {
+        let root_path = PathBuf::from(root);
         if host.ui.active_project.is_none() {
-            let root_path = PathBuf::from(root);
             let _ = std::fs::create_dir_all(root_path.join("projects"));
             host.ui.set_storage_root(root_path);
+            host.pending_storage_root = None;
+        } else {
+            host.pending_storage_root = Some(root_path);
         }
     }
 }
@@ -1054,12 +1168,29 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
     scale_factor: jfloat,
     pan_dx_px: jfloat,
     pan_dy_px: jfloat,
+    focus_x_px: jfloat,
+    focus_y_px: jfloat,
 ) {
+    if !focus_x_px.is_finite() || !focus_y_px.is_finite() {
+        return;
+    }
     let (should_update_3d, ppp) = if let Ok(mut host) = studio_host().lock() {
-        if host.ui.active_project.is_none() || host.ui.playtest_running {
+        if host.ui.active_project.is_none()
+            || host.ui.playtest_running
+            || host.ui.any_modal_open()
+        {
             return;
         }
         let ppp = host.pixels_per_point.clamp(1.0, 3.5);
+        let [vx, vy, vw, vh] = host.last_viewport_rect_logical;
+        if vw <= 1.0 || vh <= 1.0 {
+            return;
+        }
+        let vp_rect = egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh));
+        let pos = egui::pos2(focus_x_px / ppp, focus_y_px / ppp);
+        if !vp_rect.contains(pos) {
+            return;
+        }
         if host.ui.workspace_mode == WorkspaceMode::Mode2D {
             if scale_factor.is_finite() && scale_factor > 0.0 {
                 host.ui.canvas_2d_zoom = (host.ui.canvas_2d_zoom * scale_factor).clamp(0.25, 4.0);
@@ -1079,19 +1210,40 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
     }
     if let Ok(mut scene) = super::scene_state().lock() {
         if scale_factor.is_finite() && scale_factor > 0.0 {
-            let dz = ((1.0 - scale_factor) * 4.0).clamp(-3.0, 3.0);
-            if dz.abs() > 1e-4 {
-                scene.params.orbit(0.0, 0.0, dz);
+            let sf = scale_factor.clamp(0.5, 2.0);
+            if (sf - 1.0).abs() > 1e-4 {
+                scene.params.camera_dist = (scene.params.camera_dist / sf).clamp(0.8, 120.0);
             }
         }
         if pan_dx_px.is_finite() && pan_dy_px.is_finite() {
-            let dx = -(pan_dx_px / ppp) * 0.012;
-            let dy = (pan_dy_px / ppp) * 0.012;
+            let pan_scale = (scene.params.camera_dist * 0.0018).clamp(0.002, 0.25);
+            let dx = -(pan_dx_px / ppp) * pan_scale;
+            let dy = (pan_dy_px / ppp) * pan_scale;
             if dx.abs() > 1e-5 || dy.abs() > 1e-5 {
                 scene.params.pan_camera(dx, dy);
             }
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnBackPressed<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    if let Ok(mut host) = studio_host().lock() {
+        let mut actions = Vec::new();
+        let ctx = host.egui_ctx.clone();
+        let consumed = host.ui.handle_back_pressed(&ctx, &mut actions);
+        if !actions.is_empty() {
+            if let Ok(mut scene) = super::scene_state().lock() {
+                host.apply_studio_actions(&mut scene, actions);
+            }
+        }
+        host.apply_pending_storage_root_if_idle();
+        return consumed;
+    }
+    false
 }
 
 #[unsafe(no_mangle)]
@@ -1129,7 +1281,27 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioAutoSave<'lo
     _class: JClass<'local>,
 ) {
     if let Ok(mut host) = studio_host().lock() {
-        if host.ui.dirty && !host.ui.playtest_running {
+        if host.ui.scene_load_failed {
+            return;
+        }
+        if host.ui.playtest_running {
+            if host.saved_playtest_dirty || host.ui.dirty {
+                if let (Some(proj), Some(mut doc)) = (
+                    host.ui.active_project.clone(),
+                    host.saved_playtest_doc.clone(),
+                ) {
+                    let scene_name = host
+                        .saved_playtest_scene_name
+                        .clone()
+                        .unwrap_or_else(|| host.ui.active_scene_name.clone());
+                    doc.name = scene_name.clone();
+                    if host.ui.storage.save_scene(&proj, &scene_name, &doc).is_ok() {
+                        host.saved_playtest_dirty = false;
+                        host.ui.dirty = false;
+                    }
+                }
+            }
+        } else if host.ui.dirty {
             host.ui.save_active_scene();
         }
     }
@@ -1211,10 +1383,11 @@ mod tests {
     #[test]
     fn action_cancel_releases_offscreen() {
         let mut host = StudioHost::new();
+        host.ui.gizmo_drag_start = Some([0.5, 0.5]);
         host.push_pointer_event(3, 100.0, 200.0);
-        assert_eq!(host.pending_events.len(), 3);
+        assert_eq!(host.pending_events.len(), 2);
         let expected = egui::pos2(-10_000.0, -10_000.0);
-        assert_eq!(host.pending_events[0], egui::Event::PointerMoved(expected));
+        assert_eq!(host.pending_events[0], egui::Event::PointerGone);
         assert_eq!(
             host.pending_events[1],
             egui::Event::PointerButton {
@@ -1224,7 +1397,9 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }
         );
-        assert_eq!(host.pending_events[2], egui::Event::PointerGone);
+        assert!(host.ui.gizmo_drag_start.is_none());
+        assert!(host.ui.ui_drag_state.is_none());
+        assert!(host.ui.panel_layout.active_splitter.is_none());
     }
 
     #[test]
@@ -1430,5 +1605,34 @@ mod tests {
             });
         });
         assert!(text_output.platform_output.ime.is_some());
+    }
+
+    #[test]
+    fn focus_node_and_child_script_binding_work() {
+        let mut host = StudioHost::new();
+        let mut scene = SharedEditorScene::default();
+        let cube_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(n) = host.ui.scene.node_by_id_mut(cube_id) {
+            n.transform.position = [4.0, 2.0, -3.0];
+            n.transform.scale = [2.0, 4.0, 1.0];
+        }
+        let script_id = host.ui.scene.add_node(NodeKind::Script, Some(cube_id));
+        if let Some(s) = host.ui.scene.node_by_id_mut(script_id) {
+            s.script_source = "on once { log(1) }".to_owned();
+        }
+        let hidden_script_id = host.ui.scene.add_node(NodeKind::Script, None);
+        if let Some(s) = host.ui.scene.node_by_id_mut(hidden_script_id) {
+            s.visible = false;
+            s.script_source = "on once { log(2) }".to_owned();
+        }
+
+        host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(cube_id)]);
+        assert_eq!(scene.params.camera_target, [4.0, 2.0, -3.0]);
+        assert!((scene.params.camera_dist - 14.0).abs() < 1e-4);
+
+        host.sync_scene_metadata_for_playtest(&mut scene);
+        assert!(scene.node_scripts.contains_key(&u64::from(cube_id)));
+        assert!(!scene.node_scripts.contains_key(&u64::from(script_id)));
+        assert!(!scene.node_scripts.contains_key(&u64::from(hidden_script_id)));
     }
 }

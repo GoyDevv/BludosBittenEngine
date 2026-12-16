@@ -1,5 +1,5 @@
 use crate::icons;
-use crate::model::{NodeKind, SceneDocument};
+use crate::model::NodeKind;
 use crate::studio::{BbeStudioUi, BottomTab, ConsoleLevel, ScriptTab};
 use crate::theme::Palette;
 use egui::{
@@ -27,14 +27,7 @@ const SCRIPT_SNIPPETS: &[(&str, &str)] = &[
 
 pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
     let syntax_ok = studio.syntax_diagnostics.is_empty();
-    let active_script_label = match studio.active_script_tab {
-        ScriptTab::Main => "main.bb".to_string(),
-        ScriptTab::Node(id) => studio
-            .scene
-            .node_by_id(id)
-            .map(|n| format!("{}.bb", n.name))
-            .unwrap_or_else(|| "main.bb".to_string()),
-    };
+    let active_script_label = studio.active_script_label();
 
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ui.set_clip_rect(rect);
@@ -44,7 +37,10 @@ pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
-                ui.set_min_size(vec2((rect.width() - 16.0).max(40.0), (rect.height() - 16.0).max(40.0)));
+                ui.set_min_size(vec2(
+                    (rect.width() - 16.0).max(40.0),
+                    (rect.height() - 16.0).max(40.0),
+                ));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for (tab, icon, label) in [
@@ -119,32 +115,182 @@ pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect
 }
 
 fn render_output_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!("{}  Output Console", icons::TERMINAL))
-                .size(10.5)
-                .strong()
-                .color(Palette::TEXT_SECONDARY),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    let mut info_cnt = 0usize;
+    let mut warn_cnt = 0usize;
+    let mut err_cnt = studio.syntax_diagnostics.len();
+    for entry in &studio.console_logs {
+        match entry.level {
+            ConsoleLevel::Info => info_cnt += 1,
+            ConsoleLevel::Warn => warn_cnt += 1,
+            ConsoleLevel::Error => err_cnt += 1,
+        }
+    }
+
+    let mut copy_requested = false;
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        for (enabled, label, col) in [
+            (
+                &mut studio.output_filter_info,
+                format!("Info ({info_cnt})"),
+                Palette::TEXT_SECONDARY,
+            ),
+            (
+                &mut studio.output_filter_warn,
+                format!("Warn ({warn_cnt})"),
+                Palette::WARNING,
+            ),
+            (
+                &mut studio.output_filter_error,
+                format!("Error ({err_cnt})"),
+                Palette::DANGER,
+            ),
+        ] {
             if ui
                 .add(
-                    Button::new(
-                        RichText::new(format!("{} Clear", icons::TRASH_2))
-                            .size(9.5)
-                            .color(Palette::TEXT_MUTED),
-                    )
-                    .fill(Palette::BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    Button::new(RichText::new(label).size(9.5).color(if *enabled {
+                        col
+                    } else {
+                        Palette::TEXT_MUTED
+                    }))
+                    .fill(if *enabled {
+                        Palette::BG_SURFACE
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if *enabled {
+                            Palette::BORDER_BRIGHT
+                        } else {
+                            Palette::BORDER
+                        },
+                    ))
                     .corner_radius(CornerRadius::same(4))
                     .min_size(vec2(0.0, 18.0)),
                 )
                 .clicked()
             {
-                studio.console_logs.clear();
+                *enabled = !*enabled;
             }
-        });
+        }
+
+        Frame::new()
+            .fill(Palette::BG_INPUT)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(4))
+            .inner_margin(Margin::symmetric(5, 2))
+            .show(ui, |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut studio.output_search)
+                        .frame(false)
+                        .font(FontId::proportional(9.5))
+                        .hint_text("Filter logs...")
+                        .desired_width(92.0),
+                );
+            });
+
+        if ui
+            .add(
+                Button::new(
+                    RichText::new(format!("{} Auto", icons::ARROW_DOWN))
+                        .size(9.5)
+                        .color(if studio.output_auto_scroll {
+                            Palette::TEXT_PRIMARY
+                        } else {
+                            Palette::TEXT_MUTED
+                        }),
+                )
+                .fill(if studio.output_auto_scroll {
+                    Palette::BG_ACTIVE
+                } else {
+                    Palette::BG_SURFACE
+                })
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .corner_radius(CornerRadius::same(4))
+                .min_size(vec2(0.0, 18.0)),
+            )
+            .on_hover_text("Toggle Auto-Scroll")
+            .clicked()
+        {
+            studio.output_auto_scroll = !studio.output_auto_scroll;
+        }
+
+        if ui
+            .add(
+                Button::new(
+                    RichText::new(format!("{} Copy", icons::COPY))
+                        .size(9.5)
+                        .color(Palette::TEXT_SECONDARY),
+                )
+                .fill(Palette::BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .corner_radius(CornerRadius::same(4))
+                .min_size(vec2(0.0, 18.0)),
+            )
+            .on_hover_text("Copy Visible Logs")
+            .clicked()
+        {
+            copy_requested = true;
+        }
+
+        if ui
+            .add(
+                Button::new(
+                    RichText::new(format!("{} Clear", icons::TRASH_2))
+                        .size(9.5)
+                        .color(Palette::TEXT_MUTED),
+                )
+                .fill(Palette::BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .corner_radius(CornerRadius::same(4))
+                .min_size(vec2(0.0, 18.0)),
+            )
+            .clicked()
+        {
+            studio.console_logs.clear();
+        }
     });
+
+    let q = studio.output_search.trim().to_ascii_lowercase();
+    let mut visible_lines: Vec<(Color32, String)> = Vec::new();
+    if studio.output_filter_error {
+        for diag in &studio.syntax_diagnostics {
+            let line = format!("[SCRIPT ERR] {diag}");
+            if q.is_empty() || line.to_ascii_lowercase().contains(&q) {
+                visible_lines.push((Palette::DANGER, line));
+            }
+        }
+    }
+    for entry in &studio.console_logs {
+        let allowed = match entry.level {
+            ConsoleLevel::Info => studio.output_filter_info,
+            ConsoleLevel::Warn => studio.output_filter_warn,
+            ConsoleLevel::Error => studio.output_filter_error,
+        };
+        if !allowed {
+            continue;
+        }
+        let (tag, col) = match entry.level {
+            ConsoleLevel::Info => ("[INFO]", Palette::TEXT_SECONDARY),
+            ConsoleLevel::Warn => ("[WARN]", Palette::WARNING),
+            ConsoleLevel::Error => ("[ERR]", Palette::DANGER),
+        };
+        let line = format!("{tag} {}", entry.message);
+        if q.is_empty() || line.to_ascii_lowercase().contains(&q) {
+            visible_lines.push((col, line));
+        }
+    }
+
+    if copy_requested {
+        let joined: String = visible_lines
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        ui.ctx().copy_text(joined);
+    }
+
     ui.add_space(3.0);
     Frame::new()
         .fill(Palette::BG_INPUT)
@@ -155,37 +301,20 @@ fn render_output_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
             ScrollArea::vertical()
                 .id_salt("bbe_console_scroll")
                 .auto_shrink([false, false])
-                .stick_to_bottom(true)
+                .stick_to_bottom(studio.output_auto_scroll)
                 .show(ui, |ui| {
-                    for diag in &studio.syntax_diagnostics {
+                    if visible_lines.is_empty() {
                         ui.label(
-                            RichText::new(format!("[SCRIPT ERR] {diag}"))
-                                .font(FontId::monospace(10.0))
-                                .color(Palette::DANGER),
-                        );
-                    }
-                    if studio.console_logs.is_empty() && studio.syntax_diagnostics.is_empty() {
-                        ui.label(
-                            RichText::new("No console messages yet.")
+                            RichText::new("No matching console messages.")
                                 .size(10.0)
                                 .color(Palette::TEXT_MUTED),
                         );
                     }
-                    for entry in &studio.console_logs {
-                        let col = match entry.level {
-                            ConsoleLevel::Info => Palette::TEXT_SECONDARY,
-                            ConsoleLevel::Warn => Palette::WARNING,
-                            ConsoleLevel::Error => Palette::DANGER,
-                        };
-                        let tag = match entry.level {
-                            ConsoleLevel::Info => "[INFO]",
-                            ConsoleLevel::Warn => "[WARN]",
-                            ConsoleLevel::Error => "[ERR]",
-                        };
+                    for (col, line) in &visible_lines {
                         ui.label(
-                            RichText::new(format!("{tag} {}", entry.message))
+                            RichText::new(line)
                                 .font(FontId::monospace(10.0))
-                                .color(col),
+                                .color(*col),
                         );
                     }
                 });
@@ -193,10 +322,83 @@ fn render_output_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
 }
 
 fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
+    let mut switch_scene_to: Option<String> = None;
+    let mut open_new_scene = false;
+    let mut spawn_prefab: Option<String> = None;
+    let mut delete_prefab: Option<String> = None;
+
     ScrollArea::vertical()
         .id_salt("bbe_assets_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Project Scenes")
+                        .size(10.0)
+                        .strong()
+                        .color(Palette::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(format!("{} New Scene", icons::PLUS))
+                                    .size(9.5)
+                                    .color(Palette::TEXT_PRIMARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(0.0, 19.0)),
+                        )
+                        .clicked()
+                    {
+                        open_new_scene = true;
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for scene_name in &studio.cached_scenes {
+                    let is_active = scene_name == &studio.active_scene_name;
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(format!("{} {scene_name}", icons::LAYERS))
+                                    .size(10.0)
+                                    .color(if is_active {
+                                        Palette::TEXT_PRIMARY
+                                    } else {
+                                        Palette::TEXT_SECONDARY
+                                    }),
+                            )
+                            .fill(if is_active {
+                                Palette::BG_ACTIVE
+                            } else {
+                                Palette::BG_SURFACE
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if is_active {
+                                    Palette::BORDER_BRIGHT
+                                } else {
+                                    Palette::BORDER
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(0.0, 21.0)),
+                        )
+                        .clicked()
+                        && !is_active
+                    {
+                        switch_scene_to = Some(scene_name.clone());
+                    }
+                }
+            });
+
+            ui.add_space(6.0);
             ui.label(
                 RichText::new("Materials (apply to selected 3D mesh)")
                     .size(10.0)
@@ -243,67 +445,16 @@ fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                 }
             });
 
-            ui.add_space(5.0);
-            ui.label(
-                RichText::new("Starter Scene Templates")
-                    .size(10.0)
-                    .strong()
-                    .color(Palette::TEXT_MUTED),
-            );
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                for (key, icon, label) in [
-                    ("empty_3d", icons::BOX, "Empty 3D"),
-                    ("3d_action", icons::GAMEPAD_2, "3D Action"),
-                    ("3d_physics", icons::BOXES, "3D Physics"),
-                    ("2d_platformer", icons::LAYERS, "2D Platformer"),
-                    ("ui_dashboard", icons::LAYOUT_DASHBOARD, "UI Dashboard"),
-                    ("day_night", icons::CLOUD_SUN, "Day / Night"),
-                ] {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(format!("{icon} {label}"))
-                                    .size(10.0)
-                                    .color(Palette::TEXT_PRIMARY),
-                            )
-                            .fill(Palette::BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(vec2(0.0, 21.0)),
-                        )
-                        .clicked()
-                    {
-                        studio.push_undo();
-                        let name = studio.active_scene_name.clone();
-                        studio.scene = SceneDocument::from_template(&name, key);
-                        studio.sync_ui_overlay_default();
-                        studio.selected_node_id = studio.scene.environment_id();
-                        studio.active_script_tab = ScriptTab::Main;
-                        studio.refresh_syntax_check();
-                        studio.dirty = true;
-                        studio.log_info(format!("Loaded template '{label}'"));
-                    }
-                }
-            });
-
-            ui.add_space(5.0);
-            let prefabs = studio
-                .active_project
-                .as_deref()
-                .map(|p| studio.storage.list_prefabs(p))
-                .unwrap_or_default();
-            if !prefabs.is_empty() {
+            if !studio.cached_prefabs.is_empty() {
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new("Project Prefabs")
                         .size(10.0)
                         .strong()
                         .color(Palette::TEXT_MUTED),
                 );
-                let mut spawn_prefab: Option<String> = None;
-                let mut delete_prefab: Option<String> = None;
                 ui.horizontal_wrapped(|ui| {
-                    for pf in &prefabs {
+                    for pf in &studio.cached_prefabs {
                         Frame::new()
                             .fill(Palette::BG_INPUT)
                             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -334,94 +485,114 @@ fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                             });
                     }
                 });
-                if let Some(pf) = spawn_prefab {
-                    if let Some(proj) = studio.active_project.clone() {
-                        match studio.storage.load_prefab(&proj, &pf) {
-                            Ok(node) => {
-                                studio.push_undo();
-                                let new_id =
-                                    studio.scene.insert_prefab(node, studio.selected_node_id);
-                                studio.selected_node_id = Some(new_id);
-                                studio.sync_ui_overlay_default();
-                                studio.dirty = true;
-                                studio.log_info(format!("Spawned prefab '{pf}'"));
-                            }
-                            Err(e) => studio.log_error(format!("Prefab load failed: {e}")),
-                        }
-                    }
-                }
-                if let Some(pf) = delete_prefab {
-                    if let Some(proj) = studio.active_project.clone() {
-                        let _ = studio.storage.delete_prefab(&proj, &pf);
-                        studio.log_info(format!("Deleted prefab '{pf}'"));
-                    }
-                }
             }
         });
+
+    if open_new_scene {
+        studio.new_scene_modal = true;
+    }
+    if let Some(target_scene) = switch_scene_to {
+        studio.switch_scene(&target_scene);
+    }
+    if let Some(pf) = spawn_prefab {
+        if let Some(proj) = studio.active_project.clone() {
+            match studio.storage.load_prefab(&proj, &pf) {
+                Ok(node) => {
+                    studio.push_undo();
+                    let new_id = studio.scene.insert_prefab(node, studio.selected_node_id);
+                    studio.selected_node_id = Some(new_id);
+                    studio.expand_ancestors(new_id);
+                    studio.sync_ui_overlay_default();
+                    studio.dirty = true;
+                    studio.log_info(format!("Spawned prefab '{pf}'"));
+                }
+                Err(e) => studio.log_error(format!("Prefab load failed: {e}")),
+            }
+        }
+    }
+    if let Some(pf) = delete_prefab {
+        if let Some(proj) = studio.active_project.clone() {
+            let _ = studio.storage.delete_prefab(&proj, &pf);
+            studio.refresh_project_assets_cache();
+            studio.log_info(format!("Deleted prefab '{pf}'"));
+        }
+    }
 }
 
 fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let is_main = matches!(studio.active_script_tab, ScriptTab::Main);
-        if ui
-            .add(
-                Button::new(
-                    RichText::new("main.bb")
-                        .monospace()
-                        .size(9.5)
-                        .color(if is_main {
-                            Palette::TEXT_PRIMARY
-                        } else {
-                            Palette::TEXT_MUTED
-                        }),
-                )
-                .fill(if is_main {
-                    Palette::BG_SURFACE
-                } else {
-                    Color32::TRANSPARENT
-                })
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .corner_radius(CornerRadius::same(4))
-                .min_size(vec2(0.0, 18.0)),
-            )
-            .clicked()
-        {
-            studio.active_script_tab = ScriptTab::Main;
+    let mut script_tabs: Vec<(ScriptTab, String)> = vec![(ScriptTab::Main, "main.bb".to_string())];
+    let mut seen_ids = std::collections::HashSet::new();
+
+    for node in &studio.scene.nodes {
+        if node.kind == NodeKind::Script {
+            let parent_ctx = node
+                .parent_id
+                .and_then(|pid| studio.scene.node_by_id(pid))
+                .map(|p| format!(" ({})", p.name))
+                .unwrap_or_default();
+            script_tabs.push((ScriptTab::Node(node.id), format!("{}.bb{parent_ctx}", node.name)));
+            seen_ids.insert(node.id);
         }
-        if let Some(sel_id) = studio.selected_node_id {
+    }
+
+    if let ScriptTab::Node(active_id) = studio.active_script_tab {
+        if !seen_ids.contains(&active_id) {
+            if let Some(node) = studio.scene.node_by_id(active_id) {
+                script_tabs.push((ScriptTab::Node(active_id), format!("{}.bb", node.name)));
+                seen_ids.insert(active_id);
+            }
+        }
+    }
+
+    if let Some(sel_id) = studio.selected_node_id {
+        if !seen_ids.contains(&sel_id) {
             if let Some(node) = studio.scene.node_by_id(sel_id) {
                 if !matches!(node.kind, NodeKind::Environment | NodeKind::ScreenGui) {
-                    let is_node_tab =
-                        matches!(studio.active_script_tab, ScriptTab::Node(id) if id == sel_id);
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(format!("{}.bb", node.name))
-                                    .monospace()
-                                    .size(9.5)
-                                    .color(if is_node_tab {
-                                        Palette::TEXT_PRIMARY
-                                    } else {
-                                        Palette::TEXT_MUTED
-                                    }),
-                            )
-                            .fill(if is_node_tab {
-                                Palette::BG_SURFACE
-                            } else {
-                                Color32::TRANSPARENT
-                            })
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(vec2(0.0, 18.0)),
-                        )
-                        .clicked()
-                    {
-                        studio.active_script_tab = ScriptTab::Node(sel_id);
-                    }
+                    script_tabs.push((ScriptTab::Node(sel_id), format!("{}.bb", node.name)));
                 }
             }
         }
+    }
+
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
+        for (tab, label) in &script_tabs {
+            let active = studio.active_script_tab == *tab;
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(label)
+                            .monospace()
+                            .size(9.5)
+                            .color(if active {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::TEXT_MUTED
+                            }),
+                    )
+                    .fill(if active {
+                        Palette::BG_SURFACE
+                    } else {
+                        Color32::TRANSPARENT
+                    })
+                    .stroke(Stroke::new(
+                        1.0_f32,
+                        if active {
+                            Palette::BORDER_BRIGHT
+                        } else {
+                            Palette::BORDER
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(vec2(0.0, 18.0)),
+                )
+                .clicked()
+            {
+                studio.active_script_tab = *tab;
+                studio.refresh_syntax_check();
+            }
+        }
+
         for (label, snippet) in SCRIPT_SNIPPETS {
             if ui
                 .add(
@@ -437,12 +608,14 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                 )
                 .clicked()
             {
+                studio.push_undo();
                 let target = studio.active_script_mut();
                 if !target.ends_with('\n') && !target.is_empty() {
                     target.push('\n');
                 }
                 target.push_str(snippet);
                 studio.dirty = true;
+                studio.refresh_syntax_check();
             }
         }
     });
@@ -456,6 +629,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
     }
 
     let mut script_changed = false;
+    let mut gained_focus = false;
     let diag_reserve = if studio.syntax_diagnostics.is_empty() {
         0.0
     } else {
@@ -490,11 +664,15 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                                 .desired_rows(4)
                                 .desired_width(f32::INFINITY),
                         );
+                        gained_focus = resp.gained_focus();
                         script_changed = resp.changed();
                     });
                 });
         });
 
+    if gained_focus {
+        studio.push_undo();
+    }
     if script_changed {
         studio.dirty = true;
     }

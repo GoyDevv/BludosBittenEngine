@@ -1,8 +1,9 @@
 use crate::icons;
 use crate::theme::Palette;
 use egui::{
-    Align, Align2, Area, Button, Color32, CornerRadius, Frame, Id, Layout, Margin, Mesh, Order,
-    Rect, RichText, Sense, Shape, Stroke, TextureId, epaint::Vertex, pos2, vec2,
+    Align, Align2, Area, Button, Color32, CornerRadius, Frame, Id, Key, Layout, Margin, Mesh,
+    Order, Rect, RichText, ScrollArea, Sense, Shape, Stroke, TextureId, Window, epaint::Vertex,
+    pos2, vec2,
 };
 use std::f32::consts::TAU;
 
@@ -261,22 +262,36 @@ pub fn render_color_wheel_modal(
 ) -> ColorPickerOutcome {
     let mut outcome = ColorPickerOutcome::Open;
     let screen = ctx.screen_rect();
+
+    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        return ColorPickerOutcome::Cancelled;
+    }
+
     Area::new(Id::new("bbe_color_picker_scrim"))
         .order(Order::Middle)
         .fixed_pos(screen.min)
         .show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
             ui.painter()
-                .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(130));
+                .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(135));
             if resp.clicked() {
                 outcome = ColorPickerOutcome::Cancelled;
             }
         });
 
-    Area::new(Id::new("bbe_color_picker_modal"))
+    let mut open = true;
+    let max_h = (screen.height() - 64.0).max(180.0);
+    Window::new(format!("{}  {}", icons::PALETTE, picker.title))
+        .id(Id::new("bbe_color_picker_modal"))
         .order(Order::Foreground)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .show(ctx, |ui| {
+        .open(&mut open)
+        .pivot(Align2::CENTER_CENTER)
+        .default_pos(screen.center())
+        .movable(true)
+        .collapsible(false)
+        .resizable(false)
+        .constrain(true)
+        .frame(
             Frame::new()
                 .fill(Palette::BG_PANEL)
                 .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
@@ -287,39 +302,14 @@ pub fn render_color_wheel_modal(
                     spread: 0,
                     color: Color32::from_black_alpha(195),
                 })
-                .inner_margin(Margin::same(12))
+                .inner_margin(Margin::same(12)),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(232.0);
+            ScrollArea::vertical()
+                .id_salt("bbe_color_picker_scroll")
+                .max_height(max_h)
                 .show(ui, |ui| {
-                    ui.set_width(228.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(icons::PALETTE)
-                                .size(13.0)
-                                .color(Palette::TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new(&picker.title)
-                                .size(12.0)
-                                .strong()
-                                .color(Palette::TEXT_PRIMARY),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new(icons::X)
-                                            .size(12.0)
-                                            .color(Palette::TEXT_MUTED),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                outcome = ColorPickerOutcome::Cancelled;
-                            }
-                        });
-                    });
-
-                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 12.0;
                         draw_hsv_wheel(ui, &mut picker.state, 168.0);
@@ -457,6 +447,10 @@ pub fn render_color_wheel_modal(
                     });
                 });
         });
+
+    if !open && outcome == ColorPickerOutcome::Open {
+        outcome = ColorPickerOutcome::Cancelled;
+    }
 
     outcome
 }

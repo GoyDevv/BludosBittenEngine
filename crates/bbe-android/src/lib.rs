@@ -11,7 +11,7 @@ use bbe_core::Vec3;
 use bbe_engine::export::{ExportConfig, export_project_bbpak};
 use bbe_engine::gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
-    pick_gizmo_axis, pick_scene_node,
+    pick_gizmo_axis, pick_node_obb,
 };
 use bbe_engine::playtest::{
     NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerEvent,
@@ -114,7 +114,39 @@ struct ActiveDrag {
     node_id: u64,
     axis: GizmoAxis,
     mode: GizmoMode,
-    prev_ray: CameraRay,
+    start_ray: CameraRay,
+    start_origin: [f32; 3],
+    start_pos: [f32; 3],
+    start_rot: [f32; 3],
+    start_scale: [f32; 3],
+}
+
+fn snap_active_component(
+    mode: GizmoMode,
+    axis: GizmoAxis,
+    pos: &mut [f32; 3],
+    rot: &mut [f32; 3],
+    scale: &mut [f32; 3],
+) {
+    let axis_idx = match axis {
+        GizmoAxis::X => Some(0),
+        GizmoAxis::Y => Some(1),
+        GizmoAxis::Z => Some(2),
+        GizmoAxis::None => None,
+    };
+    if let Some(i) = axis_idx {
+        match mode {
+            GizmoMode::Translate => {
+                pos[i] = (pos[i] * 4.0).round() / 4.0;
+            }
+            GizmoMode::Rotate => {
+                rot[i] = (rot[i] / 15.0).round() * 15.0;
+            }
+            GizmoMode::Scale => {
+                scale[i] = ((scale[i] * 10.0).round() / 10.0).max(0.1);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -227,6 +259,7 @@ struct SharedEditorScene {
     saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
     tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
     active_2d_overlaps: HashSet<(u64, u64)>,
+    light_transforms: HashMap<u64, ([f32; 3], [f32; 3])>,
 }
 
 impl Default for SharedEditorScene {
@@ -256,14 +289,20 @@ impl Default for SharedEditorScene {
             saved_nodes_2d: None,
             tilemaps_2d: HashMap::new(),
             active_2d_overlaps: HashSet::new(),
+            light_transforms: HashMap::new(),
         }
     }
 }
 
 impl SharedEditorScene {
     fn gizmo_scale_for(&self, origin: [f32; 3]) -> f32 {
-        let cam_pos = self.params.camera_position();
-        ((cam_pos - Vec3::from_array(origin)).length() * 0.125).clamp(0.30, 2.0)
+        let raw = if self.params.is_ortho {
+            self.params.camera_dist * 0.125
+        } else {
+            let cam_pos = self.params.camera_position();
+            (cam_pos - Vec3::from_array(origin)).length() * 0.125
+        };
+        raw.clamp(0.30, 2.0)
     }
 
     fn cast_ray(&self, norm_x: f32, norm_y: f32) -> CameraRay {
@@ -296,6 +335,9 @@ impl SharedEditorScene {
             };
             return Some(wp);
         }
+        if self.params.selected_node_id == Some(node_id) {
+            return self.params.selected_origin;
+        }
         None
     }
 
@@ -323,12 +365,14 @@ impl SharedEditorScene {
         let ray = self.cast_ray(norm_x, norm_y);
         let by_id: HashMap<u64, &LiveSceneObject> =
             self.params.objects.iter().map(|o| (o.id, o)).collect();
-        let mut pickables = Vec::with_capacity(self.params.objects.len() + self.params.lights.len());
+        let cap = self.params.objects.len() + self.params.lights.len();
+        let mut pickables = Vec::with_capacity(cap);
+        let mut rotations_deg = Vec::with_capacity(cap);
         for obj in &self.params.objects {
             if obj.id == 0 {
                 continue;
             }
-            let (wp, _, ws) = if self.parent_map.is_empty() {
+            let (wp, wr, ws) = if self.parent_map.is_empty() {
                 (obj.position, obj.rotation_deg, obj.scale)
             } else {
                 self.compose_with_parents(obj.id, obj.position, obj.rotation_deg, obj.scale, &by_id)
@@ -342,9 +386,10 @@ impl SharedEditorScene {
                     (ws[2].abs() * 0.5).max(0.25),
                 ],
             });
+            rotations_deg.push(wr);
         }
         for light in &self.params.lights {
-            let (wp, _, _) = if self.parent_map.is_empty() {
+            let (wp, wr, _) = if self.parent_map.is_empty() {
                 (light.position, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
             } else {
                 self.compose_with_parents(
@@ -360,16 +405,17 @@ impl SharedEditorScene {
                 position: wp,
                 half_extents: [0.35, 0.35, 0.35],
             });
+            rotations_deg.push(wr);
         }
-        pick_scene_node(ray, &pickables)
+        pick_node_obb(ray, &pickables, &rotations_deg)
     }
 
     fn start_drag(&mut self, norm_x: f32, norm_y: f32) -> i32 {
         self.drag = None;
-        if self.params.gizmo_mode >= 3 {
+        let Some(mode) = GizmoMode::from_wire_u32(self.params.gizmo_mode) else {
             self.params.active_gizmo_axis = 0;
             return 0;
-        }
+        };
         let Some(node_id) = self.params.selected_node_id else {
             return 0;
         };
@@ -377,19 +423,35 @@ impl SharedEditorScene {
             return 0;
         };
         let ray = self.cast_ray(norm_x, norm_y);
-        let mode = GizmoMode::from_u32(self.params.gizmo_mode);
         let scale = self.gizmo_scale_for(origin);
         let axis = pick_gizmo_axis(ray, origin, scale, mode);
         if axis == GizmoAxis::None {
             self.params.active_gizmo_axis = 0;
             return 0;
         }
+        let (start_pos, start_rot, start_scale) =
+            if let Some(obj) = self.params.objects.iter().find(|o| o.id == node_id) {
+                (obj.position, obj.rotation_deg, obj.scale)
+            } else if let Some(light) = self.params.lights.iter().find(|l| l.id == node_id) {
+                let (rot, sc) = self
+                    .light_transforms
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
+                (light.position, rot, sc)
+            } else {
+                (origin, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+            };
         self.params.active_gizmo_axis = axis as u32;
         self.drag = Some(ActiveDrag {
             node_id,
             axis,
             mode,
-            prev_ray: ray,
+            start_ray: ray,
+            start_origin: origin,
+            start_pos,
+            start_rot,
+            start_scale,
         });
         axis as i32
     }
@@ -399,135 +461,84 @@ impl SharedEditorScene {
         let node_id = drag.node_id;
         let axis = drag.axis;
         let mode = drag.mode;
-        let prev_ray = drag.prev_ray;
+        let start_ray = drag.start_ray;
+        let start_origin = drag.start_origin;
+        let start_pos = drag.start_pos;
+        let start_rot = drag.start_rot;
+        let start_scale = drag.start_scale;
         let curr_ray = self.cast_ray(norm_x, norm_y);
 
-        let world_info = {
+        let p_scale = {
             let by_id: HashMap<u64, &LiveSceneObject> =
                 self.params.objects.iter().map(|o| (o.id, o)).collect();
-            if let Some(obj) = by_id.get(&node_id) {
-                let (wp, _, _) = if self.parent_map.is_empty() {
-                    (obj.position, obj.rotation_deg, obj.scale)
-                } else {
-                    self.compose_with_parents(
-                        obj.id,
-                        obj.position,
-                        obj.rotation_deg,
-                        obj.scale,
-                        &by_id,
-                    )
-                };
-                let p_scale = self.parent_world_scale(node_id, &by_id);
-                Some((true, wp, p_scale))
-            } else if let Some(light) = self.params.lights.iter().find(|l| l.id == node_id) {
-                let (wp, _, _) = if self.parent_map.is_empty() {
-                    (light.position, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
-                } else {
-                    self.compose_with_parents(
-                        light.id,
-                        light.position,
-                        [0.0, 0.0, 0.0],
-                        [1.0, 1.0, 1.0],
-                        &by_id,
-                    )
-                };
-                let p_scale = self.parent_world_scale(node_id, &by_id);
-                Some((false, wp, p_scale))
-            } else {
-                None
-            }
+            self.parent_world_scale(node_id, &by_id)
         };
-
-        let (is_object, world_pos, p_scale) = world_info?;
         let safe_div = |d: f32, sc: f32| if sc.abs() > 1e-4 { d / sc } else { d };
 
-        if is_object {
-            if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
-                let (new_world_pos, new_rot, new_scale) = drag_gizmo(
-                    axis,
-                    mode,
-                    prev_ray,
-                    curr_ray,
-                    world_pos,
-                    world_pos,
-                    obj.rotation_deg,
-                    obj.scale,
-                );
-                let new_pos = [
-                    obj.position[0] + safe_div(new_world_pos[0] - world_pos[0], p_scale[0]),
-                    obj.position[1] + safe_div(new_world_pos[1] - world_pos[1], p_scale[1]),
-                    obj.position[2] + safe_div(new_world_pos[2] - world_pos[2], p_scale[2]),
-                ];
-                let snap = self.params.snap_enabled;
-                let (final_pos, final_rot, final_scale) = if snap {
-                    (
-                        [
-                            (new_pos[0] * 4.0).round() / 4.0,
-                            (new_pos[1] * 4.0).round() / 4.0,
-                            (new_pos[2] * 4.0).round() / 4.0,
-                        ],
-                        [
-                            (new_rot[0] / 15.0).round() * 15.0,
-                            (new_rot[1] / 15.0).round() * 15.0,
-                            (new_rot[2] / 15.0).round() * 15.0,
-                        ],
-                        [
-                            ((new_scale[0] * 10.0).round() / 10.0).max(0.1),
-                            ((new_scale[1] * 10.0).round() / 10.0).max(0.1),
-                            ((new_scale[2] * 10.0).round() / 10.0).max(0.1),
-                        ],
-                    )
-                } else {
-                    (new_pos, new_rot, new_scale)
-                };
-                obj.position = final_pos;
-                obj.rotation_deg = final_rot;
-                obj.scale = final_scale;
-                if let Some(d) = self.drag.as_mut() {
-                    d.prev_ray = curr_ray;
-                }
-                return Some([
-                    final_pos[0],
-                    final_pos[1],
-                    final_pos[2],
-                    final_rot[0],
-                    final_rot[1],
-                    final_rot[2],
-                    final_scale[0],
-                    final_scale[1],
-                    final_scale[2],
-                ]);
-            }
-        } else if let Some(light) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
-            let (new_world_pos, _, _) = drag_gizmo(
-                axis,
-                GizmoMode::Translate,
-                prev_ray,
-                curr_ray,
-                world_pos,
-                world_pos,
-                [0.0, 0.0, 0.0],
-                [1.0, 1.0, 1.0],
-            );
-            let new_pos = [
-                light.position[0] + safe_div(new_world_pos[0] - world_pos[0], p_scale[0]),
-                light.position[1] + safe_div(new_world_pos[1] - world_pos[1], p_scale[1]),
-                light.position[2] + safe_div(new_world_pos[2] - world_pos[2], p_scale[2]),
-            ];
-            light.position = new_pos;
-            if let Some(d) = self.drag.as_mut() {
-                d.prev_ray = curr_ray;
-            }
+        let (new_world_pos, mut final_rot, mut final_scale) = drag_gizmo(
+            axis,
+            mode,
+            start_ray,
+            curr_ray,
+            start_origin,
+            start_origin,
+            start_rot,
+            start_scale,
+        );
+        let mut final_pos = [
+            start_pos[0] + safe_div(new_world_pos[0] - start_origin[0], p_scale[0]),
+            start_pos[1] + safe_div(new_world_pos[1] - start_origin[1], p_scale[1]),
+            start_pos[2] + safe_div(new_world_pos[2] - start_origin[2], p_scale[2]),
+        ];
+        if self.params.snap_enabled {
+            snap_active_component(mode, axis, &mut final_pos, &mut final_rot, &mut final_scale);
+        }
+
+        if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
+            obj.position = final_pos;
+            obj.rotation_deg = final_rot;
+            obj.scale = final_scale;
             return Some([
-                new_pos[0],
-                new_pos[1],
-                new_pos[2],
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-                1.0,
+                final_pos[0],
+                final_pos[1],
+                final_pos[2],
+                final_rot[0],
+                final_rot[1],
+                final_rot[2],
+                final_scale[0],
+                final_scale[1],
+                final_scale[2],
+            ]);
+        }
+
+        if let Some(light) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
+            light.position = final_pos;
+            self.light_transforms.insert(node_id, (final_rot, final_scale));
+            return Some([
+                final_pos[0],
+                final_pos[1],
+                final_pos[2],
+                final_rot[0],
+                final_rot[1],
+                final_rot[2],
+                final_scale[0],
+                final_scale[1],
+                final_scale[2],
+            ]);
+        }
+
+        if self.params.selected_node_id == Some(node_id) && self.params.selected_origin.is_some() {
+            self.params.selected_origin = Some(final_pos);
+            return Some([
+                final_pos[0],
+                final_pos[1],
+                final_pos[2],
+                final_rot[0],
+                final_rot[1],
+                final_rot[2],
+                final_scale[0],
+                final_scale[1],
+                final_scale[2],
             ]);
         }
 
@@ -585,8 +596,16 @@ impl SharedEditorScene {
             3 | 4 => {
                 if !enabled {
                     self.params.lights.retain(|l| l.id != node_id);
+                    self.light_transforms.remove(&node_id);
                     return;
                 }
+                self.light_transforms.insert(
+                    node_id,
+                    (
+                        rot,
+                        [scale[0].max(0.05), scale[1].max(0.05), scale[2].max(0.05)],
+                    ),
+                );
                 let light = LiveLight {
                     id: node_id,
                     position: pos,
@@ -610,6 +629,7 @@ impl SharedEditorScene {
         if node_id != 0 {
             self.params.objects.retain(|o| o.id != node_id);
             self.params.lights.retain(|l| l.id != node_id);
+            self.light_transforms.remove(&node_id);
             self.physics_configs.remove(&node_id);
             self.parent_map.remove(&node_id);
             self.camera_nodes.remove(&node_id);
@@ -2899,6 +2919,7 @@ mod tests {
         assert_eq!(picked, Some(3));
 
         scene.params.selected_node_id = picked;
+        scene.params.gizmo_mode = 1;
         let vp = bbe_core::Mat4::from_cols_array_2d(&scene.params.view_proj_matrix(scene.aspect));
         let clip = vp * bbe_core::Vec4::new(0.7, 0.5, 0.0, 1.0);
         let nx = (clip.x / clip.w) * 0.5 + 0.5;
@@ -3395,16 +3416,98 @@ on repeat(dt) {
         assert_eq!(scene.selected_world_origin(11), Some([3.0, 2.0, 0.0]));
 
         scene.params.selected_node_id = Some(11);
-        scene.params.gizmo_mode = 0;
+        scene.params.gizmo_mode = 1;
         scene.drag = Some(super::ActiveDrag {
             node_id: 11,
             axis: super::GizmoAxis::X,
             mode: super::GizmoMode::Translate,
-            prev_ray: scene.cast_ray(0.5, 0.5),
+            start_ray: scene.cast_ray(0.5, 0.5),
+            start_origin: [3.0, 2.0, 0.0],
+            start_pos: [0.0, 2.0, 0.0],
+            start_rot: [0.0, 0.0, 0.0],
+            start_scale: [1.0, 1.0, 1.0],
         });
         let trs = scene.move_drag(0.6, 0.5).expect("move_drag result");
         assert!(trs[0] > 0.05 && trs[0] < 2.5, "expected small local X delta, got {}", trs[0]);
         assert!((trs[1] - 2.0).abs() < 1e-4);
         assert!(trs[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn cumulative_snap_preserves_untouched_axes_and_spotlight_rotation() {
+        let mut scene = SharedEditorScene::default();
+        scene.params.objects.clear();
+        scene.params.lights.clear();
+        scene.params.camera_yaw = 0.0;
+        scene.params.camera_pitch = 0.0;
+        scene.params.camera_dist = 8.0;
+        scene.params.camera_target = [0.0, 0.0, 0.0];
+        scene.params.snap_enabled = true;
+        scene.params.gizmo_mode = 1;
+
+        scene.upsert_node(
+            20,
+            0,
+            [0.13, 0.37, -0.19],
+            [7.5, 11.2, 3.3],
+            [1.17, 1.33, 0.87],
+            [0.8, 0.8, 0.8],
+            0.0,
+            0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        scene.params.selected_node_id = Some(20);
+        scene.drag = Some(super::ActiveDrag {
+            node_id: 20,
+            axis: super::GizmoAxis::X,
+            mode: super::GizmoMode::Translate,
+            start_ray: scene.cast_ray(0.5, 0.5),
+            start_origin: [0.13, 0.37, -0.19],
+            start_pos: [0.13, 0.37, -0.19],
+            start_rot: [7.5, 11.2, 3.3],
+            start_scale: [1.17, 1.33, 0.87],
+        });
+        let _ = scene.move_drag(0.52, 0.5).expect("step 1");
+        let trs = scene.move_drag(0.62, 0.5).expect("step 2");
+        assert!(trs[0] > 0.24);
+        assert!(((trs[0] * 4.0) - (trs[0] * 4.0).round()).abs() < 1e-5);
+        assert!((trs[1] - 0.37).abs() < 1e-5);
+        assert!((trs[2] + 0.19).abs() < 1e-5);
+        assert!((trs[3] - 7.5).abs() < 1e-5);
+        assert!((trs[4] - 11.2).abs() < 1e-5);
+        assert!((trs[5] - 3.3).abs() < 1e-5);
+        assert!((trs[6] - 1.17).abs() < 1e-5);
+
+        scene.upsert_node(
+            21,
+            4,
+            [0.0, 2.0, 0.0],
+            [-45.0, 30.0, 12.0],
+            [1.5, 1.5, 1.5],
+            [1.0, 0.9, 0.7],
+            0.0,
+            0.0,
+            5.0,
+            12.0,
+            true,
+        );
+        scene.params.selected_node_id = Some(21);
+        scene.drag = Some(super::ActiveDrag {
+            node_id: 21,
+            axis: super::GizmoAxis::X,
+            mode: super::GizmoMode::Translate,
+            start_ray: scene.cast_ray(0.5, 0.5),
+            start_origin: [0.0, 2.0, 0.0],
+            start_pos: [0.0, 2.0, 0.0],
+            start_rot: [-45.0, 30.0, 12.0],
+            start_scale: [1.5, 1.5, 1.5],
+        });
+        let light_trs = scene.move_drag(0.6, 0.5).expect("light drag");
+        assert!((light_trs[3] + 45.0).abs() < 1e-5);
+        assert!((light_trs[4] - 30.0).abs() < 1e-5);
+        assert!((light_trs[5] - 12.0).abs() < 1e-5);
+        assert!((light_trs[6] - 1.5).abs() < 1e-5);
     }
 }
