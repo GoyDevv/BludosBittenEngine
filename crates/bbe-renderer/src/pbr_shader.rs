@@ -36,6 +36,44 @@ fn fs_shadow() -> @location(0) vec4<f32> {
 }
 "#;
 
+pub const LIVE_SHADOW_WGSL: &str = r#"
+struct SceneUniform {
+    view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    point_lights_pos_range: array<vec4<f32>, 8>,
+    point_lights_color_int: array<vec4<f32>, 8>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 8>,
+    point_lights_spot_params: array<vec4<f32>, 8>,
+    point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
+    screen_size: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> scene: SceneUniform;
+
+@vertex
+fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return scene.light_view_proj * vec4<f32>(pos, 1.0);
+}
+
+@fragment
+fn fs_shadow() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
+"#;
+
 pub const GRID_WGSL: &str = r#"
 struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -45,10 +83,10 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
-    point_lights_pos_range: array<vec4<f32>, 4>,
-    point_lights_color_int: array<vec4<f32>, 4>,
-    point_lights_dir_cos_outer: array<vec4<f32>, 4>,
-    point_lights_spot_params: array<vec4<f32>, 4>,
+    point_lights_pos_range: array<vec4<f32>, 8>,
+    point_lights_color_int: array<vec4<f32>, 8>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 8>,
+    point_lights_spot_params: array<vec4<f32>, 8>,
     point_light_count: vec4<u32>,
     fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
@@ -245,13 +283,14 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
-    let zenith = vec3<f32>(0.08, 0.22, 0.58);
-    let horizon = vec3<f32>(0.76, 0.78, 0.84);
-    let ground = vec3<f32>(0.09, 0.09, 0.10);
+    let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    let zenith = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0)) * 0.32;
+    let horizon = eval_sh_irradiance(horiz_dir) * 0.32;
+    let ground = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0)) * 0.22;
 
     let blur = roughness * roughness;
     let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.45, 1.1, blur)));
-    let down_col = mix(horizon * 0.28, ground, pow(clamp(-y, 0.0, 1.0), 0.35));
+    let down_col = mix(horizon * 0.38, ground, pow(clamp(-y, 0.0, 1.0), 0.35));
     let blend = smoothstep(-0.08 - blur * 0.35, 0.08 + blur * 0.35, y);
     var env = mix(down_col, up_col, blend);
 
@@ -272,12 +311,14 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z;
 
-    if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || depth < 0.0 || depth > 1.0) {
+    let edge_dist = max(abs(uv.x * 2.0 - 1.0), abs(uv.y * 2.0 - 1.0));
+    if (edge_dist >= 1.0 || depth < 0.0 || depth > 1.0) {
         return 1.0;
     }
+    let border_fade = 1.0 - smoothstep(0.85, 1.0, edge_dist);
 
     let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
-    let bias = max(0.0012 * (1.0 - ndl), 0.0005);
+    let bias = max(0.0018 * (1.0 - ndl), 0.0006);
     let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     let s = sin(angle);
     let c = cos(angle);
@@ -298,7 +339,7 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
         }
     }
     let raw_vis = vis * 0.25;
-    return mix(1.0, raw_vis, horizon_fade);
+    return mix(1.0, raw_vis, horizon_fade * border_fade);
 }
 
 @fragment
@@ -396,11 +437,10 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color, scene.fog_color_density.xyz, fog_t);
     }
     if (shading_mode > 0.5) {
-        let edge_x = abs(fract(in.world_pos.x * 2.0) - 0.5);
-        let edge_y = abs(fract(in.world_pos.y * 2.0) - 0.5);
-        let edge_z = abs(fract(in.world_pos.z * 2.0) - 0.5);
-        let wire = 1.0 - smoothstep(0.02, 0.05, min(edge_x, min(edge_y, edge_z)));
-        color = mix(color * 0.35, vec3<f32>(0.35, 0.78, 1.0), wire);
+        let edge_n = length(fwidth(n));
+        let edge_p = length(fwidth(in.world_pos)) / max(cam_dist * 0.06, 0.05);
+        let wire = clamp(smoothstep(0.18, 0.55, edge_n) + smoothstep(0.45, 1.2, edge_p), 0.0, 1.0);
+        color = mix(color * 0.22, vec3<f32>(0.35, 0.78, 1.0), wire);
     }
 
     return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
@@ -416,10 +456,10 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
-    point_lights_pos_range: array<vec4<f32>, 4>,
-    point_lights_color_int: array<vec4<f32>, 4>,
-    point_lights_dir_cos_outer: array<vec4<f32>, 4>,
-    point_lights_spot_params: array<vec4<f32>, 4>,
+    point_lights_pos_range: array<vec4<f32>, 8>,
+    point_lights_color_int: array<vec4<f32>, 8>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 8>,
+    point_lights_spot_params: array<vec4<f32>, 8>,
     point_light_count: vec4<u32>,
     fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
@@ -435,6 +475,7 @@ struct MaterialUniform {
     albedo_tint: vec4<f32>,
     emission_color_strength: vec4<f32>,
     tex_flags: vec4<f32>,
+    alpha_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -464,6 +505,12 @@ var albedo_tex: texture_2d<f32>;
 @group(1) @binding(3)
 var emission_tex: texture_2d<f32>;
 
+@group(1) @binding(4)
+var normal_tex: texture_2d<f32>;
+
+@group(1) @binding(5)
+var orm_tex: texture_2d<f32>;
+
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
@@ -473,6 +520,8 @@ struct VsOut {
     @location(4) roughness: f32,
     @location(5) emissive: vec3<f32>,
     @location(6) light_clip: vec4<f32>,
+    @location(7) uv: vec2<f32>,
+    @location(8) flags: f32,
 };
 
 @vertex
@@ -483,6 +532,8 @@ fn vs_pbr(
     @location(3) metallic: f32,
     @location(4) roughness: f32,
     @location(5) emissive: vec3<f32>,
+    @location(6) uv: vec2<f32>,
+    @location(7) flags: f32,
 ) -> VsOut {
     var out: VsOut;
     let n_vs = normalize(normal);
@@ -497,6 +548,8 @@ fn vs_pbr(
     out.roughness = roughness;
     out.emissive = emissive;
     out.light_clip = scene.light_view_proj * vec4<f32>(pos + n_vs * normal_bias, 1.0);
+    out.uv = uv;
+    out.flags = flags;
     return out;
 }
 
@@ -509,6 +562,25 @@ fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
         return world_pos.zy;
     }
     return world_pos.xy;
+}
+
+fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3<f32>) -> vec3<f32> {
+    let dp1 = dpdx(world_pos);
+    let dp2 = dpdy(world_pos);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let max_sq = max(dot(t, t), dot(b, b));
+    if (max_sq < 1e-10) {
+        return n;
+    }
+    let invmax = inverseSqrt(max_sq);
+    let t_norm = t * invmax;
+    let b_norm = b * invmax;
+    return normalize(t_norm * map_n.x + b_norm * map_n.y + n * map_n.z);
 }
 
 fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
@@ -548,13 +620,14 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
-    let zenith = vec3<f32>(0.08, 0.22, 0.58);
-    let horizon = vec3<f32>(0.76, 0.78, 0.84);
-    let ground = vec3<f32>(0.09, 0.09, 0.10);
+    let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    let zenith = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0)) * 0.32;
+    let horizon = eval_sh_irradiance(horiz_dir) * 0.32;
+    let ground = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0)) * 0.22;
 
     let blur = roughness * roughness;
     let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.45, 1.1, blur)));
-    let down_col = mix(horizon * 0.28, ground, pow(clamp(-y, 0.0, 1.0), 0.35));
+    let down_col = mix(horizon * 0.38, ground, pow(clamp(-y, 0.0, 1.0), 0.35));
     let blend = smoothstep(-0.08 - blur * 0.35, 0.08 + blur * 0.35, y);
     var env = mix(down_col, up_col, blend);
 
@@ -575,12 +648,15 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z;
 
-    if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || depth < 0.0 || depth > 1.0) {
+    let edge_dist = max(abs(uv.x * 2.0 - 1.0), abs(uv.y * 2.0 - 1.0));
+    if (edge_dist >= 1.0 || depth < 0.0 || depth > 1.0) {
         return 1.0;
     }
+    let border_fade = 1.0 - smoothstep(0.85, 1.0, edge_dist);
 
     let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
-    let bias = max(0.0012 * (1.0 - ndl), 0.0005);
+    let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
+    let bias = max(base_bias * (1.0 - ndl), base_bias * 0.35);
     let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     let s = sin(angle);
     let c = cos(angle);
@@ -601,37 +677,77 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
         }
     }
     let raw_vis = vis * 0.25;
-    return mix(1.0, raw_vis, horizon_fade);
+    return mix(1.0, raw_vis, horizon_fade * border_fade);
 }
 
 @fragment
-fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.normal);
+fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let n_geom = select(-normalize(in.normal), normalize(in.normal), front_facing);
+    let flag_bits = u32(max(in.flags, 0.0) + 0.5);
+    let receive_shadows = (flag_bits & 1u) != 0u;
+    let has_uv = (flag_bits & 2u) != 0u;
+    let mat_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+
+    var n = n_geom;
+    if (material.tex_flags.z > 0.5) {
+        let map_n = textureSample(normal_tex, mat_sampler, mat_uv).xyz * 2.0 - vec3<f32>(1.0);
+        n = perturb_normal(n_geom, in.world_pos, mat_uv, map_n);
+    }
+
+    var albedo = in.base_color * material.albedo_tint.rgb;
+    var albedo_alpha = material.albedo_tint.a * material.alpha_params.x;
+    if (material.tex_flags.x > 0.5) {
+        let albedo_sample = textureSample(albedo_tex, mat_sampler, mat_uv);
+        albedo = albedo * albedo_sample.rgb;
+        albedo_alpha = albedo_alpha * albedo_sample.a;
+    }
+
+    let alpha_mode = material.alpha_params.y;
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (albedo_alpha < material.alpha_params.z) {
+            discard;
+        }
+    }
+    let out_alpha = select(1.0, clamp(albedo_alpha, 0.0, 1.0), alpha_mode > 1.5);
+
+    var emissive_sample = vec3<f32>(1.0);
+    if (material.tex_flags.y > 0.5) {
+        emissive_sample = textureSample(emission_tex, mat_sampler, mat_uv).rgb;
+    }
+
+    var rough = clamp(in.roughness, 0.045, 1.0);
+    var metal = clamp(in.metallic, 0.0, 1.0);
+    var mat_ao = 1.0;
+    if (material.tex_flags.w > 0.5) {
+        let orm = textureSample(orm_tex, mat_sampler, mat_uv);
+        mat_ao = orm.r;
+        rough = clamp(rough * orm.g, 0.045, 1.0);
+        metal = clamp(metal * orm.b, 0.0, 1.0);
+    }
+
+    let mat_emit_strength = max(material.emission_color_strength.w, 0.0);
+    var emission = vec3<f32>(0.0);
+    if (mat_emit_strength > 0.0 || material.tex_flags.y > 0.5) {
+        let emit_base = select(
+            max(in.emissive, vec3<f32>(0.0)),
+            max(material.emission_color_strength.rgb, vec3<f32>(0.0)) * mat_emit_strength,
+            mat_emit_strength > 0.0
+        );
+        emission = emit_base * emissive_sample;
+    } else {
+        emission = max(in.emissive, vec3<f32>(0.0));
+    }
+
+    let shading_mode = scene.post_params_d.z;
+    if (shading_mode > 1.5) {
+        return vec4<f32>(max(albedo + emission, vec3<f32>(0.0)), out_alpha);
+    }
+
     let to_cam = scene.camera_pos.xyz - in.world_pos;
     let cam_dist = length(to_cam);
     let v = to_cam / max(cam_dist, 1e-4);
     let l = normalize(scene.sun_dir.xyz);
     let h = normalize(v + l);
-
-    var albedo = in.base_color * material.albedo_tint.rgb;
-    var emissive_sample = vec3<f32>(1.0);
-    if (material.tex_flags.x > 0.5 || material.tex_flags.y > 0.5) {
-        let mat_uv = compute_surface_uv(in.world_pos, n);
-        if (material.tex_flags.x > 0.5) {
-            albedo = albedo * textureSampleLevel(albedo_tex, mat_sampler, mat_uv, 0.0).rgb;
-        }
-        if (material.tex_flags.y > 0.5) {
-            emissive_sample = textureSampleLevel(emission_tex, mat_sampler, mat_uv, 0.0).rgb;
-        }
-    }
-    let emission = max(in.emissive, vec3<f32>(0.0)) + max(material.emission_color_strength.rgb, vec3<f32>(0.0)) * max(material.emission_color_strength.w, 0.0) * emissive_sample;
-    let rough = clamp(in.roughness, 0.045, 1.0);
-    let metal = clamp(in.metallic, 0.0, 1.0);
-
-    let shading_mode = scene.post_params_d.z;
-    if (shading_mode > 1.5) {
-        return vec4<f32>(max(albedo + emission, vec3<f32>(0.0)), 1.0);
-    }
 
     let a = rough * rough;
     let n_dot_v = max(dot(n, v), 1e-4);
@@ -651,14 +767,14 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metal);
     let diff_direct = kd * albedo / 3.14159265;
 
-    var shadow = 0.0;
-    if (n_dot_l > 0.0) {
-        shadow = sample_shadow(in.light_clip, n, l, in.clip_pos.xy);
+    var shadow = 1.0;
+    if (receive_shadows && n_dot_l > 0.0) {
+        shadow = sample_shadow(in.light_clip, n_geom, l, in.clip_pos.xy);
     }
     let sun_radiance = scene.sun_color.xyz * 4.2;
     var direct = (diff_direct + spec_direct) * sun_radiance * n_dot_l * shadow;
 
-    let light_count = min(scene.point_light_count.x, 4u);
+    let light_count = min(scene.point_light_count.x, 8u);
     for (var li: u32 = 0u; li < light_count; li = li + 1u) {
         let lpos = scene.point_lights_pos_range[li].xyz;
         let lrange = scene.point_lights_pos_range[li].w;
@@ -702,21 +818,24 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
-    let ibl = diff_ibl + spec_ibl;
+    let ibl = (diff_ibl + spec_ibl) * mat_ao;
     var color = (direct + ibl) * 0.95 + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
     }
     if (shading_mode > 0.5) {
-        let edge_x = abs(fract(in.world_pos.x * 2.0) - 0.5);
-        let edge_y = abs(fract(in.world_pos.y * 2.0) - 0.5);
-        let edge_z = abs(fract(in.world_pos.z * 2.0) - 0.5);
-        let wire = 1.0 - smoothstep(0.02, 0.05, min(edge_x, min(edge_y, edge_z)));
-        color = mix(color * 0.35, vec3<f32>(0.35, 0.78, 1.0), wire);
+        if (scene.point_light_count.y != 0u) {
+            color = mix(color * 0.35, vec3<f32>(0.35, 0.80, 1.0), 0.85);
+        } else {
+            let edge_n = length(fwidth(n_geom));
+            let edge_p = length(fwidth(in.world_pos)) / max(cam_dist * 0.06, 0.05);
+            let wire = clamp(smoothstep(0.18, 0.55, edge_n) + smoothstep(0.45, 1.2, edge_p), 0.0, 1.0);
+            color = mix(color * 0.22, vec3<f32>(0.35, 0.80, 1.0), wire);
+        }
     }
 
-    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
+    return vec4<f32>(max(color, vec3<f32>(0.0)), out_alpha);
 }
 "#;
 
@@ -725,6 +844,7 @@ struct OutlineUniform {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
     outline_color: vec4<f32>,
+    screen_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -735,12 +855,24 @@ fn vs_outline(
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
 ) -> @builtin(position) vec4<f32> {
-    let dist = length(outline.camera_pos.xyz - pos);
-    let outline_width = clamp(dist * 0.0085, 0.015, 0.14);
+    let clip_pos = outline.view_proj * vec4<f32>(pos, 1.0);
     let n_len = length(normal);
     let n = select(vec3<f32>(0.0, 1.0, 0.0), normal / n_len, n_len > 1e-5);
-    let extruded = pos + n * outline_width;
-    return outline.view_proj * vec4<f32>(extruded, 1.0);
+    let clip_n = (outline.view_proj * vec4<f32>(n, 0.0)).xy;
+    let clip_n_len = length(clip_n);
+    let screen_px = select(
+        vec2<f32>(1280.0, 720.0),
+        outline.screen_params.xy,
+        outline.screen_params.x > 1.0 && outline.screen_params.y > 1.0
+    );
+    let thickness_px = select(2.5, outline.screen_params.z, outline.screen_params.z > 0.1);
+    if (clip_n_len > 1e-5 && clip_pos.w > 1e-4) {
+        let ndc_offset = (clip_n / clip_n_len) * (thickness_px * 2.0 / screen_px) * clip_pos.w;
+        return vec4<f32>(clip_pos.xy + ndc_offset, clip_pos.z, clip_pos.w);
+    }
+    let dist = length(outline.camera_pos.xyz - pos);
+    let fallback_width = clamp(dist * 0.004, 0.006, 0.08);
+    return outline.view_proj * vec4<f32>(pos + n * fallback_width, 1.0);
 }
 
 @fragment
@@ -749,9 +881,85 @@ fn fs_outline() -> @location(0) vec4<f32> {
 }
 "#;
 
+pub const PARTICLE_WGSL: &str = r#"
+struct ParticleUniform {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> particle_u: ParticleUniform;
+
+struct ParticleVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) local_uv: vec2<f32>,
+    @location(2) color: vec4<f32>,
+};
+
+@vertex
+fn vs_particle(
+    @location(0) pos: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) local_uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+) -> ParticleVsOut {
+    var out: ParticleVsOut;
+    out.clip_pos = particle_u.view_proj * vec4<f32>(pos, 1.0);
+    out.uv = uv;
+    out.local_uv = local_uv;
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_particle(in: ParticleVsOut) -> @location(0) vec4<f32> {
+    let centered = in.local_uv * 2.0 - vec2<f32>(1.0);
+    let r = length(centered);
+    let soft = 1.0 - smoothstep(0.55, 1.0, r);
+    let a = clamp(in.color.a * soft, 0.0, 1.0);
+    if (a < 0.004) {
+        discard;
+    }
+    return vec4<f32>(max(in.color.rgb, vec3<f32>(0.0)), a);
+}
+"#;
+
+pub const DEBUG_LINE_WGSL: &str = r#"
+struct DebugLineUniform {
+    view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> debug_u: DebugLineUniform;
+
+struct DebugLineVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_debug_line(
+    @location(0) pos: vec3<f32>,
+    @location(1) color: vec4<f32>,
+) -> DebugLineVsOut {
+    var out: DebugLineVsOut;
+    out.clip_pos = debug_u.view_proj * vec4<f32>(pos, 1.0);
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_debug_line(in: DebugLineVsOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+"#;
+
 #[cfg(test)]
 mod tests {
-    use super::{OUTLINE_WGSL, PBR_TEXTURED_WGSL};
+    use super::{
+        DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL,
+        PBR_TEXTURED_WGSL, PBR_WGSL, SHADOW_WGSL,
+    };
     use crate::compile_wgsl;
 
     #[test]
@@ -760,16 +968,30 @@ mod tests {
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
         assert!(compiled.glsl_vs.contains("#version 300 es"));
         assert!(compiled.glsl_fs.contains("#version 300 es"));
-        assert!(!PBR_TEXTURED_WGSL.contains("material.tex_flags.z"));
-        assert!(PBR_TEXTURED_WGSL.contains("textureSampleLevel(albedo_tex"));
-        assert!(PBR_TEXTURED_WGSL.contains("textureSampleLevel(emission_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("material.tex_flags.z"));
+        assert!(PBR_TEXTURED_WGSL.contains("material.tex_flags.w"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSample(albedo_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSample(normal_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSample(orm_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("perturb_normal"));
     }
 
     #[test]
-    fn naga_compiles_outline_wgsl_to_spirv_and_gles300() {
-        let compiled = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline").unwrap();
-        assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
-        assert!(compiled.glsl_vs.contains("#version 300 es"));
-        assert!(compiled.glsl_fs.contains("#version 300 es"));
+    fn naga_compiles_all_renderer_shaders_to_spirv_and_gles300() {
+        let cases = [
+            (SHADOW_WGSL, "vs_shadow", "fs_shadow"),
+            (LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow"),
+            (GRID_WGSL, "vs_grid", "fs_grid"),
+            (PBR_WGSL, "vs_pbr", "fs_pbr"),
+            (OUTLINE_WGSL, "vs_outline", "fs_outline"),
+            (PARTICLE_WGSL, "vs_particle", "fs_particle"),
+            (DEBUG_LINE_WGSL, "vs_debug_line", "fs_debug_line"),
+        ];
+        for (src, vs, fs) in cases {
+            let compiled = compile_wgsl(src, vs, fs).unwrap();
+            assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
+            assert!(compiled.glsl_vs.contains("#version 300 es"));
+            assert!(compiled.glsl_fs.contains("#version 300 es"));
+        }
     }
 }

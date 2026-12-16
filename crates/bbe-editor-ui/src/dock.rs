@@ -1,13 +1,15 @@
 use crate::icons;
 use crate::theme::{DockMetrics, Palette};
 use egui::{
-    Align, Align2, Button, Color32, CornerRadius, FontId, Id, Key, LayerId, Layout, Order, Pos2,
-    Rect, RichText, Sense, Stroke, StrokeKind, pos2, vec2,
+    Align2, Button, Color32, CornerRadius, Event, FontId, Id, Key, LayerId, Order, Pos2, Rect,
+    RichText, ScrollArea, Sense, Stroke, StrokeKind, TouchPhase, UiBuilder, pos2,
+    scroll_area::ScrollBarVisibility, vec2,
 };
 use serde::{Deserialize, Serialize};
 
-const DRAG_START_DISTANCE: f32 = 6.0;
+pub const DRAG_START_DISTANCE: f32 = 10.0;
 const TAB_BAR_HEIGHT: f32 = 26.0;
+const CANCEL_DROP_RADIUS: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DockPanelId {
@@ -249,6 +251,44 @@ impl DockLayout {
 
     pub fn has_bottom(&self) -> bool {
         self.bottom.is_some() && self.bottom_expanded
+    }
+
+    pub fn left_panels(&self) -> Vec<DockPanelId> {
+        let mut out = Vec::new();
+        if let Some(g) = &self.left_top {
+            for &p in &g.tabs {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        if let Some(g) = &self.left_bottom {
+            for &p in &g.tabs {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    pub fn right_panels(&self) -> Vec<DockPanelId> {
+        let mut out = Vec::new();
+        if let Some(g) = &self.right_top {
+            for &p in &g.tabs {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        if let Some(g) = &self.right_bottom {
+            for &p in &g.tabs {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        out
     }
 
     pub fn remove_panel(&mut self, panel: DockPanelId) {
@@ -524,7 +564,10 @@ impl DockLayout {
                 .clamp(DockMetrics::BOTTOM_MIN_H.min(max_bottom), max_bottom);
             let vp = Rect::from_min_max(
                 pos2(center_left, workspace_rect.top()),
-                pos2(center_right, (workspace_rect.bottom() - bh - gap).max(workspace_rect.top())),
+                pos2(
+                    center_right,
+                    (workspace_rect.bottom() - bh - gap).max(workspace_rect.top()),
+                ),
             );
             let bt = Rect::from_min_max(
                 pos2(center_left, workspace_rect.bottom() - bh),
@@ -610,116 +653,145 @@ pub fn render_tab_bar(
     close_clicked: &mut Option<DockPanelId>,
 ) {
     let tabs = group.tabs.clone();
-    let bar_rect = ui.horizontal(|ui| {
-        ui.set_min_height(TAB_BAR_HEIGHT);
-        ui.spacing_mut().item_spacing.x = 3.0;
+    let full_rect = ui.max_rect();
+    let bar_h = TAB_BAR_HEIGHT;
+    let bar_rect = Rect::from_min_size(full_rect.min, vec2(full_rect.width().max(40.0), bar_h));
+    let close_w = 24.0_f32;
+    let tabs_rect = Rect::from_min_max(
+        bar_rect.min,
+        pos2((bar_rect.right() - close_w).max(bar_rect.left() + 16.0), bar_rect.bottom()),
+    );
+    let close_rect = Rect::from_min_max(
+        pos2(tabs_rect.right(), bar_rect.top()),
+        bar_rect.max,
+    );
 
-        for panel in tabs {
-            let active = group.active == panel;
-            let is_being_dragged = *dragging == Some(panel);
+    let compact = tabs.len() >= 3 || tabs_rect.width() < 165.0;
+    let font_size = if compact { 9.5 } else { 10.5 };
+    let pad_x = if compact { 10.0 } else { 16.0 };
 
-            let label_text = format!("{} {}", panel.icon(), panel.title());
-            let font_id = FontId::proportional(10.5);
-            let galley = ui.painter().layout_no_wrap(
-                label_text.clone(),
-                font_id.clone(),
-                if active {
-                    Palette::TEXT_PRIMARY
-                } else {
-                    Palette::TEXT_MUTED
-                },
-            );
-            let tab_w = galley.size().x + 16.0;
-            let (rect, resp) = ui.allocate_exact_size(vec2(tab_w, 22.0), Sense::click_and_drag());
+    ui.scope_builder(UiBuilder::new().max_rect(tabs_rect), |ui| {
+        ui.shrink_clip_rect(tabs_rect);
+        ScrollArea::horizontal()
+            .id_salt(("bbe_dock_tab_scroll", &tabs))
+            .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.set_min_height(bar_h - 2.0);
+                    ui.spacing_mut().item_spacing.x = 3.0;
 
-            let fill = if is_being_dragged {
-                Palette::BG_ELEVATED
-            } else if active {
-                Palette::BG_ACTIVE
-            } else if resp.hovered() {
-                Palette::BG_HOVER
-            } else {
-                Color32::TRANSPARENT
-            };
-            let stroke = if active || is_being_dragged {
-                Stroke::new(1.0_f32, Palette::BORDER_BRIGHT)
-            } else {
-                Stroke::NONE
-            };
+                    for &panel in &tabs {
+                        let active = group.active == panel;
+                        let is_being_dragged = *dragging == Some(panel);
 
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(5),
-                fill,
-                stroke,
-                StrokeKind::Inside,
-            );
+                        let label_text = format!("{} {}", panel.icon(), panel.title());
+                        let font_id = FontId::proportional(font_size);
+                        let galley = ui.painter().layout_no_wrap(
+                            label_text.clone(),
+                            font_id.clone(),
+                            if active {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::TEXT_MUTED
+                            },
+                        );
+                        let tab_w = galley.size().x + pad_x;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(vec2(tab_w, 22.0), Sense::click_and_drag());
 
-            if active {
-                let indicator = Rect::from_min_max(
-                    pos2(rect.left() + 6.0, rect.bottom() - 2.0),
-                    pos2(rect.right() - 6.0, rect.bottom()),
-                );
-                ui.painter()
-                    .rect_filled(indicator, CornerRadius::same(1), Palette::ACCENT);
-            }
+                        let fill = if is_being_dragged {
+                            Palette::BG_ELEVATED
+                        } else if active {
+                            Palette::BG_ACTIVE
+                        } else if resp.hovered() {
+                            Palette::BG_HOVER
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        let stroke = if active || is_being_dragged {
+                            Stroke::new(1.0_f32, Palette::BORDER_BRIGHT)
+                        } else {
+                            Stroke::NONE
+                        };
 
-            let text_color = if active || resp.hovered() {
-                Palette::TEXT_PRIMARY
-            } else {
-                Palette::TEXT_MUTED
-            };
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label_text,
-                font_id,
-                text_color,
-            );
+                        ui.painter().rect(
+                            rect,
+                            CornerRadius::same(5),
+                            fill,
+                            stroke,
+                            StrokeKind::Inside,
+                        );
 
-            if resp.clicked() {
-                group.active = panel;
-            }
+                        if active {
+                            let indicator = Rect::from_min_max(
+                                pos2(rect.left() + 6.0, rect.bottom() - 2.0),
+                                pos2(rect.right() - 6.0, rect.bottom()),
+                            );
+                            ui.painter()
+                                .rect_filled(indicator, CornerRadius::same(1), Palette::ACCENT);
+                        }
 
-            if resp.drag_started() {
-                *drag_origin = ui.ctx().input(|i| i.pointer.interact_pos());
-            }
+                        let text_color = if active || resp.hovered() {
+                            Palette::TEXT_PRIMARY
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            label_text,
+                            font_id,
+                            text_color,
+                        );
 
-            if resp.dragged() {
-                if let Some(pointer_pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
-                    let origin = *drag_origin.get_or_insert(pointer_pos);
-                    if pointer_pos.distance(origin) > DRAG_START_DISTANCE {
-                        *dragging = Some(panel);
-                        group.active = panel;
+                        if resp.clicked() {
+                            group.active = panel;
+                        }
+
+                        if resp.drag_started() {
+                            *drag_origin = ui.ctx().input(|i| i.pointer.interact_pos());
+                        }
+
+                        if resp.dragged() {
+                            if let Some(pointer_pos) = ui.ctx().input(|i| i.pointer.interact_pos()) {
+                                let origin = *drag_origin.get_or_insert(pointer_pos);
+                                if pointer_pos.distance(origin) > DRAG_START_DISTANCE {
+                                    *dragging = Some(panel);
+                                    group.active = panel;
+                                }
+                            }
+                        }
                     }
-                }
-            }
-        }
+                });
+            });
+    });
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let close_btn = ui.add(
-                Button::new(
-                    RichText::new(icons::X)
-                        .size(10.5)
-                        .color(Palette::TEXT_MUTED),
+    ui.scope_builder(UiBuilder::new().max_rect(close_rect), |ui| {
+        ui.shrink_clip_rect(close_rect);
+        ui.centered_and_justified(|ui| {
+            let close_btn = ui
+                .add(
+                    Button::new(
+                        RichText::new(icons::X)
+                            .size(10.5)
+                            .color(Palette::TEXT_MUTED),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(vec2(20.0, 20.0)),
                 )
-                .fill(Color32::TRANSPARENT)
-                .stroke(Stroke::NONE)
-                .corner_radius(CornerRadius::same(4))
-                .min_size(vec2(20.0, 20.0)),
-            );
+                .on_hover_text("Close Panel");
             if close_btn.clicked() {
                 *close_clicked = Some(group.active);
             }
         });
     });
 
-    let sep_y = bar_rect.response.rect.bottom() + 1.0;
+    let sep_y = bar_rect.bottom() + 1.0;
     ui.painter().line_segment(
-        [
-            pos2(bar_rect.response.rect.left(), sep_y),
-            pos2(bar_rect.response.rect.right(), sep_y),
-        ],
+        [pos2(bar_rect.left(), sep_y), pos2(bar_rect.right(), sep_y)],
         Stroke::new(1.0_f32, Palette::ROW_SEP),
     );
 }
@@ -729,7 +801,26 @@ pub fn render_drop_overlay(ctx: &egui::Context, workspace_rect: Rect, layout: &m
     let rect_factor = 1.0 - (-18.0_f32 * dt).exp();
 
     if let Some(panel) = layout.dragging_panel {
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        let (esc_pressed, touch_cancelled, any_released, any_down, pointer) = ctx.input(|i| {
+            let cancelled = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    Event::Touch {
+                        phase: TouchPhase::Cancel,
+                        ..
+                    }
+                )
+            });
+            (
+                i.key_pressed(Key::Escape),
+                cancelled,
+                i.pointer.any_released(),
+                i.pointer.any_down(),
+                i.pointer.hover_pos().or(i.pointer.interact_pos()),
+            )
+        });
+
+        if esc_pressed || touch_cancelled {
             layout.dragging_panel = None;
             layout.drag_origin = None;
             layout.hovered_zone = None;
@@ -737,15 +828,25 @@ pub fn render_drop_overlay(ctx: &egui::Context, workspace_rect: Rect, layout: &m
             return;
         }
 
-        let pointer = ctx.input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let in_cancel_zone = pointer.is_none_or(|pos| {
+            !workspace_rect.contains(pos)
+                || layout
+                    .drag_origin
+                    .is_some_and(|origin| pos.distance(origin) <= CANCEL_DROP_RADIUS)
+        });
+
         if let Some(pos) = pointer {
-            let zone = hit_test_zone(workspace_rect, pos);
-            layout.hovered_zone = Some(zone);
-            let target_rect = layout.zone_preview_rect(workspace_rect, zone);
-            layout.drop_preview_rect = Some(match layout.drop_preview_rect {
-                Some(current) => lerp_rect(current, target_rect, rect_factor.max(0.2)),
-                None => target_rect,
-            });
+            if in_cancel_zone {
+                layout.hovered_zone = None;
+            } else {
+                let zone = hit_test_zone(workspace_rect, pos);
+                layout.hovered_zone = Some(zone);
+                let target_rect = layout.zone_preview_rect(workspace_rect, zone);
+                layout.drop_preview_rect = Some(match layout.drop_preview_rect {
+                    Some(current) => lerp_rect(current, target_rect, rect_factor.max(0.2)),
+                    None => target_rect,
+                });
+            }
         }
 
         let painter = ctx.layer_painter(LayerId::new(
@@ -759,11 +860,17 @@ pub fn render_drop_overlay(ctx: &egui::Context, workspace_rect: Rect, layout: &m
         }
 
         if let Some(pos) = pointer {
-            let ghost_text = format!("{} {}", panel.icon(), panel.title());
+            let ghost_text = if in_cancel_zone {
+                format!("{} {} (Cancel)", panel.icon(), panel.title())
+            } else {
+                format!("{} {}", panel.icon(), panel.title())
+            };
             let font_id = FontId::proportional(11.0);
-            let galley = painter.layout_no_wrap(ghost_text.clone(), font_id.clone(), Palette::TEXT_PRIMARY);
+            let galley =
+                painter.layout_no_wrap(ghost_text.clone(), font_id.clone(), Palette::TEXT_PRIMARY);
             let ghost_size = galley.size() + vec2(18.0, 10.0);
-            let ghost_rect = Rect::from_min_size(pos + vec2(12.0, -ghost_size.y * 0.5), ghost_size);
+            let ghost_rect =
+                Rect::from_min_size(pos + vec2(12.0, -ghost_size.y * 0.5), ghost_size);
             painter.rect(
                 ghost_rect,
                 CornerRadius::same(6),
@@ -776,15 +883,22 @@ pub fn render_drop_overlay(ctx: &egui::Context, workspace_rect: Rect, layout: &m
                 Align2::CENTER_CENTER,
                 ghost_text,
                 font_id,
-                Palette::TEXT_PRIMARY,
+                if in_cancel_zone {
+                    Palette::TEXT_MUTED
+                } else {
+                    Palette::TEXT_PRIMARY
+                },
             );
         }
 
-        let released = ctx.input(|i| i.pointer.any_released() || !i.pointer.any_down());
-        if released {
+        if any_released {
             if let Some(target_zone) = layout.hovered_zone {
                 layout.move_panel(panel, target_zone);
             }
+            layout.dragging_panel = None;
+            layout.drag_origin = None;
+            layout.hovered_zone = None;
+        } else if !any_down {
             layout.dragging_panel = None;
             layout.drag_origin = None;
             layout.hovered_zone = None;
@@ -1025,5 +1139,10 @@ mod tests {
         assert_eq!(decoded.right_top, layout.right_top);
         assert!(decoded.dragging_panel.is_none());
         assert_eq!(decoded.drop_preview_alpha, 0.0);
+    }
+
+    #[test]
+    fn drag_start_distance_is_mobile_friendly() {
+        assert!((DRAG_START_DISTANCE - 10.0).abs() < 0.01);
     }
 }

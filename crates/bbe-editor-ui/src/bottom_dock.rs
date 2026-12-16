@@ -25,6 +25,71 @@ const SCRIPT_SNIPPETS: &[(&str, &str)] = &[
     ),
 ];
 
+pub fn render_center_script_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
+    let syntax_ok = studio.syntax_diagnostics.is_empty();
+    let active_script_label = studio.active_script_label();
+
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, Palette::BG_DEEP);
+        Frame::new()
+            .fill(Palette::BG_PANEL)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_min_size(vec2(
+                    (rect.width() - 20.0).max(40.0),
+                    (rect.height() - 20.0).max(40.0),
+                ));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(format!("{}  {active_script_label}", icons::FILE_CODE_2))
+                            .size(11.5)
+                            .strong()
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(icons::X)
+                                        .size(11.0)
+                                        .color(Palette::TEXT_MUTED),
+                                )
+                                .fill(Palette::BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(5))
+                                .min_size(vec2(22.0, 22.0)),
+                            )
+                            .on_hover_text("Return to 3D Viewport")
+                            .clicked()
+                        {
+                            studio.script_mode_active = false;
+                            if studio.top_ribbon_tab == 3 {
+                                studio.top_ribbon_tab = 0;
+                            }
+                        }
+                        let (status_txt, status_col) = if syntax_ok {
+                            ("Syntax OK".to_string(), Palette::SUCCESS)
+                        } else {
+                            (
+                                format!("{} Error(s)", studio.syntax_diagnostics.len()),
+                                Palette::DANGER,
+                            )
+                        };
+                        ui.label(RichText::new(status_txt).size(10.0).color(status_col));
+                    });
+                });
+                ui.add_space(5.0);
+                render_script_tab(studio, ui, true);
+            });
+    });
+}
+
 pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
     let syntax_ok = studio.syntax_diagnostics.is_empty();
     let active_script_label = studio.active_script_label();
@@ -44,9 +109,9 @@ pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     for (tab, icon, label) in [
-                        (BottomTab::Script, icons::FILE_CODE_2, active_script_label.as_str()),
                         (BottomTab::Output, icons::TERMINAL, "Output"),
-                        (BottomTab::Assets, icons::PACKAGE, "Assets"),
+                        (BottomTab::Assets, icons::PACKAGE, "Scenes & Assets"),
+                        (BottomTab::Script, icons::FILE_CODE_2, active_script_label.as_str()),
                     ] {
                         let active = studio.bottom_tab == tab;
                         if ui
@@ -89,7 +154,7 @@ pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect
                             .on_hover_text("Close Dock")
                             .clicked()
                         {
-                            studio.bottom_expanded = false;
+                            studio.set_bottom_expanded(false);
                             ui.ctx().request_repaint();
                         }
                         let (status_txt, status_col) = if syntax_ok {
@@ -108,7 +173,7 @@ pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect
                 match studio.bottom_tab {
                     BottomTab::Output => render_output_tab(studio, ui),
                     BottomTab::Assets => render_assets_tab(studio, ui),
-                    BottomTab::Script => render_script_tab(studio, ui),
+                    BottomTab::Script => render_script_tab(studio, ui, false),
                 }
             });
     });
@@ -323,9 +388,13 @@ fn render_output_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
 
 fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
     let mut switch_scene_to: Option<String> = None;
+    let mut rename_scene_target: Option<String> = None;
+    let mut duplicate_scene_target: Option<String> = None;
+    let mut delete_scene_target: Option<String> = None;
     let mut open_new_scene = false;
     let mut spawn_prefab: Option<String> = None;
     let mut delete_prefab: Option<String> = None;
+    let can_delete_scene = studio.cached_scenes.len() > 1;
 
     ScrollArea::vertical()
         .id_salt("bbe_assets_scroll")
@@ -363,38 +432,93 @@ fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                 ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
                 for scene_name in &studio.cached_scenes {
                     let is_active = scene_name == &studio.active_scene_name;
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(format!("{} {scene_name}", icons::LAYERS))
-                                    .size(10.0)
-                                    .color(if is_active {
-                                        Palette::TEXT_PRIMARY
-                                    } else {
-                                        Palette::TEXT_SECONDARY
-                                    }),
-                            )
-                            .fill(if is_active {
-                                Palette::BG_ACTIVE
+                    let display_name = if is_active && studio.dirty {
+                        format!("{} {scene_name}*", icons::LAYERS)
+                    } else {
+                        format!("{} {scene_name}", icons::LAYERS)
+                    };
+                    Frame::new()
+                        .fill(if is_active {
+                            Palette::BG_ACTIVE
+                        } else {
+                            Palette::BG_SURFACE
+                        })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if is_active {
+                                Palette::BORDER_BRIGHT
                             } else {
-                                Palette::BG_SURFACE
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if is_active {
-                                    Palette::BORDER_BRIGHT
-                                } else {
-                                    Palette::BORDER
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(vec2(0.0, 21.0)),
-                        )
-                        .clicked()
-                        && !is_active
-                    {
-                        switch_scene_to = Some(scene_name.clone());
-                    }
+                                Palette::BORDER
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(5, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(display_name).size(10.0).color(
+                                                if is_active {
+                                                    Palette::TEXT_PRIMARY
+                                                } else {
+                                                    Palette::TEXT_SECONDARY
+                                                },
+                                            ),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                    && !is_active
+                                {
+                                    switch_scene_to = Some(scene_name.clone());
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(icons::PEN_TOOL)
+                                                .size(9.5)
+                                                .color(Palette::TEXT_MUTED),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Rename Scene")
+                                    .clicked()
+                                {
+                                    rename_scene_target = Some(scene_name.clone());
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(icons::COPY)
+                                                .size(9.5)
+                                                .color(Palette::TEXT_MUTED),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Duplicate Scene")
+                                    .clicked()
+                                {
+                                    duplicate_scene_target = Some(scene_name.clone());
+                                }
+                                if can_delete_scene
+                                    && ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(icons::TRASH_2)
+                                                    .size(9.5)
+                                                    .color(Palette::DANGER),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Delete Scene")
+                                        .clicked()
+                                {
+                                    delete_scene_target = Some(scene_name.clone());
+                                }
+                            });
+                        });
                 }
             });
 
@@ -415,11 +539,15 @@ fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                     );
                     if ui
                         .add(
-                            Button::new(RichText::new(*name).size(10.0).color(Palette::TEXT_PRIMARY))
-                                .fill(Palette::BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, swatch))
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(vec2(0.0, 21.0)),
+                            Button::new(
+                                RichText::new(*name)
+                                    .size(10.0)
+                                    .color(Palette::TEXT_PRIMARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, swatch))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(0.0, 21.0)),
                         )
                         .clicked()
                     {
@@ -436,9 +564,11 @@ fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                                     node.material.roughness = *roughness;
                                     studio.dirty = true;
                                 }
+                                studio.bump_scene_revision();
                                 studio.log_info(format!("Applied material '{name}'"));
                             } else {
-                                studio.log_info("Select a 3D mesh node to apply a material preset.");
+                                studio
+                                    .log_info("Select a 3D mesh node to apply a material preset.");
                             }
                         }
                     }
@@ -494,17 +624,33 @@ fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
     if let Some(target_scene) = switch_scene_to {
         studio.switch_scene(&target_scene);
     }
+    if let Some(scene_to_rename) = rename_scene_target {
+        studio.rename_scene_modal = Some(scene_to_rename.clone());
+        studio.rename_scene_buf = scene_to_rename;
+    }
+    if let Some(scene_to_dup) = duplicate_scene_target {
+        studio.duplicate_scene(&scene_to_dup);
+    }
+    if let Some(scene_to_del) = delete_scene_target {
+        studio.delete_scene(&scene_to_del);
+    }
     if let Some(pf) = spawn_prefab {
         if let Some(proj) = studio.active_project.clone() {
-            match studio.storage.load_prefab(&proj, &pf) {
-                Ok(node) => {
+            match studio.storage.load_prefab_subtree(&proj, &pf) {
+                Ok(subtree) => {
                     studio.push_undo();
-                    let new_id = studio.scene.insert_prefab(node, studio.selected_node_id);
-                    studio.selected_node_id = Some(new_id);
-                    studio.expand_ancestors(new_id);
-                    studio.sync_ui_overlay_default();
-                    studio.dirty = true;
-                    studio.log_info(format!("Spawned prefab '{pf}'"));
+                    if let Some(new_id) = studio.scene.insert_prefab_subtree(
+                        subtree,
+                        studio.selected_node_id,
+                        Some(format!("prefabs/{pf}.json")),
+                    ) {
+                        studio.selected_node_id = Some(new_id);
+                        studio.expand_ancestors(new_id);
+                        studio.sync_ui_overlay_default();
+                        studio.dirty = true;
+                        studio.bump_scene_revision();
+                        studio.log_info(format!("Spawned prefab '{pf}'"));
+                    }
                 }
                 Err(e) => studio.log_error(format!("Prefab load failed: {e}")),
             }
@@ -519,7 +665,7 @@ fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
     }
 }
 
-fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
+fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view: bool) {
     let mut script_tabs: Vec<(ScriptTab, String)> = vec![(ScriptTab::Main, "main.bb".to_string())];
     let mut seen_ids = std::collections::HashSet::new();
 
@@ -530,7 +676,10 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                 .and_then(|pid| studio.scene.node_by_id(pid))
                 .map(|p| format!(" ({})", p.name))
                 .unwrap_or_default();
-            script_tabs.push((ScriptTab::Node(node.id), format!("{}.bb{parent_ctx}", node.name)));
+            script_tabs.push((
+                ScriptTab::Node(node.id),
+                format!("{}.bb{parent_ctx}", node.name),
+            ));
             seen_ids.insert(node.id);
         }
     }
@@ -563,7 +712,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                     Button::new(
                         RichText::new(label)
                             .monospace()
-                            .size(9.5)
+                            .size(if is_center_view { 10.5 } else { 9.5 })
                             .color(if active {
                                 Palette::TEXT_PRIMARY
                             } else {
@@ -584,7 +733,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                         },
                     ))
                     .corner_radius(CornerRadius::same(4))
-                    .min_size(vec2(0.0, 18.0)),
+                    .min_size(vec2(0.0, if is_center_view { 22.0 } else { 18.0 })),
                 )
                 .clicked()
             {
@@ -598,13 +747,13 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                 .add(
                     Button::new(
                         RichText::new(format!("{} {label}", icons::PLUS))
-                            .size(9.5)
+                            .size(if is_center_view { 10.0 } else { 9.5 })
                             .color(Palette::TEXT_SECONDARY),
                     )
                     .fill(Palette::BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                     .corner_radius(CornerRadius::same(4))
-                    .min_size(vec2(0.0, 18.0)),
+                    .min_size(vec2(0.0, if is_center_view { 22.0 } else { 18.0 })),
                 )
                 .clicked()
             {
@@ -620,21 +769,32 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
         }
     });
 
-    ui.add_space(3.0);
+    ui.add_space(4.0);
 
     let line_count = studio.active_script_str().lines().count().max(1);
     let mut line_nums = String::new();
     for i in 1..=line_count {
-        line_nums.push_str(&format!("{i:>2}\n"));
+        line_nums.push_str(&format!("{i:>3}\n"));
     }
 
     let mut script_changed = false;
     let mut gained_focus = false;
+    let mut has_focus = false;
     let diag_reserve = if studio.syntax_diagnostics.is_empty() {
         0.0
+    } else if is_center_view {
+        42.0
     } else {
         26.0
     };
+    let font_size = if is_center_view { 11.5 } else { 10.0 };
+    let min_rows = if is_center_view { 16 } else { 4 };
+    let scroll_id = if is_center_view {
+        "bbe_center_script_editor_scroll"
+    } else {
+        "bbe_script_editor_scroll"
+    };
+
     Frame::new()
         .fill(Palette::BG_INPUT)
         .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -642,7 +802,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
         .inner_margin(Margin::same(6))
         .show(ui, |ui| {
             ScrollArea::vertical()
-                .id_salt("bbe_script_editor_scroll")
+                .id_salt(scroll_id)
                 .auto_shrink([false, false])
                 .max_height((ui.available_height() - diag_reserve).max(46.0))
                 .show(ui, |ui| {
@@ -650,7 +810,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(&line_nums)
-                                    .font(FontId::monospace(10.0))
+                                    .font(FontId::monospace(font_size))
                                     .color(Palette::TEXT_MUTED),
                             )
                             .selectable(false),
@@ -660,16 +820,20 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                             TextEdit::multiline(buf)
                                 .frame(false)
                                 .code_editor()
-                                .font(FontId::monospace(10.0))
-                                .desired_rows(4)
+                                .font(FontId::monospace(font_size))
+                                .desired_rows(min_rows)
                                 .desired_width(f32::INFINITY),
                         );
                         gained_focus = resp.gained_focus();
                         script_changed = resp.changed();
+                        has_focus = resp.has_focus();
                     });
                 });
         });
 
+    if has_focus {
+        studio.script_editor_focused = true;
+    }
     if gained_focus {
         studio.push_undo();
     }
@@ -679,8 +843,9 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
     studio.refresh_syntax_check();
 
     if !studio.syntax_diagnostics.is_empty() {
-        ui.add_space(2.0);
-        for diag in studio.syntax_diagnostics.iter().take(2) {
+        ui.add_space(3.0);
+        let max_diags = if is_center_view { 4 } else { 2 };
+        for diag in studio.syntax_diagnostics.iter().take(max_diags) {
             ui.label(
                 RichText::new(diag)
                     .font(FontId::monospace(9.5))

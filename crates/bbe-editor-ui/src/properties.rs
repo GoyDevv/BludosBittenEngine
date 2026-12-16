@@ -46,6 +46,45 @@ impl EditTrack {
         }
     }
 
+    fn text_edit(&mut self, ui: &egui::Ui, resp: egui::Response) -> bool {
+        let state_id = resp.id.with("bbe_text_undo_armed");
+        let armed = ui.ctx().data_mut(|d| *d.get_temp_mut_or(state_id, false));
+        if !resp.has_focus() && !resp.changed() {
+            if armed {
+                ui.ctx().data_mut(|d| d.insert_temp(state_id, false));
+            }
+            return false;
+        }
+        if resp.changed() {
+            self.changed = true;
+            if !armed {
+                self.record_undo = true;
+                ui.ctx().data_mut(|d| d.insert_temp(state_id, true));
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn inline_color(&mut self, ui: &egui::Ui, resp: egui::Response) -> bool {
+        let state_id = resp.id.with("bbe_color_undo_armed");
+        let armed = ui.ctx().data_mut(|d| *d.get_temp_mut_or(state_id, false));
+        if resp.changed() {
+            self.changed = true;
+            if !armed {
+                self.record_undo = true;
+                ui.ctx().data_mut(|d| d.insert_temp(state_id, true));
+            }
+            true
+        } else {
+            if armed && !ui.input(|i| i.pointer.any_down()) {
+                ui.ctx().data_mut(|d| d.insert_temp(state_id, false));
+            }
+            false
+        }
+    }
+
     fn mark_discrete(&mut self) {
         self.changed = true;
         self.record_undo = true;
@@ -182,6 +221,17 @@ pub fn render_properties_card_with_assets(
     ui: &mut egui::Ui,
     rect: Rect,
     available_textures: &[String],
+) {
+    render_properties_card_with_all_assets(studio, ui, rect, available_textures, &[], &[]);
+}
+
+pub fn render_properties_card_with_all_assets(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    available_textures: &[String],
+    available_meshes: &[String],
+    available_audio: &[String],
 ) {
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ui.shrink_clip_rect(rect);
@@ -337,6 +387,7 @@ pub fn render_properties_card_with_assets(
                 let mut quick_add_ui: Option<NodeKind> = None;
                 let mut pending_color_picker: Option<(String, ColorTarget, [f32; 3])> = None;
                 let mut pending_reparent: Option<u32> = None;
+                let mut activate_camera_id: Option<u32> = None;
                 let parent_candidates: Vec<(u32, String)> = if kind != NodeKind::Environment {
                     studio
                         .scene
@@ -631,7 +682,7 @@ pub fn render_properties_card_with_assets(
                                             }
                                             if matches_filter(&filter, "Text") {
                                                 kv_row(ui, split_x, "Text", |ui| {
-                                                    t.discrete(ui.add(
+                                                    let resp = ui.add(
                                                         egui::TextEdit::singleline(
                                                             &mut node.ui.text,
                                                         )
@@ -639,7 +690,8 @@ pub fn render_properties_card_with_assets(
                                                             ui.available_width().max(48.0),
                                                         )
                                                         .font(FontId::proportional(10.0)),
-                                                    ));
+                                                    );
+                                                    t.text_edit(ui, resp);
                                                 });
                                             }
                                             if k == NodeKind::UiProgressBar
@@ -660,7 +712,7 @@ pub fn render_properties_card_with_assets(
                                                 && matches_filter(&filter, "Action")
                                             {
                                                 kv_row(ui, split_x, "Action ID", |ui| {
-                                                    t.discrete(ui.add(
+                                                    let resp = ui.add(
                                                         egui::TextEdit::singleline(
                                                             &mut node.ui.action_id,
                                                         )
@@ -668,7 +720,8 @@ pub fn render_properties_card_with_assets(
                                                             ui.available_width().max(48.0),
                                                         )
                                                         .font(FontId::proportional(10.0)),
-                                                    ));
+                                                    );
+                                                    t.text_edit(ui, resp);
                                                 });
                                             }
                                             t
@@ -1013,18 +1066,6 @@ pub fn render_properties_card_with_assets(
                                                         "",
                                                     ));
                                                 }
-                                                if matches_filter(&filter, "Emissive") {
-                                                    t.merge(kv_drag_row(
-                                                        ui,
-                                                        split_x,
-                                                        "Emissive",
-                                                        &mut node.material.emissive,
-                                                        0.0..=10.0,
-                                                        0.05,
-                                                        2,
-                                                        "",
-                                                    ));
-                                                }
                                                 if matches_filter(&filter, "Emission Color")
                                                     || matches_filter(&filter, "Emissive")
                                                 {
@@ -1038,13 +1079,18 @@ pub fn render_properties_card_with_assets(
                                                 if matches_filter(&filter, "Emission Strength")
                                                     || matches_filter(&filter, "Emissive")
                                                 {
-                                                    t.merge(fx_slider(
+                                                    let estr_track = fx_slider(
                                                         ui,
                                                         split_x,
                                                         "Emission Strength",
                                                         &mut node.material.emission_strength,
                                                         0.0..=10.0,
-                                                    ));
+                                                    );
+                                                    if estr_track.changed {
+                                                        node.material.emissive =
+                                                            node.material.emission_strength;
+                                                    }
+                                                    t.merge(estr_track);
                                                 }
                                                 if matches_filter(&filter, "Albedo Map")
                                                     || matches_filter(&filter, "Texture")
@@ -1125,13 +1171,21 @@ pub fn render_properties_card_with_assets(
                                                 ));
                                             }
                                             if matches_filter(&filter, "Scale") {
-                                                t.merge(kv_vec3_row(
+                                                let sc = kv_vec3_row(
                                                     ui,
                                                     split_x,
                                                     "Scale",
                                                     &mut node.transform.scale,
                                                     0.05,
-                                                ));
+                                                );
+                                                if sc.changed {
+                                                    for c in &mut node.transform.scale {
+                                                        if !c.is_finite() || *c < 0.01 {
+                                                            *c = 0.01;
+                                                        }
+                                                    }
+                                                }
+                                                t.merge(sc);
                                             }
                                             t
                                         },
@@ -1158,6 +1212,7 @@ pub fn render_properties_card_with_assets(
                                                         .width(ui.available_width().max(48.0))
                                                         .show_ui(ui, |ui| {
                                                             for prim in [
+                                                                NodeKind::Mesh3D,
                                                                 NodeKind::Cube,
                                                                 NodeKind::Sphere,
                                                                 NodeKind::Cylinder,
@@ -1186,6 +1241,20 @@ pub fn render_properties_card_with_assets(
                                                             }
                                                         });
                                                     });
+                                                }
+                                                if matches_filter(&filter, "Mesh")
+                                                    || matches_filter(&filter, "Model")
+                                                    || matches_filter(&filter, "Asset")
+                                                    || matches_filter(&filter, "File")
+                                                {
+                                                    t.merge(kv_texture_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Mesh Asset",
+                                                        ("mesh_asset_slot", sel_id),
+                                                        &mut node.mesh.mesh_path,
+                                                        available_meshes,
+                                                    ));
                                                 }
                                                 if let Some(full_path) = node.mesh.mesh_path.clone() {
                                                     if matches_filter(&filter, "Mesh")
@@ -1483,13 +1552,21 @@ pub fn render_properties_card_with_assets(
                                                     ColliderShapeKind::Box
                                                     | ColliderShapeKind::Plane => {
                                                         if matches_filter(&filter, "Size") {
-                                                            t.merge(kv_vec3_row(
+                                                            let sz = kv_vec3_row(
                                                                 ui,
                                                                 split_x,
                                                                 "Size",
                                                                 &mut node.collider.size,
                                                                 0.05,
-                                                            ));
+                                                            );
+                                                            if sz.changed {
+                                                                for c in &mut node.collider.size {
+                                                                    if !c.is_finite() || *c < 0.01 {
+                                                                        *c = 0.01;
+                                                                    }
+                                                                }
+                                                            }
+                                                            t.merge(sz);
                                                         }
                                                     }
                                                     ColliderShapeKind::Sphere => {
@@ -1572,6 +1649,22 @@ pub fn render_properties_card_with_assets(
                                                         ));
                                                     });
                                                 }
+                                                if matches_filter(&filter, "Collision Mask")
+                                                    || matches_filter(&filter, "Mask")
+                                                {
+                                                    kv_row(ui, split_x, "Collision Mask", |ui| {
+                                                        t.drag(ui.add_sized(
+                                                            vec2(
+                                                                ui.available_width().max(44.0),
+                                                                19.0,
+                                                            ),
+                                                            DragValue::new(
+                                                                &mut node.collider.collision_mask,
+                                                            )
+                                                            .range(0..=u32::MAX),
+                                                        ));
+                                                    });
+                                                }
                                                 t
                                             },
                                         ));
@@ -1626,7 +1719,7 @@ pub fn render_properties_card_with_assets(
                                                         "",
                                                     ));
                                                 }
-                                                if kind != NodeKind::SunLight
+                                                if !kind.is_directional_light()
                                                     && matches_filter(&filter, "Range")
                                                 {
                                                     t.merge(kv_drag_row(
@@ -1648,20 +1741,52 @@ pub fn render_properties_card_with_assets(
                                                         split_x,
                                                         "Spot Angle",
                                                         &mut node.light.spot_angle_deg,
-                                                        5.0..=120.0,
+                                                        5.0..=85.0,
                                                         0.5,
                                                         1,
                                                         "°",
                                                     ));
                                                 }
-                                                if matches_filter(&filter, "Shadows") {
-                                                    if kv_checkbox_row(
-                                                        ui,
-                                                        split_x,
-                                                        "Shadows",
-                                                        &mut node.light.cast_shadows,
-                                                    ) {
-                                                        t.mark_discrete();
+                                                if kind.is_directional_light() {
+                                                    if matches_filter(&filter, "Cast Shadows")
+                                                        || matches_filter(&filter, "Shadows")
+                                                    {
+                                                        if kv_checkbox_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Cast Shadows",
+                                                            &mut node.light.cast_shadows,
+                                                        ) {
+                                                            t.mark_discrete();
+                                                        }
+                                                    }
+                                                    if matches_filter(&filter, "Shadow Bias")
+                                                        || matches_filter(&filter, "Shadows")
+                                                    {
+                                                        t.merge(kv_drag_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Shadow Bias",
+                                                            &mut node.light.shadow_bias,
+                                                            0.0001..=0.02,
+                                                            0.0001,
+                                                            4,
+                                                            "",
+                                                        ));
+                                                    }
+                                                    if matches_filter(&filter, "Shadow Distance")
+                                                        || matches_filter(&filter, "Shadows")
+                                                    {
+                                                        t.merge(kv_drag_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Shadow Distance",
+                                                            &mut node.light.shadow_distance,
+                                                            4.0..=200.0,
+                                                            1.0,
+                                                            1,
+                                                            "m",
+                                                        ));
                                                     }
                                                 }
                                                 t
@@ -1684,6 +1809,9 @@ pub fn render_properties_card_with_assets(
                                                         "Active",
                                                         &mut node.camera.is_active,
                                                     ) {
+                                                        if node.camera.is_active {
+                                                            activate_camera_id = Some(sel_id);
+                                                        }
                                                         t.mark_discrete();
                                                     }
                                                 }
@@ -1700,7 +1828,7 @@ pub fn render_properties_card_with_assets(
                                                     ));
                                                 }
                                                 if matches_filter(&filter, "Near") {
-                                                    t.merge(kv_drag_row(
+                                                    let nr = kv_drag_row(
                                                         ui,
                                                         split_x,
                                                         "Near Clip",
@@ -1709,19 +1837,36 @@ pub fn render_properties_card_with_assets(
                                                         0.01,
                                                         2,
                                                         "",
-                                                    ));
+                                                    );
+                                                    if nr.changed
+                                                        && node.camera.near_clip
+                                                            >= node.camera.far_clip - 0.1
+                                                    {
+                                                        node.camera.far_clip =
+                                                            (node.camera.near_clip + 0.1)
+                                                                .min(5000.0);
+                                                    }
+                                                    t.merge(nr);
                                                 }
                                                 if matches_filter(&filter, "Far") {
-                                                    t.merge(kv_drag_row(
+                                                    let fr = kv_drag_row(
                                                         ui,
                                                         split_x,
                                                         "Far Clip",
                                                         &mut node.camera.far_clip,
-                                                        10.0..=5000.0,
+                                                        0.5..=5000.0,
                                                         5.0,
-                                                        0,
+                                                        1,
                                                         "",
-                                                    ));
+                                                    );
+                                                    if fr.changed
+                                                        && node.camera.far_clip
+                                                            <= node.camera.near_clip + 0.1
+                                                    {
+                                                        node.camera.far_clip =
+                                                            node.camera.near_clip + 0.1;
+                                                    }
+                                                    t.merge(fr);
                                                 }
                                                 t
                                             },
@@ -1737,13 +1882,21 @@ pub fn render_properties_card_with_assets(
                                             |ui| {
                                                 let mut t = EditTrack::default();
                                                 if matches_filter(&filter, "Extents") {
-                                                    t.merge(kv_vec3_row(
+                                                    let ex = kv_vec3_row(
                                                         ui,
                                                         split_x,
                                                         "Extents",
                                                         &mut node.trigger.half_extents,
                                                         0.05,
-                                                    ));
+                                                    );
+                                                    if ex.changed {
+                                                        for c in &mut node.trigger.half_extents {
+                                                            if !c.is_finite() || *c < 0.05 {
+                                                                *c = 0.05;
+                                                            }
+                                                        }
+                                                    }
+                                                    t.merge(ex);
                                                 }
                                                 if matches_filter(&filter, "Enabled") {
                                                     if kv_checkbox_row(
@@ -1778,9 +1931,31 @@ pub fn render_properties_card_with_assets(
                                             true,
                                             |ui| {
                                                 let mut t = EditTrack::default();
-                                                if matches_filter(&filter, "Clip") {
+                                                if matches_filter(&filter, "Clip")
+                                                    || matches_filter(&filter, "Audio")
+                                                {
+                                                    if !available_audio.is_empty() {
+                                                        let mut clip_opt = if node.audio.clip_name.is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(node.audio.clip_name.clone())
+                                                        };
+                                                        let slot_track = kv_texture_slot_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Audio File",
+                                                            ("audio_clip_slot", sel_id),
+                                                            &mut clip_opt,
+                                                            available_audio,
+                                                        );
+                                                        if slot_track.changed {
+                                                            node.audio.clip_name =
+                                                                clip_opt.unwrap_or_default();
+                                                        }
+                                                        t.merge(slot_track);
+                                                    }
                                                     kv_row(ui, split_x, "Clip", |ui| {
-                                                        t.discrete(ui.add(
+                                                        let resp = ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut node.audio.clip_name,
                                                             )
@@ -1788,7 +1963,8 @@ pub fn render_properties_card_with_assets(
                                                                 ui.available_width().max(48.0),
                                                             )
                                                             .font(FontId::proportional(10.0)),
-                                                        ));
+                                                        );
+                                                        t.text_edit(ui, resp);
                                                     });
                                                 }
                                                 if matches_filter(&filter, "Volume") {
@@ -1802,6 +1978,30 @@ pub fn render_properties_card_with_assets(
                                                         2,
                                                         "",
                                                     ));
+                                                }
+                                                if matches_filter(&filter, "Pitch") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Pitch",
+                                                        &mut node.audio.pitch,
+                                                        0.25..=4.0,
+                                                        0.02,
+                                                        2,
+                                                        "x",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Play on Start")
+                                                    || matches_filter(&filter, "Auto")
+                                                {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Play on Start",
+                                                        &mut node.audio.play_on_start,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
                                                 }
                                                 if matches_filter(&filter, "Looping") {
                                                     if kv_checkbox_row(
@@ -1822,6 +2022,20 @@ pub fn render_properties_card_with_assets(
                                                     ) {
                                                         t.mark_discrete();
                                                     }
+                                                }
+                                                if matches_filter(&filter, "Max Distance")
+                                                    || matches_filter(&filter, "Distance")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Max Distance",
+                                                        &mut node.audio.max_distance,
+                                                        1.0..=250.0,
+                                                        0.5,
+                                                        1,
+                                                        "m",
+                                                    ));
                                                 }
                                                 t
                                             },
@@ -1882,6 +2096,63 @@ pub fn render_properties_card_with_assets(
                                                         0.05,
                                                         2,
                                                         "s",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Speed") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Speed",
+                                                        &mut node.particles.speed,
+                                                        0.0..=100.0,
+                                                        0.1,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Size") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Size",
+                                                        &mut node.particles.size,
+                                                        0.01..=20.0,
+                                                        0.02,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Spread") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Spread",
+                                                        &mut node.particles.spread_deg,
+                                                        0.0..=180.0,
+                                                        1.0,
+                                                        1,
+                                                        "°",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Gravity") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Gravity",
+                                                        &mut node.particles.gravity,
+                                                        -50.0..=50.0,
+                                                        0.2,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Burst") {
+                                                    t.merge(kv_drag_u32_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Burst Count",
+                                                        &mut node.particles.burst_count,
+                                                        1..=500,
                                                     ));
                                                 }
                                                 t.merge(section_bar(
@@ -2024,6 +2295,13 @@ pub fn render_properties_card_with_assets(
                     studio.dirty = true;
                     studio.bump_scene_revision();
                 }
+                if let Some(active_cam) = activate_camera_id {
+                    for n in &mut studio.scene.nodes {
+                        if n.kind == NodeKind::Camera && n.id != active_cam {
+                            n.camera.is_active = false;
+                        }
+                    }
+                }
                 if let Some(new_parent_id) = pending_reparent {
                     studio.push_undo();
                     if studio.scene.reparent_node(sel_id, new_parent_id) {
@@ -2075,12 +2353,18 @@ fn render_identity_section(
         let mut t = EditTrack::default();
         if matches_filter(filter, "Name") {
             kv_row(ui, split_x, "Name", |ui| {
-                t.discrete(ui.add(
+                let resp = ui.add(
                     egui::TextEdit::singleline(&mut node.name)
                         .desired_width(ui.available_width().max(48.0))
                         .font(FontId::proportional(10.0)),
-                ));
+                );
+                t.text_edit(ui, resp);
             });
+        }
+        if node.kind != NodeKind::Environment && matches_filter(filter, "Locked") {
+            if kv_checkbox_row(ui, split_x, "Locked", &mut node.locked) {
+                t.mark_discrete();
+            }
         }
         if matches_filter(filter, "Type") {
             kv_row(ui, split_x, "Type", |ui| {
@@ -2312,6 +2596,7 @@ fn render_environment_properties(
                         1 => "ACES",
                         2 => "Reinhard",
                         3 => "Linear",
+                        4 => "Khronos PBR Neutral",
                         _ => "AgX",
                     };
                     ComboBox::from_id_salt("pp_tonemap")
@@ -2322,6 +2607,11 @@ fn render_environment_properties(
                             t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 1, "ACES"));
                             t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 2, "Reinhard"));
                             t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 3, "Linear"));
+                            t.discrete(ui.selectable_value(
+                                &mut pp.tonemap_mode,
+                                4,
+                                "Khronos PBR Neutral",
+                            ));
                         });
                 });
             }
@@ -2692,6 +2982,21 @@ fn kv_checkbox_row(ui: &mut egui::Ui, split_x: f32, key: &str, value: &mut bool)
     inspector_checkbox_row(ui, split_x, key, value)
 }
 
+fn kv_checkbox_row_mixed(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    key: &str,
+    value: &mut bool,
+    is_mixed: bool,
+) -> bool {
+    let label = if is_mixed {
+        format!("{key} —")
+    } else {
+        key.to_string()
+    };
+    inspector_checkbox_row(ui, split_x, &label, value)
+}
+
 fn kv_color_row(ui: &mut egui::Ui, split_x: f32, key: &str, rgb: [f32; 3]) -> bool {
     let mut clicked = false;
     let col = rgb_to_color32(rgb);
@@ -3037,6 +3342,8 @@ fn render_multi_select_properties(
 
     if clear_requested {
         studio.scene.clear_multi_select();
+        studio.explorer_state.multi_selected_ids.clear();
+        studio.explorer_state.multi_select_mode = false;
         if studio
             .selected_node_id
             .is_none_or(|id| studio.scene.node_by_id(id).is_none())
@@ -3094,24 +3401,74 @@ fn render_multi_select_properties(
             ui.spacing_mut().item_spacing.y = 2.0;
             let split_x = compute_inspector_split_x(ui);
 
+            let light_ids: Vec<u32> = selected_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    studio
+                        .scene
+                        .node_by_id(*id)
+                        .is_some_and(|n| n.kind.is_light())
+                })
+                .collect();
+
             track.merge(section_bar(
                 ui,
                 "prop_sec_multi_vis",
-                "Visibility",
+                "Visibility & State",
                 true,
                 |ui| {
                     let mut t = EditTrack::default();
                     if matches_filter(&filter, "Visible") {
-                        let mut vis = selected_ids
+                        let all_vis = selected_ids
                             .iter()
                             .all(|id| studio.scene.node_by_id(*id).is_some_and(|n| n.visible));
-                        if kv_checkbox_row(ui, split_x, "Visible", &mut vis) {
+                        let any_vis = selected_ids
+                            .iter()
+                            .any(|id| studio.scene.node_by_id(*id).is_some_and(|n| n.visible));
+                        let mut vis = all_vis;
+                        if kv_checkbox_row_mixed(ui, split_x, "Visible", &mut vis, any_vis && !all_vis) {
                             for id in selected_ids {
                                 if let Some(node) = studio.scene.node_by_id_mut(*id) {
                                     node.visible = vis;
                                 }
                             }
                             t.mark_discrete();
+                        }
+                    }
+                    if matches_filter(&filter, "Locked") {
+                        let lockable: Vec<u32> = selected_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.kind != NodeKind::Environment)
+                            })
+                            .collect();
+                        if !lockable.is_empty() {
+                            let all_locked = lockable
+                                .iter()
+                                .all(|id| studio.scene.node_by_id(*id).is_some_and(|n| n.locked));
+                            let any_locked = lockable
+                                .iter()
+                                .any(|id| studio.scene.node_by_id(*id).is_some_and(|n| n.locked));
+                            let mut locked = all_locked;
+                            if kv_checkbox_row_mixed(
+                                ui,
+                                split_x,
+                                "Locked",
+                                &mut locked,
+                                any_locked && !all_locked,
+                            ) {
+                                for id in &lockable {
+                                    if let Some(node) = studio.scene.node_by_id_mut(*id) {
+                                        node.locked = locked;
+                                    }
+                                }
+                                t.mark_discrete();
+                            }
                         }
                     }
                     t
@@ -3222,8 +3579,17 @@ fn render_multi_select_properties(
                             .unwrap_or_default();
 
                         if matches_filter(&filter, "Color") || matches_filter(&filter, "Albedo") {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (0..3).any(|c| {
+                                        (n.material.base_color[c] - first_mat.base_color[c]).abs()
+                                            > 1e-4
+                                    })
+                                })
+                            });
+                            let label = if mixed { "Color —" } else { "Color" };
                             let mut col = first_mat.base_color;
-                            let res = kv_inline_color_row(ui, split_x, "Color", &mut col);
+                            let res = kv_inline_color_row(ui, split_x, label, &mut col);
                             if res.changed {
                                 for id in &mesh_ids {
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
@@ -3234,11 +3600,17 @@ fn render_multi_select_properties(
                             t.merge(res);
                         }
                         if matches_filter(&filter, "Metallic") {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (n.material.metallic - first_mat.metallic).abs() > 1e-4
+                                })
+                            });
+                            let label = if mixed { "Metallic —" } else { "Metallic" };
                             let mut val = first_mat.metallic;
                             let res = kv_drag_row(
                                 ui,
                                 split_x,
-                                "Metallic",
+                                label,
                                 &mut val,
                                 0.0..=1.0,
                                 0.01,
@@ -3255,11 +3627,17 @@ fn render_multi_select_properties(
                             t.merge(res);
                         }
                         if matches_filter(&filter, "Roughness") {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (n.material.roughness - first_mat.roughness).abs() > 1e-4
+                                })
+                            });
+                            let label = if mixed { "Roughness —" } else { "Roughness" };
                             let mut val = first_mat.roughness;
                             let res = kv_drag_row(
                                 ui,
                                 split_x,
-                                "Roughness",
+                                label,
                                 &mut val,
                                 0.04..=1.0,
                                 0.01,
@@ -3278,9 +3656,23 @@ fn render_multi_select_properties(
                         if matches_filter(&filter, "Emission Color")
                             || matches_filter(&filter, "Emissive")
                         {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (0..3).any(|c| {
+                                        (n.material.emission_color[c]
+                                            - first_mat.emission_color[c])
+                                            .abs()
+                                            > 1e-4
+                                    })
+                                })
+                            });
+                            let label = if mixed {
+                                "Emission Color —"
+                            } else {
+                                "Emission Color"
+                            };
                             let mut ecol = first_mat.emission_color;
-                            let res =
-                                kv_inline_color_row(ui, split_x, "Emission Color", &mut ecol);
+                            let res = kv_inline_color_row(ui, split_x, label, &mut ecol);
                             if res.changed {
                                 for id in &mesh_ids {
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
@@ -3293,18 +3685,25 @@ fn render_multi_select_properties(
                         if matches_filter(&filter, "Emission Strength")
                             || matches_filter(&filter, "Emissive")
                         {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (n.material.emission_strength - first_mat.emission_strength)
+                                        .abs()
+                                        > 1e-4
+                                })
+                            });
+                            let label = if mixed {
+                                "Emission Strength —"
+                            } else {
+                                "Emission Strength"
+                            };
                             let mut estr = first_mat.emission_strength;
-                            let res = fx_slider(
-                                ui,
-                                split_x,
-                                "Emission Strength",
-                                &mut estr,
-                                0.0..=10.0,
-                            );
+                            let res = fx_slider(ui, split_x, label, &mut estr, 0.0..=10.0);
                             if res.changed {
                                 for id in &mesh_ids {
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
                                         n.material.emission_strength = estr;
+                                        n.material.emissive = estr;
                                     }
                                 }
                             }
@@ -3313,11 +3712,17 @@ fn render_multi_select_properties(
                         if matches_filter(&filter, "Albedo Map")
                             || matches_filter(&filter, "Texture")
                         {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    n.material.albedo_texture != first_mat.albedo_texture
+                                })
+                            });
+                            let label = if mixed { "Albedo Map —" } else { "Albedo Map" };
                             let mut slot = first_mat.albedo_texture.clone();
                             let res = kv_texture_slot_row(
                                 ui,
                                 split_x,
-                                "Albedo Map",
+                                label,
                                 "multi_tex_albedo",
                                 &mut slot,
                                 available_textures,
@@ -3334,11 +3739,21 @@ fn render_multi_select_properties(
                         if matches_filter(&filter, "Emission Map")
                             || matches_filter(&filter, "Texture")
                         {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    n.material.emission_texture != first_mat.emission_texture
+                                })
+                            });
+                            let label = if mixed {
+                                "Emission Map —"
+                            } else {
+                                "Emission Map"
+                            };
                             let mut slot = first_mat.emission_texture.clone();
                             let res = kv_texture_slot_row(
                                 ui,
                                 split_x,
-                                "Emission Map",
+                                label,
                                 "multi_tex_emission",
                                 &mut slot,
                                 available_textures,
@@ -3355,11 +3770,17 @@ fn render_multi_select_properties(
                         if matches_filter(&filter, "Normal Map")
                             || matches_filter(&filter, "Texture")
                         {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    n.material.normal_texture != first_mat.normal_texture
+                                })
+                            });
+                            let label = if mixed { "Normal Map —" } else { "Normal Map" };
                             let mut slot = first_mat.normal_texture.clone();
                             let res = kv_texture_slot_row(
                                 ui,
                                 split_x,
-                                "Normal Map",
+                                label,
                                 "multi_tex_normal",
                                 &mut slot,
                                 available_textures,
@@ -3375,11 +3796,17 @@ fn render_multi_select_properties(
                         }
                         if matches_filter(&filter, "ORM Map") || matches_filter(&filter, "Texture")
                         {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    n.material.orm_texture != first_mat.orm_texture
+                                })
+                            });
+                            let label = if mixed { "ORM Map —" } else { "ORM Map" };
                             let mut slot = first_mat.orm_texture.clone();
                             let res = kv_texture_slot_row(
                                 ui,
                                 split_x,
-                                "ORM Map",
+                                label,
                                 "multi_tex_orm",
                                 &mut slot,
                                 available_textures,
@@ -3404,15 +3831,33 @@ fn render_multi_select_properties(
                     true,
                     |ui| {
                         let mut t = EditTrack::default();
+                        let first_phys = studio
+                            .scene
+                            .node_by_id(mesh_ids[0])
+                            .map(|n| (n.physics.clone(), n.collider.friction))
+                            .unwrap_or_default();
                         if matches_filter(&filter, "RigidBody") || matches_filter(&filter, "Physics")
                         {
-                            let mut rb_enabled = mesh_ids.iter().all(|id| {
+                            let all_rb = mesh_ids.iter().all(|id| {
                                 studio
                                     .scene
                                     .node_by_id(*id)
                                     .is_some_and(|n| n.physics.enabled)
                             });
-                            if kv_checkbox_row(ui, split_x, "RigidBody", &mut rb_enabled) {
+                            let any_rb = mesh_ids.iter().any(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.physics.enabled)
+                            });
+                            let mut rb_enabled = all_rb;
+                            if kv_checkbox_row_mixed(
+                                ui,
+                                split_x,
+                                "RigidBody",
+                                &mut rb_enabled,
+                                any_rb && !all_rb,
+                            ) {
                                 for id in &mesh_ids {
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
                                         n.physics.enabled = rb_enabled;
@@ -3423,13 +3868,26 @@ fn render_multi_select_properties(
                         }
                         if matches_filter(&filter, "Static") || matches_filter(&filter, "Anchored")
                         {
-                            let mut is_static = mesh_ids.iter().all(|id| {
+                            let all_st = mesh_ids.iter().all(|id| {
                                 studio
                                     .scene
                                     .node_by_id(*id)
                                     .is_some_and(|n| n.physics.is_static)
                             });
-                            if kv_checkbox_row(ui, split_x, "Static", &mut is_static) {
+                            let any_st = mesh_ids.iter().any(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.physics.is_static)
+                            });
+                            let mut is_static = all_st;
+                            if kv_checkbox_row_mixed(
+                                ui,
+                                split_x,
+                                "Anchored",
+                                &mut is_static,
+                                any_st && !all_st,
+                            ) {
                                 for id in &mesh_ids {
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
                                         n.physics.is_static = is_static;
@@ -3445,20 +3903,207 @@ fn render_multi_select_properties(
                                 t.mark_discrete();
                             }
                         }
+                        if matches_filter(&filter, "Mass") {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| (n.physics.mass - first_phys.0.mass).abs() > 1e-4)
+                            });
+                            let label = if mixed { "Mass —" } else { "Mass" };
+                            let mut val = first_phys.0.mass;
+                            let res = kv_drag_row(ui, split_x, label, &mut val, 0.05..=500.0, 0.1, 2, "");
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.physics.mass = val;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Gravity Scale") {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (n.physics.gravity_scale - first_phys.0.gravity_scale).abs() > 1e-4
+                                })
+                            });
+                            let label = if mixed { "Gravity —" } else { "Gravity Scale" };
+                            let mut val = first_phys.0.gravity_scale;
+                            let res = kv_drag_row(ui, split_x, label, &mut val, -5.0..=5.0, 0.05, 2, "");
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.physics.gravity_scale = val;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Restitution") {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (n.physics.restitution - first_phys.0.restitution).abs() > 1e-4
+                                })
+                            });
+                            let label = if mixed { "Restitution —" } else { "Restitution" };
+                            let mut val = first_phys.0.restitution;
+                            let res = kv_drag_row(ui, split_x, label, &mut val, 0.0..=1.0, 0.01, 2, "");
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.physics.restitution = val;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Friction") {
+                            let mixed = mesh_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (n.collider.friction - first_phys.1).abs() > 1e-4
+                                })
+                            });
+                            let label = if mixed { "Friction —" } else { "Friction" };
+                            let mut val = first_phys.1;
+                            let res = kv_drag_row(ui, split_x, label, &mut val, 0.0..=2.0, 0.02, 2, "");
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.collider.friction = val;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
                         if matches_filter(&filter, "Collider") {
-                            let mut col_enabled = mesh_ids.iter().all(|id| {
+                            let all_col = mesh_ids.iter().all(|id| {
                                 studio
                                     .scene
                                     .node_by_id(*id)
                                     .is_some_and(|n| n.collider.enabled)
                             });
-                            if kv_checkbox_row(ui, split_x, "Collider", &mut col_enabled) {
+                            let any_col = mesh_ids.iter().any(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.collider.enabled)
+                            });
+                            let mut col_enabled = all_col;
+                            if kv_checkbox_row_mixed(
+                                ui,
+                                split_x,
+                                "Collider",
+                                &mut col_enabled,
+                                any_col && !all_col,
+                            ) {
                                 for id in &mesh_ids {
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
                                         n.collider.enabled = col_enabled;
                                     }
                                 }
                                 t.mark_discrete();
+                            }
+                        }
+                        t
+                    },
+                ));
+            }
+
+            if !light_ids.is_empty() {
+                track.merge(section_bar(
+                    ui,
+                    "prop_sec_multi_light",
+                    "Light",
+                    true,
+                    |ui| {
+                        let mut t = EditTrack::default();
+                        let first_light = studio
+                            .scene
+                            .node_by_id(light_ids[0])
+                            .map(|n| n.light.clone())
+                            .unwrap_or_default();
+                        if matches_filter(&filter, "Enabled") {
+                            let all_en = light_ids.iter().all(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.light.enabled)
+                            });
+                            let any_en = light_ids.iter().any(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.light.enabled)
+                            });
+                            let mut en = all_en;
+                            if kv_checkbox_row_mixed(
+                                ui,
+                                split_x,
+                                "Enabled",
+                                &mut en,
+                                any_en && !all_en,
+                            ) {
+                                for id in &light_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.light.enabled = en;
+                                    }
+                                }
+                                t.mark_discrete();
+                            }
+                        }
+                        if matches_filter(&filter, "Intensity") {
+                            let mixed = light_ids.iter().any(|id| {
+                                studio.scene.node_by_id(*id).is_some_and(|n| {
+                                    (n.light.intensity - first_light.intensity).abs() > 1e-4
+                                })
+                            });
+                            let label = if mixed { "Intensity —" } else { "Intensity" };
+                            let mut val = first_light.intensity;
+                            let res = kv_drag_row(ui, split_x, label, &mut val, 0.0..=32.0, 0.05, 2, "");
+                            if res.changed {
+                                for id in &light_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.light.intensity = val;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Range") {
+                            let ranged: Vec<u32> = light_ids
+                                .iter()
+                                .copied()
+                                .filter(|id| {
+                                    studio
+                                        .scene
+                                        .node_by_id(*id)
+                                        .is_some_and(|n| !n.kind.is_directional_light())
+                                })
+                                .collect();
+                            if !ranged.is_empty() {
+                                let base_r = studio
+                                    .scene
+                                    .node_by_id(ranged[0])
+                                    .map(|n| n.light.range)
+                                    .unwrap_or(12.0);
+                                let mixed = ranged.iter().any(|id| {
+                                    studio
+                                        .scene
+                                        .node_by_id(*id)
+                                        .is_some_and(|n| (n.light.range - base_r).abs() > 1e-4)
+                                });
+                                let label = if mixed { "Range —" } else { "Range" };
+                                let mut val = base_r;
+                                let res = kv_drag_row(ui, split_x, label, &mut val, 0.5..=200.0, 0.2, 1, "");
+                                if res.changed {
+                                    for id in &ranged {
+                                        if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                            n.light.range = val;
+                                        }
+                                    }
+                                }
+                                t.merge(res);
                             }
                         }
                         t
@@ -3494,7 +4139,7 @@ fn kv_inline_color_row(
     kv_row(ui, split_x, key, |ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
         let resp = ui.color_edit_button_rgb(rgb);
-        track.discrete(resp);
+        track.inline_color(ui, resp);
         let col = rgb_to_color32(*rgb);
         ui.add(
             Label::new(

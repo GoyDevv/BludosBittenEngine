@@ -15,6 +15,13 @@ pub struct ExportConfig {
     pub target_abis: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraPakAsset {
+    pub path: String,
+    pub kind: AssetKind,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportReport {
     pub total_bytes: usize,
@@ -36,6 +43,8 @@ pub enum ExportError {
     ArchiveVerification(BbpakError),
     MissingVerifiedAsset(&'static str),
     ChecksumVerificationFailed(&'static str),
+    MissingVerifiedExtraAsset(String),
+    ChecksumVerificationFailedExtra(String),
     AlignmentCheckFailed,
 }
 
@@ -60,6 +69,12 @@ impl fmt::Display for ExportError {
             Self::ChecksumVerificationFailed(name) => {
                 write!(f, "verified .bbpak archive checksum mismatch for '{name}'")
             }
+            Self::MissingVerifiedExtraAsset(name) => {
+                write!(f, "verified .bbpak archive is missing extra asset '{name}'")
+            }
+            Self::ChecksumVerificationFailedExtra(name) => {
+                write!(f, "verified .bbpak archive checksum mismatch for extra asset '{name}'")
+            }
             Self::AlignmentCheckFailed => {
                 write!(f, "verified .bbpak archive failed 16 KB page alignment check")
             }
@@ -69,16 +84,78 @@ impl fmt::Display for ExportError {
 
 impl std::error::Error for ExportError {}
 
+pub fn infer_asset_kind(path: &str) -> AssetKind {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".glb")
+        || lower.ends_with(".gltf")
+        || lower.ends_with(".obj")
+        || lower.ends_with(".fbx")
+        || lower.ends_with(".mesh")
+    {
+        AssetKind::Mesh
+    } else if lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".ktx2")
+        || lower.ends_with(".dds")
+        || lower.ends_with(".hdr")
+    {
+        AssetKind::Texture
+    } else if lower.ends_with(".wav")
+        || lower.ends_with(".ogg")
+        || lower.ends_with(".mp3")
+        || lower.ends_with(".flac")
+    {
+        AssetKind::Audio
+    } else if lower.ends_with(".spv")
+        || lower.ends_with(".wgsl")
+        || lower.ends_with(".glsl")
+        || lower.ends_with(".vert")
+        || lower.ends_with(".frag")
+    {
+        AssetKind::Shader
+    } else {
+        AssetKind::Script
+    }
+}
+
 pub fn export_project_bbpak(
     config: &ExportConfig,
     scene_json: &str,
     script_source: &str,
 ) -> Result<(Vec<u8>, ExportReport), ExportError> {
+    export_project_bbpak_with_assets(config, scene_json, script_source, &[])
+}
+
+pub fn export_project_bbpak_with_assets(
+    config: &ExportConfig,
+    scene_json: &str,
+    script_source: &str,
+    extra_assets: &[ExtraPakAsset],
+) -> Result<(Vec<u8>, ExportReport), ExportError> {
     validate_config(config)?;
     compile_source(script_source)
         .map_err(|diags| ExportError::InvalidScript(format_diagnostics(script_source, &diags)))?;
 
-    let manifest_json = build_manifest_json(config);
+    for asset in extra_assets {
+        if asset.kind == AssetKind::Script && asset.path.to_ascii_lowercase().ends_with(".bb") {
+            let src = std::str::from_utf8(&asset.bytes).map_err(|_| {
+                ExportError::InvalidScript(format!("script '{}' is not valid UTF-8", asset.path))
+            })?;
+            if !src.trim().is_empty() {
+                compile_source(src).map_err(|diags| {
+                    ExportError::InvalidScript(format!(
+                        "{}: {}",
+                        asset.path,
+                        format_diagnostics(src, &diags)
+                    ))
+                })?;
+            }
+        }
+    }
+
+    let manifest_json = build_manifest_json(config, extra_assets);
     let manifest_bytes = manifest_json.as_bytes();
     let scene_bytes = scene_json.as_bytes();
     let script_bytes = script_source.as_bytes();
@@ -97,6 +174,15 @@ pub fn export_project_bbpak(
     writer
         .add_asset(SCRIPT_ASSET_PATH, AssetKind::Script, script_bytes.to_vec())
         .map_err(ExportError::ArchiveBuild)?;
+
+    let mut expected_extras = Vec::with_capacity(extra_assets.len());
+    for asset in extra_assets {
+        let hash = fnv1a_64(&asset.bytes);
+        writer
+            .add_asset(asset.path.clone(), asset.kind, asset.bytes.clone())
+            .map_err(ExportError::ArchiveBuild)?;
+        expected_extras.push((asset.path.as_str(), asset.kind, hash, asset.bytes.as_slice()));
+    }
 
     let bytes = writer.finish();
     let archive = BbpakArchive::from_bytes(&bytes).map_err(ExportError::ArchiveVerification)?;
@@ -128,6 +214,18 @@ pub fn export_project_bbpak(
     }
     if script_entry.checksum != expected_script_hash || script_entry.data != script_bytes {
         return Err(ExportError::ChecksumVerificationFailed(SCRIPT_ASSET_PATH));
+    }
+
+    for (path, expected_kind, expected_hash, expected_bytes) in expected_extras {
+        let entry = archive
+            .get_asset(path)
+            .ok_or_else(|| ExportError::MissingVerifiedExtraAsset(path.to_owned()))?;
+        if entry.kind != expected_kind
+            || entry.checksum != expected_hash
+            || entry.data != expected_bytes
+        {
+            return Err(ExportError::ChecksumVerificationFailedExtra(path.to_owned()));
+        }
     }
 
     let report = ExportReport {
@@ -179,7 +277,7 @@ fn is_valid_package_id(package_id: &str) -> bool {
     segment_count >= 2
 }
 
-fn build_manifest_json(config: &ExportConfig) -> String {
+fn build_manifest_json(config: &ExportConfig, extra_assets: &[ExtraPakAsset]) -> String {
     let abis = config
         .target_abis
         .iter()
@@ -187,8 +285,14 @@ fn build_manifest_json(config: &ExportConfig) -> String {
         .collect::<Vec<_>>()
         .join(",");
 
+    let extra_paths = extra_assets
+        .iter()
+        .map(|a| format!("\"{}\"", escape_json_string(&a.path)))
+        .collect::<Vec<_>>()
+        .join(",");
+
     format!(
-        "{{\"app_name\":\"{}\",\"package_id\":\"{}\",\"version_name\":\"{}\",\"target_abis\":[{}],\"entry_scene\":\"{}\",\"entry_script\":\"{}\",\"page_size_bytes\":{}}}",
+        "{{\"app_name\":\"{}\",\"package_id\":\"{}\",\"version_name\":\"{}\",\"target_abis\":[{}],\"entry_scene\":\"{}\",\"entry_script\":\"{}\",\"page_size_bytes\":{},\"extra_assets\":[{}]}}",
         escape_json_string(&config.app_name),
         escape_json_string(&config.package_id),
         escape_json_string(&config.version_name),
@@ -196,6 +300,7 @@ fn build_manifest_json(config: &ExportConfig) -> String {
         SCENE_ASSET_PATH,
         SCRIPT_ASSET_PATH,
         BBPAK_PAGE_SIZE,
+        extra_paths,
     )
 }
 
@@ -279,6 +384,67 @@ mod tests {
             export_project_bbpak(&config, scene_json, script).unwrap();
         assert_eq!(bytes, bytes_second);
         assert_eq!(report, report_second);
+    }
+
+    #[test]
+    fn full_asset_bbpak_packs_and_verifies_meshes_textures_audio_scenes_and_node_scripts() {
+        let config = sample_config();
+        let extras = vec![
+            ExtraPakAsset {
+                path: "assets/deck.glb".to_owned(),
+                kind: infer_asset_kind("assets/deck.glb"),
+                bytes: vec![0x67, 0x6C, 0x54, 0x46, 2, 0, 0, 0],
+            },
+            ExtraPakAsset {
+                path: "assets/wood_albedo.png".to_owned(),
+                kind: infer_asset_kind("assets/wood_albedo.png"),
+                bytes: vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+            },
+            ExtraPakAsset {
+                path: "audio/ambient.wav".to_owned(),
+                kind: infer_asset_kind("audio/ambient.wav"),
+                bytes: b"RIFF\x24\x00\x00\x00WAVE".to_vec(),
+            },
+            ExtraPakAsset {
+                path: "scenes/level2.bbscene".to_owned(),
+                kind: AssetKind::Script,
+                bytes: b"{\"name\":\"Level2\",\"nodes\":[]}".to_vec(),
+            },
+            ExtraPakAsset {
+                path: "scripts/node_5.bb".to_owned(),
+                kind: AssetKind::Script,
+                bytes: b"on repeat(dt) {\n    rotate(0, 0.0, 45.0 * dt, 0.0)\n}\n".to_vec(),
+            },
+        ];
+
+        let (bytes, report) =
+            export_project_bbpak_with_assets(&config, sample_scene_json(), sample_script(), &extras)
+                .unwrap();
+        assert!(report.page_aligned_16kb);
+        assert_eq!(report.asset_count, 8);
+        assert_eq!(bytes.len() % BBPAK_PAGE_SIZE, 0);
+
+        let archive = BbpakArchive::from_bytes(&bytes).unwrap();
+        assert_eq!(archive.len(), 8);
+        let mesh = archive.get_asset("assets/deck.glb").unwrap();
+        assert_eq!(mesh.kind, AssetKind::Mesh);
+        assert_eq!(mesh.data, extras[0].bytes.as_slice());
+
+        let tex = archive.get_asset("assets/wood_albedo.png").unwrap();
+        assert_eq!(tex.kind, AssetKind::Texture);
+        assert_eq!(tex.data, extras[1].bytes.as_slice());
+
+        let audio = archive.get_asset("audio/ambient.wav").unwrap();
+        assert_eq!(audio.kind, AssetKind::Audio);
+        assert_eq!(audio.data, extras[2].bytes.as_slice());
+
+        let level2 = archive.get_asset("scenes/level2.bbscene").unwrap();
+        assert_eq!(level2.kind, AssetKind::Script);
+        assert_eq!(level2.data, extras[3].bytes.as_slice());
+
+        let node_script = archive.get_asset("scripts/node_5.bb").unwrap();
+        assert_eq!(node_script.kind, AssetKind::Script);
+        assert_eq!(node_script.data, extras[4].bytes.as_slice());
     }
 
     #[test]

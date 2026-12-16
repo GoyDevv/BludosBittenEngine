@@ -1,7 +1,7 @@
-use crate::bottom_dock::render_bottom_dock_card;
+use crate::bottom_dock::{render_bottom_dock_card, render_center_script_editor};
 use crate::color_picker::{
     ActiveColorPicker, ColorPickerOutcome, ColorTarget, ColorWheelPickerState,
-    render_color_wheel_modal,
+    render_color_wheel_modal_with_preview,
 };
 use crate::dock::{self, DockLayout, DockPanelId, DockZone, DockZoneRects};
 use crate::explorer::{
@@ -11,11 +11,11 @@ use crate::file_browser::{self, FileBrowserAction, FileBrowserState};
 use crate::icons;
 use crate::modal::show_draggable_modal;
 use crate::model::{
-    GizmoMode, NodeKind, PlaytestWindowMode, ProjectSettings, SceneDocument, StorageManager,
-    UndoStack, WorkspaceMode,
+    ColliderShapeKind, GizmoMode, NodeKind, PlaytestWindowMode, PrefabSubtree, ProjectSettings,
+    SceneDocument, StorageManager, UndoStack, WorkspaceMode,
 };
 use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_windowed_playtest};
-use crate::properties::render_properties_card_with_assets;
+use crate::properties::render_properties_card_with_all_assets;
 use crate::settings::{self, SettingsCategory, StudioSettings};
 use crate::theme::{DockMetrics, Palette, apply_input_visuals, apply_studio_theme};
 use crate::viewport::{
@@ -24,7 +24,7 @@ use crate::viewport::{
 use bbe_bb::{LineIndex, compile_source};
 use bbe_engine::PlaytestState;
 use bbe_renderer::mesh::{LiveLight, LiveSceneObject};
-use bbe_renderer::vulkan_live::{LiveSceneParams, PlaytestCameraOverride};
+use bbe_renderer::vulkan_live::{CustomPostFxPassSpec, DebugWireframeCollider, LiveSceneParams, PlaytestCameraOverride};
 use egui::{
     Align, Align2, Area, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame,
     Id, Key, Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
@@ -40,8 +40,11 @@ pub enum StudioAction {
     ZoomCamera(f32),
     SnapCameraView(f32, f32),
     FocusNode(u32),
+    FrameAll,
+    ElevateCamera(f32),
     StartPlaytest,
     PausePlaytest,
+    StepPlaytestFrame,
     StopPlaytest,
     ExportBbpak {
         app_name: String,
@@ -242,6 +245,7 @@ pub type SettingsTab = SettingsCategory;
 pub struct BbeStudioUi {
     pub storage: StorageManager,
     pub active_project: Option<String>,
+    pub project_name: String,
     pub active_scene_name: String,
     pub project_settings: ProjectSettings,
     pub scene: SceneDocument,
@@ -249,9 +253,15 @@ pub struct BbeStudioUi {
     pub undo_stack: UndoStack,
     pub selected_node_id: Option<u32>,
     pub workspace_mode: WorkspaceMode,
+    pub script_mode_active: bool,
+    pub script_editor_focused: bool,
+    pub ime_inset_px: f32,
     pub ui_overlay_enabled: bool,
     pub gizmo_mode: GizmoMode,
+    pub gizmo_space_local: bool,
     pub snap_enabled: bool,
+    pub snap_popover_open: bool,
+    pub camera_dist: f32,
     pub show_grid: bool,
     pub wireframe: bool,
     pub is_ortho: bool,
@@ -273,11 +283,16 @@ pub struct BbeStudioUi {
     pub hamburger_menu_open: bool,
     pub explorer_state: ExplorerInteractionState,
     pub available_textures: Vec<String>,
+    pub available_meshes: Vec<String>,
+    pub available_audio: Vec<String>,
+    pub custom_postfx: Vec<CustomPostFxPassSpec>,
+    pub storage_access_granted: bool,
+    pub pending_storage_access_request: bool,
     pub pending_file_actions: Vec<FileBrowserAction>,
     pub pending_import_request: bool,
     pub pending_import_kind: Option<ImportRequestKind>,
     pub camera_locked_to_selection: bool,
-    pub node_clipboard: Option<(u32, bool)>,
+    pub node_clipboard: Option<(PrefabSubtree, bool, Option<u32>)>,
     pub explorer_search: String,
     pub explorer_search_visible: bool,
     pub properties_filter: String,
@@ -310,6 +325,9 @@ pub struct BbeStudioUi {
     pub new_project_template: String,
     pub new_scene_name: String,
     pub new_scene_modal: bool,
+    pub new_scene_error: Option<String>,
+    pub rename_scene_modal: Option<String>,
+    pub rename_scene_buf: String,
     pub settings_modal: bool,
     pub save_prefab_modal: bool,
     pub confirm_quit_open: bool,
@@ -337,7 +355,7 @@ pub struct BbeStudioUi {
     fps_last_update_time: f64,
     cached_top_proj_key: Option<String>,
     cached_top_proj_label: String,
-    cached_status_left_key: (GizmoMode, bool, usize),
+    cached_status_left_key: (GizmoMode, usize, usize),
     cached_status_left: String,
     cached_status_script_key: (ScriptTab, String, usize),
     cached_status_script: String,
@@ -345,6 +363,8 @@ pub struct BbeStudioUi {
     cached_status_output: String,
     hamburger_btn_rect: Option<Rect>,
     hamburger_opened_this_frame: bool,
+    autosave_elapsed: f32,
+    color_picker_undo_pushed: bool,
 }
 
 impl BbeStudioUi {
@@ -355,6 +375,7 @@ impl BbeStudioUi {
         let mut studio = Self {
             storage: StorageManager::new(storage_root),
             active_project: None,
+            project_name: String::new(),
             active_scene_name: "Main".to_string(),
             project_settings: ProjectSettings::default(),
             scene,
@@ -362,9 +383,15 @@ impl BbeStudioUi {
             undo_stack: UndoStack::default(),
             selected_node_id: Some(env_id),
             workspace_mode: WorkspaceMode::Mode3D,
+            script_mode_active: false,
+            script_editor_focused: false,
+            ime_inset_px: 0.0,
             ui_overlay_enabled,
             gizmo_mode: GizmoMode::Select,
+            gizmo_space_local: false,
             snap_enabled: false,
+            snap_popover_open: false,
+            camera_dist: 8.0,
             show_grid: true,
             wireframe: false,
             is_ortho: false,
@@ -386,6 +413,11 @@ impl BbeStudioUi {
             hamburger_menu_open: false,
             explorer_state: ExplorerInteractionState::default(),
             available_textures: Vec::new(),
+            available_meshes: Vec::new(),
+            available_audio: Vec::new(),
+            custom_postfx: Vec::new(),
+            storage_access_granted: true,
+            pending_storage_access_request: false,
             pending_file_actions: Vec::new(),
             pending_import_request: false,
             pending_import_kind: None,
@@ -423,6 +455,9 @@ impl BbeStudioUi {
             new_project_template: "empty_3d".to_string(),
             new_scene_name: "Level2".to_string(),
             new_scene_modal: false,
+            new_scene_error: None,
+            rename_scene_modal: None,
+            rename_scene_buf: String::new(),
             settings_modal: false,
             save_prefab_modal: false,
             confirm_quit_open: false,
@@ -453,7 +488,7 @@ impl BbeStudioUi {
             fps_last_update_time: -1.0,
             cached_top_proj_key: None,
             cached_top_proj_label: format!("{}  Project", icons::ARROW_LEFT),
-            cached_status_left_key: (GizmoMode::Select, false, usize::MAX),
+            cached_status_left_key: (GizmoMode::Select, usize::MAX, usize::MAX),
             cached_status_left: String::new(),
             cached_status_script_key: (ScriptTab::Main, String::new(), usize::MAX),
             cached_status_script: String::new(),
@@ -461,6 +496,8 @@ impl BbeStudioUi {
             cached_status_output: "Output".to_string(),
             hamburger_btn_rect: None,
             hamburger_opened_this_frame: false,
+            autosave_elapsed: 0.0,
+            color_picker_undo_pushed: false,
         };
         studio.refresh_projects_cache();
         studio.refresh_syntax_check();
@@ -477,6 +514,19 @@ impl BbeStudioUi {
         self.create_node_focus_search = false;
     }
 
+    pub fn wants_multiline_ime(&self) -> bool {
+        self.script_editor_focused
+    }
+
+    pub fn set_bottom_expanded(&mut self, expanded: bool) {
+        self.bottom_expanded = expanded;
+        self.dock.bottom_expanded = expanded;
+    }
+
+    pub fn take_storage_access_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_storage_access_request)
+    }
+
     pub fn any_modal_open(&self) -> bool {
         self.color_picker.is_some()
             || self.add_node_popup_open
@@ -485,6 +535,7 @@ impl BbeStudioUi {
             || self.create_project_modal
             || self.rename_project_modal.is_some()
             || self.new_scene_modal
+            || self.rename_scene_modal.is_some()
             || self.save_prefab_modal
             || self.confirm_quit_open
     }
@@ -494,9 +545,11 @@ impl BbeStudioUi {
         ctx: &egui::Context,
         actions: &mut Vec<StudioAction>,
     ) -> bool {
-        if let Some(focused_id) = ctx.memory(|m| m.focused()) {
-            ctx.memory_mut(|m| m.surrender_focus(focused_id));
-            return true;
+        if ctx.wants_keyboard_input() {
+            if let Some(focused_id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                return true;
+            }
         }
         if self.confirm_quit_open {
             self.confirm_quit_open = false;
@@ -515,17 +568,201 @@ impl BbeStudioUi {
             return true;
         }
         if self.new_scene_modal {
-            self.new_scene_modal = false;
-            return true;
+            let mut close = false;
+            let mut create_scene = false;
+            let outcome = show_draggable_modal(
+                ctx,
+                "bbe_new_scene_modal",
+                "New Scene",
+                vec2(304.0, 174.0),
+                true,
+                |ui| {
+                    apply_input_visuals(ui);
+                    ui.label(
+                        RichText::new("Scene Name")
+                            .size(10.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.new_scene_name)
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        self.new_scene_error = None;
+                    }
+                    if self.dirty {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Current scene has unsaved changes and will be saved first.")
+                                .size(9.5)
+                                .color(Palette::TEXT_MUTED),
+                        );
+                    }
+                    if let Some(err) = &self.new_scene_error {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(10.0).color(Palette::DANGER));
+                    }
+                },
+                |ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Create")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(Palette::BG_DEEP),
+                            )
+                            .fill(Palette::ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(72.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        create_scene = true;
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Cancel")
+                                    .size(11.0)
+                                    .color(Palette::TEXT_SECONDARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(64.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                },
+            );
+            if outcome.closed {
+                close = true;
+            }
+            if create_scene {
+                if let Some(proj) = self.active_project.clone() {
+                    let name = self.new_scene_name.trim().to_string();
+                    if name.is_empty() {
+                        self.new_scene_error = Some("Scene name cannot be empty.".to_string());
+                    } else if self
+                        .cached_scenes
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(&name))
+                    {
+                        self.new_scene_error =
+                            Some(format!("Scene '{name}' already exists."));
+                    } else {
+                        if self.dirty && !self.scene_load_failed {
+                            self.save_active_scene();
+                        }
+                        let doc = SceneDocument::from_template(&name, "empty_3d");
+                        if self.storage.save_scene(&proj, &name, &doc).is_ok() {
+                            self.scene = doc;
+                            self.active_scene_name = name;
+                            self.scene_load_failed = false;
+                            self.selected_node_id = self.scene.environment_id();
+                            self.collapsed_nodes.clear();
+                            self.explorer_search.clear();
+                            self.explorer_state = ExplorerInteractionState::default();
+                            self.node_clipboard = None;
+                            self.undo_stack.clear();
+                            self.undo_stack.mark_saved();
+                            self.dirty = false;
+                            self.sync_ui_overlay_default();
+                            self.active_script_tab = ScriptTab::Main;
+                            self.syntax_cache_src.clear();
+                            self.refresh_syntax_check();
+                            self.refresh_project_assets_cache();
+                            self.bump_scene_revision();
+                            self.new_scene_error = None;
+                            self.new_scene_modal = false;
+                        }
+                    }
+                }
+            } else if close {
+                self.new_scene_error = None;
+                self.new_scene_modal = false;
+            }
         }
-        if self.rename_project_modal.is_some() {
-            self.rename_project_modal = None;
-            return true;
+
+        if let Some(old_scene) = self.rename_scene_modal.clone() {
+            let mut close = false;
+            let mut apply = false;
+            let outcome = show_draggable_modal(
+                ctx,
+                "bbe_rename_scene_modal",
+                "Rename Scene",
+                vec2(292.0, 146.0),
+                true,
+                |ui| {
+                    apply_input_visuals(ui);
+                    ui.label(
+                        RichText::new("New Scene Name")
+                            .size(10.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.rename_scene_buf)
+                            .desired_width(f32::INFINITY),
+                    );
+                },
+                |ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Rename")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(Palette::BG_DEEP),
+                            )
+                            .fill(Palette::ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(72.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Cancel")
+                                    .size(11.0)
+                                    .color(Palette::TEXT_SECONDARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(64.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                },
+            );
+            if outcome.closed {
+                close = true;
+            }
+            if apply {
+                let target = self.rename_scene_buf.clone();
+                if let Err(e) = self.rename_scene(&old_scene, &target) {
+                    self.log_error(e);
+                }
+                self.rename_scene_modal = None;
+            } else if close {
+                self.rename_scene_modal = None;
+            }
         }
-        if self.create_project_modal {
-            self.create_project_modal = false;
-            return true;
-        }
+
         if self.hamburger_menu_open {
             self.hamburger_menu_open = false;
             return true;
@@ -550,12 +787,22 @@ impl BbeStudioUi {
             self.stop_playtest(actions);
             return true;
         }
+        if self.script_mode_active {
+            self.script_mode_active = false;
+            return true;
+        }
         if self.bottom_expanded {
-            self.bottom_expanded = false;
+            self.set_bottom_expanded(false);
             return true;
         }
         if self.active_project.is_some() {
-            self.confirm_quit_open = true;
+            if self.settings.confirm_before_quit || self.dirty {
+                self.confirm_quit_open = true;
+            } else {
+                self.active_project = None;
+                self.project_name.clear();
+                self.refresh_projects_cache();
+            }
             return true;
         }
         false
@@ -601,6 +848,7 @@ impl BbeStudioUi {
         target: ColorTarget,
         rgb: [f32; 3],
     ) {
+        self.color_picker_undo_pushed = false;
         self.color_picker = Some(ActiveColorPicker {
             title: title.into(),
             target,
@@ -655,7 +903,9 @@ impl BbeStudioUi {
             }
         }
         self.active_project = Some(project.to_string());
+        self.project_name = project.to_string();
         self.active_scene_name = first_scene;
+        self.script_mode_active = false;
         self.selected_node_id = self
             .scene
             .nodes
@@ -681,10 +931,15 @@ impl BbeStudioUi {
         self.explorer_drag_node_id = None;
         self.collapsed_nodes.clear();
         self.explorer_search.clear();
+        self.explorer_state = ExplorerInteractionState::default();
+        self.node_clipboard = None;
         self.playtest_running = false;
         self.playtest_paused = false;
         self.undo_stack.clear();
+        self.undo_stack.set_max_steps(self.settings.undo_history_limit.clamp(10, 500) as usize);
+        self.undo_stack.mark_saved();
         self.dirty = false;
+        self.autosave_elapsed = 0.0;
         self.sync_ui_overlay_default();
         self.active_script_tab = ScriptTab::Main;
         self.syntax_cache_src.clear();
@@ -701,7 +956,9 @@ impl BbeStudioUi {
         self.scene = SceneDocument::from_template("Main", template);
         self.scene_load_failed = false;
         self.active_project = Some(project.clone());
+        self.project_name = project.clone();
         self.active_scene_name = "Main".to_string();
+        self.script_mode_active = false;
         self.selected_node_id = self
             .scene
             .nodes
@@ -733,10 +990,15 @@ impl BbeStudioUi {
         self.explorer_drag_node_id = None;
         self.collapsed_nodes.clear();
         self.explorer_search.clear();
+        self.explorer_state = ExplorerInteractionState::default();
+        self.node_clipboard = None;
         self.playtest_running = false;
         self.playtest_paused = false;
         self.undo_stack.clear();
+        self.undo_stack.set_max_steps(self.settings.undo_history_limit.clamp(10, 500) as usize);
+        self.undo_stack.mark_saved();
         self.dirty = false;
+        self.autosave_elapsed = 0.0;
         self.sync_ui_overlay_default();
         self.active_script_tab = ScriptTab::Main;
         self.syntax_cache_src.clear();
@@ -791,16 +1053,110 @@ impl BbeStudioUi {
         };
         self.collapsed_nodes.clear();
         self.explorer_search.clear();
+        self.explorer_state = ExplorerInteractionState::default();
+        self.node_clipboard = None;
         self.renaming_node_id = None;
         self.explorer_drag_node_id = None;
         self.undo_stack.clear();
+        self.undo_stack.set_max_steps(self.settings.undo_history_limit.clamp(10, 500) as usize);
+        self.undo_stack.mark_saved();
         self.dirty = false;
+        self.autosave_elapsed = 0.0;
         self.sync_ui_overlay_default();
         self.active_script_tab = ScriptTab::Main;
         self.syntax_cache_src.clear();
         self.refresh_syntax_check();
         self.bump_scene_revision();
         self.log_info(format!("Switched to scene '{scene_name}'"));
+    }
+
+    pub fn rename_scene(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+        let Some(proj) = self.active_project.clone() else {
+            return Err("No active project".to_string());
+        };
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err("Scene name cannot be empty".to_string());
+        }
+        if trimmed == old_name {
+            return Ok(());
+        }
+        if self.cached_scenes.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+            return Err(format!("Scene '{trimmed}' already exists"));
+        }
+        let mut doc = if old_name == self.active_scene_name {
+            self.scene.clone()
+        } else {
+            self.storage.load_scene(&proj, old_name)?
+        };
+        doc.name = trimmed.to_string();
+        self.storage.save_scene(&proj, trimmed, &doc)?;
+        let _ = self.storage.delete_scene(&proj, old_name);
+        if old_name == self.active_scene_name {
+            self.active_scene_name = trimmed.to_string();
+            self.scene.name = trimmed.to_string();
+            self.dirty = false;
+            self.undo_stack.mark_saved();
+        }
+        self.refresh_project_assets_cache();
+        self.log_info(format!("Renamed scene '{old_name}' to '{trimmed}'"));
+        Ok(())
+    }
+
+    pub fn duplicate_scene(&mut self, scene_name: &str) {
+        let Some(proj) = self.active_project.clone() else {
+            return;
+        };
+        let mut doc = if scene_name == self.active_scene_name {
+            self.scene.clone()
+        } else {
+            match self.storage.load_scene(&proj, scene_name) {
+                Ok(d) => d,
+                Err(e) => {
+                    self.log_error(format!("Duplicate scene failed: {e}"));
+                    return;
+                }
+            }
+        };
+        let mut idx = 2usize;
+        let new_name = loop {
+            let candidate = format!("{scene_name}_{idx}");
+            if !self.cached_scenes.iter().any(|s| s.eq_ignore_ascii_case(&candidate)) {
+                break candidate;
+            }
+            idx += 1;
+        };
+        doc.name = new_name.clone();
+        match self.storage.save_scene(&proj, &new_name, &doc) {
+            Ok(()) => {
+                self.refresh_project_assets_cache();
+                self.log_info(format!("Duplicated scene '{scene_name}' as '{new_name}'"));
+            }
+            Err(e) => self.log_error(format!("Duplicate scene failed: {e}")),
+        }
+    }
+
+    pub fn delete_scene(&mut self, scene_name: &str) {
+        let Some(proj) = self.active_project.clone() else {
+            return;
+        };
+        if self.cached_scenes.len() <= 1 {
+            self.log_warn("Cannot delete the only scene in the project.");
+            return;
+        }
+        match self.storage.delete_scene(&proj, scene_name) {
+            Ok(()) => {
+                self.refresh_project_assets_cache();
+                if self.active_scene_name == scene_name {
+                    if let Some(next_scene) = self.cached_scenes.first().cloned() {
+                        self.dirty = false;
+                        self.switch_scene(&next_scene);
+                    }
+                }
+                self.log_info(format!("Deleted scene '{scene_name}'"));
+            }
+            Err(e) => self.log_error(format!("Delete scene failed: {e}")),
+        }
     }
 
     pub fn sync_ui_overlay_default(&mut self) {
@@ -850,7 +1206,7 @@ impl BbeStudioUi {
         if let Some(prev) = self.undo_stack.undo(self.scene.clone()) {
             self.scene = prev;
             self.scene.ensure_hierarchy_roots();
-            self.dirty = true;
+            self.dirty = self.undo_stack.is_dirty();
             self.revalidate_selection_and_script();
             self.bump_scene_revision();
         }
@@ -860,7 +1216,7 @@ impl BbeStudioUi {
         if let Some(next) = self.undo_stack.redo(self.scene.clone()) {
             self.scene = next;
             self.scene.ensure_hierarchy_roots();
-            self.dirty = true;
+            self.dirty = self.undo_stack.is_dirty();
             self.revalidate_selection_and_script();
             self.bump_scene_revision();
         }
@@ -901,11 +1257,8 @@ impl BbeStudioUi {
         self.is_ortho = self.settings.orthographic;
         self.snap_enabled = self.settings.snap_transforms;
         self.show_stats = self.settings.show_fps_overlay;
-        self.scene.post_process.bloom_enabled = self.settings.bloom_enabled;
-        self.scene.post_process.bloom_intensity = self.settings.bloom_intensity;
-        self.scene.post_process.tonemap_mode = self.settings.tonemap_mode;
-        self.scene.post_process.exposure = self.settings.exposure;
-        self.project_settings.target_fps = self.settings.target_fps;
+        self.undo_stack
+            .set_max_steps(self.settings.undo_history_limit.clamp(10, 500) as usize);
         self.bump_scene_revision();
     }
 
@@ -942,7 +1295,7 @@ impl BbeStudioUi {
         self.dock.restore_panel(id);
         match self.dock.find_panel_zone(id) {
             Some(DockZone::Bottom) => {
-                self.bottom_expanded = true;
+                self.set_bottom_expanded(true);
                 if id == DockPanelId::Output {
                     self.bottom_tab = BottomTab::Output;
                 }
@@ -961,7 +1314,7 @@ impl BbeStudioUi {
         if self.is_panel_open(id) {
             self.dock.remove_panel(id);
             if !self.dock.has_bottom() {
-                self.bottom_expanded = false;
+                self.set_bottom_expanded(false);
             }
         } else {
             self.restore_panel(id);
@@ -972,7 +1325,7 @@ impl BbeStudioUi {
         self.dock = dock::DockLayout::default();
         self.explorer_minimized = false;
         self.properties_minimized = false;
-        self.bottom_expanded = false;
+        self.set_bottom_expanded(false);
     }
 
     pub fn sync_selection_with_explorer(&mut self) {
@@ -1009,7 +1362,7 @@ impl BbeStudioUi {
             }
             ExplorerContextAction::Rename(id) => {
                 if let Some(node) = self.scene.node_by_id(id) {
-                    if node.kind != NodeKind::Environment {
+                    if node.kind != NodeKind::Environment && !node.locked {
                         self.renaming_node_id = Some(id);
                         self.rename_node_buf = node.name.clone();
                     }
@@ -1021,45 +1374,59 @@ impl BbeStudioUi {
                     .node_by_id(id)
                     .is_some_and(|n| n.kind != NodeKind::Environment)
                 {
-                    self.node_clipboard = Some((id, false));
-                    self.explorer_state.clipboard_has_node = true;
-                    self.log_info(format!("Copied node #{id}"));
+                    if let Some(subtree) = self.scene.extract_prefab_subtree(id) {
+                        self.node_clipboard = Some((subtree, false, Some(id)));
+                        self.explorer_state.clipboard_has_node = true;
+                        self.log_info(format!("Copied node #{id}"));
+                    }
                 }
             }
             ExplorerContextAction::CutNode(id) => {
                 if self
                     .scene
                     .node_by_id(id)
-                    .is_some_and(|n| n.kind != NodeKind::Environment)
+                    .is_some_and(|n| n.kind != NodeKind::Environment && !n.locked)
                 {
-                    self.node_clipboard = Some((id, true));
-                    self.explorer_state.clipboard_has_node = true;
-                    self.log_info(format!("Cut node #{id}"));
+                    if let Some(subtree) = self.scene.extract_prefab_subtree(id) {
+                        self.node_clipboard = Some((subtree, true, Some(id)));
+                        self.explorer_state.clipboard_has_node = true;
+                        self.log_info(format!("Cut node #{id}"));
+                    }
                 }
             }
             ExplorerContextAction::PasteNode(target_parent_id) => {
-                if let Some((src_id, is_cut)) = self.node_clipboard {
-                    if self.scene.node_by_id(src_id).is_some()
-                        && self.scene.node_by_id(target_parent_id).is_some()
-                    {
+                if let Some((subtree, is_cut, src_id_opt)) = self.node_clipboard.clone() {
+                    if self.scene.node_by_id(target_parent_id).is_some() {
                         if is_cut {
-                            self.push_undo();
-                            if self.scene.reparent_node(src_id, target_parent_id) {
-                                self.node_clipboard = None;
-                                self.explorer_state.clipboard_has_node = false;
-                                self.selected_node_id = Some(src_id);
-                                self.scene.select_node(Some(src_id));
-                                self.expand_ancestors(src_id);
-                                self.dirty = true;
-                                self.bump_scene_revision();
-                                self.log_info(format!("Moved node #{src_id}"));
+                            if let Some(src_id) = src_id_opt {
+                                let locked = self
+                                    .scene
+                                    .node_by_id(src_id)
+                                    .is_some_and(|n| n.locked);
+                                if !locked && self.scene.node_by_id(src_id).is_some() {
+                                    self.push_undo();
+                                    if self.scene.reparent_node(src_id, target_parent_id) {
+                                        self.node_clipboard = None;
+                                        self.explorer_state.clipboard_has_node = false;
+                                        self.selected_node_id = Some(src_id);
+                                        self.scene.select_node(Some(src_id));
+                                        self.expand_ancestors(src_id);
+                                        self.dirty = true;
+                                        self.bump_scene_revision();
+                                        self.log_info(format!("Moved node #{src_id}"));
+                                    }
+                                    return;
+                                }
                             }
+                            self.node_clipboard = None;
+                            self.explorer_state.clipboard_has_node = false;
                         } else {
                             self.push_undo();
-                            if let Some(new_id) = self.scene.duplicate_node(src_id) {
-                                if self.scene.can_reparent(new_id, target_parent_id) {
-                                    let _ = self.scene.reparent_node(new_id, target_parent_id);
-                                }
+                            if let Some(new_id) = self.scene.insert_prefab_subtree(
+                                subtree.clone(),
+                                Some(target_parent_id),
+                                None,
+                            ) {
                                 self.selected_node_id = Some(new_id);
                                 self.scene.select_node(Some(new_id));
                                 self.expand_ancestors(new_id);
@@ -1068,16 +1435,21 @@ impl BbeStudioUi {
                                 self.log_info(format!("Pasted node #{new_id}"));
                             }
                         }
-                    } else {
-                        self.node_clipboard = None;
-                        self.explorer_state.clipboard_has_node = false;
                     }
                 }
             }
             ExplorerContextAction::FocusCamera(id) => {
                 self.selected_node_id = Some(id);
                 self.scene.select_node(Some(id));
-                actions.push(StudioAction::FocusNode(id));
+                if self
+                    .scene
+                    .node_by_id(id)
+                    .is_some_and(|n| n.kind == NodeKind::Environment)
+                {
+                    actions.push(StudioAction::FrameAll);
+                } else {
+                    actions.push(StudioAction::FocusNode(id));
+                }
             }
             ExplorerContextAction::ToggleVisibility(id) => {
                 self.push_undo();
@@ -1087,7 +1459,21 @@ impl BbeStudioUi {
                     self.bump_scene_revision();
                 }
             }
+            ExplorerContextAction::ToggleLock(id) => {
+                self.push_undo();
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    if node.kind != NodeKind::Environment {
+                        node.locked = !node.locked;
+                        self.dirty = true;
+                        self.bump_scene_revision();
+                    }
+                }
+            }
             ExplorerContextAction::UnparentToRoot(id) => {
+                if self.scene.node_by_id(id).is_some_and(|n| n.locked) {
+                    self.log_warn("Cannot unparent a locked node.");
+                    return;
+                }
                 if let Some(env_id) = self.scene.environment_id() {
                     self.push_undo();
                     if self.scene.reparent_node(id, env_id) {
@@ -1117,6 +1503,10 @@ impl BbeStudioUi {
                 }
             }
             ExplorerContextAction::Ungroup(id) => {
+                if self.scene.node_by_id(id).is_some_and(|n| n.locked) {
+                    self.log_warn("Cannot ungroup a locked node.");
+                    return;
+                }
                 self.push_undo();
                 if self.scene.ungroup_node(id) {
                     self.selected_node_id = self.scene.selected_id;
@@ -1136,10 +1526,161 @@ impl BbeStudioUi {
             ExplorerContextAction::Delete(id) => {
                 self.delete_node_by_id(id);
             }
+            ExplorerContextAction::DeleteSelected => {
+                self.sync_selection_with_explorer();
+                let ids: Vec<u32> = self
+                    .scene
+                    .effective_selected_ids()
+                    .into_iter()
+                    .filter(|id| {
+                        self.scene
+                            .node_by_id(*id)
+                            .is_some_and(|n| n.kind != NodeKind::Environment && !n.locked)
+                    })
+                    .collect();
+                if !ids.is_empty() {
+                    self.push_undo();
+                    let mut removed = 0usize;
+                    for id in ids {
+                        if self.scene.remove_node(id) {
+                            removed += 1;
+                        }
+                    }
+                    if removed > 0 {
+                        self.explorer_state.multi_selected_ids.clear();
+                        self.explorer_state.multi_select_mode = false;
+                        self.dirty = true;
+                        self.revalidate_selection_and_script();
+                        self.bump_scene_revision();
+                        self.log_info(format!("Deleted {removed} node(s)"));
+                    }
+                }
+            }
+            ExplorerContextAction::DuplicateSelected => {
+                self.sync_selection_with_explorer();
+                let ids: Vec<u32> = self
+                    .scene
+                    .effective_selected_ids()
+                    .into_iter()
+                    .filter(|id| {
+                        self.scene
+                            .node_by_id(*id)
+                            .is_some_and(|n| n.kind != NodeKind::Environment)
+                    })
+                    .collect();
+                if !ids.is_empty() {
+                    self.push_undo();
+                    let mut new_ids = Vec::new();
+                    for id in ids {
+                        if let Some(nid) = self.scene.duplicate_node(id) {
+                            self.expand_ancestors(nid);
+                            new_ids.push(nid);
+                        }
+                    }
+                    if let Some(&last) = new_ids.last() {
+                        self.selected_node_id = Some(last);
+                        self.explorer_state.multi_selected_ids = new_ids.iter().copied().collect();
+                        self.explorer_state.multi_select_mode = new_ids.len() > 1;
+                        self.dirty = true;
+                        self.bump_scene_revision();
+                        self.log_info(format!("Duplicated {} node(s)", new_ids.len()));
+                    }
+                }
+            }
+            ExplorerContextAction::ToggleVisibilitySelected => {
+                self.sync_selection_with_explorer();
+                let ids = self.scene.effective_selected_ids();
+                if !ids.is_empty() {
+                    let any_visible = ids.iter().any(|id| {
+                        self.scene.node_by_id(*id).is_some_and(|n| n.visible)
+                    });
+                    self.push_undo();
+                    for id in ids {
+                        if let Some(node) = self.scene.node_by_id_mut(id) {
+                            node.visible = !any_visible;
+                        }
+                    }
+                    self.dirty = true;
+                    self.bump_scene_revision();
+                }
+            }
+            ExplorerContextAction::ToggleLockSelected => {
+                self.sync_selection_with_explorer();
+                let ids: Vec<u32> = self
+                    .scene
+                    .effective_selected_ids()
+                    .into_iter()
+                    .filter(|id| {
+                        self.scene
+                            .node_by_id(*id)
+                            .is_some_and(|n| n.kind != NodeKind::Environment)
+                    })
+                    .collect();
+                if !ids.is_empty() {
+                    let any_unlocked = ids.iter().any(|id| {
+                        self.scene.node_by_id(*id).is_some_and(|n| !n.locked)
+                    });
+                    self.push_undo();
+                    for id in ids {
+                        if let Some(node) = self.scene.node_by_id_mut(id) {
+                            node.locked = any_unlocked;
+                        }
+                    }
+                    self.dirty = true;
+                    self.bump_scene_revision();
+                }
+            }
+            ExplorerContextAction::UnparentSelected => {
+                self.sync_selection_with_explorer();
+                if let Some(env_id) = self.scene.environment_id() {
+                    let ids: Vec<u32> = self
+                        .scene
+                        .effective_selected_ids()
+                        .into_iter()
+                        .filter(|id| {
+                            self.scene
+                                .node_by_id(*id)
+                                .is_some_and(|n| n.kind != NodeKind::Environment && !n.locked)
+                        })
+                        .collect();
+                    if !ids.is_empty() {
+                        self.push_undo();
+                        let mut moved = 0usize;
+                        for id in ids {
+                            if self.scene.reparent_node(id, env_id) {
+                                self.expand_ancestors(id);
+                                moved += 1;
+                            }
+                        }
+                        if moved > 0 {
+                            self.dirty = true;
+                            self.bump_scene_revision();
+                            self.log_info(format!("Unparented {moved} node(s)"));
+                        }
+                    }
+                }
+            }
+            ExplorerContextAction::SaveBranchAsPrefab(id) => {
+                if let Some(node) = self.scene.node_by_id(id) {
+                    if node.kind != NodeKind::Environment {
+                        self.selected_node_id = Some(id);
+                        self.prefab_name_buf = node.name.clone();
+                        self.save_prefab_modal = true;
+                    }
+                }
+            }
         }
     }
 
     pub fn delete_node_by_id(&mut self, id: u32) {
+        if self
+            .scene
+            .node_by_id(id)
+            .is_some_and(|n| n.kind == NodeKind::Environment || n.locked)
+        {
+            self.log_warn("Cannot delete locked or root node.");
+            return;
+        }
         self.push_undo();
         if self.scene.remove_node(id) {
             self.dirty = true;
@@ -1164,6 +1705,8 @@ impl BbeStudioUi {
         match self.storage.save_scene(&proj, &scene_name, &self.scene) {
             Ok(()) => {
                 self.dirty = false;
+                self.undo_stack.mark_saved();
+                self.autosave_elapsed = 0.0;
                 self.refresh_project_assets_cache();
                 self.log_info(format!("Saved scene '{scene_name}'"));
             }
@@ -1309,7 +1852,17 @@ impl BbeStudioUi {
             .scene
             .nodes
             .iter()
-            .find(|n| n.kind == NodeKind::SunLight)
+            .find(|n| {
+                matches!(n.kind, NodeKind::SunLight | NodeKind::DirectionalLight)
+                    && self.scene.is_effectively_visible(n.id)
+                    && n.light.enabled
+            })
+            .or_else(|| {
+                self.scene
+                    .nodes
+                    .iter()
+                    .find(|n| matches!(n.kind, NodeKind::SunLight | NodeKind::DirectionalLight))
+            })
         {
             let sun_vis = self.scene.is_effectively_visible(sun.id) && sun.light.enabled;
             params.sun_enabled = sun_vis;
@@ -1320,15 +1873,19 @@ impl BbeStudioUi {
                 [1.0, 0.96, 0.90]
             };
             params.cast_shadows = sun.light.cast_shadows;
+            params.shadow_bias = sun.light.shadow_bias.clamp(0.00005, 0.05);
+            params.shadow_distance = sun.light.shadow_distance.clamp(4.0, 500.0);
         } else {
             params.sun_enabled = true;
             params.sun_intensity = 1.0;
             params.sun_color = [1.0, 0.96, 0.90];
             params.cast_shadows = true;
+            params.shadow_bias = 0.0005;
+            params.shadow_distance = 80.0;
         }
 
         let pp = &self.scene.post_process;
-        params.tonemap_mode = pp.tonemap_mode.min(3);
+        params.tonemap_mode = pp.tonemap_mode.min(4);
         params.pp_exposure = pp.exposure;
         params.contrast = pp.contrast;
         params.saturation = pp.saturation;
@@ -1379,21 +1936,33 @@ impl BbeStudioUi {
             0.0
         };
 
+        params.render_scale = self.settings.render_scale.clamp(0.5, 1.5);
+        params.focus_lerp_speed = self.settings.focus_lerp_speed.clamp(1.0, 30.0);
+        params.camera_locked_to_selection = self.camera_locked_to_selection;
         params.show_grid = self.show_grid && !self.playtest_running;
         params.shading_mode = if self.wireframe { 1 } else { 0 };
         params.is_ortho = self.is_ortho;
         params.snap_enabled = self.snap_enabled;
-        params.gizmo_mode = if self.playtest_running {
+        params.show_collider_wireframes =
+            self.settings.show_collider_wireframes && !self.playtest_running;
+        params.custom_postfx = self.custom_postfx.clone();
+
+        let selected_is_env = self
+            .selected_node_id
+            .and_then(|id| self.scene.node_by_id(id))
+            .is_some_and(|n| n.kind == NodeKind::Environment);
+
+        params.gizmo_mode = if self.playtest_running || selected_is_env {
             0
         } else {
             self.gizmo_mode.as_u32()
         };
-        params.selected_node_id = if self.playtest_running {
+        params.selected_node_id = if self.playtest_running || selected_is_env {
             None
         } else {
             self.selected_node_id.map(|id| id as u64)
         };
-        params.selected_origin = if self.playtest_running {
+        params.selected_origin = if self.playtest_running || selected_is_env {
             None
         } else {
             self.selected_node_id
@@ -1407,6 +1976,31 @@ impl BbeStudioUi {
                 })
                 .map(|n| self.scene.world_transform(n.id).position)
         };
+        params.gizmo_rotation_deg = if !self.playtest_running
+            && self.gizmo_space_local
+            && !selected_is_env
+        {
+            self.selected_node_id
+                .and_then(|id| self.scene.node_by_id(id))
+                .map(|n| self.scene.world_transform(n.id).rotation_deg)
+                .unwrap_or([0.0, 0.0, 0.0])
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        params.selected_ids.clear();
+        if !self.playtest_running && !selected_is_env {
+            for id in self.scene.effective_selected_ids() {
+                if self
+                    .scene
+                    .node_by_id(id)
+                    .is_some_and(|n| n.kind != NodeKind::Environment)
+                {
+                    params.selected_ids.push(id as u64);
+                }
+            }
+        }
+        params.highlight_selected =
+            self.settings.highlight_selected_outline && !self.playtest_running && !selected_is_env;
 
         params.active_camera_override = if self.playtest_running {
             self.scene
@@ -1433,6 +2027,7 @@ impl BbeStudioUi {
 
         params.objects.clear();
         params.lights.clear();
+        params.collider_wireframes.clear();
         for node in &self.scene.nodes {
             if !self.scene.is_effectively_visible(node.id) {
                 continue;
@@ -1441,6 +2036,13 @@ impl BbeStudioUi {
                 let wt = self.scene.world_transform(node.id);
                 let em = node.material.emissive.max(0.0);
                 let c = node.material.base_color;
+                let es = node.material.emission_strength.max(0.0);
+                let ec = node.material.emission_color;
+                let emissive = [
+                    c[0] * em + ec[0] * es,
+                    c[1] * em + ec[1] * es,
+                    c[2] * em + ec[2] * es,
+                ];
                 params.objects.push(LiveSceneObject {
                     id: node.id as u64,
                     shape,
@@ -1450,20 +2052,25 @@ impl BbeStudioUi {
                     base_color: c,
                     metallic: node.material.metallic,
                     roughness: node.material.roughness,
-                    emissive: [c[0] * em, c[1] * em, c[2] * em],
+                    emissive,
                     mesh_path: node.mesh.mesh_path.clone(),
+                    opacity: 1.0,
+                    alpha_mode: 0,
+                    alpha_cutoff: 0.5,
+                    double_sided: node.mesh.double_sided,
+                    cast_shadows: node.mesh.cast_shadow,
+                    receive_shadows: node.mesh.receive_shadows,
                 });
             } else if matches!(node.kind, NodeKind::PointLight | NodeKind::SpotLight)
                 && node.light.enabled
             {
                 let wt = self.scene.world_transform(node.id);
-                let (direction, spot_angle_deg) = if node.kind == NodeKind::SpotLight {
-                    (
-                        spot_direction_from_euler_deg(wt.rotation_deg),
-                        node.light.spot_angle_deg.clamp(5.0, 85.0),
-                    )
+                let (direction, spot_angle_deg, inner_cone_cos) = if node.kind == NodeKind::SpotLight {
+                    let outer_deg = node.light.spot_angle_deg.clamp(5.0, 85.0);
+                    let inner_cos = (outer_deg * 0.75).to_radians().cos();
+                    (spot_direction_from_euler_deg(wt.rotation_deg), outer_deg, inner_cos)
                 } else {
-                    ([0.0, -1.0, 0.0], 0.0)
+                    ([0.0, -1.0, 0.0], 0.0, 0.0)
                 };
                 params.lights.push(LiveLight {
                     id: node.id as u64,
@@ -1473,6 +2080,73 @@ impl BbeStudioUi {
                     range: node.light.range,
                     direction,
                     spot_angle_deg,
+                    inner_cone_cos,
+                });
+            }
+
+            if params.show_collider_wireframes
+                && ((node.collider.enabled && node.collider.shape != ColliderShapeKind::None)
+                    || node.kind == NodeKind::TriggerZone)
+            {
+                let wt = self.scene.world_transform(node.id);
+                let shape_code = if node.kind == NodeKind::TriggerZone {
+                    0
+                } else {
+                    match node.collider.shape {
+                        ColliderShapeKind::Sphere => 1,
+                        ColliderShapeKind::Capsule => 2,
+                        ColliderShapeKind::Cylinder => 3,
+                        _ => 0,
+                    }
+                };
+                let scale = if node.kind == NodeKind::TriggerZone {
+                    [
+                        wt.scale[0] * (node.trigger.half_extents[0] * 2.0).max(0.05),
+                        wt.scale[1] * (node.trigger.half_extents[1] * 2.0).max(0.05),
+                        wt.scale[2] * (node.trigger.half_extents[2] * 2.0).max(0.05),
+                    ]
+                } else {
+                    match node.collider.shape {
+                        ColliderShapeKind::Sphere => {
+                            let d = (node.collider.radius * 2.0).max(0.05);
+                            [wt.scale[0] * d, wt.scale[1] * d, wt.scale[2] * d]
+                        }
+                        ColliderShapeKind::Capsule | ColliderShapeKind::Cylinder => {
+                            let d = (node.collider.radius * 2.0).max(0.05);
+                            let h = node.collider.height.max(0.05);
+                            [wt.scale[0] * d, wt.scale[1] * h, wt.scale[2] * d]
+                        }
+                        ColliderShapeKind::Plane => [
+                            wt.scale[0] * node.collider.size[0].max(0.05),
+                            0.08,
+                            wt.scale[2] * node.collider.size[2].max(0.05),
+                        ],
+                        _ => [
+                            wt.scale[0] * node.collider.size[0].max(0.05),
+                            wt.scale[1] * node.collider.size[1].max(0.05),
+                            wt.scale[2] * node.collider.size[2].max(0.05),
+                        ],
+                    }
+                };
+                let rot_offset =
+                    crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, node.collider.offset);
+                let pos = [
+                    wt.position[0] + rot_offset[0],
+                    wt.position[1] + rot_offset[1],
+                    wt.position[2] + rot_offset[2],
+                ];
+                let is_trigger = node.collider.is_trigger || node.kind == NodeKind::TriggerZone;
+                let color = if is_trigger {
+                    [0.96, 0.72, 0.18, 0.9]
+                } else {
+                    [0.20, 0.95, 0.45, 0.9]
+                };
+                params.collider_wireframes.push(DebugWireframeCollider {
+                    position: pos,
+                    rotation_deg: wt.rotation_deg,
+                    scale,
+                    shape: shape_code,
+                    color,
                 });
             }
         }
@@ -1513,8 +2187,15 @@ impl BbeStudioUi {
             self.bump_scene_revision();
         }
         if f {
-            if let Some(id) = self.selected_node_id {
+            let target = self.selected_node_id.filter(|id| {
+                self.scene
+                    .node_by_id(*id)
+                    .is_some_and(|n| n.kind != NodeKind::Environment)
+            });
+            if let Some(id) = target {
                 actions.push(StudioAction::FocusNode(id));
+            } else {
+                actions.push(StudioAction::FrameAll);
             }
         }
         if f2 {
@@ -1561,6 +2242,27 @@ impl BbeStudioUi {
             apply_studio_theme(ctx);
             self.theme_applied = true;
         }
+        self.script_editor_focused = false;
+        let desired_zoom = self.settings.ui_scale.clamp(0.75, 1.5);
+        if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(desired_zoom);
+        }
+
+        let frame_dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        if self.settings.autosave_enabled
+            && self.dirty
+            && !self.playtest_running
+            && !self.scene_load_failed
+            && self.active_project.is_some()
+        {
+            self.autosave_elapsed += frame_dt;
+            let interval = (self.settings.autosave_interval_secs.max(15)) as f32;
+            if self.autosave_elapsed >= interval {
+                self.save_active_scene();
+            }
+        } else {
+            self.autosave_elapsed = 0.0;
+        }
 
         if fps.is_finite() && fps > 0.0 {
             if self.fps_history.len() >= 30 {
@@ -1600,11 +2302,12 @@ impl BbeStudioUi {
         self.render_status_bar(ctx, backend_label);
 
         let mut center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
-        let central_frame = match self.workspace_mode {
-            WorkspaceMode::Mode3D => Frame::NONE.inner_margin(Margin::same(6)),
-            WorkspaceMode::Mode2D => Frame::new()
+        let central_frame = if self.script_mode_active || self.workspace_mode == WorkspaceMode::Mode2D {
+            Frame::new()
                 .fill(Palette::BG_DEEP)
-                .inner_margin(Margin::same(6)),
+                .inner_margin(Margin::same(6))
+        } else {
+            Frame::NONE.inner_margin(Margin::same(6))
         };
 
         if self.selected_node_id.is_none() && self.scene.selected_id.is_none() {
@@ -1628,22 +2331,29 @@ impl BbeStudioUi {
             .frame(central_frame)
             .show(ctx, |ui| {
                 let outer = ui.clip_rect();
-                let area = ui.max_rect();
-                let initial_zones = self.compute_effective_dock_zones(area);
+                let mut area = ui.max_rect();
+                if self.ime_inset_px > 0.0 {
+                    let inset_pts = (self.ime_inset_px / pixels_per_point.max(1.0)).max(0.0);
+                    area.max.y = (area.max.y - inset_pts).max(area.min.y + 80.0);
+                }
+                let (initial_dock_area, _, _, initial_zones) =
+                    self.compute_effective_dock_layout(area);
 
                 let modal_open = self.any_modal_open();
-                let (left_hovered, right_hovered, bottom_hovered) = if !modal_open {
-                    self.handle_dock_zone_splitters(ui, area, &initial_zones)
-                } else {
-                    self.panel_layout.active_splitter = None;
-                    (false, false, false)
-                };
+                let (left_hovered, right_hovered, bottom_hovered, left_v_hovered, right_v_hovered) =
+                    if !modal_open {
+                        self.handle_dock_zone_splitters(ui, initial_dock_area, &initial_zones)
+                    } else {
+                        self.panel_layout.active_splitter = None;
+                        (false, false, false, false, false)
+                    };
 
                 self.dock.bottom_expanded = self.bottom_expanded;
-                let zones = self.compute_effective_dock_zones(area);
+                let (_, left_rail_rect, right_rail_rect, zones) =
+                    self.compute_effective_dock_layout(area);
                 let vp_rect = zones.viewport;
 
-                if self.workspace_mode == WorkspaceMode::Mode3D {
+                if !self.script_mode_active && self.workspace_mode == WorkspaceMode::Mode3D {
                     let p = ui.painter();
                     p.rect_filled(
                         Rect::from_min_max(outer.min, pos2(outer.max.x, vp_rect.top())),
@@ -1673,11 +2383,20 @@ impl BbeStudioUi {
                     );
                 }
 
+                let left_rail_mode = self.left_rail_panels();
+                if let Some(r) = left_rail_rect {
+                    self.render_minimized_side_rail(ui, r, &left_rail_mode);
+                }
                 if let Some(r) = zones.left_top {
                     self.render_dock_zone(ui, DockZone::LeftTop, r, &mut actions);
                 }
                 if let Some(r) = zones.left_bottom {
                     self.render_dock_zone(ui, DockZone::LeftBottom, r, &mut actions);
+                }
+
+                let right_rail_mode = self.right_rail_panels();
+                if let Some(r) = right_rail_rect {
+                    self.render_minimized_side_rail(ui, r, &right_rail_mode);
                 }
                 if let Some(r) = zones.right_top {
                     self.render_dock_zone(ui, DockZone::RightTop, r, &mut actions);
@@ -1685,30 +2404,38 @@ impl BbeStudioUi {
                 if let Some(r) = zones.right_bottom {
                     self.render_dock_zone(ui, DockZone::RightBottom, r, &mut actions);
                 }
+
                 if let Some(r) = zones.bottom {
                     self.render_dock_zone(ui, DockZone::Bottom, r, &mut actions);
                 }
 
-                match self.workspace_mode {
-                    WorkspaceMode::Mode3D => {
-                        center_vp_px = Some(rect_to_px(vp_rect, screen_px, pixels_per_point));
-                        if !self.playtest_running {
-                            render_3d_viewport_overlay(
-                                self,
-                                ui,
-                                vp_rect,
-                                fps,
-                                backend_label,
-                                camera_yaw,
-                                camera_pitch,
-                                &mut actions,
-                            );
+                if self.script_mode_active {
+                    center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
+                    ui.painter()
+                        .rect_filled(vp_rect, CornerRadius::same(7), Palette::BG_DEEP);
+                    render_center_script_editor(self, ui, vp_rect);
+                } else {
+                    match self.workspace_mode {
+                        WorkspaceMode::Mode3D => {
+                            center_vp_px = Some(rect_to_px(vp_rect, screen_px, pixels_per_point));
+                            if !self.playtest_running {
+                                render_3d_viewport_overlay(
+                                    self,
+                                    ui,
+                                    vp_rect,
+                                    fps,
+                                    backend_label,
+                                    camera_yaw,
+                                    camera_pitch,
+                                    &mut actions,
+                                );
+                            }
                         }
-                    }
-                    WorkspaceMode::Mode2D => {
-                        center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
-                        if !self.playtest_running {
-                            render_2d_canvas(self, ui, vp_rect, false, &mut actions);
+                        WorkspaceMode::Mode2D => {
+                            center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
+                            if !self.playtest_running {
+                                render_2d_canvas(self, ui, vp_rect, false, &mut actions);
+                            }
                         }
                     }
                 }
@@ -1719,6 +2446,8 @@ impl BbeStudioUi {
                     left_hovered,
                     right_hovered,
                     bottom_hovered,
+                    left_v_hovered,
+                    right_v_hovered,
                 );
                 dock::render_drop_overlay(ctx, area, &mut self.dock);
             });
@@ -1741,31 +2470,165 @@ impl BbeStudioUi {
         }
     }
 
-    fn compute_effective_dock_zones(&self, area: Rect) -> DockZoneRects {
-        let mut zones = self.dock.compute_zone_rects(area);
-        let gap = DockMetrics::GAP;
+    fn left_rail_panels(&self) -> Vec<DockPanelId> {
+        let mut panels = Vec::new();
         if self.explorer_minimized && self.dock.has_left() {
-            let rail = Rect::from_min_size(area.min, vec2(DockMetrics::COLLAPSED_RAIL_W, area.height()));
-            zones.left_top = Some(rail);
+            for p in self.dock.left_panels() {
+                if !panels.contains(&p) {
+                    panels.push(p);
+                }
+            }
+        }
+        for p in [DockPanelId::Explorer, DockPanelId::Files] {
+            if self.dock.find_panel_zone(p).is_none() && !panels.contains(&p) {
+                panels.push(p);
+            }
+        }
+        panels
+    }
+
+    fn right_rail_panels(&self) -> Vec<DockPanelId> {
+        let mut panels = Vec::new();
+        if self.properties_minimized && self.dock.has_right() {
+            for p in self.dock.right_panels() {
+                if !panels.contains(&p) {
+                    panels.push(p);
+                }
+            }
+        }
+        if self.dock.find_panel_zone(DockPanelId::Properties).is_none()
+            && !panels.contains(&DockPanelId::Properties)
+        {
+            panels.push(DockPanelId::Properties);
+        }
+        panels
+    }
+
+    fn bottom_rail_panels(&self) -> Vec<DockPanelId> {
+        let mut panels = Vec::new();
+        if !self.bottom_expanded {
+            if let Some(group) = &self.dock.bottom {
+                for &p in &group.tabs {
+                    if !panels.contains(&p) {
+                        panels.push(p);
+                    }
+                }
+            }
+        }
+        if self.dock.find_panel_zone(DockPanelId::Output).is_none()
+            && !panels.contains(&DockPanelId::Output)
+        {
+            panels.push(DockPanelId::Output);
+        }
+        panels
+    }
+
+    fn render_minimized_side_rail(
+        &mut self,
+        ui: &mut egui::Ui,
+        rail_rect: Rect,
+        panels: &[DockPanelId],
+    ) {
+        ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
+            ui.shrink_clip_rect(rail_rect);
+            Frame::new()
+                .fill(Palette::BG_PANEL)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(3, 6))
+                .show(ui, |ui| {
+                    ui.set_min_size(ui.available_size());
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
+                        for &panel_id in panels {
+                            let (btn_rect, resp) =
+                                ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                            let fill = if resp.hovered() {
+                                Palette::BG_HOVER
+                            } else {
+                                Palette::BG_SURFACE
+                            };
+                            let stroke = if resp.hovered() {
+                                Palette::BORDER_BRIGHT
+                            } else {
+                                Palette::BORDER
+                            };
+                            ui.painter()
+                                .rect_filled(btn_rect, CornerRadius::same(6), fill);
+                            ui.painter().rect_stroke(
+                                btn_rect,
+                                CornerRadius::same(6),
+                                Stroke::new(1.0_f32, stroke),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                panel_id.icon(),
+                                FontId::proportional(13.0),
+                                if resp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    Palette::TEXT_PRIMARY
+                                },
+                            );
+                            if resp
+                                .on_hover_text(format!("Restore {}", panel_id.title()))
+                                .clicked()
+                            {
+                                self.restore_panel(panel_id);
+                            }
+                        }
+                    });
+                });
+        });
+    }
+
+    fn compute_effective_dock_layout(
+        &self,
+        area: Rect,
+    ) -> (Rect, Option<Rect>, Option<Rect>, DockZoneRects) {
+        let gap = DockMetrics::GAP;
+        let mut dock_area = area;
+        let left_rail = if !self.left_rail_panels().is_empty() {
+            let rail =
+                Rect::from_min_size(area.min, vec2(DockMetrics::COLLAPSED_RAIL_W, area.height()));
+            dock_area.min.x = (rail.right() + gap).min(dock_area.max.x);
+            Some(rail)
+        } else {
+            None
+        };
+        let right_rail = if !self.right_rail_panels().is_empty() {
+            let rail = Rect::from_min_max(
+                pos2(
+                    (area.right() - DockMetrics::COLLAPSED_RAIL_W).max(dock_area.min.x),
+                    area.top(),
+                ),
+                area.max,
+            );
+            dock_area.max.x = (rail.left() - gap).max(dock_area.min.x);
+            Some(rail)
+        } else {
+            None
+        };
+        let mut zones = self.dock.compute_zone_rects(dock_area);
+        if self.explorer_minimized {
+            zones.left_top = None;
             zones.left_bottom = None;
-            zones.viewport.min.x = (rail.right() + gap).min(zones.viewport.max.x);
+            zones.viewport.min.x = dock_area.min.x;
             if let Some(ref mut b) = zones.bottom {
                 b.min.x = zones.viewport.min.x;
             }
         }
-        if self.properties_minimized && self.dock.has_right() {
-            let rail = Rect::from_min_max(
-                pos2(area.right() - DockMetrics::COLLAPSED_RAIL_W, area.top()),
-                area.max,
-            );
-            zones.right_top = Some(rail);
+        if self.properties_minimized {
+            zones.right_top = None;
             zones.right_bottom = None;
-            zones.viewport.max.x = (rail.left() - gap).max(zones.viewport.min.x);
+            zones.viewport.max.x = dock_area.max.x;
             if let Some(ref mut b) = zones.bottom {
                 b.max.x = zones.viewport.max.x;
             }
         }
-        zones
+        (dock_area, left_rail, right_rail, zones)
     }
 
     fn render_dock_zone(
@@ -1839,7 +2702,7 @@ impl BbeStudioUi {
         if let Some(closed) = close_clicked {
             self.dock.remove_panel(closed);
             if !self.dock.has_bottom() {
-                self.bottom_expanded = false;
+                self.set_bottom_expanded(false);
             }
             return;
         }
@@ -1864,16 +2727,9 @@ impl BbeStudioUi {
                     selected_ids
                 };
                 let has_selected_3d = target_ids.iter().any(|&id| {
-                    self.scene.node_by_id(id).is_some_and(|n| {
-                        matches!(
-                            n.kind,
-                            NodeKind::Cube
-                                | NodeKind::Sphere
-                                | NodeKind::Cylinder
-                                | NodeKind::Capsule
-                                | NodeKind::Plane
-                        )
-                    })
+                    self.scene
+                        .node_by_id(id)
+                        .is_some_and(|n| n.kind.is_3d_mesh())
                 });
                 let long_press_secs = (self.settings.long_press_ms as f64) / 1000.0;
                 let mut fb_actions = Vec::new();
@@ -1938,6 +2794,59 @@ impl BbeStudioUi {
                                 }
                             }
                         }
+                        FileBrowserAction::SpawnModelInScene(model_path) => {
+                            self.push_undo();
+                            let id = self.scene.add_node(NodeKind::Mesh3D, self.selected_node_id);
+                            if let Some(node) = self.scene.node_by_id_mut(id) {
+                                let stem = std::path::Path::new(&model_path)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("Mesh3D");
+                                node.name = stem.to_string();
+                                node.mesh.mesh_path = Some(model_path.clone());
+                            }
+                            self.expand_ancestors(id);
+                            self.selected_node_id = Some(id);
+                            self.scene.select_node(Some(id));
+                            self.dirty = true;
+                            self.bump_scene_revision();
+                            self.log_info(format!("Spawned model '{model_path}'"));
+                            self.pending_file_actions
+                                .push(FileBrowserAction::SpawnModelInScene(model_path));
+                        }
+                        FileBrowserAction::AssignMeshToSelected(model_path) => {
+                            if !target_ids.is_empty() {
+                                self.push_undo();
+                                let mut updated = 0usize;
+                                for &id in &target_ids {
+                                    if let Some(node) = self.scene.node_by_id_mut(id) {
+                                        if node.kind.is_3d_mesh() {
+                                            node.mesh.mesh_path = Some(model_path.clone());
+                                            updated += 1;
+                                        }
+                                    }
+                                }
+                                if updated > 0 {
+                                    self.dirty = true;
+                                    self.bump_scene_revision();
+                                    self.log_info(format!(
+                                        "Assigned mesh '{model_path}' to {updated} node(s)"
+                                    ));
+                                }
+                            }
+                            self.pending_file_actions
+                                .push(FileBrowserAction::AssignMeshToSelected(model_path));
+                        }
+                        FileBrowserAction::InspectMetadata(asset_path) => {
+                            self.log_info(format!("Asset: {asset_path}"));
+                            self.pending_file_actions
+                                .push(FileBrowserAction::InspectMetadata(asset_path));
+                        }
+                        FileBrowserAction::UnpackArchive(archive_path) => {
+                            self.log_info(format!("Queued unpack for '{archive_path}'"));
+                            self.pending_file_actions
+                                .push(FileBrowserAction::UnpackArchive(archive_path));
+                        }
                         FileBrowserAction::RequestImport => {
                             self.pending_import_request = true;
                             self.pending_import_kind = Some(ImportRequestKind::AnyAsset);
@@ -1951,7 +2860,16 @@ impl BbeStudioUi {
             DockPanelId::Properties => {
                 self.sync_selection_with_explorer();
                 let textures = self.available_textures.clone();
-                render_properties_card_with_assets(self, ui, content_rect, &textures);
+                let meshes = self.available_meshes.clone();
+                let audio = self.available_audio.clone();
+                render_properties_card_with_all_assets(
+                    self,
+                    ui,
+                    content_rect,
+                    &textures,
+                    &meshes,
+                    &audio,
+                );
             }
             DockPanelId::Output => {
                 render_bottom_dock_card(self, ui, content_rect);
@@ -1964,9 +2882,20 @@ impl BbeStudioUi {
         ui: &mut egui::Ui,
         area: Rect,
         zones: &DockZoneRects,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, bool, bool, bool, bool) {
         let hit_t = DockMetrics::SPLITTER_HIT_THICKNESS;
         let gap = DockMetrics::GAP;
+
+        let right_occupied = zones
+            .right_top
+            .or(zones.right_bottom)
+            .map(|r| r.width() + gap)
+            .unwrap_or(0.0);
+        let left_occupied = zones
+            .left_top
+            .or(zones.left_bottom)
+            .map(|r| r.width() + gap)
+            .unwrap_or(0.0);
 
         let mut left_hovered = false;
         if let Some(left_ref) = zones.left_top.or(zones.left_bottom) {
@@ -1986,7 +2915,6 @@ impl BbeStudioUi {
             }
             if left_resp.double_clicked() {
                 self.explorer_minimized = false;
-                self.panel_layout.explorer_width = DockMetrics::EXPLORER_DEFAULT_W;
                 self.dock.set_left_width_target(DockMetrics::EXPLORER_DEFAULT_W);
             }
             if left_resp.drag_started() || left_resp.dragged() {
@@ -1997,15 +2925,19 @@ impl BbeStudioUi {
                         self.explorer_minimized = true;
                     } else {
                         self.explorer_minimized = false;
-                        let clamped = target_w
+                        let max_allowed = (area.width()
+                            - right_occupied
+                            - gap
+                            - DockMetrics::VIEWPORT_MIN_W)
                             .clamp(DockMetrics::EXPLORER_MIN_W, DockMetrics::EXPLORER_MAX_W);
-                        self.panel_layout.explorer_width = clamped;
+                        let clamped = target_w.clamp(DockMetrics::EXPLORER_MIN_W, max_allowed);
                         self.dock.set_left_width_target(clamped);
                     }
                 }
             }
         }
 
+        let mut left_v_hovered = false;
         if let (Some(lt), Some(lb)) = (zones.left_top, zones.left_bottom) {
             let split_cy = (lt.bottom() + lb.top()) * 0.5;
             let split_hit = Rect::from_center_size(
@@ -2017,7 +2949,8 @@ impl BbeStudioUi {
                 Id::new("bbe_splitter_left_v"),
                 Sense::click_and_drag(),
             );
-            if split_resp.hovered() || split_resp.dragged() {
+            left_v_hovered = split_resp.hovered() || split_resp.dragged();
+            if left_v_hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
             }
             if split_resp.double_clicked() {
@@ -2051,7 +2984,6 @@ impl BbeStudioUi {
             }
             if right_resp.double_clicked() {
                 self.properties_minimized = false;
-                self.panel_layout.properties_width = DockMetrics::PROPERTIES_DEFAULT_W;
                 self.dock
                     .set_right_width_target(DockMetrics::PROPERTIES_DEFAULT_W);
             }
@@ -2063,15 +2995,19 @@ impl BbeStudioUi {
                         self.properties_minimized = true;
                     } else {
                         self.properties_minimized = false;
-                        let clamped = target_w
+                        let max_allowed = (area.width()
+                            - left_occupied
+                            - gap
+                            - DockMetrics::VIEWPORT_MIN_W)
                             .clamp(DockMetrics::PROPERTIES_MIN_W, DockMetrics::PROPERTIES_MAX_W);
-                        self.panel_layout.properties_width = clamped;
+                        let clamped = target_w.clamp(DockMetrics::PROPERTIES_MIN_W, max_allowed);
                         self.dock.set_right_width_target(clamped);
                     }
                 }
             }
         }
 
+        let mut right_v_hovered = false;
         if let (Some(rt), Some(rb)) = (zones.right_top, zones.right_bottom) {
             let split_cy = (rt.bottom() + rb.top()) * 0.5;
             let split_hit = Rect::from_center_size(
@@ -2083,7 +3019,8 @@ impl BbeStudioUi {
                 Id::new("bbe_splitter_right_v"),
                 Sense::click_and_drag(),
             );
-            if split_resp.hovered() || split_resp.dragged() {
+            right_v_hovered = split_resp.hovered() || split_resp.dragged();
+            if right_v_hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
             }
             if split_resp.double_clicked() {
@@ -2116,7 +3053,6 @@ impl BbeStudioUi {
                 ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
             }
             if bot_resp.double_clicked() {
-                self.panel_layout.bottom_dock_height = DockMetrics::BOTTOM_DEFAULT_H;
                 self.dock
                     .set_bottom_height_target(DockMetrics::BOTTOM_DEFAULT_H);
             }
@@ -2125,12 +3061,12 @@ impl BbeStudioUi {
                 if let Some(pos) = bot_resp.interact_pointer_pos() {
                     let target_h = (area.bottom() - pos.y).max(0.0);
                     if target_h < DockMetrics::BOTTOM_COLLAPSE_THRESHOLD {
-                        self.bottom_expanded = false;
+                        self.set_bottom_expanded(false);
                     } else {
                         let max_h = (area.height() * DockMetrics::BOTTOM_MAX_FRAC)
+                            .min((area.height() - gap - DockMetrics::VIEWPORT_MIN_H).max(0.0))
                             .max(DockMetrics::BOTTOM_MIN_H);
                         let clamped = target_h.clamp(DockMetrics::BOTTOM_MIN_H, max_h);
-                        self.panel_layout.bottom_dock_height = clamped;
                         self.dock.set_bottom_height_target(clamped);
                     }
                 }
@@ -2141,7 +3077,13 @@ impl BbeStudioUi {
             self.panel_layout.active_splitter = None;
         }
 
-        (left_hovered, right_hovered, bottom_hovered)
+        (
+            left_hovered,
+            right_hovered,
+            bottom_hovered,
+            left_v_hovered,
+            right_v_hovered,
+        )
     }
 
     fn paint_dock_zone_splitters(
@@ -2151,6 +3093,8 @@ impl BbeStudioUi {
         left_hovered: bool,
         right_hovered: bool,
         bottom_hovered: bool,
+        left_v_hovered: bool,
+        right_v_hovered: bool,
     ) {
         let p = ui.painter();
         let gap = DockMetrics::GAP;
@@ -2170,6 +3114,19 @@ impl BbeStudioUi {
             p.rect_filled(left_pill, CornerRadius::same(2), left_col);
         }
 
+        if let (Some(lt), Some(lb)) = (zones.left_top, zones.left_bottom) {
+            let col = if left_v_hovered {
+                Palette::BORDER_BRIGHT
+            } else {
+                Palette::BORDER
+            };
+            let pill = Rect::from_center_size(
+                pos2(lt.center().x, (lt.bottom() + lb.top()) * 0.5),
+                vec2(28.0, 3.0),
+            );
+            p.rect_filled(pill, CornerRadius::same(2), col);
+        }
+
         if let Some(right_ref) = zones.right_top.or(zones.right_bottom) {
             let right_col = if self.panel_layout.active_splitter == Some(DockSplitter::Right) {
                 Palette::ACCENT
@@ -2183,6 +3140,19 @@ impl BbeStudioUi {
                 vec2(3.0, 32.0),
             );
             p.rect_filled(right_pill, CornerRadius::same(2), right_col);
+        }
+
+        if let (Some(rt), Some(rb)) = (zones.right_top, zones.right_bottom) {
+            let col = if right_v_hovered {
+                Palette::BORDER_BRIGHT
+            } else {
+                Palette::BORDER
+            };
+            let pill = Rect::from_center_size(
+                pos2(rt.center().x, (rt.bottom() + rb.top()) * 0.5),
+                vec2(28.0, 3.0),
+            );
+            p.rect_filled(pill, CornerRadius::same(2), col);
         }
 
         if self.bottom_expanded && zones.bottom.is_some() {
@@ -2307,6 +3277,46 @@ impl BbeStudioUi {
                             });
                     });
                 });
+
+                if !self.storage_access_granted {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(Palette::BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}  Storage access not granted — projects save to app-private storage.",
+                                        icons::HARD_DRIVE
+                                    ))
+                                    .size(10.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("Grant Access")
+                                                    .size(10.0)
+                                                    .strong()
+                                                    .color(Palette::BG_DEEP),
+                                            )
+                                            .fill(Palette::ACCENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(5))
+                                            .min_size(vec2(84.0, 22.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.pending_storage_access_request = true;
+                                    }
+                                });
+                            });
+                        });
+                }
 
                 ui.add_space(12.0);
                 let query = self.project_search.trim().to_ascii_lowercase();
@@ -2643,32 +3653,88 @@ impl BbeStudioUi {
         }
         self.hamburger_opened_this_frame = false;
         TopBottomPanel::top("bbe_top_menu_bar")
-            .exact_height(38.0)
+            .exact_height(40.0)
             .frame(
                 Frame::new()
                     .fill(Palette::BG_BAR)
                     .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                    .inner_margin(Margin::symmetric(10, 4)),
+                    .inner_margin(Margin::symmetric(10, 6)),
             )
             .show(ctx, |ui| {
+                let bar_rect = ui.max_rect();
+                let bar_h = 28.0_f32;
+                let narrow = bar_rect.width() < 760.0;
+                let compact = bar_rect.width() < 660.0;
+                let item_gap = if compact { 4.0_f32 } else { 5.0_f32 };
+                let right_reserved = if bar_rect.width() >= 540.0 {
+                    if compact {
+                        78.0_f32
+                    } else if narrow {
+                        84.0_f32
+                    } else {
+                        96.0_f32
+                    }
+                } else {
+                    36.0_f32
+                };
+                let center_cluster_w = if compact {
+                    238.0_f32
+                } else if narrow {
+                    268.0_f32
+                } else {
+                    316.0_f32
+                };
+                let left_tools_w = 2.0 + 28.0 * 3.0 + item_gap * 4.0;
+                let avail_proj_w = (bar_rect.width()
+                    - left_tools_w
+                    - center_cluster_w
+                    - right_reserved
+                    - 10.0)
+                    .max(36.0);
+                let max_proj_w = if compact {
+                    76.0_f32
+                } else if narrow {
+                    96.0_f32
+                } else {
+                    148.0_f32
+                }
+                .min(avail_proj_w);
+
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = item_gap;
+
+                    let max_chars = ((max_proj_w - 18.0) / 6.2).floor().max(4.0) as usize;
+                    let proj_label = truncate_label(&self.cached_top_proj_label, max_chars);
                     let hub_btn = ui
-                        .add(
-                            Button::new(
-                                RichText::new(self.cached_top_proj_label.as_str())
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Palette::TEXT_PRIMARY),
+                        .scope(|ui| {
+                            ui.set_max_width(max_proj_w);
+                            ui.add(
+                                Button::new(
+                                    RichText::new(proj_label)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Palette::TEXT_PRIMARY),
+                                )
+                                .truncate()
+                                .fill(Palette::BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(vec2(0.0, bar_h)),
                             )
-                            .fill(Palette::BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(0.0, 26.0)),
-                        )
-                        .on_hover_text("Return to Project Hub");
+                            .on_hover_text("Return to Project Hub")
+                        })
+                        .inner;
                     if hub_btn.clicked() {
-                        self.confirm_quit_open = true;
+                        if self.settings.confirm_before_quit || self.dirty {
+                            self.confirm_quit_open = true;
+                        } else {
+                            if self.playtest_running {
+                                self.stop_playtest(actions);
+                            }
+                            self.active_project = None;
+                            self.project_name.clear();
+                            self.refresh_projects_cache();
+                        }
                         return;
                     }
 
@@ -2695,8 +3761,8 @@ impl BbeStudioUi {
                                     Palette::ROW_SEP
                                 },
                             ))
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(vec2(26.0, 26.0)),
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(28.0, bar_h)),
                         )
                         .on_hover_text("Undo (Ctrl+Z)")
                         .clicked()
@@ -2725,41 +3791,69 @@ impl BbeStudioUi {
                                     Palette::ROW_SEP
                                 },
                             ))
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(vec2(26.0, 26.0)),
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(28.0, bar_h)),
                         )
                         .on_hover_text("Redo (Ctrl+Shift+Z)")
                         .clicked()
                     {
                         self.redo();
                     }
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(icons::SAVE).size(12.0).color(if self.dirty {
-                                    Palette::WARNING
-                                } else {
-                                    Palette::TEXT_PRIMARY
-                                }),
-                            )
-                            .fill(if self.dirty {
-                                Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 34)
-                            } else {
-                                Palette::BG_SURFACE
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if self.dirty {
-                                    Palette::WARNING
-                                } else {
-                                    Palette::BORDER
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(5))
-                            .min_size(vec2(26.0, 26.0)),
-                        )
+
+                    let (save_rect, save_resp) =
+                        ui.allocate_exact_size(vec2(28.0, bar_h), Sense::click());
+                    if self.dirty {
+                        ui.painter().rect_stroke(
+                            save_rect.expand(2.5),
+                            CornerRadius::same(8),
+                            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)),
+                            egui::StrokeKind::Outside,
+                        );
+                        ui.painter().rect_stroke(
+                            save_rect.expand(1.0),
+                            CornerRadius::same(7),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 64)),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    let save_fill = if self.dirty {
+                        if save_resp.hovered() {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                        } else {
+                            Palette::BG_ACTIVE
+                        }
+                    } else if save_resp.hovered() {
+                        Palette::BG_HOVER
+                    } else {
+                        Palette::BG_SURFACE
+                    };
+                    let save_stroke = if self.dirty {
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 210))
+                    } else {
+                        Stroke::new(1.0_f32, Palette::BORDER)
+                    };
+                    ui.painter()
+                        .rect_filled(save_rect, CornerRadius::same(6), save_fill);
+                    ui.painter().rect_stroke(
+                        save_rect,
+                        CornerRadius::same(6),
+                        save_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        save_rect.center(),
+                        Align2::CENTER_CENTER,
+                        icons::SAVE,
+                        FontId::proportional(12.5),
+                        if self.dirty || save_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Palette::TEXT_SECONDARY
+                        },
+                    );
+                    if save_resp
                         .on_hover_text(if self.dirty {
-                            "Save Scene (Unsaved, Ctrl+S)"
+                            "Save Scene (Unsaved Changes, Ctrl+S)"
                         } else {
                             "Save Scene (Ctrl+S)"
                         })
@@ -2768,25 +3862,42 @@ impl BbeStudioUi {
                         self.save_active_scene();
                     }
 
-                    let center_pad = ((ui.available_width() - 410.0) * 0.42).max(10.0);
+                    let free_w = (ui.available_width() - right_reserved - center_cluster_w).max(0.0);
+                    let center_pad = if compact {
+                        (free_w * 0.45).max(2.0)
+                    } else {
+                        (free_w * 0.48).max(4.0)
+                    };
                     ui.add_space(center_pad);
 
+                    let pill_inner_h = bar_h - 4.0;
+                    let transport_btn_w = if compact { 24.0_f32 } else { 26.0_f32 };
                     Frame::new()
                         .fill(Palette::BG_SURFACE)
                         .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(4, 2))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(3, 2))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.0;
-                                ui.spacing_mut().button_padding = vec2(8.0, 2.0);
-                                let script_active = self.bottom_expanded
-                                    && self.bottom_tab == BottomTab::Script;
-                                let ui_active = self.workspace_mode == WorkspaceMode::Mode2D
-                                    || (self.top_ribbon_tab == 2 && !script_active);
+                            ui.set_height(pill_inner_h);
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.spacing_mut().button_padding = vec2(
+                                    if compact {
+                                        4.0
+                                    } else if narrow {
+                                        5.0
+                                    } else {
+                                        8.0
+                                    },
+                                    0.0,
+                                );
+                                let script_active = self.script_mode_active;
+                                let ui_active = !script_active
+                                    && (self.workspace_mode == WorkspaceMode::Mode2D
+                                        || self.top_ribbon_tab == 2);
                                 let model_active =
-                                    self.top_ribbon_tab == 1 && !ui_active && !script_active;
-                                let home_active = !model_active && !ui_active && !script_active;
+                                    !script_active && !ui_active && self.top_ribbon_tab == 1;
+                                let home_active = !script_active && !model_active && !ui_active;
 
                                 for (idx, lbl, active) in [
                                     (0u8, "Home", home_active),
@@ -2798,7 +3909,7 @@ impl BbeStudioUi {
                                         .add(
                                             Button::new(
                                                 RichText::new(lbl).size(10.5).color(if active {
-                                                    Palette::TEXT_PRIMARY
+                                                    Color32::WHITE
                                                 } else {
                                                     Palette::TEXT_MUTED
                                                 }),
@@ -2809,29 +3920,24 @@ impl BbeStudioUi {
                                                 Color32::TRANSPARENT
                                             })
                                             .stroke(Stroke::NONE)
-                                            .corner_radius(CornerRadius::same(5))
-                                            .min_size(vec2(0.0, 26.0)),
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(vec2(0.0, pill_inner_h)),
                                         )
                                         .clicked()
                                     {
                                         match idx {
                                             0 | 1 => {
+                                                self.script_mode_active = false;
                                                 self.top_ribbon_tab = idx;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                             }
                                             2 => {
+                                                self.script_mode_active = false;
                                                 self.top_ribbon_tab = 2;
                                                 self.ui_overlay_enabled = !self.ui_overlay_enabled;
                                             }
                                             3 => {
-                                                if self.bottom_expanded
-                                                    && self.bottom_tab == BottomTab::Script
-                                                {
-                                                    self.bottom_expanded = false;
-                                                } else {
-                                                    self.bottom_expanded = true;
-                                                    self.bottom_tab = BottomTab::Script;
-                                                }
+                                                self.script_mode_active = !self.script_mode_active;
                                             }
                                             _ => {}
                                         }
@@ -2840,36 +3946,44 @@ impl BbeStudioUi {
                             });
                         });
 
-                    ui.add_space(12.0);
+                    ui.add_space(if compact {
+                        4.0
+                    } else if narrow {
+                        6.0
+                    } else {
+                        10.0
+                    });
 
                     Frame::new()
                         .fill(Palette::BG_SURFACE)
                         .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::symmetric(4, 2))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(3, 2))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.set_height(pill_inner_h);
+                            ui.horizontal_centered(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.spacing_mut().button_padding = vec2(0.0, 0.0);
                                 let is_playing = self.playtest_running && !self.playtest_paused;
                                 let play_col = if is_playing {
-                                    Palette::SUCCESS
+                                    Color32::WHITE
                                 } else {
                                     Palette::TEXT_PRIMARY
                                 };
                                 let play_fill = if is_playing {
-                                    Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 34)
+                                    Palette::BG_ACTIVE
                                 } else {
                                     Color32::TRANSPARENT
                                 };
                                 if ui
                                     .add(
                                         Button::new(
-                                            RichText::new(icons::PLAY).size(12.5).color(play_col),
+                                            RichText::new(icons::PLAY).size(12.0).color(play_col),
                                         )
                                         .fill(play_fill)
                                         .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(5))
-                                        .min_size(vec2(28.0, 26.0)),
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(transport_btn_w, pill_inner_h)),
                                     )
                                     .on_hover_text("Play")
                                     .clicked()
@@ -2882,24 +3996,24 @@ impl BbeStudioUi {
                                 }
 
                                 let pause_col = if self.playtest_paused {
-                                    Palette::WARNING
+                                    Color32::WHITE
                                 } else {
                                     Palette::TEXT_MUTED
                                 };
                                 let pause_fill = if self.playtest_paused {
-                                    Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 34)
+                                    Palette::BG_ACTIVE
                                 } else {
                                     Color32::TRANSPARENT
                                 };
                                 if ui
                                     .add(
                                         Button::new(
-                                            RichText::new(icons::PAUSE).size(12.0).color(pause_col),
+                                            RichText::new(icons::PAUSE).size(11.5).color(pause_col),
                                         )
                                         .fill(pause_fill)
                                         .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(5))
-                                        .min_size(vec2(28.0, 26.0)),
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(transport_btn_w, pill_inner_h)),
                                     )
                                     .on_hover_text("Pause")
                                     .clicked()
@@ -2908,24 +4022,24 @@ impl BbeStudioUi {
                                 }
 
                                 let stop_col = if self.playtest_running {
-                                    Palette::DANGER
+                                    Color32::WHITE
                                 } else {
                                     Palette::TEXT_MUTED
                                 };
                                 let stop_fill = if self.playtest_running {
-                                    Color32::from_rgba_unmultiplied(0xEB, 0x57, 0x57, 30)
+                                    Palette::BG_ACTIVE
                                 } else {
                                     Color32::TRANSPARENT
                                 };
                                 if ui
                                     .add(
                                         Button::new(
-                                            RichText::new(icons::SQUARE).size(11.0).color(stop_col),
+                                            RichText::new(icons::SQUARE).size(10.5).color(stop_col),
                                         )
                                         .fill(stop_fill)
                                         .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(5))
-                                        .min_size(vec2(28.0, 26.0)),
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(transport_btn_w, pill_inner_h)),
                                     )
                                     .on_hover_text("Stop")
                                     .clicked()
@@ -2940,7 +4054,7 @@ impl BbeStudioUi {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         let (menu_rect, menu_resp) =
-                            ui.allocate_exact_size(vec2(28.0, 26.0), Sense::click());
+                            ui.allocate_exact_size(vec2(28.0, bar_h), Sense::click());
                         let menu_fill = if self.hamburger_menu_open {
                             Palette::BG_ACTIVE
                         } else if menu_resp.hovered() {
@@ -2975,11 +4089,13 @@ impl BbeStudioUi {
                             self.hamburger_menu_open = !self.hamburger_menu_open;
                             self.hamburger_opened_this_frame = self.hamburger_menu_open;
                         }
-                        ui.label(
-                            RichText::new(self.fps_text_cache.as_str())
-                                .size(10.0)
-                                .color(Palette::TEXT_MUTED),
-                        );
+                        if bar_rect.width() >= 540.0 {
+                            ui.label(
+                                RichText::new(self.fps_text_cache.as_str())
+                                    .size(10.0)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        }
                     });
                 });
             });
@@ -2989,9 +4105,9 @@ impl BbeStudioUi {
         if self.console_logs.is_empty() {
             self.error_log_count = 0;
         }
-        let has_sel = self.selected_node_id.is_some();
+        let sel_count = self.scene.effective_selected_ids().len();
         let node_count = self.scene.nodes.len();
-        let left_key = (self.gizmo_mode, has_sel, node_count);
+        let left_key = (self.gizmo_mode, sel_count, node_count);
         if self.cached_status_left_key != left_key {
             self.cached_status_left_key = left_key;
             let tool_name = match self.gizmo_mode {
@@ -3000,7 +4116,6 @@ impl BbeStudioUi {
                 GizmoMode::Rotate => "Rotate tool",
                 GizmoMode::Scale => "Scale tool",
             };
-            let sel_count = usize::from(has_sel);
             self.cached_status_left.clear();
             let _ = std::fmt::Write::write_fmt(
                 &mut self.cached_status_left,
@@ -3065,7 +4180,23 @@ impl BbeStudioUi {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let scene_tag = if self.dirty {
+                        format!("{}*", self.active_scene_name)
+                    } else {
+                        self.active_scene_name.clone()
+                    };
+                    ui.label(
+                        RichText::new(scene_tag)
+                            .size(9.5)
+                            .strong()
+                            .color(if self.dirty {
+                                Color32::WHITE
+                            } else {
+                                Palette::TEXT_SECONDARY
+                            }),
+                    );
+                    ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
                     ui.label(
                         RichText::new(self.cached_status_left.as_str())
                             .size(9.5)
@@ -3074,8 +4205,8 @@ impl BbeStudioUi {
 
                     let script_col = if !syntax_ok {
                         Palette::DANGER
-                    } else if self.bottom_expanded && self.bottom_tab == BottomTab::Script {
-                        Palette::TEXT_PRIMARY
+                    } else if self.script_mode_active {
+                        Color32::WHITE
                     } else {
                         Palette::TEXT_MUTED
                     };
@@ -3088,78 +4219,59 @@ impl BbeStudioUi {
                             )
                             .frame(false),
                         )
+                        .on_hover_text("Toggle Center Script Editor")
                         .clicked()
                     {
-                        if self.bottom_expanded && self.bottom_tab == BottomTab::Script {
-                            self.bottom_expanded = false;
-                        } else {
-                            self.bottom_expanded = true;
-                            self.bottom_tab = BottomTab::Script;
-                        }
+                        self.script_mode_active = !self.script_mode_active;
                     }
 
-                    ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
-
-                    for panel_id in [
-                        DockPanelId::Explorer,
-                        DockPanelId::Files,
-                        DockPanelId::Properties,
-                        DockPanelId::Output,
-                    ] {
-                        let open = self.is_panel_open(panel_id);
-                        let label_text = if panel_id == DockPanelId::Output {
-                            self.cached_status_output.as_str()
-                        } else {
-                            panel_id.title()
-                        };
-                        let text_col = if panel_id == DockPanelId::Output && error_count > 0 {
-                            Palette::DANGER
-                        } else if open {
-                            Palette::TEXT_PRIMARY
-                        } else {
-                            Palette::TEXT_MUTED
-                        };
-                        let pill_fill = if open {
-                            Palette::BG_ACTIVE
-                        } else {
-                            Palette::BG_SURFACE
-                        };
-                        let pill_stroke = if open {
-                            Stroke::new(1.0_f32, Palette::BORDER_BRIGHT)
-                        } else {
-                            Stroke::new(1.0_f32, Palette::BORDER)
-                        };
-                        ui.spacing_mut().button_padding = vec2(6.0, 1.0);
-                        if ui
-                            .add(
-                                Button::new(RichText::new(label_text).size(9.0).color(text_col))
-                                    .fill(pill_fill)
-                                    .stroke(pill_stroke)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .min_size(vec2(0.0, 17.0)),
-                            )
-                            .clicked()
-                        {
-                            self.toggle_panel(panel_id);
+                    let bottom_restore = self.bottom_rail_panels();
+                    if !bottom_restore.is_empty() {
+                        ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
+                        for panel_id in bottom_restore {
+                            let (btn_rect, btn_resp) =
+                                ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
+                            let fill = if btn_resp.hovered() {
+                                Palette::BG_HOVER
+                            } else {
+                                Palette::BG_SURFACE
+                            };
+                            ui.painter()
+                                .rect_filled(btn_rect, CornerRadius::same(4), fill);
+                            ui.painter().rect_stroke(
+                                btn_rect,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0_f32, Palette::BORDER),
+                                egui::StrokeKind::Inside,
+                            );
+                            let is_output = panel_id == DockPanelId::Output;
+                            ui.painter().text(
+                                btn_rect.center(),
+                                Align2::CENTER_CENTER,
+                                panel_id.icon(),
+                                FontId::proportional(10.5),
+                                if (is_output && error_count > 0) || btn_resp.hovered() {
+                                    Color32::WHITE
+                                } else {
+                                    Palette::TEXT_MUTED
+                                },
+                            );
+                            if is_output && error_count > 0 {
+                                ui.painter().circle_filled(
+                                    pos2(btn_rect.right() - 3.5, btn_rect.top() + 3.5),
+                                    2.2,
+                                    Palette::DANGER,
+                                );
+                            }
+                            let hover_label = if is_output {
+                                self.cached_status_output.clone()
+                            } else {
+                                format!("Restore {}", panel_id.title())
+                            };
+                            if btn_resp.on_hover_text(hover_label).clicked() {
+                                self.restore_panel(panel_id);
+                            }
                         }
-                    }
-
-                    ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
-                    let files_open = self.is_panel_open(DockPanelId::Files);
-                    let assets_col =
-                        if files_open || (self.bottom_expanded && self.bottom_tab == BottomTab::Assets) {
-                            Palette::TEXT_PRIMARY
-                        } else {
-                            Palette::TEXT_MUTED
-                        };
-                    if ui
-                        .add(
-                            Button::new(RichText::new("Assets").size(9.5).color(assets_col))
-                                .frame(false),
-                        )
-                        .clicked()
-                    {
-                        self.restore_panel(DockPanelId::Files);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3316,8 +4428,8 @@ impl BbeStudioUi {
         }
     }
 
-    fn apply_color_target(&mut self, target: &ColorTarget, rgb: [f32; 3]) {
-        self.push_undo();
+    fn apply_color_target_rgba_no_undo(&mut self, target: &ColorTarget, rgba: [f32; 4]) {
+        let rgb = [rgba[0], rgba[1], rgba[2]];
         match *target {
             ColorTarget::NodeBaseColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {
@@ -3334,47 +4446,66 @@ impl BbeStudioUi {
             }
             ColorTarget::NodeUiColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {
-                    node.ui.color[0] = rgb[0];
-                    node.ui.color[1] = rgb[1];
-                    node.ui.color[2] = rgb[2];
+                    node.ui.color = rgba;
                 }
             }
             ColorTarget::NodeSprite2DColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {
-                    node.node_2d.color[0] = rgb[0];
-                    node.node_2d.color[1] = rgb[1];
-                    node.node_2d.color[2] = rgb[2];
+                    node.node_2d.color = rgba;
                 }
             }
             ColorTarget::NodeTilemap2DColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {
-                    node.tilemap_2d.color[0] = rgb[0];
-                    node.tilemap_2d.color[1] = rgb[1];
-                    node.tilemap_2d.color[2] = rgb[2];
+                    node.tilemap_2d.color = rgba;
                 }
             }
             ColorTarget::NodeParticleColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {
-                    node.particles.color[0] = rgb[0];
-                    node.particles.color[1] = rgb[1];
-                    node.particles.color[2] = rgb[2];
+                    node.particles.color = rgba;
                 }
             }
         }
-        self.dirty = true;
         self.bump_scene_revision();
     }
 
     fn render_modals(&mut self, ctx: &egui::Context, actions: &mut Vec<StudioAction>) {
         if let Some(mut picker) = self.color_picker.take() {
-            match render_color_wheel_modal(ctx, &mut picker) {
+            let mut preview_rgba: Option<[f32; 4]> = None;
+            let outcome = render_color_wheel_modal_with_preview(ctx, &mut picker, |rgba| {
+                preview_rgba = Some(rgba);
+            });
+            if let Some(rgba) = preview_rgba {
+                if !self.color_picker_undo_pushed {
+                    self.push_undo();
+                    self.color_picker_undo_pushed = true;
+                }
+                self.apply_color_target_rgba_no_undo(&picker.target, rgba);
+                self.dirty = true;
+            }
+            match outcome {
                 ColorPickerOutcome::Open => {
                     self.color_picker = Some(picker);
                 }
                 ColorPickerOutcome::Applied(rgb) => {
-                    self.apply_color_target(&picker.target, rgb);
+                    if !self.color_picker_undo_pushed {
+                        self.push_undo();
+                    }
+                    self.apply_color_target_rgba_no_undo(
+                        &picker.target,
+                        [rgb[0], rgb[1], rgb[2], picker.state.alpha],
+                    );
+                    self.dirty = true;
+                    self.color_picker_undo_pushed = false;
                 }
-                ColorPickerOutcome::Cancelled => {}
+                ColorPickerOutcome::Cancelled => {
+                    let orig = picker.state.original_rgb;
+                    let orig_a = picker.state.original_alpha;
+                    self.apply_color_target_rgba_no_undo(
+                        &picker.target,
+                        [orig[0], orig[1], orig[2], orig_a],
+                    );
+                    self.color_picker_undo_pushed = false;
+                }
             }
         }
 
@@ -3606,6 +4737,10 @@ impl BbeStudioUi {
                         egui::TextEdit::singleline(&mut self.new_scene_name)
                             .desired_width(f32::INFINITY),
                     );
+                    if let Some(err) = self.new_scene_error.as_deref() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(err).size(10.0).color(Palette::DANGER));
+                    }
                 },
                 |ui| {
                     if ui
@@ -3649,7 +4784,15 @@ impl BbeStudioUi {
             if create_scene {
                 if let Some(proj) = self.active_project.clone() {
                     let name = self.new_scene_name.trim().to_string();
-                    if !name.is_empty() {
+                    if name.is_empty() {
+                        self.new_scene_error = Some("Scene name cannot be empty.".to_string());
+                    } else if self.cached_scenes.iter().any(|s| s.eq_ignore_ascii_case(&name)) {
+                        self.new_scene_error = Some(format!("Scene '{name}' already exists."));
+                    } else {
+                        if self.dirty {
+                            self.save_active_scene();
+                        }
+                        self.new_scene_error = None;
                         let doc = SceneDocument::from_template(&name, "empty_3d");
                         if self.storage.save_scene(&proj, &name, &doc).is_ok() {
                             self.scene = doc;
@@ -3672,6 +4815,7 @@ impl BbeStudioUi {
                 }
             } else if close {
                 self.new_scene_modal = false;
+                self.new_scene_error = None;
             }
         }
 
@@ -3700,14 +4844,18 @@ impl BbeStudioUi {
                 ctx,
                 &mut self.project_settings_open,
                 &mut self.project_settings_tab,
-                &mut self.settings,
-                &proj_name,
+                &mut self.project_settings,
                 &proj_path_str,
                 &mut export_requested,
             );
             if changed {
-                self.settings_dirty = true;
-                self.apply_settings();
+                if let Err(e) = self
+                    .storage
+                    .save_project_settings(&proj_name, &self.project_settings)
+                {
+                    self.log_error(format!("Failed saving project.json: {e}"));
+                }
+                self.bump_scene_revision();
             }
             if export_requested {
                 let out_path = proj_path.join(format!("{}.bbpak", self.project_settings.app_name));
@@ -3785,15 +4933,16 @@ impl BbeStudioUi {
                 if let (Some(proj), Some(sel_id)) =
                     (self.active_project.clone(), self.selected_node_id)
                 {
-                    if let Some(node) = self.scene.node_by_id(sel_id).cloned() {
-                        let name = self.prefab_name_buf.clone();
-                        match self.storage.save_prefab(&proj, &name, &node) {
-                            Ok(()) => {
-                                self.refresh_project_assets_cache();
-                                self.log_info(format!("Saved prefab '{name}'"));
-                            }
-                            Err(e) => self.log_error(format!("Prefab save failed: {e}")),
+                    let name = self.prefab_name_buf.clone();
+                    match self
+                        .storage
+                        .save_prefab_subtree(&proj, &name, &self.scene, sel_id)
+                    {
+                        Ok(()) => {
+                            self.refresh_project_assets_cache();
+                            self.log_info(format!("Saved prefab '{name}'"));
                         }
+                        Err(e) => self.log_error(format!("Prefab save failed: {e}")),
                     }
                 }
                 self.save_prefab_modal = false;
@@ -3895,6 +5044,7 @@ impl BbeStudioUi {
                 }
                 self.save_active_scene();
                 self.active_project = None;
+                self.project_name.clear();
                 self.confirm_quit_open = false;
                 self.refresh_projects_cache();
             } else if leave_unsaved {
@@ -3903,13 +5053,166 @@ impl BbeStudioUi {
                 }
                 self.dirty = false;
                 self.active_project = None;
+                self.project_name.clear();
                 self.confirm_quit_open = false;
                 self.refresh_projects_cache();
             } else if cancel {
                 self.confirm_quit_open = false;
             }
         }
+
+        if let Some(old_scene) = self.rename_scene_modal.clone() {
+            let mut close = false;
+            let mut do_rename = false;
+            let outcome = show_draggable_modal(
+                ctx,
+                "bbe_rename_scene_modal",
+                "Rename Scene",
+                vec2(292.0, 146.0),
+                true,
+                |ui| {
+                    apply_input_visuals(ui);
+                    ui.label(
+                        RichText::new("New Scene Name")
+                            .size(10.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.rename_scene_buf)
+                            .desired_width(f32::INFINITY),
+                    );
+                },
+                |ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Rename")
+                                    .size(11.0)
+                                    .strong()
+                                    .color(Palette::BG_DEEP),
+                            )
+                            .fill(Palette::ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(72.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        do_rename = true;
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Cancel")
+                                    .size(11.0)
+                                    .color(Palette::TEXT_SECONDARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(64.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                },
+            );
+            if outcome.closed {
+                close = true;
+            }
+            if do_rename {
+                let target = self.rename_scene_buf.trim().to_string();
+                match self.rename_scene(&old_scene, &target) {
+                    Ok(()) => {
+                        self.rename_scene_modal = None;
+                    }
+                    Err(e) => {
+                        self.log_error(e);
+                    }
+                }
+            } else if close {
+                self.rename_scene_modal = None;
+            }
+        }
     }
+
+    pub fn handle_back_button(&mut self, actions: &mut Vec<StudioAction>) -> bool {
+        if self.add_node_popup_open {
+            self.add_node_popup_open = false;
+            return true;
+        }
+        if self.save_prefab_modal {
+            self.save_prefab_modal = false;
+            return true;
+        }
+        if self.new_scene_modal {
+            self.new_scene_modal = false;
+            self.new_scene_error = None;
+            return true;
+        }
+        if self.rename_scene_modal.is_some() {
+            self.rename_scene_modal = None;
+            return true;
+        }
+        if self.snap_popover_open {
+            self.snap_popover_open = false;
+            return true;
+        }
+        if self.rename_project_modal.is_some() {
+            self.rename_project_modal = None;
+            return true;
+        }
+        if self.create_project_modal {
+            self.create_project_modal = false;
+            return true;
+        }
+        if self.hamburger_menu_open {
+            self.hamburger_menu_open = false;
+            return true;
+        }
+        if self.project_settings_open {
+            self.project_settings_open = false;
+            return true;
+        }
+        if self.settings_modal {
+            self.settings_modal = false;
+            return true;
+        }
+        if self.project_menu_open.is_some() {
+            self.project_menu_open = None;
+            return true;
+        }
+        if self.renaming_node_id.is_some() {
+            self.renaming_node_id = None;
+            return true;
+        }
+        if self.playtest_running {
+            self.stop_playtest(actions);
+            return true;
+        }
+        if self.script_mode_active {
+            self.script_mode_active = false;
+            return true;
+        }
+        if self.bottom_expanded {
+            self.set_bottom_expanded(false);
+            return true;
+        }
+        if self.active_project.is_some() {
+            if self.settings.confirm_before_quit || self.dirty {
+                self.confirm_quit_open = true;
+            } else {
+                self.active_project = None;
+                self.project_name.clear();
+                self.refresh_projects_cache();
+            }
+            return true;
+        }
+        false
+    }
+
 }
 
 fn hub_menu_item(ui: &mut egui::Ui, icon: &str, label: &str, color: Color32) -> bool {
@@ -4001,4 +5304,152 @@ fn hamburger_menu_row(ui: &mut egui::Ui, icon: &str, label: &str, checked: bool)
         });
     });
     resp.clicked()
+}
+
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars || max_chars < 4 {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+#[cfg(test)]
+mod wave4b_tests {
+    use super::*;
+    use bbe_renderer::PrimitiveShape;
+
+    fn make_studio(tag: &str) -> (BbeStudioUi, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_wave4b_{tag}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut studio = BbeStudioUi::new(dir.clone());
+        let project = studio
+            .storage
+            .create_project("Wave4B Long Project Name For Narrow Bar", "3D")
+            .expect("create project");
+        studio.open_created_project(project, "3D");
+        (studio, dir)
+    }
+
+    #[test]
+    fn side_and_bottom_rails_cover_partial_close_and_docked_bottom() {
+        let (mut studio, dir) = make_studio("rails");
+        assert!(studio.left_rail_panels().is_empty());
+        assert!(studio.right_rail_panels().is_empty());
+        assert_eq!(studio.bottom_rail_panels(), vec![DockPanelId::Output]);
+
+        studio.dock.remove_panel(DockPanelId::Files);
+        assert_eq!(studio.left_rail_panels(), vec![DockPanelId::Files]);
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let (_, left_rail, _, zones) = studio.compute_effective_dock_layout(area);
+        let rail = left_rail.expect("left rail shown while Explorer stays open");
+        let lt = zones.left_top.expect("Explorer stays open beside rail");
+        assert!(lt.left() >= rail.right());
+
+        studio.dock.move_panel(DockPanelId::Explorer, DockZone::RightTop);
+        studio.dock.remove_panel(DockPanelId::Properties);
+        assert_eq!(studio.right_rail_panels(), vec![DockPanelId::Properties]);
+        let (_, _, right_rail, zones2) = studio.compute_effective_dock_layout(area);
+        let rrail = right_rail.expect("right rail shown while Explorer stays right");
+        let rt = zones2.right_top.expect("right dock stays open beside rail");
+        assert!(rt.right() <= rrail.left());
+
+        studio.dock.restore_panel(DockPanelId::Files);
+        studio.dock.move_panel(DockPanelId::Files, DockZone::Bottom);
+        studio.set_bottom_expanded(false);
+        let bot = studio.bottom_rail_panels();
+        assert!(bot.contains(&DockPanelId::Output));
+        assert!(bot.contains(&DockPanelId::Files));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tonemap4_directional_shadow_distance_mesh3d_and_collider_wireframes() {
+        let (mut studio, dir) = make_studio("scene_sync");
+        assert_eq!(NodeKind::Mesh3D.primitive_shape(), Some(PrimitiveShape::Cube));
+
+        studio.scene.post_process.tonemap_mode = 4;
+        for n in &mut studio.scene.nodes {
+            if n.kind == NodeKind::SunLight {
+                n.light.enabled = false;
+            }
+        }
+        let dl_id = studio.scene.add_node(NodeKind::DirectionalLight, None);
+        if let Some(dl) = studio.scene.node_by_id_mut(dl_id) {
+            dl.light.enabled = true;
+            dl.light.cast_shadows = false;
+            dl.light.shadow_bias = 0.0025;
+            dl.light.shadow_distance = 135.0;
+        }
+
+        let tz_id = studio.scene.add_node(NodeKind::TriggerZone, None);
+        if let Some(tz) = studio.scene.node_by_id_mut(tz_id) {
+            tz.trigger.half_extents = [2.0, 3.0, 4.0];
+        }
+
+        let pl_id = studio.scene.add_node(NodeKind::Plane, None);
+        if let Some(pl) = studio.scene.node_by_id_mut(pl_id) {
+            pl.collider.enabled = true;
+            pl.collider.shape = ColliderShapeKind::Plane;
+            pl.collider.size = [5.0, 1.0, 6.0];
+            pl.transform.position = [10.0, 0.0, 0.0];
+            pl.transform.scale = [1.0, 1.0, 1.0];
+            pl.transform.rotation_deg = [0.0, 90.0, 0.0];
+            pl.collider.offset = [1.0, 0.0, 0.0];
+        }
+
+        studio.settings.show_collider_wireframes = true;
+        let mut params = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+
+        assert_eq!(params.tonemap_mode, 4);
+        assert!(!params.cast_shadows);
+        assert!((params.shadow_bias - 0.0025).abs() < 1e-5);
+        assert!((params.shadow_distance - 135.0).abs() < 1e-4);
+
+        let tz_wf = params
+            .collider_wireframes
+            .iter()
+            .find(|w| (w.scale[0] - 4.0).abs() < 1e-4 && (w.scale[1] - 6.0).abs() < 1e-4)
+            .expect("trigger zone wireframe with half_extents * 2");
+        assert!((tz_wf.scale[2] - 8.0).abs() < 1e-4);
+
+        let pl_wf = params
+            .collider_wireframes
+            .iter()
+            .find(|w| (w.scale[1] - 0.08).abs() < 1e-4 && (w.scale[0] - 5.0).abs() < 1e-4)
+            .expect("plane wireframe with thin 0.08 Y-scale");
+        assert!((pl_wf.position[0] - 10.0).abs() < 1e-3);
+        assert!((pl_wf.position[2] + 1.0).abs() < 1e-3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn top_bar_renders_cleanly_at_narrow_widths_without_panic() {
+        let (mut studio, dir) = make_studio("topbar");
+        let ctx = egui::Context::default();
+        for w in [540.0_f32, 600.0, 640.0, 1280.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(w, 360.0))),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                let mut actions = Vec::new();
+                studio.render_top_bar(ctx, 60.0, &mut actions);
+            });
+            assert!(studio.hamburger_btn_rect.is_some());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

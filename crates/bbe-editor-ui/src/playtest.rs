@@ -78,6 +78,22 @@ pub fn render_fullscreen_playtest(
                         {
                             studio.toggle_pause_playtest(actions);
                         }
+                        if studio.playtest_paused
+                            && ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(format!("{} Step", icons::SKIP_FORWARD))
+                                            .size(11.0)
+                                            .color(Palette::TEXT_PRIMARY),
+                                    )
+                                    .min_size(vec2(62.0, 25.0)),
+                                )
+                                .on_hover_text("Step Single Frame")
+                                .clicked()
+                        {
+                            studio.playtest_2d_elapsed += 1.0 / 60.0;
+                            actions.push(StudioAction::StepPlaytestFrame);
+                        }
                         if ui
                             .add(
                                 Button::new(
@@ -167,6 +183,22 @@ pub fn render_windowed_playtest(
                             .clicked()
                         {
                             studio.toggle_pause_playtest(actions);
+                        }
+                        if studio.playtest_paused
+                            && ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(format!("{} Step", icons::SKIP_FORWARD))
+                                            .size(10.5)
+                                            .color(Palette::TEXT_PRIMARY),
+                                    )
+                                    .min_size(vec2(56.0, 22.0)),
+                                )
+                                .on_hover_text("Step Single Frame")
+                                .clicked()
+                        {
+                            studio.playtest_2d_elapsed += 1.0 / 60.0;
+                            actions.push(StudioAction::StepPlaytestFrame);
                         }
                         if ui
                             .add(

@@ -18,6 +18,50 @@ const COMPONENT_FLOAT: u32 = 5126;
 
 const FBX_BINARY_MAGIC: &[u8; 21] = b"Kaydara FBX Binary  \0";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedTexture {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub extension: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedMaterial {
+    pub base_color: [f32; 4],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub emissive: [f32; 3],
+    pub double_sided: bool,
+    pub albedo_tex_index: Option<usize>,
+    pub normal_tex_index: Option<usize>,
+    pub orm_tex_index: Option<usize>,
+    pub emissive_tex_index: Option<usize>,
+    pub albedo_rel_path: Option<String>,
+    pub normal_rel_path: Option<String>,
+    pub orm_rel_path: Option<String>,
+    pub emissive_rel_path: Option<String>,
+}
+
+impl Default for ImportedMaterial {
+    fn default() -> Self {
+        Self {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            metallic: 0.0,
+            roughness: 1.0,
+            emissive: [0.0, 0.0, 0.0],
+            double_sided: false,
+            albedo_tex_index: None,
+            normal_tex_index: None,
+            orm_tex_index: None,
+            emissive_tex_index: None,
+            albedo_rel_path: None,
+            normal_rel_path: None,
+            orm_rel_path: None,
+            emissive_rel_path: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedMesh {
     pub positions: Vec<[f32; 3]>,
@@ -26,10 +70,15 @@ pub struct ImportedMesh {
     pub indices: Vec<u32>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
+    pub material: Option<ImportedMaterial>,
+    pub embedded_textures: Vec<ExtractedTexture>,
 }
 
 impl ImportedMesh {
     pub fn normalize_for_editor(&mut self) {
+        if self.uvs.len() != self.positions.len() {
+            self.uvs.resize(self.positions.len(), [0.0, 0.0]);
+        }
         if self.positions.is_empty() {
             self.bounds_min = [0.0; 3];
             self.bounds_max = [0.0; 3];
@@ -68,16 +117,32 @@ pub fn is_supported_model_extension(ext: &str) -> bool {
 }
 
 pub fn load_obj_str(src: &str) -> Result<ImportedMesh, String> {
-    let mut raw_positions: Vec<[f32; 3]> = Vec::new();
-    let mut raw_normals: Vec<[f32; 3]> = Vec::new();
-    let mut raw_uvs: Vec<[f32; 2]> = Vec::new();
+    load_obj_str_with_base(src, None)
+}
 
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut uvs: Vec<[f32; 2]> = Vec::new();
-    let mut explicit_normal: Vec<bool> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-    let mut dedup: HashMap<(usize, Option<usize>, Option<usize>), u32> = HashMap::new();
+pub fn load_obj_file(path: &Path) -> Result<ImportedMesh, String> {
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read OBJ file: {e}"))?;
+    load_obj_str_with_base(&src, path.parent())
+}
+
+pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
+    let est_verts = (src.len() / 64).max(32);
+    let mut raw_positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut raw_normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut raw_uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
+
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
+    let mut explicit_normal: Vec<bool> = Vec::with_capacity(est_verts);
+    let mut indices: Vec<u32> = Vec::with_capacity(est_verts.saturating_mul(3));
+    let mut dedup: HashMap<(usize, Option<usize>, Option<usize>), u32> =
+        HashMap::with_capacity(est_verts);
+    let mut face_verts: Vec<u32> = Vec::with_capacity(8);
+
+    let mut mtl_libs: Vec<String> = Vec::new();
+    let mut active_usemtl: Option<String> = None;
 
     for (line_idx, raw_line) in src.lines().enumerate() {
         let line = raw_line.trim();
@@ -89,6 +154,20 @@ pub fn load_obj_str(src: &str) -> Result<ImportedMesh, String> {
             continue;
         };
         match tag {
+            "mtllib" => {
+                let rest = line[tag.len()..].trim();
+                if !rest.is_empty() {
+                    mtl_libs.push(rest.to_string());
+                }
+            }
+            "usemtl" => {
+                if active_usemtl.is_none() {
+                    let rest = line[tag.len()..].trim();
+                    if !rest.is_empty() {
+                        active_usemtl = Some(rest.to_string());
+                    }
+                }
+            }
             "v" => {
                 let x = parse_f32_token(parts.next(), line_idx + 1, "v.x")?;
                 let y = parse_f32_token(parts.next(), line_idx + 1, "v.y")?;
@@ -107,7 +186,7 @@ pub fn load_obj_str(src: &str) -> Result<ImportedMesh, String> {
                 raw_uvs.push([u, v]);
             }
             "f" => {
-                let mut face_verts: Vec<u32> = Vec::new();
+                face_verts.clear();
                 for token in parts {
                     let (v_opt, vt_opt, vn_opt) = parse_obj_face_vertex(token, line_idx + 1)?;
                     let v_raw = v_opt.ok_or_else(|| {
@@ -178,6 +257,12 @@ pub fn load_obj_str(src: &str) -> Result<ImportedMesh, String> {
         }
     }
 
+    let (material, embedded_textures) = resolve_obj_material(
+        base_dir,
+        &mtl_libs,
+        active_usemtl.as_deref(),
+    );
+
     let (bounds_min, bounds_max) = compute_bounds(&positions);
     Ok(ImportedMesh {
         positions,
@@ -186,7 +271,293 @@ pub fn load_obj_str(src: &str) -> Result<ImportedMesh, String> {
         indices,
         bounds_min,
         bounds_max,
+        material,
+        embedded_textures,
     })
+}
+
+fn resolve_obj_material(
+    base_dir: Option<&Path>,
+    mtl_libs: &[String],
+    usemtl: Option<&str>,
+) -> (Option<ImportedMaterial>, Vec<ExtractedTexture>) {
+    let Some(dir) = base_dir else {
+        return (None, Vec::new());
+    };
+    let mut materials: HashMap<String, ImportedMaterial> = HashMap::new();
+    let mut first_name: Option<String> = None;
+    let mut mtl_dir = dir.to_path_buf();
+
+    for lib in mtl_libs {
+        let normalized = lib.replace('\\', "/");
+        let candidate = dir.join(&normalized);
+        let mtl_path = if candidate.is_file() {
+            candidate
+        } else if let Some(file_name) = Path::new(&normalized).file_name() {
+            let fallback = dir.join(file_name);
+            if fallback.is_file() {
+                fallback
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+        if let Ok(mtl_src) = std::fs::read_to_string(&mtl_path) {
+            if let Some(parent) = mtl_path.parent() {
+                mtl_dir = parent.to_path_buf();
+            }
+            let (parsed, first) = parse_mtl_str(&mtl_src);
+            if first_name.is_none() {
+                first_name = first;
+            }
+            for (k, v) in parsed {
+                materials.entry(k).or_insert(v);
+            }
+        }
+    }
+
+    let selected_key = usemtl
+        .filter(|name| materials.contains_key(*name))
+        .map(str::to_string)
+        .or(first_name);
+
+    let Some(mut mat) = selected_key.and_then(|k| materials.remove(&k)) else {
+        return (None, Vec::new());
+    };
+
+    let mut embedded_textures = Vec::new();
+    let mut path_to_idx: HashMap<String, usize> = HashMap::new();
+
+    if let Some(rel) = mat.albedo_rel_path.clone() {
+        if let Some(idx) = load_external_texture_if_exists(
+            &mtl_dir,
+            &rel,
+            &mut embedded_textures,
+            &mut path_to_idx,
+        ) {
+            mat.albedo_tex_index = Some(idx);
+        }
+    }
+    if let Some(rel) = mat.normal_rel_path.clone() {
+        if let Some(idx) = load_external_texture_if_exists(
+            &mtl_dir,
+            &rel,
+            &mut embedded_textures,
+            &mut path_to_idx,
+        ) {
+            mat.normal_tex_index = Some(idx);
+        }
+    }
+    if let Some(rel) = mat.orm_rel_path.clone() {
+        if let Some(idx) = load_external_texture_if_exists(
+            &mtl_dir,
+            &rel,
+            &mut embedded_textures,
+            &mut path_to_idx,
+        ) {
+            mat.orm_tex_index = Some(idx);
+        }
+    }
+    if let Some(rel) = mat.emissive_rel_path.clone() {
+        if let Some(idx) = load_external_texture_if_exists(
+            &mtl_dir,
+            &rel,
+            &mut embedded_textures,
+            &mut path_to_idx,
+        ) {
+            mat.emissive_tex_index = Some(idx);
+        }
+    }
+
+    (Some(mat), embedded_textures)
+}
+
+fn load_external_texture_if_exists(
+    base_dir: &Path,
+    rel_path: &str,
+    embedded_textures: &mut Vec<ExtractedTexture>,
+    path_to_idx: &mut HashMap<String, usize>,
+) -> Option<usize> {
+    let normalized = rel_path.replace('\\', "/");
+    if let Some(&existing) = path_to_idx.get(&normalized) {
+        return Some(existing);
+    }
+    let full = base_dir.join(&normalized);
+    let target = if full.is_file() {
+        full
+    } else if let Some(fname) = Path::new(&normalized).file_name() {
+        let fallback = base_dir.join(fname);
+        if fallback.is_file() {
+            fallback
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let bytes = std::fs::read(&target).ok()?;
+    let ext = detect_image_extension(&bytes, None, Some(&normalized));
+    let name = Path::new(&normalized)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .map(sanitize_texture_name)
+        .unwrap_or_else(|| format!("tex_{}", embedded_textures.len()));
+    let idx = embedded_textures.len();
+    embedded_textures.push(ExtractedTexture {
+        name,
+        bytes,
+        extension: ext,
+    });
+    path_to_idx.insert(normalized, idx);
+    Some(idx)
+}
+
+fn parse_mtl_str(src: &str) -> (HashMap<String, ImportedMaterial>, Option<String>) {
+    let mut materials: HashMap<String, ImportedMaterial> = HashMap::new();
+    let mut first_name: Option<String> = None;
+    let mut current_name: Option<String> = None;
+    let mut current_mat = ImportedMaterial::default();
+    let mut explicit_pr = false;
+
+    for raw_line in src.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else {
+            continue;
+        };
+        let rest = line[tag.len()..].trim();
+        match tag {
+            "newmtl" => {
+                if let Some(prev_name) = current_name.take() {
+                    materials.insert(prev_name, std::mem::take(&mut current_mat));
+                }
+                if !rest.is_empty() {
+                    if first_name.is_none() {
+                        first_name = Some(rest.to_string());
+                    }
+                    current_name = Some(rest.to_string());
+                    current_mat = ImportedMaterial::default();
+                    explicit_pr = false;
+                }
+            }
+            "Kd" => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                ) {
+                    current_mat.base_color[0] = r.clamp(0.0, 1.0);
+                    current_mat.base_color[1] = g.clamp(0.0, 1.0);
+                    current_mat.base_color[2] = b.clamp(0.0, 1.0);
+                }
+            }
+            "d" => {
+                if let Some(a) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
+                    current_mat.base_color[3] = a.clamp(0.0, 1.0);
+                }
+            }
+            "Tr" => {
+                if let Some(t) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
+                    current_mat.base_color[3] = (1.0 - t).clamp(0.0, 1.0);
+                }
+            }
+            "Ke" => {
+                if let (Some(r), Some(g), Some(b)) = (
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                    parts.next().and_then(|s| s.parse::<f32>().ok()),
+                ) {
+                    current_mat.emissive = [r.max(0.0), g.max(0.0), b.max(0.0)];
+                }
+            }
+            "Pr" => {
+                if let Some(r) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
+                    current_mat.roughness = r.clamp(0.0, 1.0);
+                    explicit_pr = true;
+                }
+            }
+            "Ns" => {
+                if !explicit_pr {
+                    if let Some(ns) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
+                        current_mat.roughness =
+                            (2.0 / (ns.max(0.0) + 2.0)).sqrt().clamp(0.04, 1.0);
+                    }
+                }
+            }
+            "Pm" => {
+                if let Some(m) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
+                    current_mat.metallic = m.clamp(0.0, 1.0);
+                }
+            }
+            "map_Kd" => {
+                if let Some(p) = extract_mtl_map_path(rest) {
+                    current_mat.albedo_rel_path = Some(p);
+                }
+            }
+            "map_Ke" => {
+                if let Some(p) = extract_mtl_map_path(rest) {
+                    current_mat.emissive_rel_path = Some(p);
+                }
+            }
+            "map_Bump" | "map_bump" | "bump" | "norm" => {
+                if let Some(p) = extract_mtl_map_path(rest) {
+                    current_mat.normal_rel_path = Some(p);
+                }
+            }
+            "map_Pr" | "map_Pm" | "map_Ns" => {
+                if current_mat.orm_rel_path.is_none() {
+                    if let Some(p) = extract_mtl_map_path(rest) {
+                        current_mat.orm_rel_path = Some(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(last_name) = current_name {
+        materials.insert(last_name, current_mat);
+    }
+
+    (materials, first_name)
+}
+
+fn extract_mtl_map_path(rest: &str) -> Option<String> {
+    let tokens: Vec<&str> = rest.split_whitespace().collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.starts_with('-') {
+            let skip = match tok {
+                "-bm" | "-boost" | "-texres" | "-imfchan" | "-clamp" | "-blendu" | "-blendv" => 2,
+                "-mm" => 3,
+                "-o" | "-s" | "-t" => {
+                    let mut k = 1usize;
+                    while i + k < tokens.len() && k <= 3 && tokens[i + k].parse::<f32>().is_ok() {
+                        k += 1;
+                    }
+                    k
+                }
+                _ => 2,
+            };
+            i += skip;
+        } else {
+            let joined = tokens[i..].join(" ").replace('\\', "/");
+            if !joined.is_empty() {
+                return Some(joined);
+            }
+            return None;
+        }
+    }
+    None
 }
 
 pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
@@ -269,7 +640,7 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
         }
     }
 
-    load_gltf_document(&root, &buffers)
+    load_gltf_document(&root, &buffers, None)
 }
 
 pub fn load_gltf_str(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
@@ -295,7 +666,7 @@ pub fn load_gltf_str(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh,
             }
         }
     }
-    load_gltf_document(&root, &buffers)
+    load_gltf_document(&root, &buffers, base_dir)
 }
 
 pub fn load_gltf_file(path: &Path) -> Result<ImportedMesh, String> {
@@ -323,11 +694,7 @@ pub fn load_model_file(path: &Path) -> Result<ImportedMesh, String> {
         .ok_or_else(|| "model file path has no extension".to_string())?;
 
     let mut mesh = match ext.as_str() {
-        "obj" => {
-            let src = std::fs::read_to_string(path)
-                .map_err(|e| format!("failed to read OBJ file: {e}"))?;
-            load_obj_str(&src)?
-        }
+        "obj" => load_obj_file(path)?,
         "glb" => {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read GLB file: {e}"))?;
@@ -378,6 +745,8 @@ struct MeshBuilder {
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
+    material: Option<ImportedMaterial>,
+    embedded_textures: Vec<ExtractedTexture>,
 }
 
 impl MeshBuilder {
@@ -387,7 +756,16 @@ impl MeshBuilder {
             normals: Vec::new(),
             uvs: Vec::new(),
             indices: Vec::new(),
+            material: None,
+            embedded_textures: Vec::new(),
         }
+    }
+
+    fn reserve(&mut self, verts: usize, indices: usize) {
+        self.positions.reserve(verts);
+        self.normals.reserve(verts);
+        self.uvs.reserve(verts);
+        self.indices.reserve(indices);
     }
 
     fn append_transformed(
@@ -410,12 +788,59 @@ impl MeshBuilder {
             Mat3::IDENTITY
         };
 
-        let mut world_positions = Vec::with_capacity(prim_positions.len());
+        let base_vertex = u32::try_from(self.positions.len())
+            .map_err(|_| "combined mesh exceeds u32 vertex limit".to_string())?;
+        let vert_count = prim_positions.len();
+        let tri_count = (prim_indices.len() / 3) * 3;
+        self.reserve(vert_count, tri_count);
+
+        if let Some(raw_norms) = prim_normals {
+            for &p in prim_positions {
+                self.positions
+                    .push(world.transform_point3(Vec3::from(p)).to_array());
+            }
+            for &n in raw_norms {
+                self.normals
+                    .push(normalize3((normal_mat * Vec3::from(n)).to_array()));
+            }
+            if prim_uvs.len() >= vert_count {
+                self.uvs.extend_from_slice(&prim_uvs[..vert_count]);
+            } else {
+                self.uvs.extend_from_slice(prim_uvs);
+                self.uvs
+                    .resize(self.positions.len(), [0.0, 0.0]);
+            }
+            for tri in prim_indices.chunks_exact(3) {
+                let (i0, i1, i2) = if flip_winding {
+                    (tri[0], tri[2], tri[1])
+                } else {
+                    (tri[0], tri[1], tri[2])
+                };
+                self.indices.push(
+                    base_vertex
+                        .checked_add(i0)
+                        .ok_or_else(|| "combined mesh index overflow".to_string())?,
+                );
+                self.indices.push(
+                    base_vertex
+                        .checked_add(i1)
+                        .ok_or_else(|| "combined mesh index overflow".to_string())?,
+                );
+                self.indices.push(
+                    base_vertex
+                        .checked_add(i2)
+                        .ok_or_else(|| "combined mesh index overflow".to_string())?,
+                );
+            }
+            return Ok(());
+        }
+
+        let mut world_positions = Vec::with_capacity(vert_count);
         for &p in prim_positions {
             world_positions.push(world.transform_point3(Vec3::from(p)).to_array());
         }
 
-        let mut tri_indices = Vec::with_capacity(prim_indices.len());
+        let mut tri_indices = Vec::with_capacity(tri_count);
         for tri in prim_indices.chunks_exact(3) {
             if flip_winding {
                 tri_indices.push(tri[0]);
@@ -428,20 +853,15 @@ impl MeshBuilder {
             }
         }
 
-        let world_normals: Vec<[f32; 3]> = if let Some(raw_norms) = prim_normals {
-            raw_norms
-                .iter()
-                .map(|&n| normalize3((normal_mat * Vec3::from(n)).to_array()))
-                .collect()
-        } else {
-            compute_smooth_normals(&world_positions, &tri_indices)
-        };
-
-        let base_vertex = u32::try_from(self.positions.len())
-            .map_err(|_| "combined mesh exceeds u32 vertex limit".to_string())?;
+        let world_normals = compute_smooth_normals(&world_positions, &tri_indices);
         self.positions.extend_from_slice(&world_positions);
         self.normals.extend_from_slice(&world_normals);
-        self.uvs.extend_from_slice(prim_uvs);
+        if prim_uvs.len() >= vert_count {
+            self.uvs.extend_from_slice(&prim_uvs[..vert_count]);
+        } else {
+            self.uvs.extend_from_slice(prim_uvs);
+            self.uvs.resize(self.positions.len(), [0.0, 0.0]);
+        }
         for idx in tri_indices {
             let shifted = base_vertex
                 .checked_add(idx)
@@ -463,18 +883,28 @@ impl MeshBuilder {
             indices: self.indices,
             bounds_min,
             bounds_max,
+            material: self.material,
+            embedded_textures: self.embedded_textures,
         })
     }
 }
 
-fn load_gltf_document(root: &JsonValue, buffers: &[Vec<u8>]) -> Result<ImportedMesh, String> {
+fn load_gltf_document(
+    root: &JsonValue,
+    buffers: &[Vec<u8>],
+    base_dir: Option<&Path>,
+) -> Result<ImportedMesh, String> {
     let buffer_views = parse_buffer_views(root)?;
     let accessors = parse_accessors(root)?;
     let meshes = root
         .get_array("meshes")
         .ok_or_else(|| "glTF JSON missing meshes array".to_string())?;
 
+    let (est_verts, est_indices) = estimate_gltf_counts(meshes, &accessors);
     let mut builder = MeshBuilder::new();
+    builder.reserve(est_verts, est_indices);
+
+    let mut primary_material: Option<usize> = None;
     let nodes = root.get_array("nodes");
 
     if let Some(nodes_arr) = nodes.filter(|n| !n.is_empty()) {
@@ -489,6 +919,7 @@ fn load_gltf_document(root: &JsonValue, buffers: &[Vec<u8>]) -> Result<ImportedM
                 &buffer_views,
                 buffers,
                 &mut builder,
+                &mut primary_material,
                 0,
             )?;
         }
@@ -503,11 +934,292 @@ fn load_gltf_document(root: &JsonValue, buffers: &[Vec<u8>]) -> Result<ImportedM
                 &buffer_views,
                 buffers,
                 &mut builder,
+                &mut primary_material,
             )?;
         }
     }
 
+    let (material, embedded_textures) = extract_gltf_material_and_textures(
+        root,
+        &buffer_views,
+        buffers,
+        base_dir,
+        primary_material,
+    );
+    builder.material = material;
+    builder.embedded_textures = embedded_textures;
+
     builder.finish("glTF contains no triangle geometry")
+}
+
+fn estimate_gltf_counts(meshes: &[JsonValue], accessors: &[AccessorDef]) -> (usize, usize) {
+    let mut verts = 0usize;
+    let mut indices = 0usize;
+    for mesh_val in meshes {
+        if let Some(primitives) = mesh_val.get_array("primitives") {
+            for prim in primitives {
+                if let Some(attrs) = prim.get_object("attributes") {
+                    if let Some(pos_idx) = attrs.get_usize("POSITION") {
+                        if let Some(acc) = accessors.get(pos_idx) {
+                            verts = verts.saturating_add(acc.count);
+                        }
+                    }
+                }
+                if let Some(idx_acc) = prim.get_usize("indices") {
+                    if let Some(acc) = accessors.get(idx_acc) {
+                        indices = indices.saturating_add(acc.count);
+                    }
+                }
+            }
+        }
+    }
+    (verts, indices)
+}
+
+fn extract_gltf_material_and_textures(
+    root: &JsonValue,
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+    base_dir: Option<&Path>,
+    primary_material: Option<usize>,
+) -> (Option<ImportedMaterial>, Vec<ExtractedTexture>) {
+    let images_arr = root.get_array("images").unwrap_or(&[]);
+    let mut embedded_textures: Vec<ExtractedTexture> = Vec::new();
+    let mut image_to_embedded: Vec<Option<usize>> = vec![None; images_arr.len()];
+    let mut image_to_rel_path: Vec<Option<String>> = vec![None; images_arr.len()];
+
+    for (img_idx, img) in images_arr.iter().enumerate() {
+        let mime = img.get_str("mimeType");
+        let explicit_name = img
+            .get_str("name")
+            .filter(|s| !s.is_empty())
+            .map(sanitize_texture_name);
+
+        if let Some(bv_idx) = img.get_usize("bufferView") {
+            if let Some(bv) = buffer_views.get(bv_idx) {
+                if let Some(buf) = buffers.get(bv.buffer) {
+                    if let Some(end) = bv.byte_offset.checked_add(bv.byte_length) {
+                        if end <= buf.len() {
+                            let data = buf[bv.byte_offset..end].to_vec();
+                            let ext = detect_image_extension(&data, mime, None);
+                            let name = explicit_name.unwrap_or_else(|| format!("tex_{img_idx}"));
+                            let emb_idx = embedded_textures.len();
+                            embedded_textures.push(ExtractedTexture {
+                                name,
+                                bytes: data,
+                                extension: ext,
+                            });
+                            image_to_embedded[img_idx] = Some(emb_idx);
+                        }
+                    }
+                }
+            }
+        } else if let Some(uri) = img.get_str("uri") {
+            if uri.starts_with("data:") {
+                if let Ok(data) = decode_data_uri(uri) {
+                    let uri_mime = extract_data_uri_mime(uri);
+                    let ext = detect_image_extension(&data, mime.or(uri_mime), None);
+                    let name = explicit_name.unwrap_or_else(|| format!("tex_{img_idx}"));
+                    let emb_idx = embedded_textures.len();
+                    embedded_textures.push(ExtractedTexture {
+                        name,
+                        bytes: data,
+                        extension: ext,
+                    });
+                    image_to_embedded[img_idx] = Some(emb_idx);
+                }
+            } else {
+                let decoded_rel = percent_decode(uri).replace('\\', "/");
+                if !decoded_rel.is_empty() {
+                    image_to_rel_path[img_idx] = Some(decoded_rel.clone());
+                    if let Some(dir) = base_dir {
+                        let candidate = dir.join(&decoded_rel);
+                        if candidate.is_file() {
+                            if let Ok(data) = std::fs::read(&candidate) {
+                                let ext =
+                                    detect_image_extension(&data, mime, Some(&decoded_rel));
+                                let name = explicit_name
+                                    .or_else(|| {
+                                        Path::new(&decoded_rel)
+                                            .file_stem()
+                                            .and_then(|s| s.to_str())
+                                            .filter(|s| !s.is_empty())
+                                            .map(sanitize_texture_name)
+                                    })
+                                    .unwrap_or_else(|| format!("tex_{img_idx}"));
+                                let emb_idx = embedded_textures.len();
+                                embedded_textures.push(ExtractedTexture {
+                                    name,
+                                    bytes: data,
+                                    extension: ext,
+                                });
+                                image_to_embedded[img_idx] = Some(emb_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let textures_arr = root.get_array("textures").unwrap_or(&[]);
+    let materials_arr = root.get_array("materials").unwrap_or(&[]);
+    if materials_arr.is_empty() {
+        return (None, embedded_textures);
+    }
+
+    let mat_idx = primary_material
+        .filter(|&i| i < materials_arr.len())
+        .unwrap_or(0);
+    let mat_json = &materials_arr[mat_idx];
+
+    let resolve_tex = |tex_info: Option<&JsonValue>| -> (Option<usize>, Option<String>) {
+        let Some(info) = tex_info else {
+            return (None, None);
+        };
+        let Some(tex_idx) = info.get_usize("index") else {
+            return (None, None);
+        };
+        let Some(tex_obj) = textures_arr.get(tex_idx) else {
+            return (None, None);
+        };
+        let img_idx = tex_obj.get_usize("source").or_else(|| {
+            tex_obj
+                .get_object("extensions")
+                .and_then(|ext| ext.get_object("EXT_texture_webp"))
+                .and_then(|webp| webp.get_usize("source"))
+        });
+        let Some(img_i) = img_idx else {
+            return (None, None);
+        };
+        let emb = image_to_embedded.get(img_i).copied().flatten();
+        let rel = image_to_rel_path.get(img_i).cloned().flatten();
+        (emb, rel)
+    };
+
+    let mut mat = ImportedMaterial::default();
+    if let Some(pbr) = mat_json.get_object("pbrMetallicRoughness") {
+        if let Some(bcf) = pbr.get_array("baseColorFactor") {
+            if bcf.len() >= 4 {
+                if let (Some(r), Some(g), Some(b), Some(a)) = (
+                    bcf[0].as_f32(),
+                    bcf[1].as_f32(),
+                    bcf[2].as_f32(),
+                    bcf[3].as_f32(),
+                ) {
+                    mat.base_color = [r, g, b, a];
+                }
+            }
+        }
+        let (albedo_idx, albedo_rel) = resolve_tex(pbr.get_object("baseColorTexture"));
+        mat.albedo_tex_index = albedo_idx;
+        mat.albedo_rel_path = albedo_rel;
+
+        let (orm_idx, orm_rel) = resolve_tex(pbr.get_object("metallicRoughnessTexture"));
+        mat.orm_tex_index = orm_idx;
+        mat.orm_rel_path = orm_rel;
+
+        let has_orm = mat.orm_tex_index.is_some() || mat.orm_rel_path.is_some();
+        mat.metallic = pbr
+            .get_f32("metallicFactor")
+            .unwrap_or(if has_orm { 1.0 } else { 0.0 })
+            .clamp(0.0, 1.0);
+        mat.roughness = pbr.get_f32("roughnessFactor").unwrap_or(1.0).clamp(0.0, 1.0);
+    }
+
+    let (normal_idx, normal_rel) = resolve_tex(mat_json.get_object("normalTexture"));
+    mat.normal_tex_index = normal_idx;
+    mat.normal_rel_path = normal_rel;
+
+    let (emissive_idx, emissive_rel) = resolve_tex(mat_json.get_object("emissiveTexture"));
+    mat.emissive_tex_index = emissive_idx;
+    mat.emissive_rel_path = emissive_rel;
+
+    if let Some(ef) = mat_json.get_array("emissiveFactor") {
+        if ef.len() >= 3 {
+            if let (Some(r), Some(g), Some(b)) = (ef[0].as_f32(), ef[1].as_f32(), ef[2].as_f32()) {
+                mat.emissive = [r, g, b];
+            }
+        }
+    }
+    mat.double_sided = mat_json.get_bool("doubleSided").unwrap_or(false);
+
+    (Some(mat), embedded_textures)
+}
+
+fn extract_data_uri_mime(uri: &str) -> Option<&str> {
+    let rest = uri.strip_prefix("data:")?;
+    let end = rest.find([';', ','])?;
+    let mime = &rest[..end];
+    if mime.is_empty() {
+        None
+    } else {
+        Some(mime)
+    }
+}
+
+fn detect_image_extension(bytes: &[u8], mime: Option<&str>, path_hint: Option<&str>) -> String {
+    if bytes.len() >= 8 && bytes[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        return "png".to_string();
+    }
+    if bytes.len() >= 3 && bytes[0..3] == [0xFF, 0xD8, 0xFF] {
+        return "jpg".to_string();
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return "webp".to_string();
+    }
+    if bytes.len() >= 2 && &bytes[0..2] == b"BM" {
+        return "bmp".to_string();
+    }
+    if bytes.len() >= 4 && &bytes[0..4] == b"GIF8" {
+        return "gif".to_string();
+    }
+    if bytes.len() >= 8 && bytes[0..8] == [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB] {
+        return "ktx2".to_string();
+    }
+    if let Some(m) = mime {
+        let lower = m.to_ascii_lowercase();
+        if lower.contains("png") {
+            return "png".to_string();
+        }
+        if lower.contains("jpeg") || lower.contains("jpg") {
+            return "jpg".to_string();
+        }
+        if lower.contains("webp") {
+            return "webp".to_string();
+        }
+        if lower.contains("bmp") {
+            return "bmp".to_string();
+        }
+        if lower.contains("ktx2") {
+            return "ktx2".to_string();
+        }
+    }
+    if let Some(hint) = path_hint {
+        if let Some(ext) = Path::new(hint).extension().and_then(|e| e.to_str()) {
+            let lower = ext.to_ascii_lowercase();
+            if !lower.is_empty() {
+                return lower;
+            }
+        }
+    }
+    "png".to_string()
+}
+
+fn sanitize_texture_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "texture".to_string()
+    } else {
+        out
+    }
 }
 
 fn collect_gltf_root_nodes(root: &JsonValue, nodes_arr: &[JsonValue]) -> Vec<usize> {
@@ -608,6 +1320,7 @@ fn traverse_gltf_node(
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
     builder: &mut MeshBuilder,
+    primary_material: &mut Option<usize>,
     depth: usize,
 ) -> Result<(), String> {
     if depth > 128 {
@@ -619,7 +1332,15 @@ fn traverse_gltf_node(
     let world = parent_world * gltf_node_local_matrix(node);
     if let Some(mesh_idx) = node.get_usize("mesh") {
         if let Some(mesh_val) = meshes.get(mesh_idx) {
-            emit_gltf_mesh(mesh_val, world, accessors, buffer_views, buffers, builder)?;
+            emit_gltf_mesh(
+                mesh_val,
+                world,
+                accessors,
+                buffer_views,
+                buffers,
+                builder,
+                primary_material,
+            )?;
         }
     }
     if let Some(children) = node.get_array("children") {
@@ -634,6 +1355,7 @@ fn traverse_gltf_node(
                     buffer_views,
                     buffers,
                     builder,
+                    primary_material,
                     depth + 1,
                 )?;
             }
@@ -649,6 +1371,7 @@ fn emit_gltf_mesh(
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
     builder: &mut MeshBuilder,
+    primary_material: &mut Option<usize>,
 ) -> Result<(), String> {
     let Some(primitives) = mesh_val.get_array("primitives") else {
         return Ok(());
@@ -657,6 +1380,11 @@ fn emit_gltf_mesh(
         let mode = prim.get_u32("mode").unwrap_or(4);
         if !matches!(mode, 4 | 5 | 6) {
             continue;
+        }
+        if primary_material.is_none() {
+            if let Some(mat_idx) = prim.get_usize("material") {
+                *primary_material = Some(mat_idx);
+            }
         }
         let attributes = prim
             .get_object("attributes")
@@ -672,9 +1400,9 @@ fn emit_gltf_mesh(
         let vert_count = prim_positions.len();
 
         let prim_uvs = if let Some(uv_acc_idx) = attributes.get_usize("TEXCOORD_0") {
-            let loaded = read_vec2_accessor(uv_acc_idx, accessors, buffer_views, buffers)?;
+            let mut loaded = read_vec2_accessor(uv_acc_idx, accessors, buffer_views, buffers)?;
             if loaded.len() != vert_count {
-                return Err("glTF TEXCOORD_0 count does not match POSITION count".to_string());
+                loaded.resize(vert_count, [0.0, 0.0]);
             }
             loaded
         } else {
@@ -918,19 +1646,50 @@ fn read_vec2_accessor(
     let acc = accessors
         .get(acc_idx)
         .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
-    if acc.component_type != COMPONENT_FLOAT || acc.accessor_type != "VEC2" {
-        return Err("glTF VEC2 accessor must use FLOAT componentType".to_string());
+    if acc.accessor_type != "VEC2" {
+        return Err("glTF TEXCOORD accessor must have VEC2 type".to_string());
     }
-    let (bin_data, start, stride, count) =
-        accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 8)?;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let off = start + i * stride;
-        let u = read_f32_le(bin_data, off)?;
-        let v = read_f32_le(bin_data, off + 4)?;
-        out.push([u, v]);
+    match acc.component_type {
+        COMPONENT_FLOAT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 8)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let u = read_f32_le(bin_data, off)?;
+                let v = read_f32_le(bin_data, off + 4)?;
+                out.push([u, v]);
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_BYTE => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 2)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let u = f32::from(bin_data[off]) / 255.0;
+                let v = f32::from(bin_data[off + 1]) / 255.0;
+                out.push([u, v]);
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_SHORT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 4)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let u = f32::from(u16::from_le_bytes([bin_data[off], bin_data[off + 1]]))
+                    / 65535.0;
+                let v = f32::from(u16::from_le_bytes([bin_data[off + 2], bin_data[off + 3]]))
+                    / 65535.0;
+                out.push([u, v]);
+            }
+            Ok(out)
+        }
+        other => Err(format!("unsupported glTF VEC2 componentType: {other}")),
     }
-    Ok(out)
 }
 
 fn read_index_accessor(
@@ -2249,7 +3008,7 @@ fn read_f32_le(bytes: &[u8], offset: usize) -> Result<f32, String> {
 #[derive(Clone, Debug)]
 enum JsonValue {
     Null,
-    Bool,
+    Bool(bool),
     Number(f64),
     String(String),
     Array(Vec<JsonValue>),
@@ -2309,6 +3068,17 @@ impl JsonValue {
     fn get_usize(&self, key: &str) -> Option<usize> {
         self.get(key).and_then(JsonValue::as_usize)
     }
+
+    fn get_f32(&self, key: &str) -> Option<f32> {
+        self.get(key).and_then(JsonValue::as_f32)
+    }
+
+    fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.get(key) {
+            Some(JsonValue::Bool(b)) => Some(*b),
+            _ => None,
+        }
+    }
 }
 
 struct JsonParser<'a> {
@@ -2347,8 +3117,8 @@ impl<'a> JsonParser<'a> {
             b'{' => self.parse_object(),
             b'[' => self.parse_array(),
             b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.expect_literal(b"true", JsonValue::Bool),
-            b'f' => self.expect_literal(b"false", JsonValue::Bool),
+            b't' => self.expect_literal(b"true", JsonValue::Bool(true)),
+            b'f' => self.expect_literal(b"false", JsonValue::Bool(false)),
             b'n' => self.expect_literal(b"null", JsonValue::Null),
             b'-' | b'0'..=b'9' => self.parse_number(),
             _ => Err(format!("unexpected JSON token at byte {}", self.pos)),
@@ -2610,14 +3380,17 @@ fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, Stri
         indices,
         bounds_min,
         bounds_max,
+        material: None,
+        embedded_textures: Vec::new(),
     })
 }
 
 fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
-    let mut positions = Vec::new();
-    let mut normals = Vec::new();
-    let mut uvs = Vec::new();
-    let mut indices = Vec::new();
+    let est_verts = (src.len() / 56).max(32);
+    let mut positions = Vec::with_capacity(est_verts);
+    let mut normals = Vec::with_capacity(est_verts);
+    let mut uvs = Vec::with_capacity(est_verts);
+    let mut indices = Vec::with_capacity(est_verts);
 
     let mut cur_normal: Option<[f32; 3]> = None;
     let mut cur_verts: Vec<[f32; 3]> = Vec::new();
@@ -2686,6 +3459,8 @@ fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
         indices,
         bounds_min,
         bounds_max,
+        material: None,
+        embedded_textures: Vec::new(),
     })
 }
 
@@ -2932,10 +3707,20 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
     }
 
     let format = format.ok_or_else(|| "PLY missing format declaration".to_string())?;
-    let mut positions: Vec<[f32; 3]> = Vec::new();
-    let mut normals: Vec<[f32; 3]> = Vec::new();
-    let mut uvs: Vec<[f32; 2]> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
+    let est_verts: usize = elements
+        .iter()
+        .filter(|e| e.name == "vertex")
+        .map(|e| e.count)
+        .sum();
+    let est_faces: usize = elements
+        .iter()
+        .filter(|e| e.name == "face")
+        .map(|e| e.count)
+        .sum();
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
+    let mut indices: Vec<u32> = Vec::with_capacity(est_faces.saturating_mul(3));
     let mut has_normals = false;
 
     match format {
@@ -3181,6 +3966,8 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
         indices,
         bounds_min,
         bounds_max,
+        material: None,
+        embedded_textures: Vec::new(),
     })
 }
 
@@ -3272,7 +4059,7 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         uvs.push([0.0, 0.0]);
     }
 
-    let mut indices = Vec::new();
+    let mut indices = Vec::with_capacity(face_count.saturating_mul(3));
     for i in 0..face_count {
         let line = lines
             .next()
@@ -3317,6 +4104,8 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         indices,
         bounds_min,
         bounds_max,
+        material: None,
+        embedded_textures: Vec::new(),
     })
 }
 
@@ -4988,4 +5777,236 @@ OFF
         assert_eq!(mesh.indices, vec![0, 1, 2]);
         assert!((mesh.bounds_max[1] - 3.0).abs() < 1e-4);
     }
+    #[test]
+    fn glb_extracts_embedded_texture_material_and_u16_uvs() {
+        let mut bin = Vec::new();
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        for p in positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let uv_offset = bin.len();
+        let uvs_u16: [[u16; 2]; 3] = [[0, 0], [65535, 0], [0, 65535]];
+        for uv in uvs_u16 {
+            for c in uv {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let uv_len = bin.len() - uv_offset;
+        let idx_offset = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_offset;
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let img_offset = bin.len();
+        let fake_png: [u8; 12] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0];
+        bin.extend_from_slice(&fake_png);
+        let img_len = fake_png.len();
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{uv_offset},"byteLength":{uv_len}}},
+                    {{"buffer":0,"byteOffset":{idx_offset},"byteLength":{idx_len}}},
+                    {{"buffer":0,"byteOffset":{img_offset},"byteLength":{img_len}}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5123,"count":3,"type":"VEC2","normalized":true}},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "images":[{{"name":"wood_albedo","bufferView":3,"mimeType":"image/png"}}],
+                "textures":[{{"source":0}}],
+                "materials":[{{
+                    "doubleSided":true,
+                    "emissiveFactor":[0.25,0.5,0.75],
+                    "pbrMetallicRoughness":{{
+                        "baseColorFactor":[0.8,0.6,0.4,1.0],
+                        "metallicFactor":0.3,
+                        "roughnessFactor":0.7,
+                        "baseColorTexture":{{"index":0}}
+                    }}
+                }}],
+                "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"indices":2,"material":0}}]}}],
+                "nodes":[{{"mesh":0}}],
+                "scenes":[{{"nodes":[0]}}],
+                "scene":0
+            }}"#,
+            bin.len()
+        );
+        let mut json_bytes = json.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let mut mesh = load_glb_bytes(&glb).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert_eq!(mesh.uvs.len(), 3);
+        assert!((mesh.uvs[1][0] - 1.0).abs() < 1e-4);
+        assert!((mesh.uvs[2][1] - 1.0).abs() < 1e-4);
+        assert_eq!(mesh.embedded_textures.len(), 1);
+        assert_eq!(mesh.embedded_textures[0].name, "wood_albedo");
+        assert_eq!(mesh.embedded_textures[0].extension, "png");
+        assert_eq!(mesh.embedded_textures[0].bytes, fake_png);
+
+        let mat = mesh.material.as_ref().unwrap();
+        assert!(mat.double_sided);
+        assert_eq!(mat.albedo_tex_index, Some(0));
+        assert!((mat.metallic - 0.3).abs() < 1e-5);
+        assert!((mat.roughness - 0.7).abs() < 1e-5);
+        assert!((mat.base_color[0] - 0.8).abs() < 1e-5);
+        assert!((mat.emissive[1] - 0.5).abs() < 1e-5);
+
+        mesh.normalize_for_editor();
+        assert_eq!(mesh.embedded_textures.len(), 1);
+        assert!(mesh.material.is_some());
+        assert_eq!(mesh.uvs.len(), mesh.positions.len());
+    }
+
+    #[test]
+    fn gltf_extracts_data_uri_image_and_external_rel_path() {
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let bin_b64 = encode_base64_for_test(&bin);
+        let jpeg_b64 = encode_base64_for_test(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+
+        let gltf = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"uri":"data:application/octet-stream;base64,{bin_b64}","byteLength":{}}}],
+                "bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":{}}}],
+                "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}}],
+                "images":[
+                    {{"uri":"data:image/jpeg;base64,{jpeg_b64}"}},
+                    {{"uri":"textures/normal_map.png"}}
+                ],
+                "textures":[{{"source":0}},{{"source":1}}],
+                "materials":[{{
+                    "pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}},
+                    "normalTexture":{{"index":1}}
+                }}],
+                "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"material":0}}]}}]
+            }}"#,
+            bin.len(),
+            bin.len()
+        );
+
+        let mesh = load_gltf_str(&gltf, None).unwrap();
+        assert_eq!(mesh.uvs.len(), 3);
+        assert_eq!(mesh.embedded_textures.len(), 1);
+        assert_eq!(mesh.embedded_textures[0].extension, "jpg");
+        let mat = mesh.material.as_ref().unwrap();
+        assert_eq!(mat.albedo_tex_index, Some(0));
+        assert_eq!(mat.normal_tex_index, None);
+        assert_eq!(mat.normal_rel_path.as_deref(), Some("textures/normal_map.png"));
+    }
+
+    #[test]
+    fn obj_loads_companion_mtl_and_embedded_textures() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_obj_mtl_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("tex")).unwrap();
+
+        let fake_png: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        std::fs::write(dir.join("tex/brick.png"), fake_png).unwrap();
+        std::fs::write(
+            dir.join("house.mtl"),
+            "newmtl BrickMat
+Kd 0.9 0.4 0.2
+Ke 0.1 0.0 0.0
+Pr 0.65
+Pm 0.15
+map_Kd tex/brick.png
+map_Bump -bm 1.0 tex/brick_n.png
+map_Pr tex/brick_r.png
+map_Ke tex/brick_e.png
+",
+        )
+        .unwrap();
+        let obj_path = dir.join("house.obj");
+        std::fs::write(
+            &obj_path,
+            "mtllib house.mtl
+usemtl BrickMat
+v 0 0 0
+v 1 0 0
+v 0 1 0
+vt 0 0
+vt 1 0
+vt 0 1
+f 1/1 2/2 3/3
+",
+        )
+        .unwrap();
+
+        let mesh = load_obj_file(&obj_path).unwrap();
+        let mat = mesh.material.as_ref().unwrap();
+        assert!((mat.base_color[0] - 0.9).abs() < 1e-5);
+        assert!((mat.roughness - 0.65).abs() < 1e-5);
+        assert!((mat.metallic - 0.15).abs() < 1e-5);
+        assert!((mat.emissive[0] - 0.1).abs() < 1e-5);
+        assert_eq!(mat.albedo_rel_path.as_deref(), Some("tex/brick.png"));
+        assert_eq!(mat.normal_rel_path.as_deref(), Some("tex/brick_n.png"));
+        assert_eq!(mat.orm_rel_path.as_deref(), Some("tex/brick_r.png"));
+        assert_eq!(mat.emissive_rel_path.as_deref(), Some("tex/brick_e.png"));
+        assert_eq!(mat.albedo_tex_index, Some(0));
+        assert_eq!(mesh.embedded_textures.len(), 1);
+        assert_eq!(mesh.embedded_textures[0].extension, "png");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn encode_base64_for_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
 }
+

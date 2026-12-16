@@ -16,18 +16,23 @@ pub mod texture_cache;
 pub mod vulkan;
 pub mod vulkan_live;
 
+pub use csm::compute_camera_following_shadow_matrix;
 pub use egui_pass::{EGUI_WGSL, EguiVulkanPass};
 pub use gi::{DFG_LUT_SIZE, DfgLut, IrradianceProbeGrid, ShL2};
 pub use gizmo_mesh::{
-    GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo, build_scale_gizmo,
-    build_translate_gizmo,
+    GIZMO_AXIS_ALL, GIZMO_AXIS_NONE, GIZMO_AXIS_X, GIZMO_AXIS_XY, GIZMO_AXIS_XZ, GIZMO_AXIS_Y,
+    GIZMO_AXIS_YZ, GIZMO_AXIS_Z, GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo,
+    build_rotate_gizmo_oriented, build_scale_gizmo, build_scale_gizmo_oriented,
+    build_translate_gizmo, build_translate_gizmo_oriented,
 };
 pub use mesh::{
     AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape,
-    SplitMesh,
+    SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz,
 };
 pub use pbr::VulkanPbrOffscreenRenderer;
-pub use pbr_shader::{OUTLINE_WGSL, PBR_TEXTURED_WGSL};
+pub use pbr_shader::{
+    DEBUG_LINE_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_WGSL,
+};
 pub use postfx_pass::{POSTFX_WGSL, PostFxUniform};
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use shader::{CompiledShader, compile_wgsl};
@@ -36,12 +41,13 @@ pub use skybox::{
     SKYBOX_LUT_WGSL, SkyLut, bake_atmosphere_sh, bake_sky_sh, evaluate_sky_radiance,
 };
 pub use texture_cache::{
-    DecodedTexture, GpuTexture, GpuTextureCache, MAX_TEXTURE_DIM, decode_image_bytes,
-    decode_image_file,
+    DecodedTexture, GpuTexture, GpuTextureCache, MAX_CACHED_TEXTURES, MAX_TEXTURE_DIM,
+    TextureColorSpace, decode_image_bytes, decode_image_file,
 };
 pub use vulkan_live::{
-    LiveSceneParams, OutlineVertex, PbrMaterialUniform, PlaytestCameraOverride,
-    SceneObjectMaterial, VulkanLiveRenderer, build_selection_outline_mesh,
+    CustomPostFxPassSpec, DebugWireframeCollider, LiveParticle, LiveSceneParams, OutlineVertex,
+    PbrMaterialUniform, PlaytestCameraOverride, SceneObjectMaterial, VulkanLiveRenderer,
+    build_selection_outline_mesh, validate_custom_postfx_wgsl,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

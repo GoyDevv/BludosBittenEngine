@@ -27,6 +27,7 @@ impl PrimitiveShape {
 pub struct CpuMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
 }
 
@@ -42,6 +43,12 @@ pub struct LiveSceneObject {
     pub roughness: f32,
     pub emissive: [f32; 3],
     pub mesh_path: Option<String>,
+    pub opacity: f32,
+    pub alpha_mode: u32,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub cast_shadows: bool,
+    pub receive_shadows: bool,
 }
 
 impl Default for LiveSceneObject {
@@ -57,6 +64,12 @@ impl Default for LiveSceneObject {
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
             mesh_path: None,
+            opacity: 1.0,
+            alpha_mode: 0,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            cast_shadows: true,
+            receive_shadows: true,
         }
     }
 }
@@ -70,6 +83,7 @@ pub struct LiveLight {
     pub range: f32,
     pub direction: [f32; 3],
     pub spot_angle_deg: f32,
+    pub inner_cone_cos: f32,
 }
 
 impl Default for LiveLight {
@@ -82,6 +96,7 @@ impl Default for LiveLight {
             range: 10.0,
             direction: [0.0, -1.0, 0.0],
             spot_angle_deg: 0.0,
+            inner_cone_cos: 0.0,
         }
     }
 }
@@ -100,6 +115,8 @@ pub struct AttributeVertex {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: [f32; 3],
+    pub uv: [f32; 2],
+    pub flags: f32,
 }
 
 pub struct SplitMesh {
@@ -108,19 +125,50 @@ pub struct SplitMesh {
     pub indices: Vec<u32>,
 }
 
-fn object_transform_matrices(obj: &LiveSceneObject) -> (Mat4, Mat3) {
-    let scale = Vec3::new(
-        obj.scale[0].max(0.01),
-        obj.scale[1].max(0.01),
-        obj.scale[2].max(0.01),
-    );
-    let rot = Quat::from_rotation_z(obj.rotation_deg[2].to_radians())
-        * Quat::from_rotation_y(obj.rotation_deg[1].to_radians())
-        * Quat::from_rotation_x(obj.rotation_deg[0].to_radians());
+pub fn encode_vertex_flags(receive_shadows: bool, has_uv: bool) -> f32 {
+    let mut bits = 0u32;
+    if receive_shadows {
+        bits |= 1;
+    }
+    if has_uv {
+        bits |= 2;
+    }
+    bits as f32
+}
+
+fn safe_scale_axis(v: f32) -> f32 {
+    if v.abs() < 0.001 {
+        if v < 0.0 { -0.001 } else { 0.001 }
+    } else {
+        v
+    }
+}
+
+pub fn euler_deg_to_quat_yxz(rotation_deg: [f32; 3]) -> Quat {
+    Quat::from_rotation_y(rotation_deg[1].to_radians())
+        * Quat::from_rotation_x(rotation_deg[0].to_radians())
+        * Quat::from_rotation_z(rotation_deg[2].to_radians())
+}
+
+pub(crate) fn object_transform_matrices(obj: &LiveSceneObject) -> (Mat4, Mat3, bool) {
+    let sx = safe_scale_axis(obj.scale[0]);
+    let sy = safe_scale_axis(obj.scale[1]);
+    let sz = safe_scale_axis(obj.scale[2]);
+    let scale = Vec3::new(sx, sy, sz);
+    let rot = euler_deg_to_quat_yxz(obj.rotation_deg);
     let trans = Vec3::from_array(obj.position);
     let model = Mat4::from_scale_rotation_translation(scale, rot, trans);
     let normal_mat = Mat3::from_mat4(model).inverse().transpose();
-    (model, normal_mat)
+    let flip_winding = (sx * sy * sz) < 0.0;
+    (model, normal_mat, flip_winding)
+}
+
+fn push_tri(indices: &mut Vec<u32>, a: u32, b: u32, c: u32, flip_winding: bool) {
+    if flip_winding {
+        indices.extend_from_slice(&[a, c, b]);
+    } else {
+        indices.extend_from_slice(&[a, b, c]);
+    }
 }
 
 impl SplitMesh {
@@ -143,6 +191,7 @@ impl SplitMesh {
         roughness: f32,
     ) {
         let base_vertex = self.positions.len() as u32;
+        let flags = encode_vertex_flags(true, true);
         for r in 0..=rings {
             let v = r as f32 / rings as f32;
             let phi = v * core::f32::consts::PI;
@@ -166,6 +215,8 @@ impl SplitMesh {
                     metallic,
                     roughness,
                     emissive: [0.0, 0.0, 0.0],
+                    uv: [u, v],
+                    flags,
                 });
             }
         }
@@ -195,6 +246,8 @@ impl SplitMesh {
         metallic: f32,
         roughness: f32,
     ) {
+        let face_uvs: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let flags = encode_vertex_flags(true, true);
         let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
             (
                 [0.0, 1.0, 0.0],
@@ -254,7 +307,7 @@ impl SplitMesh {
 
         for (normal, corners) in faces {
             let base = self.positions.len() as u32;
-            for c in corners {
+            for (ci, c) in corners.iter().enumerate() {
                 self.positions.push(PositionVertex {
                     pos: [
                         center.x + c[0] * half_extents.x,
@@ -268,6 +321,8 @@ impl SplitMesh {
                     metallic,
                     roughness,
                     emissive: [0.0, 0.0, 0.0],
+                    uv: face_uvs[ci],
+                    flags,
                 });
             }
             self.indices
@@ -276,7 +331,9 @@ impl SplitMesh {
     }
 
     pub fn append_transformed_cube(&mut self, obj: &LiveSceneObject) {
-        let (model, normal_mat) = object_transform_matrices(obj);
+        let (model, normal_mat, flip_winding) = object_transform_matrices(obj);
+        let flags = encode_vertex_flags(obj.receive_shadows, true);
+        let face_uvs: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
         let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
             (
                 [0.0, 1.0, 0.0],
@@ -337,8 +394,8 @@ impl SplitMesh {
         for (normal, corners) in faces {
             let base = self.positions.len() as u32;
             let wn = (normal_mat * Vec3::from_array(normal)).normalize_or_zero();
-            for c in corners {
-                let wp = model.transform_point3(Vec3::from_array(c));
+            for (ci, c) in corners.iter().enumerate() {
+                let wp = model.transform_point3(Vec3::from_array(*c));
                 self.positions.push(PositionVertex {
                     pos: wp.to_array(),
                 });
@@ -348,15 +405,18 @@ impl SplitMesh {
                     metallic: obj.metallic,
                     roughness: obj.roughness,
                     emissive: obj.emissive,
+                    uv: face_uvs[ci],
+                    flags,
                 });
             }
-            self.indices
-                .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            push_tri(&mut self.indices, base, base + 1, base + 2, flip_winding);
+            push_tri(&mut self.indices, base, base + 2, base + 3, flip_winding);
         }
     }
 
     pub fn append_transformed_sphere(&mut self, obj: &LiveSceneObject, rings: u32, sectors: u32) {
-        let (model, normal_mat) = object_transform_matrices(obj);
+        let (model, normal_mat, flip_winding) = object_transform_matrices(obj);
+        let flags = encode_vertex_flags(obj.receive_shadows, true);
         let base_vertex = self.positions.len() as u32;
         for r in 0..=rings {
             let v = r as f32 / rings as f32;
@@ -381,6 +441,8 @@ impl SplitMesh {
                     metallic: obj.metallic,
                     roughness: obj.roughness,
                     emissive: obj.emissive,
+                    uv: [u, v],
+                    flags,
                 });
             }
         }
@@ -392,27 +454,24 @@ impl SplitMesh {
                 let i1 = i0 + 1;
                 let i2 = i0 + stride;
                 let i3 = i2 + 1;
-                self.indices.push(i0);
-                self.indices.push(i1);
-                self.indices.push(i2);
-                self.indices.push(i1);
-                self.indices.push(i3);
-                self.indices.push(i2);
+                push_tri(&mut self.indices, i0, i1, i2, flip_winding);
+                push_tri(&mut self.indices, i1, i3, i2, flip_winding);
             }
         }
     }
 
     pub fn append_transformed_plane(&mut self, obj: &LiveSceneObject) {
-        let (model, normal_mat) = object_transform_matrices(obj);
+        let (model, normal_mat, flip_winding) = object_transform_matrices(obj);
+        let flags = encode_vertex_flags(obj.receive_shadows, true);
         let base = self.positions.len() as u32;
         let wn = (normal_mat * Vec3::Y).normalize_or_zero();
         let corners = [
-            Vec3::new(-0.5, 0.0, -0.5),
-            Vec3::new(-0.5, 0.0, 0.5),
-            Vec3::new(0.5, 0.0, 0.5),
-            Vec3::new(0.5, 0.0, -0.5),
+            (Vec3::new(-0.5, 0.0, -0.5), [0.0, 0.0]),
+            (Vec3::new(-0.5, 0.0, 0.5), [0.0, 1.0]),
+            (Vec3::new(0.5, 0.0, 0.5), [1.0, 1.0]),
+            (Vec3::new(0.5, 0.0, -0.5), [1.0, 0.0]),
         ];
-        for c in corners {
+        for (c, uv) in corners {
             let wp = model.transform_point3(c);
             self.positions.push(PositionVertex {
                 pos: wp.to_array(),
@@ -423,14 +482,17 @@ impl SplitMesh {
                 metallic: obj.metallic,
                 roughness: obj.roughness,
                 emissive: obj.emissive,
+                uv,
+                flags,
             });
         }
-        self.indices
-            .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        push_tri(&mut self.indices, base, base + 1, base + 2, flip_winding);
+        push_tri(&mut self.indices, base, base + 2, base + 3, flip_winding);
     }
 
     pub fn append_transformed_cylinder(&mut self, obj: &LiveSceneObject, sectors: u32) {
-        let (model, normal_mat) = object_transform_matrices(obj);
+        let (model, normal_mat, flip_winding) = object_transform_matrices(obj);
+        let flags = encode_vertex_flags(obj.receive_shadows, true);
         let radius = 0.5f32;
         let half_h = 0.5f32;
 
@@ -441,7 +503,7 @@ impl SplitMesh {
             let cx = theta.cos();
             let cz = theta.sin();
             let wn = (normal_mat * Vec3::new(cx, 0.0, cz)).normalize_or_zero();
-            for &y in &[-half_h, half_h] {
+            for &(y, v) in &[(-half_h, 1.0f32), (half_h, 0.0f32)] {
                 let wp = model.transform_point3(Vec3::new(cx * radius, y, cz * radius));
                 self.positions.push(PositionVertex { pos: wp.to_array() });
                 self.attributes.push(AttributeVertex {
@@ -450,6 +512,8 @@ impl SplitMesh {
                     metallic: obj.metallic,
                     roughness: obj.roughness,
                     emissive: obj.emissive,
+                    uv: [u, v],
+                    flags,
                 });
             }
         }
@@ -457,8 +521,9 @@ impl SplitMesh {
             let i0 = side_base + s_idx * 2;
             let i1 = i0 + 1;
             let i2 = i0 + 2;
-            let i3 = i0 + 3;
-            self.indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+            let i3 = i2 + 1;
+            push_tri(&mut self.indices, i0, i1, i2, flip_winding);
+            push_tri(&mut self.indices, i1, i3, i2, flip_winding);
         }
 
         for &(y, ny) in &[(half_h, 1.0f32), (-half_h, -1.0f32)] {
@@ -472,10 +537,14 @@ impl SplitMesh {
                 metallic: obj.metallic,
                 roughness: obj.roughness,
                 emissive: obj.emissive,
+                uv: [0.5, 0.5],
+                flags,
             });
             for s_idx in 0..=sectors {
                 let theta = (s_idx as f32 / sectors as f32) * core::f32::consts::TAU;
-                let wp = model.transform_point3(Vec3::new(theta.cos() * radius, y, theta.sin() * radius));
+                let ct = theta.cos();
+                let st = theta.sin();
+                let wp = model.transform_point3(Vec3::new(ct * radius, y, st * radius));
                 self.positions.push(PositionVertex { pos: wp.to_array() });
                 self.attributes.push(AttributeVertex {
                     normal: wn.to_array(),
@@ -483,28 +552,32 @@ impl SplitMesh {
                     metallic: obj.metallic,
                     roughness: obj.roughness,
                     emissive: obj.emissive,
+                    uv: [0.5 + ct * 0.5, 0.5 + st * 0.5],
+                    flags,
                 });
             }
             for s_idx in 0..sectors {
                 let a = center_idx + 1 + s_idx;
                 let b = center_idx + 2 + s_idx;
                 if ny > 0.0 {
-                    self.indices.extend_from_slice(&[center_idx, b, a]);
+                    push_tri(&mut self.indices, center_idx, b, a, flip_winding);
                 } else {
-                    self.indices.extend_from_slice(&[center_idx, a, b]);
+                    push_tri(&mut self.indices, center_idx, a, b, flip_winding);
                 }
             }
         }
     }
 
     pub fn append_transformed_capsule(&mut self, obj: &LiveSceneObject, hemi_rings: u32, sectors: u32) {
-        let (model, normal_mat) = object_transform_matrices(obj);
+        let (model, normal_mat, flip_winding) = object_transform_matrices(obj);
+        let flags = encode_vertex_flags(obj.receive_shadows, true);
         let radius = 0.35f32;
         let cyl_half = 0.35f32;
         let base_vertex = self.positions.len() as u32;
         let total_rings = hemi_rings * 2 + 1;
 
         for r in 0..=total_rings {
+            let v_uv = r as f32 / total_rings as f32;
             let (ny, ring_r, y_offset) = if r <= hemi_rings {
                 let v = r as f32 / hemi_rings as f32;
                 let phi = v * core::f32::consts::FRAC_PI_2;
@@ -516,7 +589,8 @@ impl SplitMesh {
             };
 
             for s_idx in 0..=sectors {
-                let theta = (s_idx as f32 / sectors as f32) * core::f32::consts::TAU;
+                let u_uv = s_idx as f32 / sectors as f32;
+                let theta = u_uv * core::f32::consts::TAU;
                 let nx = ring_r * theta.cos();
                 let nz = ring_r * theta.sin();
                 let wp = model.transform_point3(Vec3::new(nx * radius, y_offset, nz * radius));
@@ -528,6 +602,8 @@ impl SplitMesh {
                     metallic: obj.metallic,
                     roughness: obj.roughness,
                     emissive: obj.emissive,
+                    uv: [u_uv, v_uv],
+                    flags,
                 });
             }
         }
@@ -539,7 +615,8 @@ impl SplitMesh {
                 let i1 = i0 + 1;
                 let i2 = i0 + stride;
                 let i3 = i2 + 1;
-                self.indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
+                push_tri(&mut self.indices, i0, i1, i2, flip_winding);
+                push_tri(&mut self.indices, i1, i3, i2, flip_winding);
             }
         }
     }
@@ -548,9 +625,11 @@ impl SplitMesh {
         if custom.positions.is_empty() || custom.indices.len() < 3 {
             return;
         }
-        let (model, normal_mat) = object_transform_matrices(obj);
+        let (model, normal_mat, flip_winding) = object_transform_matrices(obj);
         let vert_count = custom.positions.len();
         let has_normals = custom.normals.len() == vert_count;
+        let has_uvs = custom.uvs.len() == vert_count;
+        let flags = encode_vertex_flags(obj.receive_shadows, has_uvs);
         let mut computed_normals = if has_normals {
             Vec::new()
         } else {
@@ -587,6 +666,11 @@ impl SplitMesh {
             } else {
                 Vec3::Y
             };
+            let uv = if has_uvs {
+                custom.uvs[i]
+            } else {
+                [0.0, 0.0]
+            };
             self.positions.push(PositionVertex { pos: wp.to_array() });
             self.attributes.push(AttributeVertex {
                 normal: final_n.to_array(),
@@ -594,6 +678,8 @@ impl SplitMesh {
                 metallic: obj.metallic,
                 roughness: obj.roughness,
                 emissive: obj.emissive,
+                uv,
+                flags,
             });
         }
         for tri in custom.indices.chunks_exact(3) {
@@ -601,9 +687,13 @@ impl SplitMesh {
             let i1 = tri[1] as usize;
             let i2 = tri[2] as usize;
             if i0 < vert_count && i1 < vert_count && i2 < vert_count {
-                self.indices.push(base_vertex + tri[0]);
-                self.indices.push(base_vertex + tri[1]);
-                self.indices.push(base_vertex + tri[2]);
+                push_tri(
+                    &mut self.indices,
+                    base_vertex + tri[0],
+                    base_vertex + tri[1],
+                    base_vertex + tri[2],
+                    flip_winding,
+                );
             }
         }
     }
@@ -719,7 +809,10 @@ impl Default for SplitMesh {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PrimitiveShape, SplitMesh};
+    use super::{
+        AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PrimitiveShape, SplitMesh,
+        encode_vertex_flags, euler_deg_to_quat_yxz,
+    };
     use bbe_core::Vec3;
     use std::collections::HashMap;
 
@@ -737,6 +830,7 @@ mod tests {
                 roughness: 0.8,
                 emissive: [0.0, 0.0, 0.0],
                 mesh_path: None,
+                ..LiveSceneObject::default()
             },
             LiveSceneObject {
                 id: 2,
@@ -749,6 +843,7 @@ mod tests {
                 roughness: 0.4,
                 emissive: [1.5, 0.3, 0.0],
                 mesh_path: None,
+                ..LiveSceneObject::default()
             },
             LiveSceneObject {
                 id: 3,
@@ -761,6 +856,7 @@ mod tests {
                 roughness: 0.2,
                 emissive: [0.0, 0.0, 0.0],
                 mesh_path: None,
+                ..LiveSceneObject::default()
             },
         ];
 
@@ -770,8 +866,9 @@ mod tests {
         assert_eq!(mesh.indices.len() % 3, 0);
         let max_idx = mesh.indices.iter().copied().max().unwrap() as usize;
         assert!(max_idx < mesh.positions.len());
-        assert_eq!(std::mem::size_of::<AttributeVertex>(), 44);
+        assert_eq!(std::mem::size_of::<AttributeVertex>(), 56);
         assert!(mesh.attributes.iter().any(|a| a.emissive == [1.5, 0.3, 0.0]));
+        assert!(mesh.attributes.iter().any(|a| a.uv[0] > 0.5 && a.uv[1] > 0.5));
     }
 
     #[test]
@@ -788,6 +885,7 @@ mod tests {
                 roughness: 0.25,
                 emissive: [0.0, 0.0, 0.0],
                 mesh_path: None,
+                ..LiveSceneObject::default()
             },
             LiveSceneObject {
                 id: 11,
@@ -800,6 +898,7 @@ mod tests {
                 roughness: 0.5,
                 emissive: [0.0, 2.0, 1.0],
                 mesh_path: None,
+                ..LiveSceneObject::default()
             },
         ];
 
@@ -814,18 +913,26 @@ mod tests {
         let def_obj = LiveSceneObject::default();
         assert_eq!(def_obj.emissive, [0.0, 0.0, 0.0]);
         assert_eq!(def_obj.mesh_path, None);
+        assert_eq!(def_obj.opacity, 1.0);
+        assert_eq!(def_obj.alpha_mode, 0);
+        assert_eq!(def_obj.alpha_cutoff, 0.5);
+        assert!(!def_obj.double_sided);
+        assert!(def_obj.cast_shadows);
+        assert!(def_obj.receive_shadows);
         let def_light = LiveLight::default();
         assert_eq!(def_light.direction, [0.0, -1.0, 0.0]);
         assert_eq!(def_light.spot_angle_deg, 0.0);
+        assert_eq!(def_light.inner_cone_cos, 0.0);
     }
 
     #[test]
-    fn cylinder_sphere_and_capsule_triangle_winding_points_outward() {
+    fn all_five_primitives_have_valid_uvs_and_outward_winding() {
         for shape in [
             PrimitiveShape::Cylinder,
             PrimitiveShape::Sphere,
             PrimitiveShape::Capsule,
             PrimitiveShape::Cube,
+            PrimitiveShape::Plane,
         ] {
             let obj = LiveSceneObject {
                 id: 1,
@@ -834,6 +941,12 @@ mod tests {
             };
             let mesh = SplitMesh::build_from_objects(&[obj]);
             assert!(!mesh.indices.is_empty());
+            assert!(mesh.attributes.iter().any(|a| a.uv[0] > 0.0 || a.uv[1] > 0.0));
+            for attr in &mesh.attributes {
+                assert!(attr.uv[0] >= 0.0 && attr.uv[0] <= 1.0001);
+                assert!(attr.uv[1] >= 0.0 && attr.uv[1] <= 1.0001);
+                assert_eq!(attr.flags, encode_vertex_flags(true, true));
+            }
             for tri in mesh.indices.chunks_exact(3) {
                 let v0 = Vec3::from_array(mesh.positions[tri[0] as usize].pos);
                 let v1 = Vec3::from_array(mesh.positions[tri[1] as usize].pos);
@@ -857,7 +970,33 @@ mod tests {
     }
 
     #[test]
-    fn custom_mesh_path_renders_imported_geometry_instead_of_cube() {
+    fn negative_scale_preserves_mirroring_and_outward_winding_and_yxz_euler() {
+        let obj = LiveSceneObject {
+            id: 7,
+            shape: PrimitiveShape::Cube,
+            scale: [-2.0, 1.0, 1.0],
+            rotation_deg: [30.0, 45.0, 15.0],
+            receive_shadows: false,
+            ..LiveSceneObject::default()
+        };
+        let mesh = SplitMesh::build_from_objects(&[obj.clone()]);
+        assert!(mesh.positions.iter().any(|p| p.pos[0].abs() > 0.9));
+        assert!(mesh.attributes.iter().all(|a| a.flags == encode_vertex_flags(false, true)));
+        for tri in mesh.indices.chunks_exact(3) {
+            let v0 = Vec3::from_array(mesh.positions[tri[0] as usize].pos);
+            let v1 = Vec3::from_array(mesh.positions[tri[1] as usize].pos);
+            let v2 = Vec3::from_array(mesh.positions[tri[2] as usize].pos);
+            let cross = (v1 - v0).cross(v2 - v0);
+            let n0 = Vec3::from_array(mesh.attributes[tri[0] as usize].normal);
+            assert!(cross.dot(n0) > 0.0);
+        }
+        let q = euler_deg_to_quat_yxz([90.0, 90.0, 0.0]);
+        let v = q * Vec3::Z;
+        assert!((v - Vec3::new(0.0, -1.0, 0.0)).length() < 1e-5);
+    }
+
+    #[test]
+    fn custom_mesh_path_renders_imported_geometry_and_handles_missing_or_present_uvs() {
         let mut custom_meshes = HashMap::new();
         custom_meshes.insert(
             "models/pyramid.obj".to_string(),
@@ -868,6 +1007,7 @@ mod tests {
                     [1.0, 0.0, 1.0],
                 ],
                 normals: Vec::new(),
+                uvs: Vec::new(),
                 indices: vec![0, 1, 2],
             },
         );
@@ -884,5 +1024,29 @@ mod tests {
         assert!((mesh.positions[0].pos[0] - 5.0).abs() < 1e-5);
         assert!((mesh.positions[0].pos[1] - 1.0).abs() < 1e-5);
         assert!(Vec3::from_array(mesh.attributes[0].normal).length() > 0.99);
+        assert_eq!(mesh.attributes[0].uv, [0.0, 0.0]);
+        assert_eq!(mesh.attributes[0].flags, encode_vertex_flags(true, false));
+
+        custom_meshes.insert(
+            "models/uv_tri.obj".to_string(),
+            CpuMesh {
+                positions: vec![
+                    [0.0, 1.0, 0.0],
+                    [-1.0, 0.0, 1.0],
+                    [1.0, 0.0, 1.0],
+                ],
+                normals: vec![[0.0, 0.0, 1.0]; 3],
+                uvs: vec![[0.5, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                indices: vec![0, 1, 2],
+            },
+        );
+        let uv_obj = LiveSceneObject {
+            id: 43,
+            mesh_path: Some("models/uv_tri.obj".to_string()),
+            ..LiveSceneObject::default()
+        };
+        let uv_mesh = SplitMesh::build_from_objects_with_meshes(&[uv_obj], &custom_meshes);
+        assert_eq!(uv_mesh.attributes[0].uv, [0.5, 0.0]);
+        assert_eq!(uv_mesh.attributes[0].flags, encode_vertex_flags(true, true));
     }
 }

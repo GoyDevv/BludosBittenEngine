@@ -1,11 +1,21 @@
-use bbe_core::Vec3;
+use crate::mesh::euler_deg_to_quat_yxz;
+use bbe_core::{Quat, Vec3};
 use std::f32::consts::TAU;
+
+pub const GIZMO_AXIS_NONE: u32 = 0;
+pub const GIZMO_AXIS_X: u32 = 1;
+pub const GIZMO_AXIS_Y: u32 = 2;
+pub const GIZMO_AXIS_Z: u32 = 3;
+pub const GIZMO_AXIS_XY: u32 = 4;
+pub const GIZMO_AXIS_XZ: u32 = 5;
+pub const GIZMO_AXIS_YZ: u32 = 6;
+pub const GIZMO_AXIS_ALL: u32 = 7;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct GizmoVertex {
     pub position: [f32; 3],
-    pub color: [f32; 3],
+    pub color: [f32; 4],
 }
 
 #[repr(C)]
@@ -24,13 +34,13 @@ var<uniform> gizmo: GizmoUniform;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) color: vec3<f32>,
+    @location(0) color: vec4<f32>,
 };
 
 @vertex
 fn vs_gizmo(
     @location(0) pos: vec3<f32>,
-    @location(1) color: vec3<f32>,
+    @location(1) color: vec4<f32>,
 ) -> VsOut {
     var out: VsOut;
     out.clip_pos = gizmo.view_proj * vec4<f32>(pos, 1.0);
@@ -40,33 +50,49 @@ fn vs_gizmo(
 
 @fragment
 fn fs_gizmo(in: VsOut) -> @location(0) vec4<f32> {
-    return vec4<f32>(in.color, 1.0);
+    return in.color;
 }
 "#;
 
-const COLOR_X: [f32; 3] = [1.0, 0.25, 0.25];
-const COLOR_Y: [f32; 3] = [0.25, 0.95, 0.30];
-const COLOR_Z: [f32; 3] = [0.25, 0.55, 1.0];
-const COLOR_ACTIVE: [f32; 3] = [1.0, 0.90, 0.20];
-const COLOR_CENTER: [f32; 3] = [0.92, 0.92, 0.95];
+const COLOR_X: [f32; 4] = [1.0, 0.25, 0.25, 1.0];
+const COLOR_Y: [f32; 4] = [0.25, 0.95, 0.30, 1.0];
+const COLOR_Z: [f32; 4] = [0.25, 0.55, 1.0, 1.0];
+const COLOR_ACTIVE: [f32; 4] = [1.0, 0.90, 0.20, 1.0];
+const COLOR_CENTER: [f32; 4] = [0.92, 0.92, 0.95, 1.0];
+const COLOR_PLANE_XY: [f32; 4] = [0.25, 0.55, 1.0, 0.42];
+const COLOR_PLANE_XZ: [f32; 4] = [0.25, 0.95, 0.30, 0.42];
+const COLOR_PLANE_YZ: [f32; 4] = [1.0, 0.25, 0.25, 0.42];
+const COLOR_PLANE_ACTIVE: [f32; 4] = [1.0, 0.90, 0.20, 0.82];
 
-fn axis_color(axis_id: u32, active_axis: u32) -> [f32; 3] {
+fn axis_color(axis_id: u32, active_axis: u32) -> [f32; 4] {
     if active_axis == axis_id {
         return COLOR_ACTIVE;
     }
     match axis_id {
-        1 => COLOR_X,
-        2 => COLOR_Y,
+        GIZMO_AXIS_X => COLOR_X,
+        GIZMO_AXIS_Y => COLOR_Y,
         _ => COLOR_Z,
     }
 }
 
-fn axis_basis(axis_id: u32) -> (Vec3, Vec3, Vec3) {
-    match axis_id {
-        1 => (Vec3::X, Vec3::Y, Vec3::Z),
-        2 => (Vec3::Y, Vec3::Z, Vec3::X),
-        _ => (Vec3::Z, Vec3::X, Vec3::Y),
+fn plane_color(plane_axis_id: u32, active_axis: u32) -> [f32; 4] {
+    if active_axis == plane_axis_id {
+        return COLOR_PLANE_ACTIVE;
     }
+    match plane_axis_id {
+        GIZMO_AXIS_XY => COLOR_PLANE_XY,
+        GIZMO_AXIS_XZ => COLOR_PLANE_XZ,
+        _ => COLOR_PLANE_YZ,
+    }
+}
+
+fn axis_basis(axis_id: u32, rot: Quat) -> (Vec3, Vec3, Vec3) {
+    let (a, t0, t1) = match axis_id {
+        GIZMO_AXIS_X => (Vec3::X, Vec3::Y, Vec3::Z),
+        GIZMO_AXIS_Y => (Vec3::Y, Vec3::Z, Vec3::X),
+        _ => (Vec3::Z, Vec3::X, Vec3::Y),
+    };
+    (rot * a, rot * t0, rot * t1)
 }
 
 fn push_cylinder(
@@ -80,7 +106,7 @@ fn push_cylinder(
     end: f32,
     radius: f32,
     segments: u32,
-    color: [f32; 3],
+    color: [f32; 4],
 ) {
     let base = verts.len() as u32;
     for i in 0..segments {
@@ -118,7 +144,7 @@ fn push_cone(
     tip_dist: f32,
     radius: f32,
     segments: u32,
-    color: [f32; 3],
+    color: [f32; 4],
 ) {
     let tip_idx = verts.len() as u32;
     verts.push(GizmoVertex {
@@ -149,12 +175,13 @@ fn push_cone(
     }
 }
 
-fn push_cube(
+fn push_oriented_cube(
     verts: &mut Vec<GizmoVertex>,
     indices: &mut Vec<u32>,
     center: Vec3,
+    rot: Quat,
     half: f32,
-    color: [f32; 3],
+    color: [f32; 4],
 ) {
     let base = verts.len() as u32;
     let corners = [
@@ -169,7 +196,7 @@ fn push_cube(
     ];
     for c in corners {
         verts.push(GizmoVertex {
-            position: (center + c).to_array(),
+            position: (center + rot * c).to_array(),
             color,
         });
     }
@@ -192,6 +219,43 @@ fn push_cube(
     }
 }
 
+fn push_plane_quad(
+    verts: &mut Vec<GizmoVertex>,
+    indices: &mut Vec<u32>,
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    inner: f32,
+    outer: f32,
+    color: [f32; 4],
+) {
+    let base = verts.len() as u32;
+    let p0 = origin + u_axis * inner + v_axis * inner;
+    let p1 = origin + u_axis * outer + v_axis * inner;
+    let p2 = origin + u_axis * outer + v_axis * outer;
+    let p3 = origin + u_axis * inner + v_axis * outer;
+    for p in [p0, p1, p2, p3] {
+        verts.push(GizmoVertex {
+            position: p.to_array(),
+            color,
+        });
+    }
+    indices.extend_from_slice(&[
+        base,
+        base + 1,
+        base + 2,
+        base,
+        base + 2,
+        base + 3,
+        base,
+        base + 2,
+        base + 1,
+        base,
+        base + 3,
+        base + 2,
+    ]);
+}
+
 fn push_torus_ring(
     verts: &mut Vec<GizmoVertex>,
     indices: &mut Vec<u32>,
@@ -203,7 +267,7 @@ fn push_torus_ring(
     minor_r: f32,
     major_segs: u32,
     minor_segs: u32,
-    color: [f32; 3],
+    color: [f32; 4],
 ) {
     let base = verts.len() as u32;
     for i in 0..major_segs {
@@ -232,19 +296,21 @@ fn push_torus_ring(
     }
 }
 
-pub fn build_translate_gizmo(
+pub fn build_translate_gizmo_oriented(
     origin: [f32; 3],
+    rotation_deg: [f32; 3],
     scale: f32,
     active_axis: u32,
 ) -> (Vec<GizmoVertex>, Vec<u32>) {
     let s = scale.max(1e-3);
     let orig = Vec3::from_array(origin);
-    let mut verts = Vec::with_capacity(256);
-    let mut indices = Vec::with_capacity(768);
+    let rot = euler_deg_to_quat_yxz(rotation_deg);
+    let mut verts = Vec::with_capacity(320);
+    let mut indices = Vec::with_capacity(896);
 
-    push_cube(&mut verts, &mut indices, orig, 0.028 * s, COLOR_CENTER);
+    push_oriented_cube(&mut verts, &mut indices, orig, rot, 0.032 * s, COLOR_CENTER);
     for axis_id in 1..=3 {
-        let (axis, t0, t1) = axis_basis(axis_id);
+        let (axis, t0, t1) = axis_basis(axis_id, rot);
         let color = axis_color(axis_id, active_axis);
         push_cylinder(
             &mut verts,
@@ -274,21 +340,67 @@ pub fn build_translate_gizmo(
         );
     }
 
+    let ax = rot * Vec3::X;
+    let ay = rot * Vec3::Y;
+    let az = rot * Vec3::Z;
+    let inner = 0.24 * s;
+    let outer = 0.46 * s;
+    push_plane_quad(
+        &mut verts,
+        &mut indices,
+        orig,
+        ax,
+        ay,
+        inner,
+        outer,
+        plane_color(GIZMO_AXIS_XY, active_axis),
+    );
+    push_plane_quad(
+        &mut verts,
+        &mut indices,
+        orig,
+        ax,
+        az,
+        inner,
+        outer,
+        plane_color(GIZMO_AXIS_XZ, active_axis),
+    );
+    push_plane_quad(
+        &mut verts,
+        &mut indices,
+        orig,
+        ay,
+        az,
+        inner,
+        outer,
+        plane_color(GIZMO_AXIS_YZ, active_axis),
+    );
+
     (verts, indices)
 }
 
-pub fn build_rotate_gizmo(
+pub fn build_translate_gizmo(
     origin: [f32; 3],
+    scale: f32,
+    active_axis: u32,
+) -> (Vec<GizmoVertex>, Vec<u32>) {
+    build_translate_gizmo_oriented(origin, [0.0, 0.0, 0.0], scale, active_axis)
+}
+
+pub fn build_rotate_gizmo_oriented(
+    origin: [f32; 3],
+    rotation_deg: [f32; 3],
     scale: f32,
     active_axis: u32,
 ) -> (Vec<GizmoVertex>, Vec<u32>) {
     let s = scale.max(1e-3);
     let orig = Vec3::from_array(origin);
+    let rot = euler_deg_to_quat_yxz(rotation_deg);
     let mut verts = Vec::with_capacity(1024);
     let mut indices = Vec::with_capacity(6144);
 
     for axis_id in 1..=3 {
-        let (normal, t0, t1) = axis_basis(axis_id);
+        let (normal, t0, t1) = axis_basis(axis_id, rot);
         let color = axis_color(axis_id, active_axis);
         push_torus_ring(
             &mut verts,
@@ -308,19 +420,34 @@ pub fn build_rotate_gizmo(
     (verts, indices)
 }
 
-pub fn build_scale_gizmo(
+pub fn build_rotate_gizmo(
     origin: [f32; 3],
+    scale: f32,
+    active_axis: u32,
+) -> (Vec<GizmoVertex>, Vec<u32>) {
+    build_rotate_gizmo_oriented(origin, [0.0, 0.0, 0.0], scale, active_axis)
+}
+
+pub fn build_scale_gizmo_oriented(
+    origin: [f32; 3],
+    rotation_deg: [f32; 3],
     scale: f32,
     active_axis: u32,
 ) -> (Vec<GizmoVertex>, Vec<u32>) {
     let s = scale.max(1e-3);
     let orig = Vec3::from_array(origin);
-    let mut verts = Vec::with_capacity(256);
-    let mut indices = Vec::with_capacity(768);
+    let rot = euler_deg_to_quat_yxz(rotation_deg);
+    let mut verts = Vec::with_capacity(280);
+    let mut indices = Vec::with_capacity(820);
 
-    push_cube(&mut verts, &mut indices, orig, 0.028 * s, COLOR_CENTER);
+    let center_color = if active_axis == GIZMO_AXIS_ALL {
+        COLOR_ACTIVE
+    } else {
+        COLOR_CENTER
+    };
+    push_oriented_cube(&mut verts, &mut indices, orig, rot, 0.062 * s, center_color);
     for axis_id in 1..=3 {
-        let (axis, t0, t1) = axis_basis(axis_id);
+        let (axis, t0, t1) = axis_basis(axis_id, rot);
         let color = axis_color(axis_id, active_axis);
         push_cylinder(
             &mut verts,
@@ -335,16 +462,33 @@ pub fn build_scale_gizmo(
             10,
             color,
         );
-        push_cube(&mut verts, &mut indices, orig + axis * (0.91 * s), 0.038 * s, color);
+        push_oriented_cube(
+            &mut verts,
+            &mut indices,
+            orig + axis * (0.91 * s),
+            rot,
+            0.042 * s,
+            color,
+        );
     }
 
     (verts, indices)
 }
 
+pub fn build_scale_gizmo(
+    origin: [f32; 3],
+    scale: f32,
+    active_axis: u32,
+) -> (Vec<GizmoVertex>, Vec<u32>) {
+    build_scale_gizmo_oriented(origin, [0.0, 0.0, 0.0], scale, active_axis)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        COLOR_ACTIVE, GIZMO_WGSL, build_rotate_gizmo, build_scale_gizmo, build_translate_gizmo,
+        COLOR_ACTIVE, COLOR_PLANE_ACTIVE, GIZMO_AXIS_ALL, GIZMO_AXIS_XY, GIZMO_WGSL,
+        build_rotate_gizmo, build_rotate_gizmo_oriented, build_scale_gizmo,
+        build_scale_gizmo_oriented, build_translate_gizmo, build_translate_gizmo_oriented,
     };
     use crate::compile_wgsl;
 
@@ -372,5 +516,20 @@ mod tests {
             assert!(max_idx < verts.len());
             assert!(verts.iter().any(|v| v.color == COLOR_ACTIVE));
         }
+
+        let (t_verts, t_idx) =
+            build_translate_gizmo_oriented([0.0, 0.0, 0.0], [0.0, 45.0, 0.0], 1.0, GIZMO_AXIS_XY);
+        assert!(!t_idx.is_empty());
+        assert!(t_verts.iter().any(|v| v.color == COLOR_PLANE_ACTIVE));
+        assert!(t_verts.iter().any(|v| v.color[3] < 0.9));
+
+        let (s_verts, _) =
+            build_scale_gizmo_oriented([0.0, 0.0, 0.0], [0.0, 30.0, 0.0], 1.0, GIZMO_AXIS_ALL);
+        assert!(s_verts.iter().any(|v| v.color == COLOR_ACTIVE));
+
+        let (r_verts, r_idx) =
+            build_rotate_gizmo_oriented([0.0, 0.0, 0.0], [15.0, 45.0, 0.0], 1.0, 2);
+        assert!(!r_verts.is_empty());
+        assert!(!r_idx.is_empty());
     }
 }

@@ -738,13 +738,15 @@ fn apply_grade_and_tonemap(
         return agx_punchy_display(hdr, is_srgb_swapchain);
     }
     var mapped: vec3<f32>;
-    if (tonemap_mode > 2.5) {
+    if (tonemap_mode <= 1.5) {
+        mapped = aces_hill_linear(hdr);
+    } else if (tonemap_mode <= 2.5) {
         let c = max(hdr, vec3<f32>(0.0));
         mapped = c / (c + vec3<f32>(1.0));
-    } else if (tonemap_mode > 1.5) {
-        mapped = khronos_pbr_neutral_linear(hdr);
+    } else if (tonemap_mode <= 3.5) {
+        mapped = clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
-        mapped = aces_hill_linear(hdr);
+        mapped = khronos_pbr_neutral_linear(hdr);
     }
     if (is_srgb_swapchain > 0.5) {
         return mapped;
@@ -1012,13 +1014,15 @@ fn apply_grade_and_tonemap(
         return agx_punchy_display(hdr, is_srgb_swapchain);
     }
     var mapped: vec3<f32>;
-    if (tonemap_mode > 2.5) {
+    if (tonemap_mode <= 1.5) {
+        mapped = aces_hill_linear(hdr);
+    } else if (tonemap_mode <= 2.5) {
         let c = max(hdr, vec3<f32>(0.0));
         mapped = c / (c + vec3<f32>(1.0));
-    } else if (tonemap_mode > 1.5) {
-        mapped = khronos_pbr_neutral_linear(hdr);
+    } else if (tonemap_mode <= 3.5) {
+        mapped = clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
-        mapped = aces_hill_linear(hdr);
+        mapped = khronos_pbr_neutral_linear(hdr);
     }
     if (is_srgb_swapchain > 0.5) {
         return mapped;
@@ -1226,6 +1230,8 @@ mod tests {
             assert!(compiled.glsl_vs.contains("#version 300 es"));
             assert!(compiled.glsl_fs.contains("#version 300 es"));
         }
+        assert!(POSTFX_FAST_WGSL.contains("tonemap_mode <= 3.5"));
+        assert!(POSTFX_WGSL.contains("tonemap_mode <= 3.5"));
     }
 
     #[test]

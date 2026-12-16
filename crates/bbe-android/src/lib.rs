@@ -8,10 +8,12 @@ use bbe_bb::HostCommand;
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{LineIndex, Value, Vm, compile_source};
 use bbe_core::Vec3;
-use bbe_engine::export::{ExportConfig, export_project_bbpak};
+use bbe_engine::export::{
+    ExportConfig, ExtraPakAsset, export_project_bbpak, export_project_bbpak_with_assets,
+};
 use bbe_engine::gizmo::{
-    CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
-    pick_gizmo_axis, pick_node_obb,
+    CameraRay, GizmoAxis, GizmoMode, Ray3, camera_ray_from_norm, drag_gizmo_oriented,
+    pick_gizmo_axis_oriented, pick_mesh_triangles, pick_node_aabb_oriented, world_delta_to_local,
 };
 use bbe_engine::playtest::{
     NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerEvent,
@@ -119,31 +121,42 @@ struct ActiveDrag {
     start_pos: [f32; 3],
     start_rot: [f32; 3],
     start_scale: [f32; 3],
+    gizmo_rot_deg: [f32; 3],
 }
 
-fn snap_active_component(
+pub(crate) fn snap_active_component(
     mode: GizmoMode,
     axis: GizmoAxis,
     pos: &mut [f32; 3],
     rot: &mut [f32; 3],
     scale: &mut [f32; 3],
+    translate_snap: f32,
+    rotate_snap_deg: f32,
+    scale_snap: f32,
 ) {
-    let axis_idx = match axis {
-        GizmoAxis::X => Some(0),
-        GizmoAxis::Y => Some(1),
-        GizmoAxis::Z => Some(2),
-        GizmoAxis::None => None,
+    let t_step = translate_snap.max(0.01);
+    let r_step = rotate_snap_deg.max(0.1);
+    let s_step = scale_snap.max(0.01);
+    let axes: &[usize] = match axis {
+        GizmoAxis::X => &[0],
+        GizmoAxis::Y => &[1],
+        GizmoAxis::Z => &[2],
+        GizmoAxis::XY => &[0, 1],
+        GizmoAxis::XZ => &[0, 2],
+        GizmoAxis::YZ => &[1, 2],
+        GizmoAxis::All => &[0, 1, 2],
+        GizmoAxis::None => &[],
     };
-    if let Some(i) = axis_idx {
+    for &i in axes {
         match mode {
             GizmoMode::Translate => {
-                pos[i] = (pos[i] * 4.0).round() / 4.0;
+                pos[i] = (pos[i] / t_step).round() * t_step;
             }
             GizmoMode::Rotate => {
-                rot[i] = (rot[i] / 15.0).round() * 15.0;
+                rot[i] = (rot[i] / r_step).round() * r_step;
             }
             GizmoMode::Scale => {
-                scale[i] = ((scale[i] * 10.0).round() / 10.0).max(0.1);
+                scale[i] = ((scale[i] / s_step).round() * s_step).max(0.05);
             }
         }
     }
@@ -260,6 +273,15 @@ struct SharedEditorScene {
     tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
     active_2d_overlaps: HashSet<(u64, u64)>,
     light_transforms: HashMap<u64, ([f32; 3], [f32; 3])>,
+    locked_ids: HashSet<u64>,
+    environment_id: Option<u64>,
+    objects_in_world_space: bool,
+    translate_snap: f32,
+    rotate_snap_deg: f32,
+    scale_snap: f32,
+    physics_gravity_y: f32,
+    physics_solver_iterations: u32,
+    physics_fixed_timestep_hz: u32,
 }
 
 impl Default for SharedEditorScene {
@@ -290,6 +312,15 @@ impl Default for SharedEditorScene {
             tilemaps_2d: HashMap::new(),
             active_2d_overlaps: HashSet::new(),
             light_transforms: HashMap::new(),
+            locked_ids: HashSet::new(),
+            environment_id: None,
+            objects_in_world_space: false,
+            translate_snap: 0.5,
+            rotate_snap_deg: 15.0,
+            scale_snap: 0.1,
+            physics_gravity_y: -9.81,
+            physics_solver_iterations: 8,
+            physics_fixed_timestep_hz: 60,
         }
     }
 }
@@ -341,55 +372,89 @@ impl SharedEditorScene {
         None
     }
 
-    fn parent_world_scale(
+    fn parent_world_rot_scale(
         &self,
         node_id: u64,
         by_id: &HashMap<u64, &LiveSceneObject>,
-    ) -> [f32; 3] {
+    ) -> ([f32; 3], [f32; 3]) {
         if let Some(&pid) = self.parent_map.get(&node_id) {
             if let Some(parent) = by_id.get(&pid) {
-                let (_, _, p_ws) = self.compose_with_parents(
+                let (_, p_wr, p_ws) = self.compose_with_parents(
                     pid,
                     parent.position,
                     parent.rotation_deg,
                     parent.scale,
                     by_id,
                 );
-                return p_ws;
+                return (p_wr, p_ws);
             }
         }
-        [1.0, 1.0, 1.0]
+        ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
     }
 
     fn pick_node(&self, norm_x: f32, norm_y: f32) -> Option<u64> {
         let ray = self.cast_ray(norm_x, norm_y);
+        let ray3 = Ray3 {
+            origin: ray.origin,
+            dir: ray.dir,
+        };
         let by_id: HashMap<u64, &LiveSceneObject> =
             self.params.objects.iter().map(|o| (o.id, o)).collect();
-        let cap = self.params.objects.len() + self.params.lights.len();
-        let mut pickables = Vec::with_capacity(cap);
-        let mut rotations_deg = Vec::with_capacity(cap);
+        let mut best: Option<(f32, u64)> = None;
         for obj in &self.params.objects {
-            if obj.id == 0 {
+            if obj.id == 0
+                || self.locked_ids.contains(&obj.id)
+                || self.environment_id == Some(obj.id)
+            {
                 continue;
             }
-            let (wp, wr, ws) = if self.parent_map.is_empty() {
+            let (wp, wr, ws) = if self.objects_in_world_space || self.parent_map.is_empty() {
                 (obj.position, obj.rotation_deg, obj.scale)
             } else {
                 self.compose_with_parents(obj.id, obj.position, obj.rotation_deg, obj.scale, &by_id)
             };
-            pickables.push(PickableNode {
-                id: obj.id,
-                position: wp,
-                half_extents: [
-                    (ws[0].abs() * 0.5).max(0.25),
-                    (ws[1].abs() * 0.5).max(0.25),
-                    (ws[2].abs() * 0.5).max(0.25),
-                ],
-            });
-            rotations_deg.push(wr);
+            let hit_t = if let Some(mesh) = obj
+                .mesh_path
+                .as_ref()
+                .and_then(|p| self.params.custom_meshes.get(p))
+            {
+                let mut bmin = [f32::INFINITY; 3];
+                let mut bmax = [f32::NEG_INFINITY; 3];
+                for p in &mesh.positions {
+                    for k in 0..3 {
+                        bmin[k] = bmin[k].min(p[k]);
+                        bmax[k] = bmax[k].max(p[k]);
+                    }
+                }
+                if bmin[0].is_finite()
+                    && pick_node_aabb_oriented(ray3, wp, wr, ws, bmin, bmax).is_some()
+                {
+                    pick_mesh_triangles(ray3, wp, wr, ws, &mesh.positions, &mesh.indices)
+                } else {
+                    None
+                }
+            } else if obj.shape == PrimitiveShape::Plane {
+                let hx = (ws[0].abs() * 0.5).max(0.25);
+                let hy = 0.04_f32;
+                let hz = (ws[2].abs() * 0.5).max(0.25);
+                pick_node_aabb_oriented(ray3, wp, wr, [1.0, 1.0, 1.0], [-hx, -hy, -hz], [hx, hy, hz])
+            } else {
+                let hx = (ws[0].abs() * 0.5).max(0.25);
+                let hy = (ws[1].abs() * 0.5).max(0.25);
+                let hz = (ws[2].abs() * 0.5).max(0.25);
+                pick_node_aabb_oriented(ray3, wp, wr, [1.0, 1.0, 1.0], [-hx, -hy, -hz], [hx, hy, hz])
+            };
+            if let Some(t) = hit_t {
+                if best.map_or(true, |(bt, _)| t < bt) {
+                    best = Some((t, obj.id));
+                }
+            }
         }
         for light in &self.params.lights {
-            let (wp, wr, _) = if self.parent_map.is_empty() {
+            if self.locked_ids.contains(&light.id) || self.environment_id == Some(light.id) {
+                continue;
+            }
+            let (wp, wr, _) = if self.objects_in_world_space || self.parent_map.is_empty() {
                 (light.position, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
             } else {
                 self.compose_with_parents(
@@ -400,14 +465,20 @@ impl SharedEditorScene {
                     &by_id,
                 )
             };
-            pickables.push(PickableNode {
-                id: light.id,
-                position: wp,
-                half_extents: [0.35, 0.35, 0.35],
-            });
-            rotations_deg.push(wr);
+            if let Some(t) = pick_node_aabb_oriented(
+                ray3,
+                wp,
+                wr,
+                [1.0, 1.0, 1.0],
+                [-0.35, -0.35, -0.35],
+                [0.35, 0.35, 0.35],
+            ) {
+                if best.map_or(true, |(bt, _)| t < bt) {
+                    best = Some((t, light.id));
+                }
+            }
         }
-        pick_node_obb(ray, &pickables, &rotations_deg)
+        best.map(|(_, id)| id)
     }
 
     fn start_drag(&mut self, norm_x: f32, norm_y: f32) -> i32 {
@@ -416,15 +487,30 @@ impl SharedEditorScene {
             self.params.active_gizmo_axis = 0;
             return 0;
         };
-        let Some(node_id) = self.params.selected_node_id else {
-            return 0;
-        };
-        let Some(origin) = self.selected_world_origin(node_id) else {
-            return 0;
+        let (node_id, origin) = if let Some(origin) = self.params.selected_origin {
+            let nid = self.params.selected_node_id.unwrap_or(0);
+            if nid != 0
+                && (self.environment_id == Some(nid) || self.locked_ids.contains(&nid))
+            {
+                return 0;
+            }
+            (nid, origin)
+        } else {
+            let Some(nid) = self.params.selected_node_id else {
+                return 0;
+            };
+            if self.environment_id == Some(nid) || self.locked_ids.contains(&nid) {
+                return 0;
+            }
+            let Some(orig) = self.selected_world_origin(nid) else {
+                return 0;
+            };
+            (nid, orig)
         };
         let ray = self.cast_ray(norm_x, norm_y);
         let scale = self.gizmo_scale_for(origin);
-        let axis = pick_gizmo_axis(ray, origin, scale, mode);
+        let gizmo_rot_deg = self.params.gizmo_rotation_deg;
+        let axis = pick_gizmo_axis_oriented(ray, origin, gizmo_rot_deg, scale, mode);
         if axis == GizmoAxis::None {
             self.params.active_gizmo_axis = 0;
             return 0;
@@ -452,6 +538,7 @@ impl SharedEditorScene {
             start_pos,
             start_rot,
             start_scale,
+            gizmo_rot_deg,
         });
         axis as i32
     }
@@ -466,16 +553,16 @@ impl SharedEditorScene {
         let start_pos = drag.start_pos;
         let start_rot = drag.start_rot;
         let start_scale = drag.start_scale;
+        let gizmo_rot_deg = drag.gizmo_rot_deg;
         let curr_ray = self.cast_ray(norm_x, norm_y);
 
-        let p_scale = {
+        let (p_rot, p_scale) = {
             let by_id: HashMap<u64, &LiveSceneObject> =
                 self.params.objects.iter().map(|o| (o.id, o)).collect();
-            self.parent_world_scale(node_id, &by_id)
+            self.parent_world_rot_scale(node_id, &by_id)
         };
-        let safe_div = |d: f32, sc: f32| if sc.abs() > 1e-4 { d / sc } else { d };
 
-        let (new_world_pos, mut final_rot, mut final_scale) = drag_gizmo(
+        let (new_world_pos, mut final_rot, mut final_scale) = drag_gizmo_oriented(
             axis,
             mode,
             start_ray,
@@ -484,14 +571,30 @@ impl SharedEditorScene {
             start_origin,
             start_rot,
             start_scale,
+            gizmo_rot_deg,
         );
+        let world_delta = [
+            new_world_pos[0] - start_origin[0],
+            new_world_pos[1] - start_origin[1],
+            new_world_pos[2] - start_origin[2],
+        ];
+        let local_delta = world_delta_to_local(world_delta, p_rot, p_scale);
         let mut final_pos = [
-            start_pos[0] + safe_div(new_world_pos[0] - start_origin[0], p_scale[0]),
-            start_pos[1] + safe_div(new_world_pos[1] - start_origin[1], p_scale[1]),
-            start_pos[2] + safe_div(new_world_pos[2] - start_origin[2], p_scale[2]),
+            start_pos[0] + local_delta[0],
+            start_pos[1] + local_delta[1],
+            start_pos[2] + local_delta[2],
         ];
         if self.params.snap_enabled {
-            snap_active_component(mode, axis, &mut final_pos, &mut final_rot, &mut final_scale);
+            snap_active_component(
+                mode,
+                axis,
+                &mut final_pos,
+                &mut final_rot,
+                &mut final_scale,
+                self.translate_snap,
+                self.rotate_snap_deg,
+                self.scale_snap,
+            );
         }
 
         if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
@@ -587,6 +690,7 @@ impl SharedEditorScene {
                     roughness: roughness.clamp(0.04, 1.0),
                     emissive: [0.0, 0.0, 0.0],
                     mesh_path: None,
+                    ..LiveSceneObject::default()
                 };
                 if let Some(existing) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
                     *existing = obj;
@@ -615,6 +719,7 @@ impl SharedEditorScene {
                     range: range.max(0.5),
                     direction: [0.0, -1.0, 0.0],
                     spot_angle_deg: if kind == 4 { 35.0 } else { 0.0 },
+                    inner_cone_cos: 0.0,
                 };
                 if let Some(existing) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
                     *existing = light;
@@ -673,7 +778,7 @@ impl SharedEditorScene {
                 is_static,
                 mass: mass.max(0.05),
                 restitution: restitution.clamp(0.0, 1.0),
-                gravity_scale: gravity_scale.clamp(0.0, 5.0),
+                gravity_scale: gravity_scale.clamp(-5.0, 5.0),
                 ..PhysicsBodyConfig::default()
             },
         );
@@ -694,7 +799,7 @@ impl SharedEditorScene {
         cfg.shape_kind = shape_kind;
         cfg.mass = cfg.mass.max(0.05);
         cfg.restitution = cfg.restitution.clamp(0.0, 1.0);
-        cfg.gravity_scale = cfg.gravity_scale.clamp(0.0, 5.0);
+        cfg.gravity_scale = cfg.gravity_scale.clamp(-5.0, 5.0);
         cfg.friction = cfg.friction.clamp(0.0, 5.0);
         cfg.linear_damping = cfg.linear_damping.clamp(0.0, 100.0);
         cfg.angular_damping = cfg.angular_damping.clamp(0.0, 100.0);
@@ -889,11 +994,12 @@ impl SharedEditorScene {
 
     fn render_params(&self) -> LiveSceneParams {
         let mut out = self.params.clone();
-        let by_id: Option<HashMap<u64, &LiveSceneObject>> = if !self.parent_map.is_empty() {
-            Some(self.params.objects.iter().map(|o| (o.id, o)).collect())
-        } else {
-            None
-        };
+        let by_id: Option<HashMap<u64, &LiveSceneObject>> =
+            if !self.objects_in_world_space && !self.parent_map.is_empty() {
+                Some(self.params.objects.iter().map(|o| (o.id, o)).collect())
+            } else {
+                None
+            };
         if let Some(ref map) = by_id {
             for obj in &mut out.objects {
                 if obj.id == 0 {
@@ -962,7 +1068,7 @@ impl SharedEditorScene {
                 .iter()
                 .filter(|o| o.id != 0)
                 .map(|o| {
-                    let mut phys = self.physics_configs.get(&o.id).copied().unwrap_or_default();
+                    let mut phys = self.physics_configs.get(&o.id).cloned().unwrap_or_default();
                     phys.shape_kind = o.shape as u32;
                     TransformSnapshot {
                         id: o.id,
@@ -986,6 +1092,11 @@ impl SharedEditorScene {
             }
             match PlaytestSession::start(script_source, snapshots) {
                 Ok(mut session) => {
+                    session.set_physics_settings(
+                        self.physics_gravity_y,
+                        self.physics_solver_iterations.max(1) as usize,
+                        1.0 / (self.physics_fixed_timestep_hz.max(15) as f32),
+                    );
                     let triggers: Vec<TriggerZoneConfig> =
                         self.trigger_zones.values().copied().collect();
                     session.set_triggers(triggers);
@@ -1079,6 +1190,13 @@ impl SharedEditorScene {
                             obj.position[2] += delta[2];
                         }
                     }
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if cam.enabled && (id == 0 || nid == id) {
+                            cam.position[0] += delta[0];
+                            cam.position[1] += delta[1];
+                            cam.position[2] += delta[2];
+                        }
+                    }
                     for (&nid, n2) in &mut self.nodes_2d {
                         if n2.enabled && (id == 0 || nid == id) {
                             n2.pos_x += delta[0];
@@ -1090,6 +1208,11 @@ impl SharedEditorScene {
                     for obj in &mut self.params.objects {
                         if obj.id != 0 && (id == 0 || obj.id == id) {
                             obj.position = pos;
+                        }
+                    }
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if cam.enabled && (id == 0 || nid == id) {
+                            cam.position = pos;
                         }
                     }
                     for (&nid, n2) in &mut self.nodes_2d {
@@ -1107,6 +1230,13 @@ impl SharedEditorScene {
                             obj.rotation_deg[2] = (obj.rotation_deg[2] + delta_deg[2]).rem_euclid(360.0);
                         }
                     }
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if cam.enabled && (id == 0 || nid == id) {
+                            cam.rotation_deg[0] = (cam.rotation_deg[0] + delta_deg[0]).rem_euclid(360.0);
+                            cam.rotation_deg[1] = (cam.rotation_deg[1] + delta_deg[1]).rem_euclid(360.0);
+                            cam.rotation_deg[2] = (cam.rotation_deg[2] + delta_deg[2]).rem_euclid(360.0);
+                        }
+                    }
                     for (&nid, n2) in &mut self.nodes_2d {
                         if n2.enabled && (id == 0 || nid == id) {
                             let d = if delta_deg[2].abs() > 1e-5 { delta_deg[2] } else { delta_deg[1] };
@@ -1118,6 +1248,11 @@ impl SharedEditorScene {
                     for obj in &mut self.params.objects {
                         if obj.id != 0 && (id == 0 || obj.id == id) {
                             obj.rotation_deg = rot_deg;
+                        }
+                    }
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if cam.enabled && (id == 0 || nid == id) {
+                            cam.rotation_deg = rot_deg;
                         }
                     }
                     for (&nid, n2) in &mut self.nodes_2d {
@@ -1335,6 +1470,22 @@ impl SharedEditorScene {
         events
     }
 
+    fn step_playtest_single_frame(&mut self, dt: f32) -> Option<LiveSceneParams> {
+        let was_paused = self.playtest.as_ref().is_some_and(|s| s.is_paused());
+        if was_paused {
+            if let Some(s) = self.playtest.as_mut() {
+                s.set_paused(false);
+            }
+        }
+        let res = self.step_playtest_if_active(dt);
+        if was_paused {
+            if let Some(s) = self.playtest.as_mut() {
+                s.set_paused(true);
+            }
+        }
+        res
+    }
+
     fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
         let input_x = self.input_x;
         let input_y = self.input_y;
@@ -1392,7 +1543,10 @@ impl SharedEditorScene {
             Err(e) => {
                 self.pending_console_logs
                     .push(format!("Playtest runtime error: {e}"));
-                self.playtest = None;
+                let _ = self.set_playtest_mode(false, "");
+                self.input_x = 0.0;
+                self.input_y = 0.0;
+                self.input_pressed_mask = 0;
                 None
             }
         }
@@ -1467,6 +1621,26 @@ impl SharedEditorScene {
         output_path: &str,
         script_source: &str,
     ) -> String {
+        let scene_json = self.serialize_scene_json();
+        self.export_project_pak_with_assets(
+            app_name,
+            package_id,
+            output_path,
+            &scene_json,
+            script_source,
+            &[],
+        )
+    }
+
+    fn export_project_pak_with_assets(
+        &self,
+        app_name: &str,
+        package_id: &str,
+        output_path: &str,
+        scene_json: &str,
+        script_source: &str,
+        extra_assets: &[ExtraPakAsset],
+    ) -> String {
         let config = ExportConfig {
             app_name: app_name.to_string(),
             package_id: package_id.to_string(),
@@ -1477,8 +1651,12 @@ impl SharedEditorScene {
                 "x86_64".to_string(),
             ],
         };
-        let scene_json = self.serialize_scene_json();
-        match export_project_bbpak(&config, &scene_json, script_source) {
+        let result = if extra_assets.is_empty() {
+            export_project_bbpak(&config, scene_json, script_source)
+        } else {
+            export_project_bbpak_with_assets(&config, scene_json, script_source, extra_assets)
+        };
+        match result {
             Ok((bytes, report)) => match std::fs::write(output_path, &bytes) {
                 Ok(()) => format!(
                     "OK: {} bytes ({} assets, 16KB aligned: {})",
@@ -1916,7 +2094,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcess<
     sharpen_strength: jfloat,
 ) {
     if let Ok(mut scene) = scene_state().lock() {
-        scene.params.tonemap_mode = tonemap_mode.clamp(0, 3) as u32;
+        scene.params.tonemap_mode = tonemap_mode.clamp(0, 4) as u32;
         scene.params.pp_exposure = pp_exposure.clamp(0.1, 3.0);
         scene.params.contrast = contrast.clamp(0.4, 2.0);
         scene.params.saturation = saturation.clamp(0.0, 2.5);
@@ -2424,6 +2602,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertTriggerZone<
             half_extents: [sx * 0.5, sy * 0.5, sz * 0.5],
             one_shot,
             enabled,
+            ..crate::TriggerZoneConfig::default()
         });
     }
 }
@@ -3214,6 +3393,7 @@ on repeat(dt) {
             half_extents: [0.5, 0.5, 0.5],
             one_shot: true,
             enabled: true,
+            ..crate::TriggerZoneConfig::default()
         });
         scene.upsert_audio_source(
             30,
@@ -3502,6 +3682,7 @@ on repeat(dt) {
             start_pos: [0.0, 2.0, 0.0],
             start_rot: [0.0, 0.0, 0.0],
             start_scale: [1.0, 1.0, 1.0],
+            gizmo_rot_deg: [0.0, 0.0, 0.0],
         });
         let trs = scene.move_drag(0.6, 0.5).expect("move_drag result");
         assert!(trs[0] > 0.05 && trs[0] < 2.5, "expected small local X delta, got {}", trs[0]);
@@ -3544,6 +3725,7 @@ on repeat(dt) {
             start_pos: [0.13, 0.37, -0.19],
             start_rot: [7.5, 11.2, 3.3],
             start_scale: [1.17, 1.33, 0.87],
+            gizmo_rot_deg: [0.0, 0.0, 0.0],
         });
         let _ = scene.move_drag(0.52, 0.5).expect("step 1");
         let trs = scene.move_drag(0.62, 0.5).expect("step 2");
@@ -3579,11 +3761,38 @@ on repeat(dt) {
             start_pos: [0.0, 2.0, 0.0],
             start_rot: [-45.0, 30.0, 12.0],
             start_scale: [1.5, 1.5, 1.5],
+            gizmo_rot_deg: [0.0, 0.0, 0.0],
         });
         let light_trs = scene.move_drag(0.6, 0.5).expect("light drag");
         assert!((light_trs[3] + 45.0).abs() < 1e-5);
         assert!((light_trs[4] - 30.0).abs() < 1e-5);
         assert!((light_trs[5] - 12.0).abs() < 1e-5);
         assert!((light_trs[6] - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn negative_gravity_scale_and_playtest_error_autostop_reset_input() {
+        let mut scene = SharedEditorScene::default();
+        scene.set_node_physics(1, true, false, 1.0, 0.2, -2.5);
+        let cfg = scene.physics_configs.get(&1).expect("physics config");
+        assert!((cfg.gravity_scale + 2.5).abs() < 1e-5);
+
+        let mut cfg2 = super::PhysicsBodyConfig::default();
+        cfg2.enabled = true;
+        cfg2.gravity_scale = -8.0;
+        scene.set_node_physics_config(2, cfg2);
+        let stored = scene.physics_configs.get(&2).expect("physics config 2");
+        assert!((stored.gravity_scale + 5.0).abs() < 1e-5);
+
+        let res = scene.set_playtest_mode(true, "on repeat(dt) { let x = 1 / 0 }");
+        assert_eq!(res, "OK: Playing");
+        scene.input_x = 0.75;
+        scene.input_y = -0.5;
+        scene.input_pressed_mask = 0b101;
+        let _ = scene.step_playtest_frame_for_test(0.016);
+        assert!(scene.playtest.is_none());
+        assert_eq!(scene.input_x, 0.0);
+        assert_eq!(scene.input_y, 0.0);
+        assert_eq!(scene.input_pressed_mask, 0);
     }
 }

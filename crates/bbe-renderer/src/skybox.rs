@@ -20,6 +20,7 @@ pub struct AtmosphereParams {
     pub mie_g: f32,
     pub ground_albedo: Vec3,
     pub exposure: f32,
+    pub sky_mode: u32,
 }
 
 impl Default for AtmosphereParams {
@@ -31,6 +32,7 @@ impl Default for AtmosphereParams {
             mie_g: 0.76,
             ground_albedo: Vec3::new(0.18, 0.16, 0.14),
             exposure: 0.25,
+            sky_mode: 0,
         }
     }
 }
@@ -54,7 +56,7 @@ impl AtmosphereParams {
                 self.turbidity.clamp(1.0, 10.0),
                 self.mie_g.clamp(-0.99, 0.99),
                 self.exposure.max(0.01),
-                0.0,
+                self.sky_mode as f32,
             ],
             ground_albedo: [
                 self.ground_albedo.x,
@@ -69,6 +71,7 @@ impl AtmosphereParams {
             post_params_e: [8.0, 0.0, 0.0, 0.5],
             camera_velocity: [0.0, 0.0, 0.0, 0.0],
             screen_size: [1280.0, 720.0, 1.0 / 1280.0, 1.0 / 720.0],
+            fog_color_density: [0.68, 0.76, 0.86, 0.0],
         }
     }
 }
@@ -88,6 +91,7 @@ pub struct AtmosphereUniform {
     pub post_params_e: [f32; 4],
     pub camera_velocity: [f32; 4],
     pub screen_size: [f32; 4],
+    pub fog_color_density: [f32; 4],
 }
 
 fn ray_sphere_intersect(origin: Vec3, dir: Vec3, radius: f32) -> (f32, f32) {
@@ -343,6 +347,7 @@ struct AtmosphereUniform {
     post_params_e: vec4<f32>,
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
+    fog_color_density: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -367,6 +372,17 @@ fn vs_skybox(@builtin(vertex_index) vid: u32) -> SkyboxOut {
     let far_w = atmo.inv_view_proj * vec4<f32>(p, 1.0, 1.0);
     out.ray_dir = (far_w.xyz / far_w.w) - (near_w.xyz / near_w.w);
     return out;
+}
+
+fn eval_studio_sky(dir: vec3<f32>, exposure: f32) -> vec3<f32> {
+    let y = clamp(dir.y, -1.0, 1.0);
+    let zenith = vec3<f32>(0.22, 0.25, 0.30);
+    let horizon = vec3<f32>(0.42, 0.45, 0.50);
+    let floor_col = vec3<f32>(0.14, 0.15, 0.18);
+    let upper = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), 0.65));
+    let lower = mix(horizon * 0.72, floor_col, pow(clamp(-y, 0.0, 1.0), 0.55));
+    let studio = mix(lower, upper, smoothstep(-0.08, 0.08, y));
+    return max(studio * max(exposure * 3.2, 0.35), vec3<f32>(0.0));
 }
 
 fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, turbidity: f32, mie_g: f32) -> vec3<f32> {
@@ -428,11 +444,24 @@ fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
     let turbidity = clamp(atmo.atmosphere_params.x, 1.0, 10.0);
     let mie_g = clamp(atmo.atmosphere_params.y, 0.0, 0.92);
     let exposure = max(atmo.atmosphere_params.z, 0.01);
+    let sky_mode = atmo.atmosphere_params.w;
 
     let dir = normalize(in.ray_dir);
-    let radiance = eval_procedural_sky(dir, sun_dir, sun_intensity, turbidity, mie_g);
-    let hdr = max(radiance * exposure, vec3<f32>(0.0));
-    return vec4<f32>(hdr, 1.0);
+    var hdr: vec3<f32>;
+    if (sky_mode > 1.5) {
+        hdr = eval_studio_sky(dir, exposure);
+    } else {
+        let radiance = eval_procedural_sky(dir, sun_dir, sun_intensity, turbidity, mie_g);
+        hdr = max(radiance * exposure, vec3<f32>(0.0));
+    }
+
+    if (atmo.fog_color_density.w > 0.00001) {
+        let horizon_factor = 1.0 - smoothstep(0.0, 0.35, max(dir.y, 0.0));
+        let fog_strength = clamp(1.0 - exp(-atmo.fog_color_density.w * 42.0), 0.0, 1.0);
+        hdr = mix(hdr, atmo.fog_color_density.xyz, horizon_factor * fog_strength);
+    }
+
+    return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
 }
 "#;
 
@@ -450,6 +479,7 @@ struct AtmosphereUniform {
     post_params_e: vec4<f32>,
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
+    fog_color_density: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -623,9 +653,9 @@ fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, SKY_LUT_HEIGHT, SKY_LUT_WIDTH,
-        SKYBOX_LUT_WGSL, SkyLut, bake_sky_sh, dir_to_equirect_uv, equirect_uv_to_dir,
-        evaluate_sky_radiance,
+        ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT,
+        SKY_LUT_WIDTH, SKYBOX_LUT_WGSL, SkyLut, bake_sky_sh, dir_to_equirect_uv,
+        equirect_uv_to_dir, evaluate_sky_radiance,
     };
     use crate::shader::compile_wgsl;
     use bbe_core::Vec3;
@@ -644,6 +674,9 @@ mod tests {
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
         assert!(compiled.glsl_vs.contains("#version 300 es"));
         assert!(compiled.glsl_fs.contains("#version 300 es"));
+        assert_eq!(std::mem::size_of::<AtmosphereUniform>() % 16, 0);
+        assert!(SKYBOX_LUT_WGSL.contains("eval_studio_sky"));
+        assert!(SKYBOX_LUT_WGSL.contains("fog_color_density"));
     }
 
     #[test]

@@ -4,8 +4,12 @@ use bbe_core::{Quat, Vec3};
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::pipeline::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::{
-    ColliderBuilder, ColliderHandle, QueryFilter, Ray, RigidBodyBuilder, RigidBodyHandle,
+    ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
+    CollisionEvent, CollisionEventFlags, Group, InteractionGroups, InteractionTestMode,
+    QueryFilter, Ray, RigidBodyBuilder, RigidBodyHandle,
 };
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct BodyHandle(RigidBodyHandle);
@@ -97,7 +101,7 @@ impl RigidBodyDesc {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ColliderShape {
     Box { half_extents: Vec3 },
     Sphere { radius: f32 },
@@ -105,9 +109,16 @@ pub enum ColliderShape {
     CapsuleX { half_height: f32, radius: f32 },
     CapsuleZ { half_height: f32, radius: f32 },
     Cylinder { half_height: f32, radius: f32 },
+    TriMesh {
+        vertices: Vec<[f32; 3]>,
+        indices: Vec<[u32; 3]>,
+    },
+    ConvexHull {
+        points: Vec<[f32; 3]>,
+    },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ColliderDesc {
     pub shape: ColliderShape,
     pub density: f32,
@@ -115,6 +126,8 @@ pub struct ColliderDesc {
     pub restitution: f32,
     pub is_sensor: bool,
     pub local_offset: Vec3,
+    pub collision_layer: u32,
+    pub collision_mask: u32,
 }
 
 impl ColliderDesc {
@@ -126,6 +139,8 @@ impl ColliderDesc {
             restitution: 0.0,
             is_sensor: false,
             local_offset: Vec3::ZERO,
+            collision_layer: 1,
+            collision_mask: 0xFFFF_FFFF,
         }
     }
 
@@ -149,6 +164,14 @@ impl ColliderDesc {
             half_height,
             radius,
         })
+    }
+
+    pub fn trimesh(vertices: Vec<[f32; 3]>, indices: Vec<[u32; 3]>) -> Self {
+        Self::new(ColliderShape::TriMesh { vertices, indices })
+    }
+
+    pub fn convex_hull(points: Vec<[f32; 3]>) -> Self {
+        Self::new(ColliderShape::ConvexHull { points })
     }
 }
 
@@ -175,6 +198,12 @@ pub struct PhysicsWorld {
     accumulator: f32,
     max_substeps: u32,
     queries_dirty: bool,
+    event_collector: ChannelEventCollector,
+    collision_rx: mpsc::Receiver<CollisionEvent>,
+    node_to_body: HashMap<u64, BodyHandle>,
+    body_to_node: HashMap<RigidBodyHandle, u64>,
+    collider_to_body: HashMap<ColliderHandle, RigidBodyHandle>,
+    sensor_colliders: HashSet<ColliderHandle>,
 }
 
 impl Default for PhysicsWorld {
@@ -190,12 +219,23 @@ impl PhysicsWorld {
         inner.gravity = to_rapier_vec(gravity);
         inner.integration_parameters.dt = fixed_dt;
         inner.integration_parameters.num_solver_iterations = 8;
+        let (collision_tx, collision_rx) = mpsc::channel();
+        let (contact_force_tx, _contact_force_rx) = mpsc::channel();
+        let (soft_body_tear_tx, _soft_body_tear_rx) = mpsc::channel();
+        let event_collector =
+            ChannelEventCollector::new(collision_tx, contact_force_tx, soft_body_tear_tx);
         Self {
             inner,
             fixed_dt,
             accumulator: 0.0,
             max_substeps: 8,
             queries_dirty: false,
+            event_collector,
+            collision_rx,
+            node_to_body: HashMap::new(),
+            body_to_node: HashMap::new(),
+            collider_to_body: HashMap::new(),
+            sensor_colliders: HashSet::new(),
         }
     }
 
@@ -205,6 +245,17 @@ impl PhysicsWorld {
 
     pub fn set_gravity(&mut self, gravity: Vec3) {
         self.inner.gravity = to_rapier_vec(gravity);
+    }
+
+    pub fn set_config(&mut self, gravity_y: f32, solver_iterations: usize, fixed_dt: f32) {
+        if gravity_y.is_finite() {
+            self.inner.gravity = to_rapier_vec(Vec3::new(0.0, gravity_y, 0.0));
+        }
+        self.inner.integration_parameters.num_solver_iterations = solver_iterations.max(1);
+        if fixed_dt.is_finite() && fixed_dt > 0.0 {
+            self.fixed_dt = fixed_dt;
+            self.inner.integration_parameters.dt = fixed_dt;
+        }
     }
 
     pub fn fixed_dt(&self) -> f32 {
@@ -236,6 +287,15 @@ impl PhysicsWorld {
         self.inner.colliders.len()
     }
 
+    pub fn bind_node_id(&mut self, node_id: u64, body: BodyHandle) {
+        self.node_to_body.insert(node_id, body);
+        self.body_to_node.insert(body.0, node_id);
+    }
+
+    pub fn node_id_for_body(&self, body: BodyHandle) -> Option<u64> {
+        self.body_to_node.get(&body.0).copied()
+    }
+
     pub fn add_body(&mut self, desc: RigidBodyDesc) -> BodyHandle {
         let mut builder = match desc.body_type {
             BodyType::Dynamic => RigidBodyBuilder::dynamic(),
@@ -264,6 +324,7 @@ impl PhysicsWorld {
     }
 
     pub fn add_collider(&mut self, body: BodyHandle, desc: ColliderDesc) -> ColliderId {
+        let mut fallback_offset = Vec3::ZERO;
         let mut builder = match desc.shape {
             ColliderShape::Box { half_extents } => {
                 assert!(half_extents.x > 0.0 && half_extents.y > 0.0 && half_extents.z > 0.0);
@@ -301,17 +362,88 @@ impl PhysicsWorld {
                 assert!(half_height > 0.0 && radius > 0.0);
                 ColliderBuilder::cylinder(half_height, radius)
             }
+            ColliderShape::TriMesh { vertices, indices } => {
+                let rapier_verts: Vec<Vector> = vertices
+                    .iter()
+                    .map(|v| to_rapier_vec(Vec3::from_array(*v)))
+                    .collect();
+                let vert_count = rapier_verts.len() as u32;
+                let valid_indices: Vec<[u32; 3]> = indices
+                    .into_iter()
+                    .filter(|tri| {
+                        tri[0] < vert_count
+                            && tri[1] < vert_count
+                            && tri[2] < vert_count
+                            && tri[0] != tri[1]
+                            && tri[1] != tri[2]
+                            && tri[0] != tri[2]
+                    })
+                    .collect();
+                let all_finite = vertices
+                    .iter()
+                    .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite());
+                if all_finite && !rapier_verts.is_empty() && !valid_indices.is_empty() {
+                    match ColliderBuilder::trimesh(rapier_verts, valid_indices) {
+                        Ok(b) => b,
+                        Err(_) => {
+                            let (center, half) = aabb_bounds_from_points(&vertices);
+                            fallback_offset = center;
+                            ColliderBuilder::cuboid(half.x, half.y, half.z)
+                        }
+                    }
+                } else {
+                    let (center, half) = aabb_bounds_from_points(&vertices);
+                    fallback_offset = center;
+                    ColliderBuilder::cuboid(half.x, half.y, half.z)
+                }
+            }
+            ColliderShape::ConvexHull { points } => {
+                let rapier_pts: Vec<Vector> = points
+                    .iter()
+                    .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+                    .map(|p| to_rapier_vec(Vec3::from_array(*p)))
+                    .collect();
+                if rapier_pts.len() >= 4 {
+                    match ColliderBuilder::convex_hull(&rapier_pts) {
+                        Some(b) => b,
+                        None => {
+                            let (center, half) = aabb_bounds_from_points(&points);
+                            fallback_offset = center;
+                            ColliderBuilder::cuboid(half.x, half.y, half.z)
+                        }
+                    }
+                } else {
+                    let (center, half) = aabb_bounds_from_points(&points);
+                    fallback_offset = center;
+                    ColliderBuilder::cuboid(half.x, half.y, half.z)
+                }
+            }
         };
+        let groups = InteractionGroups::new(
+            Group::from_bits_truncate(desc.collision_layer),
+            Group::from_bits_truncate(desc.collision_mask),
+            InteractionTestMode::And,
+        );
         builder = builder
             .density(desc.density)
             .friction(desc.friction)
             .restitution(desc.restitution)
             .sensor(desc.is_sensor)
-            .translation(to_rapier_vec(desc.local_offset));
+            .translation(to_rapier_vec(desc.local_offset + fallback_offset))
+            .collision_groups(groups);
+        if desc.is_sensor {
+            builder = builder
+                .active_events(ActiveEvents::COLLISION_EVENTS)
+                .active_collision_types(ActiveCollisionTypes::all());
+        }
         let handle = self
             .inner
             .colliders
             .insert_with_parent(builder.build(), body.0, &mut self.inner.bodies);
+        self.collider_to_body.insert(handle, body.0);
+        if desc.is_sensor {
+            self.sensor_colliders.insert(handle);
+        }
         self.queries_dirty = true;
         ColliderId(handle)
     }
@@ -329,9 +461,81 @@ impl PhysicsWorld {
     pub fn remove_body(&mut self, body: BodyHandle) -> bool {
         let removed = self.inner.remove_body(body.0).is_some();
         if removed {
+            if let Some(node_id) = self.body_to_node.remove(&body.0) {
+                self.node_to_body.remove(&node_id);
+            }
+            self.collider_to_body.retain(|col, rb| {
+                let keep = *rb != body.0;
+                if !keep {
+                    self.sensor_colliders.remove(col);
+                }
+                keep
+            });
             self.queries_dirty = true;
         }
         removed
+    }
+
+    pub fn set_body_pose(&mut self, node_id: u64, pos: [f32; 3], rot: [f32; 4]) -> bool {
+        let Some(&body) = self.node_to_body.get(&node_id) else {
+            return false;
+        };
+        let Some(rb) = self.inner.bodies.get_mut(body.0) else {
+            return false;
+        };
+        let q = Quat::from_xyzw(rot[0], rot[1], rot[2], rot[3]);
+        let norm_q = if q.length_squared() > 1e-8 {
+            q.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        let pose = Pose::from_parts(to_rapier_vec(Vec3::from_array(pos)), to_rapier_rot(norm_q));
+        if rb.is_kinematic() {
+            rb.set_next_kinematic_position(pose);
+        } else {
+            rb.set_position(pose, true);
+        }
+        self.queries_dirty = true;
+        true
+    }
+
+    pub fn drain_sensor_events(&mut self) -> Vec<(u64, u64, bool)> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.collision_rx.try_recv() {
+            let (h1, h2, flags, started) = match ev {
+                CollisionEvent::Started(h1, h2, flags) => (h1, h2, flags, true),
+                CollisionEvent::Stopped(h1, h2, flags) => (h1, h2, flags, false),
+            };
+            let s1 = self.sensor_colliders.contains(&h1);
+            let s2 = self.sensor_colliders.contains(&h2);
+            if !flags.contains(CollisionEventFlags::SENSOR) && !s1 && !s2 {
+                continue;
+            }
+            let n1 = self
+                .collider_to_body
+                .get(&h1)
+                .and_then(|rb| self.body_to_node.get(rb))
+                .copied();
+            let n2 = self
+                .collider_to_body
+                .get(&h2)
+                .and_then(|rb| self.body_to_node.get(rb))
+                .copied();
+            if let (Some(id1), Some(id2)) = (n1, n2) {
+                if id1 == id2 {
+                    continue;
+                }
+                if s1 && !s2 {
+                    out.push((id1, id2, started));
+                } else if s2 && !s1 {
+                    out.push((id2, id1, started));
+                } else if s1 && s2 {
+                    out.push((id1, id2, started));
+                    out.push((id2, id1, started));
+                }
+            }
+        }
+        out
     }
 
     pub fn set_kinematic_position(
@@ -416,7 +620,7 @@ impl PhysicsWorld {
 
     pub fn sync_queries(&mut self) {
         if self.queries_dirty {
-            self.inner.detect_collisions(&(), &());
+            self.inner.detect_collisions(&(), &self.event_collector);
             self.queries_dirty = false;
         }
     }
@@ -433,7 +637,7 @@ impl PhysicsWorld {
         let mut steps = 0u32;
         while self.accumulator + 1e-6 >= self.fixed_dt && steps < self.max_substeps {
             self.inner.integration_parameters.dt = self.fixed_dt;
-            self.inner.step();
+            self.inner.step_with_events(&(), &self.event_collector);
             self.accumulator = (self.accumulator - self.fixed_dt).max(0.0);
             steps += 1;
             self.queries_dirty = false;
@@ -488,6 +692,29 @@ impl PhysicsWorld {
             normal: from_rapier_vec(intersection.normal),
         })
     }
+}
+
+fn aabb_bounds_from_points(points: &[[f32; 3]]) -> (Vec3, Vec3) {
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    let mut any = false;
+    for p in points {
+        let v = Vec3::from_array(*p);
+        if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() {
+            min = min.min(v);
+            max = max.max(v);
+            any = true;
+        }
+    }
+    if !any {
+        return (Vec3::ZERO, Vec3::splat(0.5));
+    }
+    let center = (min + max) * 0.5;
+    let half = (max - min) * 0.5;
+    (
+        center,
+        Vec3::new(half.x.max(0.05), half.y.max(0.05), half.z.max(0.05)),
+    )
 }
 
 fn to_rapier_vec(v: Vec3) -> Vector {
@@ -739,5 +966,138 @@ mod tests {
             "expected projectile to bounce or stop at wall, got vx={}",
             tr.linear_velocity.x
         );
+    }
+
+    #[test]
+    fn collision_layer_and_mask_filter_interactions() {
+        let mut world = PhysicsWorld::default();
+        let mut floor_col = ColliderDesc::cuboid(Vec3::new(20.0, 0.5, 20.0));
+        floor_col.collision_layer = 0b0001;
+        floor_col.collision_mask = 0b0001;
+        world.add_body_with_collider(RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)), floor_col);
+
+        let mut ghost_col = ColliderDesc::cuboid(Vec3::new(0.5, 0.5, 0.5));
+        ghost_col.collision_layer = 0b0010;
+        ghost_col.collision_mask = 0b0010;
+        let (ghost_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 2.0, 0.0)),
+            ghost_col,
+        );
+
+        let mut solid_col = ColliderDesc::cuboid(Vec3::new(0.5, 0.5, 0.5));
+        solid_col.collision_layer = 0b0001;
+        solid_col.collision_mask = 0b0001;
+        let (solid_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(3.0, 2.0, 0.0)),
+            solid_col,
+        );
+
+        for _ in 0..120 {
+            world.step(1.0 / 60.0);
+        }
+
+        let ghost_tr = world.body_transform(ghost_body).unwrap();
+        let solid_tr = world.body_transform(solid_body).unwrap();
+        assert!(
+            ghost_tr.position.y < -5.0,
+            "expected layer-filtered body to pass through floor, got y={}",
+            ghost_tr.position.y
+        );
+        assert!(
+            (solid_tr.position.y - 0.5).abs() < 0.08,
+            "expected matching-layer body to rest on floor, got y={}",
+            solid_tr.position.y
+        );
+    }
+
+    #[test]
+    fn sensor_collider_emits_started_and_stopped_events() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO, 1.0 / 60.0);
+        let mut sensor_col = ColliderDesc::cuboid(Vec3::new(1.0, 1.0, 1.0));
+        sensor_col.is_sensor = true;
+        let (sensor_body, _) =
+            world.add_body_with_collider(RigidBodyDesc::fixed(Vec3::new(2.0, 0.0, 0.0)), sensor_col);
+        world.bind_node_id(100, sensor_body);
+
+        let (mover_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::kinematic_position(Vec3::new(-2.0, 0.0, 0.0)),
+            ColliderDesc::sphere(0.4),
+        );
+        world.bind_node_id(200, mover_body);
+
+        world.step(1.0 / 60.0);
+        assert!(world.drain_sensor_events().is_empty());
+
+        assert!(world.set_body_pose(200, [2.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
+        world.step(1.0 / 60.0);
+        world.step(1.0 / 60.0);
+        let enter_events = world.drain_sensor_events();
+        assert!(
+            enter_events.contains(&(100, 200, true)),
+            "expected sensor enter event (100, 200, true), got {enter_events:?}"
+        );
+
+        assert!(world.set_body_pose(200, [6.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]));
+        world.step(1.0 / 60.0);
+        world.step(1.0 / 60.0);
+        let exit_events = world.drain_sensor_events();
+        assert!(
+            exit_events.contains(&(100, 200, false)),
+            "expected sensor exit event (100, 200, false), got {exit_events:?}"
+        );
+    }
+
+    #[test]
+    fn trimesh_convex_hull_and_degenerate_fallbacks_work() {
+        let mut world = PhysicsWorld::default();
+        let floor_verts = vec![
+            [-10.0, 0.0, -10.0],
+            [10.0, 0.0, -10.0],
+            [10.0, 0.0, 10.0],
+            [-10.0, 0.0, 10.0],
+        ];
+        let floor_indices = vec![[0, 1, 2], [0, 2, 3]];
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::ZERO),
+            ColliderDesc::trimesh(floor_verts, floor_indices),
+        );
+
+        let tetra = vec![
+            [-0.5, -0.5, -0.5],
+            [0.5, -0.5, -0.5],
+            [0.0, -0.5, 0.5],
+            [0.0, 0.5, 0.0],
+        ];
+        let (hull_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 3.0, 0.0)),
+            ColliderDesc::convex_hull(tetra),
+        );
+
+        let (degen_hull, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(3.0, 3.0, 0.0)),
+            ColliderDesc::convex_hull(vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        );
+        let (_degen_mesh, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(6.0, 0.0, 0.0)),
+            ColliderDesc::trimesh(vec![], vec![]),
+        );
+
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+
+        let hull_tr = world.body_transform(hull_body).unwrap();
+        let degen_tr = world.body_transform(degen_hull).unwrap();
+        assert!(hull_tr.position.y > -0.2 && hull_tr.position.y < 1.5);
+        assert!(degen_tr.position.y > -0.2 && degen_tr.position.y < 1.5);
+    }
+
+    #[test]
+    fn set_config_updates_gravity_solver_and_dt() {
+        let mut world = PhysicsWorld::default();
+        world.set_config(-20.0, 12, 1.0 / 120.0);
+        assert!((world.gravity().y - (-20.0)).abs() < 1e-5);
+        assert_eq!(world.solver_iterations(), 12);
+        assert!((world.fixed_dt() - (1.0 / 120.0)).abs() < 1e-6);
     }
 }

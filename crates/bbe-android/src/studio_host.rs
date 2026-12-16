@@ -1,23 +1,33 @@
+use bbe_assets::AssetKind;
 use bbe_assets::file_manager::{AssetFileKind, ClipboardMode, FileEntry, ProjectFileManager};
-use bbe_assets::mesh_import::{is_supported_model_extension, load_model_file};
+use bbe_assets::mesh_import::{ImportedMesh, is_supported_model_extension, load_model_file};
+use bbe_core::Vec3;
 use bbe_editor_ui::file_browser::{FileBrowserAction, FileBrowserEntry};
 use bbe_editor_ui::settings::StudioSettings;
 use bbe_editor_ui::{
-    BbeStudioUi, ImportRequestKind, NodeKind, SceneDocument, StudioAction, StudioFrameOutput,
-    WorkspaceMode,
+    BbeStudioUi, BodyType3D, ColliderShapeKind, ImportRequestKind, NodeKind, SceneDocument,
+    StudioAction, StudioFrameOutput, WorkspaceMode,
+};
+use bbe_engine::export::ExtraPakAsset;
+use bbe_engine::gizmo::{
+    GizmoMode, drag_gizmo_oriented, euler_yxz_deg_to_quat, quat_to_euler_yxz_deg,
+    world_delta_to_local,
 };
 use bbe_engine::playtest::TriggerZoneConfig;
-use bbe_renderer::{CpuMesh, LiveLight, LiveSceneObject, LiveSceneParams, SceneObjectMaterial};
+use bbe_renderer::{
+    CpuMesh, LiveLight, LiveParticle, LiveSceneObject, LiveSceneParams, SceneObjectMaterial,
+};
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 static IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
+const MAX_CACHED_MESHES: usize = 32;
 
 fn asset_kind_tag(kind: AssetFileKind) -> &'static str {
     match kind {
@@ -29,8 +39,56 @@ fn asset_kind_tag(kind: AssetFileKind) -> &'static str {
         AssetFileKind::Audio => "audio",
         AssetFileKind::Material => "material",
         AssetFileKind::Config => "config",
+        AssetFileKind::Archive => "archive",
         AssetFileKind::Unknown => "file",
     }
+}
+
+struct CachedCustomMesh {
+    mesh: CpuMesh,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    last_used: u64,
+}
+
+#[derive(Clone, Copy)]
+struct MultiDragTarget {
+    node_id: u32,
+    start_local_pos: [f32; 3],
+    start_local_rot: [f32; 3],
+    start_local_scale: [f32; 3],
+    parent_world_rot: [f32; 3],
+    parent_world_scale: [f32; 3],
+}
+
+fn sanitize_filename_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "tex".to_string()
+    } else {
+        out
+    }
+}
+
+fn resolve_rel_to_model(model_rel: &str, tex_rel: &str) -> String {
+    let clean = tex_rel.trim().replace('\\', "/");
+    if clean.is_empty() {
+        return String::new();
+    }
+    if let Some(parent) = Path::new(model_rel).parent() {
+        let p_str = parent.to_string_lossy().replace('\\', "/");
+        if !p_str.is_empty() && !clean.starts_with(&p_str) {
+            return format!("{p_str}/{clean}");
+        }
+    }
+    clean
 }
 
 fn entry_to_browser_entry(entry: FileEntry) -> FileBrowserEntry {
@@ -89,17 +147,23 @@ fn ui_control_rect_logical(
 }
 
 
-struct LiveParticle {
+struct SimParticle {
     pos: [f32; 3],
     vel: [f32; 3],
+    gravity: f32,
     age: f32,
     max_life: f32,
     size: f32,
     color: [f32; 4],
+    rotation_rad: f32,
+    flipbook_cols: u32,
+    flipbook_rows: u32,
+    flipbook_fps: f32,
+    flipbook_loop: bool,
 }
 
 struct EditorParticleSim {
-    particles: Vec<LiveParticle>,
+    particles: Vec<SimParticle>,
     accum: HashMap<u32, f32>,
     rng: u64,
     last_burst_timer: f32,
@@ -115,6 +179,12 @@ impl EditorParticleSim {
         }
     }
 
+    fn clear(&mut self) {
+        self.particles.clear();
+        self.accum.clear();
+        self.last_burst_timer = 0.0;
+    }
+
     fn next_f32(&mut self) -> f32 {
         let mut x = self.rng;
         x ^= x << 13;
@@ -124,6 +194,10 @@ impl EditorParticleSim {
         ((x >> 40) as u32) as f32 / ((1u32 << 24) as f32)
     }
 
+    fn burst_node(&mut self, scene: &SceneDocument, node_id: u32, count: usize) {
+        self.spawn_from_node(scene, node_id, count);
+    }
+
     fn spawn_from_node(&mut self, scene: &SceneDocument, node_id: u32, count: usize) {
         let Some(node) = scene.node_by_id(node_id) else {
             return;
@@ -131,35 +205,52 @@ impl EditorParticleSim {
         if node.kind != NodeKind::ParticleEmitter {
             return;
         }
-        let origin = scene.world_transform(node_id).position;
+        let world = scene.world_transform(node_id);
+        let origin = world.position;
+        let rot = euler_yxz_deg_to_quat(world.rotation_deg);
+        let avg_scale = ((world.scale[0].abs() + world.scale[1].abs() + world.scale[2].abs()) / 3.0)
+            .clamp(0.1, 20.0);
         let p = &node.particles;
         let max_life = p.lifetime.clamp(0.15, 10.0);
-        let speed = p.speed.clamp(0.1, 30.0);
+        let speed = p.speed.clamp(0.1, 30.0) * avg_scale;
         let spread_rad = p.spread_deg.clamp(0.0, 180.0).to_radians();
-        let size = p.size.clamp(0.03, 2.5);
+        let size = (p.size * avg_scale).clamp(0.03, 4.0);
+        let (fb_cols, fb_rows) = if p.flipbook_enabled {
+            (p.flipbook_columns.max(1), p.flipbook_rows.max(1))
+        } else {
+            (1, 1)
+        };
         for _ in 0..count {
             if self.particles.len() >= 512 {
-                self.particles.remove(0);
+                self.particles.swap_remove(0);
             }
             let u1 = self.next_f32();
             let u2 = self.next_f32();
             let u3 = self.next_f32();
             let theta = u1 * std::f32::consts::TAU;
             let phi = u2 * spread_rad;
-            let dir = [
+            let local_dir = Vec3::new(
                 phi.sin() * theta.cos(),
                 phi.cos(),
                 phi.sin() * theta.sin(),
-            ];
+            );
+            let world_dir = rot * local_dir;
             let spd = speed * (0.72 + 0.56 * u3);
             let life_jitter = 0.8 + 0.4 * self.next_f32();
-            self.particles.push(LiveParticle {
+            let rot_rad = self.next_f32() * std::f32::consts::TAU;
+            self.particles.push(SimParticle {
                 pos: origin,
-                vel: [dir[0] * spd, dir[1] * spd, dir[2] * spd],
+                vel: [world_dir.x * spd, world_dir.y * spd, world_dir.z * spd],
+                gravity: p.gravity,
                 age: 0.0,
                 max_life: max_life * life_jitter,
                 size,
                 color: p.color,
+                rotation_rad: rot_rad,
+                flipbook_cols: fb_cols,
+                flipbook_rows: fb_rows,
+                flipbook_fps: p.flipbook_fps.max(1.0),
+                flipbook_loop: p.flipbook_loop,
             });
         }
     }
@@ -200,8 +291,7 @@ impl EditorParticleSim {
             }
         }
 
-        let mut gravity_default = -4.5f32;
-        let continuous: Vec<(u32, f32, f32)> = scene
+        let continuous: Vec<(u32, f32)> = scene
             .nodes
             .iter()
             .filter(|n| {
@@ -210,13 +300,10 @@ impl EditorParticleSim {
                     && n.particles.playing
                     && n.particles.emission_rate > 0.0
             })
-            .map(|n| (n.id, n.particles.emission_rate.clamp(0.0, 120.0), n.particles.gravity))
+            .map(|n| (n.id, n.particles.emission_rate.clamp(0.0, 120.0)))
             .collect();
 
-        if let Some((_, _, g)) = continuous.first() {
-            gravity_default = *g;
-        }
-        for (nid, rate, _) in continuous {
+        for (nid, rate) in continuous {
             let acc = self.accum.entry(nid).or_insert(0.0);
             *acc += rate * dt;
             let n_spawn = (*acc).floor() as usize;
@@ -228,7 +315,7 @@ impl EditorParticleSim {
 
         for pt in &mut self.particles {
             pt.age += dt;
-            pt.vel[1] += gravity_default * dt;
+            pt.vel[1] += pt.gravity * dt;
             pt.pos[0] += pt.vel[0] * dt;
             pt.pos[1] += pt.vel[1] * dt;
             pt.pos[2] += pt.vel[2] * dt;
@@ -236,67 +323,36 @@ impl EditorParticleSim {
         self.particles.retain(|pt| pt.age < pt.max_life);
     }
 
-    fn render_overlay(
-        &self,
-        ctx: &egui::Context,
-        vp_rect_logical: [f32; 4],
-        view_proj: [[f32; 4]; 4],
-    ) {
-        if self.particles.is_empty() {
-            return;
-        }
-        let [vx, vy, vw, vh] = vp_rect_logical;
-        if vw < 4.0 || vh < 4.0 {
-            return;
-        }
-        let vp_rect = egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh));
-        let painter = ctx
-            .layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::new("bbe_editor_particles"),
-            ))
-            .with_clip_rect(vp_rect);
-        let c0 = view_proj[0];
-        let c1 = view_proj[1];
-        let c2 = view_proj[2];
-        let c3 = view_proj[3];
+    fn to_live_particles(&self) -> Vec<LiveParticle> {
+        let mut out = Vec::with_capacity(self.particles.len());
         for pt in &self.particles {
-            let x = pt.pos[0];
-            let y = pt.pos[1];
-            let z = pt.pos[2];
-            let clip_x = c0[0] * x + c1[0] * y + c2[0] * z + c3[0];
-            let clip_y = c0[1] * x + c1[1] * y + c2[1] * z + c3[1];
-            let clip_w = c0[3] * x + c1[3] * y + c2[3] * z + c3[3];
-            if clip_w <= 0.12 {
-                continue;
-            }
-            let ndc_x = clip_x / clip_w;
-            let ndc_y = clip_y / clip_w;
-            if ndc_x < -1.15 || ndc_x > 1.15 || ndc_y < -1.15 || ndc_y > 1.15 {
-                continue;
-            }
-            let sx = vx + (ndc_x * 0.5 + 0.5) * vw;
-            let sy = vy + (0.5 - ndc_y * 0.5) * vh;
             let t = (pt.age / pt.max_life).clamp(0.0, 1.0);
-            let alpha = ((1.0 - t) * pt.color[3].clamp(0.2, 1.0)).clamp(0.0, 1.0);
-            let radius = ((pt.size * vh * 0.45) / clip_w).clamp(2.2, 26.0) * (1.0 - 0.35 * t);
-            let r = (pt.color[0].clamp(0.0, 1.0) * 255.0) as u8;
-            let g = (pt.color[1].clamp(0.0, 1.0) * 255.0) as u8;
-            let b = (pt.color[2].clamp(0.0, 1.0) * 255.0) as u8;
-            let outer_a = (alpha * 0.34 * 255.0) as u8;
-            let core_a = (alpha * 0.92 * 255.0) as u8;
-            let pos = egui::pos2(sx, sy);
-            painter.circle_filled(
-                pos,
-                radius * 1.65,
-                egui::Color32::from_rgba_unmultiplied(r, g, b, outer_a),
-            );
-            painter.circle_filled(
-                pos,
-                radius,
-                egui::Color32::from_rgba_unmultiplied(r, g, b, core_a),
-            );
+            let alpha = ((1.0 - t) * pt.color[3].clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let uv_rect = if pt.flipbook_cols > 1 || pt.flipbook_rows > 1 {
+                let total = (pt.flipbook_cols * pt.flipbook_rows).max(1);
+                let raw_frame = (pt.age * pt.flipbook_fps).floor() as u32;
+                let frame = if pt.flipbook_loop {
+                    raw_frame % total
+                } else {
+                    raw_frame.min(total - 1)
+                };
+                let col = frame % pt.flipbook_cols;
+                let row = frame / pt.flipbook_cols;
+                let du = 1.0 / pt.flipbook_cols as f32;
+                let dv = 1.0 / pt.flipbook_rows as f32;
+                [col as f32 * du, row as f32 * dv, (col + 1) as f32 * du, (row + 1) as f32 * dv]
+            } else {
+                [0.0, 0.0, 1.0, 1.0]
+            };
+            out.push(LiveParticle {
+                position: pt.pos,
+                size: (pt.size * (1.0 - 0.35 * t)).max(0.02),
+                color: [pt.color[0], pt.color[1], pt.color[2], alpha],
+                rotation_rad: pt.rotation_rad,
+                uv_rect,
+            });
         }
+        out
     }
 }
 
@@ -326,10 +382,18 @@ struct StudioHost {
     cached_render_params: LiveSceneParams,
     cached_render_params_valid: bool,
     suppress_next_tap_pick: bool,
+    last_primary_down_pos: Option<egui::Pos2>,
     pending_import_kind_host: Option<ImportRequestKind>,
-    loaded_custom_meshes: HashMap<String, CpuMesh>,
+    loaded_custom_meshes: HashMap<String, CachedCustomMesh>,
+    mesh_cache_tick: u64,
+    failed_mesh_paths: HashSet<String>,
+    multi_drag_targets: Vec<MultiDragTarget>,
+    playtest_keys_held: HashSet<i32>,
+    editor_left_thumb_ptr: Option<(i32, egui::Pos2, egui::Pos2)>,
+    editor_right_orbit_ptr: Option<(i32, egui::Pos2)>,
+    editor_dual_thumb_axis: [f32; 2],
+    last_autosave_time: Instant,
     particle_sim: EditorParticleSim,
-    last_view_proj: [[f32; 4]; 4],
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -365,15 +429,18 @@ impl StudioHost {
             cached_render_params: LiveSceneParams::default(),
             cached_render_params_valid: false,
             suppress_next_tap_pick: false,
+            last_primary_down_pos: None,
             pending_import_kind_host: None,
             loaded_custom_meshes: HashMap::new(),
+            mesh_cache_tick: 0,
+            failed_mesh_paths: HashSet::new(),
+            multi_drag_targets: Vec::new(),
+            playtest_keys_held: HashSet::new(),
+            editor_left_thumb_ptr: None,
+            editor_right_orbit_ptr: None,
+            editor_dual_thumb_axis: [0.0, 0.0],
+            last_autosave_time: now,
             particle_sim: EditorParticleSim::new(),
-            last_view_proj: [
-                [1.0, 0.0, 0.0, 0.0],
-                [0.0, 1.0, 0.0, 0.0],
-                [0.0, 0.0, 1.0, 0.0],
-                [0.0, 0.0, 0.0, 1.0],
-            ],
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -438,6 +505,8 @@ impl StudioHost {
             }
             return;
         }
+        self.loaded_custom_meshes.clear();
+        self.failed_mesh_paths.clear();
         match self.ui.active_project.clone() {
             Some(proj) => {
                 let root = self.ui.storage.project_dir(&proj);
@@ -454,6 +523,179 @@ impl StudioHost {
                 self.ui.file_browser.selected_rel = None;
                 self.ui.file_browser.clear_clipboard();
                 self.ui.available_textures.clear();
+                self.ui.available_meshes.clear();
+                self.ui.available_audio.clear();
+            }
+        }
+    }
+
+    fn insert_cached_mesh(
+        &mut self,
+        key: String,
+        mesh: CpuMesh,
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+    ) {
+        self.mesh_cache_tick = self.mesh_cache_tick.wrapping_add(1);
+        if !self.loaded_custom_meshes.contains_key(&key)
+            && self.loaded_custom_meshes.len() >= MAX_CACHED_MESHES
+        {
+            if let Some(lru_key) = self
+                .loaded_custom_meshes
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                self.loaded_custom_meshes.remove(&lru_key);
+            }
+        }
+        self.failed_mesh_paths.remove(&key);
+        self.loaded_custom_meshes.insert(
+            key,
+            CachedCustomMesh {
+                mesh,
+                bounds_min,
+                bounds_max,
+                last_used: self.mesh_cache_tick,
+            },
+        );
+    }
+
+    fn invalidate_mesh_cache(&mut self, rel_path: &str) {
+        let prefix = format!("{rel_path}/");
+        self.loaded_custom_meshes
+            .retain(|k, _| k != rel_path && !k.starts_with(&prefix));
+        self.failed_mesh_paths
+            .retain(|k| k != rel_path && !k.starts_with(&prefix));
+    }
+
+    fn extract_and_apply_model_material(
+        &mut self,
+        dst_rel: &str,
+        imported: &ImportedMesh,
+        node_id: u32,
+    ) {
+        let mut extracted_paths: Vec<String> = Vec::with_capacity(imported.embedded_textures.len());
+        if !imported.embedded_textures.is_empty() {
+            if let Some(fm) = self.file_manager.as_ref() {
+                let tex_dir = fm.root().join("textures");
+                let _ = std::fs::create_dir_all(&tex_dir);
+                let model_stem = Path::new(dst_rel)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(sanitize_filename_token)
+                    .unwrap_or_else(|| "model".to_string());
+                for (idx, tex) in imported.embedded_textures.iter().enumerate() {
+                    let raw_name = if tex.name.trim().is_empty() {
+                        format!("tex{idx}")
+                    } else {
+                        sanitize_filename_token(&tex.name)
+                    };
+                    let ext = tex.extension.trim().trim_start_matches('.');
+                    let ext = if ext.is_empty() { "png" } else { ext };
+                    let rel = format!("textures/{model_stem}_{raw_name}_{idx}.{ext}");
+                    let abs = fm.root().join(&rel);
+                    if let Err(err) = std::fs::write(&abs, &tex.bytes) {
+                        self.ui
+                            .log_error(format!("Failed to extract texture '{rel}': {err}"));
+                        extracted_paths.push(String::new());
+                    } else {
+                        extracted_paths.push(rel);
+                    }
+                }
+            }
+        }
+        if !extracted_paths.is_empty() {
+            self.sync_file_browser();
+        }
+        if let Some(mat) = imported.material.as_ref() {
+            let pick_tex = |idx_opt: Option<usize>, rel_opt: Option<&String>| -> Option<String> {
+                if let Some(idx) = idx_opt {
+                    if let Some(p) = extracted_paths.get(idx) {
+                        if !p.is_empty() {
+                            return Some(p.clone());
+                        }
+                    }
+                }
+                rel_opt
+                    .map(|r| resolve_rel_to_model(dst_rel, r))
+                    .filter(|s| !s.is_empty())
+            };
+            let albedo_tex = pick_tex(mat.albedo_tex_index, mat.albedo_rel_path.as_ref());
+            let normal_tex = pick_tex(mat.normal_tex_index, mat.normal_rel_path.as_ref());
+            let orm_tex = pick_tex(mat.orm_tex_index, mat.orm_rel_path.as_ref());
+            let emissive_tex = pick_tex(mat.emissive_tex_index, mat.emissive_rel_path.as_ref());
+            if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+                node.material.base_color = [
+                    mat.base_color[0].clamp(0.0, 1.0),
+                    mat.base_color[1].clamp(0.0, 1.0),
+                    mat.base_color[2].clamp(0.0, 1.0),
+                ];
+                node.material.metallic = mat.metallic.clamp(0.0, 1.0);
+                node.material.roughness = mat.roughness.clamp(0.04, 1.0);
+                node.mesh.double_sided = mat.double_sided;
+                if albedo_tex.is_some() {
+                    node.material.albedo_texture = albedo_tex;
+                }
+                if normal_tex.is_some() {
+                    node.material.normal_texture = normal_tex;
+                }
+                if orm_tex.is_some() {
+                    node.material.orm_texture = orm_tex;
+                }
+                if emissive_tex.is_some() {
+                    node.material.emission_texture = emissive_tex;
+                }
+                let em_sum = mat.emissive[0] + mat.emissive[1] + mat.emissive[2];
+                if em_sum > 1e-4 {
+                    node.material.emission_color = mat.emissive;
+                    node.material.emission_strength = node.material.emission_strength.max(1.0);
+                }
+            }
+        }
+    }
+
+    fn unpack_archive_bytes(&mut self, rel_or_name: &str, data: &[u8], toast_exp: f64) -> bool {
+        let ext = Path::new(rel_or_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let res = self
+            .file_manager
+            .as_ref()
+            .ok_or_else(|| "No active project".to_string())
+            .and_then(|fm| {
+                let target_dir = fm.current_rel().to_string();
+                if ext == "bbpak" {
+                    fm.unpack_bbpak(data, &target_dir)
+                } else {
+                    fm.unpack_zip(data, &target_dir)
+                }
+            });
+        match res {
+            Ok(extracted) => {
+                for path in &extracted {
+                    self.invalidate_mesh_cache(path);
+                }
+                self.ui.bump_scene_revision();
+                let count = extracted.len();
+                self.sync_file_browser();
+                self.ui.file_browser.set_status_toast(
+                    format!("Unpacked {count} files from {rel_or_name}"),
+                    toast_exp,
+                );
+                self.ui
+                    .log_info(format!("Unpacked {count} files from '{rel_or_name}'"));
+                true
+            }
+            Err(err) => {
+                self.ui
+                    .file_browser
+                    .set_status_toast(format!("Unpack failed: {err}"), toast_exp);
+                self.ui
+                    .log_error(format!("Unpack failed for '{rel_or_name}': {err}"));
+                false
             }
         }
     }
@@ -465,6 +707,8 @@ impl StudioHost {
             self.ui.file_browser.entries.clear();
             self.ui.file_browser.clear_clipboard();
             self.ui.available_textures.clear();
+            self.ui.available_meshes.clear();
+            self.ui.available_audio.clear();
             return;
         };
         self.ui.file_browser.current_rel = fm.current_rel().to_string();
@@ -480,6 +724,8 @@ impl StudioHost {
             self.ui.file_browser.clear_clipboard();
         }
         self.ui.available_textures = fm.list_all_textures();
+        self.ui.available_meshes = fm.list_all_meshes();
+        self.ui.available_audio = fm.list_all_audio();
     }
 
     fn process_file_browser_actions(&mut self) {
@@ -544,6 +790,9 @@ impl StudioHost {
                         .and_then(|fm| fm.rename_entry(&rel_path, &new_name));
                     match res {
                         Ok(dst_rel) => {
+                            self.invalidate_mesh_cache(&rel_path);
+                            self.invalidate_mesh_cache(&dst_rel);
+                            self.ui.bump_scene_revision();
                             if self.ui.file_browser.selected_rel.as_deref()
                                 == Some(rel_path.as_str())
                             {
@@ -617,6 +866,11 @@ impl StudioHost {
                     }
                 }
                 FileBrowserAction::PasteIntoCurrent => {
+                    let src_rel = self
+                        .file_manager
+                        .as_ref()
+                        .and_then(|fm| fm.clipboard())
+                        .map(|c| c.source_rel_path.clone());
                     let res = self
                         .file_manager
                         .as_mut()
@@ -624,6 +878,11 @@ impl StudioHost {
                         .and_then(|fm| fm.paste_into_current());
                     match res {
                         Ok(dst_rel) => {
+                            if let Some(src) = src_rel.as_deref() {
+                                self.invalidate_mesh_cache(src);
+                            }
+                            self.invalidate_mesh_cache(&dst_rel);
+                            self.ui.bump_scene_revision();
                             let label = dst_rel.rsplit('/').next().unwrap_or(&dst_rel);
                             self.sync_file_browser();
                             self.ui
@@ -641,6 +900,8 @@ impl StudioHost {
                         .and_then(|fm| fm.delete_entry(&rel_path));
                     match res {
                         Ok(()) => {
+                            self.invalidate_mesh_cache(&rel_path);
+                            self.ui.bump_scene_revision();
                             if self.ui.file_browser.selected_rel.as_deref()
                                 == Some(rel_path.as_str())
                             {
@@ -673,6 +934,183 @@ impl StudioHost {
                         .set_status_toast(format!("Opened '{label}'"), toast_exp);
                     self.ui.log_info(format!("Opened file '{rel_path}'"));
                 }
+                FileBrowserAction::SpawnModelInScene(rel_path) => {
+                    let abs_res = self
+                        .file_manager
+                        .as_ref()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.resolve_safe(&rel_path));
+                    let abs_path = match abs_res {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Invalid model path: {err}"), toast_exp);
+                            self.ui
+                                .log_error(format!("Rejected model path '{rel_path}': {err}"));
+                            continue;
+                        }
+                    };
+                    {
+                        match load_model_file(&abs_path) {
+                            Ok(imported) => {
+                                let t_count = imported.indices.len() / 3;
+                                self.insert_cached_mesh(
+                                    rel_path.clone(),
+                                    CpuMesh {
+                                        positions: imported.positions.clone(),
+                                        normals: imported.normals.clone(),
+                                        uvs: imported.uvs.clone(),
+                                        indices: imported.indices.clone(),
+                                    },
+                                    imported.bounds_min,
+                                    imported.bounds_max,
+                                );
+                                let display = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                                let stem = Path::new(display)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("ImportedModel");
+                                self.ui.push_undo();
+                                let new_id = self.ui.scene.add_node(NodeKind::Cube, None);
+                                if let Some(node) = self.ui.scene.node_by_id_mut(new_id) {
+                                    node.name = stem.to_string();
+                                    node.mesh.mesh_path = Some(rel_path.clone());
+                                }
+                                self.extract_and_apply_model_material(&rel_path, &imported, new_id);
+                                self.ui.selected_node_id = Some(new_id);
+                                self.ui.scene.select_node(Some(new_id));
+                                self.ui.dirty = true;
+                                self.ui.bump_scene_revision();
+                                self.ui.file_browser.set_status_toast(
+                                    format!("Spawned {display} ({t_count} tris)"),
+                                    toast_exp,
+                                );
+                                self.ui.log_info(format!(
+                                    "Spawned 3D model '{rel_path}' ({t_count} tris)"
+                                ));
+                            }
+                            Err(err) => {
+                                self.failed_mesh_paths.insert(rel_path.clone());
+                                self.ui
+                                    .file_browser
+                                    .set_status_toast(format!("Model load failed: {err}"), toast_exp);
+                                self.ui
+                                    .log_error(format!("Failed to load model '{rel_path}': {err}"));
+                            }
+                        }
+                    }
+                }
+                FileBrowserAction::AssignMeshToSelected(rel_path) => {
+                    let Some(sel_id) = self.ui.selected_node_id else {
+                        self.ui
+                            .file_browser
+                            .set_status_toast("Select a 3D node first", toast_exp);
+                        continue;
+                    };
+                    let abs_res = self
+                        .file_manager
+                        .as_ref()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.resolve_safe(&rel_path));
+                    let abs_path = match abs_res {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Invalid mesh path: {err}"), toast_exp);
+                            self.ui
+                                .log_error(format!("Rejected mesh path '{rel_path}': {err}"));
+                            continue;
+                        }
+                    };
+                    {
+                        match load_model_file(&abs_path) {
+                            Ok(imported) => {
+                                self.insert_cached_mesh(
+                                    rel_path.clone(),
+                                    CpuMesh {
+                                        positions: imported.positions.clone(),
+                                        normals: imported.normals.clone(),
+                                        uvs: imported.uvs.clone(),
+                                        indices: imported.indices.clone(),
+                                    },
+                                    imported.bounds_min,
+                                    imported.bounds_max,
+                                );
+                                self.ui.push_undo();
+                                if let Some(node) = self.ui.scene.node_by_id_mut(sel_id) {
+                                    node.mesh.mesh_path = Some(rel_path.clone());
+                                }
+                                self.extract_and_apply_model_material(&rel_path, &imported, sel_id);
+                                self.ui.dirty = true;
+                                self.ui.bump_scene_revision();
+                                let label = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                                self.ui
+                                    .file_browser
+                                    .set_status_toast(format!("Assigned mesh '{label}'"), toast_exp);
+                            }
+                            Err(err) => {
+                                self.failed_mesh_paths.insert(rel_path.clone());
+                                self.ui
+                                    .file_browser
+                                    .set_status_toast(format!("Mesh load failed: {err}"), toast_exp);
+                                self.ui
+                                    .log_error(format!("Failed to load mesh '{rel_path}': {err}"));
+                            }
+                        }
+                    }
+                }
+                FileBrowserAction::UnpackArchive(rel_path) => {
+                    let abs_res = self
+                        .file_manager
+                        .as_ref()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.resolve_safe(&rel_path));
+                    let abs_path = match abs_res {
+                        Ok(p) => p,
+                        Err(err) => {
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Invalid archive path: {err}"), toast_exp);
+                            self.ui
+                                .log_error(format!("Rejected archive path '{rel_path}': {err}"));
+                            continue;
+                        }
+                    };
+                    {
+                        match std::fs::read(&abs_path) {
+                            Ok(bytes) => {
+                                self.unpack_archive_bytes(&rel_path, &bytes, toast_exp);
+                            }
+                            Err(err) => {
+                                self.ui
+                                    .file_browser
+                                    .set_status_toast(format!("Read failed: {err}"), toast_exp);
+                                self.ui
+                                    .log_error(format!("Failed to read archive '{rel_path}': {err}"));
+                            }
+                        }
+                    }
+                }
+                FileBrowserAction::InspectMetadata(rel_path) => {
+                    let res = self
+                        .file_manager
+                        .as_ref()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.inspect_metadata(&rel_path));
+                    match res {
+                        Ok(meta) => {
+                            self.ui.file_browser.set_status_toast(meta.clone(), toast_exp);
+                            self.ui.log_info(meta);
+                        }
+                        Err(err) => {
+                            self.ui.file_browser.set_status_toast(err.clone(), toast_exp);
+                            self.ui.log_error(err);
+                        }
+                    }
+                }
                 FileBrowserAction::AssignAsAlbedo(_) | FileBrowserAction::AssignAsEmission(_) => {}
             }
         }
@@ -681,6 +1119,18 @@ impl StudioHost {
     fn deliver_imported_file(&mut self, filename: &str, data: &[u8]) -> bool {
         self.ensure_file_manager();
         let toast_exp = self.elapsed_secs() + 3.0;
+        let requested_kind = self.pending_import_kind_host.take();
+        let ext_lower = Path::new(filename)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if requested_kind == Some(ImportRequestKind::AssetPack)
+            || ext_lower == "bbpak"
+            || ext_lower == "zip"
+        {
+            return self.unpack_archive_bytes(filename, data, toast_exp);
+        }
         let res = self
             .file_manager
             .as_ref()
@@ -688,7 +1138,6 @@ impl StudioHost {
             .and_then(|fm| fm.import_bytes_into_current(filename, data));
         match res {
             Ok(dst_rel) => {
-                let _requested_kind = self.pending_import_kind_host.take();
                 let display = dst_rel.rsplit('/').next().unwrap_or(filename);
                 self.sync_file_browser();
                 let ext = Path::new(display)
@@ -705,13 +1154,16 @@ impl StudioHost {
                             Ok(imported) => {
                                 let v_count = imported.positions.len();
                                 let t_count = imported.indices.len() / 3;
-                                self.loaded_custom_meshes.insert(
+                                self.insert_cached_mesh(
                                     dst_rel.clone(),
                                     CpuMesh {
-                                        positions: imported.positions,
-                                        normals: imported.normals,
-                                        indices: imported.indices,
+                                        positions: imported.positions.clone(),
+                                        normals: imported.normals.clone(),
+                                        uvs: imported.uvs.clone(),
+                                        indices: imported.indices.clone(),
                                     },
+                                    imported.bounds_min,
+                                    imported.bounds_max,
                                 );
                                 let stem = Path::new(display)
                                     .file_stem()
@@ -724,6 +1176,7 @@ impl StudioHost {
                                     node.name = stem.to_string();
                                     node.mesh.mesh_path = Some(dst_rel.clone());
                                 }
+                                self.extract_and_apply_model_material(&dst_rel, &imported, new_id);
                                 self.ui.selected_node_id = Some(new_id);
                                 self.ui.scene.select_node(Some(new_id));
                                 self.ui.dirty = true;
@@ -738,11 +1191,14 @@ impl StudioHost {
                                 return true;
                             }
                             Err(err) => {
+                                self.failed_mesh_paths.insert(dst_rel.clone());
                                 self.ui.file_browser.set_status_toast(
                                     format!("Saved {display} (mesh load: {err})"),
                                     toast_exp,
                                 );
-                                self.ui.log_error(format!("3D model parse failed for '{dst_rel}': {err}"));
+                                self.ui.log_error(format!(
+                                    "3D model parse failed for '{dst_rel}': {err}"
+                                ));
                                 return true;
                             }
                         }
@@ -807,8 +1263,26 @@ impl StudioHost {
                 .emission_texture
                 .as_deref()
                 .and_then(resolve_tex);
+            let normal_path = node
+                .material
+                .normal_texture
+                .as_deref()
+                .and_then(resolve_tex);
+            let orm_path = node
+                .material
+                .orm_texture
+                .as_deref()
+                .and_then(resolve_tex);
             let emission_strength = node.material.emission_strength.max(0.0);
-            if albedo_tex_path.is_some() || emission_tex_path.is_some() || emission_strength > 0.0 {
+            if albedo_tex_path.is_some()
+                || emission_tex_path.is_some()
+                || normal_path.is_some()
+                || orm_path.is_some()
+                || emission_strength > 0.0
+                || node.mesh.double_sided
+                || !node.mesh.cast_shadow
+                || !node.mesh.receive_shadows
+            {
                 params.object_materials.insert(
                     node.id as u64,
                     SceneObjectMaterial {
@@ -816,6 +1290,12 @@ impl StudioHost {
                         emission_strength,
                         albedo_tex_path,
                         emission_tex_path,
+                        normal_path,
+                        orm_path,
+                        double_sided: node.mesh.double_sided,
+                        cast_shadows: node.mesh.cast_shadow,
+                        receive_shadows: node.mesh.receive_shadows,
+                        ..SceneObjectMaterial::default()
                     },
                 );
             }
@@ -843,7 +1323,9 @@ impl StudioHost {
             .collect();
         params.custom_meshes.clear();
         for key in needed {
-            if !self.loaded_custom_meshes.contains_key(&key) {
+            if !self.loaded_custom_meshes.contains_key(&key)
+                && !self.failed_mesh_paths.contains(&key)
+            {
                 let p = Path::new(&key);
                 let abs = if p.is_absolute() {
                     p.to_path_buf()
@@ -852,21 +1334,85 @@ impl StudioHost {
                 } else {
                     p.to_path_buf()
                 };
-                if let Ok(imported) = load_model_file(&abs) {
-                    self.loaded_custom_meshes.insert(
-                        key.clone(),
-                        CpuMesh {
-                            positions: imported.positions,
-                            normals: imported.normals,
-                            indices: imported.indices,
-                        },
-                    );
+                match load_model_file(&abs) {
+                    Ok(imported) => {
+                        self.insert_cached_mesh(
+                            key.clone(),
+                            CpuMesh {
+                                positions: imported.positions,
+                                normals: imported.normals,
+                                uvs: imported.uvs,
+                                indices: imported.indices,
+                            },
+                            imported.bounds_min,
+                            imported.bounds_max,
+                        );
+                    }
+                    Err(err) => {
+                        self.failed_mesh_paths.insert(key.clone());
+                        let toast_exp = self.elapsed_secs() + 3.0;
+                        self.ui
+                            .file_browser
+                            .set_status_toast(format!("Mesh load failed: {key}"), toast_exp);
+                        self.ui
+                            .log_error(format!("Failed to load custom mesh '{key}': {err}"));
+                    }
                 }
             }
-            if let Some(mesh) = self.loaded_custom_meshes.get(&key) {
-                params.custom_meshes.insert(key, mesh.clone());
+            if let Some(entry) = self.loaded_custom_meshes.get_mut(&key) {
+                self.mesh_cache_tick = self.mesh_cache_tick.wrapping_add(1);
+                entry.last_used = self.mesh_cache_tick;
+                params.custom_meshes.insert(key, entry.mesh.clone());
             }
         }
+    }
+
+    fn top_level_selected_movable_ids(&self) -> Vec<u32> {
+        let selected: HashSet<u32> = self.ui.scene.effective_selected_ids().into_iter().collect();
+        let mut out = Vec::new();
+        for &id in &selected {
+            let Some(node) = self.ui.scene.node_by_id(id) else {
+                continue;
+            };
+            if node.locked
+                || matches!(
+                    node.kind,
+                    NodeKind::Environment | NodeKind::Script | NodeKind::ScreenGui
+                )
+                || node.kind.is_ui()
+                || node.kind.is_2d()
+            {
+                continue;
+            }
+            let mut ancestor_selected = false;
+            let mut cur = node.parent_id;
+            let mut depth = 0usize;
+            while let Some(pid) = cur {
+                if depth >= 32 {
+                    break;
+                }
+                if selected.contains(&pid) {
+                    if let Some(pnode) = self.ui.scene.node_by_id(pid) {
+                        if !pnode.locked
+                            && !matches!(
+                                pnode.kind,
+                                NodeKind::Environment | NodeKind::Script | NodeKind::ScreenGui
+                            )
+                        {
+                            ancestor_selected = true;
+                            break;
+                        }
+                    }
+                }
+                cur = self.ui.scene.node_by_id(pid).and_then(|n| n.parent_id);
+                depth += 1;
+            }
+            if !ancestor_selected {
+                out.push(id);
+            }
+        }
+        out.sort_unstable();
+        out
     }
 
     fn sync_selection_highlight(&mut self, params: &mut LiveSceneParams) {
@@ -874,6 +1420,14 @@ impl StudioHost {
         params.selected_ids.clear();
         if !self.ui.playtest_running {
             for id in self.ui.scene.effective_selected_ids() {
+                if self
+                    .ui
+                    .scene
+                    .node_by_id(id)
+                    .is_some_and(|n| n.kind == NodeKind::Environment)
+                {
+                    continue;
+                }
                 let uid = id as u64;
                 if !params.selected_ids.contains(&uid) {
                     params.selected_ids.push(uid);
@@ -919,12 +1473,18 @@ impl StudioHost {
         dst.camera_pitch = src.camera_pitch;
         dst.camera_dist = src.camera_dist;
         dst.camera_target = src.camera_target;
+        dst.camera_fov_deg = src.camera_fov_deg;
+        dst.camera_near = src.camera_near;
+        dst.camera_far = src.camera_far;
         dst.is_ortho = src.is_ortho;
         dst.focus_target_goal = src.focus_target_goal;
         dst.focus_distance_goal = src.focus_distance_goal;
+        dst.focus_yaw_goal = src.focus_yaw_goal;
+        dst.focus_pitch_goal = src.focus_pitch_goal;
         dst.camera_locked_to_selection = src.camera_locked_to_selection;
         dst.focus_lerp_speed = src.focus_lerp_speed;
         dst.gizmo_mode = src.gizmo_mode;
+        dst.gizmo_rotation_deg = src.gizmo_rotation_deg;
         dst.active_gizmo_axis = src.active_gizmo_axis;
         dst.snap_enabled = src.snap_enabled;
         dst.selected_node_id = src.selected_node_id;
@@ -932,6 +1492,8 @@ impl StudioHost {
         dst.selected_ids.clear();
         dst.selected_ids.extend_from_slice(&src.selected_ids);
         dst.highlight_selected = src.highlight_selected;
+        dst.particles.clear();
+        dst.particles.extend_from_slice(&src.particles);
         dst.active_camera_override = None;
         dst.viewport_rect_px = viewport_rect_px;
     }
@@ -964,21 +1526,25 @@ impl StudioHost {
             .scene
             .nodes
             .iter()
-            .find(|n| n.kind == NodeKind::SunLight)
+            .find(|n| matches!(n.kind, NodeKind::SunLight | NodeKind::DirectionalLight))
         {
-            params.sun_enabled = sun.visible && sun.light.enabled;
+            params.sun_enabled = self.ui.scene.is_effectively_visible(sun.id) && sun.light.enabled;
             params.sun_intensity = sun.light.intensity;
             params.sun_color = sun.light.color;
             params.cast_shadows = sun.light.cast_shadows;
+            params.shadow_bias = sun.light.shadow_bias.clamp(0.00005, 0.05);
+            params.shadow_distance = sun.light.shadow_distance.clamp(12.0, 120.0);
         } else {
             params.sun_enabled = true;
             params.sun_intensity = 1.0;
             params.sun_color = [1.0, 0.96, 0.88];
             params.cast_shadows = true;
+            params.shadow_bias = 0.0005;
+            params.shadow_distance = 36.0;
         }
 
         let pp = &self.ui.scene.post_process;
-        params.tonemap_mode = pp.tonemap_mode.min(3);
+        params.tonemap_mode = pp.tonemap_mode.min(4);
         params.pp_exposure = pp.exposure;
         params.contrast = pp.contrast;
         params.saturation = pp.saturation;
@@ -1041,6 +1607,7 @@ impl StudioHost {
                     range: node.light.range,
                     direction,
                     spot_angle_deg,
+                    inner_cone_cos: 0.0,
                 });
             }
         }
@@ -1055,6 +1622,18 @@ impl StudioHost {
         match action {
             0 => {
                 self.suppress_next_tap_pick = false;
+                self.last_primary_down_pos = Some(pos);
+                self.pending_events.push(egui::Event::PointerMoved(pos));
+                self.pending_events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            4 => {
+                self.suppress_next_tap_pick = true;
+                self.last_primary_down_pos = Some(pos);
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -1067,6 +1646,7 @@ impl StudioHost {
                 self.pending_events.push(egui::Event::PointerMoved(pos));
             }
             1 => {
+                self.last_primary_down_pos = None;
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -1078,6 +1658,10 @@ impl StudioHost {
             }
             3 => {
                 self.suppress_next_tap_pick = true;
+                self.last_primary_down_pos = None;
+                self.editor_left_thumb_ptr = None;
+                self.editor_right_orbit_ptr = None;
+                self.editor_dual_thumb_axis = [0.0, 0.0];
                 let offscreen = egui::pos2(-10_000.0, -10_000.0);
                 self.pending_events.push(egui::Event::PointerGone);
                 self.pending_events.push(egui::Event::PointerButton {
@@ -1094,8 +1678,57 @@ impl StudioHost {
         }
     }
 
-    fn push_key_event(&mut self, android_key_code: i32, pressed: bool) {
-        let key = match android_key_code {
+    fn map_android_key(android_key_code: i32) -> Option<egui::Key> {
+        match android_key_code {
+            29 => Some(egui::Key::A),
+            30 => Some(egui::Key::B),
+            31 => Some(egui::Key::C),
+            32 => Some(egui::Key::D),
+            33 => Some(egui::Key::E),
+            34 => Some(egui::Key::F),
+            35 => Some(egui::Key::G),
+            36 => Some(egui::Key::H),
+            37 => Some(egui::Key::I),
+            38 => Some(egui::Key::J),
+            39 => Some(egui::Key::K),
+            40 => Some(egui::Key::L),
+            41 => Some(egui::Key::M),
+            42 => Some(egui::Key::N),
+            43 => Some(egui::Key::O),
+            44 => Some(egui::Key::P),
+            45 => Some(egui::Key::Q),
+            46 => Some(egui::Key::R),
+            47 => Some(egui::Key::S),
+            48 => Some(egui::Key::T),
+            49 => Some(egui::Key::U),
+            50 => Some(egui::Key::V),
+            51 => Some(egui::Key::W),
+            52 => Some(egui::Key::X),
+            53 => Some(egui::Key::Y),
+            54 => Some(egui::Key::Z),
+            7 => Some(egui::Key::Num0),
+            8 => Some(egui::Key::Num1),
+            9 => Some(egui::Key::Num2),
+            10 => Some(egui::Key::Num3),
+            11 => Some(egui::Key::Num4),
+            12 => Some(egui::Key::Num5),
+            13 => Some(egui::Key::Num6),
+            14 => Some(egui::Key::Num7),
+            15 => Some(egui::Key::Num8),
+            16 => Some(egui::Key::Num9),
+            131 => Some(egui::Key::F1),
+            132 => Some(egui::Key::F2),
+            133 => Some(egui::Key::F3),
+            134 => Some(egui::Key::F4),
+            135 => Some(egui::Key::F5),
+            136 => Some(egui::Key::F6),
+            137 => Some(egui::Key::F7),
+            138 => Some(egui::Key::F8),
+            139 => Some(egui::Key::F9),
+            140 => Some(egui::Key::F10),
+            141 => Some(egui::Key::F11),
+            142 => Some(egui::Key::F12),
+            62 => Some(egui::Key::Space),
             67 => Some(egui::Key::Backspace),
             66 | 160 => Some(egui::Key::Enter),
             112 => Some(egui::Key::Delete),
@@ -1105,22 +1738,135 @@ impl StudioHost {
             20 => Some(egui::Key::ArrowDown),
             21 => Some(egui::Key::ArrowLeft),
             22 => Some(egui::Key::ArrowRight),
+            122 => Some(egui::Key::Home),
+            123 => Some(egui::Key::End),
+            92 => Some(egui::Key::PageUp),
+            93 => Some(egui::Key::PageDown),
             _ => None,
+        }
+    }
+
+    fn push_key_event(&mut self, android_key_code: i32, pressed: bool) {
+        self.push_key_event_with_meta(android_key_code, pressed, 0);
+    }
+
+    fn push_key_event_with_meta(&mut self, android_key_code: i32, pressed: bool, meta_state: i32) {
+        let alt = (meta_state & 0x32) != 0;
+        let shift = (meta_state & 0xc1) != 0;
+        let ctrl = (meta_state & 0x7000) != 0;
+        let command = ctrl || (meta_state & 0x70000) != 0;
+        let modifiers = egui::Modifiers {
+            alt,
+            ctrl,
+            shift,
+            mac_cmd: false,
+            command,
         };
-        if let Some(key) = key {
+        if let Some(key) = Self::map_android_key(android_key_code) {
             self.pending_events.push(egui::Event::Key {
                 key,
                 physical_key: Some(key),
                 pressed,
                 repeat: false,
-                modifiers: egui::Modifiers::NONE,
+                modifiers,
             });
+        }
+        if self.ui.playtest_running && !self.ui.playtest_paused && !self.wants_keyboard {
+            if matches!(android_key_code, 51 | 47 | 29 | 32 | 19 | 20 | 21 | 22 | 62) {
+                if pressed {
+                    self.playtest_keys_held.insert(android_key_code);
+                } else {
+                    self.playtest_keys_held.remove(&android_key_code);
+                }
+            }
         }
     }
 
-    fn sync_scene_metadata_for_playtest(&self, scene: &mut super::SharedEditorScene) {
+    fn apply_playtest_keyboard_input(&self, scene: &mut super::SharedEditorScene) {
+        if self.playtest_keys_held.is_empty() {
+            return;
+        }
+        let mut kx = 0.0_f32;
+        let mut ky = 0.0_f32;
+        if self.playtest_keys_held.contains(&29) || self.playtest_keys_held.contains(&21) {
+            kx -= 1.0;
+        }
+        if self.playtest_keys_held.contains(&32) || self.playtest_keys_held.contains(&22) {
+            kx += 1.0;
+        }
+        if self.playtest_keys_held.contains(&51) || self.playtest_keys_held.contains(&19) {
+            ky -= 1.0;
+        }
+        if self.playtest_keys_held.contains(&47) || self.playtest_keys_held.contains(&20) {
+            ky += 1.0;
+        }
+        if kx.abs() > 0.0 || ky.abs() > 0.0 {
+            let len = (kx * kx + ky * ky).sqrt().max(1.0);
+            scene.input_x = (kx / len).clamp(-1.0, 1.0);
+            scene.input_y = (ky / len).clamp(-1.0, 1.0);
+        }
+        if self.playtest_keys_held.contains(&62) {
+            scene.input_pressed_mask |= 1u64;
+        }
+    }
+
+    fn sync_gizmo_selection_state(&self, params: &mut LiveSceneParams) {
+        let movable_ids = if self.ui.playtest_running {
+            Vec::new()
+        } else {
+            self.top_level_selected_movable_ids()
+        };
+        params.gizmo_mode = if self.ui.playtest_running || movable_ids.is_empty() {
+            0
+        } else {
+            self.ui.gizmo_mode.as_u32()
+        };
+        params.snap_enabled = self.ui.snap_enabled;
+        params.selected_node_id = if self.ui.playtest_running || movable_ids.is_empty() {
+            None
+        } else {
+            movable_ids.first().map(|&id| id as u64)
+        };
+        params.selected_origin = if movable_ids.is_empty() {
+            None
+        } else {
+            let mut sum = [0.0_f32; 3];
+            for &id in &movable_ids {
+                let wp = self.ui.scene.world_transform(id).position;
+                sum[0] += wp[0];
+                sum[1] += wp[1];
+                sum[2] += wp[2];
+            }
+            let inv = 1.0 / movable_ids.len() as f32;
+            Some([sum[0] * inv, sum[1] * inv, sum[2] * inv])
+        };
+        params.gizmo_rotation_deg = if self.ui.gizmo_space_local && movable_ids.len() == 1 {
+            self.ui.scene.world_transform(movable_ids[0]).rotation_deg
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+    }
+
+    fn clear_playtest_runtime_state(&mut self, scene: &mut super::SharedEditorScene) {
+        self.stop_audio_requested = true;
+        self.playtest_pointers.clear();
+        self.playtest_keys_held.clear();
+        self.particle_sim.clear();
+        self.ui.joystick_axis = [0.0, 0.0];
+        self.ui.pressed_ui_buttons.clear();
+        self.ui.playtest_2d_elapsed = 0.0;
+        scene.parent_map.clear();
+        scene.params.particles.clear();
+    }
+
+    fn sync_scene_metadata_for_playtest(&mut self, scene: &mut super::SharedEditorScene) {
         self.ui.sync_to_live_params(&mut scene.params);
         self.sync_object_materials(&mut scene.params);
+        self.sync_custom_meshes(&mut scene.params);
+        scene.objects_in_world_space = true;
+        scene.physics_gravity_y = self.ui.project_settings.gravity_y;
+        scene.physics_solver_iterations = self.ui.project_settings.solver_iterations.max(1);
+        scene.physics_fixed_timestep_hz = self.ui.project_settings.fixed_timestep_hz.max(15);
         scene.physics_configs.clear();
         scene.parent_map.clear();
         scene.camera_nodes.clear();
@@ -1146,17 +1892,51 @@ impl StudioHost {
                 }
             }
             if node.kind.is_3d_mesh() && (node.physics.enabled || node.collider.enabled) {
-                let is_static = if node.physics.enabled {
-                    node.physics.is_static || node.physics.body_type == bbe_editor_ui::BodyType3D::Static
+                let body_type = if !node.physics.enabled {
+                    1u8
                 } else {
-                    true
+                    match node.physics.body_type {
+                        BodyType3D::Dynamic => {
+                            if node.physics.is_static {
+                                1u8
+                            } else {
+                                0u8
+                            }
+                        }
+                        BodyType3D::Static => 1u8,
+                        BodyType3D::Kinematic => 2u8,
+                    }
                 };
+                let is_static = body_type == 1;
+                let trimesh_data = node
+                    .mesh
+                    .mesh_path
+                    .as_ref()
+                    .and_then(|path| self.loaded_custom_meshes.get(path))
+                    .map(|cached| {
+                        let tris: Vec<[u32; 3]> = cached
+                            .mesh
+                            .indices
+                            .chunks_exact(3)
+                            .map(|c| [c[0], c[1], c[2]])
+                            .collect();
+                        (cached.mesh.positions.clone(), tris)
+                    });
                 let collider_shape = match node.collider.shape {
-                    bbe_editor_ui::ColliderShapeKind::Box => 1,
-                    bbe_editor_ui::ColliderShapeKind::Sphere => 2,
-                    bbe_editor_ui::ColliderShapeKind::Capsule => 3,
-                    bbe_editor_ui::ColliderShapeKind::Cylinder => 4,
-                    _ => 0,
+                    ColliderShapeKind::None => {
+                        if node.collider.enabled && trimesh_data.is_some() {
+                            if is_static { 5u8 } else { 6u8 }
+                        } else if !node.collider.enabled {
+                            255u8
+                        } else {
+                            0u8
+                        }
+                    }
+                    ColliderShapeKind::Box => 1u8,
+                    ColliderShapeKind::Sphere => 2u8,
+                    ColliderShapeKind::Capsule => 3u8,
+                    ColliderShapeKind::Cylinder => 4u8,
+                    ColliderShapeKind::Plane => 7u8,
                 };
                 scene.set_node_physics_config(
                     nid,
@@ -1164,6 +1944,7 @@ impl StudioHost {
                         shape_kind: 0,
                         enabled: true,
                         is_static,
+                        body_type,
                         mass: node.physics.mass,
                         restitution: node.physics.restitution,
                         gravity_scale: node.physics.gravity_scale,
@@ -1174,30 +1955,42 @@ impl StudioHost {
                         lock_rotation: node.physics.lock_rotation,
                         collider_enabled: node.collider.enabled,
                         collider_shape,
+                        collider_size: node.collider.size,
+                        collider_radius: node.collider.radius,
+                        collider_height: node.collider.height,
+                        collider_offset: node.collider.offset,
+                        collision_layer: node.collider.collision_layer,
+                        collision_mask: node.collider.collision_mask,
+                        trimesh_data,
                         is_sensor: node.collider.is_trigger,
                     },
                 );
             }
             match node.kind {
                 NodeKind::Camera => {
+                    let wt = self.ui.scene.world_transform(node.id);
                     scene.upsert_camera_node(super::CameraNodeConfig {
                         node_id: nid,
-                        position: node.transform.position,
-                        rotation_deg: node.transform.rotation_deg,
+                        position: wt.position,
+                        rotation_deg: wt.rotation_deg,
                         fov_deg: node.camera.fov_deg,
                         near_clip: node.camera.near_clip,
                         far_clip: node.camera.far_clip,
                         is_main: node.camera.is_active,
-                        enabled: node.visible,
+                        enabled: self.ui.scene.is_effectively_visible(node.id),
                     });
                 }
                 NodeKind::TriggerZone => {
+                    let wt = self.ui.scene.world_transform(node.id);
                     scene.upsert_trigger_zone(TriggerZoneConfig {
                         node_id: nid,
-                        position: node.transform.position,
+                        position: wt.position,
+                        rotation_deg: wt.rotation_deg,
+                        scale: wt.scale,
                         half_extents: node.trigger.half_extents,
                         one_shot: node.trigger.one_shot,
-                        enabled: node.visible && node.trigger.enabled,
+                        enabled: self.ui.scene.is_effectively_visible(node.id)
+                            && node.trigger.enabled,
                     });
                 }
                 NodeKind::AudioSource => {
@@ -1207,8 +2000,8 @@ impl StudioHost {
                             volume: node.audio.volume,
                             pitch: node.audio.pitch,
                             looping: node.audio.looping,
-                            play_on_start: false,
-                            enabled: node.visible,
+                            play_on_start: node.audio.play_on_start,
+                            enabled: self.ui.scene.is_effectively_visible(node.id),
                         },
                     );
                 }
@@ -1258,6 +2051,7 @@ impl StudioHost {
     ) {
         if self.ui.gizmo_drag_start.is_none() {
             self.gizmo_drag_tried = false;
+            self.multi_drag_targets.clear();
             if scene.drag.is_some() {
                 scene.end_drag();
             }
@@ -1266,23 +2060,40 @@ impl StudioHost {
         for action in actions {
             match action {
                 StudioAction::OrbitCamera(dx, dy) => {
-                    scene.params.orbit(dx, dy, 0.0);
+                    let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
+                    let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
+                    scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
                 }
                 StudioAction::PanCamera(dx, dy) => {
-                    scene.params.pan_camera(dx, dy);
+                    let sens = self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
+                    if self.ui.camera_locked_to_selection {
+                        self.ui.camera_locked_to_selection = false;
+                        scene.params.set_camera_lock(false, None);
+                        bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
+                    }
+                    scene.params.pan_camera(dx * sens, dy * sens);
                 }
                 StudioAction::ZoomCamera(dz) => {
-                    scene.params.orbit(0.0, 0.0, dz);
+                    let sens = self.ui.settings.zoom_sensitivity.clamp(0.25, 4.0);
+                    scene.params.orbit(0.0, 0.0, dz * sens);
                 }
                 StudioAction::SnapCameraView(yaw, pitch) => {
-                    scene.params.camera_yaw = yaw;
-                    scene.params.camera_pitch = pitch.clamp(-1.553, 1.553);
+                    let clamped_pitch = pitch.clamp(-1.553, 1.553);
+                    if self.ui.settings.smooth_camera_focus {
+                        scene.params.focus_yaw_goal = Some(yaw);
+                        scene.params.focus_pitch_goal = Some(clamped_pitch);
+                    } else {
+                        scene.params.camera_yaw = yaw;
+                        scene.params.camera_pitch = clamped_pitch;
+                        scene.params.focus_yaw_goal = None;
+                        scene.params.focus_pitch_goal = None;
+                    }
                 }
                 StudioAction::FocusNode(node_id) => {
                     if let Some(node) = self.ui.scene.node_by_id(node_id) {
                         let world_pos = scene
                             .selected_world_origin(node_id as u64)
-                            .unwrap_or(node.transform.position);
+                            .unwrap_or_else(|| self.ui.scene.world_transform(node_id).position);
                         let max_scale = node.transform.scale[0]
                             .abs()
                             .max(node.transform.scale[1].abs())
@@ -1296,6 +2107,76 @@ impl StudioHost {
                             scene.params.focus_target_goal = None;
                             scene.params.focus_distance_goal = None;
                         }
+                    }
+                }
+                StudioAction::FrameAll => {
+                    let mut bmin = Vec3::splat(f32::INFINITY);
+                    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+                    for node in &self.ui.scene.nodes {
+                        if !self.ui.scene.is_effectively_visible(node.id)
+                            || matches!(
+                                node.kind,
+                                NodeKind::Environment
+                                    | NodeKind::Script
+                                    | NodeKind::ScreenGui
+                                    | NodeKind::SunLight
+                                    | NodeKind::DirectionalLight
+                            )
+                            || node.kind.is_ui()
+                            || node.kind.is_2d()
+                        {
+                            continue;
+                        }
+                        let wt = self.ui.scene.world_transform(node.id);
+                        let p = Vec3::from_array(wt.position);
+                        let (local_min, local_max) = node
+                            .mesh
+                            .mesh_path
+                            .as_deref()
+                            .and_then(|mp| self.loaded_custom_meshes.get(mp))
+                            .map(|c| (Vec3::from_array(c.bounds_min), Vec3::from_array(c.bounds_max)))
+                            .unwrap_or((Vec3::splat(-0.5), Vec3::splat(0.5)));
+                        let sc = Vec3::new(
+                            wt.scale[0].abs().max(0.05),
+                            wt.scale[1].abs().max(0.05),
+                            wt.scale[2].abs().max(0.05),
+                        );
+                        let nmin = p + local_min * sc;
+                        let nmax = p + local_max * sc;
+                        bmin = bmin.min(nmin.min(nmax));
+                        bmax = bmax.max(nmin.max(nmax));
+                    }
+                    let (center, dist) = if bmin.x.is_finite() && bmax.x.is_finite() {
+                        let c = (bmin + bmax) * 0.5;
+                        let radius = ((bmax - bmin).length() * 0.5).max(1.0);
+                        (c.to_array(), (radius * 2.6).clamp(3.0, 60.0))
+                    } else {
+                        ([0.0, 0.75, 0.0], 8.8)
+                    };
+                    if self.ui.settings.smooth_camera_focus {
+                        scene.params.teleport_focus_to(center, Some(dist));
+                    } else {
+                        scene.params.camera_target = center;
+                        scene.params.camera_dist = dist;
+                        scene.params.focus_target_goal = None;
+                        scene.params.focus_distance_goal = None;
+                    }
+                }
+                StudioAction::ElevateCamera(dy) => {
+                    let sens = self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
+                    scene.params.camera_target[1] += dy * sens;
+                    scene.params.focus_target_goal = None;
+                    if self.ui.camera_locked_to_selection {
+                        self.ui.camera_locked_to_selection = false;
+                        scene.params.set_camera_lock(false, None);
+                        bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
+                    }
+                }
+                StudioAction::StepPlaytestFrame => {
+                    if self.ui.playtest_running && self.ui.playtest_paused {
+                        let step_dt = 1.0 / (self.ui.project_settings.fixed_timestep_hz.max(15) as f32);
+                        let _ = scene.step_playtest_single_frame(step_dt);
+                        self.apply_playtest_outputs(scene);
                     }
                 }
                 StudioAction::TapPick3D(nx, ny) => {
@@ -1319,32 +2200,123 @@ impl StudioHost {
                 } => {
                     if scene.drag.is_none() && !self.gizmo_drag_tried {
                         self.gizmo_drag_tried = true;
-                        if scene.start_drag(start_nx, start_ny) != 0 {
-                            if let (Some(sel_id), Some(drag)) =
-                                (self.ui.selected_node_id, scene.drag.as_mut())
-                            {
-                                if let Some(node) = self.ui.scene.node_by_id(sel_id) {
-                                    drag.start_pos = node.transform.position;
-                                    drag.start_rot = node.transform.rotation_deg;
-                                    drag.start_scale = node.transform.scale;
+                        let movable = self.top_level_selected_movable_ids();
+                        if !movable.is_empty() && scene.start_drag(start_nx, start_ny) != 0 {
+                            self.multi_drag_targets.clear();
+                            for nid in &movable {
+                                if let Some(node) = self.ui.scene.node_by_id(*nid) {
+                                    let (p_rot, p_scale) = node
+                                        .parent_id
+                                        .map(|pid| {
+                                            let pwt = self.ui.scene.world_transform(pid);
+                                            (pwt.rotation_deg, pwt.scale)
+                                        })
+                                        .unwrap_or(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
+                                    self.multi_drag_targets.push(MultiDragTarget {
+                                        node_id: *nid,
+                                        start_local_pos: node.transform.position,
+                                        start_local_rot: node.transform.rotation_deg,
+                                        start_local_scale: node.transform.scale,
+                                        parent_world_rot: p_rot,
+                                        parent_world_scale: p_scale,
+                                    });
                                 }
+                            }
+                            if let (Some(first), Some(drag)) =
+                                (self.multi_drag_targets.first(), scene.drag.as_mut())
+                            {
+                                drag.start_pos = first.start_local_pos;
+                                drag.start_rot = first.start_local_rot;
+                                drag.start_scale = first.start_local_scale;
                             }
                             self.ui.push_undo();
                         }
                     }
-                    if let Some(trs) = scene.move_drag(end_nx, end_ny) {
-                        if let Some(sel_id) = self.ui.selected_node_id {
-                            if let Some(node) = self.ui.scene.node_by_id_mut(sel_id) {
-                                node.transform.position = [trs[0], trs[1], trs[2]];
-                                node.transform.rotation_deg = [trs[3], trs[4], trs[5]];
-                                node.transform.scale = [trs[6], trs[7], trs[8]];
-                                self.ui.dirty = true;
-                                self.ui.bump_scene_revision();
+                    if let Some(drag_ref) = scene.drag.as_ref() {
+                        let axis = drag_ref.axis;
+                        let mode = drag_ref.mode;
+                        let start_ray = drag_ref.start_ray;
+                        let start_origin = drag_ref.start_origin;
+                        let gizmo_rot_deg = drag_ref.gizmo_rot_deg;
+                        let curr_ray = scene.cast_ray(end_nx, end_ny);
+                        let (new_world_pos, delta_rot_ref, scale_factor_ref) = drag_gizmo_oriented(
+                            axis,
+                            mode,
+                            start_ray,
+                            curr_ray,
+                            start_origin,
+                            start_origin,
+                            [0.0, 0.0, 0.0],
+                            [1.0, 1.0, 1.0],
+                            gizmo_rot_deg,
+                        );
+                        let world_delta = [
+                            new_world_pos[0] - start_origin[0],
+                            new_world_pos[1] - start_origin[1],
+                            new_world_pos[2] - start_origin[2],
+                        ];
+                        let snap_on = scene.params.snap_enabled;
+                        let t_snap = self.ui.settings.translate_snap;
+                        let r_snap = self.ui.settings.rotate_snap_deg;
+                        let s_snap = self.ui.settings.scale_snap;
+                        let mut any_changed = false;
+                        for target in &self.multi_drag_targets {
+                            let local_delta = world_delta_to_local(
+                                world_delta,
+                                target.parent_world_rot,
+                                target.parent_world_scale,
+                            );
+                            let mut pos = [
+                                target.start_local_pos[0] + local_delta[0],
+                                target.start_local_pos[1] + local_delta[1],
+                                target.start_local_pos[2] + local_delta[2],
+                            ];
+                            let mut rot = if mode == GizmoMode::Rotate {
+                                let parent_world_q = euler_yxz_deg_to_quat(target.parent_world_rot);
+                                let start_world_q = (parent_world_q
+                                    * euler_yxz_deg_to_quat(target.start_local_rot))
+                                .normalize();
+                                let delta_q = euler_yxz_deg_to_quat(delta_rot_ref);
+                                let new_local_q =
+                                    (parent_world_q.conjugate() * delta_q * start_world_q)
+                                        .normalize();
+                                quat_to_euler_yxz_deg(new_local_q)
+                            } else {
+                                target.start_local_rot
+                            };
+                            let mut sc = [
+                                (target.start_local_scale[0] * scale_factor_ref[0]).max(0.05),
+                                (target.start_local_scale[1] * scale_factor_ref[1]).max(0.05),
+                                (target.start_local_scale[2] * scale_factor_ref[2]).max(0.05),
+                            ];
+                            if snap_on {
+                                super::snap_active_component(
+                                    mode,
+                                    axis,
+                                    &mut pos,
+                                    &mut rot,
+                                    &mut sc,
+                                    t_snap,
+                                    r_snap,
+                                    s_snap,
+                                );
+                            }
+                            if let Some(node) = self.ui.scene.node_by_id_mut(target.node_id) {
+                                node.transform.position = pos;
+                                node.transform.rotation_deg = rot;
+                                node.transform.scale = sc;
+                                any_changed = true;
                             }
                         }
+                        if any_changed {
+                            self.ui.dirty = true;
+                            self.ui.bump_scene_revision();
+                        }
                     } else {
-                        let dx = -(end_nx - start_nx) * 3.0;
-                        let dy = -(end_ny - start_ny) * 2.2;
+                        let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
+                        let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
+                        let dx = -(end_nx - start_nx) * 3.0 * sens;
+                        let dy = -(end_ny - start_ny) * 2.2 * sens * y_sign;
                         scene.params.orbit(dx, dy, 0.0);
                     }
                 }
@@ -1359,8 +2331,7 @@ impl StudioHost {
                         self.ui.log_error(msg);
                         self.ui.playtest_running = false;
                         self.ui.playtest_paused = false;
-                        self.stop_audio_requested = true;
-                        self.playtest_pointers.clear();
+                        self.clear_playtest_runtime_state(scene);
                         if let Some(doc) = self.saved_playtest_doc.take() {
                             self.ui.scene = doc;
                         }
@@ -1377,8 +2348,7 @@ impl StudioHost {
                 }
                 StudioAction::StopPlaytest => {
                     let _ = scene.set_playtest_mode(false, "");
-                    self.stop_audio_requested = true;
-                    self.playtest_pointers.clear();
+                    self.clear_playtest_runtime_state(scene);
                     if let Some(doc) = self.saved_playtest_doc.take() {
                         self.ui.scene = doc;
                     }
@@ -1417,12 +2387,15 @@ impl StudioHost {
                     if let Some(parent) = out_path.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    let saved_scene = if self.ui.active_project.is_none() {
-                        let proj_name = out_path
+                    let export_proj_name = self.ui.active_project.clone().or_else(|| {
+                        out_path
                             .parent()
                             .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str());
-                        proj_name.and_then(|proj| {
+                            .and_then(|n| n.to_str())
+                            .map(|s| s.to_string())
+                    });
+                    let saved_scene = if self.ui.active_project.is_none() {
+                        export_proj_name.as_deref().and_then(|proj| {
                             let scenes = self.ui.storage.list_scenes(proj);
                             let first_scene = scenes
                                 .first()
@@ -1439,12 +2412,68 @@ impl StudioHost {
                     };
                     self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
+                    let full_scene_json = self.ui.scene.to_json_pretty()
+                        .unwrap_or_else(|_| scene.serialize_scene_json());
+                    let mut extra_assets: Vec<ExtraPakAsset> = Vec::new();
+                    if let Some(proj_name) = export_proj_name.as_deref() {
+                        let proj_root = self.ui.storage.project_dir(proj_name);
+                        if let Ok(fm) = ProjectFileManager::new(proj_root.clone()) {
+                            for rel in fm.list_all_meshes() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Mesh,
+                                        bytes,
+                                    });
+                                }
+                            }
+                            for rel in fm.list_all_textures() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Texture,
+                                        bytes,
+                                    });
+                                }
+                            }
+                            for rel in fm.list_all_audio() {
+                                if let Ok(bytes) = std::fs::read(proj_root.join(&rel)) {
+                                    extra_assets.push(ExtraPakAsset {
+                                        path: rel,
+                                        kind: AssetKind::Audio,
+                                        bytes,
+                                    });
+                                }
+                            }
+                        }
+                        for scene_name in self.ui.storage.list_scenes(proj_name) {
+                            let spath = proj_root.join("scenes").join(format!("{scene_name}.json"));
+                            if let Ok(bytes) = std::fs::read(&spath) {
+                                extra_assets.push(ExtraPakAsset {
+                                    path: format!("scenes/{scene_name}.json"),
+                                    kind: AssetKind::Script,
+                                    bytes,
+                                });
+                            }
+                        }
+                    }
+                    for node in &self.ui.scene.nodes {
+                        if !node.script_source.trim().is_empty() {
+                            extra_assets.push(ExtraPakAsset {
+                                path: format!("scripts/node_{}.bb", node.id),
+                                kind: AssetKind::Script,
+                                bytes: node.script_source.as_bytes().to_vec(),
+                            });
+                        }
+                    }
                     let out_str = out_path.to_string_lossy().to_string();
-                    let msg = scene.export_project_pak(
+                    let msg = scene.export_project_pak_with_assets(
                         &app_name,
                         &package_id,
                         &out_str,
+                        &full_scene_json,
                         &self.ui.scene.main_script,
+                        &extra_assets,
                     );
                     if let Some(orig_scene) = saved_scene {
                         self.ui.scene = orig_scene;
@@ -1476,8 +2505,9 @@ impl StudioHost {
             }
         }
         let bursts = scene.drain_particle_bursts();
-        if !bursts.is_empty() {
-            self.ui.particle_burst_timer = 0.6;
+        for (nid, count) in bursts {
+            self.particle_sim
+                .burst_node(&self.ui.scene, nid, (count as usize).clamp(1, 128));
         }
         for (nid, visible) in scene.drain_visibility_updates() {
             if let Some(node) = self.ui.scene.node_by_id_mut(nid) {
@@ -1504,6 +2534,10 @@ impl StudioHost {
                                 node.material.base_color[2] * emissive_scale,
                             ],
                             mesh_path: node.mesh.mesh_path.clone(),
+                            double_sided: node.mesh.double_sided,
+                            cast_shadows: node.mesh.cast_shadow,
+                            receive_shadows: node.mesh.receive_shadows,
+                            ..LiveSceneObject::default()
                         });
                     }
                 }
@@ -1634,6 +2668,104 @@ impl StudioHost {
         y_px: f32,
     ) {
         let ppp = self.pixels_per_point.clamp(1.0, 3.5);
+        if !self.ui.playtest_running {
+            if self.ui.active_project.is_none()
+                || self.ui.any_modal_open()
+                || self.ui.workspace_mode != WorkspaceMode::Mode3D
+            {
+                self.editor_left_thumb_ptr = None;
+                self.editor_right_orbit_ptr = None;
+                self.editor_dual_thumb_axis = [0.0, 0.0];
+                return;
+            }
+            if !x_px.is_finite() || !y_px.is_finite() {
+                return;
+            }
+            let pos = egui::pos2(x_px / ppp, y_px / ppp);
+            let [vx, vy, vw, vh] = self.last_viewport_rect_logical;
+            if vw <= 1.0 || vh <= 1.0 {
+                return;
+            }
+            let vp_rect = egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh));
+            let left_zone = egui::Rect::from_min_max(
+                egui::pos2(vp_rect.left(), vp_rect.top() + vh * 0.45),
+                egui::pos2(vp_rect.left() + vw * 0.42, vp_rect.bottom()),
+            );
+            let right_zone = egui::Rect::from_min_max(
+                egui::pos2(vp_rect.left() + vw * 0.42, vp_rect.top()),
+                vp_rect.max,
+            );
+            match action {
+                0 => {
+                    if self.editor_left_thumb_ptr.is_none() && left_zone.contains(pos) {
+                        let origin = self
+                            .last_primary_down_pos
+                            .filter(|p| left_zone.contains(*p))
+                            .unwrap_or(pos);
+                        let d = pos - origin;
+                        let max_r = 44.0_f32;
+                        self.editor_left_thumb_ptr = Some((pointer_id, origin, pos));
+                        self.editor_dual_thumb_axis = [
+                            (d.x / max_r).clamp(-1.0, 1.0),
+                            (-d.y / max_r).clamp(-1.0, 1.0),
+                        ];
+                    } else if self.editor_left_thumb_ptr.is_some()
+                        && self.editor_right_orbit_ptr.is_none()
+                        && right_zone.contains(pos)
+                    {
+                        self.editor_right_orbit_ptr = Some((pointer_id, pos));
+                        self.suppress_next_tap_pick = true;
+                    }
+                }
+                2 => {
+                    if let Some((pid, origin, ref mut cur)) = self.editor_left_thumb_ptr {
+                        if pid == pointer_id {
+                            *cur = pos;
+                            let d = pos - origin;
+                            let max_r = 44.0_f32;
+                            self.editor_dual_thumb_axis = [
+                                (d.x / max_r).clamp(-1.0, 1.0),
+                                (-d.y / max_r).clamp(-1.0, 1.0),
+                            ];
+                            return;
+                        }
+                    }
+                    if let Some((pid, ref mut last_pos)) = self.editor_right_orbit_ptr {
+                        if pid == pointer_id {
+                            let delta = pos - *last_pos;
+                            *last_pos = pos;
+                            let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
+                            let y_sign = if self.ui.settings.invert_orbit_y {
+                                -1.0
+                            } else {
+                                1.0
+                            };
+                            let dyaw = -(delta.x / vw.max(1.0)) * 3.2 * sens;
+                            let dpitch = -(delta.y / vh.max(1.0)) * 2.4 * sens * y_sign;
+                            scene.params.orbit(dyaw, dpitch, 0.0);
+                            return;
+                        }
+                    }
+                }
+                1 | 3 => {
+                    if self
+                        .editor_left_thumb_ptr
+                        .is_some_and(|(pid, _, _)| pid == pointer_id)
+                    {
+                        self.editor_left_thumb_ptr = None;
+                        self.editor_dual_thumb_axis = [0.0, 0.0];
+                    }
+                    if self
+                        .editor_right_orbit_ptr
+                        .is_some_and(|(pid, _)| pid == pointer_id)
+                    {
+                        self.editor_right_orbit_ptr = None;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match action {
             0 | 2 => {
                 if x_px.is_finite() && y_px.is_finite() {
@@ -1646,7 +2778,7 @@ impl StudioHost {
             }
             _ => return,
         }
-        if !self.ui.playtest_running || self.ui.playtest_paused {
+        if self.ui.playtest_paused {
             return;
         }
         self.evaluate_playtest_pointers(scene);
@@ -1690,15 +2822,14 @@ impl StudioHost {
             wants_keyboard: false,
             actions: Vec::new(),
         };
-        let vp_mat_for_particles = self.last_view_proj;
-        let vp_rect_for_particles = self.last_viewport_rect_logical;
-        self.particle_sim.step(
-            &self.ui.scene,
-            self.ui.selected_node_id,
-            self.ui.particle_burst_timer,
-            dt,
-        );
-        let particle_sim_ref = &self.particle_sim;
+        if !self.ui.playtest_paused {
+            self.particle_sim.step(
+                &self.ui.scene,
+                self.ui.selected_node_id,
+                self.ui.particle_burst_timer,
+                dt,
+            );
+        }
         let ui_ref = &mut self.ui;
         let smoothed_fps = self.smoothed_fps;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
@@ -1711,18 +2842,22 @@ impl StudioHost {
                 yaw,
                 pitch,
             );
-            let live_vp = frame_out
-                .viewport_rect_px
-                .map(|[vx, vy, vw, vh]| [vx / ppp, vy / ppp, vw / ppp, vh / ppp])
-                .unwrap_or(vp_rect_for_particles);
-            if !ui_ref.playtest_running {
-                particle_sim_ref.render_overlay(ctx, live_vp, vp_mat_for_particles);
-            }
         });
 
         self.ensure_file_manager();
         self.process_file_browser_actions();
         self.autosave_settings_if_dirty();
+        if self.ui.settings.autosave_enabled
+            && self.ui.active_project.is_some()
+            && !self.ui.playtest_running
+            && !self.ui.scene_load_failed
+            && self.ui.dirty
+            && now.duration_since(self.last_autosave_time).as_secs()
+                >= self.ui.settings.autosave_interval_secs.max(10) as u64
+        {
+            self.ui.save_active_scene();
+            self.last_autosave_time = now;
+        }
 
         if let Ok(mut scene) = super::scene_state().lock() {
             if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
@@ -1736,39 +2871,40 @@ impl StudioHost {
                 scene.aspect = screen_w as f32 / screen_h as f32;
             }
 
-            scene.params.gizmo_mode = if self.ui.playtest_running {
-                0
-            } else {
-                self.ui.gizmo_mode.as_u32()
-            };
-            scene.params.snap_enabled = self.ui.snap_enabled;
-            scene.params.selected_node_id = if self.ui.playtest_running {
-                None
-            } else {
-                self.ui.selected_node_id.map(|id| id as u64)
-            };
-            scene.params.selected_origin = if self.ui.playtest_running {
-                None
-            } else {
-                self.ui
-                    .selected_node_id
-                    .and_then(|id| self.ui.scene.node_by_id(id))
-                    .filter(|n| {
-                        !matches!(
-                            n.kind,
-                            NodeKind::Environment | NodeKind::Script | NodeKind::ScreenGui
-                        ) && !n.kind.is_ui()
-                            && !n.kind.is_2d()
-                    })
-                    .map(|n| self.ui.scene.world_transform(n.id).position)
-            };
+            scene.objects_in_world_space = true;
+            scene.translate_snap = self.ui.settings.translate_snap;
+            scene.rotate_snap_deg = self.ui.settings.rotate_snap_deg;
+            scene.scale_snap = self.ui.settings.scale_snap;
+            scene.params.camera_fov_deg = self.ui.settings.fov_deg;
+            scene.params.camera_near = self.ui.settings.near_clip;
+            scene.params.camera_far = self.ui.settings.far_clip;
+            scene.environment_id = self.ui.scene.environment_id().map(|id| id as u64);
+            scene.locked_ids.clear();
+            for n in &self.ui.scene.nodes {
+                if n.locked {
+                    scene.locked_ids.insert(n.id as u64);
+                }
+            }
+
+            self.sync_gizmo_selection_state(&mut scene.params);
 
             self.apply_studio_actions(&mut scene, frame_out.actions);
-            if !self.ui.playtest_running
-                && bbe_editor_ui::viewport::editor_thumbstick_active(&self.egui_ctx)
-            {
-                let axis = bbe_editor_ui::viewport::editor_thumbstick_axis(&self.egui_ctx);
-                if axis[0].abs() > 0.01 || axis[1].abs() > 0.01 {
+            if !self.ui.playtest_running {
+                let ui_thumb_active =
+                    bbe_editor_ui::viewport::editor_thumbstick_active(&self.egui_ctx);
+                let mut axis = if ui_thumb_active {
+                    bbe_editor_ui::viewport::editor_thumbstick_axis(&self.egui_ctx)
+                } else {
+                    [0.0, 0.0]
+                };
+                if self.editor_left_thumb_ptr.is_some()
+                    && (self.editor_dual_thumb_axis[0].abs() > 0.01
+                        || self.editor_dual_thumb_axis[1].abs() > 0.01)
+                {
+                    axis = self.editor_dual_thumb_axis;
+                }
+                let elev = bbe_editor_ui::viewport::editor_thumbstick_elevation(&self.egui_ctx);
+                if axis[0].abs() > 0.01 || axis[1].abs() > 0.01 || elev.abs() > 0.01 {
                     let yaw_rad = scene.params.camera_yaw;
                     let fwd = [-yaw_rad.sin(), 0.0, -yaw_rad.cos()];
                     let right = [yaw_rad.cos(), 0.0, -yaw_rad.sin()];
@@ -1777,23 +2913,33 @@ impl StudioHost {
                     let dx = (right[0] * axis[0] + fwd[0] * axis[1]) * speed * dt;
                     let dz = (right[2] * axis[0] + fwd[2] * axis[1]) * speed * dt;
                     scene.params.camera_target[0] += dx;
+                    scene.params.camera_target[1] += elev * speed * dt;
                     scene.params.camera_target[2] += dz;
                     scene.params.focus_target_goal = None;
                     scene.params.focus_distance_goal = None;
                     if self.ui.camera_locked_to_selection {
                         self.ui.camera_locked_to_selection = false;
+                        scene.params.set_camera_lock(false, None);
+                        bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
                     }
                 }
             }
             self.apply_pending_storage_root_if_idle();
             self.sync_selection_highlight(&mut scene.params);
             self.sync_camera_lock_and_tick(&mut scene, dt);
-            self.last_view_proj = scene.params.view_proj_matrix(scene.aspect);
+            scene.params.particles = self.particle_sim.to_live_particles();
 
             if self.ui.playtest_running {
                 self.last_synced_playtest = true;
-                if !self.ui.playtest_paused && !self.playtest_pointers.is_empty() {
-                    self.evaluate_playtest_pointers(&mut scene);
+                if !self.ui.playtest_paused {
+                    if !self.playtest_pointers.is_empty() {
+                        self.evaluate_playtest_pointers(&mut scene);
+                    } else if !self.playtest_keys_held.is_empty() {
+                        scene.input_x = 0.0;
+                        scene.input_y = 0.0;
+                        scene.input_pressed_mask = 0;
+                    }
+                    self.apply_playtest_keyboard_input(&mut scene);
                 }
                 if self.ui.dirty {
                     self.sync_playtest_live_edits(&mut scene);
@@ -1803,10 +2949,13 @@ impl StudioHost {
                     self.apply_playtest_outputs(&mut scene);
                 }
                 if scene.playtest.is_none() {
+                    let _ = scene.set_playtest_mode(false, "");
+                    scene.input_x = 0.0;
+                    scene.input_y = 0.0;
+                    scene.input_pressed_mask = 0;
                     self.ui.playtest_running = false;
                     self.ui.playtest_paused = false;
-                    self.stop_audio_requested = true;
-                    self.playtest_pointers.clear();
+                    self.clear_playtest_runtime_state(&mut scene);
                     if let Some(doc) = self.saved_playtest_doc.take() {
                         self.ui.scene = doc;
                     }
@@ -1818,11 +2967,14 @@ impl StudioHost {
                     self.revalidate_selected_node();
                     self.ui.bump_scene_revision();
                     self.ui.sync_to_live_params(&mut scene.params);
+                    self.sync_gizmo_selection_state(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
+                    self.sync_custom_meshes(&mut scene.params);
                     self.sync_selection_highlight(&mut scene.params);
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
                 }
+                scene.params.particles = self.particle_sim.to_live_particles();
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                 let mut rp = scene.render_params();
                 rp.viewport_rect_px = frame_out.viewport_rect_px;
@@ -1834,6 +2986,7 @@ impl StudioHost {
                     || !self.cached_render_params_valid;
                 if needs_full_sync {
                     self.ui.sync_to_live_params(&mut scene.params);
+                    self.sync_gizmo_selection_state(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
                     self.sync_custom_meshes(&mut scene.params);
                     self.sync_selection_highlight(&mut scene.params);
@@ -2107,37 +3260,51 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
     if !focus_x_px.is_finite() || !focus_y_px.is_finite() {
         return;
     }
-    let (should_update_3d, ppp) = if let Ok(mut host) = studio_host().lock() {
-        if host.ui.active_project.is_none()
-            || host.ui.playtest_running
-            || host.ui.any_modal_open()
-        {
-            return;
-        }
-        let ppp = host.pixels_per_point.clamp(1.0, 3.5);
-        let [vx, vy, vw, vh] = host.last_viewport_rect_logical;
-        if vw <= 1.0 || vh <= 1.0 {
-            return;
-        }
-        let vp_rect = egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh));
-        let pos = egui::pos2(focus_x_px / ppp, focus_y_px / ppp);
-        if !vp_rect.contains(pos) {
-            return;
-        }
-        if host.ui.workspace_mode == WorkspaceMode::Mode2D {
-            if scale_factor.is_finite() && scale_factor > 0.0 {
-                host.ui.canvas_2d_zoom = (host.ui.canvas_2d_zoom * scale_factor).clamp(0.25, 4.0);
+    let (should_update_3d, ppp, focus_offset, zoom_sens, pan_sens) =
+        if let Ok(mut host) = studio_host().lock() {
+            if host.ui.active_project.is_none()
+                || host.ui.playtest_running
+                || host.ui.any_modal_open()
+            {
+                return;
             }
-            if pan_dx_px.is_finite() && pan_dy_px.is_finite() {
-                host.ui.canvas_2d_pan += egui::vec2(pan_dx_px / ppp, pan_dy_px / ppp);
+            let ppp = host.pixels_per_point.clamp(1.0, 3.5);
+            let [vx, vy, vw, vh] = host.last_viewport_rect_logical;
+            if vw <= 1.0 || vh <= 1.0 {
+                return;
             }
-            (false, ppp)
+            let vp_rect = egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh));
+            let pos = egui::pos2(focus_x_px / ppp, focus_y_px / ppp);
+            if !vp_rect.contains(pos) {
+                return;
+            }
+            if host.ui.workspace_mode == WorkspaceMode::Mode2D {
+                if scale_factor.is_finite() && scale_factor > 0.0 {
+                    host.ui.canvas_2d_zoom =
+                        (host.ui.canvas_2d_zoom * scale_factor).clamp(0.25, 4.0);
+                }
+                if pan_dx_px.is_finite() && pan_dy_px.is_finite() {
+                    host.ui.canvas_2d_pan += egui::vec2(pan_dx_px / ppp, pan_dy_px / ppp);
+                }
+                (false, ppp, [0.0, 0.0], 1.0, 1.0)
+            } else {
+                let fx = ((pos.x - vp_rect.center().x) / (vw * 0.5)).clamp(-1.0, 1.0);
+                let fy = ((vp_rect.center().y - pos.y) / (vh * 0.5)).clamp(-1.0, 1.0);
+                let zs = host.ui.settings.zoom_sensitivity.clamp(0.25, 4.0);
+                let ps = host.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
+                if pan_dx_px.is_finite()
+                    && pan_dy_px.is_finite()
+                    && (pan_dx_px.abs() > 0.5 || pan_dy_px.abs() > 0.5)
+                    && host.ui.camera_locked_to_selection
+                {
+                    host.ui.camera_locked_to_selection = false;
+                    bbe_editor_ui::viewport::set_camera_focus_lock(&host.egui_ctx, false);
+                }
+                (true, ppp, [fx, fy], zs, ps)
+            }
         } else {
-            (true, ppp)
-        }
-    } else {
-        return;
-    };
+            return;
+        };
     if !should_update_3d {
         return;
     }
@@ -2145,14 +3312,28 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
         if scale_factor.is_finite() && scale_factor > 0.0 {
             let sf = scale_factor.clamp(0.5, 2.0);
             if (sf - 1.0).abs() > 1e-4 {
-                scene.params.camera_dist = (scene.params.camera_dist / sf).clamp(0.8, 120.0);
+                let adjusted_sf = 1.0 + (sf - 1.0) * zoom_sens;
+                let old_dist = scene.params.camera_dist;
+                let new_dist = (old_dist / adjusted_sf.max(0.2)).clamp(0.8, 120.0);
+                let shift_factor = (old_dist - new_dist) * 0.42;
+                scene.params.camera_dist = new_dist;
+                if shift_factor.abs() > 1e-5
+                    && (focus_offset[0].abs() > 1e-3 || focus_offset[1].abs() > 1e-3)
+                {
+                    let aspect = scene.aspect.max(0.2);
+                    scene.params.pan_camera(
+                        focus_offset[0] * shift_factor * aspect,
+                        focus_offset[1] * shift_factor,
+                    );
+                }
             }
         }
         if pan_dx_px.is_finite() && pan_dy_px.is_finite() {
-            let pan_scale = (scene.params.camera_dist * 0.0018).clamp(0.002, 0.25);
+            let pan_scale = (scene.params.camera_dist * 0.0018).clamp(0.002, 0.25) * pan_sens;
             let dx = -(pan_dx_px / ppp) * pan_scale;
             let dy = (pan_dy_px / ppp) * pan_scale;
             if dx.abs() > 1e-5 || dy.abs() > 1e-5 {
+                scene.params.set_camera_lock(false, None);
                 scene.params.pan_camera(dx, dy);
             }
         }
@@ -2214,7 +3395,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioAutoSave<'lo
     _class: JClass<'local>,
 ) {
     if let Ok(mut host) = studio_host().lock() {
-        if host.ui.scene_load_failed {
+        if !host.ui.settings.autosave_enabled || host.ui.scene_load_failed {
             return;
         }
         if host.ui.playtest_running {
@@ -2276,6 +3457,90 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnMultiTouch
             host.handle_multi_touch(&mut scene, pointer_id, action, x_px, y_px);
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetImeInset<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    bottom_px: jint,
+) {
+    if let Ok(mut host) = studio_host().lock() {
+        let ppp = host.pixels_per_point.clamp(1.0, 3.5);
+        host.ui.ime_inset_px = (bottom_px.max(0) as f32) / ppp;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioWantsMultilineIme<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    if let Ok(host) = studio_host().lock() {
+        return host.ui.wants_multiline_ime();
+    }
+    false
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnKeyWithMeta<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    key_code: jint,
+    is_down: jboolean,
+    meta_state: jint,
+) {
+    if let Ok(mut host) = studio_host().lock() {
+        host.push_key_event_with_meta(key_code, is_down, meta_state);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioNotifyImportError<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    filename: JString<'local>,
+    reason: JString<'local>,
+) {
+    let (fname, err_reason) = unowned_env
+        .with_env(|env| {
+            let f = filename.try_to_string(env)?;
+            let r = reason.try_to_string(env)?;
+            Ok::<_, jni::errors::Error>((f, r))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    if let Ok(mut host) = studio_host().lock() {
+        let toast_exp = host.elapsed_secs() + 4.0;
+        let msg = if fname.is_empty() {
+            format!("Import error: {err_reason}")
+        } else {
+            format!("Import failed for '{fname}': {err_reason}")
+        };
+        host.ui.file_browser.set_status_toast(msg.clone(), toast_exp);
+        host.ui.log_error(msg);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetStorageAccessGranted<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    granted: jboolean,
+) {
+    if let Ok(mut host) = studio_host().lock() {
+        host.ui.storage_access_granted = granted;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioPollStorageAccessRequest<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    if let Ok(mut host) = studio_host().lock() {
+        return host.ui.take_storage_access_request();
+    }
+    false
 }
 
 #[unsafe(no_mangle)]
@@ -2858,6 +4123,213 @@ f 1 2 3
         let mut params = bbe_renderer::LiveSceneParams::default();
         host.sync_custom_meshes(&mut params);
         assert_eq!(params.custom_meshes.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn key_with_meta_maps_modifiers_and_wasd_playtest_inputs() {
+        let mut host = StudioHost::new();
+        host.push_key_event_with_meta(29, true, 0x1000);
+        assert!(host.pending_events.iter().any(|ev| matches!(
+            ev,
+            egui::Event::Key {
+                key: egui::Key::A,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.ctrl && modifiers.command
+        )));
+        host.ui.playtest_running = true;
+        host.push_key_event_with_meta(51, true, 0);
+        host.push_key_event_with_meta(32, true, 0);
+        host.push_key_event_with_meta(62, true, 0);
+        let mut scene = crate::SharedEditorScene::default();
+        host.apply_playtest_keyboard_input(&mut scene);
+        assert!(scene.input_x > 0.5);
+        assert!(scene.input_y < -0.5);
+        assert_ne!(scene.input_pressed_mask & 1, 0);
+        host.push_key_event_with_meta(51, false, 0);
+        host.push_key_event_with_meta(32, false, 0);
+        host.push_key_event_with_meta(62, false, 0);
+        assert!(host.playtest_keys_held.is_empty());
+    }
+
+    #[test]
+    fn environment_never_highlighted_and_locked_nodes_skipped_in_pick() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let env_id = host.ui.scene.environment_id().expect("env");
+        let cube_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(c) = host.ui.scene.node_by_id_mut(cube_id) {
+            c.transform.position = [0.0, 0.75, 0.0];
+            c.locked = true;
+        }
+        host.ui.selected_node_id = Some(env_id);
+        host.ui.scene.select_node(Some(env_id));
+        host.ui.sync_to_live_params(&mut scene.params);
+        host.sync_selection_highlight(&mut scene.params);
+        assert!(scene.params.selected_ids.is_empty());
+        assert_eq!(scene.params.selected_node_id, None);
+        scene.locked_ids.insert(cube_id as u64);
+        scene.environment_id = Some(env_id as u64);
+        let picked = scene.pick_node(0.5, 0.5);
+        assert_ne!(picked, Some(cube_id as u64));
+        assert_ne!(picked, Some(env_id as u64));
+    }
+
+    #[test]
+    fn gpu_particles_emit_flipbook_uvs_and_forward_bursts() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let em_id = host.ui.scene.add_node(NodeKind::ParticleEmitter, None);
+        if let Some(n) = host.ui.scene.node_by_id_mut(em_id) {
+            n.transform.position = [1.0, 2.0, 3.0];
+            n.particles.flipbook_enabled = true;
+            n.particles.flipbook_columns = 2;
+            n.particles.flipbook_rows = 2;
+            n.particles.gravity = -4.0;
+        }
+        host.particle_sim.burst_node(&host.ui.scene, em_id, 6);
+        assert_eq!(host.particle_sim.particles.len(), 6);
+        host.particle_sim.step(&host.ui.scene, Some(em_id), 0.0, 0.1);
+        let live = host.particle_sim.to_live_particles();
+        assert!(!live.is_empty());
+        assert!(((live[0].uv_rect[2] - live[0].uv_rect[0]) - 0.5).abs() < 1e-4);
+        assert!(((live[0].uv_rect[3] - live[0].uv_rect[1]) - 0.5).abs() < 1e-4);
+        scene.pending_particle_bursts.push((em_id, 4));
+        let before = host.particle_sim.particles.len();
+        host.apply_playtest_outputs(&mut scene);
+        assert_eq!(host.particle_sim.particles.len(), before + 4);
+    }
+
+    #[test]
+    fn full_asset_export_packs_scene_json_meshes_textures_and_scripts() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_full_export_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(tmp.join("projects"));
+        host.ui.set_storage_root(tmp.clone());
+        host.ui.storage.create_project("FullExportProj", "empty_3d").unwrap();
+        host.ui.open_project("FullExportProj");
+        let cube_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(n) = host.ui.scene.node_by_id_mut(cube_id) {
+            n.script_source = "on repeat(dt) { rotate(0, 0.0, 45.0 * dt, 0.0) }".to_string();
+        }
+        let proj_root = host.ui.storage.project_dir("FullExportProj");
+        let _ = std::fs::create_dir_all(proj_root.join("models"));
+        let _ = std::fs::write(proj_root.join("models").join("hero.obj"), b"v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3
+");
+        let out_pak = tmp.join("full_game.bbpak");
+        host.apply_studio_actions(
+            &mut scene,
+            vec![StudioAction::ExportBbpak {
+                app_name: "FullGame".to_string(),
+                package_id: "com.test.fullgame".to_string(),
+                out_path: out_pak.clone(),
+            }],
+        );
+        assert!(out_pak.exists());
+        let bytes = std::fs::read(&out_pak).expect("read bbpak");
+        let pak = bbe_assets::BbpakArchive::from_bytes(&bytes).expect("valid bbpak");
+        assert!(pak.get_asset("scenes/main.bbscene").is_some());
+        assert!(pak.get_asset("models/hero.obj").is_some());
+        assert!(pak.get_asset(&format!("scripts/node_{cube_id}.bb")).is_some());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave4_batch_c_dual_thumb_pinch_guard_and_gizmo_centroid() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        host.ui.active_project = Some("TestProj".to_string());
+        host.pixels_per_point = 1.0;
+        host.last_viewport_rect_logical = [0.0, 0.0, 1000.0, 600.0];
+
+        host.push_pointer_event(3, 500.0, 300.0);
+        assert!(host.suppress_next_tap_pick);
+        host.push_pointer_event(4, 500.0, 300.0);
+        assert!(host.suppress_next_tap_pick);
+        host.push_pointer_event(1, 500.0, 300.0);
+        assert!(host.suppress_next_tap_pick);
+        host.push_pointer_event(0, 100.0, 500.0);
+        assert!(!host.suppress_next_tap_pick);
+
+        host.handle_multi_touch(&mut scene, 1, 0, 122.0, 500.0);
+        let (_, origin, cur) = host.editor_left_thumb_ptr.expect("left thumb seeded");
+        assert!((origin.x - 100.0).abs() < 1e-4);
+        assert!((cur.x - 122.0).abs() < 1e-4);
+        assert!(host.editor_dual_thumb_axis[0] > 0.4);
+        host.handle_multi_touch(&mut scene, 1, 1, 122.0, 500.0);
+        assert!(host.editor_left_thumb_ptr.is_none());
+        assert_eq!(host.editor_dual_thumb_axis, [0.0, 0.0]);
+
+        let a = host.ui.scene.add_node(NodeKind::Cube, None);
+        let b = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(na) = host.ui.scene.node_by_id_mut(a) {
+            na.transform.position = [0.0, 0.0, 0.0];
+            na.transform.rotation_deg = [0.0, 45.0, 0.0];
+        }
+        if let Some(nb) = host.ui.scene.node_by_id_mut(b) {
+            nb.transform.position = [4.0, 2.0, 0.0];
+        }
+        host.ui.gizmo_space_local = true;
+        host.ui.selected_node_id = Some(a);
+        host.ui.scene.select_node(Some(a));
+        host.ui.scene.selected_ids = vec![a, b];
+        host.ui.sync_to_live_params(&mut scene.params);
+        host.sync_gizmo_selection_state(&mut scene.params);
+        assert_eq!(scene.params.selected_origin, Some([2.0, 1.0, 0.0]));
+        assert_eq!(scene.params.gizmo_rotation_deg, [0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn wave4_batch_c_directional_light_tonemap_and_safe_paths() {
+        let mut host = StudioHost::new();
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_wave4c_safe_path_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(tmp.join("projects"));
+        host.ui.set_storage_root(tmp.clone());
+        host.ui.storage.create_project("SafeProj", "empty_3d").unwrap();
+        host.ui.open_project("SafeProj");
+
+        host.ui.scene.nodes.retain(|n| n.kind != NodeKind::SunLight);
+        let dl_id = host.ui.scene.add_node(NodeKind::DirectionalLight, None);
+        if let Some(dl) = host.ui.scene.node_by_id_mut(dl_id) {
+            dl.light.intensity = 2.2;
+            dl.light.shadow_bias = 0.003;
+            dl.light.shadow_distance = 72.0;
+        }
+        host.ui.scene.post_process.tonemap_mode = 4;
+        let mut scene = crate::SharedEditorScene::default();
+        host.sync_playtest_live_edits(&mut scene);
+        assert!((scene.params.sun_intensity - 2.2).abs() < 1e-5);
+        assert!((scene.params.shadow_bias - 0.003).abs() < 1e-6);
+        assert!((scene.params.shadow_distance - 72.0).abs() < 1e-4);
+        assert_eq!(scene.params.tonemap_mode, 4);
+
+        host.ui
+            .pending_file_actions
+            .push(bbe_editor_ui::file_browser::FileBrowserAction::SpawnModelInScene(
+                "../escape.obj".to_string(),
+            ));
+        host.ui
+            .pending_file_actions
+            .push(bbe_editor_ui::file_browser::FileBrowserAction::UnpackArchive(
+                "../escape.zip".to_string(),
+            ));
+        let before_count = host.ui.scene.nodes.len();
+        host.process_file_browser_actions();
+        assert_eq!(host.ui.scene.nodes.len(), before_count);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

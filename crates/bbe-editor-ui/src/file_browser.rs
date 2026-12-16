@@ -43,6 +43,10 @@ pub enum FileBrowserAction {
     DeleteEntry(String),
     AssignAsAlbedo(String),
     AssignAsEmission(String),
+    SpawnModelInScene(String),
+    AssignMeshToSelected(String),
+    UnpackArchive(String),
+    InspectMetadata(String),
 }
 
 #[derive(Clone, Debug)]
@@ -130,9 +134,18 @@ fn entry_icon_and_color(is_dir: bool, kind_tag: &str) -> (&'static str, Color32)
         "scene" => (icons::LAYERS, Color32::from_rgb(0x5E, 0xC2, 0xD6)),
         "audio" => (icons::MUSIC, Color32::from_rgb(0xE8, 0x8B, 0x5A)),
         "material" => (icons::PALETTE, Color32::from_rgb(0x56, 0xC8, 0xC8)),
+        "archive" => (icons::ARCHIVE, Color32::from_rgb(0xD8, 0x9B, 0x52)),
         "config" => (icons::SETTINGS, Palette::TEXT_SECONDARY),
         _ => (icons::FILE, Palette::TEXT_MUTED),
     }
+}
+
+fn is_archive_entry(kind_tag: &str, name: &str) -> bool {
+    if kind_tag == "archive" {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".bbpak") || lower.ends_with(".zip")
 }
 
 pub fn render_file_browser(
@@ -238,44 +251,79 @@ fn render_toolbar(
     actions: &mut Vec<FileBrowserAction>,
 ) {
     let can_up = !state.current_rel.is_empty();
-    let total_w = ui.available_width();
-    let right_controls_w = 118.0_f32;
-    let up_btn_w = 24.0_f32;
-    let crumb_w = (total_w - right_controls_w - up_btn_w - 12.0).max(48.0);
+    let total_w = ui.available_width().max(120.0);
+    let bar_h = 24.0_f32;
+    let (bar_rect, _) = ui.allocate_exact_size(vec2(total_w, bar_h), Sense::hover());
 
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+    let right_w = 88.0_f32.min((total_w - 40.0).max(52.0));
+    let gap = 4.0_f32;
+    let right_rect = Rect::from_min_max(
+        pos2((bar_rect.right() - right_w).max(bar_rect.left()), bar_rect.top()),
+        bar_rect.max,
+    );
+    let left_rect = Rect::from_min_max(
+        bar_rect.min,
+        pos2((right_rect.left() - gap).max(bar_rect.left()), bar_rect.bottom()),
+    );
 
-        let up_btn = ui.add_enabled(
-            can_up,
-            Button::new(RichText::new(icons::ARROW_UP).size(11.0).color(if can_up {
-                Palette::TEXT_PRIMARY
-            } else {
-                Palette::TEXT_MUTED
-            }))
-            .fill(Palette::BG_SURFACE)
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-            .corner_radius(CornerRadius::same(4))
-            .min_size(vec2(up_btn_w, 22.0)),
+    let up_w = 26.0_f32;
+    let up_rect = Rect::from_min_max(
+        left_rect.min,
+        pos2((left_rect.left() + up_w).min(left_rect.right()), left_rect.bottom()),
+    );
+    let crumb_rect = Rect::from_min_max(
+        pos2((up_rect.right() + gap).min(left_rect.right()), left_rect.top()),
+        left_rect.max,
+    );
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(up_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.shrink_clip_rect(up_rect);
+            ui.spacing_mut().button_padding = vec2(4.0, 3.0);
+            let up_btn = ui.add_enabled(
+                can_up,
+                Button::new(RichText::new(icons::ARROW_UP).size(11.0).color(if can_up {
+                    Palette::TEXT_PRIMARY
+                } else {
+                    Palette::TEXT_MUTED
+                }))
+                .fill(Palette::BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .corner_radius(CornerRadius::same(4))
+                .min_size(vec2(up_w, 22.0)),
+            );
+            if up_btn.on_hover_text("Up One Level").clicked() {
+                state.context_menu = None;
+                actions.push(FileBrowserAction::NavigateUp);
+            }
+        },
+    );
+
+    if crumb_rect.width() >= 18.0 {
+        ui.painter()
+            .rect_filled(crumb_rect, CornerRadius::same(4), Palette::BG_INPUT);
+        ui.painter().rect_stroke(
+            crumb_rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0_f32, Palette::BORDER),
+            StrokeKind::Inside,
         );
-        if up_btn.on_hover_text("Up One Level").clicked() {
-            state.context_menu = None;
-            actions.push(FileBrowserAction::NavigateUp);
-        }
-
-        Frame::new()
-            .fill(Palette::BG_INPUT)
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-            .corner_radius(CornerRadius::same(4))
-            .inner_margin(Margin::symmetric(5, 2))
-            .show(ui, |ui| {
-                ui.set_min_size(vec2(crumb_w, 18.0));
-                ui.set_max_width(crumb_w);
+        let crumb_inner = crumb_rect.shrink2(vec2(5.0, 2.0));
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(crumb_inner)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.shrink_clip_rect(crumb_inner);
                 ScrollArea::horizontal()
                     .id_salt("bbe_fb_breadcrumbs_scroll")
+                    .max_width(crumb_inner.width().max(1.0))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_centered(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             if state.breadcrumbs.is_empty() {
                                 if ui
@@ -326,9 +374,17 @@ fn render_toolbar(
                             }
                         });
                     });
-            });
+            },
+        );
+    }
 
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(right_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.shrink_clip_rect(right_rect);
+            ui.spacing_mut().button_padding = vec2(4.0, 3.0);
             ui.spacing_mut().item_spacing.x = 4.0;
 
             if ui
@@ -341,7 +397,7 @@ fn render_toolbar(
                     .fill(Palette::BG_SURFACE)
                     .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                     .corner_radius(CornerRadius::same(4))
-                    .min_size(vec2(22.0, 22.0)),
+                    .min_size(vec2(24.0, 22.0)),
                 )
                 .on_hover_text("Refresh")
                 .clicked()
@@ -353,14 +409,14 @@ fn render_toolbar(
             if ui
                 .add(
                     Button::new(
-                        RichText::new(format!("{} Import", icons::DOWNLOAD))
-                            .size(9.5)
+                        RichText::new(icons::DOWNLOAD)
+                            .size(11.0)
                             .color(Palette::TEXT_PRIMARY),
                     )
                     .fill(Palette::BG_ELEVATED)
                     .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
-                    .corner_radius(CornerRadius::same(11))
-                    .min_size(vec2(60.0, 22.0)),
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(vec2(24.0, 22.0)),
                 )
                 .on_hover_text("Import Asset")
                 .clicked()
@@ -389,8 +445,8 @@ fn render_toolbar(
                 state.new_folder_open = !state.new_folder_open;
                 state.new_folder_name.clear();
             }
-        });
-    });
+        },
+    );
 }
 
 fn render_search_bar(ui: &mut egui::Ui, state: &mut FileBrowserState) {
@@ -707,6 +763,8 @@ fn render_entry_list(
                     state.selected_rel = Some(entry.rel_path.clone());
                     if entry.is_dir {
                         actions.push(FileBrowserAction::Navigate(entry.rel_path.clone()));
+                    } else if entry.kind_tag == "mesh" {
+                        actions.push(FileBrowserAction::SpawnModelInScene(entry.rel_path.clone()));
                     } else {
                         actions.push(FileBrowserAction::OpenFile(entry.rel_path.clone()));
                     }
@@ -715,7 +773,13 @@ fn render_entry_list(
                         state.selected_rel = Some(entry.rel_path.clone());
                         actions.push(FileBrowserAction::Navigate(entry.rel_path.clone()));
                     } else if is_selected {
-                        actions.push(FileBrowserAction::OpenFile(entry.rel_path.clone()));
+                        if entry.kind_tag == "mesh" {
+                            actions.push(FileBrowserAction::SpawnModelInScene(
+                                entry.rel_path.clone(),
+                            ));
+                        } else {
+                            actions.push(FileBrowserAction::OpenFile(entry.rel_path.clone()));
+                        }
                     } else {
                         state.selected_rel = Some(entry.rel_path.clone());
                     }
@@ -992,6 +1056,32 @@ fn render_context_menu(
                                     ));
                                     close_menu = true;
                                 }
+                                if menu.kind_tag == "mesh" {
+                                    if context_menu_item(
+                                        ui,
+                                        icons::BOX,
+                                        "Spawn in Scene",
+                                        Color32::from_rgb(0x7C, 0xA8, 0xF0),
+                                        true,
+                                    ) {
+                                        actions.push(FileBrowserAction::SpawnModelInScene(
+                                            menu.target_rel_path.clone(),
+                                        ));
+                                        close_menu = true;
+                                    }
+                                    if context_menu_item(
+                                        ui,
+                                        icons::CUBOID,
+                                        "Assign Mesh to Selected",
+                                        Color32::from_rgb(0x7C, 0xA8, 0xF0),
+                                        has_selected_3d_node,
+                                    ) {
+                                        actions.push(FileBrowserAction::AssignMeshToSelected(
+                                            menu.target_rel_path.clone(),
+                                        ));
+                                        close_menu = true;
+                                    }
+                                }
                                 if menu.kind_tag == "texture" && has_selected_3d_node {
                                     if context_menu_item(
                                         ui,
@@ -1013,6 +1103,20 @@ fn render_context_menu(
                                         true,
                                     ) {
                                         actions.push(FileBrowserAction::AssignAsEmission(
+                                            menu.target_rel_path.clone(),
+                                        ));
+                                        close_menu = true;
+                                    }
+                                }
+                                if is_archive_entry(menu.kind_tag.as_str(), menu.target_name.as_str()) {
+                                    if context_menu_item(
+                                        ui,
+                                        icons::ARCHIVE_RESTORE,
+                                        "Unpack Archive",
+                                        Color32::from_rgb(0xD8, 0x9B, 0x52),
+                                        true,
+                                    ) {
+                                        actions.push(FileBrowserAction::UnpackArchive(
                                             menu.target_rel_path.clone(),
                                         ));
                                         close_menu = true;
@@ -1095,20 +1199,18 @@ fn render_context_menu(
                                     .rect_filled(div_rect, CornerRadius::ZERO, Palette::BORDER);
                                 ui.add_space(3.0);
 
-                                let _ = context_menu_item(
-                                    ui,
-                                    icons::ARCHIVE,
-                                    "Compress to .bbpak",
-                                    Palette::TEXT_MUTED,
-                                    false,
-                                );
-                                let _ = context_menu_item(
+                                if context_menu_item(
                                     ui,
                                     icons::INFO,
                                     "Inspect Metadata",
-                                    Palette::TEXT_MUTED,
-                                    false,
-                                );
+                                    Palette::TEXT_PRIMARY,
+                                    true,
+                                ) {
+                                    actions.push(FileBrowserAction::InspectMetadata(
+                                        menu.target_rel_path.clone(),
+                                    ));
+                                    close_menu = true;
+                                }
                             }
                         });
                 });

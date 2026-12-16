@@ -1,12 +1,18 @@
+use crate::csm::compute_camera_following_shadow_matrix;
 use crate::egui_pass::EguiVulkanPass;
 use crate::gi::{DfgLut, ShL2};
 use crate::gizmo_mesh::{
-    GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo, build_scale_gizmo,
-    build_translate_gizmo,
+    GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo_oriented,
+    build_scale_gizmo_oriented, build_translate_gizmo_oriented,
 };
-use crate::mesh::{AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PositionVertex, SplitMesh};
-use crate::pbr_shader::{GRID_WGSL, OUTLINE_WGSL, PBR_TEXTURED_WGSL, SHADOW_WGSL};
-use crate::texture_cache::GpuTextureCache;
+use crate::mesh::{
+    AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape,
+    SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
+};
+use crate::pbr_shader::{
+    DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_WGSL,
+};
+use crate::texture_cache::{GpuTextureCache, TextureColorSpace};
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
     POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, is_srgb_format, select_ao_format,
@@ -38,9 +44,12 @@ const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
 const MAX_MATERIAL_SLOTS: usize = 64;
 const MATERIAL_UBO_STRIDE: usize = 256;
-const OUTLINE_UBO_STRIDE: usize = 256;
-const OUTLINE_VISIBLE_COLOR: [f32; 4] = [0.24, 0.62, 1.0, 0.96];
-const OUTLINE_OCCLUDED_COLOR: [f32; 4] = [0.24, 0.62, 1.0, 0.36];
+const MAX_LIGHTS: usize = 8;
+const PARTICLE_MAX_COUNT: usize = 4096;
+const PARTICLE_MAX_VERTICES: usize = PARTICLE_MAX_COUNT * 4;
+const PARTICLE_MAX_INDICES: usize = PARTICLE_MAX_COUNT * 6;
+const DEBUG_LINE_MAX_VERTICES: usize = 16384;
+const OUTLINE_VISIBLE_COLOR: [f32; 4] = [0.231, 0.510, 0.965, 1.0];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneObjectMaterial {
@@ -48,6 +57,14 @@ pub struct SceneObjectMaterial {
     pub emission_strength: f32,
     pub albedo_tex_path: Option<String>,
     pub emission_tex_path: Option<String>,
+    pub normal_path: Option<String>,
+    pub orm_path: Option<String>,
+    pub opacity: f32,
+    pub alpha_mode: u32,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub cast_shadows: bool,
+    pub receive_shadows: bool,
 }
 
 impl Default for SceneObjectMaterial {
@@ -57,6 +74,14 @@ impl Default for SceneObjectMaterial {
             emission_strength: 0.0,
             albedo_tex_path: None,
             emission_tex_path: None,
+            normal_path: None,
+            orm_path: None,
+            opacity: 1.0,
+            alpha_mode: 0,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+            cast_shadows: true,
+            receive_shadows: true,
         }
     }
 }
@@ -67,6 +92,7 @@ pub struct PbrMaterialUniform {
     pub albedo_tint: [f32; 4],
     pub emission_color_strength: [f32; 4],
     pub tex_flags: [f32; 4],
+    pub alpha_params: [f32; 4],
 }
 
 impl Default for PbrMaterialUniform {
@@ -75,6 +101,7 @@ impl Default for PbrMaterialUniform {
             albedo_tint: [1.0, 1.0, 1.0, 1.0],
             emission_color_strength: [0.0, 0.0, 0.0, 0.0],
             tex_flags: [0.0, 0.0, 0.0, 0.0],
+            alpha_params: [1.0, 0.0, 0.5, 0.0],
         }
     }
 }
@@ -84,6 +111,16 @@ impl PbrMaterialUniform {
         mat: &SceneObjectMaterial,
         has_albedo_tex: bool,
         has_emission_tex: bool,
+    ) -> Self {
+        Self::from_material_full(mat, has_albedo_tex, has_emission_tex, false, false)
+    }
+
+    pub fn from_material_full(
+        mat: &SceneObjectMaterial,
+        has_albedo_tex: bool,
+        has_emission_tex: bool,
+        has_normal_tex: bool,
+        has_orm_tex: bool,
     ) -> Self {
         Self {
             albedo_tint: [1.0, 1.0, 1.0, 1.0],
@@ -96,16 +133,85 @@ impl PbrMaterialUniform {
             tex_flags: [
                 if has_albedo_tex { 1.0 } else { 0.0 },
                 if has_emission_tex { 1.0 } else { 0.0 },
-                0.0,
+                if has_normal_tex { 1.0 } else { 0.0 },
+                if has_orm_tex { 1.0 } else { 0.0 },
+            ],
+            alpha_params: [
+                mat.opacity.clamp(0.0, 1.0),
+                mat.alpha_mode.min(2) as f32,
+                mat.alpha_cutoff.clamp(0.0, 1.0),
                 0.0,
             ],
         }
     }
+}
 
-    pub fn with_selected(mut self, selected: bool) -> Self {
-        self.tex_flags[2] = if selected { 1.0 } else { 0.0 };
-        self
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveParticle {
+    pub position: [f32; 3],
+    pub size: f32,
+    pub color: [f32; 4],
+    pub rotation_rad: f32,
+    pub uv_rect: [f32; 4],
+}
+
+impl Default for LiveParticle {
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.0, 0.0],
+            size: 0.25,
+            color: [1.0, 1.0, 1.0, 1.0],
+            rotation_rad: 0.0,
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+        }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugWireframeCollider {
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+    pub shape: u32,
+    pub color: [f32; 4],
+}
+
+impl Default for DebugWireframeCollider {
+    fn default() -> Self {
+        Self {
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            shape: 0,
+            color: [0.2, 0.95, 0.45, 0.9],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomPostFxPassSpec {
+    pub name: String,
+    pub wgsl: String,
+    pub enabled: bool,
+    pub params: [f32; 16],
+}
+
+impl Default for CustomPostFxPassSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            wgsl: String::new(),
+            enabled: false,
+            params: [0.0; 16],
+        }
+    }
+}
+
+pub fn validate_custom_postfx_wgsl(
+    spec: &CustomPostFxPassSpec,
+) -> Result<crate::CompiledShader, String> {
+    compile_wgsl(&spec.wgsl, "vs_custom_postfx", "fs_custom_postfx")
+        .map_err(|e| format!("{:?}", e))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,10 +277,24 @@ pub struct LiveSceneParams {
     pub custom_meshes: HashMap<String, CpuMesh>,
     pub object_materials: HashMap<u64, SceneObjectMaterial>,
     pub lights: Vec<LiveLight>,
+    pub camera_fov_deg: f32,
+    pub camera_near: f32,
+    pub camera_far: f32,
     pub focus_target_goal: Option<[f32; 3]>,
     pub focus_distance_goal: Option<f32>,
+    pub focus_yaw_goal: Option<f32>,
+    pub focus_pitch_goal: Option<f32>,
     pub camera_locked_to_selection: bool,
     pub focus_lerp_speed: f32,
+    pub render_scale: f32,
+    pub shadow_bias: f32,
+    pub shadow_distance: f32,
+    pub gizmo_rotation_deg: [f32; 3],
+    pub particles: Vec<LiveParticle>,
+    pub particle_additive: bool,
+    pub collider_wireframes: Vec<DebugWireframeCollider>,
+    pub show_collider_wireframes: bool,
+    pub custom_postfx: Vec<CustomPostFxPassSpec>,
 }
 
 impl Default for LiveSceneParams {
@@ -232,10 +352,24 @@ impl Default for LiveSceneParams {
             custom_meshes: HashMap::new(),
             object_materials: HashMap::new(),
             lights: Vec::new(),
+            camera_fov_deg: 42.0,
+            camera_near: 0.1,
+            camera_far: 400.0,
             focus_target_goal: None,
             focus_distance_goal: None,
+            focus_yaw_goal: None,
+            focus_pitch_goal: None,
             camera_locked_to_selection: false,
             focus_lerp_speed: 10.0,
+            render_scale: 1.0,
+            shadow_bias: 0.0018,
+            shadow_distance: 36.0,
+            gizmo_rotation_deg: [0.0, 0.0, 0.0],
+            particles: Vec::new(),
+            particle_additive: false,
+            collider_wireframes: Vec::new(),
+            show_collider_wireframes: false,
+            custom_postfx: Vec::new(),
         }
     }
 }
@@ -334,6 +468,7 @@ impl LiveSceneParams {
             mie_g: (0.65 + self.atmosphere_density.clamp(0.0, 1.0) * 0.22).clamp(0.4, 0.92),
             ground_albedo: Vec3::new(0.18, 0.16, 0.14),
             exposure: (0.25 * self.exposure.max(0.05)).max(0.01),
+            sky_mode: self.sky_mode,
         }
     }
 
@@ -347,6 +482,15 @@ impl LiveSceneParams {
     }
 
     pub fn orbit(&mut self, delta_yaw: f32, delta_pitch: f32, delta_zoom: f32) {
+        if delta_yaw.abs() > 1e-6 {
+            self.focus_yaw_goal = None;
+        }
+        if delta_pitch.abs() > 1e-6 {
+            self.focus_pitch_goal = None;
+        }
+        if delta_zoom.abs() > 1e-6 {
+            self.focus_distance_goal = None;
+        }
         self.camera_yaw = (self.camera_yaw + delta_yaw).rem_euclid(TAU);
         self.camera_pitch = (self.camera_pitch - delta_pitch).clamp(-1.553, 1.553);
         self.camera_dist = (self.camera_dist + delta_zoom).clamp(0.8, 120.0);
@@ -404,6 +548,30 @@ impl LiveSceneParams {
             }
         }
 
+        if let Some(goal_yaw) = self.focus_yaw_goal {
+            let diff = (goal_yaw - self.camera_yaw + std::f32::consts::PI).rem_euclid(TAU)
+                - std::f32::consts::PI;
+            if diff.abs() < 1e-3 {
+                self.camera_yaw = goal_yaw.rem_euclid(TAU);
+                self.focus_yaw_goal = None;
+            } else {
+                self.camera_yaw = (self.camera_yaw + diff * alpha).rem_euclid(TAU);
+                moving = true;
+            }
+        }
+
+        if let Some(goal_pitch) = self.focus_pitch_goal {
+            let clamped = goal_pitch.clamp(-1.553, 1.553);
+            let diff = clamped - self.camera_pitch;
+            if diff.abs() < 1e-3 {
+                self.camera_pitch = clamped;
+                self.focus_pitch_goal = None;
+            } else {
+                self.camera_pitch = (self.camera_pitch + diff * alpha).clamp(-1.553, 1.553);
+                moving = true;
+            }
+        }
+
         moving
     }
 
@@ -441,9 +609,12 @@ impl LiveSceneParams {
         let proj = if self.is_ortho {
             let half_h = (self.camera_dist * 0.42).clamp(0.5, 80.0);
             let half_w = half_h * asp;
-            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.1, 400.0)
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, -200.0, 400.0)
         } else {
-            Mat4::perspective_rh(42.0_f32.to_radians(), asp, 0.1, 400.0)
+            let near = self.camera_near.clamp(0.01, 10.0);
+            let far = self.camera_far.max(near + 1.0).clamp(10.0, 4000.0);
+            let fov = self.camera_fov_deg.clamp(20.0, 120.0).to_radians();
+            Mat4::perspective_rh(fov, asp, near, far)
         };
         (proj * view).to_cols_array_2d()
     }
@@ -478,10 +649,10 @@ struct SceneUniform {
     sun_dir: [f32; 4],
     sun_color: [f32; 4],
     sh_irradiance: [[f32; 4]; 9],
-    point_lights_pos_range: [[f32; 4]; 4],
-    point_lights_color_int: [[f32; 4]; 4],
-    point_lights_dir_cos_outer: [[f32; 4]; 4],
-    point_lights_spot_params: [[f32; 4]; 4],
+    point_lights_pos_range: [[f32; 4]; MAX_LIGHTS],
+    point_lights_color_int: [[f32; 4]; MAX_LIGHTS],
+    point_lights_dir_cos_outer: [[f32; 4]; MAX_LIGHTS],
+    point_lights_spot_params: [[f32; 4]; MAX_LIGHTS],
     point_light_count: [u32; 4],
     fog_color_density: [f32; 4],
     post_params_a: [f32; 4],
@@ -512,20 +683,60 @@ struct GizmoCacheKey {
     mode: u32,
     active_axis: u32,
     origin: [u32; 3],
+    rotation_deg: [u32; 3],
     scale: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct SceneDrawBatch {
     object_id: u64,
     first_index: u32,
     index_count: u32,
+    cast_shadows: bool,
+    double_sided: bool,
+    alpha_mode: u32,
+    center: [f32; 3],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MaterialSlotViews {
     albedo: vk::ImageView,
     emission: vk::ImageView,
+    normal: vk::ImageView,
+    orm: vk::ImageView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MaterialDedupKey {
+    emission_color: [u32; 3],
+    emission_strength: u32,
+    albedo_tex_path: Option<String>,
+    emission_tex_path: Option<String>,
+    normal_path: Option<String>,
+    orm_path: Option<String>,
+    opacity: u32,
+    alpha_mode: u32,
+    alpha_cutoff: u32,
+}
+
+impl MaterialDedupKey {
+    fn from_material(mat: &SceneObjectMaterial) -> Self {
+        Self {
+            emission_color: [
+                mat.emission_color[0].to_bits(),
+                mat.emission_color[1].to_bits(),
+                mat.emission_color[2].to_bits(),
+            ],
+            emission_strength: mat.emission_strength.to_bits(),
+            albedo_tex_path: mat.albedo_tex_path.clone(),
+            emission_tex_path: mat.emission_tex_path.clone(),
+            normal_path: mat.normal_path.clone(),
+            orm_path: mat.orm_path.clone(),
+            opacity: mat.opacity.to_bits(),
+            alpha_mode: mat.alpha_mode,
+            alpha_cutoff: mat.alpha_cutoff.to_bits(),
+        }
+    }
 }
 
 #[repr(C)]
@@ -541,6 +752,16 @@ struct OutlineUniform {
     view_proj: [[f32; 4]; 4],
     camera_pos: [f32; 4],
     outline_color: [f32; 4],
+    screen_params: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+struct ParticleVertex {
+    pos: [f32; 3],
+    uv: [f32; 2],
+    local_uv: [f32; 2],
+    color: [f32; 4],
 }
 
 struct ImageAlloc {
@@ -568,6 +789,8 @@ pub struct VulkanLiveRenderer {
     image_views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
     hdr_color_img: ImageAlloc,
+    hdr_b_img: Option<ImageAlloc>,
+    hdr_b_fb: Option<vk::Framebuffer>,
     hdr_depth_img: ImageAlloc,
     scene_rp_depth_discard: vk::RenderPass,
     scene_rp_depth_store: vk::RenderPass,
@@ -605,7 +828,7 @@ pub struct VulkanLiveRenderer {
     material_slot_views: [[Option<MaterialSlotViews>; MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT],
     sky_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     gizmo_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
-    outline_sets: [[vk::DescriptorSet; 2]; FRAMES_IN_FLIGHT],
+    outline_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     bloom_down_sets: [[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
     bloom_up_sets: [[vk::DescriptorSet; BLOOM_MIP_COUNT - 1]; FRAMES_IN_FLIGHT],
     gtao_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -623,9 +846,15 @@ pub struct VulkanLiveRenderer {
     shadow_pipeline: vk::Pipeline,
     sky_pipeline: vk::Pipeline,
     pbr_pipeline: vk::Pipeline,
+    pbr_double_sided_pipeline: vk::Pipeline,
+    pbr_blend_pipeline: vk::Pipeline,
+    pbr_wireframe_pipeline: Option<vk::Pipeline>,
+    supports_wireframe: bool,
     grid_pipeline: vk::Pipeline,
-    outline_occluded_pipeline: vk::Pipeline,
     outline_visible_pipeline: vk::Pipeline,
+    particle_alpha_pipeline: vk::Pipeline,
+    particle_additive_pipeline: vk::Pipeline,
+    debug_line_pipeline: vk::Pipeline,
     gizmo_pipeline: vk::Pipeline,
     bloom_down_pipeline: vk::Pipeline,
     bloom_up_pipeline: vk::Pipeline,
@@ -653,6 +882,10 @@ pub struct VulkanLiveRenderer {
     postfx_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_ibs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    particle_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    particle_ibs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    debug_line_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
+    compiled_custom_postfx: HashMap<String, (String, bool)>,
     dfg_img: ImageAlloc,
     shadow_sampler: vk::Sampler,
     dfg_sampler: vk::Sampler,
@@ -740,11 +973,13 @@ impl VulkanLiveRenderer {
         height: u32,
         initial_params: LiveSceneParams,
     ) -> Result<Self, RenderError> {
-        let shadow_spv = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
+        let shadow_spv = compile_wgsl(LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
         let pbr_spv = compile_wgsl(PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr")?;
         let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
         let outline_spv = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline")?;
+        let particle_spv = compile_wgsl(PARTICLE_WGSL, "vs_particle", "fs_particle")?;
+        let debug_line_spv = compile_wgsl(DEBUG_LINE_WGSL, "vs_debug_line", "fs_debug_line")?;
         let gizmo_spv = compile_wgsl(GIZMO_WGSL, "vs_gizmo", "fs_gizmo")?;
         let bloom_down_spv = compile_wgsl(BLOOM_DOWN_WGSL, "vs_bloom", "fs_bloom_down")?;
         let bloom_up_spv = compile_wgsl(BLOOM_UP_WGSL, "vs_bloom", "fs_bloom_up")?;
@@ -792,10 +1027,16 @@ impl VulkanLiveRenderer {
         let queue_ci = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(queue_family)
             .queue_priorities(&priorities)];
+        let supported_features =
+            unsafe { instance.get_physical_device_features(physical_device) };
+        let supports_wireframe = supported_features.fill_mode_non_solid == vk::TRUE;
+        let enabled_features =
+            vk::PhysicalDeviceFeatures::default().fill_mode_non_solid(supports_wireframe);
         let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
         let dev_ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_ci)
-            .enabled_extension_names(&dev_exts);
+            .enabled_extension_names(&dev_exts)
+            .enabled_features(&enabled_features);
 
         let device = unsafe { instance.create_device(physical_device, &dev_ci, None) }
             .map_err(RenderError::Vulkan)?;
@@ -875,7 +1116,7 @@ impl VulkanLiveRenderer {
             )?;
 
         let init_vp = resolve_viewport_3d(initial_params.viewport_rect_px, extent);
-        let hdr_extent = compute_hdr_extent(init_vp, extent, quirks.tier);
+        let hdr_extent = compute_hdr_extent(init_vp, extent, initial_params.render_scale);
 
         let (hdr_color_img, hdr_depth_img, scene_fb) = create_offscreen_scene_target(
             &instance,
@@ -988,7 +1229,14 @@ impl VulkanLiveRenderer {
         let atmo_params = initial_params.atmosphere_params();
         let cached_sky_sh =
             bake_atmosphere_sh(&atmo_params, SKY_SH_SAMPLES).convolve_lambertian();
-        let (init_scene, init_atmo) = build_uniforms(&initial_params, extent, &cached_sky_sh, 0, [0.0; 4]);
+        let (init_scene, init_atmo) = build_uniforms(
+            &initial_params,
+            extent,
+            &cached_sky_sh,
+            0,
+            [0.0; 4],
+            supports_wireframe,
+        );
 
         let scene_ubos = [
             create_buffer_with_data(
@@ -1041,20 +1289,30 @@ impl VulkanLiveRenderer {
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
             )?,
         ];
-        let outline_ubo_bytes = vec![0u8; 2 * OUTLINE_UBO_STRIDE];
+        let init_outline = OutlineUniform {
+            view_proj: init_scene.view_proj,
+            camera_pos: init_scene.camera_pos,
+            outline_color: OUTLINE_VISIBLE_COLOR,
+            screen_params: [
+                hdr_extent.width.max(1) as f32,
+                hdr_extent.height.max(1) as f32,
+                2.5,
+                0.0,
+            ],
+        };
         let outline_ubos = [
             create_buffer_with_data(
                 &instance,
                 physical_device,
                 &device,
-                &outline_ubo_bytes,
+                std::slice::from_ref(&init_outline),
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
             )?,
             create_buffer_with_data(
                 &instance,
                 physical_device,
                 &device,
-                &outline_ubo_bytes,
+                std::slice::from_ref(&init_outline),
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
             )?,
         ];
@@ -1161,6 +1419,63 @@ impl VulkanLiveRenderer {
                 host_props,
             )?,
         ];
+        let particle_vb_size = (PARTICLE_MAX_VERTICES * std::mem::size_of::<ParticleVertex>()) as u64;
+        let particle_ib_size = (PARTICLE_MAX_INDICES * std::mem::size_of::<u32>()) as u64;
+        let debug_line_vb_size = (DEBUG_LINE_MAX_VERTICES * std::mem::size_of::<GizmoVertex>()) as u64;
+        let particle_vbs = [
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                particle_vb_size,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                host_props,
+            )?,
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                particle_vb_size,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                host_props,
+            )?,
+        ];
+        let particle_ibs = [
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                particle_ib_size,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+                host_props,
+            )?,
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                particle_ib_size,
+                vk::BufferUsageFlags::INDEX_BUFFER,
+                host_props,
+            )?,
+        ];
+        let debug_line_vbs = [
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                debug_line_vb_size,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                host_props,
+            )?,
+            create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                debug_line_vb_size,
+                vk::BufferUsageFlags::VERTEX_BUFFER,
+                host_props,
+            )?,
+        ];
 
         let dfg_lut = DfgLut::generate_default();
         let dfg_bytes = dfg_lut.to_rgba16f_bytes();
@@ -1175,7 +1490,7 @@ impl VulkanLiveRenderer {
             &dfg_bytes,
         )?;
 
-        let shadow_sampler = create_sampler(&device, vk::Filter::NEAREST)?;
+        let shadow_sampler = create_shadow_sampler(&device)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
 
@@ -1272,6 +1587,16 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(5)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let material_ds_layout = unsafe {
             device
@@ -1293,7 +1618,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: total_mat_sets * 2,
+                descriptor_count: total_mat_sets * 4,
             },
         ];
         let material_ds_pool = unsafe {
@@ -1322,6 +1647,8 @@ impl VulkanLiveRenderer {
         let default_views = MaterialSlotViews {
             albedo: texture_cache.white_view(),
             emission: texture_cache.black_view(),
+            normal: texture_cache.flat_normal_view(),
+            orm: texture_cache.white_linear_view(),
         };
         for fi in 0..FRAMES_IN_FLIGHT {
             for slot in 0..MAX_MATERIAL_SLOTS {
@@ -1339,6 +1666,12 @@ impl VulkanLiveRenderer {
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let emission_info = [vk::DescriptorImageInfo::default()
                     .image_view(default_views.emission)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let normal_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.normal)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let orm_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.orm)
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let mat_writes = [
                     vk::WriteDescriptorSet::default()
@@ -1361,6 +1694,16 @@ impl VulkanLiveRenderer {
                         .dst_binding(3)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .image_info(&emission_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(4)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&normal_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(5)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&orm_info),
                 ];
                 unsafe { device.update_descriptor_sets(&mat_writes, &[]) };
             }
@@ -1607,7 +1950,7 @@ impl VulkanLiveRenderer {
                 alloc_layouts.push(bloom_up_ds_layout);
             }
         }
-        for _ in 0..(FRAMES_IN_FLIGHT * 2) {
+        for _ in 0..FRAMES_IN_FLIGHT {
             alloc_layouts.push(outline_ds_layout);
         }
         let sets = unsafe {
@@ -1638,12 +1981,10 @@ impl VulkanLiveRenderer {
                 cursor += 1;
             }
         }
-        let mut outline_sets = [[vk::DescriptorSet::null(); 2]; FRAMES_IN_FLIGHT];
+        let mut outline_sets = [vk::DescriptorSet::null(); FRAMES_IN_FLIGHT];
         for fi in 0..FRAMES_IN_FLIGHT {
-            for slot in 0..2 {
-                outline_sets[fi][slot] = sets[cursor];
-                cursor += 1;
-            }
+            outline_sets[fi] = sets[cursor];
+            cursor += 1;
         }
 
         for i in 0..FRAMES_IN_FLIGHT {
@@ -1705,26 +2046,15 @@ impl VulkanLiveRenderer {
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(&gizmo_info),
             ];
-            let outline_occ_info = [vk::DescriptorBufferInfo::default()
+            let outline_vis_info = [vk::DescriptorBufferInfo::default()
                 .buffer(outline_ubos[i].buffer)
                 .offset(0)
                 .range(std::mem::size_of::<OutlineUniform>() as u64)];
-            let outline_vis_info = [vk::DescriptorBufferInfo::default()
-                .buffer(outline_ubos[i].buffer)
-                .offset(OUTLINE_UBO_STRIDE as u64)
-                .range(std::mem::size_of::<OutlineUniform>() as u64)];
-            let outline_writes = [
-                vk::WriteDescriptorSet::default()
-                    .dst_set(outline_sets[i][0])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&outline_occ_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(outline_sets[i][1])
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                    .buffer_info(&outline_vis_info),
-            ];
+            let outline_writes = [vk::WriteDescriptorSet::default()
+                .dst_set(outline_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&outline_vis_info)];
             unsafe {
                 device.update_descriptor_sets(&writes, &[]);
                 device.update_descriptor_sets(&outline_writes, &[]);
@@ -1836,6 +2166,8 @@ impl VulkanLiveRenderer {
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
         let outline_mod = create_shader_module(&device, &outline_spv.spirv)?;
+        let particle_mod = create_shader_module(&device, &particle_spv.spirv)?;
+        let debug_line_mod = create_shader_module(&device, &debug_line_spv.spirv)?;
         let gizmo_mod = create_shader_module(&device, &gizmo_spv.spirv)?;
         let bloom_down_mod = create_shader_module(&device, &bloom_down_spv.spirv)?;
         let bloom_up_mod = create_shader_module(&device, &bloom_up_spv.spirv)?;
@@ -1848,23 +2180,74 @@ impl VulkanLiveRenderer {
             create_shadow_pipeline(&device, shadow_rp, pbr_pipeline_layout, shadow_mod)?;
         let sky_pipeline =
             create_sky_pipeline(&device, scene_rp_depth_discard, sky_pipeline_layout, sky_mod)?;
-        let pbr_pipeline =
-            create_pbr_pipeline(&device, scene_rp_depth_discard, pbr_pipeline_layout, pbr_mod)?;
-        let grid_pipeline =
-            create_grid_pipeline(&device, scene_rp_depth_discard, pbr_pipeline_layout, grid_mod)?;
-        let outline_occluded_pipeline = create_outline_pipeline(
+        let pbr_pipeline = create_pbr_pipeline(
             &device,
             scene_rp_depth_discard,
-            outline_pipeline_layout,
-            outline_mod,
-            vk::CompareOp::GREATER,
+            pbr_pipeline_layout,
+            pbr_mod,
+            vk::CullModeFlags::BACK,
+            false,
+            vk::PolygonMode::FILL,
         )?;
+        let pbr_double_sided_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_mod,
+            vk::CullModeFlags::NONE,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_blend_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_mod,
+            vk::CullModeFlags::NONE,
+            true,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_wireframe_pipeline = if supports_wireframe {
+            Some(create_pbr_pipeline(
+                &device,
+                scene_rp_depth_discard,
+                pbr_pipeline_layout,
+                pbr_mod,
+                vk::CullModeFlags::NONE,
+                false,
+                vk::PolygonMode::LINE,
+            )?)
+        } else {
+            None
+        };
+        let grid_pipeline =
+            create_grid_pipeline(&device, scene_rp_depth_discard, pbr_pipeline_layout, grid_mod)?;
         let outline_visible_pipeline = create_outline_pipeline(
             &device,
             scene_rp_depth_discard,
             outline_pipeline_layout,
             outline_mod,
             vk::CompareOp::LESS_OR_EQUAL,
+        )?;
+        let particle_alpha_pipeline = create_particle_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            gizmo_pipeline_layout,
+            particle_mod,
+            false,
+        )?;
+        let particle_additive_pipeline = create_particle_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            gizmo_pipeline_layout,
+            particle_mod,
+            true,
+        )?;
+        let debug_line_pipeline = create_debug_line_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            gizmo_pipeline_layout,
+            debug_line_mod,
         )?;
         let gizmo_pipeline =
             create_gizmo_pipeline(&device, swapchain_rp, gizmo_pipeline_layout, gizmo_mod)?;
@@ -1929,6 +2312,8 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(pbr_mod, None);
             device.destroy_shader_module(grid_mod, None);
             device.destroy_shader_module(outline_mod, None);
+            device.destroy_shader_module(particle_mod, None);
+            device.destroy_shader_module(debug_line_mod, None);
             device.destroy_shader_module(gizmo_mod, None);
             device.destroy_shader_module(bloom_down_mod, None);
             device.destroy_shader_module(bloom_up_mod, None);
@@ -1977,6 +2362,8 @@ impl VulkanLiveRenderer {
             image_views,
             framebuffers,
             hdr_color_img,
+            hdr_b_img: None,
+            hdr_b_fb: None,
             hdr_depth_img,
             scene_rp_depth_discard,
             scene_rp_depth_store,
@@ -2032,9 +2419,15 @@ impl VulkanLiveRenderer {
             shadow_pipeline,
             sky_pipeline,
             pbr_pipeline,
+            pbr_double_sided_pipeline,
+            pbr_blend_pipeline,
+            pbr_wireframe_pipeline,
+            supports_wireframe,
             grid_pipeline,
-            outline_occluded_pipeline,
             outline_visible_pipeline,
+            particle_alpha_pipeline,
+            particle_additive_pipeline,
+            debug_line_pipeline,
             gizmo_pipeline,
             bloom_down_pipeline,
             bloom_up_pipeline,
@@ -2062,6 +2455,10 @@ impl VulkanLiveRenderer {
             postfx_ubos,
             gizmo_vbs,
             gizmo_ibs,
+            particle_vbs,
+            particle_ibs,
+            debug_line_vbs,
+            compiled_custom_postfx: HashMap::new(),
             dfg_img,
             shadow_sampler,
             dfg_sampler,
@@ -2170,7 +2567,7 @@ impl VulkanLiveRenderer {
         self.render_finished = new_sems;
 
         let vp = resolve_viewport_3d(self.params.viewport_rect_px, new_extent);
-        let desired_hdr = compute_hdr_extent(vp, new_extent, self.quirks.tier);
+        let desired_hdr = compute_hdr_extent(vp, new_extent, self.params.render_scale);
         self.recreate_offscreen_targets(desired_hdr)?;
         Ok(())
     }
@@ -2245,7 +2642,19 @@ impl VulkanLiveRenderer {
             for img in &self.bloom_imgs {
                 destroy_image(&self.device, img);
             }
+            if let Some(fb) = self.hdr_b_fb.take() {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            if let Some(img) = self.hdr_b_img.take() {
+                destroy_image(&self.device, &img);
+            }
             self.device.destroy_framebuffer(self.scene_fb, None);
+            if let Some(fb) = self.hdr_b_fb.take() {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            if let Some(img) = self.hdr_b_img.take() {
+                destroy_image(&self.device, &img);
+            }
             destroy_image(&self.device, &self.hdr_depth_img);
             destroy_image(&self.device, &self.hdr_color_img);
         }
@@ -2316,6 +2725,7 @@ impl VulkanLiveRenderer {
                 .map_err(RenderError::Vulkan)?;
         }
 
+        self.texture_cache.begin_frame(&self.device, self.frame_counter);
         self.egui_pass.flush_pending_frees(&self.device, fi);
 
         if !textures_delta.set.is_empty() {
@@ -2458,9 +2868,49 @@ impl VulkanLiveRenderer {
             .sqrt();
         let cam_vel = [self.smooth_vel[0], self.smooth_vel[1], vel_mag, 0.0];
         let viewport_3d = resolve_viewport_3d(self.params.viewport_rect_px, self.extent);
-        let desired_hdr_extent = compute_hdr_extent(viewport_3d, self.extent, self.quirks.tier);
+        let desired_hdr_extent =
+            compute_hdr_extent(viewport_3d, self.extent, self.params.render_scale);
         if desired_hdr_extent != self.hdr_extent {
             self.recreate_offscreen_targets(desired_hdr_extent)?;
+        }
+
+        let any_custom_postfx = self.params.custom_postfx.iter().any(|p| p.enabled);
+        if any_custom_postfx {
+            if self.hdr_b_img.is_none() {
+                let img_b = create_image(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    self.hdr_extent.width.max(1),
+                    self.hdr_extent.height.max(1),
+                    self.hdr_format,
+                    vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+                    vk::ImageAspectFlags::COLOR,
+                )?;
+                let fb_b = create_framebuffer(
+                    &self.device,
+                    self.bloom_rp,
+                    &[img_b.view],
+                    self.hdr_extent.width.max(1),
+                    self.hdr_extent.height.max(1),
+                )?;
+                self.hdr_b_img = Some(img_b);
+                self.hdr_b_fb = Some(fb_b);
+            }
+            for spec in &self.params.custom_postfx {
+                if !spec.enabled || spec.wgsl.is_empty() {
+                    continue;
+                }
+                let needs_compile = match self.compiled_custom_postfx.get(&spec.name) {
+                    Some((prev_src, _)) => prev_src != &spec.wgsl,
+                    None => true,
+                };
+                if needs_compile {
+                    let ok = validate_custom_postfx_wgsl(spec).is_ok();
+                    self.compiled_custom_postfx
+                        .insert(spec.name.clone(), (spec.wgsl.clone(), ok));
+                }
+            }
         }
 
         let (scene_u, atmo_u) = build_uniforms(
@@ -2469,6 +2919,7 @@ impl VulkanLiveRenderer {
             &self.cached_sky_sh,
             self.frame_counter,
             cam_vel,
+            self.supports_wireframe,
         );
         let postfx_u = build_postfx_uniform(
             &self.params,
@@ -2519,86 +2970,160 @@ impl VulkanLiveRenderer {
         }
 
         let mut batch_slots: Vec<usize> = Vec::with_capacity(self.draw_batches.len());
-        if should_use_object_batches(&self.params) && !self.draw_batches.is_empty() {
+        let needs_per_batch_draw = should_use_object_batches(&self.params)
+            || self
+                .draw_batches
+                .iter()
+                .any(|b| b.double_sided || b.alpha_mode == 2);
+        if needs_per_batch_draw && !self.draw_batches.is_empty() {
             let mut next_slot = 1usize;
+            let mut dedup_map: HashMap<MaterialDedupKey, usize> = HashMap::new();
             for batch in &self.draw_batches {
                 let mat_opt = self.params.object_materials.get(&batch.object_id);
                 let needs_custom = mat_opt.is_some_and(|mat| {
                     mat.albedo_tex_path.is_some()
                         || mat.emission_tex_path.is_some()
+                        || mat.normal_path.is_some()
+                        || mat.orm_path.is_some()
                         || mat.emission_strength > 0.0
+                        || mat.alpha_mode != 0
+                        || (mat.opacity - 1.0).abs() > 1e-4
                 });
-                if needs_custom && next_slot < MAX_MATERIAL_SLOTS {
-                    let slot = next_slot;
-                    next_slot += 1;
+                if needs_custom {
                     let mat = mat_opt.unwrap();
-                    let (albedo_view, has_albedo) = match mat.albedo_tex_path.as_deref() {
-                        Some(p) => match self.texture_cache.get_or_load(
-                            &self.instance,
-                            self.physical_device,
-                            &self.device,
-                            self.graphics_queue,
-                            self.command_pool,
-                            p,
-                        ) {
-                            Some(v) => (v, true),
+                    let key = MaterialDedupKey::from_material(mat);
+                    if let Some(&existing_slot) = dedup_map.get(&key) {
+                        batch_slots.push(existing_slot);
+                    } else if next_slot < MAX_MATERIAL_SLOTS {
+                        let slot = next_slot;
+                        next_slot += 1;
+                        let (albedo_view, has_albedo) = match mat.albedo_tex_path.as_deref() {
+                            Some(p) => match self.texture_cache.get_or_load_with_space(
+                                &self.instance,
+                                self.physical_device,
+                                &self.device,
+                                self.graphics_queue,
+                                self.command_pool,
+                                p,
+                                TextureColorSpace::Srgb,
+                            ) {
+                                Some(v) => (v, true),
+                                None => (self.texture_cache.white_view(), false),
+                            },
                             None => (self.texture_cache.white_view(), false),
-                        },
-                        None => (self.texture_cache.white_view(), false),
-                    };
-                    let (emission_view, has_emission) = match mat.emission_tex_path.as_deref() {
-                        Some(p) => match self.texture_cache.get_or_load(
-                            &self.instance,
-                            self.physical_device,
-                            &self.device,
-                            self.graphics_queue,
-                            self.command_pool,
-                            p,
-                        ) {
-                            Some(v) => (v, true),
+                        };
+                        let (emission_view, has_emission) = match mat.emission_tex_path.as_deref() {
+                            Some(p) => match self.texture_cache.get_or_load_with_space(
+                                &self.instance,
+                                self.physical_device,
+                                &self.device,
+                                self.graphics_queue,
+                                self.command_pool,
+                                p,
+                                TextureColorSpace::Srgb,
+                            ) {
+                                Some(v) => (v, true),
+                                None => (self.texture_cache.black_view(), false),
+                            },
                             None => (self.texture_cache.black_view(), false),
-                        },
-                        None => (self.texture_cache.black_view(), false),
-                    };
-                    let mat_u = PbrMaterialUniform::from_material(mat, has_albedo, has_emission);
-                    unsafe {
-                        let dst = self.material_ubos[fi]
-                            .mapped
-                            .add(slot * MATERIAL_UBO_STRIDE);
-                        std::ptr::copy_nonoverlapping(
-                            (&mat_u as *const PbrMaterialUniform) as *const u8,
-                            dst,
-                            std::mem::size_of::<PbrMaterialUniform>(),
+                        };
+                        let (normal_view, has_normal) = match mat.normal_path.as_deref() {
+                            Some(p) => match self.texture_cache.get_or_load_with_space(
+                                &self.instance,
+                                self.physical_device,
+                                &self.device,
+                                self.graphics_queue,
+                                self.command_pool,
+                                p,
+                                TextureColorSpace::Linear,
+                            ) {
+                                Some(v) => (v, true),
+                                None => (self.texture_cache.flat_normal_view(), false),
+                            },
+                            None => (self.texture_cache.flat_normal_view(), false),
+                        };
+                        let (orm_view, has_orm) = match mat.orm_path.as_deref() {
+                            Some(p) => match self.texture_cache.get_or_load_with_space(
+                                &self.instance,
+                                self.physical_device,
+                                &self.device,
+                                self.graphics_queue,
+                                self.command_pool,
+                                p,
+                                TextureColorSpace::Linear,
+                            ) {
+                                Some(v) => (v, true),
+                                None => (self.texture_cache.white_linear_view(), false),
+                            },
+                            None => (self.texture_cache.white_linear_view(), false),
+                        };
+                        let mat_u = PbrMaterialUniform::from_material_full(
+                            mat,
+                            has_albedo,
+                            has_emission,
+                            has_normal,
+                            has_orm,
                         );
+                        unsafe {
+                            let dst = self.material_ubos[fi]
+                                .mapped
+                                .add(slot * MATERIAL_UBO_STRIDE);
+                            std::ptr::copy_nonoverlapping(
+                                (&mat_u as *const PbrMaterialUniform) as *const u8,
+                                dst,
+                                std::mem::size_of::<PbrMaterialUniform>(),
+                            );
+                        }
+                        let desired = MaterialSlotViews {
+                            albedo: albedo_view,
+                            emission: emission_view,
+                            normal: normal_view,
+                            orm: orm_view,
+                        };
+                        if self.material_slot_views[fi][slot] != Some(desired) {
+                            let ds = self.material_sets[fi][slot];
+                            let albedo_info = [vk::DescriptorImageInfo::default()
+                                .image_view(desired.albedo)
+                                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                            let emission_info = [vk::DescriptorImageInfo::default()
+                                .image_view(desired.emission)
+                                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                            let normal_info = [vk::DescriptorImageInfo::default()
+                                .image_view(desired.normal)
+                                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                            let orm_info = [vk::DescriptorImageInfo::default()
+                                .image_view(desired.orm)
+                                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                            let writes = [
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(ds)
+                                    .dst_binding(2)
+                                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                    .image_info(&albedo_info),
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(ds)
+                                    .dst_binding(3)
+                                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                    .image_info(&emission_info),
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(ds)
+                                    .dst_binding(4)
+                                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                    .image_info(&normal_info),
+                                vk::WriteDescriptorSet::default()
+                                    .dst_set(ds)
+                                    .dst_binding(5)
+                                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                    .image_info(&orm_info),
+                            ];
+                            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+                            self.material_slot_views[fi][slot] = Some(desired);
+                        }
+                        dedup_map.insert(key, slot);
+                        batch_slots.push(slot);
+                    } else {
+                        batch_slots.push(0);
                     }
-                    let desired = MaterialSlotViews {
-                        albedo: albedo_view,
-                        emission: emission_view,
-                    };
-                    if self.material_slot_views[fi][slot] != Some(desired) {
-                        let ds = self.material_sets[fi][slot];
-                        let albedo_info = [vk::DescriptorImageInfo::default()
-                            .image_view(desired.albedo)
-                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                        let emission_info = [vk::DescriptorImageInfo::default()
-                            .image_view(desired.emission)
-                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                        let writes = [
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(ds)
-                                .dst_binding(2)
-                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                                .image_info(&albedo_info),
-                            vk::WriteDescriptorSet::default()
-                                .dst_set(ds)
-                                .dst_binding(3)
-                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                                .image_info(&emission_info),
-                        ];
-                        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
-                        self.material_slot_views[fi][slot] = Some(desired);
-                    }
-                    batch_slots.push(slot);
                 } else {
                     batch_slots.push(0);
                 }
@@ -2606,27 +3131,56 @@ impl VulkanLiveRenderer {
         }
 
         if self.outline_index_count > 0 && viewport_3d.is_some() {
-            let outline_occ = OutlineUniform {
-                view_proj: scene_u.view_proj,
-                camera_pos: scene_u.camera_pos,
-                outline_color: OUTLINE_OCCLUDED_COLOR,
-            };
             let outline_vis = OutlineUniform {
                 view_proj: scene_u.view_proj,
                 camera_pos: scene_u.camera_pos,
                 outline_color: OUTLINE_VISIBLE_COLOR,
+                screen_params: [
+                    self.hdr_extent.width.max(1) as f32,
+                    self.hdr_extent.height.max(1) as f32,
+                    2.5,
+                    0.0,
+                ],
             };
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    (&outline_occ as *const OutlineUniform) as *const u8,
-                    self.outline_ubos[fi].mapped,
-                    std::mem::size_of::<OutlineUniform>(),
-                );
-                std::ptr::copy_nonoverlapping(
-                    (&outline_vis as *const OutlineUniform) as *const u8,
-                    self.outline_ubos[fi].mapped.add(OUTLINE_UBO_STRIDE),
-                    std::mem::size_of::<OutlineUniform>(),
-                );
+            write_buffer_data(
+                &self.device,
+                &self.outline_ubos[fi],
+                std::slice::from_ref(&outline_vis),
+            )?;
+        }
+
+        let mut particle_index_count = 0u32;
+        if !self.params.particles.is_empty() && viewport_3d.is_some() {
+            let cam_pos = self.params.camera_position();
+            let cam_target = self.params.camera_target();
+            let (p_verts, p_indices) =
+                build_particle_billboards(&self.params.particles, cam_pos, cam_target);
+            if !p_indices.is_empty()
+                && p_verts.len() <= PARTICLE_MAX_VERTICES
+                && p_indices.len() <= PARTICLE_MAX_INDICES
+            {
+                write_buffer_data(&self.device, &self.particle_vbs[fi], &p_verts)?;
+                write_buffer_data(&self.device, &self.particle_ibs[fi], &p_indices)?;
+                particle_index_count = p_indices.len() as u32;
+            }
+        }
+
+        let mut debug_line_vertex_count = 0u32;
+        if self.params.show_collider_wireframes
+            && !self.params.collider_wireframes.is_empty()
+            && viewport_3d.is_some()
+        {
+            let line_verts = build_collider_wireframe_lines(&self.params.collider_wireframes);
+            if !line_verts.is_empty() {
+                let clamped = line_verts.len().min(DEBUG_LINE_MAX_VERTICES) & !1;
+                if clamped > 0 {
+                    write_buffer_data(
+                        &self.device,
+                        &self.debug_line_vbs[fi],
+                        &line_verts[..clamped],
+                    )?;
+                    debug_line_vertex_count = clamped as u32;
+                }
             }
         }
 
@@ -2640,6 +3194,7 @@ impl VulkanLiveRenderer {
                     (cam_pos - Vec3::from_array(origin)).length() * 0.125
                 };
                 let gizmo_scale = raw_scale.clamp(0.30, 2.0);
+                let grot = self.params.gizmo_rotation_deg;
                 let gizmo_key = GizmoCacheKey {
                     mode: self.params.gizmo_mode,
                     active_axis: self.params.active_gizmo_axis,
@@ -2648,19 +3203,29 @@ impl VulkanLiveRenderer {
                         origin[1].to_bits(),
                         origin[2].to_bits(),
                     ],
+                    rotation_deg: [grot[0].to_bits(), grot[1].to_bits(), grot[2].to_bits()],
                     scale: gizmo_scale.to_bits(),
                 };
                 if self.cached_gizmo_key != Some(gizmo_key) {
                     let (verts, indices) = match self.params.gizmo_mode {
-                        1 => build_translate_gizmo(
+                        1 => build_translate_gizmo_oriented(
                             origin,
+                            grot,
                             gizmo_scale,
                             self.params.active_gizmo_axis,
                         ),
-                        2 => {
-                            build_rotate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis)
-                        }
-                        3 => build_scale_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
+                        2 => build_rotate_gizmo_oriented(
+                            origin,
+                            grot,
+                            gizmo_scale,
+                            self.params.active_gizmo_axis,
+                        ),
+                        3 => build_scale_gizmo_oriented(
+                            origin,
+                            grot,
+                            gizmo_scale,
+                            self.params.active_gizmo_axis,
+                        ),
                         _ => (Vec::new(), Vec::new()),
                     };
                     self.cached_gizmo_verts = verts;
@@ -2671,14 +3236,6 @@ impl VulkanLiveRenderer {
                     && self.cached_gizmo_indices.len() <= GIZMO_MAX_INDICES
                     && !self.cached_gizmo_indices.is_empty()
                 {
-                    let gizmo_u = GizmoUniform {
-                        view_proj: scene_u.view_proj,
-                    };
-                    write_buffer_data(
-                        &self.device,
-                        &self.gizmo_ubos[fi],
-                        std::slice::from_ref(&gizmo_u),
-                    )?;
                     if self.gizmo_slot_keys[fi] != Some(gizmo_key) {
                         write_buffer_data(
                             &self.device,
@@ -2695,6 +3252,17 @@ impl VulkanLiveRenderer {
                     gizmo_index_count = self.cached_gizmo_indices.len() as u32;
                 }
             }
+        }
+
+        if gizmo_index_count > 0 || particle_index_count > 0 || debug_line_vertex_count > 0 {
+            let gizmo_u = GizmoUniform {
+                view_proj: scene_u.view_proj,
+            };
+            write_buffer_data(
+                &self.device,
+                &self.gizmo_ubos[fi],
+                std::slice::from_ref(&gizmo_u),
+            )?;
         }
 
         unsafe {
@@ -2766,8 +3334,30 @@ impl VulkanLiveRenderer {
                             0,
                             vk::IndexType::UINT32,
                         );
-                        self.device
-                            .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+                        let all_cast = self
+                            .draw_batches
+                            .iter()
+                            .all(|b| b.cast_shadows && b.alpha_mode != 2);
+                        if all_cast || self.draw_batches.is_empty() {
+                            self.device
+                                .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+                        } else {
+                            for batch in &self.draw_batches {
+                                if batch.index_count > 0
+                                    && batch.cast_shadows
+                                    && batch.alpha_mode != 2
+                                {
+                                    self.device.cmd_draw_indexed(
+                                        cmd,
+                                        batch.index_count,
+                                        1,
+                                        batch.first_index,
+                                        0,
+                                        0,
+                                    );
+                                }
+                            }
+                        }
                     }
                     self.device.cmd_end_render_pass(cmd);
                     self.shadow_dirty = false;
@@ -2820,12 +3410,10 @@ impl VulkanLiveRenderer {
                 self.device.cmd_set_viewport(cmd, 0, &viewport);
                 self.device.cmd_set_scissor(cmd, 0, &scissor);
 
+                let use_hw_wireframe =
+                    self.params.shading_mode == 1 && self.pbr_wireframe_pipeline.is_some();
+                let mut blend_indices: Vec<(usize, f32)> = Vec::new();
                 if self.index_count > 0 {
-                    self.device.cmd_bind_pipeline(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pbr_pipeline,
-                    );
                     self.device.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
@@ -2847,6 +3435,15 @@ impl VulkanLiveRenderer {
                         vk::IndexType::UINT32,
                     );
                     if batch_slots.is_empty() {
+                        let pipe = if let Some(wp) =
+                            self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe)
+                        {
+                            wp
+                        } else {
+                            self.pbr_pipeline
+                        };
+                        self.device
+                            .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
                         self.device.cmd_bind_descriptor_sets(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -2858,10 +3455,45 @@ impl VulkanLiveRenderer {
                         self.device
                             .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
                     } else {
-                        let mut bound_slot: Option<usize> = None;
-                        for (batch, &slot) in self.draw_batches.iter().zip(batch_slots.iter()) {
+                        let cam_pos = self.params.camera_position();
+                        let mut opaque_order: Vec<usize> =
+                            Vec::with_capacity(self.draw_batches.len());
+                        for (idx, batch) in self.draw_batches.iter().enumerate() {
                             if batch.index_count == 0 {
                                 continue;
+                            }
+                            if batch.alpha_mode == 2 && !use_hw_wireframe {
+                                let d2 = (Vec3::from_array(batch.center) - cam_pos)
+                                    .length_squared();
+                                blend_indices.push((idx, d2));
+                            } else {
+                                opaque_order.push(idx);
+                            }
+                        }
+                        opaque_order.sort_by_key(|&idx| {
+                            (self.draw_batches[idx].double_sided, batch_slots[idx])
+                        });
+                        let mut bound_pipe: Option<vk::Pipeline> = None;
+                        let mut bound_slot: Option<usize> = None;
+                        for idx in opaque_order {
+                            let batch = self.draw_batches[idx];
+                            let slot = batch_slots[idx];
+                            let pipe = if let Some(wp) =
+                                self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe)
+                            {
+                                wp
+                            } else if batch.double_sided {
+                                self.pbr_double_sided_pipeline
+                            } else {
+                                self.pbr_pipeline
+                            };
+                            if bound_pipe != Some(pipe) {
+                                self.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipe,
+                                );
+                                bound_pipe = Some(pipe);
                             }
                             if bound_slot != Some(slot) {
                                 self.device.cmd_bind_descriptor_sets(
@@ -2901,6 +3533,61 @@ impl VulkanLiveRenderer {
                 );
                 self.device.cmd_draw(cmd, 3, 1, 0, 0);
 
+                if !blend_indices.is_empty() {
+                    blend_indices.sort_by(|a, b| {
+                        b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_blend_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pbr_pipeline_layout,
+                        0,
+                        &[self.pbr_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[self.pos_buf.buffer, self.attr_buf.buffer],
+                        &[0, 0],
+                    );
+                    self.device.cmd_bind_index_buffer(
+                        cmd,
+                        self.idx_buf.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    let mut bound_slot: Option<usize> = None;
+                    for (idx, _) in blend_indices {
+                        let batch = self.draw_batches[idx];
+                        let slot = batch_slots[idx];
+                        if bound_slot != Some(slot) {
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.pbr_pipeline_layout,
+                                1,
+                                &[self.material_sets[fi][slot]],
+                                &[],
+                            );
+                            bound_slot = Some(slot);
+                        }
+                        self.device.cmd_draw_indexed(
+                            cmd,
+                            batch.index_count,
+                            1,
+                            batch.first_index,
+                            0,
+                            0,
+                        );
+                    }
+                }
+
                 if self.params.show_grid {
                     self.device.cmd_bind_pipeline(
                         cmd,
@@ -2918,6 +3605,62 @@ impl VulkanLiveRenderer {
                     self.device.cmd_draw(cmd, 6, 1, 0, 0);
                 }
 
+                if particle_index_count > 0 {
+                    let p_pipe = if self.params.particle_additive {
+                        self.particle_additive_pipeline
+                    } else {
+                        self.particle_alpha_pipeline
+                    };
+                    self.device
+                        .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, p_pipe);
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.gizmo_pipeline_layout,
+                        0,
+                        &[self.gizmo_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[self.particle_vbs[fi].buffer],
+                        &[0],
+                    );
+                    self.device.cmd_bind_index_buffer(
+                        cmd,
+                        self.particle_ibs[fi].buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    self.device
+                        .cmd_draw_indexed(cmd, particle_index_count, 1, 0, 0, 0);
+                }
+
+                if debug_line_vertex_count > 0 {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.debug_line_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.gizmo_pipeline_layout,
+                        0,
+                        &[self.gizmo_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_bind_vertex_buffers(
+                        cmd,
+                        0,
+                        &[self.debug_line_vbs[fi].buffer],
+                        &[0],
+                    );
+                    self.device
+                        .cmd_draw(cmd, debug_line_vertex_count, 1, 0, 0);
+                }
+
                 if self.outline_index_count > 0 {
                     self.device
                         .cmd_bind_vertex_buffers(cmd, 0, &[self.outline_vb.buffer], &[0]);
@@ -2930,21 +3673,6 @@ impl VulkanLiveRenderer {
                     self.device.cmd_bind_pipeline(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
-                        self.outline_occluded_pipeline,
-                    );
-                    self.device.cmd_bind_descriptor_sets(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.outline_pipeline_layout,
-                        0,
-                        &[self.outline_sets[fi][0]],
-                        &[],
-                    );
-                    self.device
-                        .cmd_draw_indexed(cmd, self.outline_index_count, 1, 0, 0, 0);
-                    self.device.cmd_bind_pipeline(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
                         self.outline_visible_pipeline,
                     );
                     self.device.cmd_bind_descriptor_sets(
@@ -2952,7 +3680,7 @@ impl VulkanLiveRenderer {
                         vk::PipelineBindPoint::GRAPHICS,
                         self.outline_pipeline_layout,
                         0,
-                        &[self.outline_sets[fi][1]],
+                        &[self.outline_sets[fi]],
                         &[],
                     );
                     self.device
@@ -3336,9 +4064,16 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.bloom_up_pipeline, None);
             self.device.destroy_pipeline(self.bloom_down_pipeline, None);
             self.device.destroy_pipeline(self.gizmo_pipeline, None);
+            self.device.destroy_pipeline(self.debug_line_pipeline, None);
+            self.device.destroy_pipeline(self.particle_additive_pipeline, None);
+            self.device.destroy_pipeline(self.particle_alpha_pipeline, None);
             self.device.destroy_pipeline(self.outline_visible_pipeline, None);
-            self.device.destroy_pipeline(self.outline_occluded_pipeline, None);
             self.device.destroy_pipeline(self.grid_pipeline, None);
+            if let Some(wp) = self.pbr_wireframe_pipeline {
+                self.device.destroy_pipeline(wp, None);
+            }
+            self.device.destroy_pipeline(self.pbr_blend_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_pipeline, None);
             self.device.destroy_pipeline(self.sky_pipeline, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
@@ -3399,6 +4134,12 @@ impl Drop for VulkanLiveRenderer {
             for img in &self.bloom_imgs {
                 destroy_image(&self.device, img);
             }
+            if let Some(fb) = self.hdr_b_fb.take() {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            if let Some(img) = self.hdr_b_img.take() {
+                destroy_image(&self.device, &img);
+            }
             destroy_image(&self.device, &self.hdr_depth_img);
             destroy_image(&self.device, &self.hdr_color_img);
             destroy_image(&self.device, &self.shadow_img);
@@ -3411,6 +4152,15 @@ impl Drop for VulkanLiveRenderer {
                 destroy_buffer(&self.device, b);
             }
             for b in &self.bloom_ubos {
+                destroy_buffer(&self.device, b);
+            }
+            for b in &self.debug_line_vbs {
+                destroy_buffer(&self.device, b);
+            }
+            for b in &self.particle_ibs {
+                destroy_buffer(&self.device, b);
+            }
+            for b in &self.particle_vbs {
                 destroy_buffer(&self.device, b);
             }
             for b in &self.gizmo_ibs {
@@ -3470,6 +4220,10 @@ fn build_scene_mesh_batches(
             object_id: obj.id,
             first_index,
             index_count,
+            cast_shadows: obj.cast_shadows,
+            double_sided: obj.double_sided,
+            alpha_mode: obj.alpha_mode,
+            center: obj.position,
         });
     }
     (combined, batches)
@@ -3494,65 +4248,253 @@ pub fn build_selection_outline_mesh(
     if selected_objects.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let split = SplitMesh::build_from_objects_with_meshes(selected_objects, custom_meshes);
-    if split.positions.is_empty() || split.indices.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-    let quantize = |p: [f32; 3]| -> [i32; 3] {
-        [
+    let quantize = |obj_idx: u32, p: [f32; 3]| -> (u32, i32, i32, i32) {
+        (
+            obj_idx,
             (p[0] * 10_000.0).round() as i32,
             (p[1] * 10_000.0).round() as i32,
             (p[2] * 10_000.0).round() as i32,
-        ]
+        )
     };
-    let mut accum: HashMap<[i32; 3], Vec3> = HashMap::with_capacity(split.positions.len());
-    for tri in split.indices.chunks_exact(3) {
-        let i0 = tri[0] as usize;
-        let i1 = tri[1] as usize;
-        let i2 = tri[2] as usize;
-        let p0 = Vec3::from_array(split.positions[i0].pos);
-        let p1 = Vec3::from_array(split.positions[i1].pos);
-        let p2 = Vec3::from_array(split.positions[i2].pos);
-        let face_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
-        if face_n.length_squared() > 1e-10 {
-            let e01 = (p1 - p0).normalize_or_zero();
-            let e02 = (p2 - p0).normalize_or_zero();
-            let e12 = (p2 - p1).normalize_or_zero();
-            let a0 = e01.dot(e02).clamp(-1.0, 1.0).acos();
-            let a1 = (-e01).dot(e12).clamp(-1.0, 1.0).acos();
-            let a2 = (-e02).dot(-e12).clamp(-1.0, 1.0).acos();
-            for (idx, w) in [(i0, a0), (i1, a1), (i2, a2)] {
-                let key = quantize(split.positions[idx].pos);
-                *accum.entry(key).or_insert(Vec3::ZERO) += face_n * w;
+    let mut all_verts = Vec::new();
+    let mut all_indices = Vec::new();
+    for (obj_idx, obj) in selected_objects.iter().enumerate() {
+        let mut split = SplitMesh::new();
+        split.append_object_with_meshes(obj, custom_meshes);
+        if split.positions.is_empty() || split.indices.is_empty() {
+            continue;
+        }
+        let mut accum: HashMap<(u32, i32, i32, i32), Vec3> =
+            HashMap::with_capacity(split.positions.len());
+        for tri in split.indices.chunks_exact(3) {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            let p0 = Vec3::from_array(split.positions[i0].pos);
+            let p1 = Vec3::from_array(split.positions[i1].pos);
+            let p2 = Vec3::from_array(split.positions[i2].pos);
+            let face_n = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+            if face_n.length_squared() > 1e-10 {
+                let e01 = (p1 - p0).normalize_or_zero();
+                let e02 = (p2 - p0).normalize_or_zero();
+                let e12 = (p2 - p1).normalize_or_zero();
+                let a0 = e01.dot(e02).clamp(-1.0, 1.0).acos();
+                let a1 = (-e01).dot(e12).clamp(-1.0, 1.0).acos();
+                let a2 = (-e02).dot(-e12).clamp(-1.0, 1.0).acos();
+                for (idx, w) in [(i0, a0), (i1, a1), (i2, a2)] {
+                    let key = quantize(obj_idx as u32, split.positions[idx].pos);
+                    *accum.entry(key).or_insert(Vec3::ZERO) += face_n * w;
+                }
+            }
+        }
+        let base_v = all_verts.len() as u32;
+        for (pos_v, attr_v) in split.positions.iter().zip(split.attributes.iter()) {
+            let key = quantize(obj_idx as u32, pos_v.pos);
+            let sum_n = accum.get(&key).copied().unwrap_or(Vec3::ZERO);
+            let smooth = if sum_n.length_squared() > 1e-10 {
+                sum_n.normalize()
+            } else {
+                let fallback = Vec3::from_array(attr_v.normal).normalize_or_zero();
+                if fallback.length_squared() > 1e-10 {
+                    fallback
+                } else {
+                    Vec3::Y
+                }
+            };
+            all_verts.push(OutlineVertex {
+                pos: pos_v.pos,
+                smooth_normal: smooth.to_array(),
+            });
+        }
+        for &idx in &split.indices {
+            all_indices.push(base_v + idx);
+        }
+        if obj.shape == PrimitiveShape::Plane && obj.mesh_path.is_none() {
+            let (model, _, _) = object_transform_matrices(obj);
+            let corners_local = [
+                Vec3::new(-0.5, 0.0, -0.5),
+                Vec3::new(0.5, 0.0, -0.5),
+                Vec3::new(0.5, 0.0, 0.5),
+                Vec3::new(-0.5, 0.0, 0.5),
+            ];
+            let corners: [Vec3; 4] = corners_local.map(|c| model.transform_point3(c));
+            let center = (corners[0] + corners[1] + corners[2] + corners[3]) * 0.25;
+            let border_base = all_verts.len() as u32;
+            for i in 0..4 {
+                let c0 = corners[i];
+                let c1 = corners[(i + 1) % 4];
+                let out0 = (c0 - center).normalize_or_zero();
+                let out1 = (c1 - center).normalize_or_zero();
+                let v = border_base + (i as u32) * 4;
+                all_verts.push(OutlineVertex {
+                    pos: c0.to_array(),
+                    smooth_normal: [0.0, 0.0, 0.0],
+                });
+                all_verts.push(OutlineVertex {
+                    pos: c1.to_array(),
+                    smooth_normal: [0.0, 0.0, 0.0],
+                });
+                all_verts.push(OutlineVertex {
+                    pos: c1.to_array(),
+                    smooth_normal: out1.to_array(),
+                });
+                all_verts.push(OutlineVertex {
+                    pos: c0.to_array(),
+                    smooth_normal: out0.to_array(),
+                });
+                all_indices.extend_from_slice(&[v, v + 2, v + 1, v, v + 3, v + 2]);
+                all_indices.extend_from_slice(&[v, v + 1, v + 2, v, v + 2, v + 3]);
             }
         }
     }
-    let mut verts = Vec::with_capacity(split.positions.len());
-    for (pos_v, attr_v) in split.positions.iter().zip(split.attributes.iter()) {
-        let key = quantize(pos_v.pos);
-        let sum_n = accum.get(&key).copied().unwrap_or(Vec3::ZERO);
-        let smooth = if sum_n.length_squared() > 1e-10 {
-            sum_n.normalize()
-        } else {
-            let fallback = Vec3::from_array(attr_v.normal).normalize_or_zero();
-            if fallback.length_squared() > 1e-10 {
-                fallback
-            } else {
-                Vec3::Y
-            }
-        };
-        verts.push(OutlineVertex {
-            pos: pos_v.pos,
-            smooth_normal: smooth.to_array(),
-        });
+    (all_verts, all_indices)
+}
+
+fn build_particle_billboards(
+    particles: &[LiveParticle],
+    camera_pos: Vec3,
+    camera_target: Vec3,
+) -> (Vec<ParticleVertex>, Vec<u32>) {
+    let count = particles.len().min(PARTICLE_MAX_COUNT);
+    if count == 0 {
+        return (Vec::new(), Vec::new());
     }
-    (verts, split.indices)
+    let forward = (camera_target - camera_pos).normalize_or_zero();
+    let world_up = if forward.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+    let right = forward.cross(world_up).normalize_or_zero();
+    let up = right.cross(forward).normalize_or_zero();
+
+    let mut sorted: Vec<(usize, f32)> = particles
+        .iter()
+        .take(count)
+        .enumerate()
+        .map(|(i, p)| (i, (Vec3::from_array(p.position) - camera_pos).length_squared()))
+        .collect();
+    sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut verts = Vec::with_capacity(count * 4);
+    let mut indices = Vec::with_capacity(count * 6);
+    for (idx, _) in sorted {
+        let p = &particles[idx];
+        let half = (p.size.max(0.001)) * 0.5;
+        let (s, c) = p.rotation_rad.sin_cos();
+        let rx = right * c + up * s;
+        let ry = up * c - right * s;
+        let center = Vec3::from_array(p.position);
+        let [u0, v0, u1, v1] = p.uv_rect;
+        let base = verts.len() as u32;
+        verts.push(ParticleVertex {
+            pos: (center - rx * half - ry * half).to_array(),
+            uv: [u0, v1],
+            local_uv: [0.0, 1.0],
+            color: p.color,
+        });
+        verts.push(ParticleVertex {
+            pos: (center + rx * half - ry * half).to_array(),
+            uv: [u1, v1],
+            local_uv: [1.0, 1.0],
+            color: p.color,
+        });
+        verts.push(ParticleVertex {
+            pos: (center + rx * half + ry * half).to_array(),
+            uv: [u1, v0],
+            local_uv: [1.0, 0.0],
+            color: p.color,
+        });
+        verts.push(ParticleVertex {
+            pos: (center - rx * half + ry * half).to_array(),
+            uv: [u0, v0],
+            local_uv: [0.0, 0.0],
+            color: p.color,
+        });
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (verts, indices)
+}
+
+fn build_collider_wireframe_lines(colliders: &[DebugWireframeCollider]) -> Vec<GizmoVertex> {
+    let mut out = Vec::new();
+    let push_seg = |verts: &mut Vec<GizmoVertex>, a: Vec3, b: Vec3, col: [f32; 4]| {
+        verts.push(GizmoVertex {
+            position: a.to_array(),
+            color: col,
+        });
+        verts.push(GizmoVertex {
+            position: b.to_array(),
+            color: col,
+        });
+    };
+    for c in colliders {
+        let pos = Vec3::from_array(c.position);
+        let rot = euler_deg_to_quat_yxz(c.rotation_deg);
+        let scl = Vec3::new(
+            c.scale[0].abs().max(0.001),
+            c.scale[1].abs().max(0.001),
+            c.scale[2].abs().max(0.001),
+        );
+        let xform = |p: Vec3| pos + rot * (p * scl);
+        let col = c.color;
+        match c.shape {
+            1 => {
+                let segs = 20u32;
+                let r = 0.5_f32;
+                for i in 0..segs {
+                    let a0 = (i as f32 / segs as f32) * TAU;
+                    let a1 = ((i + 1) as f32 / segs as f32) * TAU;
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = a1.sin_cos();
+                    push_seg(&mut out, xform(Vec3::new(c0 * r, s0 * r, 0.0)), xform(Vec3::new(c1 * r, s1 * r, 0.0)), col);
+                    push_seg(&mut out, xform(Vec3::new(c0 * r, 0.0, s0 * r)), xform(Vec3::new(c1 * r, 0.0, s1 * r)), col);
+                    push_seg(&mut out, xform(Vec3::new(0.0, c0 * r, s0 * r)), xform(Vec3::new(0.0, c1 * r, s1 * r)), col);
+                }
+            }
+            2 | 3 => {
+                let segs = 16u32;
+                let r = 0.5_f32;
+                let hh = 0.5_f32;
+                for i in 0..segs {
+                    let a0 = (i as f32 / segs as f32) * TAU;
+                    let a1 = ((i + 1) as f32 / segs as f32) * TAU;
+                    let (s0, c0) = a0.sin_cos();
+                    let (s1, c1) = a1.sin_cos();
+                    push_seg(&mut out, xform(Vec3::new(c0 * r, hh, s0 * r)), xform(Vec3::new(c1 * r, hh, s1 * r)), col);
+                    push_seg(&mut out, xform(Vec3::new(c0 * r, -hh, s0 * r)), xform(Vec3::new(c1 * r, -hh, s1 * r)), col);
+                }
+                for i in 0..4 {
+                    let a = (i as f32) * std::f32::consts::FRAC_PI_2;
+                    let (s, cs) = a.sin_cos();
+                    push_seg(&mut out, xform(Vec3::new(cs * r, -hh, s * r)), xform(Vec3::new(cs * r, hh, s * r)), col);
+                }
+            }
+            _ => {
+                let pts = [
+                    xform(Vec3::new(-0.5, -0.5, -0.5)),
+                    xform(Vec3::new(0.5, -0.5, -0.5)),
+                    xform(Vec3::new(0.5, 0.5, -0.5)),
+                    xform(Vec3::new(-0.5, 0.5, -0.5)),
+                    xform(Vec3::new(-0.5, -0.5, 0.5)),
+                    xform(Vec3::new(0.5, -0.5, 0.5)),
+                    xform(Vec3::new(0.5, 0.5, 0.5)),
+                    xform(Vec3::new(-0.5, 0.5, 0.5)),
+                ];
+                let edges = [
+                    (0, 1), (1, 2), (2, 3), (3, 0),
+                    (4, 5), (5, 6), (6, 7), (7, 4),
+                    (0, 4), (1, 5), (2, 6), (3, 7),
+                ];
+                for (a, b) in edges {
+                    push_seg(&mut out, pts[a], pts[b], col);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn compute_hdr_extent(
     viewport_3d: Option<(vk::Viewport, vk::Rect2D)>,
     swapchain_extent: vk::Extent2D,
-    tier: DeviceTier,
+    render_scale: f32,
 ) -> vk::Extent2D {
     let max_w = swapchain_extent.width.max(1);
     let max_h = swapchain_extent.height.max(1);
@@ -3560,11 +4502,13 @@ fn compute_hdr_extent(
         Some((_, sc)) => (sc.extent.width.min(max_w), sc.extent.height.min(max_h)),
         None => (max_w, max_h),
     };
-    let _ = tier;
+    let scale = render_scale.clamp(0.5, 1.0);
+    let scaled_w = (base_w as f32 * scale).round() as u32;
+    let scaled_h = (base_h as f32 * scale).round() as u32;
     let min_w = HDR_MIN_EXTENT.min(max_w);
     let min_h = HDR_MIN_EXTENT.min(max_h);
-    let width = base_w.clamp(min_w, max_w);
-    let height = base_h.clamp(min_h, max_h);
+    let width = scaled_w.clamp(min_w, max_w);
+    let height = scaled_h.clamp(min_h, max_h);
     vk::Extent2D { width, height }
 }
 
@@ -3652,8 +4596,10 @@ fn build_uniforms(
     sky_sh: &ShL2,
     frame_counter: u64,
     camera_velocity: [f32; 4],
+    supports_wireframe: bool,
 ) -> (SceneUniform, AtmosphereUniform) {
     let camera_pos = params.camera_position();
+    let focus_center = params.camera_target();
     let (vp_w, vp_h) = match params.viewport_rect_px {
         Some([_, _, vw, vh]) if vw > 1.0 && vh > 1.0 => (vw, vh),
         _ => (extent.width.max(1) as f32, extent.height.max(1) as f32),
@@ -3666,14 +4612,18 @@ fn build_uniforms(
     let cel = params.evaluate_celestial();
     let light_dir = cel.active_light_dir;
     let shadow_dir = Vec3::new(light_dir.x, light_dir.y.max(0.26), light_dir.z).normalize();
-    let light_up = if shadow_dir.y.abs() > 0.98 {
-        Vec3::Z
+    let shadow_focus = if params.active_camera_override.is_some() {
+        camera_pos + (focus_center - camera_pos).normalize_or_zero() * 12.0
     } else {
-        Vec3::Y
+        focus_center
     };
-    let light_view = Mat4::look_at_rh(shadow_dir * 18.0, Vec3::new(0.0, 0.5, 0.0), light_up);
-    let light_proj = Mat4::orthographic_rh(-9.5, 9.5, -9.5, 9.5, 1.0, 38.0);
-    let light_view_proj = light_proj * light_view;
+    let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
+    let light_view_proj = compute_camera_following_shadow_matrix(
+        shadow_focus,
+        shadow_dir,
+        shadow_dist,
+        SHADOW_SIZE,
+    );
 
     let exposure = params.exposure.max(0.05);
     let gi_scale = params.gi_intensity.max(0.0) * exposure;
@@ -3684,12 +4634,22 @@ fn build_uniforms(
         scaled_sh.coeffs[0] += night_ambient;
     }
 
-    let mut point_lights_pos_range = [[0.0f32; 4]; 4];
-    let mut point_lights_color_int = [[0.0f32; 4]; 4];
-    let mut point_lights_dir_cos_outer = [[0.0f32, -1.0, 0.0, -2.0]; 4];
-    let mut point_lights_spot_params = [[-1.0f32, 0.0, 0.0, 0.0]; 4];
-    let light_count = params.lights.len().min(4);
-    for (idx, light) in params.lights.iter().take(4).enumerate() {
+    let mut point_lights_pos_range = [[0.0f32; 4]; MAX_LIGHTS];
+    let mut point_lights_color_int = [[0.0f32; 4]; MAX_LIGHTS];
+    let mut point_lights_dir_cos_outer = [[0.0f32, -1.0, 0.0, -2.0]; MAX_LIGHTS];
+    let mut point_lights_spot_params = [[-1.0f32, 0.0, 0.0, 0.0]; MAX_LIGHTS];
+    let mut sorted_lights: Vec<(usize, f32)> = params
+        .lights
+        .iter()
+        .enumerate()
+        .map(|(i, l)| (i, (Vec3::from_array(l.position) - focus_center).length_squared()))
+        .collect();
+    if sorted_lights.len() > MAX_LIGHTS {
+        sorted_lights.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    }
+    let light_count = sorted_lights.len().min(MAX_LIGHTS);
+    for (idx, (src_idx, _)) in sorted_lights.into_iter().take(MAX_LIGHTS).enumerate() {
+        let light = &params.lights[src_idx];
         point_lights_pos_range[idx] = [
             light.position[0],
             light.position[1],
@@ -3710,8 +4670,13 @@ fn build_uniforms(
         };
         let (cos_outer, cos_inner) = if light.spot_angle_deg > 0.0 {
             let outer_rad = light.spot_angle_deg.clamp(1.0, 89.0).to_radians();
-            let inner_rad = (outer_rad * 0.8).max(0.0);
-            (outer_rad.cos(), inner_rad.cos())
+            let outer_cos = outer_rad.cos();
+            let inner_cos = if light.inner_cone_cos > -0.5 {
+                light.inner_cone_cos.clamp(outer_cos, 1.0)
+            } else {
+                (outer_rad * 0.8).max(0.0).cos()
+            };
+            (outer_cos, inner_cos)
         } else {
             (-2.0, -1.0)
         };
@@ -3769,13 +4734,23 @@ fn build_uniforms(
         inv_view_proj: inv_view_proj_arr,
         camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
         sun_dir: [light_dir.x, light_dir.y, light_dir.z, 1.0 / SHADOW_SIZE as f32],
-        sun_color: [sun_col.x, sun_col.y, sun_col.z, 1.0],
+        sun_color: [
+            sun_col.x,
+            sun_col.y,
+            sun_col.z,
+            params.shadow_bias.clamp(0.0001, 0.02),
+        ],
         sh_irradiance: scaled_sh.to_gpu_vec4_array(),
         point_lights_pos_range,
         point_lights_color_int,
         point_lights_dir_cos_outer,
         point_lights_spot_params,
-        point_light_count: [light_count as u32, 0, 0, 0],
+        point_light_count: [
+            light_count as u32,
+            if supports_wireframe { 1 } else { 0 },
+            0,
+            0,
+        ],
         fog_color_density,
         post_params_a,
         post_params_b,
@@ -3795,6 +4770,7 @@ fn build_uniforms(
     atmo_u.post_params_e = post_params_e;
     atmo_u.camera_velocity = camera_velocity;
     atmo_u.screen_size = screen_size;
+    atmo_u.fog_color_density = fog_color_density;
     (scene_u, atmo_u)
 }
 
@@ -3822,8 +4798,12 @@ fn build_postfx_uniform(
         let near = cam.near_clip.clamp(0.01, 10.0);
         let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
         (near, far, 0.0)
+    } else if params.is_ortho {
+        (-200.0, 400.0, 1.0)
     } else {
-        (0.1, 400.0, if params.is_ortho { 1.0 } else { 0.0 })
+        let near = params.camera_near.clamp(0.01, 10.0);
+        let far = params.camera_far.max(near + 1.0).clamp(10.0, 4000.0);
+        (near, far, 0.0)
     };
     let frame_t = (frame_counter % 1024) as f32 * 0.016;
     PostFxUniform {
@@ -3891,10 +4871,12 @@ fn build_ao_uniform(
         (near, far, tan_y * aspect, tan_y, 0.0)
     } else if params.is_ortho {
         let half_h = (params.camera_dist * 0.42).clamp(0.5, 80.0);
-        (0.1, 400.0, half_h * aspect, half_h, 1.0)
+        (-200.0, 400.0, half_h * aspect, half_h, 1.0)
     } else {
-        let tan_y = (42.0_f32.to_radians() * 0.5).tan();
-        (0.1, 400.0, tan_y * aspect, tan_y, 0.0)
+        let near = params.camera_near.clamp(0.01, 10.0);
+        let far = params.camera_far.max(near + 1.0).clamp(10.0, 4000.0);
+        let tan_y = (params.camera_fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
+        (near, far, tan_y * aspect, tan_y, 0.0)
     };
     let ao_w = ao_extent.width.max(1) as f32;
     let ao_h = ao_extent.height.max(1) as f32;
@@ -3913,7 +4895,12 @@ fn should_use_object_batches(params: &LiveSceneParams) -> bool {
     params.object_materials.values().any(|mat| {
         mat.albedo_tex_path.is_some()
             || mat.emission_tex_path.is_some()
+            || mat.normal_path.is_some()
+            || mat.orm_path.is_some()
             || mat.emission_strength > 0.0
+            || mat.alpha_mode != 0
+            || mat.double_sided
+            || (mat.opacity - 1.0).abs() > 1e-4
     })
 }
 
@@ -4849,6 +5836,17 @@ fn create_sampler(device: &ash::Device, filter: vk::Filter) -> Result<vk::Sample
     unsafe { device.create_sampler(&info, None) }.map_err(RenderError::Vulkan)
 }
 
+fn create_shadow_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderError> {
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::NEAREST)
+        .min_filter(vk::Filter::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE);
+    unsafe { device.create_sampler(&info, None) }.map_err(RenderError::Vulkan)
+}
+
 fn create_shader_module(
     device: &ash::Device,
     spirv: &[u32],
@@ -5195,11 +6193,15 @@ fn create_sky_pipeline(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_pbr_pipeline(
     device: &ash::Device,
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
+    cull_mode: vk::CullModeFlags,
+    alpha_blend: bool,
+    polygon_mode: vk::PolygonMode,
 ) -> Result<vk::Pipeline, RenderError> {
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
@@ -5260,6 +6262,18 @@ fn create_pbr_pipeline(
             format: vk::Format::R32G32B32_SFLOAT,
             offset: 32,
         },
+        vk::VertexInputAttributeDescription {
+            location: 6,
+            binding: 1,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 44,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 7,
+            binding: 1,
+            format: vk::Format::R32_SFLOAT,
+            offset: 52,
+        },
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
@@ -5273,18 +6287,34 @@ fn create_pbr_pipeline(
     let dynamic_state =
         vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let raster = vk::PipelineRasterizationStateCreateInfo::default()
-        .polygon_mode(vk::PolygonMode::FILL)
-        .cull_mode(vk::CullModeFlags::BACK)
+        .polygon_mode(polygon_mode)
+        .cull_mode(cull_mode)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
-        .depth_write_enable(true)
-        .depth_compare_op(vk::CompareOp::LESS);
-    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        .depth_write_enable(!alpha_blend)
+        .depth_compare_op(if alpha_blend {
+            vk::CompareOp::LESS_OR_EQUAL
+        } else {
+            vk::CompareOp::LESS
+        });
+    let blend_att = [if alpha_blend {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    } else {
+        vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    }];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
     let info = [vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
@@ -5462,6 +6492,207 @@ fn create_outline_pipeline(
     }
 }
 
+fn create_particle_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    module: vk::ShaderModule,
+    additive: bool,
+) -> Result<vk::Pipeline, RenderError> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(module)
+            .name(c"vs_particle"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(module)
+            .name(c"fs_particle"),
+    ];
+    let bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: std::mem::size_of::<ParticleVertex>() as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let attrs = [
+        vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 12,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 2,
+            binding: 0,
+            format: vk::Format::R32G32_SFLOAT,
+            offset: 20,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 3,
+            binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 28,
+        },
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+    let blend_att = [if additive {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    } else {
+        vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(true)
+            .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+            .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .color_blend_op(vk::BlendOp::ADD)
+            .src_alpha_blend_factor(vk::BlendFactor::ONE)
+            .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+            .alpha_blend_op(vk::BlendOp::ADD)
+            .color_write_mask(vk::ColorComponentFlags::RGBA)
+    }];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(0)];
+    unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+            .map(|v| v[0])
+            .map_err(|(_, e)| RenderError::Vulkan(e))
+    }
+}
+
+fn create_debug_line_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    module: vk::ShaderModule,
+) -> Result<vk::Pipeline, RenderError> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(module)
+            .name(c"vs_debug_line"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(module)
+            .name(c"fs_debug_line"),
+    ];
+    let bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: std::mem::size_of::<GizmoVertex>() as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let attrs = [
+        vk::VertexInputAttributeDescription {
+            location: 0,
+            binding: 0,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 0,
+        },
+        vk::VertexInputAttributeDescription {
+            location: 1,
+            binding: 0,
+            format: vk::Format::R32G32B32A32_SFLOAT,
+            offset: 12,
+        },
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::LINE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(0)];
+    unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+            .map(|v| v[0])
+            .map_err(|(_, e)| RenderError::Vulkan(e))
+    }
+}
+
 fn create_gizmo_pipeline(
     device: &ash::Device,
     render_pass: vk::RenderPass,
@@ -5493,7 +6724,7 @@ fn create_gizmo_pipeline(
         vk::VertexInputAttributeDescription {
             location: 1,
             binding: 0,
-            format: vk::Format::R32G32B32_SFLOAT,
+            format: vk::Format::R32G32B32A32_SFLOAT,
             offset: 12,
         },
     ];
@@ -5519,6 +6750,13 @@ fn create_gizmo_pipeline(
         .depth_test_enable(false)
         .depth_write_enable(false);
     let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
         .color_write_mask(vk::ColorComponentFlags::RGBA)];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
     let info = [vk::GraphicsPipelineCreateInfo::default()
@@ -5663,7 +6901,7 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 784);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 1040);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
 
         let mut params = LiveSceneParams::default();
@@ -5691,6 +6929,7 @@ mod tests {
             range: 9.0,
             direction: [0.0, -1.0, 0.0],
             spot_angle_deg: 0.0,
+            inner_cone_cos: -1.0,
         });
         params.selected_node_id = Some(10);
         assert_eq!(params.selected_origin(), Some([1.5, 2.5, -1.0]));
@@ -5706,7 +6945,7 @@ mod tests {
             height: 720,
         };
         let (scene_u, atmo_u) =
-            build_uniforms(&params, extent, &ShL2::default(), 0, [0.02, -0.01, 0.022, 0.0]);
+            build_uniforms(&params, extent, &ShL2::default(), 0, [0.02, -0.01, 0.022, 0.0], false);
         assert_eq!(scene_u.point_light_count[0], 1);
         assert_eq!(scene_u.point_lights_pos_range[0], [1.5, 2.5, -1.0, 9.0]);
         assert!(scene_u.point_lights_color_int[0][3] > 0.0);
@@ -5777,9 +7016,9 @@ mod tests {
         assert!(super::resolve_viewport_3d(Some([0.0, 0.0, 800.0, 1.0]), extent).is_none());
 
         let mut params = LiveSceneParams::default();
-        let (full_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4]);
+        let (full_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
         params.viewport_rect_px = Some([200.0, 48.0, 600.0, 800.0]);
-        let (sub_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4]);
+        let (sub_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
         assert_ne!(full_u.view_proj, sub_u.view_proj);
         assert_eq!(sub_u.screen_size[0], 600.0);
         assert_eq!(sub_u.screen_size[1], 800.0);
@@ -5812,8 +7051,23 @@ mod tests {
         assert_eq!(full_pfx.viewport_uv_min_max, [0.0, 0.0, 1.0, 1.0]);
         assert!((full_pfx.texel_size[0] - 1.0 / 1920.0).abs() < 1e-7);
         assert!((full_pfx.texel_size[1] - 1.0 / 1080.0).abs() < 1e-7);
-        assert_eq!(full_pfx.near_plane, 0.1);
+        assert_eq!(full_pfx.near_plane, -200.0);
         assert_eq!(full_pfx.far_plane, 400.0);
+
+        params.is_ortho = false;
+        params.camera_near = 0.5;
+        params.camera_far = 1200.0;
+        let persp_pfx = super::build_postfx_uniform(
+            &params,
+            extent,
+            full_vp,
+            vk::Format::R8G8B8A8_UNORM,
+            6,
+            [0.0, 0.0, 0.0, 0.0],
+        );
+        assert_eq!(persp_pfx.near_plane, 0.5);
+        assert_eq!(persp_pfx.far_plane, 1200.0);
+        assert_eq!(persp_pfx.camera_velocity[3], 0.0);
         assert_eq!(full_pfx.post_params_d[2], 0.0);
         assert_eq!(full_pfx.camera_velocity[3], 1.0);
 
@@ -5846,7 +7100,7 @@ mod tests {
 
     #[test]
     fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 784);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 1040);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
 
         let mut params = LiveSceneParams::default();
@@ -5859,7 +7113,7 @@ mod tests {
             width: 1280,
             height: 720,
         };
-        let (default_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4]);
+        let (default_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
         assert_eq!(default_u.fog_color_density[3], 0.0);
         assert_eq!(default_u.fog_color_density[0], 0.68);
         assert_eq!(default_u.fog_color_density[1], 0.76);
@@ -5878,9 +7132,10 @@ mod tests {
             range: 15.0,
             direction: [0.0, -3.0, 4.0],
             spot_angle_deg: 30.0,
+            inner_cone_cos: -1.0,
         });
 
-        let (custom_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4]);
+        let (custom_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
         assert!(custom_u.sun_color[2] > custom_u.sun_color[0]);
         assert_eq!(custom_u.fog_color_density, [0.4, 0.5, 0.6, 0.04]);
 
@@ -5925,25 +7180,25 @@ mod tests {
             height: 1080,
         };
         let sub_vp = super::resolve_viewport_3d(Some([200.0, 48.0, 1600.0, 900.0]), swapchain);
-        let low = super::compute_hdr_extent(sub_vp, swapchain, crate::quirks::DeviceTier::Low);
-        assert_eq!(low.width, 1600);
-        assert_eq!(low.height, 900);
+        let full = super::compute_hdr_extent(sub_vp, swapchain, 1.0);
+        assert_eq!(full.width, 1600);
+        assert_eq!(full.height, 900);
 
-        let mid = super::compute_hdr_extent(sub_vp, swapchain, crate::quirks::DeviceTier::Mid);
-        assert_eq!(mid.width, 1600);
-        assert_eq!(mid.height, 900);
+        let scaled = super::compute_hdr_extent(sub_vp, swapchain, 0.75);
+        assert_eq!(scaled.width, 1200);
+        assert_eq!(scaled.height, 675);
 
         let tiny_vp = super::resolve_viewport_3d(Some([0.0, 0.0, 40.0, 32.0]), swapchain);
-        let clamped = super::compute_hdr_extent(tiny_vp, swapchain, crate::quirks::DeviceTier::Low);
+        let clamped = super::compute_hdr_extent(tiny_vp, swapchain, 1.0);
         assert_eq!(clamped.width, 64);
         assert_eq!(clamped.height, 64);
 
         let ao_u = super::build_ao_uniform(
             &LiveSceneParams::default(),
-            low,
+            full,
             vk::Extent2D {
-                width: low.width / 2,
-                height: low.height / 2,
+                width: full.width / 2,
+                height: full.height / 2,
             },
             sub_vp,
         );
@@ -6013,7 +7268,7 @@ mod tests {
 
     #[test]
     fn material_uniform_alignment_and_scene_draw_batches_match_objects() {
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 48);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 64);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
 
         let def_mat = super::SceneObjectMaterial::default();
@@ -6027,6 +7282,7 @@ mod tests {
             emission_strength: 3.5,
             albedo_tex_path: Some("albedo.png".to_string()),
             emission_tex_path: Some("emit.png".to_string()),
+            ..super::SceneObjectMaterial::default()
         };
         let u = super::PbrMaterialUniform::from_material(&mat, true, true);
         assert_eq!(u.emission_color_strength, [1.0, 0.5, 0.25, 3.5]);
@@ -6107,7 +7363,7 @@ mod tests {
     fn benchmark_spirv_instructions_and_mesh_outline_builders() {
         let pbr = crate::compile_wgsl(crate::PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr").unwrap();
         let outline = crate::compile_wgsl(crate::OUTLINE_WGSL, "vs_outline", "fs_outline").unwrap();
-        assert_eq!(std::mem::size_of::<super::OutlineUniform>(), 96);
+        assert_eq!(std::mem::size_of::<super::OutlineUniform>(), 112);
         assert_eq!(std::mem::size_of::<super::OutlineVertex>(), 24);
 
         let mut objects = Vec::with_capacity(64);
@@ -6151,5 +7407,171 @@ mod tests {
         );
         assert!(!pbr.spirv.is_empty());
         assert!(!outline.spirv.is_empty());
+    }
+
+    #[test]
+    fn outline_per_object_hashing_preserves_normals_on_touching_cubes_and_plane_border() {
+        let custom = std::collections::HashMap::new();
+        let cube_a = crate::mesh::LiveSceneObject {
+            id: 1,
+            shape: crate::mesh::PrimitiveShape::Cube,
+            position: [0.0, 0.5, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            ..crate::mesh::LiveSceneObject::default()
+        };
+        let cube_b = crate::mesh::LiveSceneObject {
+            id: 2,
+            shape: crate::mesh::PrimitiveShape::Cube,
+            position: [1.0, 0.5, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            ..crate::mesh::LiveSceneObject::default()
+        };
+        let (single_v, _) = super::build_selection_outline_mesh(&[cube_a.clone()], &custom);
+        let (pair_v, _) = super::build_selection_outline_mesh(&[cube_a, cube_b], &custom);
+        assert_eq!(pair_v.len(), single_v.len() * 2);
+        for (a, b) in single_v.iter().zip(pair_v.iter().take(single_v.len())) {
+            for c in 0..3 {
+                assert!((a.smooth_normal[c] - b.smooth_normal[c]).abs() < 1e-4);
+            }
+        }
+        let plane = crate::mesh::LiveSceneObject {
+            id: 3,
+            shape: crate::mesh::PrimitiveShape::Plane,
+            position: [0.0, 0.0, 0.0],
+            scale: [4.0, 1.0, 4.0],
+            ..crate::mesh::LiveSceneObject::default()
+        };
+        let (plane_v, plane_i) = super::build_selection_outline_mesh(&[plane], &custom);
+        assert!(plane_v.len() >= 20);
+        assert!(plane_i.len() >= 54);
+    }
+
+    #[test]
+    fn particle_billboards_sort_back_to_front_and_collider_wireframes_generate_segments() {
+        let particles = vec![
+            super::LiveParticle {
+                position: [0.0, 0.0, 1.0],
+                size: 0.5,
+                color: [1.0, 0.0, 0.0, 1.0],
+                rotation_rad: 0.0,
+                uv_rect: [0.0, 0.0, 0.5, 0.5],
+            },
+            super::LiveParticle {
+                position: [0.0, 0.0, -5.0],
+                size: 1.0,
+                color: [0.0, 1.0, 0.0, 0.8],
+                rotation_rad: 0.5,
+                uv_rect: [0.5, 0.5, 1.0, 1.0],
+            },
+        ];
+        let (verts, idx) = super::build_particle_billboards(
+            &particles,
+            super::Vec3::new(0.0, 0.0, 5.0),
+            super::Vec3::ZERO,
+        );
+        assert_eq!(verts.len(), 8);
+        assert_eq!(idx.len(), 12);
+        assert_eq!(verts[0].color, [0.0, 1.0, 0.0, 0.8]);
+        assert_eq!(verts[4].color, [1.0, 0.0, 0.0, 1.0]);
+
+        let colliders = vec![
+            super::DebugWireframeCollider {
+                shape: 0,
+                ..super::DebugWireframeCollider::default()
+            },
+            super::DebugWireframeCollider {
+                shape: 1,
+                ..super::DebugWireframeCollider::default()
+            },
+            super::DebugWireframeCollider {
+                shape: 2,
+                ..super::DebugWireframeCollider::default()
+            },
+        ];
+        let lines = super::build_collider_wireframe_lines(&colliders);
+        assert_eq!(lines.len() % 2, 0);
+        assert!(lines.len() >= (12 + 60 + 36) * 2);
+    }
+
+    #[test]
+    fn build_uniforms_sorts_top_8_lights_sets_shadow_bias_wireframe_and_fog() {
+        let mut params = LiveSceneParams::default();
+        assert!((params.render_scale - 1.0).abs() < 1e-6);
+        params.shadow_bias = 0.0025;
+        params.fog_enabled = true;
+        params.fog_density = 0.05;
+        params.fog_color = [0.4, 0.5, 0.6];
+        for i in 0..10 {
+            let d = (10 - i) as f32 * 3.0;
+            params.lights.push(super::LiveLight {
+                id: i as u64 + 1,
+                position: [d, 1.0, 0.0],
+                color: [1.0, 1.0, 1.0],
+                intensity: 2.0,
+                range: 15.0,
+                direction: [0.0, -1.0, 0.0],
+                spot_angle_deg: 45.0,
+                inner_cone_cos: 0.9,
+            });
+        }
+        let extent = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let (scene_u, atmo_u) =
+            build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], true);
+        assert_eq!(scene_u.point_light_count[0], 8);
+        assert_eq!(scene_u.point_light_count[1], 1);
+        assert!((scene_u.sun_color[3] - 0.0025).abs() < 1e-6);
+        assert!((scene_u.point_lights_pos_range[0][0] - 3.0).abs() < 1e-4);
+        assert!((scene_u.point_lights_spot_params[0][0] - 0.9).abs() < 1e-4);
+        assert!((atmo_u.fog_color_density[3] - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn custom_postfx_wgsl_validation_is_non_fatal_on_invalid_source() {
+        let ok_spec = super::CustomPostFxPassSpec {
+            name: "ok".to_string(),
+            wgsl: "@vertex fn vs_custom_postfx(@builtin(vertex_index) v: u32) -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); } @fragment fn fs_custom_postfx() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }".to_string(),
+            enabled: true,
+            params: [0.0; 16],
+        };
+        assert!(super::validate_custom_postfx_wgsl(&ok_spec).is_ok());
+        let bad_spec = super::CustomPostFxPassSpec {
+            name: "bad".to_string(),
+            wgsl: "this is not valid wgsl {{{".to_string(),
+            enabled: true,
+            params: [0.0; 16],
+        };
+        let bad = super::validate_custom_postfx_wgsl(&bad_spec);
+        assert!(bad.is_err());
+    }
+
+    #[test]
+    fn shadow_distance_and_focus_distance_goal_zoom_clearing_behave_as_expected() {
+        let mut params = LiveSceneParams::default();
+        assert!((params.shadow_distance - 36.0).abs() < 1e-6);
+
+        let extent = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let (u_default, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
+        params.shadow_distance = 96.0;
+        let (u_wide, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
+        assert_ne!(u_default.light_view_proj, u_wide.light_view_proj);
+
+        params.teleport_focus_to([4.0, 1.0, -2.0], Some(6.0));
+        assert_eq!(params.focus_distance_goal, Some(6.0));
+
+        params.orbit(0.3, 0.1, 0.0);
+        assert_eq!(params.focus_distance_goal, Some(6.0));
+
+        params.pan_camera(1.0, 0.5);
+        assert_eq!(params.focus_target_goal, None);
+        assert_eq!(params.focus_distance_goal, Some(6.0));
+
+        params.orbit(0.0, 0.0, -1.5);
+        assert_eq!(params.focus_distance_goal, None);
     }
 }

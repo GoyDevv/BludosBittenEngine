@@ -1,7 +1,14 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+
+use flate2::read::DeflateDecoder;
+
+const ZIP_MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const ZIP_EOCD_SIG: u32 = 0x0605_4B50;
+const ZIP_CD_SIG: u32 = 0x0201_4B50;
+const ZIP_LFH_SIG: u32 = 0x0403_4B50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssetFileKind {
@@ -13,6 +20,7 @@ pub enum AssetFileKind {
     Audio,
     Material,
     Config,
+    Archive,
     Unknown,
 }
 
@@ -37,12 +45,13 @@ impl AssetFileKind {
     pub fn from_extension(ext: &str) -> Self {
         match ext.trim_start_matches('.').to_ascii_lowercase().as_str() {
             "png" | "jpg" | "jpeg" | "webp" | "bmp" | "tga" => Self::Texture,
-            "glb" | "gltf" | "obj" | "fbx" => Self::Mesh,
+            "obj" | "glb" | "gltf" | "fbx" | "stl" | "ply" | "dae" | "off" | "blend" => Self::Mesh,
             "bb" => Self::Script,
             "json" | "bbscene" => Self::Scene,
             "wav" | "ogg" | "mp3" => Self::Audio,
             "mat" | "bbmat" => Self::Material,
             "toml" | "txt" | "md" => Self::Config,
+            "bbpak" | "zip" => Self::Archive,
             _ => Self::Unknown,
         }
     }
@@ -219,6 +228,18 @@ impl ProjectFileManager {
     }
 
     pub fn list_all_textures(&self) -> Vec<String> {
+        self.list_all_by_kind(AssetFileKind::Texture)
+    }
+
+    pub fn list_all_meshes(&self) -> Vec<String> {
+        self.list_all_by_kind(AssetFileKind::Mesh)
+    }
+
+    pub fn list_all_audio(&self) -> Vec<String> {
+        self.list_all_by_kind(AssetFileKind::Audio)
+    }
+
+    fn list_all_by_kind(&self, target_kind: AssetFileKind) -> Vec<String> {
         let canonical_root = match fs::canonicalize(&self.root) {
             Ok(p) => p,
             Err(_) => return Vec::new(),
@@ -226,10 +247,11 @@ impl ProjectFileManager {
         let mut results = Vec::new();
         let mut visited_dirs = HashSet::new();
         visited_dirs.insert(canonical_root.clone());
-        collect_textures_recursive(
+        collect_kind_recursive(
             &canonical_root,
             &canonical_root,
             "",
+            target_kind,
             &mut visited_dirs,
             &mut results,
         );
@@ -460,6 +482,187 @@ impl ProjectFileManager {
             .map_err(|e| format!("failed to write imported file '{dst_rel}': {e}"))?;
         Ok(dst_rel)
     }
+
+    pub fn unpack_bbpak(
+        &self,
+        bytes: &[u8],
+        target_rel_dir: &str,
+    ) -> Result<Vec<String>, String> {
+        let archive = crate::BbpakArchive::from_bytes(bytes)
+            .map_err(|e| format!("failed to parse bbpak archive: {e}"))?;
+        let base_rel = normalize_rel(target_rel_dir)?;
+        let base_dir = self.resolve_safe(&base_rel)?;
+        fs::create_dir_all(&base_dir)
+            .map_err(|e| format!("failed to create target directory '{base_rel}': {e}"))?;
+
+        let mut extracted = Vec::with_capacity(archive.len());
+        for entry in archive.entries() {
+            let clean_name = normalize_rel(entry.name)?;
+            if clean_name.is_empty() {
+                continue;
+            }
+            let out_rel = join_rel(&base_rel, &clean_name);
+            let out_path = self.resolve_safe(&out_rel)?;
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create directory for '{out_rel}': {e}"))?;
+            }
+            fs::write(&out_path, entry.data)
+                .map_err(|e| format!("failed to extract '{out_rel}': {e}"))?;
+            extracted.push(out_rel);
+        }
+        Ok(extracted)
+    }
+
+    pub fn unpack_zip(
+        &self,
+        bytes: &[u8],
+        target_rel_dir: &str,
+    ) -> Result<Vec<String>, String> {
+        let base_rel = normalize_rel(target_rel_dir)?;
+        let base_dir = self.resolve_safe(&base_rel)?;
+        fs::create_dir_all(&base_dir)
+            .map_err(|e| format!("failed to create target directory '{base_rel}': {e}"))?;
+
+        let entries = parse_zip_central_directory(bytes)?;
+        let mut extracted = Vec::with_capacity(entries.len());
+        let mut total_uncompressed: usize = 0;
+
+        for entry in entries {
+            if entry.name.ends_with('/') || entry.name.ends_with('\\') {
+                continue;
+            }
+            let clean_name = normalize_rel(&entry.name)?;
+            if clean_name.is_empty() {
+                continue;
+            }
+            let out_rel = join_rel(&base_rel, &clean_name);
+            let out_path = self.resolve_safe(&out_rel)?;
+
+            let remaining = ZIP_MAX_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
+            if entry.uncompressed_size > remaining {
+                return Err(format!(
+                    "ZIP archive exceeds maximum decompressed limit of {ZIP_MAX_UNCOMPRESSED_BYTES} bytes"
+                ));
+            }
+
+            let data_slice = extract_zip_entry_compressed_slice(bytes, &entry)?;
+            let payload: Vec<u8> = match entry.compression_method {
+                0 => {
+                    if data_slice.len() > remaining {
+                        return Err(format!(
+                            "ZIP archive exceeds maximum decompressed limit of {ZIP_MAX_UNCOMPRESSED_BYTES} bytes"
+                        ));
+                    }
+                    total_uncompressed = total_uncompressed.saturating_add(data_slice.len());
+                    data_slice.to_vec()
+                }
+                8 => {
+                    let decoder = DeflateDecoder::new(data_slice);
+                    let limit = (remaining as u64).saturating_add(1);
+                    let mut out = Vec::with_capacity(entry.uncompressed_size.min(remaining));
+                    decoder
+                        .take(limit)
+                        .read_to_end(&mut out)
+                        .map_err(|e| format!("failed to deflate ZIP entry '{}': {e}", entry.name))?;
+                    if out.len() > remaining {
+                        return Err(format!(
+                            "ZIP archive exceeds maximum decompressed limit of {ZIP_MAX_UNCOMPRESSED_BYTES} bytes"
+                        ));
+                    }
+                    total_uncompressed = total_uncompressed.saturating_add(out.len());
+                    out
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported ZIP compression method {other} for '{}'",
+                        entry.name
+                    ));
+                }
+            };
+
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create directory for '{out_rel}': {e}"))?;
+            }
+            fs::write(&out_path, &payload)
+                .map_err(|e| format!("failed to write ZIP entry '{out_rel}': {e}"))?;
+            extracted.push(out_rel);
+        }
+
+        Ok(extracted)
+    }
+
+    pub fn inspect_metadata(&self, rel_path: &str) -> Result<String, String> {
+        let normalized = normalize_rel(rel_path)?;
+        let path = self.resolve_safe(&normalized)?;
+        let meta = fs::metadata(&path)
+            .map_err(|e| format!("failed to inspect '{}': {e}", normalized))?;
+        let is_dir = meta.is_dir();
+        let kind = AssetFileKind::from_path(&path, is_dir);
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        let size_label = format_byte_size(size_bytes);
+        let kind_label = match kind {
+            AssetFileKind::Folder => "Folder",
+            AssetFileKind::Texture => "Texture",
+            AssetFileKind::Mesh => "Mesh",
+            AssetFileKind::Script => "Script",
+            AssetFileKind::Scene => "Scene",
+            AssetFileKind::Audio => "Audio",
+            AssetFileKind::Material => "Material",
+            AssetFileKind::Config => "Config",
+            AssetFileKind::Archive => "Archive",
+            AssetFileKind::Unknown => "File",
+        };
+
+        let mut parts = vec![format!("Kind: {kind_label}"), format!("Size: {size_label}")];
+
+        match kind {
+            AssetFileKind::Mesh => {
+                if let Ok(mesh) = crate::mesh_import::load_model_file(&path) {
+                    let verts = mesh.positions.len();
+                    let tris = mesh.indices.len() / 3;
+                    let bmin = mesh.bounds_min;
+                    let bmax = mesh.bounds_max;
+                    let tex_count = mesh.embedded_textures.len();
+                    parts.push(format!("Vertices: {verts}, Triangles: {tris}"));
+                    parts.push(format!(
+                        "Bounds: [{:.2}, {:.2}, {:.2}] .. [{:.2}, {:.2}, {:.2}]",
+                        bmin[0], bmin[1], bmin[2], bmax[0], bmax[1], bmax[2]
+                    ));
+                    parts.push(format!("Embedded Textures: {tex_count}"));
+                }
+            }
+            AssetFileKind::Texture => {
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Some((w, h)) = probe_image_dimensions(&bytes) {
+                        parts.push(format!("Dimensions: {w}x{h}"));
+                    }
+                }
+            }
+            AssetFileKind::Archive => {
+                if let Ok(bytes) = fs::read(&path) {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if ext == "bbpak" {
+                        if let Ok(arc) = crate::BbpakArchive::from_bytes(&bytes) {
+                            parts.push(format!("Entries: {}", arc.len()));
+                        }
+                    } else if ext == "zip" {
+                        if let Ok(entries) = parse_zip_central_directory(&bytes) {
+                            parts.push(format!("Entries: {}", entries.len()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(parts.join(" | "))
+    }
 }
 
 fn parse_safe_segments(rel: &str) -> Result<Vec<String>, String> {
@@ -619,10 +822,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_textures_recursive(
+fn collect_kind_recursive(
     canonical_root: &Path,
     current_dir: &Path,
     current_rel: &str,
+    target_kind: AssetFileKind,
     visited_dirs: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) {
@@ -659,19 +863,237 @@ fn collect_textures_recursive(
         if meta.is_dir() {
             if let Ok(canon_dir) = fs::canonicalize(&effective) {
                 if visited_dirs.insert(canon_dir) {
-                    collect_textures_recursive(
+                    collect_kind_recursive(
                         canonical_root,
                         &effective,
                         &rel,
+                        target_kind,
                         visited_dirs,
                         out,
                     );
                 }
             }
-        } else if AssetFileKind::from_path(&effective, false) == AssetFileKind::Texture {
+        } else if AssetFileKind::from_path(&effective, false) == target_kind {
             out.push(rel);
         }
     }
+}
+
+struct ZipEntryHeader {
+    name: String,
+    compression_method: u16,
+    compressed_size: usize,
+    uncompressed_size: usize,
+    local_header_offset: usize,
+}
+
+fn read_u16_le_zip(bytes: &[u8], off: usize) -> Result<u16, String> {
+    let slice = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| "unexpected EOF in ZIP header".to_string())?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le_zip(bytes: &[u8], off: usize) -> Result<u32, String> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| "unexpected EOF in ZIP header".to_string())?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn parse_zip_central_directory(bytes: &[u8]) -> Result<Vec<ZipEntryHeader>, String> {
+    if bytes.len() < 22 {
+        return Err("ZIP archive too short".to_string());
+    }
+    let min_eocd_pos = bytes.len().saturating_sub(22 + 65535);
+    let mut eocd_pos: Option<usize> = None;
+    let mut pos = bytes.len() - 22;
+    loop {
+        if read_u32_le_zip(bytes, pos)? == ZIP_EOCD_SIG {
+            let comment_len = usize::from(read_u16_le_zip(bytes, pos + 20)?);
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+        if pos == min_eocd_pos {
+            break;
+        }
+        pos -= 1;
+    }
+
+    let eocd = eocd_pos.ok_or_else(|| "ZIP end-of-central-directory signature not found".to_string())?;
+    let entry_count = usize::from(read_u16_le_zip(bytes, eocd + 10)?);
+    let cd_size = read_u32_le_zip(bytes, eocd + 12)? as usize;
+    let cd_offset = read_u32_le_zip(bytes, eocd + 16)? as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| "ZIP central directory overflow".to_string())?;
+    if cd_end > bytes.len() {
+        return Err("ZIP central directory out of bounds".to_string());
+    }
+
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut cursor = cd_offset;
+    for _ in 0..entry_count {
+        if cursor + 46 > cd_end {
+            return Err("ZIP central directory entry truncated".to_string());
+        }
+        if read_u32_le_zip(bytes, cursor)? != ZIP_CD_SIG {
+            return Err("invalid ZIP central directory signature".to_string());
+        }
+        let compression_method = read_u16_le_zip(bytes, cursor + 10)?;
+        let compressed_size = read_u32_le_zip(bytes, cursor + 20)? as usize;
+        let uncompressed_size = read_u32_le_zip(bytes, cursor + 24)? as usize;
+        let name_len = usize::from(read_u16_le_zip(bytes, cursor + 28)?);
+        let extra_len = usize::from(read_u16_le_zip(bytes, cursor + 30)?);
+        let comment_len = usize::from(read_u16_le_zip(bytes, cursor + 32)?);
+        let local_header_offset = read_u32_le_zip(bytes, cursor + 42)? as usize;
+
+        let name_start = cursor + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "ZIP filename length overflow".to_string())?;
+        if name_end > cd_end {
+            return Err("ZIP central directory filename out of bounds".to_string());
+        }
+        let name = std::str::from_utf8(&bytes[name_start..name_end])
+            .map_err(|_| "ZIP entry name is not valid UTF-8".to_string())?
+            .to_string();
+
+        let next_cursor = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "ZIP central directory cursor overflow".to_string())?;
+        if next_cursor > cd_end {
+            return Err("ZIP central directory extra/comment out of bounds".to_string());
+        }
+        cursor = next_cursor;
+
+        entries.push(ZipEntryHeader {
+            name,
+            compression_method,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+        });
+    }
+
+    Ok(entries)
+}
+
+fn extract_zip_entry_compressed_slice<'a>(
+    bytes: &'a [u8],
+    entry: &ZipEntryHeader,
+) -> Result<&'a [u8], String> {
+    let off = entry.local_header_offset;
+    if off + 30 > bytes.len() {
+        return Err(format!("ZIP local header out of bounds for '{}'", entry.name));
+    }
+    if read_u32_le_zip(bytes, off)? != ZIP_LFH_SIG {
+        return Err(format!("invalid ZIP local header signature for '{}'", entry.name));
+    }
+    let name_len = usize::from(read_u16_le_zip(bytes, off + 26)?);
+    let extra_len = usize::from(read_u16_le_zip(bytes, off + 28)?);
+    let data_start = off
+        .checked_add(30)
+        .and_then(|v| v.checked_add(name_len))
+        .and_then(|v| v.checked_add(extra_len))
+        .ok_or_else(|| "ZIP local header data offset overflow".to_string())?;
+    let data_end = data_start
+        .checked_add(entry.compressed_size)
+        .ok_or_else(|| "ZIP compressed slice overflow".to_string())?;
+    if data_end > bytes.len() {
+        return Err(format!("ZIP entry payload out of bounds for '{}'", entry.name));
+    }
+    Ok(&bytes[data_start..data_end])
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} MB", (bytes as f64) / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", (bytes as f64) / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn probe_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() >= 24 && bytes[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return Some((w, h));
+    }
+    if bytes.len() >= 26 && &bytes[0..2] == b"BM" {
+        let w = i32::from_le_bytes([bytes[18], bytes[19], bytes[20], bytes[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]).unsigned_abs();
+        return Some((w, h));
+    }
+    if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+        return Some((w, h));
+    }
+    if bytes.len() >= 30 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        if &bytes[12..16] == b"VP8X" {
+            let w = 1 + (u32::from(bytes[24]) | (u32::from(bytes[25]) << 8) | (u32::from(bytes[26]) << 16));
+            let h = 1 + (u32::from(bytes[27]) | (u32::from(bytes[28]) << 8) | (u32::from(bytes[29]) << 16));
+            return Some((w, h));
+        }
+        if &bytes[12..16] == b"VP8 " {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            return Some((w, h));
+        }
+        if &bytes[12..16] == b"VP8L" && bytes.len() >= 25 {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return Some((w, h));
+        }
+    }
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 9 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            if matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) && seg_len >= 7 {
+                let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+                let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+                return Some((w, h));
+            }
+            i += seg_len;
+        }
+    }
+    if bytes.len() >= 18 && bytes[2] <= 11 && bytes[16] % 8 == 0 && bytes[16] >= 8 {
+        let w = u32::from(u16::from_le_bytes([bytes[12], bytes[13]]));
+        let h = u32::from(u16::from_le_bytes([bytes[14], bytes[15]]));
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -712,8 +1134,11 @@ mod tests {
         for ext in ["png", "jpg", "jpeg", "webp", "bmp", "tga", "PNG"] {
             assert_eq!(AssetFileKind::from_extension(ext), AssetFileKind::Texture);
         }
-        for ext in ["glb", "gltf", "obj", "fbx"] {
+        for ext in ["obj", "glb", "gltf", "fbx", "stl", "ply", "dae", "off", "blend", "GLB"] {
             assert_eq!(AssetFileKind::from_extension(ext), AssetFileKind::Mesh);
+        }
+        for ext in ["bbpak", "zip", "ZIP"] {
+            assert_eq!(AssetFileKind::from_extension(ext), AssetFileKind::Archive);
         }
         assert_eq!(AssetFileKind::from_extension("bb"), AssetFileKind::Script);
         for ext in ["json", "bbscene"] {
@@ -946,4 +1371,190 @@ mod tests {
             ]
         );
     }
+    #[test]
+    fn list_all_meshes_and_audio_finds_nested_files_sorted() {
+        let tmp = TempProject::new("meshes_audio");
+        fs::create_dir_all(tmp.path.join("models/props")).unwrap();
+        fs::create_dir_all(tmp.path.join("sfx")).unwrap();
+
+        fs::write(tmp.path.join("models/hero.glb"), b"glb").unwrap();
+        fs::write(tmp.path.join("models/props/crate.stl"), b"stl").unwrap();
+        fs::write(tmp.path.join("models/props/statue.blend"), b"blend").unwrap();
+        fs::write(tmp.path.join("sfx/jump.wav"), b"wav").unwrap();
+        fs::write(tmp.path.join("bgm.ogg"), b"ogg").unwrap();
+
+        let mgr = ProjectFileManager::new(&tmp.path).unwrap();
+        assert_eq!(
+            mgr.list_all_meshes(),
+            vec![
+                "models/hero.glb".to_string(),
+                "models/props/crate.stl".to_string(),
+                "models/props/statue.blend".to_string(),
+            ]
+        );
+        assert_eq!(
+            mgr.list_all_audio(),
+            vec!["bgm.ogg".to_string(), "sfx/jump.wav".to_string()]
+        );
+    }
+
+    #[test]
+    fn unpack_bbpak_extracts_safely_and_rejects_traversal() {
+        let tmp = TempProject::new("bbpak");
+        let mgr = ProjectFileManager::new(&tmp.path).unwrap();
+
+        let mut writer = crate::BbpakWriter::new();
+        writer
+            .add_asset("meshes/cube.obj", crate::AssetKind::Mesh, b"v 0 0 0".to_vec())
+            .unwrap();
+        writer
+            .add_asset("textures/albedo.png", crate::AssetKind::Texture, b"png".to_vec())
+            .unwrap();
+        let pak = writer.finish();
+
+        let extracted = mgr.unpack_bbpak(&pak, "imported").unwrap();
+        assert_eq!(
+            extracted,
+            vec![
+                "imported/meshes/cube.obj".to_string(),
+                "imported/textures/albedo.png".to_string(),
+            ]
+        );
+        assert_eq!(
+            fs::read(tmp.path.join("imported/meshes/cube.obj")).unwrap(),
+            b"v 0 0 0"
+        );
+
+        let mut evil = crate::BbpakWriter::new();
+        evil.add_asset("../escape.txt", crate::AssetKind::Script, b"bad".to_vec())
+            .unwrap();
+        let evil_pak = evil.finish();
+        assert!(mgr.unpack_bbpak(&evil_pak, "imported").is_err());
+    }
+
+    #[test]
+    fn unpack_zip_supports_store_deflate_and_rejects_traversal() {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let tmp = TempProject::new("zip");
+        let mgr = ProjectFileManager::new(&tmp.path).unwrap();
+
+        let raw_payload = b"hello stored zip entry".to_vec();
+        let deflate_src = b"repeated repeated repeated repeated deflate payload!".to_vec();
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&deflate_src).unwrap();
+        let deflated_payload = enc.finish().unwrap();
+
+        let zip_bytes = build_test_zip(&[
+            ("sub/stored.txt", 0u16, &raw_payload, raw_payload.len()),
+            ("sub/deflated.txt", 8u16, &deflated_payload, deflate_src.len()),
+        ]);
+
+        let extracted = mgr.unpack_zip(&zip_bytes, "packs").unwrap();
+        assert_eq!(
+            extracted,
+            vec![
+                "packs/sub/stored.txt".to_string(),
+                "packs/sub/deflated.txt".to_string(),
+            ]
+        );
+        assert_eq!(
+            fs::read(tmp.path.join("packs/sub/stored.txt")).unwrap(),
+            raw_payload
+        );
+        assert_eq!(
+            fs::read(tmp.path.join("packs/sub/deflated.txt")).unwrap(),
+            deflate_src
+        );
+
+        let evil_zip = build_test_zip(&[("../evil.txt", 0u16, b"no", 2)]);
+        assert!(mgr.unpack_zip(&evil_zip, "packs").is_err());
+    }
+
+    #[test]
+    fn inspect_metadata_reports_mesh_and_texture_info() {
+        let tmp = TempProject::new("inspect");
+        let mgr = ProjectFileManager::new(&tmp.path).unwrap();
+
+        fs::write(
+            tmp.path.join("tri.obj"),
+            "v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3
+",
+        )
+        .unwrap();
+        let mesh_info = mgr.inspect_metadata("tri.obj").unwrap();
+        assert!(mesh_info.contains("Kind: Mesh"));
+        assert!(mesh_info.contains("Vertices: 3, Triangles: 1"));
+
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&256u32.to_be_bytes());
+        png.extend_from_slice(&128u32.to_be_bytes());
+        fs::write(tmp.path.join("tex.png"), &png).unwrap();
+
+        let tex_info = mgr.inspect_metadata("tex.png").unwrap();
+        assert!(tex_info.contains("Kind: Texture"));
+        assert!(tex_info.contains("Dimensions: 256x128"));
+    }
+
+    fn build_test_zip(entries: &[(&str, u16, &[u8], usize)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, method, comp_data, uncomp_len) in entries {
+            let local_off = out.len() as u32;
+            let name_bytes = name.as_bytes();
+            out.extend_from_slice(&ZIP_LFH_SIG.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(comp_data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
+            out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_bytes);
+            out.extend_from_slice(comp_data);
+
+            cd.extend_from_slice(&ZIP_CD_SIG.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(comp_data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(uncomp_len as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+
+        out.extend_from_slice(&ZIP_EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
 }
+

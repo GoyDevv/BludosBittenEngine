@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const MAX_UNDO_STEPS: usize = 40;
+pub const MAX_UNDO_STEPS: usize = 128;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeKind {
@@ -15,13 +15,17 @@ pub enum NodeKind {
     Cylinder,
     Capsule,
     Plane,
+    Mesh3D,
     SunLight,
+    DirectionalLight,
     PointLight,
     SpotLight,
     Camera,
     AudioSource,
     TriggerZone,
     Node3D,
+    Decal,
+    ReflectionProbe,
     Sprite2D,
     Camera2D,
     Tilemap2D,
@@ -44,13 +48,17 @@ impl NodeKind {
             Self::Cylinder => "Cylinder",
             Self::Capsule => "Capsule",
             Self::Plane => "Plane",
+            Self::Mesh3D => "Mesh3D",
             Self::SunLight => "SunLight",
+            Self::DirectionalLight => "DirectionalLight",
             Self::PointLight => "PointLight",
             Self::SpotLight => "SpotLight",
             Self::Camera => "Camera",
             Self::AudioSource => "AudioSource",
             Self::TriggerZone => "TriggerZone",
             Self::Node3D => "Node3D",
+            Self::Decal => "Decal",
+            Self::ReflectionProbe => "ReflectionProbe",
             Self::Sprite2D => "Sprite2D",
             Self::Camera2D => "Camera2D",
             Self::Tilemap2D => "Tilemap2D",
@@ -73,13 +81,17 @@ impl NodeKind {
             Self::Cylinder => "CYL",
             Self::Capsule => "CAP",
             Self::Plane => "PLN",
+            Self::Mesh3D => "MSH",
             Self::SunLight => "SUN",
+            Self::DirectionalLight => "DIR",
             Self::PointLight => "PNT",
             Self::SpotLight => "SPT",
             Self::Camera => "CAM",
             Self::AudioSource => "AUD",
             Self::TriggerZone => "TRG",
             Self::Node3D => "N3D",
+            Self::Decal => "DEC",
+            Self::ReflectionProbe => "PRB",
             Self::Sprite2D => "S2D",
             Self::Camera2D => "C2D",
             Self::Tilemap2D => "TIL",
@@ -115,12 +127,30 @@ impl NodeKind {
     pub fn is_3d_mesh(self) -> bool {
         matches!(
             self,
-            Self::Cube | Self::Sphere | Self::Cylinder | Self::Capsule | Self::Plane
+            Self::Cube
+                | Self::Sphere
+                | Self::Cylinder
+                | Self::Capsule
+                | Self::Plane
+                | Self::Mesh3D
         )
     }
 
+    pub fn is_3d(self) -> bool {
+        !matches!(self, Self::Environment | Self::ScreenGui | Self::Script)
+            && !self.is_ui()
+            && !self.is_2d()
+    }
+
     pub fn is_light(self) -> bool {
-        matches!(self, Self::SunLight | Self::PointLight | Self::SpotLight)
+        matches!(
+            self,
+            Self::SunLight | Self::DirectionalLight | Self::PointLight | Self::SpotLight
+        )
+    }
+
+    pub fn is_directional_light(self) -> bool {
+        matches!(self, Self::SunLight | Self::DirectionalLight)
     }
 
     pub fn is_script(self) -> bool {
@@ -133,7 +163,7 @@ impl NodeKind {
 
     pub fn primitive_shape(self) -> Option<PrimitiveShape> {
         match self {
-            Self::Cube => Some(PrimitiveShape::Cube),
+            Self::Cube | Self::Mesh3D => Some(PrimitiveShape::Cube),
             Self::Sphere => Some(PrimitiveShape::Sphere),
             Self::Plane => Some(PrimitiveShape::Plane),
             Self::Cylinder => Some(PrimitiveShape::Cylinder),
@@ -351,6 +381,14 @@ impl Default for Physics3DProps {
     }
 }
 
+fn default_shadow_bias() -> f32 {
+    0.0018
+}
+
+fn default_shadow_distance() -> f32 {
+    36.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LightProps {
@@ -360,6 +398,10 @@ pub struct LightProps {
     pub cast_shadows: bool,
     pub spot_angle_deg: f32,
     pub enabled: bool,
+    #[serde(default = "default_shadow_bias")]
+    pub shadow_bias: f32,
+    #[serde(default = "default_shadow_distance")]
+    pub shadow_distance: f32,
 }
 
 impl Default for LightProps {
@@ -371,6 +413,8 @@ impl Default for LightProps {
             cast_shadows: true,
             spot_angle_deg: 35.0,
             enabled: true,
+            shadow_bias: default_shadow_bias(),
+            shadow_distance: default_shadow_distance(),
         }
     }
 }
@@ -422,6 +466,8 @@ pub struct AudioSourceProps {
     pub looping: bool,
     pub spatial: bool,
     pub max_distance: f32,
+    #[serde(default)]
+    pub play_on_start: bool,
 }
 
 impl Default for AudioSourceProps {
@@ -433,6 +479,7 @@ impl Default for AudioSourceProps {
             looping: false,
             spatial: true,
             max_distance: 25.0,
+            play_on_start: false,
         }
     }
 }
@@ -664,6 +711,10 @@ pub struct SceneNode {
     pub name: String,
     pub kind: NodeKind,
     pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub prefab_source: Option<String>,
     pub script_source: String,
     pub transform: Transform3DProps,
     #[serde(default)]
@@ -696,6 +747,8 @@ impl SceneNode {
             name: name.into(),
             kind,
             visible: true,
+            locked: false,
+            prefab_source: None,
             script_source: String::new(),
             transform: Transform3DProps::default(),
             mesh: MeshProps::default(),
@@ -738,10 +791,30 @@ impl SceneNode {
                 node.collider.enabled = true;
                 node.collider.shape = ColliderShapeKind::Plane;
             }
+            NodeKind::Mesh3D => {
+                node.collider.enabled = true;
+                node.collider.shape = ColliderShapeKind::Box;
+            }
             NodeKind::SunLight => {
                 node.transform.position = [0.0, 10.0, 0.0];
                 node.light.intensity = 1.0;
                 node.light.cast_shadows = true;
+            }
+            NodeKind::DirectionalLight => {
+                node.transform.position = [0.0, 10.0, 0.0];
+                node.transform.rotation_deg = [-45.0, 35.0, 0.0];
+                node.light.intensity = 1.5;
+                node.light.cast_shadows = true;
+            }
+            NodeKind::Decal => {
+                node.transform.position = [0.0, 0.05, 0.0];
+                node.transform.scale = [1.0, 0.2, 1.0];
+                node.mesh.cast_shadow = false;
+                node.mesh.receive_shadows = true;
+            }
+            NodeKind::ReflectionProbe => {
+                node.transform.position = [0.0, 1.5, 0.0];
+                node.transform.scale = [4.0, 4.0, 4.0];
             }
             NodeKind::PointLight | NodeKind::SpotLight => {
                 node.transform.position = [2.0, 3.0, 2.0];
@@ -799,7 +872,7 @@ impl SceneNode {
                 node.ui.action_id = "move_stick".to_string();
             }
             NodeKind::Script => {
-                node.script_source = "on once {\n}\n\non repeat(dt: num) {\n}\n".to_string();
+                node.script_source = String::new();
             }
             _ => {}
         }
@@ -854,6 +927,26 @@ impl Default for EnvironmentSettings {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomPostFxRef {
+    pub name: String,
+    pub shader_path: String,
+    pub enabled: bool,
+    pub params: [f32; 8],
+}
+
+impl Default for CustomPostFxRef {
+    fn default() -> Self {
+        Self {
+            name: "Custom FX".to_string(),
+            shader_path: String::new(),
+            enabled: true,
+            params: [0.0; 8],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PostProcessSettings {
@@ -884,23 +977,25 @@ pub struct PostProcessSettings {
     pub motion_blur_shutter: f32,
     pub sharpen_enabled: bool,
     pub sharpen_strength: f32,
+    #[serde(default)]
+    pub custom_passes: Vec<CustomPostFxRef>,
 }
 
 impl Default for PostProcessSettings {
     fn default() -> Self {
         Self {
             tonemap_mode: 0,
-            exposure: 1.0,
+            exposure: 1.00,
             contrast: 1.03,
             saturation: 1.04,
             bloom_enabled: true,
             bloom_intensity: 0.08,
             bloom_threshold: 1.05,
             vignette_enabled: true,
-            vignette_intensity: 0.14,
-            vignette_smoothness: 0.70,
+            vignette_intensity: 1.00,
+            vignette_smoothness: 0.68,
             ao_enabled: true,
-            ao_intensity: 0.50,
+            ao_intensity: 0.65,
             chroma_enabled: false,
             chroma_intensity: 0.15,
             grain_enabled: false,
@@ -916,6 +1011,7 @@ impl Default for PostProcessSettings {
             motion_blur_shutter: 0.5,
             sharpen_enabled: true,
             sharpen_strength: 0.15,
+            custom_passes: Vec::new(),
         }
     }
 }
@@ -928,6 +1024,16 @@ pub struct ProjectSettings {
     pub target_fps: u32,
     pub orientation: String,
     pub renderer_preference: String,
+    #[serde(default)]
+    pub gravity_y: f32,
+    #[serde(default)]
+    pub solver_iterations: u32,
+    #[serde(default)]
+    pub fixed_timestep_hz: u32,
+    #[serde(default)]
+    pub default_colliders_on_primitives: bool,
+    #[serde(default)]
+    pub ccd_default: bool,
 }
 
 impl Default for ProjectSettings {
@@ -938,6 +1044,11 @@ impl Default for ProjectSettings {
             target_fps: 60,
             orientation: "Landscape".to_string(),
             renderer_preference: "Vulkan".to_string(),
+            gravity_y: -9.81,
+            solver_iterations: 8,
+            fixed_timestep_hz: 60,
+            default_colliders_on_primitives: true,
+            ccd_default: false,
         }
     }
 }
@@ -1004,13 +1115,16 @@ impl Default for SceneDocument {
 }
 
 impl SceneDocument {
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self).map_err(|e| e.to_string())
+    }
+
     pub fn default_3d() -> Self {
         Self::from_template("Main", "empty_3d")
     }
 
     pub fn default_main_script() -> String {
-        "on once {\n    let ready = 1\n}\n\non repeat(dt: num) {\n    let step = dt * 1.0\n}\n"
-            .to_string()
+        String::new()
     }
 
     pub fn from_template(scene_name: &str, template: &str) -> Self {
@@ -1336,15 +1450,67 @@ impl SceneDocument {
         !self.is_descendant(new_parent_id, node_id)
     }
 
+    fn parent_world_transform(&self, parent_id: Option<u32>) -> Transform3DProps {
+        match parent_id.and_then(|pid| self.node_by_id(pid)) {
+            Some(p) if p.kind != NodeKind::Environment => self.world_transform(p.id),
+            _ => Transform3DProps {
+                position: [0.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+            },
+        }
+    }
+
     pub fn reparent_node(&mut self, node_id: u32, new_parent_id: u32) -> bool {
         if !self.can_reparent(node_id, new_parent_id) {
             return false;
         }
+        let is_3d = self.node_by_id(node_id).is_some_and(|n| n.kind.is_3d());
+        let new_local = if is_3d {
+            let old_world = self.world_transform(node_id);
+            let parent_world = self.parent_world_transform(Some(new_parent_id));
+            Some(world_to_local_transform(&old_world, &parent_world))
+        } else {
+            None
+        };
         if let Some(node) = self.node_by_id_mut(node_id) {
             node.parent_id = Some(new_parent_id);
+            if let Some(tf) = new_local {
+                node.transform = tf;
+            }
             return true;
         }
         false
+    }
+
+    pub fn reorder_node(&mut self, id: u32, new_parent_id: u32, insert_index: usize) -> bool {
+        if !self.can_reparent(id, new_parent_id) {
+            return false;
+        }
+        let current_parent = self.node_by_id(id).and_then(|n| n.parent_id);
+        if current_parent != Some(new_parent_id) && !self.reparent_node(id, new_parent_id) {
+            return false;
+        }
+        let Some(cur_pos) = self.nodes.iter().position(|n| n.id == id) else {
+            return false;
+        };
+        let node = self.nodes.remove(cur_pos);
+        let sibling_positions: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, n)| (n.parent_id == Some(new_parent_id)).then_some(idx))
+            .collect();
+        let target_idx = if sibling_positions.is_empty() {
+            self.nodes.len()
+        } else if insert_index >= sibling_positions.len() {
+            sibling_positions[sibling_positions.len() - 1] + 1
+        } else {
+            sibling_positions[insert_index]
+        };
+        self.nodes.insert(target_idx, node);
+        self.ensure_hierarchy_roots();
+        true
     }
 
     pub fn unique_name(&self, base: &str) -> String {
@@ -1367,9 +1533,16 @@ impl SceneDocument {
             return env_id;
         }
 
-        let parent_id = selected_id
-            .filter(|pid| self.node_by_id(*pid).is_some())
-            .or(Some(env_id));
+        let parent_id = if kind.is_ui() {
+            match selected_id.and_then(|pid| self.node_by_id(pid)) {
+                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
+                _ => Some(self.ensure_screen_gui_root()),
+            }
+        } else {
+            selected_id
+                .filter(|pid| self.node_by_id(*pid).is_some())
+                .or(Some(env_id))
+        };
 
         let id = self.alloc_id();
         let name = self.unique_name(kind.display_name());
@@ -1578,12 +1751,14 @@ impl SceneDocument {
 
         let mut centroid = [0.0f32; 3];
         let count = top_ids.len() as f32;
+        let mut child_worlds: Vec<(u32, Transform3DProps, bool)> = Vec::with_capacity(top_ids.len());
         for &id in &top_ids {
-            if let Some(node) = self.node_by_id(id) {
-                centroid[0] += node.transform.position[0];
-                centroid[1] += node.transform.position[1];
-                centroid[2] += node.transform.position[2];
-            }
+            let wt = self.world_transform(id);
+            let is_3d = self.node_by_id(id).is_some_and(|n| n.kind.is_3d());
+            centroid[0] += wt.position[0];
+            centroid[1] += wt.position[1];
+            centroid[2] += wt.position[2];
+            child_worlds.push((id, wt, is_3d));
         }
         centroid[0] /= count;
         centroid[1] /= count;
@@ -1595,18 +1770,25 @@ impl SceneDocument {
             .filter(|pid| self.node_by_id(*pid).is_some())
             .or(Some(env_id));
 
+        let group_world = Transform3DProps {
+            position: centroid,
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+        };
+        let parent_world = self.parent_world_transform(target_parent);
+
         let group_id = self.alloc_id();
         let group_name = self.unique_name("Group");
         let mut group_node = SceneNode::new(group_id, target_parent, NodeKind::Node3D, group_name);
-        group_node.transform.position = centroid;
+        group_node.transform = world_to_local_transform(&group_world, &parent_world);
         self.nodes.push(group_node);
 
-        for &id in &top_ids {
+        for (id, wt, is_3d) in child_worlds {
             if let Some(node) = self.node_by_id_mut(id) {
                 node.parent_id = Some(group_id);
-                node.transform.position[0] -= centroid[0];
-                node.transform.position[1] -= centroid[1];
-                node.transform.position[2] -= centroid[2];
+                if is_3d {
+                    node.transform = world_to_local_transform(&wt, &group_world);
+                }
             }
         }
 
@@ -1627,15 +1809,23 @@ impl SceneDocument {
             return false;
         }
         let group_parent = group_node.parent_id;
-        let group_pos = group_node.transform.position;
         let remove_group = group_node.kind == NodeKind::Node3D;
+        let parent_world = self.parent_world_transform(group_parent);
+        let child_worlds: Vec<(u32, Transform3DProps, bool)> = child_ids
+            .iter()
+            .map(|&cid| {
+                let wt = self.world_transform(cid);
+                let is_3d = self.node_by_id(cid).is_some_and(|n| n.kind.is_3d());
+                (cid, wt, is_3d)
+            })
+            .collect();
 
-        for &cid in &child_ids {
+        for (cid, wt, is_3d) in child_worlds {
             if let Some(child) = self.node_by_id_mut(cid) {
                 child.parent_id = group_parent;
-                child.transform.position[0] += group_pos[0];
-                child.transform.position[1] += group_pos[1];
-                child.transform.position[2] += group_pos[2];
+                if is_3d {
+                    child.transform = world_to_local_transform(&wt, &parent_world);
+                }
             }
         }
 
@@ -1653,14 +1843,122 @@ impl SceneDocument {
         true
     }
 
+    pub fn extract_prefab_subtree(&self, root_id: u32) -> Option<PrefabSubtree> {
+        let root = self.node_by_id(root_id)?;
+        if root.kind == NodeKind::Environment {
+            return None;
+        }
+        let mut subtree_ids = vec![root_id];
+        let mut cursor = 0;
+        while cursor < subtree_ids.len() {
+            let pid = subtree_ids[cursor];
+            cursor += 1;
+            for n in &self.nodes {
+                if n.parent_id == Some(pid) && !subtree_ids.contains(&n.id) {
+                    subtree_ids.push(n.id);
+                }
+            }
+        }
+        let mut nodes = Vec::with_capacity(subtree_ids.len());
+        for old_id in subtree_ids {
+            if let Some(orig) = self.node_by_id(old_id) {
+                let mut copy = orig.clone();
+                if old_id == root_id {
+                    copy.parent_id = None;
+                }
+                nodes.push(copy);
+            }
+        }
+        Some(PrefabSubtree { root_id, nodes })
+    }
+
+    pub fn insert_prefab_subtree(
+        &mut self,
+        subtree: PrefabSubtree,
+        selected_id: Option<u32>,
+        prefab_source: Option<String>,
+    ) -> Option<u32> {
+        if subtree.nodes.is_empty() {
+            return None;
+        }
+        let env_id = self.ensure_hierarchy_roots();
+        let root_orig = subtree
+            .nodes
+            .iter()
+            .find(|n| n.id == subtree.root_id)
+            .unwrap_or(&subtree.nodes[0]);
+        let root_old_id = root_orig.id;
+        let root_kind = root_orig.kind;
+        let root_parent = if root_kind.is_ui() {
+            match selected_id.and_then(|pid| self.node_by_id(pid)) {
+                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
+                _ => Some(self.ensure_screen_gui_root()),
+            }
+        } else {
+            selected_id
+                .filter(|pid| self.node_by_id(*pid).is_some())
+                .or(Some(env_id))
+        };
+
+        let mut id_map = HashMap::new();
+        for n in &subtree.nodes {
+            id_map.insert(n.id, self.alloc_id());
+        }
+        let mut used_names: HashSet<String> = self.nodes.iter().map(|n| n.name.clone()).collect();
+        let mut instantiated = Vec::with_capacity(subtree.nodes.len());
+        for orig in subtree.nodes {
+            let mut copy = orig.clone();
+            copy.id = id_map[&orig.id];
+            let base = orig.name.clone();
+            let mut unique = base.clone();
+            if used_names.contains(&unique) {
+                let mut idx = 2u32;
+                loop {
+                    let candidate = format!("{base}_{idx}");
+                    if !used_names.contains(&candidate) {
+                        unique = candidate;
+                        break;
+                    }
+                    idx += 1;
+                }
+            }
+            used_names.insert(unique.clone());
+            copy.name = unique;
+            if orig.id == root_old_id {
+                copy.parent_id = root_parent;
+                if prefab_source.is_some() {
+                    copy.prefab_source = prefab_source.clone();
+                }
+            } else {
+                copy.parent_id = orig
+                    .parent_id
+                    .and_then(|p| id_map.get(&p).copied())
+                    .or_else(|| id_map.get(&root_old_id).copied());
+            }
+            instantiated.push(copy);
+        }
+
+        let new_root_id = id_map[&root_old_id];
+        self.nodes.extend(instantiated);
+        self.ensure_hierarchy_roots();
+        Some(new_root_id)
+    }
+
     pub fn insert_prefab(&mut self, mut node: SceneNode, selected_id: Option<u32>) -> u32 {
         let env_id = self.ensure_hierarchy_roots();
         let id = self.alloc_id();
         node.id = id;
         node.name = self.unique_name(&node.name);
-        node.parent_id = selected_id
-            .filter(|pid| self.node_by_id(*pid).is_some())
-            .or(Some(env_id));
+        node.parent_id = if node.kind.is_ui() {
+            match selected_id.and_then(|pid| self.node_by_id(pid)) {
+                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
+                _ => Some(self.ensure_screen_gui_root()),
+            }
+        } else {
+            selected_id
+                .filter(|pid| self.node_by_id(*pid).is_some())
+                .or(Some(env_id))
+        };
         self.nodes.push(node);
         self.ensure_hierarchy_roots();
         id
@@ -1706,7 +2004,7 @@ impl SceneDocument {
             return chain[0].clone();
         }
         let mut wp = [0.0f32; 3];
-        let mut wr = [0.0f32; 3];
+        let mut wq = [0.0f32, 0.0, 0.0, 1.0];
         let mut ws = [1.0f32; 3];
         for t in chain.into_iter().rev() {
             let scaled = [
@@ -1714,17 +2012,14 @@ impl SceneDocument {
                 t.position[1] * ws[1],
                 t.position[2] * ws[2],
             ];
-            let rotated = rotate_vec_euler_deg(scaled, wr);
+            let rotated = quat_rotate_vec(wq, scaled);
             wp = [
                 wp[0] + rotated[0],
                 wp[1] + rotated[1],
                 wp[2] + rotated[2],
             ];
-            wr = [
-                wr[0] + t.rotation_deg[0],
-                wr[1] + t.rotation_deg[1],
-                wr[2] + t.rotation_deg[2],
-            ];
+            let lq = euler_yxz_deg_to_quat(t.rotation_deg);
+            wq = quat_normalize(quat_mul(wq, lq));
             ws = [
                 ws[0] * t.scale[0],
                 ws[1] * t.scale[1],
@@ -1733,7 +2028,7 @@ impl SceneDocument {
         }
         Transform3DProps {
             position: wp,
-            rotation_deg: wr,
+            rotation_deg: quat_to_euler_yxz_deg(wq),
             scale: ws,
         }
     }
@@ -1748,7 +2043,7 @@ impl SceneDocument {
             }
             guard += 1;
             if let Some(node) = self.node_by_id(cur) {
-                if node.kind.primitive_shape().is_some() && self.is_effectively_visible(cur) {
+                if node.kind.is_3d_mesh() && self.is_effectively_visible(cur) {
                     out.push(cur);
                 }
             }
@@ -1781,39 +2076,121 @@ impl SceneDocument {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrefabSubtree {
+    pub root_id: u32,
+    pub nodes: Vec<SceneNode>,
+}
+
+fn scene_content_eq(a: &SceneDocument, b: &SceneDocument) -> bool {
+    a.name == b.name
+        && a.next_node_id == b.next_node_id
+        && a.main_script == b.main_script
+        && a.environment == b.environment
+        && a.post_process == b.post_process
+        && a.nodes == b.nodes
+}
+
+#[derive(Clone, Debug)]
 pub struct UndoStack {
     undo: Vec<SceneDocument>,
     redo: Vec<SceneDocument>,
+    undo_revisions: Vec<u64>,
+    redo_revisions: Vec<u64>,
+    pub max_steps: usize,
+    pub saved_revision: u64,
+    pub current_revision: u64,
+    next_revision: u64,
+}
+
+impl Default for UndoStack {
+    fn default() -> Self {
+        Self::with_max_steps(MAX_UNDO_STEPS)
+    }
 }
 
 impl UndoStack {
+    pub fn with_max_steps(max_steps: usize) -> Self {
+        Self {
+            undo: Vec::new(),
+            redo: Vec::new(),
+            undo_revisions: Vec::new(),
+            redo_revisions: Vec::new(),
+            max_steps: max_steps.max(1),
+            saved_revision: 0,
+            current_revision: 0,
+            next_revision: 0,
+        }
+    }
+
+    pub fn set_max_steps(&mut self, max_steps: usize) {
+        self.max_steps = max_steps.max(1);
+        if self.undo.len() > self.max_steps {
+            let overflow = self.undo.len() - self.max_steps;
+            self.undo.drain(0..overflow);
+            self.undo_revisions.drain(0..overflow);
+        }
+        if self.redo.len() > self.max_steps {
+            let overflow = self.redo.len() - self.max_steps;
+            self.redo.drain(0..overflow);
+            self.redo_revisions.drain(0..overflow);
+        }
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.saved_revision = self.current_revision;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.current_revision != self.saved_revision
+    }
+
     pub fn push(&mut self, snapshot: SceneDocument) {
-        if self.undo.last().is_some_and(|last| last == &snapshot) {
+        if self
+            .undo
+            .last()
+            .is_some_and(|last| scene_content_eq(last, &snapshot))
+        {
             return;
         }
         self.undo.push(snapshot);
-        if self.undo.len() > MAX_UNDO_STEPS {
-            let overflow = self.undo.len() - MAX_UNDO_STEPS;
+        self.undo_revisions.push(self.current_revision);
+        self.next_revision += 1;
+        self.current_revision = self.next_revision;
+        let limit = self.max_steps.max(1);
+        if self.undo.len() > limit {
+            let overflow = self.undo.len() - limit;
             self.undo.drain(0..overflow);
+            self.undo_revisions.drain(0..overflow);
         }
         self.redo.clear();
+        self.redo_revisions.clear();
     }
 
     pub fn undo(&mut self, current: SceneDocument) -> Option<SceneDocument> {
         let prev = self.undo.pop()?;
+        let prev_rev = self.undo_revisions.pop().unwrap_or(0);
         self.redo.push(current);
-        if self.redo.len() > MAX_UNDO_STEPS {
+        self.redo_revisions.push(self.current_revision);
+        self.current_revision = prev_rev;
+        let limit = self.max_steps.max(1);
+        if self.redo.len() > limit {
             self.redo.remove(0);
+            self.redo_revisions.remove(0);
         }
         Some(prev)
     }
 
     pub fn redo(&mut self, current: SceneDocument) -> Option<SceneDocument> {
         let next = self.redo.pop()?;
+        let next_rev = self.redo_revisions.pop().unwrap_or(self.current_revision);
         self.undo.push(current);
-        if self.undo.len() > MAX_UNDO_STEPS {
+        self.undo_revisions.push(self.current_revision);
+        self.current_revision = next_rev;
+        let limit = self.max_steps.max(1);
+        if self.undo.len() > limit {
             self.undo.remove(0);
+            self.undo_revisions.remove(0);
         }
         Some(next)
     }
@@ -1829,6 +2206,11 @@ impl UndoStack {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.undo_revisions.clear();
+        self.redo_revisions.clear();
+        self.saved_revision = 0;
+        self.current_revision = 0;
+        self.next_revision = 0;
     }
 }
 
@@ -2111,7 +2493,48 @@ impl StorageManager {
         let safe = Self::sanitize_name(name);
         let path = self.prefabs_dir(project).join(format!("{safe}.json"));
         let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        serde_json::from_str(&raw).map_err(|e| e.to_string())
+        if let Ok(node) = serde_json::from_str::<SceneNode>(&raw) {
+            return Ok(node);
+        }
+        let subtree: PrefabSubtree = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        subtree
+            .nodes
+            .iter()
+            .find(|n| n.id == subtree.root_id)
+            .cloned()
+            .or_else(|| subtree.nodes.into_iter().next())
+            .ok_or_else(|| "Empty prefab subtree".to_string())
+    }
+
+    pub fn save_prefab_subtree(
+        &self,
+        project: &str,
+        name: &str,
+        scene: &SceneDocument,
+        root_id: u32,
+    ) -> Result<(), String> {
+        let subtree = scene
+            .extract_prefab_subtree(root_id)
+            .ok_or_else(|| "Node not found or cannot be saved as prefab".to_string())?;
+        let dir = self.prefabs_dir(project);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let safe = Self::sanitize_name(name);
+        let json = serde_json::to_string_pretty(&subtree).map_err(|e| e.to_string())?;
+        Self::write_atomic(&dir.join(format!("{safe}.json")), &json)
+    }
+
+    pub fn load_prefab_subtree(&self, project: &str, name: &str) -> Result<PrefabSubtree, String> {
+        let safe = Self::sanitize_name(name);
+        let path = self.prefabs_dir(project).join(format!("{safe}.json"));
+        let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        if let Ok(subtree) = serde_json::from_str::<PrefabSubtree>(&raw) {
+            return Ok(subtree);
+        }
+        let node: SceneNode = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        Ok(PrefabSubtree {
+            root_id: node.id,
+            nodes: vec![node],
+        })
     }
 
     pub fn delete_prefab(&self, project: &str, name: &str) -> Result<(), String> {
@@ -2325,19 +2748,219 @@ mod model_tests {
     }
 }
 
-fn rotate_vec_euler_deg(v: [f32; 3], rot_deg: [f32; 3]) -> [f32; 3] {
-    let (sx, cx) = rot_deg[0].to_radians().sin_cos();
-    let (sy, cy) = rot_deg[1].to_radians().sin_cos();
-    let (sz, cz) = rot_deg[2].to_radians().sin_cos();
-    let x1 = v[0] * cz - v[1] * sz;
-    let y1 = v[0] * sz + v[1] * cz;
-    let z1 = v[2];
-    let x2 = x1;
-    let y2 = y1 * cx - z1 * sx;
-    let z2 = y1 * sx + z1 * cx;
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [
-        x2 * cy + z2 * sy,
-        y2,
-        -x2 * sy + z2 * cy,
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
     ]
+}
+
+fn quat_conj(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len <= 1e-6 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    }
+}
+
+fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> [f32; 4] {
+    let (sx, cx) = (rot_deg[0].to_radians() * 0.5).sin_cos();
+    let (sy, cy) = (rot_deg[1].to_radians() * 0.5).sin_cos();
+    let (sz, cz) = (rot_deg[2].to_radians() * 0.5).sin_cos();
+    let qx = [sx, 0.0, 0.0, cx];
+    let qy = [0.0, sy, 0.0, cy];
+    let qz = [0.0, 0.0, sz, cz];
+    quat_normalize(quat_mul(quat_mul(qy, qx), qz))
+}
+
+fn quat_to_euler_yxz_deg(q: [f32; 4]) -> [f32; 3] {
+    let q = quat_normalize(q);
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+    let m00 = 1.0 - 2.0 * (y * y + z * z);
+    let m02 = 2.0 * (x * z + w * y);
+    let m10 = 2.0 * (x * y + w * z);
+    let m11 = 1.0 - 2.0 * (x * x + z * z);
+    let m12 = 2.0 * (y * z - w * x);
+    let m20 = 2.0 * (x * z - w * y);
+    let m22 = 1.0 - 2.0 * (x * x + y * y);
+    let sin_x = (-m12).clamp(-1.0, 1.0);
+    let rx = sin_x.asin();
+    let (ry, rz) = if sin_x.abs() < 0.99999 {
+        (m02.atan2(m22), m10.atan2(m11))
+    } else {
+        ((-m20).atan2(m00), 0.0)
+    };
+    let clean = |v: f32| if v.abs() < 1e-5 { 0.0 } else { v };
+    [
+        clean(rx.to_degrees()),
+        clean(ry.to_degrees()),
+        clean(rz.to_degrees()),
+    ]
+}
+
+pub(crate) fn rotate_vec_by_euler_deg(rot_deg: [f32; 3], v: [f32; 3]) -> [f32; 3] {
+    quat_rotate_vec(euler_yxz_deg_to_quat(rot_deg), v)
+}
+
+fn quat_rotate_vec(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let tx = 2.0 * (q[1] * v[2] - q[2] * v[1]);
+    let ty = 2.0 * (q[2] * v[0] - q[0] * v[2]);
+    let tz = 2.0 * (q[0] * v[1] - q[1] * v[0]);
+    [
+        v[0] + q[3] * tx + (q[1] * tz - q[2] * ty),
+        v[1] + q[3] * ty + (q[2] * tx - q[0] * tz),
+        v[2] + q[3] * tz + (q[0] * ty - q[1] * tx),
+    ]
+}
+
+fn world_to_local_transform(
+    world: &Transform3DProps,
+    parent_world: &Transform3DProps,
+) -> Transform3DProps {
+    let pq = euler_yxz_deg_to_quat(parent_world.rotation_deg);
+    let pq_inv = quat_conj(pq);
+    let dp = [
+        world.position[0] - parent_world.position[0],
+        world.position[1] - parent_world.position[1],
+        world.position[2] - parent_world.position[2],
+    ];
+    let unrot = quat_rotate_vec(pq_inv, dp);
+    let safe_div = |a: f32, b: f32| if b.abs() > 1e-6 { a / b } else { a };
+    let local_pos = [
+        safe_div(unrot[0], parent_world.scale[0]),
+        safe_div(unrot[1], parent_world.scale[1]),
+        safe_div(unrot[2], parent_world.scale[2]),
+    ];
+    let wq = euler_yxz_deg_to_quat(world.rotation_deg);
+    let lq = quat_normalize(quat_mul(pq_inv, wq));
+    let local_rot = quat_to_euler_yxz_deg(lq);
+    let local_scale = [
+        safe_div(world.scale[0], parent_world.scale[0]),
+        safe_div(world.scale[1], parent_world.scale[1]),
+        safe_div(world.scale[2], parent_world.scale[2]),
+    ];
+    Transform3DProps {
+        position: local_pos,
+        rotation_deg: local_rot,
+        scale: local_scale,
+    }
+}
+
+#[cfg(test)]
+mod wave1d_tests {
+    use super::*;
+
+    #[test]
+    fn post_process_defaults_and_empty_scripts() {
+        let pp = PostProcessSettings::default();
+        assert!((pp.exposure - 1.00).abs() < 1e-5);
+        assert!((pp.contrast - 1.03).abs() < 1e-5);
+        assert!((pp.saturation - 1.04).abs() < 1e-5);
+        assert!(pp.vignette_enabled);
+        assert!((pp.vignette_intensity - 1.00).abs() < 1e-5);
+        assert!((pp.vignette_smoothness - 0.68).abs() < 1e-5);
+        assert!(pp.ao_enabled);
+        assert!((pp.ao_intensity - 0.65).abs() < 1e-5);
+        assert!(pp.custom_passes.is_empty());
+
+        assert!(SceneDocument::default_main_script().is_empty());
+        let script_node = SceneNode::new(99, None, NodeKind::Script, "MyScript");
+        assert!(script_node.script_source.is_empty());
+    }
+
+    #[test]
+    fn quaternion_reparent_group_ungroup_and_reorder() {
+        let mut scene = SceneDocument::from_template("Test", "3D");
+        let parent_id = scene.add_node(NodeKind::Node3D, None);
+        {
+            let p = scene.node_by_id_mut(parent_id).unwrap();
+            p.transform.position = [4.0, 2.0, -3.0];
+            p.transform.rotation_deg = [0.0, 90.0, 0.0];
+            p.transform.scale = [2.0, 2.0, 2.0];
+        }
+        let child_id = scene.add_node(NodeKind::Cube, None);
+        {
+            let c = scene.node_by_id_mut(child_id).unwrap();
+            c.transform.position = [1.0, 0.0, 0.0];
+            c.transform.rotation_deg = [15.0, 30.0, 0.0];
+            c.transform.scale = [1.0, 1.0, 1.0];
+        }
+        let before = scene.world_transform(child_id);
+        assert!(scene.reparent_node(child_id, parent_id));
+        let after = scene.world_transform(child_id);
+        for i in 0..3 {
+            assert!((before.position[i] - after.position[i]).abs() < 1e-3);
+            assert!((before.scale[i] - after.scale[i]).abs() < 1e-3);
+        }
+
+        let extra_id = scene.add_node(NodeKind::Sphere, None);
+        let group_id = scene.group_nodes(&[child_id, extra_id]).expect("group");
+        assert!(scene.ungroup_node(group_id));
+        let after_ungroup = scene.world_transform(child_id);
+        for i in 0..3 {
+            assert!((before.position[i] - after_ungroup.position[i]).abs() < 1e-2);
+        }
+
+        let env_id = scene.environment_id().unwrap();
+        assert!(scene.reorder_node(extra_id, env_id, 0));
+        let siblings = scene.children_of(Some(env_id));
+        assert_eq!(siblings[0], extra_id);
+    }
+
+    #[test]
+    fn ui_nodes_auto_parent_under_screen_gui() {
+        let mut scene = SceneDocument::from_template("UiTest", "3D");
+        let cube_id = scene.add_node(NodeKind::Cube, None);
+        scene.select_node(Some(cube_id));
+        let btn_id = scene.add_node(NodeKind::UiButton, Some(cube_id));
+        let gui_id = scene.screen_gui_id().expect("ScreenGui created");
+        let btn = scene.node_by_id(btn_id).unwrap();
+        assert_eq!(btn.parent_id, Some(gui_id));
+    }
+
+    #[test]
+    fn undo_stack_ignores_selection_only_and_tracks_dirty() {
+        let mut stack = UndoStack::with_max_steps(8);
+        let mut s1 = SceneDocument::from_template("UndoTest", "3D");
+        assert!(!stack.is_dirty());
+        stack.push(s1.clone());
+        assert!(stack.is_dirty());
+
+        let mut s2 = s1.clone();
+        s2.select_node(Some(999));
+        stack.push(s2);
+        assert_eq!(stack.undo.len(), 1);
+
+        s1.add_node(NodeKind::Mesh3D, None);
+        stack.push(s1.clone());
+        assert_eq!(stack.undo.len(), 2);
+        stack.mark_saved();
+        assert!(!stack.is_dirty());
+    }
+
+    #[test]
+    fn prefab_subtree_extract_and_insert() {
+        let mut scene = SceneDocument::from_template("PrefabTest", "3D");
+        let root_id = scene.add_node(NodeKind::Node3D, None);
+        let child_id = scene.add_node(NodeKind::Mesh3D, None);
+        assert!(scene.reparent_node(child_id, root_id));
+        let subtree = scene.extract_prefab_subtree(root_id).expect("extract");
+        assert_eq!(subtree.nodes.len(), 2);
+
+        let before_count = scene.nodes.len();
+        let new_root = scene
+            .insert_prefab_subtree(subtree, None, Some("prefabs/test.json".to_string()))
+            .expect("insert");
+        assert_eq!(scene.nodes.len(), before_count + 2);
+        let nr = scene.node_by_id(new_root).unwrap();
+        assert_eq!(nr.prefab_source.as_deref(), Some("prefabs/test.json"));
+        assert_eq!(scene.children_of(Some(new_root)).len(), 1);
+    }
 }

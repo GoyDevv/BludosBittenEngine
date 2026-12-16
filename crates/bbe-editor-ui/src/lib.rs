@@ -79,7 +79,9 @@ mod tests {
         assert!(!doc.remove_node(env_id));
 
         let btn_id = doc.add_node(NodeKind::UiButton, Some(env_id));
-        assert_eq!(doc.node_by_id(btn_id).unwrap().parent_id, Some(env_id));
+        let btn_parent = doc.node_by_id(btn_id).unwrap().parent_id.expect("UiButton auto-parents under ScreenGui");
+        assert_eq!(doc.node_by_id(btn_parent).unwrap().kind, NodeKind::ScreenGui);
+        assert_eq!(doc.node_by_id(btn_parent).unwrap().parent_id, None);
 
         let gui1 = doc.add_node(NodeKind::ScreenGui, None);
         let gui2 = doc.add_node(NodeKind::ScreenGui, None);
@@ -1314,6 +1316,7 @@ mod tests {
                 settings::SettingsCategory::General,
                 settings::SettingsCategory::Viewport,
                 settings::SettingsCategory::Camera,
+                settings::SettingsCategory::Renderer,
                 settings::SettingsCategory::Editor,
             ]
         );
@@ -1321,7 +1324,6 @@ mod tests {
             settings::PROJECT_CATEGORIES,
             &[
                 settings::SettingsCategory::Project,
-                settings::SettingsCategory::Rendering,
                 settings::SettingsCategory::Physics,
                 settings::SettingsCategory::Export,
             ]
@@ -1355,7 +1357,7 @@ mod tests {
         collect_shape_texts(&full_proj.shapes, &mut proj_texts);
         assert!(proj_texts.iter().any(|t| t.contains("Project Settings")), "texts={:?}", proj_texts);
         assert!(proj_texts.iter().any(|t| t == "Project"));
-        assert!(proj_texts.iter().any(|t| t == "Rendering"));
+        assert!(!proj_texts.iter().any(|t| t == "Rendering"));
         assert!(proj_texts.iter().any(|t| t == "Physics"));
         assert!(proj_texts.iter().any(|t| t == "Export"));
         assert!(!proj_texts.iter().any(|t| t == "Viewport"));

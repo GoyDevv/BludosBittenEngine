@@ -86,6 +86,20 @@ pub fn reverse_z_orthographic_rh(
     Mat4::orthographic_rh(left, right, bottom, top, far, near)
 }
 
+pub fn standard_z_orthographic_rh(
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+    near: f32,
+    far: f32,
+) -> Mat4 {
+    assert!(right > left);
+    assert!(top > bottom);
+    assert!(far > near);
+    Mat4::orthographic_rh(left, right, bottom, top, near, far)
+}
+
 fn view_space_frustum_corners(
     fov_y_rad: f32,
     aspect: f32,
@@ -118,13 +132,54 @@ fn light_up_vector(sun_dir: Vec3) -> Vec3 {
     }
 }
 
+pub fn compute_camera_following_shadow_matrix(
+    focus_center: Vec3,
+    sun_dir_to_light: Vec3,
+    shadow_distance: f32,
+    shadow_map_resolution: u32,
+) -> Mat4 {
+    let raw_sun = sun_dir_to_light.normalize_or_zero();
+    let sun_dir = if raw_sun.length_squared() < 1e-6 {
+        Vec3::new(0.45, 0.78, 0.42).normalize()
+    } else {
+        raw_sun
+    };
+    let up = light_up_vector(sun_dir);
+    let light_basis = Mat4::look_at_rh(Vec3::ZERO, -sun_dir, up);
+    let inv_light_basis = light_basis.inverse();
+    let resolution = shadow_map_resolution.max(1) as f32;
+    let clamped_dist = shadow_distance.abs().clamp(12.0, 120.0);
+    let radius = ((clamped_dist * 0.5) * 4.0).ceil() / 4.0;
+    let texel_world_size = (2.0 * radius) / resolution;
+
+    let center_ls = light_basis.transform_point3(focus_center);
+    let snapped_x = (center_ls.x / texel_world_size).round() * texel_world_size;
+    let snapped_y = (center_ls.y / texel_world_size).round() * texel_world_size;
+    let snapped_center_ls = Vec3::new(snapped_x, snapped_y, center_ls.z);
+    let snapped_center_ws = inv_light_basis.transform_point3(snapped_center_ls);
+
+    let z_pullback = radius * 1.5 + 25.0;
+    let light_eye = snapped_center_ws + sun_dir * (radius + z_pullback);
+    let light_view = Mat4::look_at_rh(light_eye, snapped_center_ws, up);
+    let light_proj = standard_z_orthographic_rh(
+        -radius,
+        radius,
+        -radius,
+        radius,
+        0.5,
+        2.0 * radius + z_pullback,
+    );
+    light_proj * light_view
+}
+
 impl CsmData {
-    pub fn compute(
+    fn compute_internal(
         camera_view: Mat4,
         fov_y_rad: f32,
         aspect: f32,
         sun_dir_to_light: Vec3,
         config: CsmConfig,
+        reverse_z: bool,
     ) -> Self {
         assert!(config.shadow_map_resolution > 0);
         assert!(fov_y_rad > 0.0 && fov_y_rad < std::f32::consts::PI);
@@ -187,14 +242,25 @@ impl CsmData {
 
             let ortho_near = 0.0;
             let ortho_far = 2.0 * bounding_radius + config.z_pullback;
-            let light_proj = reverse_z_orthographic_rh(
-                -bounding_radius,
-                bounding_radius,
-                -bounding_radius,
-                bounding_radius,
-                ortho_near,
-                ortho_far,
-            );
+            let light_proj = if reverse_z {
+                reverse_z_orthographic_rh(
+                    -bounding_radius,
+                    bounding_radius,
+                    -bounding_radius,
+                    bounding_radius,
+                    ortho_near,
+                    ortho_far,
+                )
+            } else {
+                standard_z_orthographic_rh(
+                    -bounding_radius,
+                    bounding_radius,
+                    -bounding_radius,
+                    bounding_radius,
+                    ortho_near,
+                    ortho_far,
+                )
+            };
 
             let view_proj = light_proj * light_view;
 
@@ -216,6 +282,26 @@ impl CsmData {
             cascades,
             split_depths,
         }
+    }
+
+    pub fn compute(
+        camera_view: Mat4,
+        fov_y_rad: f32,
+        aspect: f32,
+        sun_dir_to_light: Vec3,
+        config: CsmConfig,
+    ) -> Self {
+        Self::compute_internal(camera_view, fov_y_rad, aspect, sun_dir_to_light, config, true)
+    }
+
+    pub fn compute_standard_z(
+        camera_view: Mat4,
+        fov_y_rad: f32,
+        aspect: f32,
+        sun_dir_to_light: Vec3,
+        config: CsmConfig,
+    ) -> Self {
+        Self::compute_internal(camera_view, fov_y_rad, aspect, sun_dir_to_light, config, false)
     }
 
     pub fn select_cascade(&self, view_depth: f32) -> Option<usize> {
@@ -254,8 +340,8 @@ pub fn project_world_to_shadow_ndc(view_proj: Mat4, world_pos: Vec3) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use super::{
-        CASCADE_COUNT, CsmConfig, CsmData, compute_practical_splits, project_world_to_shadow_ndc,
-        view_space_frustum_corners,
+        CASCADE_COUNT, CsmConfig, CsmData, compute_camera_following_shadow_matrix,
+        compute_practical_splits, project_world_to_shadow_ndc, view_space_frustum_corners,
     };
     use bbe_core::{Mat4, Vec3};
 
@@ -349,6 +435,40 @@ mod tests {
                 ndc_farther.z
             );
         }
+    }
+
+    #[test]
+    fn standard_z_csm_and_camera_following_shadow_matrix_map_closer_to_smaller_depth() {
+        let config = CsmConfig::default();
+        let camera_view = Mat4::look_at_rh(Vec3::new(0.0, 4.0, 12.0), Vec3::ZERO, Vec3::Y);
+        let sun_dir = Vec3::new(0.58, 0.68, 0.45).normalize();
+        let csm_std = CsmData::compute_standard_z(
+            camera_view,
+            50.0_f32.to_radians(),
+            16.0 / 9.0,
+            sun_dir,
+            config,
+        );
+        let closer = sun_dir * 2.0;
+        let farther = -sun_dir * 2.0;
+        let ndc_c = project_world_to_shadow_ndc(csm_std.cascades[0].view_proj, closer);
+        let ndc_f = project_world_to_shadow_ndc(csm_std.cascades[0].view_proj, farther);
+        assert!(ndc_c.z < ndc_f.z);
+
+        let mat_a = compute_camera_following_shadow_matrix(Vec3::new(10.0, 0.0, -5.0), sun_dir, 14.0, 1024);
+        let mat_b = compute_camera_following_shadow_matrix(Vec3::new(10.17, 0.0, -4.83), sun_dir, 14.0, 1024);
+        let focus = Vec3::new(10.0, 0.0, -5.0);
+        let ndc_focus = project_world_to_shadow_ndc(mat_a, focus);
+        assert!(ndc_focus.x.abs() < 0.05);
+        assert!(ndc_focus.y.abs() < 0.05);
+        assert!(ndc_focus.z > 0.0 && ndc_focus.z < 1.0);
+        let ndc_focus_closer = project_world_to_shadow_ndc(mat_a, focus + sun_dir * 3.0);
+        assert!(ndc_focus_closer.z < ndc_focus.z);
+
+        let tx_a = (project_world_to_shadow_ndc(mat_a, focus).x * 0.5 + 0.5) * 1024.0;
+        let tx_b = (project_world_to_shadow_ndc(mat_b, focus).x * 0.5 + 0.5) * 1024.0;
+        let dx = tx_b - tx_a;
+        assert!((dx - dx.round()).abs() < 1e-3);
     }
 
     #[test]
@@ -471,5 +591,26 @@ mod tests {
             gpu.light_view_proj[1],
             csm.cascades[1].view_proj.to_cols_array_2d()
         );
+    }
+
+    #[test]
+    fn camera_following_shadow_matrix_honors_and_clamps_shadow_distance() {
+        let sun_dir = Vec3::new(0.45, 0.78, 0.42).normalize();
+        let focus = Vec3::ZERO;
+        let mat_tight = compute_camera_following_shadow_matrix(focus, sun_dir, 12.0, 1024);
+        let mat_below = compute_camera_following_shadow_matrix(focus, sun_dir, 4.0, 1024);
+        let mat_default = compute_camera_following_shadow_matrix(focus, sun_dir, 36.0, 1024);
+        let mat_wide = compute_camera_following_shadow_matrix(focus, sun_dir, 120.0, 1024);
+        let mat_above = compute_camera_following_shadow_matrix(focus, sun_dir, 240.0, 1024);
+
+        assert_eq!(mat_tight, mat_below);
+        assert_eq!(mat_wide, mat_above);
+        assert_ne!(mat_tight, mat_default);
+        assert_ne!(mat_default, mat_wide);
+
+        let probe = Vec3::new(10.0, 0.0, 0.0);
+        let ndc_tight = project_world_to_shadow_ndc(mat_tight, probe);
+        let ndc_wide = project_world_to_shadow_ndc(mat_wide, probe);
+        assert!(ndc_tight.x.abs() > ndc_wide.x.abs());
     }
 }

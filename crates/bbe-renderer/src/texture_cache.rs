@@ -5,6 +5,27 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const MAX_TEXTURE_DIM: u32 = 1024;
+pub const MAX_CACHED_TEXTURES: usize = 128;
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum TextureColorSpace {
+    Srgb,
+    Linear,
+}
+
+impl TextureColorSpace {
+    pub fn vk_format(self) -> vk::Format {
+        match self {
+            Self::Srgb => vk::Format::R8G8B8A8_SRGB,
+            Self::Linear => vk::Format::R8G8B8A8_UNORM,
+        }
+    }
+}
+
+pub fn compute_mip_levels(width: u32, height: u32) -> u32 {
+    let max_dim = width.max(height).max(1);
+    (max_dim as f32).log2().floor() as u32 + 1
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecodedTexture {
@@ -52,14 +73,30 @@ pub struct GpuTexture {
     pub view: vk::ImageView,
     pub width: u32,
     pub height: u32,
+    pub mip_levels: u32,
+}
+
+struct CachedTextureEntry {
+    texture: GpuTexture,
+    last_used: u64,
+}
+
+struct DeferredDestroyItem {
+    retire_frame: u64,
+    texture: GpuTexture,
 }
 
 pub struct GpuTextureCache {
     white_default: GpuTexture,
     black_default: GpuTexture,
+    flat_normal_default: GpuTexture,
+    white_linear_default: GpuTexture,
     sampler: vk::Sampler,
-    entries: HashMap<String, GpuTexture>,
-    failed_paths: HashSet<String>,
+    entries: HashMap<(String, TextureColorSpace), CachedTextureEntry>,
+    failed_paths: HashSet<(String, TextureColorSpace)>,
+    deferred_destroy: Vec<DeferredDestroyItem>,
+    access_counter: u64,
+    current_frame: u64,
 }
 
 impl GpuTextureCache {
@@ -77,7 +114,8 @@ impl GpuTextureCache {
             .address_mode_u(vk::SamplerAddressMode::REPEAT)
             .address_mode_v(vk::SamplerAddressMode::REPEAT)
             .address_mode_w(vk::SamplerAddressMode::REPEAT)
-            .max_lod(1.0);
+            .min_lod(0.0)
+            .max_lod(vk::LOD_CLAMP_NONE);
         let sampler = unsafe { device.create_sampler(&sampler_ci, None) }
             .map_err(RenderError::Vulkan)?;
 
@@ -91,6 +129,11 @@ impl GpuTextureCache {
             height: 1,
             rgba: vec![0, 0, 0, 255],
         };
+        let flat_normal_tex = DecodedTexture {
+            width: 1,
+            height: 1,
+            rgba: vec![128, 128, 255, 255],
+        };
 
         let white_default = match upload_rgba8_texture(
             instance,
@@ -99,6 +142,7 @@ impl GpuTextureCache {
             queue,
             command_pool,
             &white_tex,
+            TextureColorSpace::Srgb,
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -114,6 +158,7 @@ impl GpuTextureCache {
             queue,
             command_pool,
             &black_tex,
+            TextureColorSpace::Srgb,
         ) {
             Ok(t) => t,
             Err(e) => {
@@ -125,12 +170,58 @@ impl GpuTextureCache {
             }
         };
 
+        let flat_normal_default = match upload_rgba8_texture(
+            instance,
+            physical_device,
+            device,
+            queue,
+            command_pool,
+            &flat_normal_tex,
+            TextureColorSpace::Linear,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                unsafe {
+                    destroy_gpu_texture(device, &black_default);
+                    destroy_gpu_texture(device, &white_default);
+                    device.destroy_sampler(sampler, None);
+                }
+                return Err(e);
+            }
+        };
+
+        let white_linear_default = match upload_rgba8_texture(
+            instance,
+            physical_device,
+            device,
+            queue,
+            command_pool,
+            &white_tex,
+            TextureColorSpace::Linear,
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                unsafe {
+                    destroy_gpu_texture(device, &flat_normal_default);
+                    destroy_gpu_texture(device, &black_default);
+                    destroy_gpu_texture(device, &white_default);
+                    device.destroy_sampler(sampler, None);
+                }
+                return Err(e);
+            }
+        };
+
         Ok(Self {
             white_default,
             black_default,
+            flat_normal_default,
+            white_linear_default,
             sampler,
             entries: HashMap::new(),
             failed_paths: HashSet::new(),
+            deferred_destroy: Vec::new(),
+            access_counter: 0,
+            current_frame: 0,
         })
     }
 
@@ -146,12 +237,59 @@ impl GpuTextureCache {
         self.black_default.view
     }
 
+    pub fn flat_normal_view(&self) -> vk::ImageView {
+        self.flat_normal_default.view
+    }
+
+    pub fn white_linear_view(&self) -> vk::ImageView {
+        self.white_linear_default.view
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn pending_destroy_count(&self) -> usize {
+        self.deferred_destroy.len()
+    }
+
+    pub fn begin_frame(&mut self, device: &ash::Device, frame_index: u64) {
+        self.current_frame = frame_index;
+        let mut idx = 0;
+        while idx < self.deferred_destroy.len() {
+            if self.deferred_destroy[idx].retire_frame <= frame_index {
+                let item = self.deferred_destroy.swap_remove(idx);
+                unsafe {
+                    destroy_gpu_texture(device, &item.texture);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    fn evict_if_full(&mut self) {
+        while self.entries.len() >= MAX_CACHED_TEXTURES {
+            let lru_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone());
+            if let Some(key) = lru_key {
+                if let Some(removed) = self.entries.remove(&key) {
+                    self.deferred_destroy.push(DeferredDestroyItem {
+                        retire_frame: self.current_frame.saturating_add(3),
+                        texture: removed.texture,
+                    });
+                }
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn get_or_load(
@@ -163,16 +301,41 @@ impl GpuTextureCache {
         command_pool: vk::CommandPool,
         path: &str,
     ) -> Option<vk::ImageView> {
-        if let Some(existing) = self.entries.get(path) {
-            return Some(existing.view);
+        self.get_or_load_with_space(
+            instance,
+            physical_device,
+            device,
+            queue,
+            command_pool,
+            path,
+            TextureColorSpace::Srgb,
+        )
+    }
+
+    pub fn get_or_load_with_space(
+        &mut self,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        queue: vk::Queue,
+        command_pool: vk::CommandPool,
+        path: &str,
+        color_space: TextureColorSpace,
+    ) -> Option<vk::ImageView> {
+        let key = (path.to_string(), color_space);
+        self.access_counter = self.access_counter.saturating_add(1);
+        let stamp = self.access_counter;
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.last_used = stamp;
+            return Some(existing.texture.view);
         }
-        if self.failed_paths.contains(path) {
+        if self.failed_paths.contains(&key) {
             return None;
         }
         let decoded = match decode_image_file(Path::new(path)) {
             Ok(tex) => tex,
             Err(_) => {
-                self.failed_paths.insert(path.to_string());
+                self.failed_paths.insert(key);
                 return None;
             }
         };
@@ -183,14 +346,22 @@ impl GpuTextureCache {
             queue,
             command_pool,
             &decoded,
+            color_space,
         ) {
             Ok(gpu_tex) => {
+                self.evict_if_full();
                 let view = gpu_tex.view;
-                self.entries.insert(path.to_string(), gpu_tex);
+                self.entries.insert(
+                    key,
+                    CachedTextureEntry {
+                        texture: gpu_tex,
+                        last_used: stamp,
+                    },
+                );
                 Some(view)
             }
             Err(_) => {
-                self.failed_paths.insert(path.to_string());
+                self.failed_paths.insert(key);
                 None
             }
         }
@@ -206,8 +377,35 @@ impl GpuTextureCache {
         key: &str,
         decoded: &DecodedTexture,
     ) -> Result<vk::ImageView, RenderError> {
-        if let Some(existing) = self.entries.get(key) {
-            return Ok(existing.view);
+        self.upload_decoded_with_space(
+            instance,
+            physical_device,
+            device,
+            queue,
+            command_pool,
+            key,
+            decoded,
+            TextureColorSpace::Srgb,
+        )
+    }
+
+    pub fn upload_decoded_with_space(
+        &mut self,
+        instance: &ash::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: &ash::Device,
+        queue: vk::Queue,
+        command_pool: vk::CommandPool,
+        key: &str,
+        decoded: &DecodedTexture,
+        color_space: TextureColorSpace,
+    ) -> Result<vk::ImageView, RenderError> {
+        let full_key = (key.to_string(), color_space);
+        self.access_counter = self.access_counter.saturating_add(1);
+        let stamp = self.access_counter;
+        if let Some(existing) = self.entries.get_mut(&full_key) {
+            existing.last_used = stamp;
+            return Ok(existing.texture.view);
         }
         let gpu_tex = upload_rgba8_texture(
             instance,
@@ -216,28 +414,45 @@ impl GpuTextureCache {
             queue,
             command_pool,
             decoded,
+            color_space,
         )?;
+        self.evict_if_full();
         let view = gpu_tex.view;
-        self.failed_paths.remove(key);
-        self.entries.insert(key.to_string(), gpu_tex);
+        self.failed_paths.remove(&full_key);
+        self.entries.insert(
+            full_key,
+            CachedTextureEntry {
+                texture: gpu_tex,
+                last_used: stamp,
+            },
+        );
         Ok(view)
     }
 
-    pub fn invalidate(&mut self, device: &ash::Device, path: &str) {
-        self.failed_paths.remove(path);
-        if let Some(old) = self.entries.remove(path) {
-            unsafe {
-                destroy_gpu_texture(device, &old);
+    pub fn invalidate(&mut self, _device: &ash::Device, path: &str) {
+        for space in [TextureColorSpace::Srgb, TextureColorSpace::Linear] {
+            let key = (path.to_string(), space);
+            self.failed_paths.remove(&key);
+            if let Some(old) = self.entries.remove(&key) {
+                self.deferred_destroy.push(DeferredDestroyItem {
+                    retire_frame: self.current_frame.saturating_add(3),
+                    texture: old.texture,
+                });
             }
         }
     }
 
     pub fn destroy(&mut self, device: &ash::Device) {
         unsafe {
-            for (_, tex) in self.entries.drain() {
-                destroy_gpu_texture(device, &tex);
+            for (_, entry) in self.entries.drain() {
+                destroy_gpu_texture(device, &entry.texture);
+            }
+            for item in self.deferred_destroy.drain(..) {
+                destroy_gpu_texture(device, &item.texture);
             }
             self.failed_paths.clear();
+            destroy_gpu_texture(device, &self.white_linear_default);
+            destroy_gpu_texture(device, &self.flat_normal_default);
             destroy_gpu_texture(device, &self.black_default);
             destroy_gpu_texture(device, &self.white_default);
             device.destroy_sampler(self.sampler, None);
@@ -272,6 +487,18 @@ fn find_memory_type(
     Err(RenderError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
 }
 
+fn format_supports_linear_blit(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    format: vk::Format,
+) -> bool {
+    let props = unsafe { instance.get_physical_device_format_properties(physical_device, format) };
+    let required = vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+        | vk::FormatFeatureFlags::BLIT_SRC
+        | vk::FormatFeatureFlags::BLIT_DST;
+    props.optimal_tiling_features.contains(required)
+}
+
 fn upload_rgba8_texture(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -279,6 +506,7 @@ fn upload_rgba8_texture(
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     tex: &DecodedTexture,
+    color_space: TextureColorSpace,
 ) -> Result<GpuTexture, RenderError> {
     let expected_bytes = (tex.width as usize)
         .saturating_mul(tex.height as usize)
@@ -286,6 +514,15 @@ fn upload_rgba8_texture(
     if tex.width == 0 || tex.height == 0 || tex.rgba.len() != expected_bytes {
         return Err(RenderError::Vulkan(vk::Result::ERROR_INITIALIZATION_FAILED));
     }
+
+    let format = color_space.vk_format();
+    let can_gen_mips = (tex.width > 1 || tex.height > 1)
+        && format_supports_linear_blit(instance, physical_device, format);
+    let mip_levels = if can_gen_mips {
+        compute_mip_levels(tex.width, tex.height)
+    } else {
+        1
+    };
 
     let size_bytes = tex.rgba.len() as vk::DeviceSize;
     let staging_ci = vk::BufferCreateInfo::default()
@@ -317,19 +554,27 @@ fn upload_rgba8_texture(
         device.unmap_memory(staging_mem);
     }
 
+    let usage = if mip_levels > 1 {
+        vk::ImageUsageFlags::TRANSFER_SRC
+            | vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::SAMPLED
+    } else {
+        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED
+    };
+
     let image_ci = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
-        .format(vk::Format::R8G8B8A8_SRGB)
+        .format(format)
         .extent(vk::Extent3D {
             width: tex.width,
             height: tex.height,
             depth: 1,
         })
-        .mip_levels(1)
+        .mip_levels(mip_levels)
         .array_layers(1)
         .samples(vk::SampleCountFlags::TYPE_1)
         .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED)
+        .usage(usage)
         .sharing_mode(vk::SharingMode::EXCLUSIVE)
         .initial_layout(vk::ImageLayout::UNDEFINED);
     let image = unsafe { device.create_image(&image_ci, None) }.map_err(|e| {
@@ -397,10 +642,10 @@ fn upload_rgba8_texture(
             &vk::CommandBufferBeginInfo::default()
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
         )?;
-        let range = vk::ImageSubresourceRange {
+        let all_mips_range = vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
-            level_count: 1,
+            level_count: mip_levels,
             base_array_layer: 0,
             layer_count: 1,
         };
@@ -410,7 +655,7 @@ fn upload_rgba8_texture(
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(image)
-            .subresource_range(range)
+            .subresource_range(all_mips_range)
             .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
         device.cmd_pipeline_barrier(
@@ -446,13 +691,115 @@ fn upload_rgba8_texture(
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
             &region,
         );
-        let to_read = [vk::ImageMemoryBarrier::default()
+
+        let mut mip_w = tex.width as i32;
+        let mut mip_h = tex.height as i32;
+        for level in 1..mip_levels {
+            let prev_range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: level - 1,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            let prev_to_src = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(prev_range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &prev_to_src,
+            );
+
+            let next_w = (mip_w / 2).max(1);
+            let next_h = (mip_h / 2).max(1);
+            let blit = [vk::ImageBlit {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level - 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: mip_w,
+                        y: mip_h,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: level,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_offsets: [
+                    vk::Offset3D { x: 0, y: 0, z: 0 },
+                    vk::Offset3D {
+                        x: next_w,
+                        y: next_h,
+                        z: 1,
+                    },
+                ],
+            }];
+            device.cmd_blit_image(
+                cmd,
+                image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &blit,
+                vk::Filter::LINEAR,
+            );
+
+            let prev_to_read = [vk::ImageMemoryBarrier::default()
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(prev_range)
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
+            device.cmd_pipeline_barrier(
+                cmd,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &prev_to_read,
+            );
+
+            mip_w = next_w;
+            mip_h = next_h;
+        }
+
+        let last_range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: mip_levels - 1,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        let last_to_read = [vk::ImageMemoryBarrier::default()
             .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(image)
-            .subresource_range(range)
+            .subresource_range(last_range)
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)];
         device.cmd_pipeline_barrier(
@@ -462,7 +809,7 @@ fn upload_rgba8_texture(
             vk::DependencyFlags::empty(),
             &[],
             &[],
-            &to_read,
+            &last_to_read,
         );
         device.end_command_buffer(cmd)?;
         let cmd_bufs = [cmd];
@@ -489,11 +836,11 @@ fn upload_rgba8_texture(
     let view_ci = vk::ImageViewCreateInfo::default()
         .image(image)
         .view_type(vk::ImageViewType::TYPE_2D)
-        .format(vk::Format::R8G8B8A8_SRGB)
+        .format(format)
         .subresource_range(vk::ImageSubresourceRange {
             aspect_mask: vk::ImageAspectFlags::COLOR,
             base_mip_level: 0,
-            level_count: 1,
+            level_count: mip_levels,
             base_array_layer: 0,
             layer_count: 1,
         });
@@ -511,12 +858,17 @@ fn upload_rgba8_texture(
         view,
         width: tex.width,
         height: tex.height,
+        mip_levels,
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_TEXTURE_DIM, decode_image_bytes, decode_image_file};
+    use super::{
+        MAX_CACHED_TEXTURES, MAX_TEXTURE_DIM, TextureColorSpace, compute_mip_levels,
+        decode_image_bytes, decode_image_file,
+    };
+    use ash::vk;
     use image::{ColorType, ImageEncoder};
     use std::path::Path;
 
@@ -561,5 +913,18 @@ mod tests {
         assert!(decode_image_bytes(&[]).is_err());
         assert!(decode_image_bytes(b"not-an-image").is_err());
         assert!(decode_image_file(Path::new("/nonexistent/bbe_missing_tex.png")).is_err());
+    }
+
+    #[test]
+    fn color_space_and_mip_level_helpers_match_expectations() {
+        assert_eq!(TextureColorSpace::Srgb.vk_format(), vk::Format::R8G8B8A8_SRGB);
+        assert_eq!(
+            TextureColorSpace::Linear.vk_format(),
+            vk::Format::R8G8B8A8_UNORM
+        );
+        assert_eq!(compute_mip_levels(1, 1), 1);
+        assert_eq!(compute_mip_levels(2, 2), 2);
+        assert_eq!(compute_mip_levels(1024, 512), 11);
+        assert_eq!(MAX_CACHED_TEXTURES, 128);
     }
 }

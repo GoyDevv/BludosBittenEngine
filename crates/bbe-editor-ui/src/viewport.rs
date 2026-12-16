@@ -60,6 +60,7 @@ pub fn set_camera_focus_lock(ctx: &egui::Context, enabled: bool) {
 
 const THUMBSTICK_STATE_ID: &str = "bbe_editor_dynamic_thumbstick";
 const THUMBSTICK_PENDING_ID: &str = "bbe_editor_dynamic_thumbstick_pending";
+const THUMBSTICK_ELEVATION_ID: &str = "bbe_editor_thumbstick_elevation";
 const THUMBSTICK_MAX_RADIUS: f32 = 44.0;
 const THUMBSTICK_KNOB_RADIUS: f32 = 18.0;
 const THUMBSTICK_DRAG_THRESHOLD: f32 = 4.0;
@@ -96,6 +97,14 @@ pub fn editor_thumbstick_active(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
         d.get_temp::<DynamicThumbstickState>(Id::new(THUMBSTICK_STATE_ID))
             .is_some_and(|s| s.active)
+    })
+}
+
+#[allow(dead_code)]
+pub fn editor_thumbstick_elevation(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| {
+        d.get_temp::<f32>(Id::new(THUMBSTICK_ELEVATION_ID))
+            .unwrap_or(0.0)
     })
 }
 
@@ -141,6 +150,7 @@ fn update_and_render_dynamic_thumbstick(
     tool_rect: Rect,
     bottom_pill_rect: Option<Rect>,
     blocked_by_overlay: bool,
+    _actions: &mut Vec<StudioAction>,
 ) -> (bool, bool) {
     let ctx = ui.ctx();
     if studio.playtest_running
@@ -150,6 +160,7 @@ fn update_and_render_dynamic_thumbstick(
     {
         ctx.data_mut(|d| {
             d.insert_temp(Id::new(THUMBSTICK_STATE_ID), DynamicThumbstickState::default());
+            d.insert_temp(Id::new(THUMBSTICK_ELEVATION_ID), 0.0_f32);
             d.remove::<ThumbstickPending>(Id::new(THUMBSTICK_PENDING_ID));
         });
         return (false, false);
@@ -236,7 +247,9 @@ fn update_and_render_dynamic_thumbstick(
         }
     });
 
+    let mut elevation = 0.0_f32;
     if state.active {
+        set_camera_focus_lock(ctx, false);
         let painter = ui.painter().with_clip_rect(vp_rect);
         painter.circle(
             state.origin,
@@ -275,8 +288,56 @@ fn update_and_render_dynamic_thumbstick(
             5.0,
             Color32::from_rgba_unmultiplied(255, 255, 255, 68),
         );
+        let elev_x = (state.origin.x + THUMBSTICK_MAX_RADIUS + 26.0)
+            .min(vp_rect.right() - 22.0);
+        let up_min_y = vp_rect.top() + 20.0;
+        let up_max_y = (vp_rect.bottom() - 56.0).max(up_min_y);
+        let up_center = pos2(
+            elev_x,
+            (state.origin.y - 20.0).clamp(up_min_y, up_max_y),
+        );
+        let down_min_y = vp_rect.top() + 56.0;
+        let down_max_y = (vp_rect.bottom() - 20.0).max(down_min_y);
+        let down_center = pos2(
+            elev_x,
+            (state.origin.y + 20.0).clamp(down_min_y, down_max_y),
+        );
+        for (btn_id, center, icon, dir) in [
+            ("bbe_thumb_elev_up", up_center, icons::CHEVRON_UP, 1.0_f32),
+            ("bbe_thumb_elev_dn", down_center, icons::CHEVRON_DOWN, -1.0_f32),
+        ] {
+            let r = Rect::from_center_size(center, vec2(32.0, 32.0));
+            let resp = ui.interact(r, Id::new(btn_id), Sense::click_and_drag());
+            let active_btn = resp.is_pointer_button_down_on() || resp.clicked() || resp.hovered();
+            if resp.is_pointer_button_down_on() || resp.clicked() {
+                elevation += dir;
+            }
+            painter.circle(
+                center,
+                15.0,
+                if active_btn {
+                    Color32::from_rgba_unmultiplied(236, 240, 248, 56)
+                } else {
+                    Color32::from_rgba_unmultiplied(18, 21, 28, 170)
+                },
+                Stroke::new(
+                    1.2_f32,
+                    Color32::from_rgba_unmultiplied(232, 238, 248, if active_btn { 220 } else { 140 }),
+                ),
+            );
+            painter.text(
+                center,
+                Align2::CENTER_CENTER,
+                icon,
+                FontId::proportional(14.0),
+                if active_btn { ICON_ACTIVE } else { ICON_INACTIVE },
+            );
+        }
         ctx.request_repaint();
     }
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new(THUMBSTICK_ELEVATION_ID), elevation);
+    });
 
     (consumed, suppress_orbit)
 }
@@ -306,15 +367,15 @@ pub fn ui_control_rect(viewport: Rect, props: &UiControlProps) -> Rect {
 }
 
 pub fn gizmo_toolbar_rect(vp_rect: Rect) -> Rect {
-    if vp_rect.height() < 224.0 {
+    if vp_rect.height() < 284.0 {
         Rect::from_min_size(
             pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0),
-            vec2(212.0, 36.0),
+            vec2(276.0, 36.0),
         )
     } else {
         Rect::from_min_size(
             pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0),
-            vec2(36.0, 212.0),
+            vec2(36.0, 276.0),
         )
     }
 }
@@ -335,7 +396,7 @@ pub fn view_mode_bar_rect(vp_rect: Rect) -> Rect {
 }
 
 pub fn orientation_cube_rect(vp_rect: Rect) -> Rect {
-    let cube_size = 60.0;
+    let cube_size = 68.0;
     let show_bar = vp_rect.width() >= 220.0 && vp_rect.height() >= 52.0;
     let cube_y = if show_bar {
         vp_rect.top() + 44.0
@@ -435,14 +496,22 @@ pub fn render_3d_viewport_overlay(
         egui::StrokeKind::Inside,
     );
 
-    let has_selection = studio.selected_node_id.is_some();
+    let selected_is_env = studio
+        .selected_node_id
+        .and_then(|id| studio.scene.node_by_id(id))
+        .is_some_and(|n| n.kind == NodeKind::Environment);
+    let selected_is_locked = studio
+        .selected_node_id
+        .and_then(|id| studio.scene.node_by_id(id))
+        .is_some_and(|n| n.locked);
+    let has_selection = studio.selected_node_id.is_some() && !selected_is_env;
     if !has_selection {
         set_camera_focus_lock(ui.ctx(), false);
     }
     let mut camera_locked = has_selection && camera_focus_lock_enabled(ui.ctx());
     let mut focus_emitted = false;
 
-    let short_vp = vp_rect.height() < 224.0;
+    let short_vp = vp_rect.height() < 284.0;
     let tool_rect = gizmo_toolbar_rect(vp_rect);
     let tool_block = ui.interact(
         tool_rect.intersect(vp_rect),
@@ -505,6 +574,26 @@ pub fn render_3d_viewport_overlay(
                     );
                 }
 
+                let (space_icon, space_tip) = if studio.gizmo_space_local {
+                    (icons::COMPASS, "Gizmo Space: Local (click for World)")
+                } else {
+                    (icons::GLOBE, "Gizmo Space: World (click for Local)")
+                };
+                if draw_capsule_icon_button(
+                    ui,
+                    btn_sz,
+                    space_icon,
+                    13.5,
+                    studio.gizmo_space_local,
+                    true,
+                    false,
+                    space_tip,
+                ) {
+                    studio.gizmo_space_local = !studio.gizmo_space_local;
+                    studio.bump_scene_revision();
+                    overlay_consumed = true;
+                }
+
                 if draw_capsule_icon_button(
                     ui,
                     btn_sz,
@@ -516,7 +605,22 @@ pub fn render_3d_viewport_overlay(
                     "Toggle Grid Snap",
                 ) {
                     studio.snap_enabled = !studio.snap_enabled;
+                    studio.settings.snap_transforms = studio.snap_enabled;
                     studio.bump_scene_revision();
+                    overlay_consumed = true;
+                }
+
+                if draw_capsule_icon_button(
+                    ui,
+                    btn_sz,
+                    icons::SLIDERS_HORIZONTAL,
+                    13.0,
+                    studio.snap_popover_open,
+                    true,
+                    false,
+                    "Snap Increments",
+                ) {
+                    studio.snap_popover_open = !studio.snap_popover_open;
                     overlay_consumed = true;
                 }
 
@@ -563,6 +667,102 @@ pub fn render_3d_viewport_overlay(
         });
     });
 
+    let mut snap_pop_rect: Option<Rect> = None;
+    if studio.snap_popover_open {
+        let pop_pos = if short_vp {
+            pos2(tool_rect.left(), tool_rect.bottom() + 6.0)
+        } else {
+            pos2(tool_rect.right() + 6.0, tool_rect.top() + 120.0)
+        };
+        let pop_rect = Rect::from_min_size(
+            pos2(
+                pop_pos.x.min((vp_rect.right() - 186.0).max(vp_rect.left() + 4.0)),
+                pop_pos.y.min((vp_rect.bottom() - 126.0).max(vp_rect.top() + 4.0)),
+            ),
+            vec2(180.0, 118.0),
+        );
+        let pop_block = ui.interact(
+            pop_rect.intersect(vp_rect),
+            Id::new("bbe_snap_popover_block"),
+            Sense::click_and_drag(),
+        );
+        if pop_block.hovered() || pop_block.dragged() || pop_block.clicked() {
+            overlay_consumed = true;
+        }
+        ui.scope_builder(egui::UiBuilder::new().max_rect(pop_rect), |ui| {
+            ui.shrink_clip_rect(vp_rect);
+            capsule_frame(Margin::same(8)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Snap")
+                            .size(11.0)
+                            .strong()
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button(RichText::new(icons::X).size(10.0))
+                            .clicked()
+                        {
+                            studio.snap_popover_open = false;
+                            overlay_consumed = true;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Move").size(10.5).color(Palette::TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut studio.settings.translate_snap)
+                                    .speed(0.05)
+                                    .range(0.05..=10.0)
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            studio.bump_scene_revision();
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Rotate").size(10.5).color(Palette::TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut studio.settings.rotate_snap_deg)
+                                    .speed(1.0)
+                                    .range(1.0..=90.0)
+                                    .suffix("°")
+                                    .fixed_decimals(0),
+                            )
+                            .changed()
+                        {
+                            studio.bump_scene_revision();
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Scale").size(10.5).color(Palette::TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut studio.settings.scale_snap)
+                                    .speed(0.05)
+                                    .range(0.05..=5.0)
+                                    .fixed_decimals(2),
+                            )
+                            .changed()
+                        {
+                            studio.bump_scene_revision();
+                        }
+                    });
+                });
+            });
+        });
+        snap_pop_rect = Some(pop_rect);
+    }
+
     let show_bar = vp_rect.width() >= 220.0 && vp_rect.height() >= 52.0;
     let bar_rect = if show_bar {
         let r = view_mode_bar_rect(vp_rect);
@@ -574,7 +774,7 @@ pub fn render_3d_viewport_overlay(
         None
     };
 
-    let show_cube = vp_rect.height() >= 76.0 && vp_rect.width() >= 76.0;
+    let show_cube = studio.settings.show_orientation_cube && vp_rect.height() >= 76.0 && vp_rect.width() >= 76.0;
     let cube_rect = if show_cube {
         let r = orientation_cube_rect(vp_rect);
         if render_orientation_cube(ui, vp_rect, r, camera_yaw, camera_pitch, actions) {
@@ -619,11 +819,13 @@ pub fn render_3d_viewport_overlay(
     }
 
     let pointer_on_overlay = ui.rect_contains_pointer(tool_rect)
+        || snap_pop_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || bar_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || cube_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || bottom_pill_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || bg_resp.interact_pointer_pos().is_some_and(|p| {
             tool_rect.contains(p)
+                || snap_pop_rect.is_some_and(|r| r.contains(p))
                 || bar_rect.is_some_and(|r| r.contains(p))
                 || cube_rect.is_some_and(|r| r.contains(p))
                 || bottom_pill_rect.is_some_and(|r| r.contains(p))
@@ -636,6 +838,7 @@ pub fn render_3d_viewport_overlay(
         tool_rect,
         bottom_pill_rect,
         overlay_consumed || pointer_on_overlay,
+        actions,
     );
     if thumb_consumed {
         overlay_consumed = true;
@@ -647,16 +850,22 @@ pub fn render_3d_viewport_overlay(
         && studio.panel_layout.active_splitter.is_none()
         && studio.ui_drag_state.is_none();
 
-    if allow_vp_input {
+    if !allow_vp_input {
+        studio.gizmo_drag_start = None;
+    } else {
+        let orbit_sens = studio.settings.orbit_sensitivity.clamp(0.1, 4.0);
+        let pan_sens = studio.settings.pan_sensitivity.clamp(0.1, 4.0);
+        let zoom_sens = studio.settings.zoom_sensitivity.clamp(0.1, 4.0);
+        let invert_y = if studio.settings.invert_orbit_y { -1.0 } else { 1.0 };
+
         let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
         if bg_resp.hovered() && scroll_y.abs() > 0.1 {
-            actions.push(StudioAction::ZoomCamera(-scroll_y * 0.015));
+            actions.push(StudioAction::ZoomCamera(-scroll_y * 0.015 * zoom_sens));
         }
 
         if bg_resp.drag_started_by(egui::PointerButton::Primary) {
             if let Some(pos) = bg_resp.interact_pointer_pos() {
-                if studio.selected_node_id.is_some() && studio.gizmo_mode != GizmoMode::Select {
-                    studio.push_undo();
+                if has_selection && !selected_is_locked && studio.gizmo_mode != GizmoMode::Select {
                     let nx = ((pos.x - vp_rect.left()) / vp_rect.width().max(1.0)).clamp(0.0, 1.0);
                     let ny = ((pos.y - vp_rect.top()) / vp_rect.height().max(1.0)).clamp(0.0, 1.0);
                     studio.gizmo_drag_start = Some([nx, ny]);
@@ -681,7 +890,10 @@ pub fn render_3d_viewport_overlay(
             } else if !thumb_suppress_orbit {
                 let d = bg_resp.drag_delta();
                 if d.length_sq() > 0.01 {
-                    actions.push(StudioAction::OrbitCamera(-d.x * 0.008, -d.y * 0.008));
+                    actions.push(StudioAction::OrbitCamera(
+                        -d.x * 0.008 * orbit_sens,
+                        -d.y * 0.008 * orbit_sens * invert_y,
+                    ));
                 }
             }
         }
@@ -693,7 +905,9 @@ pub fn render_3d_viewport_overlay(
         {
             let d = bg_resp.drag_delta();
             if d.length_sq() > 0.01 {
-                actions.push(StudioAction::PanCamera(-d.x * 0.015, d.y * 0.015));
+                set_camera_focus_lock(ui.ctx(), false);
+                let pan_scale = studio.camera_dist.max(1.0) * 0.0022 * pan_sens;
+                actions.push(StudioAction::PanCamera(-d.x * pan_scale, d.y * pan_scale));
             }
         }
         if bg_resp.clicked_by(egui::PointerButton::Primary) {
@@ -727,7 +941,7 @@ fn render_bottom_action_pill(
         consumed = true;
     }
 
-    let has_selection = studio.selected_node_id.is_some();
+    let has_selection = studio.selected_node_id.and_then(|id| studio.scene.node_by_id(id)).is_some_and(|n| n.kind != NodeKind::Environment && !n.locked);
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(pill_rect), |ui| {
         ui.shrink_clip_rect(vp_rect);
@@ -824,7 +1038,14 @@ fn render_view_mode_bar(
         consumed = true;
     }
 
-    let has_selection = studio.selected_node_id.is_some();
+    let focus_target_id = studio
+        .selected_node_id
+        .filter(|id| {
+            studio
+                .scene
+                .node_by_id(*id)
+                .is_some_and(|n| n.kind != NodeKind::Environment)
+        });
 
     ui.scope_builder(
         egui::UiBuilder::new()
@@ -888,15 +1109,17 @@ fn render_view_mode_bar(
                         icons::FOCUS,
                         24.0,
                         false,
-                        has_selection,
-                        if has_selection {
+                        true,
+                        if focus_target_id.is_some() {
                             "Teleport / Focus Camera to Selected (F)"
                         } else {
-                            "Select a node to focus camera"
+                            "Frame All Scene Objects (F)"
                         },
                     ) {
-                        if let Some(sel_id) = studio.selected_node_id {
+                        if let Some(sel_id) = focus_target_id {
                             actions.push(StudioAction::FocusNode(sel_id));
+                        } else {
+                            actions.push(StudioAction::FrameAll);
                         }
                         consumed = true;
                     }
@@ -1103,62 +1326,6 @@ fn point_in_convex_quad(p: Pos2, quad: &[Pos2; 4]) -> bool {
     sign != 0.0
 }
 
-fn draw_axis_stalk_and_orb(
-    painter: &egui::Painter,
-    start_pos: Pos2,
-    orb_pos: Pos2,
-    base_col: Color32,
-    label: &str,
-    is_front: bool,
-) {
-    let alpha_scale = if is_front { 1.0_f32 } else { 0.58_f32 };
-    let stalk_col = Color32::from_rgba_unmultiplied(
-        base_col.r(),
-        base_col.g(),
-        base_col.b(),
-        (235.0 * alpha_scale) as u8,
-    );
-    let orb_col = Color32::from_rgba_unmultiplied(
-        base_col.r(),
-        base_col.g(),
-        base_col.b(),
-        (248.0 * alpha_scale) as u8,
-    );
-    let delta = orb_pos - start_pos;
-    let len = delta.length();
-    if len > 1.5 {
-        let perp = vec2(-delta.y / len, delta.x / len);
-        let bw = if is_front { 1.35 } else { 1.05 };
-        let tw = if is_front { 0.65 } else { 0.5 };
-        let stalk = vec![
-            start_pos + perp * bw,
-            start_pos - perp * bw,
-            orb_pos - perp * tw,
-            orb_pos + perp * tw,
-        ];
-        painter.add(egui::Shape::convex_polygon(stalk, stalk_col, Stroke::NONE));
-    }
-    let orb_r = if is_front { 5.2 } else { 4.1 };
-    painter.circle_filled(
-        orb_pos,
-        orb_r + 0.8,
-        Color32::from_rgba_unmultiplied(10, 12, 18, if is_front { 210 } else { 135 }),
-    );
-    painter.circle_filled(orb_pos, orb_r, orb_col);
-    painter.circle_filled(
-        orb_pos + vec2(-1.4, -1.4),
-        if is_front { 1.5 } else { 1.1 },
-        Color32::from_rgba_unmultiplied(255, 255, 255, if is_front { 125 } else { 62 }),
-    );
-    painter.text(
-        orb_pos,
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(if is_front { 7.6 } else { 6.6 }),
-        Color32::from_rgba_unmultiplied(255, 255, 255, if is_front { 250 } else { 172 }),
-    );
-}
-
 fn render_orientation_cube(
     ui: &mut egui::Ui,
     vp_rect: Rect,
@@ -1181,7 +1348,7 @@ fn render_orientation_cube(
 
     let center = cube_rect.center();
     let d = 4.6_f32;
-    let scale = 56.0_f32;
+    let scale = 64.0_f32;
     let project = |p: [f32; 3]| -> (Pos2, f32) {
         let vx = dot3(p, basis_r);
         let vy = dot3(p, basis_u);
@@ -1209,6 +1376,7 @@ fn render_orientation_cube(
         up_3d: [f32; 3],
         label: &'static str,
         snap: (f32, f32),
+        opposite_snap: (f32, f32),
     }
 
     let faces = [
@@ -1218,7 +1386,8 @@ fn render_orientation_cube(
             right_3d: [1.0, 0.0, 0.0],
             up_3d: [0.0, 0.0, -1.0],
             label: "TOP",
-            snap: (0.0, 1.48),
+            snap: (0.0, 1.553),
+            opposite_snap: (0.0, -1.553),
         },
         CubeFace {
             indices: [0, 4, 5, 1],
@@ -1226,7 +1395,8 @@ fn render_orientation_cube(
             right_3d: [1.0, 0.0, 0.0],
             up_3d: [0.0, 0.0, 1.0],
             label: "BOT",
-            snap: (0.0, -1.48),
+            snap: (0.0, -1.553),
+            opposite_snap: (0.0, 1.553),
         },
         CubeFace {
             indices: [4, 7, 6, 5],
@@ -1235,6 +1405,7 @@ fn render_orientation_cube(
             up_3d: [0.0, 1.0, 0.0],
             label: "FRONT",
             snap: (0.0, 0.0),
+            opposite_snap: (PI, 0.0),
         },
         CubeFace {
             indices: [0, 1, 2, 3],
@@ -1243,6 +1414,7 @@ fn render_orientation_cube(
             up_3d: [0.0, 1.0, 0.0],
             label: "BACK",
             snap: (PI, 0.0),
+            opposite_snap: (0.0, 0.0),
         },
         CubeFace {
             indices: [1, 5, 6, 2],
@@ -1251,6 +1423,7 @@ fn render_orientation_cube(
             up_3d: [0.0, 1.0, 0.0],
             label: "RIGHT",
             snap: (FRAC_PI_2, 0.0),
+            opposite_snap: (-FRAC_PI_2, 0.0),
         },
         CubeFace {
             indices: [0, 3, 7, 4],
@@ -1259,6 +1432,7 @@ fn render_orientation_cube(
             up_3d: [0.0, 1.0, 0.0],
             label: "LEFT",
             snap: (-FRAC_PI_2, 0.0),
+            opposite_snap: (FRAC_PI_2, 0.0),
         },
     ];
 
@@ -1271,6 +1445,7 @@ fn render_orientation_cube(
         facing: f32,
         label: &'static str,
         snap: (f32, f32),
+        opposite_snap: (f32, f32),
     }
 
     let mut visible: Vec<VisibleFace> = Vec::with_capacity(6);
@@ -1302,6 +1477,7 @@ fn render_orientation_cube(
             facing,
             label: f.label,
             snap: f.snap,
+            opposite_snap: f.opposite_snap,
         });
     }
     visible.sort_by(|a, b| a.avg_z.total_cmp(&b.avg_z));
@@ -1323,21 +1499,21 @@ fn render_orientation_cube(
 
     painter.circle_filled(
         center,
-        30.5,
+        33.0,
         Color32::from_rgba_unmultiplied(10, 12, 18, if cube_hovered { 84 } else { 52 }),
     );
     painter.circle_filled(
         center,
-        27.0,
+        29.5,
         Color32::from_rgba_unmultiplied(15, 18, 26, if cube_hovered { 172 } else { 132 }),
     );
     painter.circle_filled(
         center,
-        21.0,
+        23.0,
         Color32::from_rgba_unmultiplied(22, 26, 36, if cube_hovered { 116 } else { 78 }),
     );
 
-    let ring_r = 28.5_f32;
+    let ring_r = 31.0_f32;
     let ring_col = if cube_hovered {
         Color32::from_rgba_unmultiplied(220, 228, 244, 138)
     } else {
@@ -1357,19 +1533,19 @@ fn render_orientation_cube(
         Color32::from_rgba_unmultiplied(210, 218, 236, if cube_hovered { 140 } else { 64 }),
     );
     painter.line_segment(
-        [pos2(center.x + 26.2, center.y), pos2(center.x + 29.4, center.y)],
+        [pos2(center.x + 28.6, center.y), pos2(center.x + 31.8, center.y)],
         tick_stroke,
     );
     painter.line_segment(
-        [pos2(center.x - 26.2, center.y), pos2(center.x - 29.4, center.y)],
+        [pos2(center.x - 28.6, center.y), pos2(center.x - 31.8, center.y)],
         tick_stroke,
     );
     painter.line_segment(
-        [pos2(center.x, center.y + 26.2), pos2(center.x, center.y + 29.4)],
+        [pos2(center.x, center.y + 28.6), pos2(center.x, center.y + 31.8)],
         tick_stroke,
     );
 
-    let pip_y = center.y - 28.2;
+    let pip_y = center.y - 30.6;
     let pip_col = Color32::from_rgba_unmultiplied(
         0xE8,
         0xEE,
@@ -1390,55 +1566,6 @@ fn render_orientation_cube(
     ];
     painter.add(egui::Shape::convex_polygon(fang_left, pip_col, Stroke::NONE));
     painter.add(egui::Shape::convex_polygon(fang_right, pip_col, Stroke::NONE));
-
-    struct AxisStalk {
-        start: Pos2,
-        orb: Pos2,
-        orb_z: f32,
-        color: Color32,
-        label: &'static str,
-        snap: (f32, f32),
-    }
-
-    let mut axes: [AxisStalk; 3] = [
-        (
-            [1.0_f32, 0.0, 0.0],
-            Color32::from_rgb(0xE5, 0x48, 0x4D),
-            "X",
-            (FRAC_PI_2, 0.0),
-        ),
-        (
-            [0.0_f32, 1.0, 0.0],
-            Color32::from_rgb(0x30, 0xA4, 0x6C),
-            "Y",
-            (0.0, 1.48),
-        ),
-        (
-            [0.0_f32, 0.0, 1.0],
-            Color32::from_rgb(0x3B, 0x82, 0xF6),
-            "Z",
-            (0.0, 0.0),
-        ),
-    ]
-    .map(|(dir, color, label, snap)| {
-        let (start, _) = project([dir[0] * 0.88, dir[1] * 0.88, dir[2] * 0.88]);
-        let (orb, orb_z) = project([dir[0] * 1.52, dir[1] * 1.52, dir[2] * 1.52]);
-        AxisStalk {
-            start,
-            orb,
-            orb_z,
-            color,
-            label,
-            snap,
-        }
-    });
-    axes.sort_by(|a, b| a.orb_z.total_cmp(&b.orb_z));
-
-    for ax in &axes {
-        if ax.orb_z < 0.0 {
-            draw_axis_stalk_and_orb(&painter, ax.start, ax.orb, ax.color, ax.label, false);
-        }
-    }
 
     let key_light = normalize3([0.42, 0.78, 0.46]);
     let rim_light = normalize3([-0.55, 0.25, -0.80]);
@@ -1514,9 +1641,9 @@ fn render_orientation_cube(
 
         let label_alpha_norm = cube_face_label_alpha(vf.facing);
         if label_alpha_norm > 0.0 {
-            let alpha = (label_alpha_norm * 244.0) as u8;
-            let text_col = Color32::from_rgba_unmultiplied(0xF0, 0xF3, 0xFA, alpha);
-            let glyph_stroke = Stroke::new(1.15_f32, text_col);
+            let alpha = (label_alpha_norm * 248.0) as u8;
+            let text_col = Color32::from_rgba_unmultiplied(0xF4, 0xF7, 0xFC, alpha);
+            let glyph_stroke = Stroke::new(1.2_f32, text_col);
             let chars = vf.label.as_bytes();
             let count = chars.len() as f32;
             if count > 0.0 {
@@ -1551,12 +1678,6 @@ fn render_orientation_cube(
         }
     }
 
-    for ax in &axes {
-        if ax.orb_z >= 0.0 {
-            draw_axis_stalk_and_orb(&painter, ax.start, ax.orb, ax.color, ax.label, true);
-        }
-    }
-
     let mut consumed = resp.hovered() || resp.dragged() || resp.clicked();
     if resp.dragged() {
         let d = resp.drag_delta();
@@ -1566,20 +1687,15 @@ fn render_orientation_cube(
         consumed = true;
     } else if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            let mut snapped = false;
-            for ax in axes.iter().rev() {
-                if ax.orb_z >= 0.0 && (pos - ax.orb).length() <= 6.5 {
-                    actions.push(StudioAction::SnapCameraView(ax.snap.0, ax.snap.1));
-                    snapped = true;
+            for vf in visible.iter().rev() {
+                if point_in_convex_quad(pos, &vf.quad) {
+                    let (ty, tp) = if vf.facing > 0.96 {
+                        vf.opposite_snap
+                    } else {
+                        vf.snap
+                    };
+                    actions.push(StudioAction::SnapCameraView(ty, tp));
                     break;
-                }
-            }
-            if !snapped {
-                for vf in visible.iter().rev() {
-                    if point_in_convex_quad(pos, &vf.quad) {
-                        actions.push(StudioAction::SnapCameraView(vf.snap.0, vf.snap.1));
-                        break;
-                    }
                 }
             }
         }
@@ -1596,9 +1712,14 @@ fn render_profiler_card(
     fps: f32,
     backend_label: &str,
 ) {
+    let card_pos = if vp_rect.height() < 284.0 {
+        pos2(vp_rect.left() + 8.0, vp_rect.top() + 50.0)
+    } else {
+        pos2(vp_rect.left() + 58.0, vp_rect.top() + 8.0)
+    };
     Area::new(Id::new("bbe_live_profiler"))
         .order(Order::Foreground)
-        .fixed_pos(pos2(vp_rect.left() + 58.0, vp_rect.top() + 8.0))
+        .fixed_pos(card_pos)
         .show(ui.ctx(), |ui| {
             Frame::new()
                 .fill(capsule_fill())
@@ -1868,7 +1989,7 @@ pub fn render_2d_canvas(
             let is_movable_2d = studio
                 .selected_node_id
                 .and_then(|id| studio.scene.node_by_id(id))
-                .is_some_and(|n| matches!(n.kind, NodeKind::Sprite2D | NodeKind::Camera2D));
+                .is_some_and(|n| !n.locked && matches!(n.kind, NodeKind::Sprite2D | NodeKind::Camera2D));
             if is_drag_start && is_movable_2d {
                 studio.push_undo();
             }
@@ -1876,7 +1997,7 @@ pub fn render_2d_canvas(
             let moved_sprite = studio
                 .selected_node_id
                 .and_then(|id| studio.scene.node_by_id_mut(id))
-                .filter(|n| matches!(n.kind, NodeKind::Sprite2D | NodeKind::Camera2D))
+                .filter(|n| !n.locked && matches!(n.kind, NodeKind::Sprite2D | NodeKind::Camera2D))
                 .map(|n| {
                     n.node_2d.position[0] += delta.x;
                     n.node_2d.position[1] += delta.y;
@@ -2594,6 +2715,28 @@ mod tests {
         assert_eq!(editor_thumbstick_axis(&ctx), [0.0, 0.0]);
         assert!(!rel_actions.iter().any(|a| matches!(a, StudioAction::TapPick3D(_, _))));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn thumbstick_elevation_tiny_viewport_does_not_panic_or_emit_action() {
+        let root = temp_dir("thumb_tiny");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let tiny_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 50.0));
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                Id::new(THUMBSTICK_STATE_ID),
+                DynamicThumbstickState {
+                    active: true,
+                    origin: pos2(60.0, 25.0),
+                    current: pos2(60.0, 25.0),
+                    axis: [0.0, 0.0],
+                },
+            );
+        });
+        let (actions, _) = run_vp_frame(&mut studio, &ctx, tiny_rect, Vec::new());
+        assert!(!actions.iter().any(|a| matches!(a, StudioAction::ElevateCamera(_))));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

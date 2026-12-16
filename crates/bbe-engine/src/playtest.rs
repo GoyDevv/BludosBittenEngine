@@ -12,11 +12,12 @@ pub enum PlaytestState {
     Paused,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PhysicsBodyConfig {
     pub shape_kind: u32,
     pub enabled: bool,
     pub is_static: bool,
+    pub body_type: u8,
     pub mass: f32,
     pub restitution: f32,
     pub gravity_scale: f32,
@@ -27,6 +28,13 @@ pub struct PhysicsBodyConfig {
     pub lock_rotation: bool,
     pub collider_enabled: bool,
     pub collider_shape: u8,
+    pub collider_size: [f32; 3],
+    pub collider_radius: f32,
+    pub collider_height: f32,
+    pub collider_offset: [f32; 3],
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+    pub trimesh_data: Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)>,
     pub is_sensor: bool,
 }
 
@@ -36,6 +44,7 @@ impl Default for PhysicsBodyConfig {
             shape_kind: 0,
             enabled: false,
             is_static: false,
+            body_type: 0,
             mass: 1.0,
             restitution: 0.35,
             gravity_scale: 1.0,
@@ -46,12 +55,31 @@ impl Default for PhysicsBodyConfig {
             lock_rotation: false,
             collider_enabled: true,
             collider_shape: 0,
+            collider_size: [0.0, 0.0, 0.0],
+            collider_radius: 0.0,
+            collider_height: 0.0,
+            collider_offset: [0.0, 0.0, 0.0],
+            collision_layer: 1,
+            collision_mask: 0xFFFF_FFFF,
+            trimesh_data: None,
             is_sensor: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+impl PhysicsBodyConfig {
+    pub fn effective_body_type(&self) -> u8 {
+        if self.body_type == 2 {
+            2
+        } else if self.body_type == 1 || self.is_static {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct TransformSnapshot {
     pub id: u64,
     pub position: [f32; 3],
@@ -71,9 +99,25 @@ pub struct BodyTransformUpdate {
 pub struct TriggerZoneConfig {
     pub node_id: u64,
     pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
     pub half_extents: [f32; 3],
     pub one_shot: bool,
     pub enabled: bool,
+}
+
+impl Default for TriggerZoneConfig {
+    fn default() -> Self {
+        Self {
+            node_id: 0,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            half_extents: [0.5, 0.5, 0.5],
+            one_shot: false,
+            enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +150,8 @@ pub struct PlaytestTickOutput {
     pub trigger_events: Vec<TriggerEvent>,
 }
 
+pub type PlaytestRuntime = PlaytestSession;
+
 pub struct PlaytestSession {
     state: PlaytestState,
     module: CompiledModule,
@@ -120,6 +166,7 @@ pub struct PlaytestSession {
     main_arity: Option<u8>,
     pending_commands: Vec<HostCommand>,
     node_positions: HashMap<u64, [f32; 3]>,
+    node_rotations: HashMap<u64, [f32; 3]>,
     triggers: Vec<TriggerZoneConfig>,
     active_overlaps: HashSet<(u64, u64)>,
     fired_one_shots: HashSet<u64>,
@@ -158,9 +205,11 @@ impl PlaytestSession {
         let mut vm = Vm::new(module.clone());
         vm.set_elapsed_secs(0.0);
         let mut node_positions = HashMap::with_capacity(snapshots.len());
+        let mut node_rotations = HashMap::with_capacity(snapshots.len());
         for snap in &snapshots {
             vm.set_host_position(snap.id, snap.position);
             node_positions.insert(snap.id, snap.position);
+            node_rotations.insert(snap.id, snap.rotation_deg);
         }
         if on_once_arity == Some(0) {
             vm.call("on_once", &[])
@@ -173,14 +222,29 @@ impl PlaytestSession {
         let pending_commands = vm.drain_host_commands();
 
         let mut physics = PhysicsWorld::default();
-        let has_static_plane = snapshots.iter().any(|snap| {
-            snap.physics.enabled
-                && snap.physics.is_static
+        let has_static_floor = snapshots.iter().any(|snap| {
+            let is_static_body = snap.physics.effective_body_type() == 1;
+            let has_solid_collider = snap.physics.enabled
+                && is_static_body
                 && snap.physics.collider_enabled
                 && !snap.physics.is_sensor
-                && snap.physics.shape_kind == 2
+                && snap.physics.shape_kind != 255
+                && snap.physics.collider_shape != 255;
+            if !has_solid_collider {
+                return false;
+            }
+            let is_plane = snap.physics.shape_kind == 2
+                || snap.physics.shape_kind == 4
+                || snap.physics.collider_shape == 7;
+            let sx = snap.scale[0].abs();
+            let sy = snap.scale[1].abs();
+            let sz = snap.scale[2].abs();
+            let is_flat_wide_cube = (snap.physics.shape_kind == 0 || snap.physics.collider_shape == 1)
+                && sy <= 1.0
+                && sx.max(sz) >= 2.0;
+            is_plane || is_flat_wide_cube
         });
-        if !has_static_plane {
+        if !has_static_floor {
             let mut ground_col = ColliderDesc::cuboid(Vec3::new(500.0, 0.5, 500.0));
             ground_col.friction = 0.65;
             ground_col.restitution = 0.25;
@@ -195,48 +259,36 @@ impl PlaytestSession {
             if !snap.physics.enabled {
                 continue;
             }
+            let effective_type = snap.physics.effective_body_type();
             let pos = Vec3::from_array(snap.position);
             let rot = euler_deg_to_quat(snap.rotation_deg);
-            let mut body_desc = if snap.physics.is_static {
-                RigidBodyDesc::fixed(pos)
-            } else {
-                let mut d = RigidBodyDesc::dynamic(pos);
-                d.gravity_scale = snap.physics.gravity_scale.clamp(0.0, 5.0);
-                d.linear_damping = snap.physics.linear_damping.clamp(0.0, 100.0);
-                d.angular_damping = snap.physics.angular_damping.clamp(0.0, 100.0);
-                d.ccd_enabled = snap.physics.ccd_enabled;
-                d.lock_rotations = snap.physics.lock_rotation;
-                d
+            let mut body_desc = match effective_type {
+                1 => RigidBodyDesc::fixed(pos),
+                2 => RigidBodyDesc::kinematic_position(pos),
+                _ => {
+                    let mut d = RigidBodyDesc::dynamic(pos);
+                    d.gravity_scale = snap.physics.gravity_scale.clamp(-5.0, 5.0);
+                    d.linear_damping = snap.physics.linear_damping.clamp(0.0, 100.0);
+                    d.angular_damping = snap.physics.angular_damping.clamp(0.0, 100.0);
+                    d.ccd_enabled = snap.physics.ccd_enabled;
+                    d.lock_rotations = snap.physics.lock_rotation;
+                    d
+                }
             };
             body_desc.rotation = rot;
 
-            let handle = if snap.physics.collider_enabled {
-                let sx = snap.scale[0].abs().max(0.05);
-                let sy = snap.scale[1].abs().max(0.05);
-                let sz = snap.scale[2].abs().max(0.05);
-                let mut collider = match snap.physics.collider_shape {
-                    1 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
-                    2 => ColliderDesc::sphere((sx.max(sy).max(sz) * 0.5).max(0.05)),
-                    3 => ColliderDesc::capsule_y((sy * 0.35).max(0.05), (sx.max(sz) * 0.35).max(0.05)),
-                    4 => ColliderDesc::cylinder((sy * 0.5).max(0.05), (sx.max(sz) * 0.5).max(0.05)),
-                    _ => match snap.physics.shape_kind {
-                        1 => ColliderDesc::sphere((sx.max(sy).max(sz) * 0.5).max(0.05)),
-                        2 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, (sy * 0.05).max(0.05), sz * 0.5)),
-                        5 => ColliderDesc::cylinder((sy * 0.5).max(0.05), (sx.max(sz) * 0.5).max(0.05)),
-                        6 => ColliderDesc::capsule_y((sy * 0.35).max(0.05), (sx.max(sz) * 0.35).max(0.05)),
-                        _ => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
-                    },
-                };
-                let volume = (sx * sy * sz).max(0.01);
-                collider.density = (snap.physics.mass.max(0.05) / volume).clamp(0.05, 500.0);
-                collider.restitution = snap.physics.restitution.clamp(0.0, 1.0);
-                collider.friction = snap.physics.friction.clamp(0.0, 10.0);
-                collider.is_sensor = snap.physics.is_sensor;
+            let skip_collider = !snap.physics.collider_enabled
+                || snap.physics.shape_kind == 255
+                || snap.physics.collider_shape == 255;
+
+            let handle = if !skip_collider {
+                let collider = build_collider_desc(snap);
                 physics.add_body_with_collider(body_desc, collider).0
             } else {
                 physics.add_body(body_desc)
             };
-            if !snap.physics.is_static {
+            physics.bind_node_id(snap.id, handle);
+            if effective_type != 1 {
                 physics_bodies.push((snap.id, handle));
             }
         }
@@ -255,11 +307,21 @@ impl PlaytestSession {
             main_arity,
             pending_commands,
             node_positions,
+            node_rotations,
             triggers: Vec::new(),
             active_overlaps: HashSet::new(),
             fired_one_shots: HashSet::new(),
             node_scripts: Vec::new(),
         })
+    }
+
+    pub fn set_physics_settings(
+        &mut self,
+        gravity_y: f32,
+        solver_iterations: usize,
+        fixed_dt: f32,
+    ) {
+        self.physics.set_config(gravity_y, solver_iterations, fixed_dt);
     }
 
     pub fn set_triggers(&mut self, triggers: Vec<TriggerZoneConfig>) {
@@ -356,7 +418,8 @@ impl PlaytestSession {
         }
     }
 
-    fn apply_physics_commands(&mut self, commands: &[HostCommand]) {
+    fn apply_commands_to_state_and_physics(&mut self, commands: &[HostCommand]) {
+        let body_ids: Vec<u64> = self.physics_bodies.iter().map(|&(nid, _)| nid).collect();
         for cmd in commands {
             match *cmd {
                 HostCommand::SetVelocity { node_id, vx, vy, vz } => {
@@ -370,6 +433,74 @@ impl PlaytestSession {
                     for &(nid, handle) in &self.physics_bodies {
                         if node_id == 0 || nid == u64::from(node_id) {
                             self.physics.apply_impulse(handle, Vec3::new(ix, iy, iz));
+                        }
+                    }
+                }
+                HostCommand::MoveNode { id, delta } => {
+                    for (&nid, pos) in self.node_positions.iter_mut() {
+                        if id == 0 || nid == id {
+                            pos[0] += delta[0];
+                            pos[1] += delta[1];
+                            pos[2] += delta[2];
+                            self.vm.set_host_position(nid, *pos);
+                        }
+                    }
+                    for &nid in &body_ids {
+                        if id == 0 || nid == id {
+                            if let Some(&pos) = self.node_positions.get(&nid) {
+                                let rot_deg = self.node_rotations.get(&nid).copied().unwrap_or([0.0; 3]);
+                                let q = euler_deg_to_quat(rot_deg);
+                                self.physics.set_body_pose(nid, pos, [q.x, q.y, q.z, q.w]);
+                            }
+                        }
+                    }
+                }
+                HostCommand::SetPos { id, pos: new_pos } => {
+                    for (&nid, pos) in self.node_positions.iter_mut() {
+                        if id == 0 || nid == id {
+                            *pos = new_pos;
+                            self.vm.set_host_position(nid, *pos);
+                        }
+                    }
+                    for &nid in &body_ids {
+                        if id == 0 || nid == id {
+                            let rot_deg = self.node_rotations.get(&nid).copied().unwrap_or([0.0; 3]);
+                            let q = euler_deg_to_quat(rot_deg);
+                            self.physics.set_body_pose(nid, new_pos, [q.x, q.y, q.z, q.w]);
+                        }
+                    }
+                }
+                HostCommand::RotateNode { id, delta_deg } => {
+                    for (&nid, rot) in self.node_rotations.iter_mut() {
+                        if id == 0 || nid == id {
+                            rot[0] += delta_deg[0];
+                            rot[1] += delta_deg[1];
+                            rot[2] += delta_deg[2];
+                        }
+                    }
+                    for &nid in &body_ids {
+                        if id == 0 || nid == id {
+                            if let (Some(&pos), Some(&rot_deg)) =
+                                (self.node_positions.get(&nid), self.node_rotations.get(&nid))
+                            {
+                                let q = euler_deg_to_quat(rot_deg);
+                                self.physics.set_body_pose(nid, pos, [q.x, q.y, q.z, q.w]);
+                            }
+                        }
+                    }
+                }
+                HostCommand::SetRot { id, rot_deg: new_rot } => {
+                    for (&nid, rot) in self.node_rotations.iter_mut() {
+                        if id == 0 || nid == id {
+                            *rot = new_rot;
+                        }
+                    }
+                    for &nid in &body_ids {
+                        if id == 0 || nid == id {
+                            if let Some(&pos) = self.node_positions.get(&nid) {
+                                let q = euler_deg_to_quat(new_rot);
+                                self.physics.set_body_pose(nid, pos, [q.x, q.y, q.z, q.w]);
+                            }
                         }
                     }
                 }
@@ -445,7 +576,7 @@ impl PlaytestSession {
                 }
             }
         }
-        self.apply_physics_commands(&emitted);
+        self.apply_commands_to_state_and_physics(&emitted);
         Ok(emitted)
     }
 
@@ -472,21 +603,35 @@ impl PlaytestSession {
         }
 
         let mut host_commands = std::mem::take(&mut self.pending_commands);
-        self.apply_physics_commands(&host_commands);
+        self.apply_commands_to_state_and_physics(&host_commands);
 
+        let mut trigger_events = Vec::new();
         let mut body_updates = Vec::with_capacity(self.physics_bodies.len());
         if !self.physics_bodies.is_empty() && clamped_dt > 0.0 {
             self.physics.step(clamped_dt);
             for &(node_id, handle) in &self.physics_bodies {
                 if let Some(tr) = self.physics.body_transform(handle) {
                     let pos = tr.position.to_array();
+                    let rot_deg = quat_to_euler_deg(tr.rotation);
                     self.vm.set_host_position(node_id, pos);
                     self.node_positions.insert(node_id, pos);
+                    self.node_rotations.insert(node_id, rot_deg);
                     body_updates.push(BodyTransformUpdate {
                         id: node_id,
                         position: pos,
-                        rotation_deg: quat_to_euler_deg(tr.rotation),
+                        rotation_deg: rot_deg,
                     });
+                }
+            }
+            for (sensor_node_id, other_node_id, started) in self.physics.drain_sensor_events() {
+                if started && sensor_node_id != 0 && other_node_id != 0 && sensor_node_id != other_node_id {
+                    let ev = TriggerEvent {
+                        zone_node_id: sensor_node_id,
+                        entered_node_id: other_node_id,
+                    };
+                    if !trigger_events.contains(&ev) {
+                        trigger_events.push(ev);
+                    }
                 }
             }
         }
@@ -583,31 +728,11 @@ impl PlaytestSession {
             }
         }
 
-        for cmd in &host_commands {
-            match *cmd {
-                HostCommand::MoveNode { id, delta } => {
-                    for (&nid, pos) in self.node_positions.iter_mut() {
-                        if id == 0 || nid == id {
-                            pos[0] += delta[0];
-                            pos[1] += delta[1];
-                            pos[2] += delta[2];
-                            self.vm.set_host_position(nid, *pos);
-                        }
-                    }
-                }
-                HostCommand::SetPos { id, pos: new_pos } => {
-                    for (&nid, pos) in self.node_positions.iter_mut() {
-                        if id == 0 || nid == id {
-                            *pos = new_pos;
-                            self.vm.set_host_position(nid, *pos);
-                        }
-                    }
-                }
-                _ => {}
-            }
+        if frame_cmd_start < host_commands.len() {
+            let new_cmds = host_commands[frame_cmd_start..].to_vec();
+            self.apply_commands_to_state_and_physics(&new_cmds);
         }
 
-        let mut trigger_events = Vec::new();
         if !self.triggers.is_empty() && !self.node_positions.is_empty() {
             let mut next_overlaps = HashSet::new();
             let mut tracked_ids: Vec<u64> = self.node_positions.keys().copied().collect();
@@ -619,24 +744,33 @@ impl PlaytestSession {
                 if zone.one_shot && self.fired_one_shots.contains(&zone.node_id) {
                     continue;
                 }
-                let hx = zone.half_extents[0].abs().max(0.05);
-                let hy = zone.half_extents[1].abs().max(0.05);
-                let hz = zone.half_extents[2].abs().max(0.05);
+                let zone_pos = Vec3::from_array(zone.position);
+                let inv_rot = euler_deg_to_quat(zone.rotation_deg).conjugate();
+                let sx = zone.scale[0].abs().max(1e-4);
+                let sy = zone.scale[1].abs().max(1e-4);
+                let sz = zone.scale[2].abs().max(1e-4);
+                let hx = (zone.half_extents[0].abs() * sx).max(0.05);
+                let hy = (zone.half_extents[1].abs() * sy).max(0.05);
+                let hz = (zone.half_extents[2].abs() * sz).max(0.05);
                 for &nid in &tracked_ids {
                     if nid == zone.node_id {
                         continue;
                     }
-                    let pos = self.node_positions[&nid];
-                    let inside = (pos[0] - zone.position[0]).abs() <= hx
-                        && (pos[1] - zone.position[1]).abs() <= hy
-                        && (pos[2] - zone.position[2]).abs() <= hz;
+                    let pos = Vec3::from_array(self.node_positions[&nid]);
+                    let local_p = inv_rot * (pos - zone_pos);
+                    let inside = local_p.x.abs() <= hx
+                        && local_p.y.abs() <= hy
+                        && local_p.z.abs() <= hz;
                     if inside {
                         next_overlaps.insert((zone.node_id, nid));
                         if !self.active_overlaps.contains(&(zone.node_id, nid)) {
-                            trigger_events.push(TriggerEvent {
+                            let ev = TriggerEvent {
                                 zone_node_id: zone.node_id,
                                 entered_node_id: nid,
-                            });
+                            };
+                            if !trigger_events.contains(&ev) {
+                                trigger_events.push(ev);
+                            }
                             if zone.one_shot {
                                 self.fired_one_shots.insert(zone.node_id);
                                 break;
@@ -648,6 +782,7 @@ impl PlaytestSession {
             self.active_overlaps = next_overlaps;
         }
 
+        let trigger_cmd_start = host_commands.len();
         if let Some(arity) = self.on_trigger_arity {
             for ev in &trigger_events {
                 match arity {
@@ -711,10 +846,11 @@ impl PlaytestSession {
                 }
             }
         }
-        if frame_cmd_start < host_commands.len() {
-            let new_cmds = host_commands[frame_cmd_start..].to_vec();
-            self.apply_physics_commands(&new_cmds);
+        if trigger_cmd_start < host_commands.len() {
+            let new_cmds = host_commands[trigger_cmd_start..].to_vec();
+            self.apply_commands_to_state_and_physics(&new_cmds);
         }
+
         let (script_result, rotation_speed_deg_per_sec) = match value {
             Some(val) => (
                 format_value(&self.vm, val),
@@ -739,26 +875,145 @@ impl PlaytestSession {
     }
 }
 
-fn euler_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
+fn build_collider_desc(snap: &TransformSnapshot) -> ColliderDesc {
+    let scale_x = snap.scale[0].abs().max(0.05);
+    let scale_y = snap.scale[1].abs().max(0.05);
+    let scale_z = snap.scale[2].abs().max(0.05);
+    let sx = if snap.physics.collider_size[0] > 0.0 {
+        (scale_x * snap.physics.collider_size[0].abs()).max(0.05)
+    } else {
+        scale_x
+    };
+    let sy = if snap.physics.collider_size[1] > 0.0 {
+        (scale_y * snap.physics.collider_size[1].abs()).max(0.05)
+    } else {
+        scale_y
+    };
+    let sz = if snap.physics.collider_size[2] > 0.0 {
+        (scale_z * snap.physics.collider_size[2].abs()).max(0.05)
+    } else {
+        scale_z
+    };
+    let sphere_scale = scale_x.max(scale_y).max(scale_z);
+    let radial_scale = scale_x.max(scale_z);
+    let sphere_r = if snap.physics.collider_radius > 0.0 {
+        (snap.physics.collider_radius.abs() * sphere_scale).max(0.05)
+    } else {
+        (sx.max(sy).max(sz) * 0.5).max(0.05)
+    };
+    let capsule_r = if snap.physics.collider_radius > 0.0 {
+        (snap.physics.collider_radius.abs() * radial_scale).max(0.05)
+    } else {
+        (sx.max(sz) * 0.35).max(0.05)
+    };
+    let capsule_hh = if snap.physics.collider_height > 0.0 {
+        (snap.physics.collider_height.abs() * scale_y * 0.5).max(0.05)
+    } else {
+        (sy * 0.35).max(0.05)
+    };
+    let cyl_r = if snap.physics.collider_radius > 0.0 {
+        (snap.physics.collider_radius.abs() * radial_scale).max(0.05)
+    } else {
+        (sx.max(sz) * 0.5).max(0.05)
+    };
+    let cyl_hh = if snap.physics.collider_height > 0.0 {
+        (snap.physics.collider_height.abs() * scale_y * 0.5).max(0.05)
+    } else {
+        (sy * 0.5).max(0.05)
+    };
+
+    let scale_vec = [
+        snap.scale[0].abs().max(0.05),
+        snap.scale[1].abs().max(0.05),
+        snap.scale[2].abs().max(0.05),
+    ];
+    let scaled_mesh = || {
+        snap.physics.trimesh_data.as_ref().map(|(verts, indices)| {
+            let sv: Vec<[f32; 3]> = verts
+                .iter()
+                .map(|v| [v[0] * scale_vec[0], v[1] * scale_vec[1], v[2] * scale_vec[2]])
+                .collect();
+            (sv, indices.clone())
+        })
+    };
+
+    let mut collider = match snap.physics.collider_shape {
+        1 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
+        2 => ColliderDesc::sphere(sphere_r),
+        3 => ColliderDesc::capsule_y(capsule_hh, capsule_r),
+        4 => ColliderDesc::cylinder(cyl_hh, cyl_r),
+        5 => {
+            if let Some((verts, indices)) = scaled_mesh() {
+                ColliderDesc::trimesh(verts, indices)
+            } else {
+                ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5))
+            }
+        }
+        6 => {
+            if let Some((verts, _)) = scaled_mesh() {
+                ColliderDesc::convex_hull(verts)
+            } else {
+                ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5))
+            }
+        }
+        7 => ColliderDesc::cuboid(Vec3::new(sx.max(1.0) * 0.5, 0.04, sz.max(1.0) * 0.5)),
+        _ => match snap.physics.shape_kind {
+            1 => ColliderDesc::sphere(sphere_r),
+            2 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, (sy * 0.05).max(0.05), sz * 0.5)),
+            4 => ColliderDesc::cuboid(Vec3::new(sx.max(1.0) * 0.5, 0.04, sz.max(1.0) * 0.5)),
+            5 => {
+                if let Some((verts, indices)) = scaled_mesh() {
+                    ColliderDesc::trimesh(verts, indices)
+                } else {
+                    ColliderDesc::cylinder(cyl_hh, cyl_r)
+                }
+            }
+            6 => {
+                if let Some((verts, _)) = scaled_mesh() {
+                    ColliderDesc::convex_hull(verts)
+                } else {
+                    ColliderDesc::capsule_y(capsule_hh, capsule_r)
+                }
+            }
+            _ => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
+        },
+    };
+
+    let volume = (sx * sy * sz).max(0.01);
+    collider.density = (snap.physics.mass.max(0.05) / volume).clamp(0.05, 500.0);
+    collider.restitution = snap.physics.restitution.clamp(0.0, 1.0);
+    collider.friction = snap.physics.friction.clamp(0.0, 10.0);
+    collider.is_sensor = snap.physics.is_sensor;
+    collider.local_offset = Vec3::from_array(snap.physics.collider_offset);
+    collider.collision_layer = snap.physics.collision_layer;
+    collider.collision_mask = snap.physics.collision_mask;
+    collider
+}
+
+pub fn euler_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
     (Quat::from_rotation_y(rot_deg[1].to_radians())
         * Quat::from_rotation_x(rot_deg[0].to_radians())
         * Quat::from_rotation_z(rot_deg[2].to_radians()))
     .normalize()
 }
 
-fn quat_to_euler_deg(q: Quat) -> [f32; 3] {
+pub fn quat_to_euler_deg(q: Quat) -> [f32; 3] {
     let n = q.normalize();
-    let sinr_cosp = 2.0 * (n.w * n.x + n.y * n.z);
-    let cosr_cosp = 1.0 - 2.0 * (n.x * n.x + n.y * n.y);
-    let rx = sinr_cosp.atan2(cosr_cosp).to_degrees();
-
-    let sinp = (2.0 * (n.w * n.y - n.z * n.x)).clamp(-1.0, 1.0);
-    let ry = sinp.asin().to_degrees();
-
-    let siny_cosp = 2.0 * (n.w * n.z + n.x * n.y);
-    let cosy_cosp = 1.0 - 2.0 * (n.y * n.y + n.z * n.z);
-    let rz = siny_cosp.atan2(cosy_cosp).to_degrees();
-    [rx, ry, rz]
+    let r12 = 2.0 * (n.y * n.z - n.w * n.x);
+    let rx = (-r12).clamp(-1.0, 1.0).asin();
+    let cos_x = rx.cos();
+    let (ry, rz) = if cos_x.abs() > 1e-5 {
+        let r02 = 2.0 * (n.x * n.z + n.w * n.y);
+        let r22 = 1.0 - 2.0 * (n.x * n.x + n.y * n.y);
+        let r10 = 2.0 * (n.x * n.y + n.w * n.z);
+        let r11 = 1.0 - 2.0 * (n.x * n.x + n.z * n.z);
+        (r02.atan2(r22), r10.atan2(r11))
+    } else {
+        let r20 = 2.0 * (n.x * n.z - n.w * n.y);
+        let r00 = 1.0 - 2.0 * (n.y * n.y + n.z * n.z);
+        ((-r20).atan2(r00), 0.0)
+    };
+    [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
 }
 
 pub(crate) fn format_diagnostics(source: &str, diagnostics: &[Diagnostic]) -> String {
@@ -1049,7 +1304,7 @@ on repeat(dt) {
     }
 
     #[test]
-    fn trigger_zone_fires_on_trigger_and_respects_one_shot() {
+    fn trigger_zone_fires_on_trigger_and_respects_one_shot_and_rotation() {
         let src = r#"
 on repeat(dt) {
     move(3, 2.0 * dt, 0.0, 0.0)
@@ -1070,6 +1325,8 @@ on trigger(other) {
         session.set_triggers(vec![TriggerZoneConfig {
             node_id: 9,
             position: [1.0, 1.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
             half_extents: [0.5, 0.5, 0.5],
             one_shot: true,
             enabled: true,
@@ -1087,6 +1344,32 @@ on trigger(other) {
 
         let tick3 = session.step(0.1).expect("tick3");
         assert!(tick3.trigger_events.is_empty());
+    }
+
+    #[test]
+    fn rotated_and_scaled_trigger_zone_uses_local_obb() {
+        let src = "on trigger(z, other) {\n    log(other)\n}\n";
+        let snaps = vec![TransformSnapshot {
+            id: 4,
+            position: [0.0, 0.0, 1.5],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start(src, snaps).expect("start");
+        session.set_triggers(vec![TriggerZoneConfig {
+            node_id: 10,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 90.0, 0.0],
+            scale: [2.0, 1.0, 1.0],
+            half_extents: [1.0, 0.5, 0.2],
+            one_shot: false,
+            enabled: true,
+        }]);
+        let tick = session.step(0.016).expect("tick");
+        assert_eq!(tick.trigger_events.len(), 1);
+        assert_eq!(tick.trigger_events[0].zone_node_id, 10);
+        assert_eq!(tick.trigger_events[0].entered_node_id, 4);
     }
 
     #[test]
@@ -1225,5 +1508,239 @@ on once {
             last_rot[0].abs() < 1e-3 && last_rot[1].abs() < 1e-3 && last_rot[2].abs() < 1e-3,
             "expected locked rotation, got {last_rot:?}"
         );
+    }
+
+    #[test]
+    fn sensor_collider_fires_on_trigger_hook() {
+        let src = r#"
+on trigger(zone, other) {
+    play_sound(99)
+    log(other)
+}
+"#;
+        let snaps = vec![
+            TransformSnapshot {
+                id: 10,
+                position: [0.0, 2.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [2.0, 2.0, 2.0],
+                physics: PhysicsBodyConfig {
+                    enabled: true,
+                    is_static: true,
+                    body_type: 1,
+                    is_sensor: true,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+            TransformSnapshot {
+                id: 20,
+                position: [0.0, 5.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                physics: PhysicsBodyConfig {
+                    enabled: true,
+                    is_static: false,
+                    body_type: 0,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+        ];
+        let mut session = PlaytestSession::start(src, snaps).expect("start");
+        let mut fired = false;
+        let mut sound_emitted = false;
+        for _ in 0..90 {
+            let tick = session.step(1.0 / 60.0).expect("step");
+            if tick
+                .trigger_events
+                .iter()
+                .any(|e| e.zone_node_id == 10 && e.entered_node_id == 20)
+            {
+                fired = true;
+            }
+            if tick
+                .host_commands
+                .iter()
+                .any(|c| matches!(c, HostCommand::PlaySound { id: 99 }))
+            {
+                sound_emitted = true;
+            }
+        }
+        assert!(fired, "expected sensor collider to fire TriggerEvent");
+        assert!(sound_emitted, "expected on_trigger script hook to run");
+    }
+
+    #[test]
+    fn kinematic_body_moves_via_script_and_negative_gravity_rises() {
+        let src = r#"
+on repeat(dt) {
+    move(1, 6.0 * dt, 0.0, 0.0)
+}
+"#;
+        let snaps = vec![
+            TransformSnapshot {
+                id: 1,
+                position: [0.0, 2.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                physics: PhysicsBodyConfig {
+                    enabled: true,
+                    body_type: 2,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+            TransformSnapshot {
+                id: 2,
+                position: [0.0, 2.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                physics: PhysicsBodyConfig {
+                    enabled: true,
+                    body_type: 0,
+                    gravity_scale: -1.5,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+        ];
+        let mut session = PlaytestRuntime::start(src, snaps).expect("start");
+        session.set_physics_settings(-9.81, 10, 1.0 / 60.0);
+        let mut kin_x = 0.0f32;
+        let mut anti_y = 2.0f32;
+        for _ in 0..30 {
+            let tick = session.step(1.0 / 60.0).expect("step");
+            if let Some(u) = tick.body_updates.iter().find(|b| b.id == 1) {
+                kin_x = u.position[0];
+            }
+            if let Some(u) = tick.body_updates.iter().find(|b| b.id == 2) {
+                anti_y = u.position[1];
+            }
+        }
+        assert!(kin_x > 2.5, "expected kinematic body to advance in +X, got x={kin_x}");
+        assert!(anti_y > 3.5, "expected negative gravity body to rise, got y={anti_y}");
+    }
+
+    #[test]
+    fn yxz_euler_quat_round_trip_matches_across_angles() {
+        let cases = [
+            [0.0, 0.0, 0.0],
+            [15.0, 35.0, -25.0],
+            [-40.0, 120.0, 60.0],
+            [70.0, -145.0, 110.0],
+            [-65.0, 10.0, -85.0],
+        ];
+        for angles in cases {
+            let q = euler_deg_to_quat(angles);
+            let back = quat_to_euler_deg(q);
+            let q2 = euler_deg_to_quat(back);
+            assert!(
+                q.dot(q2).abs() > 0.9999,
+                "round-trip quaternion mismatch for {angles:?} -> {back:?}"
+            );
+            assert!((back[0] - angles[0]).abs() < 1e-2, "rx mismatch: {angles:?} -> {back:?}");
+            assert!((back[1] - angles[1]).abs() < 1e-2, "ry mismatch: {angles:?} -> {back:?}");
+            assert!((back[2] - angles[2]).abs() < 1e-2, "rz mismatch: {angles:?} -> {back:?}");
+        }
+    }
+
+    #[test]
+    fn build_collider_desc_scales_default_collider_props_by_transform_scale() {
+        let floor_snap = TransformSnapshot {
+            id: 1,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [20.0, 1.0, 20.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                is_static: true,
+                collider_shape: 1,
+                collider_size: [1.0, 1.0, 1.0],
+                collider_radius: 0.5,
+                collider_height: 2.0,
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        let floor_col = super::build_collider_desc(&floor_snap);
+        match floor_col.shape {
+            bbe_physics::ColliderShape::Box { half_extents } => {
+                assert!((half_extents.x - 10.0).abs() < 1e-4);
+                assert!((half_extents.y - 0.5).abs() < 1e-4);
+                assert!((half_extents.z - 10.0).abs() < 1e-4);
+            }
+            other => panic!("expected Box collider, got {other:?}"),
+        }
+
+        let plane_snap = TransformSnapshot {
+            physics: PhysicsBodyConfig {
+                collider_shape: 7,
+                ..floor_snap.physics.clone()
+            },
+            ..floor_snap.clone()
+        };
+        let plane_col = super::build_collider_desc(&plane_snap);
+        match plane_col.shape {
+            bbe_physics::ColliderShape::Box { half_extents } => {
+                assert!((half_extents.x - 10.0).abs() < 1e-4);
+                assert!((half_extents.y - 0.04).abs() < 1e-4);
+                assert!((half_extents.z - 10.0).abs() < 1e-4);
+            }
+            other => panic!("expected thin Plane Box collider, got {other:?}"),
+        }
+
+        let sphere_snap = TransformSnapshot {
+            id: 2,
+            position: [0.0, 2.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [3.0, 3.0, 3.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                collider_shape: 2,
+                collider_size: [1.0, 1.0, 1.0],
+                collider_radius: 0.5,
+                collider_height: 2.0,
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        match super::build_collider_desc(&sphere_snap).shape {
+            bbe_physics::ColliderShape::Sphere { radius } => {
+                assert!((radius - 1.5).abs() < 1e-4);
+            }
+            other => panic!("expected Sphere collider, got {other:?}"),
+        }
+
+        let cap_snap = TransformSnapshot {
+            id: 3,
+            position: [0.0, 2.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [2.0, 3.0, 2.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                collider_shape: 3,
+                collider_size: [1.0, 1.0, 1.0],
+                collider_radius: 0.5,
+                collider_height: 2.0,
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        match super::build_collider_desc(&cap_snap).shape {
+            bbe_physics::ColliderShape::CapsuleY { half_height, radius } => {
+                assert!((radius - 1.0).abs() < 1e-4);
+                assert!((half_height - 3.0).abs() < 1e-4);
+            }
+            other => panic!("expected CapsuleY collider, got {other:?}"),
+        }
+
+        let cyl_snap = TransformSnapshot {
+            physics: PhysicsBodyConfig {
+                collider_shape: 4,
+                ..cap_snap.physics.clone()
+            },
+            ..cap_snap
+        };
+        match super::build_collider_desc(&cyl_snap).shape {
+            bbe_physics::ColliderShape::Cylinder { half_height, radius } => {
+                assert!((radius - 1.0).abs() < 1e-4);
+                assert!((half_height - 3.0).abs() < 1e-4);
+            }
+            other => panic!("expected Cylinder collider, got {other:?}"),
+        }
     }
 }
