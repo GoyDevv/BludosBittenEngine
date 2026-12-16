@@ -142,6 +142,7 @@ name = "bbe-assets"
 version = "0.1.0"
 dependencies = [
  "bbe-core",
+ "flate2",
 ]
 
 [[package]]
