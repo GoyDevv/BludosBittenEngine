@@ -1,47 +1,88 @@
-BludosBittenEngine Proprietary License (All Rights Reserved)
+BludosBittenEngine Source-Available License
 Copyright (c) 2026 GoyDevv. All Rights Reserved.
 
 1. Ownership
-BludosBittenEngine ("the Software"), including all source code, shaders,
-documentation, artwork, branding, and compiled binaries (including Android
-APK/AAB packages and native libraries), is the exclusive proprietary property
-of GoyDevv ("the Copyright Holder"). All rights not expressly granted in
-writing by the Copyright Holder are strictly reserved.
+BludosBittenEngine ("the Software" or "the Engine"), including its editor,
+studio UI, renderer, scripting runtime, source code, shaders, documentation,
+artwork, branding, and compiled binaries (including Android APK/AAB packages
+and native libraries), is the proprietary property of GoyDevv ("the Copyright
+Holder"). All rights not expressly granted in this License are strictly
+reserved.
 
-2. Prohibited Actions
+2. Permitted Uses
+Subject to all conditions and restrictions in this License, you are granted a
+non-exclusive, revocable right to:
+  (a) Private Use & Game Modification: Clone, study, use, and privately modify
+      the Software solely to develop, test, and build your own personal or
+      commercial games and interactive applications ("Your Games");
+  (b) Game Distribution: Publish, distribute, and monetize compiled builds of
+      Your Games created with the Software (including the unmodified or
+      privately modified Engine runtime bundled strictly as part of Your Games),
+      provided that Your Games do not expose, package, or redistribute the
+      Engine editor, SDK, or standalone engine source/binaries;
+  (c) Forking for Contributions: Fork this repository on GitHub or a similar
+      code-hosting platform solely to develop and submit bug fixes, features,
+      documentation, or other improvements back to the official upstream
+      BludosBittenEngine repository via pull requests, or to maintain a private
+      fork for Your Games under Section 2(a).
+
+3. Prohibited Actions
 Without prior express written permission from the Copyright Holder, you may NOT:
-  (a) Fork, mirror, copy, or republish this repository or any portion of its
-      source code;
-  (b) Modify, reverse-engineer, decompile, rebrand, or create derivative
-      versions of the Software or its editor, scripting runtime, or renderer;
-  (c) Redistribute, re-host, sell, rent, sublicense, or commercially exploit
-      the Software or any compiled APK, AAB, or binary build;
-  (d) Gate, monetize, or wrap any download or access to the Software or its
-      APK/binary builds behind ad-funded link shorteners, pay-per-click
-      interstitials, ad-walls, survey walls, paywalls, or third-party
-      monetized download lockers (including but not limited to Linkvertise,
-      AdFly, LootLabs, or similar services).
+  (a) Publish or Redistribute the Engine: Publish, redistribute, re-release,
+      re-host, mirror, sell, rent, lease, or sublicense modified or unmodified
+      versions of the Engine itself—including its editor/studio app, standalone
+      SDK, compiled APK/AAB/desktop builds, or standalone source distributions;
+  (b) Rename or Rebrand: Change the Engine or application name
+      ("BludosBittenEngine" / "BBE"), rebrand the Software as a different
+      engine or tool, or present modified builds as an independent product;
+  (c) Remove License or Credits: Remove, hide, obscure, or alter this LICENSE
+      file, any copyright notices ("Copyright (c) 2026 GoyDevv"), third-party
+      attributions (`LICENSES.md`), or Engine credits;
+  (d) Monetized Download Lockers: Gate, monetize, or wrap any download or
+      access to the Software or its APK/binary builds behind ad-funded link
+      shorteners, pay-per-click interstitials, ad-walls, survey walls,
+      paywalls, or third-party monetized download lockers (including but not
+      limited to Linkvertise, AdFly, LootLabs, or similar services).
 
-3. Permitted Personal Use of Official Builds
-If the Copyright Holder publishes an official compiled build of the Software
-through an authorized channel, you may download and use that unmodified build
-strictly for your own lawful game development purposes, subject to all
-restrictions in Section 2.
+4. User-Created Projects & Games
+Original game assets, scenes, artwork, audio, and `.bb` scripts authored by a
+user remain the property of their respective author. Nothing in this License
+claims ownership over Your Games or your original content. This does not grant
+ownership or standalone redistribution rights over the Engine itself.
 
-4. User-Created Projects
-Original game assets, scenes, and `.bb` scripts authored solely by a user
-with an authorized build of the Software remain the property of their
-respective author. This does not grant any ownership or redistribution rights
-over the Software itself, its source code, or its runtime binaries beyond
-authorized exports generated by the Software.
+5. Voluntary Contributions
+BludosBittenEngine welcomes community contributions to help the project grow.
+By submitting any pull request, patch, source code, shader, asset, issue
+attachment, or documentation ("Contribution") to the official repository, you
+expressly agree that:
+  (a) Volunteer Basis: Your Contribution is made voluntarily and without any
+      expectation of monetary compensation, royalties, revenue share,
+      co-ownership, or equity in BludosBittenEngine;
+  (b) Perpetual License Grant to Copyright Holder: You grant GoyDevv a
+      perpetual, worldwide, non-exclusive, irrevocable, royalty-free,
+      sublicensable license to reproduce, modify, adapt, compile, distribute,
+      publish, and relicense your Contribution as part of BludosBittenEngine
+      and its official releases;
+  (c) Authority & Originality: You represent that your Contribution is your
+      original work (or that you have full legal authority to submit it under
+      these terms) and that it does not infringe any third-party intellectual
+      property rights;
+  (d) Attribution: Your Contribution may be credited in repository commit
+      history, release notes, or project credits at the Copyright Holder's
+      discretion.
 
-5. Third-Party Open-Source Components
+6. Third-Party Open-Source Components
 The Software incorporates third-party libraries licensed under permissive
 open-source licenses (MIT, Apache-2.0, BSD, Zlib, ISC, Unicode-3.0). Full
 attribution and license notices for those components are maintained in
-`LICENSES.md`.
+`LICENSES.md` and must remain intact.
 
-6. Disclaimer of Warranty & Limitation of Liability
+7. Termination
+Any breach of Section 3 automatically terminates the rights granted to you
+under Section 2. Upon termination, you must immediately cease distributing any
+unauthorized copies or builds of the Software.
+
+8. Disclaimer of Warranty & Limitation of Liability
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
 FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL THE

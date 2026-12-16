@@ -8,7 +8,7 @@
 [![Core](https://img.shields.io/badge/Core-Pure%20Rust-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
 [![Renderer](https://img.shields.io/badge/Renderer-Vulkan%201.1%2B%20%7C%20GLES%203.0-AC162C?style=flat-square&logo=vulkan&logoColor=white)](https://www.vulkan.org)
 [![Page Size](https://img.shields.io/badge/16%20KB%20ELF-Aligned-1E88E5?style=flat-square)](https://developer.android.com/guide/practices/page-sizes)
-[![License](https://img.shields.io/badge/License-Proprietary%20(All%20Rights%20Reserved)-B71C1C?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/License-Source--Available%20(GoyDevv)-B71C1C?style=flat-square)](LICENSE)
 
 </div>
 
@@ -85,4 +85,9 @@ cd android && gradle assembleRelease --no-daemon
 
 Copyright © 2026 **GoyDevv**. All Rights Reserved.
 
-BludosBittenEngine is proprietary software governed by [`LICENSE`](LICENSE). Forking, creating derivative versions, unauthorized redistribution, or gating downloads behind ad-links or paywalls is strictly prohibited. Third-party open-source dependencies are attributed in [`LICENSES.md`](LICENSES.md).
+BludosBittenEngine is source-available software governed by [`LICENSE`](LICENSE):
+- **Allowed**: Forking to contribute improvements back to the project, privately using/modifying the engine for your own games, and distributing/publishing your compiled games.
+- **Not Allowed**: Publishing or redistributing modified or unmodified versions of the engine itself, changing the engine/app name, removing the license or credits, or gating downloads behind ad-links or paywalls.
+- **Contributions**: Community pull requests and patches are voluntary contributions licensed perpetually to GoyDevv to help grow BludosBittenEngine (see Section 5 of [`LICENSE`](LICENSE)).
+
+Third-party open-source dependencies are attributed in [`LICENSES.md`](LICENSES.md).
