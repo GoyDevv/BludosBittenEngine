@@ -1,5 +1,6 @@
 #![deny(warnings)]
 
+pub mod crash_guard;
 mod studio_host;
 pub use studio_host::*;
 

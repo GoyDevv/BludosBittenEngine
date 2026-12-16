@@ -1256,9 +1256,25 @@ impl VulkanLiveRenderer {
             .queue_priorities(&priorities)];
         let supported_features =
             unsafe { instance.get_physical_device_features(physical_device) };
+        let physical_device_properties =
+            unsafe { instance.get_physical_device_properties(physical_device) };
         let supports_wireframe = supported_features.fill_mode_non_solid == vk::TRUE;
-        let enabled_features =
-            vk::PhysicalDeviceFeatures::default().fill_mode_non_solid(supports_wireframe);
+        let supports_anisotropy = supported_features.sampler_anisotropy != 0;
+        let max_anisotropy = if supports_anisotropy {
+            let tier_cap = match quirks.tier {
+                DeviceTier::Low => 4.0f32,
+                DeviceTier::Mid | DeviceTier::Flagship => 8.0f32,
+            };
+            physical_device_properties
+                .limits
+                .max_sampler_anisotropy
+                .clamp(1.0, tier_cap)
+        } else {
+            1.0
+        };
+        let enabled_features = vk::PhysicalDeviceFeatures::default()
+            .fill_mode_non_solid(supports_wireframe)
+            .sampler_anisotropy(supports_anisotropy);
         let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
         let dev_ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_ci)
@@ -1800,6 +1816,7 @@ impl VulkanLiveRenderer {
             &device,
             graphics_queue,
             command_pool,
+            max_anisotropy,
         )?;
         let default_mat_u = PbrMaterialUniform::default();
         let mut init_mat_bytes = vec![0u8; MAX_MATERIAL_SLOTS * MATERIAL_UBO_STRIDE];
@@ -3231,6 +3248,18 @@ impl VulkanLiveRenderer {
             self.outline_dirty = false;
         }
 
+        let viewport_3d = resolve_viewport_3d(self.params.viewport_rect_px, self.extent);
+        let desired_hdr_extent =
+            compute_hdr_extent(viewport_3d, self.extent, self.params.render_scale);
+        if desired_hdr_extent != self.hdr_extent {
+            self.recreate_offscreen_targets(desired_hdr_extent)?;
+        }
+
+        let uploaded_egui = self
+            .egui_pass
+            .upload_primitives(&self.device, fi, primitives)
+            .map_err(RenderError::ShaderCompile)?;
+
         let (img_idx, _suboptimal) = match unsafe {
             self.swapchain_loader.acquire_next_image(
                 self.swapchain,
@@ -3263,12 +3292,6 @@ impl VulkanLiveRenderer {
             + self.smooth_vel[1] * self.smooth_vel[1])
             .sqrt();
         let cam_vel = [self.smooth_vel[0], self.smooth_vel[1], vel_mag, 0.0];
-        let viewport_3d = resolve_viewport_3d(self.params.viewport_rect_px, self.extent);
-        let desired_hdr_extent =
-            compute_hdr_extent(viewport_3d, self.extent, self.params.render_scale);
-        if desired_hdr_extent != self.hdr_extent {
-            self.recreate_offscreen_targets(desired_hdr_extent)?;
-        }
 
         let any_custom_postfx = self.params.custom_postfx.iter().any(|p| p.enabled);
         if any_custom_postfx {
@@ -4583,10 +4606,6 @@ impl VulkanLiveRenderer {
             self.device
                 .cmd_begin_render_pass(cmd, &swap_begin, vk::SubpassContents::INLINE);
 
-            let uploaded_egui = self
-                .egui_pass
-                .upload_primitives(&self.device, fi, primitives)
-                .map_err(RenderError::ShaderCompile)?;
             let layered_split = if self.params.playtest_foreground {
                 foreground_egui_start.map(|s| s.min(primitives.len()))
             } else {

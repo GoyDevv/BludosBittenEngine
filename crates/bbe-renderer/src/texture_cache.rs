@@ -106,7 +106,9 @@ impl GpuTextureCache {
         device: &ash::Device,
         queue: vk::Queue,
         command_pool: vk::CommandPool,
+        max_anisotropy: f32,
     ) -> Result<Self, RenderError> {
+        let clamped_anisotropy = max_anisotropy.max(1.0);
         let sampler_ci = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
             .min_filter(vk::Filter::LINEAR)
@@ -114,6 +116,8 @@ impl GpuTextureCache {
             .address_mode_u(vk::SamplerAddressMode::REPEAT)
             .address_mode_v(vk::SamplerAddressMode::REPEAT)
             .address_mode_w(vk::SamplerAddressMode::REPEAT)
+            .anisotropy_enable(clamped_anisotropy > 1.0)
+            .max_anisotropy(clamped_anisotropy)
             .min_lod(0.0)
             .max_lod(vk::LOD_CLAMP_NONE);
         let sampler = unsafe { device.create_sampler(&sampler_ci, None) }
@@ -493,16 +497,181 @@ fn find_memory_type(
     Err(RenderError::Vulkan(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY))
 }
 
-fn format_supports_linear_blit(
-    instance: &ash::Instance,
-    physical_device: vk::PhysicalDevice,
-    format: vk::Format,
-) -> bool {
-    let props = unsafe { instance.get_physical_device_format_properties(physical_device, format) };
-    let required = vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
-        | vk::FormatFeatureFlags::BLIT_SRC
-        | vk::FormatFeatureFlags::BLIT_DST;
-    props.optimal_tiling_features.contains(required)
+fn build_srgb_to_linear_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let c = i as f32 / 255.0;
+        lut[i] = if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        };
+        i += 1;
+    }
+    lut
+}
+
+fn linear_to_srgb_u8(linear: f32) -> u8 {
+    let c = linear.clamp(0.0, 1.0);
+    let s = if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn downsample_rgba8_2x2(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    color_space: TextureColorSpace,
+    srgb_lut: Option<&[f32; 256]>,
+) -> (u32, u32, Vec<u8>) {
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+
+    for y in 0..dh {
+        let sy0 = (y * 2).min(sh - 1);
+        let sy1 = (y * 2 + 1).min(sh - 1);
+        for x in 0..dw {
+            let sx0 = (x * 2).min(sw - 1);
+            let sx1 = (x * 2 + 1).min(sw - 1);
+            let i00 = (sy0 * sw + sx0) * 4;
+            let i10 = (sy0 * sw + sx1) * 4;
+            let i01 = (sy1 * sw + sx0) * 4;
+            let i11 = (sy1 * sw + sx1) * 4;
+            let out_idx = (y * dw + x) * 4;
+
+            match color_space {
+                TextureColorSpace::Srgb => {
+                    let lut = srgb_lut.expect("srgb lut required");
+                    let r = 0.25
+                        * (lut[src[i00] as usize]
+                            + lut[src[i10] as usize]
+                            + lut[src[i01] as usize]
+                            + lut[src[i11] as usize]);
+                    let g = 0.25
+                        * (lut[src[i00 + 1] as usize]
+                            + lut[src[i10 + 1] as usize]
+                            + lut[src[i01 + 1] as usize]
+                            + lut[src[i11 + 1] as usize]);
+                    let b = 0.25
+                        * (lut[src[i00 + 2] as usize]
+                            + lut[src[i10 + 2] as usize]
+                            + lut[src[i01 + 2] as usize]
+                            + lut[src[i11 + 2] as usize]);
+                    let a = ((src[i00 + 3] as u16
+                        + src[i10 + 3] as u16
+                        + src[i01 + 3] as u16
+                        + src[i11 + 3] as u16
+                        + 2)
+                        / 4) as u8;
+                    dst[out_idx] = linear_to_srgb_u8(r);
+                    dst[out_idx + 1] = linear_to_srgb_u8(g);
+                    dst[out_idx + 2] = linear_to_srgb_u8(b);
+                    dst[out_idx + 3] = a;
+                }
+                TextureColorSpace::Linear => {
+                    for c in 0..4 {
+                        dst[out_idx + c] = ((src[i00 + c] as u16
+                            + src[i10 + c] as u16
+                            + src[i01 + c] as u16
+                            + src[i11 + c] as u16
+                            + 2)
+                            / 4) as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    (dst_w, dst_h, dst)
+}
+
+fn build_packed_mip_staging(
+    tex: &DecodedTexture,
+    color_space: TextureColorSpace,
+) -> (Vec<u8>, Vec<vk::BufferImageCopy>, u32) {
+    let mip_levels = compute_mip_levels(tex.width, tex.height);
+    let srgb_lut = match color_space {
+        TextureColorSpace::Srgb if mip_levels > 1 => Some(build_srgb_to_linear_lut()),
+        _ => None,
+    };
+    let approx_total = tex.rgba.len().saturating_mul(4) / 3 + 16;
+    let mut staging = Vec::with_capacity(approx_total);
+    let mut regions = Vec::with_capacity(mip_levels as usize);
+
+    staging.extend_from_slice(&tex.rgba);
+    regions.push(vk::BufferImageCopy {
+        buffer_offset: 0,
+        buffer_row_length: 0,
+        buffer_image_height: 0,
+        image_subresource: vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        },
+        image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+        image_extent: vk::Extent3D {
+            width: tex.width,
+            height: tex.height,
+            depth: 1,
+        },
+    });
+
+    let mut prev_w = tex.width;
+    let mut prev_h = tex.height;
+    let mut prev_data: Vec<u8> = Vec::new();
+
+    for level in 1..mip_levels {
+        let src_slice: &[u8] = if level == 1 {
+            &tex.rgba
+        } else {
+            &prev_data
+        };
+        let (next_w, next_h, next_data) = downsample_rgba8_2x2(
+            src_slice,
+            prev_w,
+            prev_h,
+            color_space,
+            srgb_lut.as_ref(),
+        );
+        let aligned_offset = (staging.len() + 3) & !3;
+        if aligned_offset > staging.len() {
+            staging.resize(aligned_offset, 0);
+        }
+        staging.extend_from_slice(&next_data);
+        regions.push(vk::BufferImageCopy {
+            buffer_offset: aligned_offset as vk::DeviceSize,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: level,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: vk::Extent3D {
+                width: next_w,
+                height: next_h,
+                depth: 1,
+            },
+        });
+        prev_w = next_w;
+        prev_h = next_h;
+        prev_data = next_data;
+    }
+
+    (staging, regions, mip_levels)
 }
 
 fn upload_rgba8_texture(
@@ -522,15 +691,9 @@ fn upload_rgba8_texture(
     }
 
     let format = color_space.vk_format();
-    let can_gen_mips = (tex.width > 1 || tex.height > 1)
-        && format_supports_linear_blit(instance, physical_device, format);
-    let mip_levels = if can_gen_mips {
-        compute_mip_levels(tex.width, tex.height)
-    } else {
-        1
-    };
+    let (staging_bytes, copy_regions, mip_levels) = build_packed_mip_staging(tex, color_space);
 
-    let size_bytes = tex.rgba.len() as vk::DeviceSize;
+    let size_bytes = staging_bytes.len() as vk::DeviceSize;
     let staging_ci = vk::BufferCreateInfo::default()
         .size(size_bytes)
         .usage(vk::BufferUsageFlags::TRANSFER_SRC)
@@ -556,17 +719,11 @@ fn upload_rgba8_texture(
         let mapped = device
             .map_memory(staging_mem, 0, size_bytes, vk::MemoryMapFlags::empty())
             .map_err(RenderError::Vulkan)? as *mut u8;
-        std::ptr::copy_nonoverlapping(tex.rgba.as_ptr(), mapped, tex.rgba.len());
+        std::ptr::copy_nonoverlapping(staging_bytes.as_ptr(), mapped, staging_bytes.len());
         device.unmap_memory(staging_mem);
     }
 
-    let usage = if mip_levels > 1 {
-        vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::TRANSFER_DST
-            | vk::ImageUsageFlags::SAMPLED
-    } else {
-        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED
-    };
+    let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
 
     let image_ci = vk::ImageCreateInfo::default()
         .image_type(vk::ImageType::TYPE_2D)
@@ -673,139 +830,20 @@ fn upload_rgba8_texture(
             &[],
             &to_dst,
         );
-        let region = [vk::BufferImageCopy {
-            buffer_offset: 0,
-            buffer_row_length: 0,
-            buffer_image_height: 0,
-            image_subresource: vk::ImageSubresourceLayers {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                mip_level: 0,
-                base_array_layer: 0,
-                layer_count: 1,
-            },
-            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
-            image_extent: vk::Extent3D {
-                width: tex.width,
-                height: tex.height,
-                depth: 1,
-            },
-        }];
         device.cmd_copy_buffer_to_image(
             cmd,
             staging_buf,
             image,
             vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &region,
+            &copy_regions,
         );
-
-        let mut mip_w = tex.width as i32;
-        let mut mip_h = tex.height as i32;
-        for level in 1..mip_levels {
-            let prev_range = vk::ImageSubresourceRange {
-                aspect_mask: vk::ImageAspectFlags::COLOR,
-                base_mip_level: level - 1,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            };
-            let prev_to_src = [vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .subresource_range(prev_range)
-                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
-            device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &prev_to_src,
-            );
-
-            let next_w = (mip_w / 2).max(1);
-            let next_h = (mip_h / 2).max(1);
-            let blit = [vk::ImageBlit {
-                src_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: level - 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                src_offsets: [
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D {
-                        x: mip_w,
-                        y: mip_h,
-                        z: 1,
-                    },
-                ],
-                dst_subresource: vk::ImageSubresourceLayers {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    mip_level: level,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                },
-                dst_offsets: [
-                    vk::Offset3D { x: 0, y: 0, z: 0 },
-                    vk::Offset3D {
-                        x: next_w,
-                        y: next_h,
-                        z: 1,
-                    },
-                ],
-            }];
-            device.cmd_blit_image(
-                cmd,
-                image,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                image,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &blit,
-                vk::Filter::LINEAR,
-            );
-
-            let prev_to_read = [vk::ImageMemoryBarrier::default()
-                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
-                .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                .image(image)
-                .subresource_range(prev_range)
-                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
-                .dst_access_mask(vk::AccessFlags::SHADER_READ)];
-            device.cmd_pipeline_barrier(
-                cmd,
-                vk::PipelineStageFlags::TRANSFER,
-                vk::PipelineStageFlags::FRAGMENT_SHADER,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &prev_to_read,
-            );
-
-            mip_w = next_w;
-            mip_h = next_h;
-        }
-
-        let last_range = vk::ImageSubresourceRange {
-            aspect_mask: vk::ImageAspectFlags::COLOR,
-            base_mip_level: mip_levels - 1,
-            level_count: 1,
-            base_array_layer: 0,
-            layer_count: 1,
-        };
-        let last_to_read = [vk::ImageMemoryBarrier::default()
+        let to_read = [vk::ImageMemoryBarrier::default()
             .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
             .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
             .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
             .image(image)
-            .subresource_range(last_range)
+            .subresource_range(all_mips_range)
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)];
         device.cmd_pipeline_barrier(
@@ -815,7 +853,7 @@ fn upload_rgba8_texture(
             vk::DependencyFlags::empty(),
             &[],
             &[],
-            &last_to_read,
+            &to_read,
         );
         device.end_command_buffer(cmd)?;
         let cmd_bufs = [cmd];
@@ -932,5 +970,53 @@ mod tests {
         assert_eq!(compute_mip_levels(2, 2), 2);
         assert_eq!(compute_mip_levels(1024, 512), 11);
         assert_eq!(MAX_CACHED_TEXTURES, 128);
+    }
+
+    #[test]
+    fn cpu_mip_chain_distinguishes_srgb_and_linear_and_handles_odd_dimensions() {
+        let checker = super::DecodedTexture {
+            width: 2,
+            height: 2,
+            rgba: vec![
+                0, 0, 0, 0,
+                255, 255, 255, 255,
+                255, 255, 255, 255,
+                0, 0, 0, 0,
+            ],
+        };
+        let (srgb_buf, srgb_regions, srgb_levels) =
+            super::build_packed_mip_staging(&checker, TextureColorSpace::Srgb);
+        assert_eq!(srgb_levels, 2);
+        assert_eq!(srgb_regions.len(), 2);
+        assert_eq!(srgb_regions[1].buffer_offset, 16);
+        assert_eq!(srgb_regions[1].buffer_offset % 4, 0);
+        let srgb_mip1 = &srgb_buf[16..20];
+        assert!((srgb_mip1[0] as i32 - 188).abs() <= 1);
+        assert_eq!(srgb_mip1[0], srgb_mip1[1]);
+        assert_eq!(srgb_mip1[1], srgb_mip1[2]);
+        assert_eq!(srgb_mip1[3], 128);
+
+        let (lin_buf, lin_regions, lin_levels) =
+            super::build_packed_mip_staging(&checker, TextureColorSpace::Linear);
+        assert_eq!(lin_levels, 2);
+        assert_eq!(lin_regions.len(), 2);
+        assert_eq!(&lin_buf[16..20], &[128, 128, 128, 128]);
+
+        let odd = super::DecodedTexture {
+            width: 5,
+            height: 3,
+            rgba: vec![200u8; 5 * 3 * 4],
+        };
+        let (odd_buf, odd_regions, odd_levels) =
+            super::build_packed_mip_staging(&odd, TextureColorSpace::Srgb);
+        assert_eq!(odd_levels, 3);
+        assert_eq!(odd_regions.len(), 3);
+        assert_eq!(odd_regions[0].image_extent, vk::Extent3D { width: 5, height: 3, depth: 1 });
+        assert_eq!(odd_regions[1].image_extent, vk::Extent3D { width: 2, height: 1, depth: 1 });
+        assert_eq!(odd_regions[2].image_extent, vk::Extent3D { width: 1, height: 1, depth: 1 });
+        for r in &odd_regions {
+            assert_eq!(r.buffer_offset % 4, 0);
+        }
+        assert_eq!(odd_buf.len(), (5 * 3 + 2 * 1 + 1 * 1) * 4);
     }
 }

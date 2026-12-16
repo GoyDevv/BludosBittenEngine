@@ -17,7 +17,6 @@ import android.text.InputType
 import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -36,6 +35,7 @@ import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.hypot
 
 object BbeNativeBridge {
     init {
@@ -73,6 +73,9 @@ object BbeNativeBridge {
     external fun studioWantsMultilineIme(): Boolean
     external fun studioSetStorageAccessGranted(granted: Boolean)
     external fun studioPollStorageAccessRequest(): Boolean
+    external fun studioOnPinchEnd()
+    external fun studioTakePendingCrashReport(): String
+    external fun studioGetActiveProjectName(): String
 }
 
 private sealed class ImportReadResult {
@@ -85,34 +88,18 @@ private class StudioSurfaceView(
     private val onImeActionDone: () -> Unit = {}
 ) : SurfaceView(context) {
     private var multiTouchActive = false
-    private var hasLastCentroid = false
-    private var lastCx = 0f
-    private var lastCy = 0f
+    private var suppressUntilAllUp = false
     private var primaryPointerId = MotionEvent.INVALID_POINTER_ID
     private var pinchId0 = MotionEvent.INVALID_POINTER_ID
     private var pinchId1 = MotionEvent.INVALID_POINTER_ID
+    private var lastPinchSpan = 0f
+    private var lastPinchCx = 0f
+    private var lastPinchCy = 0f
     private var composingLength = 0
-
-    private val scaleDetector = ScaleGestureDetector(
-        context,
-        object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                if (!multiTouchActive) {
-                    return false
-                }
-                val sf = detector.scaleFactor
-                if (sf.isFinite() && sf > 0f) {
-                    BbeNativeBridge.studioOnPinchZoom(sf, 0f, 0f, detector.focusX, detector.focusY)
-                }
-                return true
-            }
-        }
-    )
 
     init {
         isFocusable = true
         isFocusableInTouchMode = true
-        scaleDetector.isQuickScaleEnabled = false
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -297,10 +284,23 @@ private class StudioSurfaceView(
 
     private fun resetGestureState() {
         multiTouchActive = false
-        hasLastCentroid = false
+        suppressUntilAllUp = false
         primaryPointerId = MotionEvent.INVALID_POINTER_ID
         pinchId0 = MotionEvent.INVALID_POINTER_ID
         pinchId1 = MotionEvent.INVALID_POINTER_ID
+        lastPinchSpan = 0f
+        lastPinchCx = 0f
+        lastPinchCy = 0f
+    }
+
+    private fun initPinchTracking(event: MotionEvent, idx0: Int, idx1: Int) {
+        val x0 = event.getX(idx0)
+        val y0 = event.getY(idx0)
+        val x1 = event.getX(idx1)
+        val y1 = event.getY(idx1)
+        lastPinchSpan = hypot(x1 - x0, y1 - y0)
+        lastPinchCx = (x0 + x1) * 0.5f
+        lastPinchCy = (y0 + y1) * 0.5f
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -310,10 +310,16 @@ private class StudioSurfaceView(
         }
         val playtestActive = BbeNativeBridge.studioIsPlaytestRunning()
         if (playtestActive) {
+            if (multiTouchActive) {
+                BbeNativeBridge.studioOnPinchEnd()
+            }
             multiTouchActive = false
-            hasLastCentroid = false
+            suppressUntilAllUp = false
             pinchId0 = MotionEvent.INVALID_POINTER_ID
             pinchId1 = MotionEvent.INVALID_POINTER_ID
+            lastPinchSpan = 0f
+            lastPinchCx = 0f
+            lastPinchCy = 0f
             when (masked) {
                 MotionEvent.ACTION_DOWN -> {
                     val idx = event.actionIndex
@@ -393,7 +399,9 @@ private class StudioSurfaceView(
         }
 
         if (masked == MotionEvent.ACTION_CANCEL) {
-            if (event.pointerCount > 0) {
+            if (multiTouchActive) {
+                BbeNativeBridge.studioOnPinchEnd()
+            } else if (!suppressUntilAllUp && event.pointerCount > 0) {
                 val cancelPid = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
                     primaryPointerId
                 } else {
@@ -418,109 +426,119 @@ private class StudioSurfaceView(
             val px = event.getX(idx)
             val py = event.getY(idx)
             primaryPointerId = pid
-            scaleDetector.onTouchEvent(event)
             BbeNativeBridge.studioOnPointerEvent(0, px, py, pid)
             return true
         }
 
         if (!multiTouchActive && masked == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
+            if (!suppressUntilAllUp) {
+                val cancelPid = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
+                    primaryPointerId
+                } else {
+                    event.getPointerId(0)
+                }
+                val cancelIdx = event.findPointerIndex(cancelPid).let { if (it >= 0) it else 0 }
+                primaryPointerId = MotionEvent.INVALID_POINTER_ID
+                BbeNativeBridge.studioOnPointerEvent(
+                    3,
+                    event.getX(cancelIdx),
+                    event.getY(cancelIdx),
+                    cancelPid
+                )
+            }
             multiTouchActive = true
-            hasLastCentroid = false
+            suppressUntilAllUp = false
             pinchId0 = event.getPointerId(0)
             pinchId1 = event.getPointerId(1)
-            val cancelPid = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
-                primaryPointerId
-            } else {
-                event.getPointerId(0)
+            initPinchTracking(event, 0, 1)
+            return true
+        }
+
+        if (suppressUntilAllUp) {
+            if (masked == MotionEvent.ACTION_UP) {
+                resetGestureState()
             }
-            val cancelIdx = event.findPointerIndex(cancelPid).let { if (it >= 0) it else 0 }
-            primaryPointerId = MotionEvent.INVALID_POINTER_ID
-            BbeNativeBridge.studioOnPointerEvent(
-                3,
-                event.getX(cancelIdx),
-                event.getY(cancelIdx),
-                cancelPid
-            )
-            scaleDetector.onTouchEvent(event)
             return true
         }
 
         if (multiTouchActive) {
             when (masked) {
                 MotionEvent.ACTION_POINTER_DOWN -> {
-                    hasLastCentroid = false
                     if (event.findPointerIndex(pinchId0) < 0 || event.findPointerIndex(pinchId1) < 0) {
                         if (event.pointerCount >= 2) {
                             pinchId0 = event.getPointerId(0)
                             pinchId1 = event.getPointerId(1)
+                            initPinchTracking(event, 0, 1)
                         }
                     }
-                    scaleDetector.onTouchEvent(event)
                 }
                 MotionEvent.ACTION_POINTER_UP -> {
                     val upIdx = event.actionIndex
                     val upPid = event.getPointerId(upIdx)
                     val remainingCount = event.pointerCount - 1
-                    hasLastCentroid = false
                     if (remainingCount >= 2) {
                         if (upPid == pinchId0 || upPid == pinchId1) {
-                            var firstId = MotionEvent.INVALID_POINTER_ID
-                            var secondId = MotionEvent.INVALID_POINTER_ID
+                            var firstIdx = -1
+                            var secondIdx = -1
                             for (i in 0 until event.pointerCount) {
                                 if (i == upIdx) continue
-                                val pid = event.getPointerId(i)
-                                if (firstId == MotionEvent.INVALID_POINTER_ID) {
-                                    firstId = pid
-                                } else if (secondId == MotionEvent.INVALID_POINTER_ID) {
-                                    secondId = pid
+                                if (firstIdx < 0) {
+                                    firstIdx = i
+                                } else if (secondIdx < 0) {
+                                    secondIdx = i
                                     break
                                 }
                             }
-                            pinchId0 = firstId
-                            pinchId1 = secondId
+                            if (firstIdx >= 0 && secondIdx >= 0) {
+                                pinchId0 = event.getPointerId(firstIdx)
+                                pinchId1 = event.getPointerId(secondIdx)
+                                initPinchTracking(event, firstIdx, secondIdx)
+                            }
                         }
                     } else {
+                        BbeNativeBridge.studioOnPinchEnd()
                         multiTouchActive = false
                         pinchId0 = MotionEvent.INVALID_POINTER_ID
                         pinchId1 = MotionEvent.INVALID_POINTER_ID
-                        if (remainingCount == 1 && event.pointerCount == 2) {
-                            val remIdx = if (upIdx == 0) 1 else 0
-                            val remPid = event.getPointerId(remIdx)
-                            val remX = event.getX(remIdx)
-                            val remY = event.getY(remIdx)
-                            primaryPointerId = remPid
-                            BbeNativeBridge.studioOnPointerEvent(4, remX, remY, remPid)
-                        } else {
-                            primaryPointerId = MotionEvent.INVALID_POINTER_ID
-                        }
+                        primaryPointerId = MotionEvent.INVALID_POINTER_ID
+                        lastPinchSpan = 0f
+                        lastPinchCx = 0f
+                        lastPinchCy = 0f
+                        suppressUntilAllUp = remainingCount >= 1
                     }
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (event.pointerCount >= 2) {
-                        scaleDetector.onTouchEvent(event)
                         val idx0 = event.findPointerIndex(pinchId0)
                         val idx1 = event.findPointerIndex(pinchId1)
                         if (idx0 >= 0 && idx1 >= 0) {
-                            val cx = (event.getX(idx0) + event.getX(idx1)) * 0.5f
-                            val cy = (event.getY(idx0) + event.getY(idx1)) * 0.5f
-                            if (hasLastCentroid) {
-                                val dx = cx - lastCx
-                                val dy = cy - lastCy
-                                if (dx != 0f || dy != 0f) {
-                                    BbeNativeBridge.studioOnPinchZoom(1.0f, dx, dy, cx, cy)
-                                }
+                            val x0 = event.getX(idx0)
+                            val y0 = event.getY(idx0)
+                            val x1 = event.getX(idx1)
+                            val y1 = event.getY(idx1)
+                            val currSpan = hypot(x1 - x0, y1 - y0)
+                            val cx = (x0 + x1) * 0.5f
+                            val cy = (y0 + y1) * 0.5f
+                            val dx = cx - lastPinchCx
+                            val dy = cy - lastPinchCy
+                            val scaleFactor = if (lastPinchSpan >= 6f && currSpan >= 6f) {
+                                (currSpan / lastPinchSpan).coerceIn(0.5f, 2.0f)
+                            } else {
+                                1.0f
                             }
-                            lastCx = cx
-                            lastCy = cy
-                            hasLastCentroid = true
+                            BbeNativeBridge.studioOnPinchZoom(scaleFactor, dx, dy, cx, cy)
+                            lastPinchSpan = currSpan
+                            lastPinchCx = cx
+                            lastPinchCy = cy
                         } else {
                             pinchId0 = event.getPointerId(0)
                             pinchId1 = event.getPointerId(1)
-                            hasLastCentroid = false
+                            initPinchTracking(event, 0, 1)
                         }
                     }
                 }
                 MotionEvent.ACTION_UP -> {
+                    BbeNativeBridge.studioOnPinchEnd()
                     resetGestureState()
                 }
             }
@@ -593,6 +611,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var backInvokedCallback: OnBackInvokedCallback? = null
     @Volatile
     private var isActivityDestroyed = false
+    private var projectSyncFrameCounter = 0
+    private var lastSyncedProjectName = ""
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "BbeImportIoThread").apply { isDaemon = true }
     }
@@ -603,6 +623,24 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             return@FrameCallback
         }
         val wantsKb = BbeNativeBridge.studioRenderFrame()
+        projectSyncFrameCounter += 1
+        if (projectSyncFrameCounter >= 30) {
+            projectSyncFrameCounter = 0
+            val activeProject = BbeNativeBridge.studioGetActiveProjectName()
+            if (activeProject != lastSyncedProjectName) {
+                lastSyncedProjectName = activeProject
+                CrashHandler.updateProject(this@MainActivity, activeProject)
+            }
+        }
+        val pendingCrash = BbeNativeBridge.studioTakePendingCrashReport()
+        if (pendingCrash.isNotEmpty()) {
+            renderResumed = false
+            stopRenderFrameOnThread()
+            BbeAudioPlayer.stopAll()
+            val crashProject = BbeNativeBridge.studioGetActiveProjectName()
+            CrashHandler.handleRustCrash(this@MainActivity, pendingCrash, crashProject)
+            return@FrameCallback
+        }
         val wantsMultiline = if (wantsKb) BbeNativeBridge.studioWantsMultilineIme() else false
         val nowMs = SystemClock.uptimeMillis()
         if (wantsKb != lastWantsKeyboard && nowMs - lastKbToggleMs >= 180L) {
@@ -647,7 +685,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        applyStorageRoot()
+        CrashHandler.install(this)
+        val root = applyStorageRoot()
+        CrashHandler.updateContext(this, root.absolutePath, "")
+        CrashHandler.checkPreviousUncleanExit(this, root.absolutePath)
         requestAllFilesAccessIfNeeded()
 
         renderThread = HandlerThread("BbeRenderThread").apply { start() }
@@ -866,7 +907,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
     }
 
-    private fun applyStorageRoot() {
+    private fun applyStorageRoot(): File {
         val hasAllFilesAccess = Environment.isExternalStorageManager()
         val preferred = if (hasAllFilesAccess) {
             File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOCUMENTS), "BBE")
@@ -883,6 +924,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         BbeNativeBridge.studioSetStorageAccessGranted(hasAllFilesAccess)
         BbeNativeBridge.studioSetStorageRoot(root.absolutePath)
         BbeNativeBridge.studioSetConfigDir(filesDir.absolutePath)
+        CrashHandler.updateContext(this, root.absolutePath, "")
+        return root
     }
 
     private fun requestAllFilesAccessIfNeeded() {

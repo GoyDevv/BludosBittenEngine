@@ -1072,6 +1072,7 @@ impl BbeStudioUi {
         );
         self.expand_ancestors(id);
         self.selected_node_id = Some(id);
+        self.scene.select_node(Some(id));
         if kind.is_ui_or_root() {
             self.ui_overlay_enabled = true;
         }
@@ -2246,32 +2247,6 @@ impl BbeStudioUi {
                     );
                 }
 
-                let left_rail_mode = self.left_rail_panels();
-                if let Some(r) = left_rail_rect {
-                    self.render_minimized_side_rail(ui, r, &left_rail_mode);
-                }
-                if let Some(r) = zones.left_top {
-                    self.render_dock_zone(ui, DockZone::LeftTop, r, &mut actions);
-                }
-                if let Some(r) = zones.left_bottom {
-                    self.render_dock_zone(ui, DockZone::LeftBottom, r, &mut actions);
-                }
-
-                let right_rail_mode = self.right_rail_panels();
-                if let Some(r) = right_rail_rect {
-                    self.render_minimized_side_rail(ui, r, &right_rail_mode);
-                }
-                if let Some(r) = zones.right_top {
-                    self.render_dock_zone(ui, DockZone::RightTop, r, &mut actions);
-                }
-                if let Some(r) = zones.right_bottom {
-                    self.render_dock_zone(ui, DockZone::RightBottom, r, &mut actions);
-                }
-
-                if let Some(r) = zones.bottom {
-                    self.render_dock_zone(ui, DockZone::Bottom, r, &mut actions);
-                }
-
                 if self.script_mode_active {
                     center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
                     ui.painter()
@@ -2301,6 +2276,32 @@ impl BbeStudioUi {
                             }
                         }
                     }
+                }
+
+                let left_rail_mode = self.left_rail_panels();
+                if let Some(r) = left_rail_rect {
+                    self.render_minimized_side_rail(ui, "left", r, &left_rail_mode);
+                }
+                if let Some(r) = zones.left_top {
+                    self.render_dock_zone(ui, DockZone::LeftTop, r, &mut actions);
+                }
+                if let Some(r) = zones.left_bottom {
+                    self.render_dock_zone(ui, DockZone::LeftBottom, r, &mut actions);
+                }
+
+                let right_rail_mode = self.right_rail_panels();
+                if let Some(r) = right_rail_rect {
+                    self.render_minimized_side_rail(ui, "right", r, &right_rail_mode);
+                }
+                if let Some(r) = zones.right_top {
+                    self.render_dock_zone(ui, DockZone::RightTop, r, &mut actions);
+                }
+                if let Some(r) = zones.right_bottom {
+                    self.render_dock_zone(ui, DockZone::RightBottom, r, &mut actions);
+                }
+
+                if let Some(r) = zones.bottom {
+                    self.render_dock_zone(ui, DockZone::Bottom, r, &mut actions);
                 }
 
                 self.paint_dock_zone_splitters(
@@ -2390,9 +2391,15 @@ impl BbeStudioUi {
     fn render_minimized_side_rail(
         &mut self,
         ui: &mut egui::Ui,
+        rail_key: &str,
         rail_rect: Rect,
         panels: &[DockPanelId],
     ) {
+        let _ = ui.interact(
+            rail_rect,
+            ui.id().with(("bbe_rail_sink", rail_key)),
+            Sense::click_and_drag(),
+        );
         ui.scope_builder(UiBuilder::new().max_rect(rail_rect), |ui| {
             ui.shrink_clip_rect(rail_rect);
             Frame::new()
@@ -2517,6 +2524,19 @@ impl BbeStudioUi {
         let Some(panel_id) = active_panel else {
             return;
         };
+
+        let zone_key = match zone {
+            DockZone::LeftTop => "left_top",
+            DockZone::LeftBottom => "left_bottom",
+            DockZone::RightTop => "right_top",
+            DockZone::RightBottom => "right_bottom",
+            DockZone::Bottom => "bottom",
+        };
+        let _ = ui.interact(
+            zone_rect,
+            ui.id().with(("bbe_dock_sink", zone_key)),
+            Sense::click_and_drag(),
+        );
 
         let bottom_solo_output = zone == DockZone::Bottom
             && self
@@ -4453,9 +4473,11 @@ impl BbeStudioUi {
                         node.camera.is_active = node.id == cam_id;
                     }
                 }
+                self.expand_ancestors(cam_id);
                 self.selected_node_id = Some(cam_id);
                 self.scene.select_node(Some(cam_id));
                 self.dirty = true;
+                self.bump_scene_revision();
                 self.missing_camera_modal = false;
                 self.start_playtest(actions);
             } else if close || outcome.closed {
@@ -5569,6 +5591,89 @@ mod wave4b_tests {
             );
         });
         assert!(studio.import_progress.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn properties_and_explorer_touch_never_bleeds_to_viewport_and_camera_syncs() {
+        let (mut studio, dir) = make_studio("touch_isolation_wave1b");
+        studio.selected_node_id = None;
+        studio.scene.select_node(None);
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut run_step = |events: Vec<egui::Event>| -> Vec<StudioAction> {
+            let mut out = Vec::new();
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(raw, |ctx| {
+                let frame = studio.update_frame(ctx, [1280, 720], 1.0, 60.0, "Vulkan", 0.0, 0.0);
+                out = frame.actions;
+            });
+            out
+        };
+
+        let _ = run_step(Vec::new());
+
+        let prop_start = pos2(1140.0, 360.0);
+        let prop_end = pos2(1190.0, 410.0);
+        let _ = run_step(vec![egui::Event::PointerMoved(prop_start)]);
+        let _ = run_step(vec![
+            egui::Event::PointerMoved(prop_start),
+            egui::Event::PointerButton {
+                pos: prop_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let prop_drag = run_step(vec![egui::Event::PointerMoved(prop_end)]);
+        assert!(!prop_drag.iter().any(|a| matches!(
+            a,
+            StudioAction::OrbitCamera(_, _)
+                | StudioAction::PanCamera(_, _)
+                | StudioAction::DragGizmo3D { .. }
+                | StudioAction::TapPick3D(_, _)
+        )));
+        let prop_release = run_step(vec![egui::Event::PointerButton {
+            pos: prop_end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(!prop_release.iter().any(|a| matches!(
+            a,
+            StudioAction::OrbitCamera(_, _) | StudioAction::TapPick3D(_, _)
+        )));
+
+        let exp_start = pos2(120.0, 420.0);
+        let exp_end = pos2(160.0, 460.0);
+        let _ = run_step(vec![egui::Event::PointerMoved(exp_start)]);
+        let _ = run_step(vec![
+            egui::Event::PointerMoved(exp_start),
+            egui::Event::PointerButton {
+                pos: exp_start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+        let exp_drag = run_step(vec![egui::Event::PointerMoved(exp_end)]);
+        assert!(!exp_drag.iter().any(|a| matches!(
+            a,
+            StudioAction::OrbitCamera(_, _)
+                | StudioAction::PanCamera(_, _)
+                | StudioAction::DragGizmo3D { .. }
+                | StudioAction::TapPick3D(_, _)
+        )));
+
+        let cam_id = studio.add_node_and_select(NodeKind::Camera);
+        assert_eq!(studio.selected_node_id, Some(cam_id));
+        assert_eq!(studio.scene.selected_id, Some(cam_id));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

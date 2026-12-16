@@ -534,70 +534,105 @@ pub fn render_3d_viewport_overlay(
         }
     }
 
+    let (press_origin, latest_pos, any_pressed, any_released) = ui.input(|i| {
+        (
+            i.pointer.press_origin(),
+            i.pointer.latest_pos(),
+            i.pointer.any_pressed(),
+            i.pointer.any_released(),
+        )
+    });
+    let press_in_vp_id = Id::new("bbe_vp_press_in_vp");
+    if any_pressed {
+        let origin_ok = press_origin.map_or(false, |p| vp_rect.contains(p));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(press_in_vp_id, origin_ok));
+    }
+    let saved_press_in_vp = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(press_in_vp_id).unwrap_or(false));
+
+    let point_on_overlay = |p: Pos2| {
+        tool_rect.contains(p)
+            || snap_pop_rect.is_some_and(|r| r.contains(p))
+            || bar_rect.is_some_and(|r| r.contains(p))
+            || cube_rect.is_some_and(|r| r.contains(p))
+            || bottom_pill_rect.is_some_and(|r| r.contains(p))
+    };
+
     let pointer_on_overlay = ui.rect_contains_pointer(tool_rect)
         || snap_pop_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || bar_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || cube_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || bottom_pill_rect.is_some_and(|r| ui.rect_contains_pointer(r))
-        || bg_resp.interact_pointer_pos().is_some_and(|p| {
-            tool_rect.contains(p)
-                || snap_pop_rect.is_some_and(|r| r.contains(p))
-                || bar_rect.is_some_and(|r| r.contains(p))
-                || cube_rect.is_some_and(|r| r.contains(p))
-                || bottom_pill_rect.is_some_and(|r| r.contains(p))
-        });
+        || bg_resp.interact_pointer_pos().is_some_and(point_on_overlay)
+        || press_origin.is_some_and(point_on_overlay);
+
+    let pointer_free_for_vp = !ui.ctx().is_using_pointer()
+        || bg_resp.dragged()
+        || bg_resp.is_pointer_button_down_on();
 
     let allow_vp_input = !overlay_consumed
         && !pointer_on_overlay
+        && pointer_free_for_vp
         && !studio.any_modal_open()
         && studio.panel_layout.active_splitter.is_none()
         && studio.ui_drag_state.is_none();
 
+    let press_in_vp = press_origin.map_or(saved_press_in_vp, |p| vp_rect.contains(p));
+    let latest_in_vp = latest_pos.map_or(false, |p| vp_rect.contains(p));
+
     if !allow_vp_input {
         studio.gizmo_drag_start = None;
     } else {
-        let orbit_sens = studio.settings.orbit_sensitivity.clamp(0.1, 4.0);
-        let pan_sens = studio.settings.pan_sensitivity.clamp(0.1, 4.0);
-        let zoom_sens = studio.settings.zoom_sensitivity.clamp(0.1, 4.0);
-        let invert_y = if studio.settings.invert_orbit_y { -1.0 } else { 1.0 };
-
         let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-        if bg_resp.hovered() && scroll_y.abs() > 0.1 {
-            actions.push(StudioAction::ZoomCamera(-scroll_y * 0.015 * zoom_sens));
+        if bg_resp.hovered() && latest_in_vp && scroll_y.abs() > 0.1 {
+            actions.push(StudioAction::ZoomCamera(-scroll_y * 0.015));
         }
 
         if bg_resp.drag_started_by(egui::PointerButton::Primary) {
-            if let Some(pos) = bg_resp.interact_pointer_pos() {
-                if has_selection && !selected_is_locked && studio.gizmo_mode != GizmoMode::Select {
-                    let nx = ((pos.x - vp_rect.left()) / vp_rect.width().max(1.0)).clamp(0.0, 1.0);
-                    let ny = ((pos.y - vp_rect.top()) / vp_rect.height().max(1.0)).clamp(0.0, 1.0);
-                    studio.gizmo_drag_start = Some([nx, ny]);
-                } else {
-                    studio.gizmo_drag_start = None;
+            if press_in_vp {
+                if let Some(pos) = bg_resp.interact_pointer_pos() {
+                    if vp_rect.contains(pos)
+                        && has_selection
+                        && !selected_is_locked
+                        && studio.gizmo_mode != GizmoMode::Select
+                    {
+                        let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
+                        let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
+                        studio.gizmo_drag_start = Some([nx, ny]);
+                    } else {
+                        studio.gizmo_drag_start = None;
+                    }
                 }
+            } else {
+                studio.gizmo_drag_start = None;
             }
         }
         if bg_resp.dragged_by(egui::PointerButton::Primary) {
-            if let Some([sx, sy]) = studio.gizmo_drag_start {
-                if let Some(pos) = bg_resp.interact_pointer_pos() {
-                    let ex = ((pos.x - vp_rect.left()) / vp_rect.width().max(1.0)).clamp(0.0, 1.0);
-                    let ey = ((pos.y - vp_rect.top()) / vp_rect.height().max(1.0)).clamp(0.0, 1.0);
-                    actions.push(StudioAction::DragGizmo3D {
-                        start_nx: sx,
-                        start_ny: sy,
-                        end_nx: ex,
-                        end_ny: ey,
-                    });
-                    studio.gizmo_drag_start = Some([ex, ey]);
+            if press_in_vp {
+                if let Some([sx, sy]) = studio.gizmo_drag_start {
+                    if let Some(pos) = bg_resp.interact_pointer_pos().or(latest_pos) {
+                        if vp_rect.contains(pos) {
+                            let ex = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
+                            let ey = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
+                            actions.push(StudioAction::DragGizmo3D {
+                                start_nx: sx,
+                                start_ny: sy,
+                                end_nx: ex,
+                                end_ny: ey,
+                            });
+                            studio.gizmo_drag_start = Some([ex, ey]);
+                        }
+                    }
+                } else if latest_in_vp {
+                    let d = bg_resp.drag_delta();
+                    if d.length_sq() > 0.01 {
+                        actions.push(StudioAction::OrbitCamera(-d.x * 0.008, -d.y * 0.008));
+                    }
                 }
             } else {
-                let d = bg_resp.drag_delta();
-                if d.length_sq() > 0.01 {
-                    actions.push(StudioAction::OrbitCamera(
-                        -d.x * 0.008 * orbit_sens,
-                        -d.y * 0.008 * orbit_sens * invert_y,
-                    ));
-                }
+                studio.gizmo_drag_start = None;
             }
         }
         if bg_resp.drag_stopped() {
@@ -606,20 +641,27 @@ pub fn render_3d_viewport_overlay(
         if bg_resp.dragged_by(egui::PointerButton::Middle)
             || bg_resp.dragged_by(egui::PointerButton::Secondary)
         {
-            let d = bg_resp.drag_delta();
-            if d.length_sq() > 0.01 {
-                set_camera_focus_lock(ui.ctx(), false);
-                let pan_scale = studio.camera_dist.max(1.0) * 0.0022 * pan_sens;
-                actions.push(StudioAction::PanCamera(-d.x * pan_scale, d.y * pan_scale));
+            if press_in_vp && latest_in_vp {
+                let d = bg_resp.drag_delta();
+                if d.length_sq() > 0.01 {
+                    set_camera_focus_lock(ui.ctx(), false);
+                    let pan_scale = studio.camera_dist.max(1.0) * 0.0022;
+                    actions.push(StudioAction::PanCamera(-d.x * pan_scale, d.y * pan_scale));
+                }
             }
         }
-        if bg_resp.clicked_by(egui::PointerButton::Primary) {
+        if bg_resp.clicked_by(egui::PointerButton::Primary) && press_in_vp {
             if let Some(pos) = bg_resp.interact_pointer_pos() {
-                let nx = ((pos.x - vp_rect.left()) / vp_rect.width().max(1.0)).clamp(0.0, 1.0);
-                let ny = ((pos.y - vp_rect.top()) / vp_rect.height().max(1.0)).clamp(0.0, 1.0);
-                actions.push(StudioAction::TapPick3D(nx, ny));
+                if vp_rect.contains(pos) {
+                    let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
+                    let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
+                    actions.push(StudioAction::TapPick3D(nx, ny));
+                }
             }
         }
+    }
+    if any_released {
+        ui.ctx().data_mut(|d| d.insert_temp(press_in_vp_id, false));
     }
 
     if studio.show_stats {
@@ -2344,4 +2386,99 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn viewport_containment_blocks_out_of_bounds_and_emits_raw_deltas() {
+        let root = temp_dir("containment_raw_deltas");
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio.settings.orbit_sensitivity = 3.0;
+        studio.settings.invert_orbit_y = true;
+        studio.settings.pan_sensitivity = 2.5;
+        studio.settings.zoom_sensitivity = 3.5;
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(260.0, 44.0), vec2(600.0, 460.0));
+
+        let _ = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+
+        let outside_start = pos2(950.0, 260.0);
+        let outside_end = pos2(1040.0, 310.0);
+        let outside_click = click_vp(&mut studio, &ctx, vp_rect, outside_start);
+        assert!(outside_click.is_empty());
+
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(outside_start),
+                egui::Event::PointerButton {
+                    pos: outside_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (outside_drag, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(outside_end)],
+        );
+        assert!(outside_drag.is_empty());
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerButton {
+                pos: outside_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let inside_pt = vp_rect.center();
+        let inside_click = click_vp(&mut studio, &ctx, vp_rect, inside_pt);
+        let picked = inside_click.iter().find_map(|a| match *a {
+            StudioAction::TapPick3D(nx, ny) => Some((nx, ny)),
+            _ => None,
+        });
+        let (nx, ny) = picked.expect("in-bounds tap emits TapPick3D");
+        assert!((nx - 0.5).abs() < 1e-3);
+        assert!((ny - 0.5).abs() < 1e-3);
+
+        let drag_start = pos2(vp_rect.center().x - 20.0, vp_rect.center().y - 10.0);
+        let drag_end = pos2(drag_start.x + 25.0, drag_start.y + 15.0);
+        let _ = run_vp_frame(&mut studio, &ctx, vp_rect, vec![egui::Event::PointerMoved(drag_start)]);
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(drag_start),
+                egui::Event::PointerButton {
+                    pos: drag_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (drag_actions, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(drag_end)],
+        );
+        let orbit = drag_actions.iter().find_map(|a| match *a {
+            StudioAction::OrbitCamera(dx, dy) => Some((dx, dy)),
+            _ => None,
+        });
+        let (dx, dy) = orbit.expect("in-bounds drag emits raw OrbitCamera");
+        assert!((dx - (-25.0 * 0.008)).abs() < 1e-4);
+        assert!((dy - (-15.0 * 0.008)).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

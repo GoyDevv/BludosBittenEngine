@@ -578,6 +578,12 @@ impl EguiVulkanPass {
         {
             return;
         }
+        let has_range_batch = self.draw_batches.iter().any(|batch| {
+            batch.primitive_index >= prim_range.start && batch.primitive_index < prim_range.end
+        });
+        if !has_range_batch {
+            return;
+        }
         let slot = frame_index % EGUI_FRAMES_IN_FLIGHT;
         let (Some(vb), Some(ib)) = (self.frames[slot].vb.as_ref(), self.frames[slot].ib.as_ref())
         else {
