@@ -32,6 +32,7 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -66,6 +67,7 @@ object BbeNativeBridge {
     external fun studioPollImportRequest(): Boolean
     external fun studioDeliverImportedFile(filename: String, bytes: ByteArray): Boolean
     external fun studioNotifyImportError(filename: String, reason: String)
+    external fun studioReportImportProgress(phase: String, filename: String, progress: Float, detail: String)
     external fun studioSetConfigDir(path: String)
     external fun studioSetImeInset(bottomPx: Int)
     external fun studioWantsMultilineIme(): Boolean
@@ -707,6 +709,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     companion object {
         private const val REQUEST_CODE_IMPORT_FILE = 4102
         private const val MAX_IMPORT_BYTES = 64 * 1024 * 1024
+        private const val IMPORT_PROGRESS_BYTES_STEP = 256 * 1024
+        private const val IMPORT_PROGRESS_INTERVAL_MS = 60L
     }
 
     private lateinit var surfaceView: StudioSurfaceView
@@ -1081,17 +1085,34 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     private fun importSelectedDocuments(uris: List<Uri>) {
         ioExecutor.execute {
-            for (uri in uris) {
+            val totalCount = uris.size
+            for ((index, uri) in uris.withIndex()) {
                 if (isActivityDestroyed) {
                     break
                 }
-                val name = resolveDisplayName(uri)
-                when (val result = readBoundedBytes(uri, MAX_IMPORT_BYTES)) {
+                val displayName = resolveDisplayName(uri)
+                val batchDetail = "${index + 1}/$totalCount"
+                val expectedSize = resolveFileSize(uri)
+                if (!isActivityDestroyed) {
+                    BbeNativeBridge.studioReportImportProgress(
+                        "Reading file",
+                        displayName,
+                        0.05f,
+                        batchDetail
+                    )
+                }
+                when (val result = readBoundedBytes(uri, MAX_IMPORT_BYTES, displayName, expectedSize, batchDetail)) {
                     is ImportReadResult.Success -> {
                         if (!isActivityDestroyed) {
+                            BbeNativeBridge.studioReportImportProgress(
+                                "Queued for import",
+                                displayName,
+                                0.48f,
+                                batchDetail
+                            )
                             renderHandler.post {
                                 if (!isActivityDestroyed) {
-                                    BbeNativeBridge.studioDeliverImportedFile(name, result.bytes)
+                                    BbeNativeBridge.studioDeliverImportedFile(displayName, result.bytes)
                                 }
                             }
                         }
@@ -1100,7 +1121,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                         if (!isActivityDestroyed) {
                             renderHandler.post {
                                 if (!isActivityDestroyed) {
-                                    BbeNativeBridge.studioNotifyImportError(name, result.reason)
+                                    BbeNativeBridge.studioNotifyImportError(displayName, result.reason)
                                 }
                             }
                         }
@@ -1131,7 +1152,50 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         return if (trimmed.isNotEmpty()) trimmed else "imported_asset.bin"
     }
 
-    private fun readBoundedBytes(uri: Uri, maxBytes: Int): ImportReadResult {
+    private fun resolveFileSize(uri: Uri): Long? {
+        return runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.SIZE),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (sizeIdx >= 0 && cursor.moveToFirst() && !cursor.isNull(sizeIdx)) {
+                    cursor.getLong(sizeIdx).takeIf { it > 0L }
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+    }
+
+    private fun formatByteSize(bytes: Long): String {
+        return when {
+            bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+            bytes >= 1024L -> "${bytes / 1024L} KB"
+            else -> "$bytes B"
+        }
+    }
+
+    private fun formatReadDetail(readBytes: Int, expectedSize: Long?, batchDetail: String): String {
+        val readText = formatByteSize(readBytes.toLong())
+        val sizeText = if (expectedSize != null && expectedSize > 0L) {
+            "$readText / ${formatByteSize(expectedSize)}"
+        } else {
+            readText
+        }
+        return "$batchDetail ($sizeText)"
+    }
+
+    private fun readBoundedBytes(
+        uri: Uri,
+        maxBytes: Int,
+        displayName: String,
+        expectedSize: Long?,
+        batchDetail: String
+    ): ImportReadResult {
         return try {
             val stream = contentResolver.openInputStream(uri)
                 ?: return ImportReadResult.Error("Unable to open file stream")
@@ -1139,12 +1203,39 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 val out = ByteArrayOutputStream()
                 val buffer = ByteArray(16 * 1024)
                 var total = 0
+                var lastReportedBytes = 0
+                var lastReportedMs = SystemClock.uptimeMillis()
                 while (total < maxBytes) {
+                    if (isActivityDestroyed) {
+                        return ImportReadResult.Error("Import cancelled")
+                    }
                     val toRead = minOf(buffer.size, maxBytes - total)
                     val n = input.read(buffer, 0, toRead)
                     if (n <= 0) break
                     out.write(buffer, 0, n)
                     total += n
+                    val nowMs = SystemClock.uptimeMillis()
+                    if (total - lastReportedBytes >= IMPORT_PROGRESS_BYTES_STEP ||
+                        nowMs - lastReportedMs >= IMPORT_PROGRESS_INTERVAL_MS
+                    ) {
+                        lastReportedBytes = total
+                        lastReportedMs = nowMs
+                        val ratio = if (expectedSize != null && expectedSize > 0L) {
+                            (total.toFloat() / expectedSize.toFloat()).coerceIn(0f, 1f)
+                        } else {
+                            (total.toFloat() / (total.toFloat() + 1024f * 1024f)).coerceIn(0f, 0.95f)
+                        }
+                        val fraction = 0.05f + ratio * 0.40f
+                        val detail = formatReadDetail(total, expectedSize, batchDetail)
+                        if (!isActivityDestroyed) {
+                            BbeNativeBridge.studioReportImportProgress(
+                                "Reading file",
+                                displayName,
+                                fraction,
+                                detail
+                            )
+                        }
+                    }
                 }
                 if (total == maxBytes && input.read() != -1) {
                     ImportReadResult.Error("File exceeds ${maxBytes / (1024 * 1024)} MB import limit")

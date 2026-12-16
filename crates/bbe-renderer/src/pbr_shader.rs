@@ -60,12 +60,22 @@ struct SceneUniform {
     screen_size: vec4<f32>,
 };
 
+struct ObjectPushConstants {
+    model: mat4x4<f32>,
+    base_color_metallic: vec4<f32>,
+    emissive_roughness: vec4<f32>,
+    obj_flags: vec4<f32>,
+};
+
+var<immediate> pc: ObjectPushConstants;
+
 @group(0) @binding(0)
 var<uniform> scene: SceneUniform;
 
 @vertex
 fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
-    return scene.light_view_proj * vec4<f32>(pos, 1.0);
+    let world_pos = pc.model * vec4<f32>(pos, 1.0);
+    return scene.light_view_proj * world_pos;
 }
 
 @fragment
@@ -471,6 +481,15 @@ struct SceneUniform {
     screen_size: vec4<f32>,
 };
 
+struct ObjectPushConstants {
+    model: mat4x4<f32>,
+    base_color_metallic: vec4<f32>,
+    emissive_roughness: vec4<f32>,
+    obj_flags: vec4<f32>,
+};
+
+var<immediate> pc: ObjectPushConstants;
+
 struct MaterialUniform {
     albedo_tint: vec4<f32>,
     emission_color_strength: vec4<f32>,
@@ -536,20 +555,33 @@ fn vs_pbr(
     @location(7) flags: f32,
 ) -> VsOut {
     var out: VsOut;
-    let n_vs = normalize(normal);
+    let world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    let c0 = pc.model[0].xyz;
+    let c1 = pc.model[1].xyz;
+    let c2 = pc.model[2].xyz;
+    let cof0 = cross(c1, c2);
+    let cof1 = cross(c2, c0);
+    let cof2 = cross(c0, c1);
+    let det = dot(c0, cof0);
+    let adj_n = cof0 * normal.x + cof1 * normal.y + cof2 * normal.z;
+    let raw_n = select(adj_n, -adj_n, det < 0.0);
+    let n_len = length(raw_n);
+    let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
     let l_vs = normalize(scene.sun_dir.xyz);
     let ndl_vs = max(dot(n_vs, l_vs), 0.0);
-    let normal_bias = 0.012 * (1.0 - ndl_vs) + 0.004;
-    out.clip_pos = scene.view_proj * vec4<f32>(pos, 1.0);
-    out.world_pos = pos;
+    let normal_bias = 0.025 * (1.0 - ndl_vs) + 0.006;
+    out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
     out.normal = n_vs;
-    out.base_color = base_color;
-    out.metallic = metallic;
-    out.roughness = roughness;
-    out.emissive = emissive;
-    out.light_clip = scene.light_view_proj * vec4<f32>(pos + n_vs * normal_bias, 1.0);
+    out.base_color = base_color * pc.base_color_metallic.xyz;
+    out.metallic = metallic * pc.base_color_metallic.w;
+    out.roughness = roughness * pc.emissive_roughness.w;
+    out.emissive = emissive + pc.emissive_roughness.xyz;
+    out.light_clip = scene.light_view_proj * vec4<f32>(world_pos + n_vs * normal_bias, 1.0);
     out.uv = uv;
-    out.flags = flags;
+    let raw_flags = u32(max(flags, 0.0) + 0.5);
+    let final_flags = select(raw_flags & (~1u), raw_flags, pc.obj_flags.x > 0.5);
+    out.flags = f32(final_flags);
     return out;
 }
 
@@ -566,9 +598,9 @@ fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
 
 fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3<f32>) -> vec3<f32> {
     let dp1 = dpdx(world_pos);
-    let dp2 = dpdy(world_pos);
+    let dp2 = -dpdy(world_pos);
     let duv1 = dpdx(uv);
-    let duv2 = dpdy(uv);
+    let duv2 = -dpdy(uv);
     let dp2perp = cross(dp2, n);
     let dp1perp = cross(n, dp1);
     let t = dp2perp * duv1.x + dp1perp * duv2.x;
@@ -580,7 +612,7 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3
     let invmax = inverseSqrt(max_sq);
     let t_norm = t * invmax;
     let b_norm = b * invmax;
-    return normalize(t_norm * map_n.x + b_norm * map_n.y + n * map_n.z);
+    return normalize(t_norm * map_n.x - b_norm * map_n.y + n * map_n.z);
 }
 
 fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
@@ -656,7 +688,8 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
 
     let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
     let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
-    let bias = max(base_bias * (1.0 - ndl), base_bias * 0.35);
+    let slope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.05), 0.0, 4.0);
+    let bias = max(base_bias * (0.5 + slope * 0.75), base_bias * 0.5);
     let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
     let s = sin(angle);
     let c = cos(angle);
@@ -720,7 +753,9 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     var mat_ao = 1.0;
     if (material.tex_flags.w > 0.5) {
         let orm = textureSample(orm_tex, mat_sampler, mat_uv);
-        mat_ao = orm.r;
+        if (material.alpha_params.w > 0.5) {
+            mat_ao = orm.r;
+        }
         rough = clamp(rough * orm.g, 0.045, 1.0);
         metal = clamp(metal * orm.b, 0.0, 1.0);
     }
@@ -840,6 +875,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 "#;
 
 pub const OUTLINE_WGSL: &str = r#"
+struct OutlinePushConstants {
+    model: mat4x4<f32>,
+};
+
+var<immediate> pc: OutlinePushConstants;
+
 struct OutlineUniform {
     view_proj: mat4x4<f32>,
     camera_pos: vec4<f32>,
@@ -855,9 +896,19 @@ fn vs_outline(
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
 ) -> @builtin(position) vec4<f32> {
-    let clip_pos = outline.view_proj * vec4<f32>(pos, 1.0);
-    let n_len = length(normal);
-    let n = select(vec3<f32>(0.0, 1.0, 0.0), normal / n_len, n_len > 1e-5);
+    let world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    let c0 = pc.model[0].xyz;
+    let c1 = pc.model[1].xyz;
+    let c2 = pc.model[2].xyz;
+    let cof0 = cross(c1, c2);
+    let cof1 = cross(c2, c0);
+    let cof2 = cross(c0, c1);
+    let det = dot(c0, cof0);
+    let adj_n = cof0 * normal.x + cof1 * normal.y + cof2 * normal.z;
+    let world_n = select(adj_n, -adj_n, det < 0.0);
+    let clip_pos = outline.view_proj * vec4<f32>(world_pos, 1.0);
+    let n_len = length(world_n);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), world_n / n_len, n_len > 1e-5);
     let clip_n = (outline.view_proj * vec4<f32>(n, 0.0)).xy;
     let clip_n_len = length(clip_n);
     let screen_px = select(
@@ -870,9 +921,9 @@ fn vs_outline(
         let ndc_offset = (clip_n / clip_n_len) * (thickness_px * 2.0 / screen_px) * clip_pos.w;
         return vec4<f32>(clip_pos.xy + ndc_offset, clip_pos.z, clip_pos.w);
     }
-    let dist = length(outline.camera_pos.xyz - pos);
+    let dist = length(outline.camera_pos.xyz - world_pos);
     let fallback_width = clamp(dist * 0.004, 0.006, 0.08);
-    return outline.view_proj * vec4<f32>(pos + n * fallback_width, 1.0);
+    return outline.view_proj * vec4<f32>(world_pos + n * fallback_width, 1.0);
 }
 
 @fragment
@@ -884,10 +935,17 @@ fn fs_outline() -> @location(0) vec4<f32> {
 pub const PARTICLE_WGSL: &str = r#"
 struct ParticleUniform {
     view_proj: mat4x4<f32>,
+    flags: vec4<f32>,
 };
 
 @group(0) @binding(0)
 var<uniform> particle_u: ParticleUniform;
+
+@group(0) @binding(1)
+var particle_tex: texture_2d<f32>;
+
+@group(0) @binding(2)
+var particle_sampler: sampler;
 
 struct ParticleVsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -913,14 +971,16 @@ fn vs_particle(
 
 @fragment
 fn fs_particle(in: ParticleVsOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(particle_tex, particle_sampler, in.uv);
     let centered = in.local_uv * 2.0 - vec2<f32>(1.0);
     let r = length(centered);
     let soft = 1.0 - smoothstep(0.55, 1.0, r);
-    let a = clamp(in.color.a * soft, 0.0, 1.0);
+    let radial_mask = select(soft, 1.0, particle_u.flags.x > 0.5);
+    let a = clamp(in.color.a * tex.a * radial_mask, 0.0, 1.0);
     if (a < 0.004) {
         discard;
     }
-    return vec4<f32>(max(in.color.rgb, vec3<f32>(0.0)), a);
+    return vec4<f32>(max(in.color.rgb * tex.rgb, vec3<f32>(0.0)), a);
 }
 "#;
 

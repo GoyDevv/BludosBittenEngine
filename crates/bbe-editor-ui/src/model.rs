@@ -191,6 +191,14 @@ impl Default for Transform3DProps {
     }
 }
 
+fn default_opacity() -> f32 {
+    1.0
+}
+
+fn default_alpha_cutoff() -> f32 {
+    0.5
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaterialProps {
@@ -210,6 +218,14 @@ pub struct MaterialProps {
     pub emission_color: [f32; 3],
     #[serde(default)]
     pub emission_strength: f32,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub alpha_mode: u8,
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
+    #[serde(default)]
+    pub has_packed_ao: bool,
 }
 
 impl Default for MaterialProps {
@@ -225,6 +241,10 @@ impl Default for MaterialProps {
             emission_texture: None,
             emission_color: [0.0, 0.0, 0.0],
             emission_strength: 0.0,
+            opacity: default_opacity(),
+            alpha_mode: 0,
+            alpha_cutoff: default_alpha_cutoff(),
+            has_packed_ao: false,
         }
     }
 }
@@ -258,6 +278,7 @@ pub enum ColliderShapeKind {
     Capsule,
     Cylinder,
     Plane,
+    Model,
 }
 
 impl Default for ColliderShapeKind {
@@ -267,13 +288,14 @@ impl Default for ColliderShapeKind {
 }
 
 impl ColliderShapeKind {
-    pub const ALL: [ColliderShapeKind; 6] = [
+    pub const ALL: [ColliderShapeKind; 7] = [
         ColliderShapeKind::None,
         ColliderShapeKind::Box,
         ColliderShapeKind::Sphere,
         ColliderShapeKind::Capsule,
         ColliderShapeKind::Cylinder,
         ColliderShapeKind::Plane,
+        ColliderShapeKind::Model,
     ];
 
     pub fn label(self) -> &'static str {
@@ -284,6 +306,7 @@ impl ColliderShapeKind {
             Self::Capsule => "Capsule",
             Self::Cylinder => "Cylinder",
             Self::Plane => "Plane",
+            Self::Model => "Model Collider",
         }
     }
 }
@@ -731,6 +754,27 @@ pub struct SceneNode {
     pub tilemap_2d: Tilemap2DProps,
     pub particles: ParticleEmitterProps,
     pub ui: UiControlProps,
+    #[serde(default)]
+    pub custom_properties: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ImportProgressState {
+    pub active: bool,
+    pub filename: String,
+    pub stage: String,
+    pub progress: f32,
+    pub detail: String,
+    pub completed: bool,
+    pub error: Option<String>,
+    pub finished_at: Option<f64>,
+    pub nodes_created: usize,
+    pub meshes_created: usize,
+    pub materials_applied: usize,
+    pub textures_applied: usize,
+    pub textures_total: usize,
+    pub lights_converted: usize,
+    pub custom_props_imported: usize,
 }
 
 impl Default for SceneNode {
@@ -763,6 +807,7 @@ impl SceneNode {
             tilemap_2d: Tilemap2DProps::default(),
             particles: ParticleEmitterProps::default(),
             ui: UiControlProps::default(),
+            custom_properties: std::collections::BTreeMap::new(),
         };
         match kind {
             NodeKind::Cube => {
@@ -793,7 +838,7 @@ impl SceneNode {
             }
             NodeKind::Mesh3D => {
                 node.collider.enabled = true;
-                node.collider.shape = ColliderShapeKind::Box;
+                node.collider.shape = ColliderShapeKind::Model;
             }
             NodeKind::SunLight => {
                 node.transform.position = [0.0, 10.0, 0.0];
@@ -1549,6 +1594,25 @@ impl SceneDocument {
         let node = SceneNode::new(id, parent_id, kind, name);
         self.nodes.push(node);
         self.ensure_hierarchy_roots();
+        id
+    }
+
+    pub fn add_node_with_defaults(
+        &mut self,
+        kind: NodeKind,
+        parent_id: Option<u32>,
+        default_colliders: bool,
+        ccd_default: bool,
+    ) -> u32 {
+        let id = self.add_node(kind, parent_id);
+        if let Some(node) = self.node_by_id_mut(id) {
+            if !default_colliders && kind.is_3d_mesh() {
+                node.collider.enabled = false;
+            }
+            if ccd_default && (kind.is_3d_mesh() || kind == NodeKind::Node3D) {
+                node.physics.ccd_enabled = true;
+            }
+        }
         id
     }
 

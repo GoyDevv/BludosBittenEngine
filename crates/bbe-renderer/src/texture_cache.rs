@@ -334,7 +334,8 @@ impl GpuTextureCache {
         }
         let decoded = match decode_image_file(Path::new(path)) {
             Ok(tex) => tex,
-            Err(_) => {
+            Err(err) => {
+                eprintln!("texture_cache: failed to load '{}': {}", path, err);
                 self.failed_paths.insert(key);
                 return None;
             }
@@ -360,7 +361,8 @@ impl GpuTextureCache {
                 );
                 Some(view)
             }
-            Err(_) => {
+            Err(err) => {
+                eprintln!("texture_cache: failed to upload '{}': {:?}", path, err);
                 self.failed_paths.insert(key);
                 None
             }
@@ -429,7 +431,7 @@ impl GpuTextureCache {
         Ok(view)
     }
 
-    pub fn invalidate(&mut self, _device: &ash::Device, path: &str) {
+    pub fn invalidate_path(&mut self, path: &str) {
         for space in [TextureColorSpace::Srgb, TextureColorSpace::Linear] {
             let key = (path.to_string(), space);
             self.failed_paths.remove(&key);
@@ -440,6 +442,10 @@ impl GpuTextureCache {
                 });
             }
         }
+    }
+
+    pub fn invalidate(&mut self, _device: &ash::Device, path: &str) {
+        self.invalidate_path(path);
     }
 
     pub fn destroy(&mut self, device: &ash::Device) {

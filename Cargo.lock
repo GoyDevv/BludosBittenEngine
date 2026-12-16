@@ -123,6 +123,7 @@ dependencies = [
  "bbe-core",
  "bbe-editor-ui",
  "bbe-engine",
+ "bbe-physics",
  "bbe-renderer",
  "egui",
  "jni",

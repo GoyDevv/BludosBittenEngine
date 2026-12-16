@@ -90,7 +90,12 @@ pub fn render_center_script_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
     });
 }
 
-pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
+pub fn render_bottom_dock_card(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    show_close: bool,
+) {
     let syntax_ok = studio.syntax_diagnostics.is_empty();
     let active_script_label = studio.active_script_label();
 
@@ -142,17 +147,18 @@ pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(icons::X)
-                                        .size(11.0)
-                                        .color(Palette::TEXT_MUTED),
+                        if show_close
+                            && ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(icons::X)
+                                            .size(11.0)
+                                            .color(Palette::TEXT_MUTED),
+                                    )
+                                    .frame(false),
                                 )
-                                .frame(false),
-                            )
-                            .on_hover_text("Close Dock")
-                            .clicked()
+                                .on_hover_text("Close Dock")
+                                .clicked()
                         {
                             studio.set_bottom_expanded(false);
                             ui.ctx().request_repaint();

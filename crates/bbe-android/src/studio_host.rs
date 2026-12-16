@@ -1,21 +1,26 @@
 use bbe_assets::AssetKind;
 use bbe_assets::file_manager::{AssetFileKind, ClipboardMode, FileEntry, ProjectFileManager};
-use bbe_assets::mesh_import::{ImportedMesh, is_supported_model_extension, load_model_file};
+use bbe_assets::mesh_import::{
+    ImportedLight, ImportedLightKind, ImportedMaterial, ImportedMesh, ImportedScene,
+    is_supported_model_extension, load_model_file, load_model_scene,
+    load_model_scene_with_progress,
+};
 use bbe_core::Vec3;
 use bbe_editor_ui::file_browser::{FileBrowserAction, FileBrowserEntry};
 use bbe_editor_ui::settings::StudioSettings;
 use bbe_editor_ui::{
-    BbeStudioUi, BodyType3D, ColliderShapeKind, ImportRequestKind, NodeKind, SceneDocument,
-    StudioAction, StudioFrameOutput, WorkspaceMode,
+    BbeStudioUi, BodyType3D, ColliderShapeKind, ImportProgressState, ImportRequestKind, NodeKind,
+    SceneDocument, ScriptTab, StudioAction, StudioFrameOutput, WorkspaceMode,
 };
-use bbe_engine::export::ExtraPakAsset;
+use bbe_engine::export::{ExportManifestOptions, ExtraPakAsset};
 use bbe_engine::gizmo::{
     GizmoMode, drag_gizmo_oriented, euler_yxz_deg_to_quat, quat_to_euler_yxz_deg,
     world_delta_to_local,
 };
-use bbe_engine::playtest::TriggerZoneConfig;
+use bbe_engine::playtest::{ChildColliderPayload, ModelColliderPayload, TriggerZoneConfig};
 use bbe_renderer::{
-    CpuMesh, LiveLight, LiveParticle, LiveSceneObject, LiveSceneParams, SceneObjectMaterial,
+    CpuMesh, DebugWireframeCollider, LiveLight, LiveParticle, LiveSceneObject, LiveSceneParams,
+    SceneObjectMaterial,
 };
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
@@ -23,11 +28,11 @@ use jni::sys::{jboolean, jfloat, jint};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 static IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
-const MAX_CACHED_MESHES: usize = 32;
+const MAX_CACHED_CUSTOM_MESHES: usize = 256;
 
 fn asset_kind_tag(kind: AssetFileKind) -> &'static str {
     match kind {
@@ -44,11 +49,59 @@ fn asset_kind_tag(kind: AssetFileKind) -> &'static str {
     }
 }
 
+struct CachedModelCollider {
+    pub static_trimesh: Arc<(Vec<[f32; 3]>, Vec<[u32; 3]>)>,
+    pub dynamic_hull: Arc<Vec<[f32; 3]>>,
+    pub static_wireframe_edges: Arc<Vec<([f32; 3], [f32; 3])>>,
+    pub dynamic_wireframe_edges: Arc<Vec<([f32; 3], [f32; 3])>>,
+}
+
 struct CachedCustomMesh {
-    mesh: CpuMesh,
-    bounds_min: [f32; 3],
-    bounds_max: [f32; 3],
-    last_used: u64,
+    pub mesh: Arc<CpuMesh>,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub collider_cache: Option<Arc<CachedModelCollider>>,
+    pub last_used: u64,
+}
+
+struct PendingModelImport {
+    rel_path: String,
+    display_name: String,
+    scene: ImportedScene,
+    extracted_tex_rels: Vec<String>,
+    newly_written_tex_abs: Vec<PathBuf>,
+    submesh_meshes: Vec<Arc<CpuMesh>>,
+    submesh_colliders: Vec<Arc<CachedModelCollider>>,
+    textures_extracted_count: usize,
+}
+
+type ModelImportJobResult = Result<PendingModelImport, (String, String, String)>;
+
+fn build_cached_model_collider(positions: &[[f32; 3]], indices: &[u32]) -> CachedModelCollider {
+    let tris: Vec<[u32; 3]> = indices
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let (dec_v, dec_i) = bbe_physics::decimate_trimesh_clustered(positions, &tris, 2000);
+    let static_wireframe_edges = bbe_physics::extract_wireframe_edges(&dec_v, &dec_i, 25.0, 300);
+    let (hull_v, hull_i) = bbe_physics::compute_simplified_hull(positions, 256)
+        .unwrap_or_else(|| (dec_v.clone(), dec_i.clone()));
+    let dynamic_wireframe_edges = bbe_physics::extract_wireframe_edges(&hull_v, &hull_i, 1.0, 180);
+    CachedModelCollider {
+        static_trimesh: Arc::new((dec_v, dec_i)),
+        dynamic_hull: Arc::new(hull_v),
+        static_wireframe_edges: Arc::new(static_wireframe_edges),
+        dynamic_wireframe_edges: Arc::new(dynamic_wireframe_edges),
+    }
+}
+
+fn split_mesh_subkey(key: &str) -> (&str, Option<usize>) {
+    if let Some((base, idx_str)) = key.rsplit_once("#sub=") {
+        if let Ok(idx) = idx_str.parse::<usize>() {
+            return (base, Some(idx));
+        }
+    }
+    (key, None)
 }
 
 #[derive(Clone, Copy)]
@@ -394,6 +447,9 @@ struct StudioHost {
     editor_dual_thumb_axis: [f32; 2],
     last_autosave_time: Instant,
     particle_sim: EditorParticleSim,
+    model_import_tx: mpsc::Sender<ModelImportJobResult>,
+    model_import_rx: mpsc::Receiver<ModelImportJobResult>,
+    last_import_progress_version: u64,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -403,6 +459,7 @@ struct StudioHost {
 impl StudioHost {
     fn new() -> Self {
         let now = Instant::now();
+        let (model_import_tx, model_import_rx) = mpsc::channel();
         let mut host = Self {
             egui_ctx: egui::Context::default(),
             ui: BbeStudioUi::new(std::env::temp_dir().join("BBE")),
@@ -441,6 +498,9 @@ impl StudioHost {
             editor_dual_thumb_axis: [0.0, 0.0],
             last_autosave_time: now,
             particle_sim: EditorParticleSim::new(),
+            model_import_tx,
+            model_import_rx,
+            last_import_progress_version: super::import_progress_version(),
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -532,13 +592,14 @@ impl StudioHost {
     fn insert_cached_mesh(
         &mut self,
         key: String,
-        mesh: CpuMesh,
+        mesh: Arc<CpuMesh>,
         bounds_min: [f32; 3],
         bounds_max: [f32; 3],
+        collider_cache: Option<Arc<CachedModelCollider>>,
     ) {
         self.mesh_cache_tick = self.mesh_cache_tick.wrapping_add(1);
         if !self.loaded_custom_meshes.contains_key(&key)
-            && self.loaded_custom_meshes.len() >= MAX_CACHED_MESHES
+            && self.loaded_custom_meshes.len() >= MAX_CACHED_CUSTOM_MESHES
         {
             if let Some(lru_key) = self
                 .loaded_custom_meshes
@@ -556,17 +617,667 @@ impl StudioHost {
                 mesh,
                 bounds_min,
                 bounds_max,
+                collider_cache,
                 last_used: self.mesh_cache_tick,
             },
         );
     }
 
+    fn ensure_collider_cache(&mut self, mesh_path: &str) -> Option<Arc<CachedModelCollider>> {
+        let entry = self.loaded_custom_meshes.get_mut(mesh_path)?;
+        if entry.collider_cache.is_none() {
+            let built = build_cached_model_collider(&entry.mesh.positions, &entry.mesh.indices);
+            entry.collider_cache = Some(Arc::new(built));
+        }
+        entry.collider_cache.as_ref().map(Arc::clone)
+    }
+
     fn invalidate_mesh_cache(&mut self, rel_path: &str) {
         let prefix = format!("{rel_path}/");
+        let sub_prefix = format!("{rel_path}#sub=");
         self.loaded_custom_meshes
-            .retain(|k, _| k != rel_path && !k.starts_with(&prefix));
+            .retain(|k, _| k != rel_path && !k.starts_with(&prefix) && !k.starts_with(&sub_prefix));
         self.failed_mesh_paths
-            .retain(|k| k != rel_path && !k.starts_with(&prefix));
+            .retain(|k| k != rel_path && !k.starts_with(&prefix) && !k.starts_with(&sub_prefix));
+    }
+
+    fn sync_import_progress_from_bridge(&mut self) {
+        let ver = super::import_progress_version();
+        if ver != self.last_import_progress_version {
+            self.last_import_progress_version = ver;
+            if let Some(state) = super::clone_import_progress_bridge() {
+                self.ui.import_progress = Some(state);
+            }
+        }
+    }
+
+    fn spawn_background_model_import(&mut self, rel_path: String, abs_path: PathBuf) {
+        let display_name = rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&rel_path)
+            .to_string();
+        let project_root = self
+            .file_manager
+            .as_ref()
+            .map(|fm| fm.root().to_path_buf())
+            .or_else(|| {
+                self.ui
+                    .active_project
+                    .as_deref()
+                    .map(|p| self.ui.storage.project_dir(p))
+            });
+        let Some(project_root) = project_root else {
+            let toast_exp = self.elapsed_secs() + 3.0;
+            self.ui
+                .file_browser
+                .set_status_toast("No active project", toast_exp);
+            return;
+        };
+        let mut init_state = ImportProgressState::default();
+        init_state.active = true;
+        init_state.filename = display_name.clone();
+        init_state.stage = "Parsing geometry".to_string();
+        init_state.progress = 0.50;
+        super::set_import_progress_bridge(init_state.clone());
+        self.last_import_progress_version = super::import_progress_version();
+        self.ui.import_progress = Some(init_state);
+
+        let tx = self.model_import_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("bbe-model-import".to_string())
+            .spawn(move || {
+                let dname = display_name.clone();
+                let parse_res = load_model_scene_with_progress(&abs_path, |frac, detail| {
+                    let mapped = 0.50 + frac.clamp(0.0, 1.0) * 0.20;
+                    super::update_import_progress_bridge(|st| {
+                        st.active = true;
+                        st.completed = false;
+                        st.error = None;
+                        st.filename = dname.clone();
+                        st.stage = "Parsing geometry".to_string();
+                        st.progress = mapped;
+                        st.detail = detail.to_string();
+                    });
+                });
+                let scene = match parse_res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ = tx.send(Err((rel_path, display_name, err)));
+                        return;
+                    }
+                };
+
+                let total_tex = scene.textures.len();
+                super::update_import_progress_bridge(|st| {
+                    st.active = true;
+                    st.filename = display_name.clone();
+                    st.stage = "Extracting textures".to_string();
+                    st.progress = 0.70;
+                    st.detail = format!("0/{total_tex}");
+                    st.textures_total = total_tex;
+                });
+
+                let path_hash8 = format!(
+                    "{:08x}",
+                    (bbe_assets::fnv1a_64(rel_path.as_bytes()) & 0xFFFF_FFFF) as u32
+                );
+                let model_stem = Path::new(&rel_path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(sanitize_filename_token)
+                    .unwrap_or_else(|| "model".to_string());
+                let tex_subdir = format!("textures/{model_stem}_{path_hash8}");
+                let mut extracted_tex_rels = Vec::with_capacity(total_tex);
+                let mut newly_written_tex_abs = Vec::new();
+                let mut textures_extracted_count = 0usize;
+                let mut dedup_by_hash: HashMap<u64, String> = HashMap::new();
+
+                if !scene.textures.is_empty() {
+                    let _ = std::fs::create_dir_all(project_root.join(&tex_subdir));
+                    for (idx, tex) in scene.textures.iter().enumerate() {
+                        let chash = if tex.content_hash != 0 {
+                            tex.content_hash
+                        } else {
+                            bbe_assets::fnv1a_64(&tex.bytes)
+                        };
+                        if let Some(existing_rel) = dedup_by_hash.get(&chash) {
+                            extracted_tex_rels.push(existing_rel.clone());
+                        } else {
+                            let tex_name = if tex.name.trim().is_empty() {
+                                format!("tex{idx}")
+                            } else {
+                                sanitize_filename_token(&tex.name)
+                            };
+                            let ext = tex.extension.trim().trim_start_matches('.');
+                            let ext = if ext.is_empty() { "png" } else { ext };
+                            let content_hash8 = format!("{:08x}", (chash & 0xFFFF_FFFF) as u32);
+                            let rel = format!("{tex_subdir}/{tex_name}_{idx}_{content_hash8}.{ext}");
+                            let abs = project_root.join(&rel);
+                            if std::fs::write(&abs, &tex.bytes).is_ok() {
+                                dedup_by_hash.insert(chash, rel.clone());
+                                extracted_tex_rels.push(rel);
+                                newly_written_tex_abs.push(abs);
+                                textures_extracted_count += 1;
+                            } else {
+                                extracted_tex_rels.push(String::new());
+                            }
+                        }
+                        let frac = (idx + 1) as f32 / total_tex.max(1) as f32;
+                        super::update_import_progress_bridge(|st| {
+                            st.stage = "Extracting textures".to_string();
+                            st.progress = 0.70 + frac * 0.15;
+                            st.detail = format!("{}/{total_tex}", idx + 1);
+                        });
+                    }
+                }
+
+                let total_subs = scene.submeshes.len();
+                super::update_import_progress_bridge(|st| {
+                    st.stage = "Building Model Colliders".to_string();
+                    st.progress = 0.85;
+                    st.detail = format!("0/{total_subs}");
+                });
+
+                let mut submesh_meshes = Vec::with_capacity(total_subs);
+                let mut submesh_colliders = Vec::with_capacity(total_subs);
+                for (idx, sub) in scene.submeshes.iter().enumerate() {
+                    let cpu_mesh = Arc::new(CpuMesh {
+                        positions: sub.mesh.positions.clone(),
+                        normals: sub.mesh.normals.clone(),
+                        uvs: sub.mesh.uvs.clone(),
+                        indices: sub.mesh.indices.clone(),
+                    });
+                    let collider =
+                        Arc::new(build_cached_model_collider(&sub.mesh.positions, &sub.mesh.indices));
+                    submesh_meshes.push(cpu_mesh);
+                    submesh_colliders.push(collider);
+                    let frac = (idx + 1) as f32 / total_subs.max(1) as f32;
+                    super::update_import_progress_bridge(|st| {
+                        st.stage = "Building Model Colliders".to_string();
+                        st.progress = 0.85 + frac * 0.10;
+                        st.detail = format!("{}/{total_subs}", idx + 1);
+                    });
+                }
+
+                super::update_import_progress_bridge(|st| {
+                    st.stage = "Building scene hierarchy".to_string();
+                    st.progress = 0.95;
+                    st.detail = format!("{} nodes", scene.nodes.len());
+                });
+
+                let _ = tx.send(Ok(PendingModelImport {
+                    rel_path,
+                    display_name,
+                    scene,
+                    extracted_tex_rels,
+                    newly_written_tex_abs,
+                    submesh_meshes,
+                    submesh_colliders,
+                    textures_extracted_count,
+                }));
+            });
+    }
+
+    fn apply_imported_material_to_node(
+        &mut self,
+        node_id: u32,
+        mat: &ImportedMaterial,
+        model_rel: &str,
+        extracted_tex_rels: &[String],
+        materials_applied: &mut usize,
+        textures_applied: &mut usize,
+        custom_props_imported: &mut usize,
+    ) {
+        let pick_tex = |idx_opt: Option<usize>, rel_opt: Option<&String>| -> Option<String> {
+            if let Some(idx) = idx_opt {
+                if let Some(p) = extracted_tex_rels.get(idx) {
+                    if !p.is_empty() {
+                        return Some(p.clone());
+                    }
+                }
+            }
+            rel_opt
+                .map(|r| resolve_rel_to_model(model_rel, r))
+                .filter(|s| !s.is_empty())
+        };
+        let albedo_tex = pick_tex(mat.albedo_tex_index, mat.albedo_rel_path.as_ref());
+        let normal_tex = pick_tex(mat.normal_tex_index, mat.normal_rel_path.as_ref());
+        let orm_tex = pick_tex(mat.orm_tex_index, mat.orm_rel_path.as_ref());
+        let emissive_tex = pick_tex(mat.emissive_tex_index, mat.emissive_rel_path.as_ref());
+        if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+            node.material.base_color = [
+                mat.base_color[0].clamp(0.0, 1.0),
+                mat.base_color[1].clamp(0.0, 1.0),
+                mat.base_color[2].clamp(0.0, 1.0),
+            ];
+            node.material.opacity = mat.opacity.clamp(0.0, 1.0);
+            node.material.alpha_mode = mat.alpha_mode.min(2);
+            node.material.alpha_cutoff = mat.alpha_cutoff.clamp(0.0, 1.0);
+            node.material.metallic = mat.metallic.clamp(0.0, 1.0);
+            node.material.roughness = mat.roughness.clamp(0.04, 1.0);
+            node.material.has_packed_ao = mat.has_packed_ao;
+            node.mesh.double_sided = mat.double_sided;
+            let em_sum = mat.emissive[0] + mat.emissive[1] + mat.emissive[2];
+            if em_sum > 1e-4 {
+                node.material.emission_color = mat.emissive;
+                node.material.emission_strength = mat.emissive_strength.max(1.0);
+            }
+            if albedo_tex.is_some() {
+                node.material.albedo_texture = albedo_tex;
+                *textures_applied += 1;
+            }
+            if normal_tex.is_some() {
+                node.material.normal_texture = normal_tex;
+                *textures_applied += 1;
+            }
+            if orm_tex.is_some() {
+                node.material.orm_texture = orm_tex;
+                *textures_applied += 1;
+            }
+            if emissive_tex.is_some() {
+                node.material.emission_texture = emissive_tex;
+                *textures_applied += 1;
+            }
+            for (k, v) in &mat.custom_properties {
+                node.custom_properties.insert(k.clone(), v.clone());
+                *custom_props_imported += 1;
+            }
+            *materials_applied += 1;
+        }
+    }
+
+    fn apply_imported_light_to_node(&mut self, node_id: u32, light: &ImportedLight) {
+        if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
+            node.light.color = light.color;
+            node.light.intensity = light.intensity.max(0.0);
+            node.light.range = light.range.max(0.5);
+            node.light.spot_angle_deg = light.outer_cone_deg.clamp(5.0, 85.0);
+            node.light.enabled = true;
+            if light.kind == ImportedLightKind::Spot && light.inner_cone_deg > 0.0 {
+                node.custom_properties.insert(
+                    "inner_cone_deg".to_string(),
+                    format!("{:.2}", light.inner_cone_deg),
+                );
+            }
+        }
+    }
+
+    fn finalize_model_import(&mut self, import: PendingModelImport) {
+        #[cfg(target_os = "android")]
+        if let Some(backend) = self.renderer.as_mut() {
+            if let super::LiveBackend::Vulkan(vk) = &mut backend.0 {
+                for abs_tex in &import.newly_written_tex_abs {
+                    vk.invalidate_texture_path(&abs_tex.to_string_lossy());
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = &import.newly_written_tex_abs;
+
+        for (idx, sub) in import.scene.submeshes.iter().enumerate() {
+            if let (Some(mesh), Some(collider)) = (
+                import.submesh_meshes.get(idx),
+                import.submesh_colliders.get(idx),
+            ) {
+                self.insert_cached_mesh(
+                    format!("{}#sub={idx}", import.rel_path),
+                    Arc::clone(mesh),
+                    sub.mesh.bounds_min,
+                    sub.mesh.bounds_max,
+                    Some(Arc::clone(collider)),
+                );
+            }
+        }
+
+        if import.textures_extracted_count > 0 {
+            self.sync_file_browser();
+        }
+
+        self.ui.push_undo();
+
+        let needs_root = import.scene.nodes.len() > 1
+            || import.scene.submeshes.len() > 1
+            || !import.scene.lights.is_empty();
+        let mut nodes_created = 0usize;
+        let mut meshes_created = 0usize;
+        let mut materials_applied = 0usize;
+        let mut textures_applied = 0usize;
+        let mut lights_converted = 0usize;
+        let mut custom_props_imported = 0usize;
+
+        let root_id_opt = if needs_root {
+            let rid = self.ui.scene.add_node(NodeKind::Node3D, None);
+            if let Some(root) = self.ui.scene.node_by_id_mut(rid) {
+                root.name = if import.scene.root_name.trim().is_empty() {
+                    import.display_name.clone()
+                } else {
+                    import.scene.root_name.clone()
+                };
+                root.transform.position = import.scene.root_offset;
+                root.transform.rotation_deg = [0.0, 0.0, 0.0];
+                root.transform.scale = [import.scene.root_scale; 3];
+                root.collider.enabled = true;
+                root.collider.shape = ColliderShapeKind::Model;
+            }
+            nodes_created += 1;
+            Some(rid)
+        } else {
+            None
+        };
+
+        let mut node_id_map: Vec<Option<u32>> = vec![None; import.scene.nodes.len()];
+        let mut first_spawned_id = root_id_opt;
+
+        for (idx, imp_node) in import.scene.nodes.iter().enumerate() {
+            let parent_id = imp_node
+                .parent
+                .and_then(|pi| node_id_map.get(pi).copied().flatten())
+                .or(root_id_opt);
+            let node_name = if imp_node.name.trim().is_empty() {
+                if !needs_root && !import.scene.root_name.trim().is_empty() {
+                    import.scene.root_name.clone()
+                } else {
+                    format!("Node_{idx}")
+                }
+            } else {
+                imp_node.name.clone()
+            };
+            let (spawn_pos, spawn_scale) = if !needs_root {
+                (
+                    [
+                        imp_node.translation[0] + import.scene.root_offset[0],
+                        imp_node.translation[1] + import.scene.root_offset[1],
+                        imp_node.translation[2] + import.scene.root_offset[2],
+                    ],
+                    [
+                        imp_node.scale[0] * import.scene.root_scale,
+                        imp_node.scale[1] * import.scene.root_scale,
+                        imp_node.scale[2] * import.scene.root_scale,
+                    ],
+                )
+            } else {
+                (imp_node.translation, imp_node.scale)
+            };
+
+            if imp_node.submesh_indices.len() == 1 && imp_node.light_index.is_none() {
+                let sub_idx = imp_node.submesh_indices[0];
+                let nid = self.ui.scene.add_node(NodeKind::Mesh3D, parent_id);
+                if let Some(node) = self.ui.scene.node_by_id_mut(nid) {
+                    node.name = node_name;
+                    node.transform.position = spawn_pos;
+                    node.transform.rotation_deg = imp_node.rotation_deg;
+                    node.transform.scale = spawn_scale;
+                    node.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                    node.collider.shape = ColliderShapeKind::Model;
+                    node.collider.enabled = !needs_root;
+                    for (k, v) in &imp_node.custom_properties {
+                        node.custom_properties.insert(k.clone(), v.clone());
+                        custom_props_imported += 1;
+                    }
+                }
+                if let Some(sub) = import.scene.submeshes.get(sub_idx) {
+                    if let Some(mi) = sub.material_index {
+                        if let Some(mat) = import.scene.materials.get(mi) {
+                            self.apply_imported_material_to_node(
+                                nid,
+                                mat,
+                                &import.rel_path,
+                                &import.extracted_tex_rels,
+                                &mut materials_applied,
+                                &mut textures_applied,
+                                &mut custom_props_imported,
+                            );
+                        }
+                    }
+                }
+                node_id_map[idx] = Some(nid);
+                if first_spawned_id.is_none() {
+                    first_spawned_id = Some(nid);
+                }
+                nodes_created += 1;
+                meshes_created += 1;
+            } else if imp_node.submesh_indices.is_empty() && imp_node.light_index.is_some() {
+                let li = imp_node.light_index.unwrap();
+                if let Some(light) = import.scene.lights.get(li) {
+                    let lkind = match light.kind {
+                        ImportedLightKind::Point => NodeKind::PointLight,
+                        ImportedLightKind::Spot => NodeKind::SpotLight,
+                        ImportedLightKind::Directional => NodeKind::DirectionalLight,
+                    };
+                    let nid = self.ui.scene.add_node(lkind, parent_id);
+                    if let Some(node) = self.ui.scene.node_by_id_mut(nid) {
+                        node.name = if light.name.trim().is_empty() {
+                            node_name
+                        } else {
+                            light.name.clone()
+                        };
+                        node.transform.position = spawn_pos;
+                        node.transform.rotation_deg = imp_node.rotation_deg;
+                        node.transform.scale = spawn_scale;
+                        for (k, v) in &imp_node.custom_properties {
+                            node.custom_properties.insert(k.clone(), v.clone());
+                            custom_props_imported += 1;
+                        }
+                    }
+                    self.apply_imported_light_to_node(nid, light);
+                    node_id_map[idx] = Some(nid);
+                    if first_spawned_id.is_none() {
+                        first_spawned_id = Some(nid);
+                    }
+                    nodes_created += 1;
+                    lights_converted += 1;
+                }
+            } else {
+                let group_id = self.ui.scene.add_node(NodeKind::Node3D, parent_id);
+                if let Some(node) = self.ui.scene.node_by_id_mut(group_id) {
+                    node.name = node_name;
+                    node.transform.position = spawn_pos;
+                    node.transform.rotation_deg = imp_node.rotation_deg;
+                    node.transform.scale = spawn_scale;
+                    for (k, v) in &imp_node.custom_properties {
+                        node.custom_properties.insert(k.clone(), v.clone());
+                        custom_props_imported += 1;
+                    }
+                }
+                node_id_map[idx] = Some(group_id);
+                if first_spawned_id.is_none() {
+                    first_spawned_id = Some(group_id);
+                }
+                nodes_created += 1;
+
+                for &sub_idx in &imp_node.submesh_indices {
+                    let sub_name = import
+                        .scene
+                        .submeshes
+                        .get(sub_idx)
+                        .map(|s| s.name.clone())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| format!("SubMesh_{sub_idx}"));
+                    let mid = self.ui.scene.add_node(NodeKind::Mesh3D, Some(group_id));
+                    if let Some(mnode) = self.ui.scene.node_by_id_mut(mid) {
+                        mnode.name = sub_name;
+                        mnode.transform.position = [0.0, 0.0, 0.0];
+                        mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
+                        mnode.transform.scale = [1.0, 1.0, 1.0];
+                        mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        mnode.collider.shape = ColliderShapeKind::Model;
+                        mnode.collider.enabled = false;
+                    }
+                    if let Some(sub) = import.scene.submeshes.get(sub_idx) {
+                        if let Some(mi) = sub.material_index {
+                            if let Some(mat) = import.scene.materials.get(mi) {
+                                self.apply_imported_material_to_node(
+                                    mid,
+                                    mat,
+                                    &import.rel_path,
+                                    &import.extracted_tex_rels,
+                                    &mut materials_applied,
+                                    &mut textures_applied,
+                                    &mut custom_props_imported,
+                                );
+                            }
+                        }
+                    }
+                    nodes_created += 1;
+                    meshes_created += 1;
+                }
+
+                if let Some(li) = imp_node.light_index {
+                    if let Some(light) = import.scene.lights.get(li) {
+                        let lkind = match light.kind {
+                            ImportedLightKind::Point => NodeKind::PointLight,
+                            ImportedLightKind::Spot => NodeKind::SpotLight,
+                            ImportedLightKind::Directional => NodeKind::DirectionalLight,
+                        };
+                        let lid = self.ui.scene.add_node(lkind, Some(group_id));
+                        if let Some(lnode) = self.ui.scene.node_by_id_mut(lid) {
+                            lnode.name = if light.name.trim().is_empty() {
+                                format!("Light_{li}")
+                            } else {
+                                light.name.clone()
+                            };
+                            lnode.transform.position = [0.0, 0.0, 0.0];
+                            lnode.transform.rotation_deg = [0.0, 0.0, 0.0];
+                            lnode.transform.scale = [1.0, 1.0, 1.0];
+                        }
+                        self.apply_imported_light_to_node(lid, light);
+                        nodes_created += 1;
+                        lights_converted += 1;
+                    }
+                }
+            }
+        }
+
+        if import.scene.nodes.is_empty() && !import.scene.submeshes.is_empty() {
+            for (sub_idx, sub) in import.scene.submeshes.iter().enumerate() {
+                let mid = self.ui.scene.add_node(NodeKind::Mesh3D, root_id_opt);
+                if let Some(mnode) = self.ui.scene.node_by_id_mut(mid) {
+                    mnode.name = if sub.name.trim().is_empty() {
+                        import.scene.root_name.clone()
+                    } else {
+                        sub.name.clone()
+                    };
+                    if !needs_root {
+                        mnode.transform.position = import.scene.root_offset;
+                        mnode.transform.scale = [import.scene.root_scale; 3];
+                    } else {
+                        mnode.transform.position = [0.0, 0.0, 0.0];
+                        mnode.transform.scale = [1.0, 1.0, 1.0];
+                    }
+                    mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
+                    mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                    mnode.collider.shape = ColliderShapeKind::Model;
+                    mnode.collider.enabled = !needs_root;
+                }
+                if let Some(mi) = sub.material_index {
+                    if let Some(mat) = import.scene.materials.get(mi) {
+                        self.apply_imported_material_to_node(
+                            mid,
+                            mat,
+                            &import.rel_path,
+                            &import.extracted_tex_rels,
+                            &mut materials_applied,
+                            &mut textures_applied,
+                            &mut custom_props_imported,
+                        );
+                    }
+                }
+                if first_spawned_id.is_none() {
+                    first_spawned_id = Some(mid);
+                }
+                nodes_created += 1;
+                meshes_created += 1;
+            }
+        }
+
+        if let Some(sel_id) = first_spawned_id {
+            self.ui.selected_node_id = Some(sel_id);
+            self.ui.scene.select_node(Some(sel_id));
+        }
+        self.ui.dirty = true;
+        self.ui.bump_scene_revision();
+
+        let now = self.elapsed_secs();
+        let done_state = ImportProgressState {
+            active: false,
+            filename: import.display_name.clone(),
+            stage: "Import complete".to_string(),
+            progress: 1.0,
+            detail: format!("{nodes_created} nodes, {meshes_created} meshes"),
+            completed: true,
+            error: None,
+            finished_at: Some(now),
+            nodes_created,
+            meshes_created,
+            materials_applied,
+            textures_applied,
+            textures_total: import.scene.textures.len(),
+            lights_converted,
+            custom_props_imported,
+        };
+        super::set_import_progress_bridge(done_state.clone());
+        self.last_import_progress_version = super::import_progress_version();
+        self.ui.import_progress = Some(done_state);
+
+        let toast_exp = now + 3.5;
+        self.ui.file_browser.set_status_toast(
+            format!(
+                "Imported {} ({nodes_created} nodes, {meshes_created} meshes)",
+                import.display_name
+            ),
+            toast_exp,
+        );
+        self.ui.log_info(format!(
+            "Imported 3D model '{}': {} nodes, {} meshes, {} materials, {}/{} textures, {} lights, {} custom props",
+            import.rel_path,
+            nodes_created,
+            meshes_created,
+            materials_applied,
+            textures_applied,
+            import.scene.textures.len(),
+            lights_converted,
+            custom_props_imported
+        ));
+        for warn in &import.scene.warnings {
+            self.ui
+                .log_warn(format!("Model import warning '{}': {warn}", import.display_name));
+        }
+    }
+
+    fn poll_pending_model_imports(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(job_res) = self.model_import_rx.try_recv() {
+            any = true;
+            match job_res {
+                Ok(import) => self.finalize_model_import(import),
+                Err((rel_path, display_name, err)) => {
+                    self.failed_mesh_paths.insert(rel_path.clone());
+                    let now = self.elapsed_secs();
+                    let err_state = ImportProgressState {
+                        active: false,
+                        filename: display_name.clone(),
+                        stage: "Import failed".to_string(),
+                        progress: 0.0,
+                        detail: String::new(),
+                        completed: true,
+                        error: Some(err.clone()),
+                        finished_at: Some(now),
+                        ..ImportProgressState::default()
+                    };
+                    super::set_import_progress_bridge(err_state.clone());
+                    self.last_import_progress_version = super::import_progress_version();
+                    self.ui.import_progress = Some(err_state);
+                    self.ui.file_browser.set_status_toast(
+                        format!("Model load failed ({display_name}): {err}"),
+                        now + 4.0,
+                    );
+                    self.ui
+                        .log_error(format!("Failed to load model '{rel_path}': {err}"));
+                }
+            }
+        }
+        any
     }
 
     fn extract_and_apply_model_material(
@@ -929,6 +1640,36 @@ impl StudioHost {
                             }
                         }
                     }
+                    if rel_path.to_ascii_lowercase().ends_with(".bb") {
+                        let abs_res = self
+                            .file_manager
+                            .as_ref()
+                            .ok_or_else(|| "No active project".to_string())
+                            .and_then(|fm| fm.resolve_safe(&rel_path));
+                        match abs_res.and_then(|p| {
+                            std::fs::read_to_string(&p).map_err(|e| e.to_string())
+                        }) {
+                            Ok(contents) => {
+                                self.ui.script_mode_active = true;
+                                self.ui.active_script_tab = ScriptTab::Main;
+                                self.ui.scene.main_script = contents;
+                                self.ui.dirty = true;
+                                self.ui.bump_scene_revision();
+                                self.ui
+                                    .file_browser
+                                    .set_status_toast(format!("Opened script '{label}'"), toast_exp);
+                                self.ui.log_info(format!("Opened script '{rel_path}'"));
+                            }
+                            Err(err) => {
+                                self.ui
+                                    .file_browser
+                                    .set_status_toast(format!("Script open failed: {err}"), toast_exp);
+                                self.ui
+                                    .log_error(format!("Failed to open script '{rel_path}': {err}"));
+                            }
+                        }
+                        continue;
+                    }
                     self.ui
                         .file_browser
                         .set_status_toast(format!("Opened '{label}'"), toast_exp);
@@ -951,64 +1692,27 @@ impl StudioHost {
                             continue;
                         }
                     };
-                    {
-                        match load_model_file(&abs_path) {
-                            Ok(imported) => {
-                                let t_count = imported.indices.len() / 3;
-                                self.insert_cached_mesh(
-                                    rel_path.clone(),
-                                    CpuMesh {
-                                        positions: imported.positions.clone(),
-                                        normals: imported.normals.clone(),
-                                        uvs: imported.uvs.clone(),
-                                        indices: imported.indices.clone(),
-                                    },
-                                    imported.bounds_min,
-                                    imported.bounds_max,
-                                );
-                                let display = rel_path.rsplit('/').next().unwrap_or(&rel_path);
-                                let stem = Path::new(display)
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("ImportedModel");
-                                self.ui.push_undo();
-                                let new_id = self.ui.scene.add_node(NodeKind::Cube, None);
-                                if let Some(node) = self.ui.scene.node_by_id_mut(new_id) {
-                                    node.name = stem.to_string();
-                                    node.mesh.mesh_path = Some(rel_path.clone());
-                                }
-                                self.extract_and_apply_model_material(&rel_path, &imported, new_id);
-                                self.ui.selected_node_id = Some(new_id);
-                                self.ui.scene.select_node(Some(new_id));
-                                self.ui.dirty = true;
-                                self.ui.bump_scene_revision();
-                                self.ui.file_browser.set_status_toast(
-                                    format!("Spawned {display} ({t_count} tris)"),
-                                    toast_exp,
-                                );
-                                self.ui.log_info(format!(
-                                    "Spawned 3D model '{rel_path}' ({t_count} tris)"
-                                ));
-                            }
-                            Err(err) => {
-                                self.failed_mesh_paths.insert(rel_path.clone());
-                                self.ui
-                                    .file_browser
-                                    .set_status_toast(format!("Model load failed: {err}"), toast_exp);
-                                self.ui
-                                    .log_error(format!("Failed to load model '{rel_path}': {err}"));
-                            }
-                        }
-                    }
+                    self.spawn_background_model_import(rel_path, abs_path);
                 }
                 FileBrowserAction::AssignMeshToSelected(rel_path) => {
-                    let Some(sel_id) = self.ui.selected_node_id else {
+                    let target_ids: Vec<u32> = self
+                        .ui
+                        .scene
+                        .effective_selected_ids()
+                        .into_iter()
+                        .filter(|&id| {
+                            self.ui
+                                .scene
+                                .node_by_id(id)
+                                .is_some_and(|n| n.kind.is_3d_mesh())
+                        })
+                        .collect();
+                    if target_ids.is_empty() {
                         self.ui
                             .file_browser
                             .set_status_toast("Select a 3D node first", toast_exp);
                         continue;
-                    };
+                    }
                     let abs_res = self
                         .file_manager
                         .as_ref()
@@ -1025,40 +1729,45 @@ impl StudioHost {
                             continue;
                         }
                     };
-                    {
-                        match load_model_file(&abs_path) {
-                            Ok(imported) => {
-                                self.insert_cached_mesh(
-                                    rel_path.clone(),
-                                    CpuMesh {
-                                        positions: imported.positions.clone(),
-                                        normals: imported.normals.clone(),
-                                        uvs: imported.uvs.clone(),
-                                        indices: imported.indices.clone(),
-                                    },
-                                    imported.bounds_min,
-                                    imported.bounds_max,
-                                );
-                                self.ui.push_undo();
+                    match load_model_file(&abs_path) {
+                        Ok(imported) => {
+                            let collider = Arc::new(build_cached_model_collider(
+                                &imported.positions,
+                                &imported.indices,
+                            ));
+                            self.insert_cached_mesh(
+                                rel_path.clone(),
+                                Arc::new(CpuMesh {
+                                    positions: imported.positions.clone(),
+                                    normals: imported.normals.clone(),
+                                    uvs: imported.uvs.clone(),
+                                    indices: imported.indices.clone(),
+                                }),
+                                imported.bounds_min,
+                                imported.bounds_max,
+                                Some(collider),
+                            );
+                            self.ui.push_undo();
+                            for sel_id in target_ids {
                                 if let Some(node) = self.ui.scene.node_by_id_mut(sel_id) {
                                     node.mesh.mesh_path = Some(rel_path.clone());
                                 }
                                 self.extract_and_apply_model_material(&rel_path, &imported, sel_id);
-                                self.ui.dirty = true;
-                                self.ui.bump_scene_revision();
-                                let label = rel_path.rsplit('/').next().unwrap_or(&rel_path);
-                                self.ui
-                                    .file_browser
-                                    .set_status_toast(format!("Assigned mesh '{label}'"), toast_exp);
                             }
-                            Err(err) => {
-                                self.failed_mesh_paths.insert(rel_path.clone());
-                                self.ui
-                                    .file_browser
-                                    .set_status_toast(format!("Mesh load failed: {err}"), toast_exp);
-                                self.ui
-                                    .log_error(format!("Failed to load mesh '{rel_path}': {err}"));
-                            }
+                            self.ui.dirty = true;
+                            self.ui.bump_scene_revision();
+                            let label = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Assigned mesh '{label}'"), toast_exp);
+                        }
+                        Err(err) => {
+                            self.failed_mesh_paths.insert(rel_path.clone());
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Mesh load failed: {err}"), toast_exp);
+                            self.ui
+                                .log_error(format!("Failed to load mesh '{rel_path}': {err}"));
                         }
                     }
                 }
@@ -1150,58 +1859,8 @@ impl StudioHost {
                         .as_ref()
                         .map(|fm| fm.root().join(&dst_rel));
                     if let Some(abs_path) = abs_opt {
-                        match load_model_file(&abs_path) {
-                            Ok(imported) => {
-                                let v_count = imported.positions.len();
-                                let t_count = imported.indices.len() / 3;
-                                self.insert_cached_mesh(
-                                    dst_rel.clone(),
-                                    CpuMesh {
-                                        positions: imported.positions.clone(),
-                                        normals: imported.normals.clone(),
-                                        uvs: imported.uvs.clone(),
-                                        indices: imported.indices.clone(),
-                                    },
-                                    imported.bounds_min,
-                                    imported.bounds_max,
-                                );
-                                let stem = Path::new(display)
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .filter(|s| !s.trim().is_empty())
-                                    .unwrap_or("ImportedModel");
-                                self.ui.push_undo();
-                                let new_id = self.ui.scene.add_node(NodeKind::Cube, None);
-                                if let Some(node) = self.ui.scene.node_by_id_mut(new_id) {
-                                    node.name = stem.to_string();
-                                    node.mesh.mesh_path = Some(dst_rel.clone());
-                                }
-                                self.extract_and_apply_model_material(&dst_rel, &imported, new_id);
-                                self.ui.selected_node_id = Some(new_id);
-                                self.ui.scene.select_node(Some(new_id));
-                                self.ui.dirty = true;
-                                self.ui.bump_scene_revision();
-                                self.ui.file_browser.set_status_toast(
-                                    format!("Imported 3D model {display} ({t_count} tris)"),
-                                    toast_exp,
-                                );
-                                self.ui.log_info(format!(
-                                    "Imported 3D model '{dst_rel}' ({v_count} verts, {t_count} tris)"
-                                ));
-                                return true;
-                            }
-                            Err(err) => {
-                                self.failed_mesh_paths.insert(dst_rel.clone());
-                                self.ui.file_browser.set_status_toast(
-                                    format!("Saved {display} (mesh load: {err})"),
-                                    toast_exp,
-                                );
-                                self.ui.log_error(format!(
-                                    "3D model parse failed for '{dst_rel}': {err}"
-                                ));
-                                return true;
-                            }
-                        }
+                        self.spawn_background_model_import(dst_rel, abs_path);
+                        return true;
                     }
                 }
                 self.ui
@@ -1282,6 +1941,9 @@ impl StudioHost {
                 || node.mesh.double_sided
                 || !node.mesh.cast_shadow
                 || !node.mesh.receive_shadows
+                || node.material.has_packed_ao
+                || node.material.alpha_mode != 0
+                || node.material.opacity < 0.999
             {
                 params.object_materials.insert(
                     node.id as u64,
@@ -1292,14 +1954,31 @@ impl StudioHost {
                         emission_tex_path,
                         normal_path,
                         orm_path,
+                        opacity: node.material.opacity.clamp(0.0, 1.0),
+                        alpha_mode: node.material.alpha_mode.min(2) as u32,
+                        alpha_cutoff: node.material.alpha_cutoff.clamp(0.0, 1.0),
                         double_sided: node.mesh.double_sided,
                         cast_shadows: node.mesh.cast_shadow,
                         receive_shadows: node.mesh.receive_shadows,
-                        ..SceneObjectMaterial::default()
+                        has_packed_ao: node.material.has_packed_ao,
                     },
                 );
             }
         }
+        params.particle_flipbook_texture = self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.kind == NodeKind::ParticleEmitter && self.ui.scene.is_effectively_visible(n.id)
+            })
+            .find_map(|n| {
+                n.particles
+                    .flipbook_texture
+                    .as_deref()
+                    .and_then(&resolve_tex)
+            });
     }
 
     fn sync_custom_meshes(&mut self, params: &mut LiveSceneParams) {
@@ -1313,56 +1992,251 @@ impl StudioHost {
                     .as_deref()
                     .map(|p| self.ui.storage.project_dir(p))
             });
-        let needed: Vec<String> = self
+        let mut needed: Vec<String> = Vec::new();
+        let mut seen_needed: HashSet<String> = HashSet::new();
+        for n in &self.ui.scene.nodes {
+            if !self.ui.scene.is_effectively_visible(n.id) {
+                continue;
+            }
+            if let Some(mp) = n.mesh.mesh_path.as_ref() {
+                if seen_needed.insert(mp.clone()) {
+                    needed.push(mp.clone());
+                }
+            }
+        }
+
+        let mut missing_by_base: HashMap<String, Vec<String>> = HashMap::new();
+        for key in &needed {
+            if !self.loaded_custom_meshes.contains_key(key) && !self.failed_mesh_paths.contains(key)
+            {
+                let (base, _) = split_mesh_subkey(key);
+                missing_by_base
+                    .entry(base.to_string())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
+
+        for (base_path, req_keys) in missing_by_base {
+            let p = Path::new(&base_path);
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else if let Some(root) = project_root.as_ref() {
+                root.join(p)
+            } else {
+                p.to_path_buf()
+            };
+            match load_model_scene(&abs) {
+                Ok(scene) => {
+                    let sub_count = scene.submeshes.len();
+                    let mut single_arc: Option<(Arc<CpuMesh>, [f32; 3], [f32; 3])> = None;
+                    for (sub_idx, sub) in scene.submeshes.into_iter().enumerate() {
+                        let mesh_arc = Arc::new(CpuMesh {
+                            positions: sub.mesh.positions,
+                            normals: sub.mesh.normals,
+                            uvs: sub.mesh.uvs,
+                            indices: sub.mesh.indices,
+                        });
+                        let bmin = sub.mesh.bounds_min;
+                        let bmax = sub.mesh.bounds_max;
+                        if sub_count == 1 && sub_idx == 0 {
+                            single_arc = Some((Arc::clone(&mesh_arc), bmin, bmax));
+                        }
+                        self.insert_cached_mesh(
+                            format!("{base_path}#sub={sub_idx}"),
+                            mesh_arc,
+                            bmin,
+                            bmax,
+                            None,
+                        );
+                    }
+                    if req_keys.iter().any(|k| k == &base_path) {
+                        if let Some((mesh_arc, bmin, bmax)) = single_arc {
+                            self.insert_cached_mesh(base_path.clone(), mesh_arc, bmin, bmax, None);
+                        } else if let Ok(merged) = load_model_file(&abs) {
+                            self.insert_cached_mesh(
+                                base_path.clone(),
+                                Arc::new(CpuMesh {
+                                    positions: merged.positions,
+                                    normals: merged.normals,
+                                    uvs: merged.uvs,
+                                    indices: merged.indices,
+                                }),
+                                merged.bounds_min,
+                                merged.bounds_max,
+                                None,
+                            );
+                        }
+                    }
+                    for rk in &req_keys {
+                        if !self.loaded_custom_meshes.contains_key(rk) {
+                            self.failed_mesh_paths.insert(rk.clone());
+                        }
+                    }
+                }
+                Err(err) => {
+                    for rk in req_keys {
+                        self.failed_mesh_paths.insert(rk);
+                    }
+                    let toast_exp = self.elapsed_secs() + 3.0;
+                    self.ui
+                        .file_browser
+                        .set_status_toast(format!("Mesh load failed: {base_path}"), toast_exp);
+                    self.ui
+                        .log_error(format!("Failed to load custom mesh '{base_path}': {err}"));
+                }
+            }
+        }
+
+        let mut next_meshes: HashMap<String, Arc<CpuMesh>> = HashMap::with_capacity(needed.len());
+        for key in needed {
+            if let Some(entry) = self.loaded_custom_meshes.get_mut(&key) {
+                self.mesh_cache_tick = self.mesh_cache_tick.wrapping_add(1);
+                entry.last_used = self.mesh_cache_tick;
+                next_meshes.insert(key, Arc::clone(&entry.mesh));
+            }
+        }
+        let changed = next_meshes.len() != params.custom_meshes.len()
+            || next_meshes.iter().any(|(k, v)| {
+                params
+                    .custom_meshes
+                    .get(k)
+                    .map_or(true, |old| !Arc::ptr_eq(old, v))
+            });
+        if changed {
+            params.custom_meshes = next_meshes;
+            params.custom_meshes_version = params.custom_meshes_version.wrapping_add(1);
+        }
+    }
+
+    fn sync_custom_mesh_bounds(&self, bounds_out: &mut HashMap<String, ([f32; 3], [f32; 3])>) {
+        bounds_out.clear();
+        for (k, entry) in &self.loaded_custom_meshes {
+            bounds_out.insert(k.clone(), (entry.bounds_min, entry.bounds_max));
+        }
+    }
+
+    fn has_ancestor_with_enabled_model_collider(&self, node_id: u32) -> bool {
+        let mut cur = self.ui.scene.node_by_id(node_id).and_then(|n| n.parent_id);
+        let mut depth = 0usize;
+        while let Some(pid) = cur {
+            if depth >= 32 {
+                break;
+            }
+            if let Some(pnode) = self.ui.scene.node_by_id(pid) {
+                if pnode.collider.enabled && pnode.collider.shape == ColliderShapeKind::Model {
+                    return true;
+                }
+                cur = pnode.parent_id;
+            } else {
+                break;
+            }
+            depth += 1;
+        }
+        false
+    }
+
+    fn sync_collider_wireframes(&mut self, params: &mut LiveSceneParams) {
+        if !params.show_collider_wireframes {
+            return;
+        }
+        params.collider_wireframes.retain(|w| w.shape != 4);
+        let model_nodes: Vec<(
+            u32,
+            NodeKind,
+            Option<String>,
+            [f32; 3],
+            bool,
+            bool,
+        )> = self
             .ui
             .scene
             .nodes
             .iter()
-            .filter(|n| self.ui.scene.is_effectively_visible(n.id))
-            .filter_map(|n| n.mesh.mesh_path.clone())
+            .filter(|n| {
+                self.ui.scene.is_effectively_visible(n.id)
+                    && n.collider.enabled
+                    && n.collider.shape == ColliderShapeKind::Model
+            })
+            .map(|n| {
+                let is_static = !n.physics.enabled
+                    || matches!(n.physics.body_type, BodyType3D::Static)
+                    || (matches!(n.physics.body_type, BodyType3D::Dynamic) && n.physics.is_static);
+                (
+                    n.id,
+                    n.kind,
+                    n.mesh.mesh_path.clone(),
+                    n.collider.offset,
+                    is_static,
+                    n.collider.is_trigger,
+                )
+            })
             .collect();
-        params.custom_meshes.clear();
-        for key in needed {
-            if !self.loaded_custom_meshes.contains_key(&key)
-                && !self.failed_mesh_paths.contains(&key)
-            {
-                let p = Path::new(&key);
-                let abs = if p.is_absolute() {
-                    p.to_path_buf()
-                } else if let Some(root) = project_root.as_ref() {
-                    root.join(p)
-                } else {
-                    p.to_path_buf()
-                };
-                match load_model_file(&abs) {
-                    Ok(imported) => {
-                        self.insert_cached_mesh(
-                            key.clone(),
-                            CpuMesh {
-                                positions: imported.positions,
-                                normals: imported.normals,
-                                uvs: imported.uvs,
-                                indices: imported.indices,
-                            },
-                            imported.bounds_min,
-                            imported.bounds_max,
-                        );
-                    }
-                    Err(err) => {
-                        self.failed_mesh_paths.insert(key.clone());
-                        let toast_exp = self.elapsed_secs() + 3.0;
+
+        for (nid, kind, mesh_path, offset, is_static, is_trigger) in model_nodes {
+            let color = if is_trigger {
+                [0.96, 0.72, 0.18, 0.9]
+            } else {
+                [0.20, 0.95, 0.45, 0.9]
+            };
+            if kind == NodeKind::Node3D {
+                let desc_meshes: Vec<(u32, String)> = self
+                    .ui
+                    .scene
+                    .descendant_mesh_ids(nid)
+                    .into_iter()
+                    .filter(|&mid| self.ui.scene.is_effectively_visible(mid))
+                    .filter_map(|mid| {
                         self.ui
-                            .file_browser
-                            .set_status_toast(format!("Mesh load failed: {key}"), toast_exp);
-                        self.ui
-                            .log_error(format!("Failed to load custom mesh '{key}': {err}"));
+                            .scene
+                            .node_by_id(mid)
+                            .and_then(|m| m.mesh.mesh_path.clone())
+                            .map(|mp| (mid, mp))
+                    })
+                    .collect();
+                for (mid, mp) in desc_meshes {
+                    if let Some(cc) = self.ensure_collider_cache(&mp) {
+                        let edges = if is_static {
+                            Arc::clone(&cc.static_wireframe_edges)
+                        } else {
+                            Arc::clone(&cc.dynamic_wireframe_edges)
+                        };
+                        let cwt = self.ui.scene.world_transform(mid);
+                        params.collider_wireframes.push(DebugWireframeCollider {
+                            position: cwt.position,
+                            rotation_deg: cwt.rotation_deg,
+                            scale: cwt.scale,
+                            shape: 4,
+                            color,
+                            custom_edges: Some(edges),
+                        });
                     }
                 }
-            }
-            if let Some(entry) = self.loaded_custom_meshes.get_mut(&key) {
-                self.mesh_cache_tick = self.mesh_cache_tick.wrapping_add(1);
-                entry.last_used = self.mesh_cache_tick;
-                params.custom_meshes.insert(key, entry.mesh.clone());
+            } else if kind.is_3d_mesh() {
+                if let Some(mp) = mesh_path.as_deref() {
+                    if let Some(cc) = self.ensure_collider_cache(mp) {
+                        let edges = if is_static {
+                            Arc::clone(&cc.static_wireframe_edges)
+                        } else {
+                            Arc::clone(&cc.dynamic_wireframe_edges)
+                        };
+                        let wt = self.ui.scene.world_transform(nid);
+                        let rot_off = euler_yxz_deg_to_quat(wt.rotation_deg)
+                            * Vec3::from_array(offset);
+                        params.collider_wireframes.push(DebugWireframeCollider {
+                            position: [
+                                wt.position[0] + rot_off.x,
+                                wt.position[1] + rot_off.y,
+                                wt.position[2] + rot_off.z,
+                            ],
+                            rotation_deg: wt.rotation_deg,
+                            scale: wt.scale,
+                            shape: 4,
+                            color,
+                            custom_edges: Some(edges),
+                        });
+                    }
+                }
             }
         }
     }
@@ -1585,29 +2459,30 @@ impl StudioHost {
 
         params.lights.clear();
         for node in &self.ui.scene.nodes {
-            if !node.visible {
+            if !self.ui.scene.is_effectively_visible(node.id) {
                 continue;
             }
             if matches!(node.kind, NodeKind::PointLight | NodeKind::SpotLight)
                 && node.light.enabled
             {
-                let (direction, spot_angle_deg) = if node.kind == NodeKind::SpotLight {
-                    (
-                        spot_direction_from_euler(node.transform.rotation_deg),
-                        node.light.spot_angle_deg,
-                    )
-                } else {
-                    ([0.0, -1.0, 0.0], 0.0)
-                };
+                let wt = self.ui.scene.world_transform(node.id);
+                let (direction, spot_angle_deg, inner_cone_cos) =
+                    if node.kind == NodeKind::SpotLight {
+                        let outer_deg = node.light.spot_angle_deg.clamp(5.0, 85.0);
+                        let inner_cos = (outer_deg * 0.75).to_radians().cos();
+                        (spot_direction_from_euler(wt.rotation_deg), outer_deg, inner_cos)
+                    } else {
+                        ([0.0, -1.0, 0.0], 0.0, 0.0)
+                    };
                 params.lights.push(LiveLight {
                     id: node.id as u64,
-                    position: node.transform.position,
+                    position: wt.position,
                     color: node.light.color,
                     intensity: node.light.intensity,
                     range: node.light.range,
                     direction,
                     spot_angle_deg,
-                    inner_cone_cos: 0.0,
+                    inner_cone_cos,
                 });
             }
         }
@@ -1863,11 +2738,14 @@ impl StudioHost {
         self.ui.sync_to_live_params(&mut scene.params);
         self.sync_object_materials(&mut scene.params);
         self.sync_custom_meshes(&mut scene.params);
+        self.sync_custom_mesh_bounds(&mut scene.custom_mesh_bounds);
+        self.sync_collider_wireframes(&mut scene.params);
         scene.objects_in_world_space = true;
         scene.physics_gravity_y = self.ui.project_settings.gravity_y;
         scene.physics_solver_iterations = self.ui.project_settings.solver_iterations.max(1);
         scene.physics_fixed_timestep_hz = self.ui.project_settings.fixed_timestep_hz.max(15);
         scene.physics_configs.clear();
+        scene.non_mesh_physics_transforms.clear();
         scene.parent_map.clear();
         scene.camera_nodes.clear();
         scene.trigger_zones.clear();
@@ -1875,6 +2753,18 @@ impl StudioHost {
         scene.node_scripts.clear();
         scene.nodes_2d.clear();
         scene.tilemaps_2d.clear();
+
+        let model_mesh_paths: Vec<String> = self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| self.ui.scene.is_effectively_visible(n.id))
+            .filter_map(|n| n.mesh.mesh_path.clone())
+            .collect();
+        for mp in model_mesh_paths {
+            let _ = self.ensure_collider_cache(&mp);
+        }
 
         for node in &self.ui.scene.nodes {
             let nid = node.id as u64;
@@ -1891,7 +2781,11 @@ impl StudioHost {
                     scene.node_scripts.insert(nid, node.script_source.clone());
                 }
             }
-            if node.kind.is_3d_mesh() && (node.physics.enabled || node.collider.enabled) {
+            if node.kind == NodeKind::Node3D
+                && (node.physics.enabled || node.collider.enabled)
+                && self.ui.scene.is_effectively_visible(node.id)
+                && !self.has_ancestor_with_enabled_model_collider(node.id)
+            {
                 let body_type = if !node.physics.enabled {
                     1u8
                 } else {
@@ -1908,35 +2802,151 @@ impl StudioHost {
                     }
                 };
                 let is_static = body_type == 1;
-                let trimesh_data = node
-                    .mesh
-                    .mesh_path
-                    .as_ref()
-                    .and_then(|path| self.loaded_custom_meshes.get(path))
-                    .map(|cached| {
-                        let tris: Vec<[u32; 3]> = cached
-                            .mesh
-                            .indices
-                            .chunks_exact(3)
-                            .map(|c| [c[0], c[1], c[2]])
-                            .collect();
-                        (cached.mesh.positions.clone(), tris)
-                    });
-                let collider_shape = match node.collider.shape {
-                    ColliderShapeKind::None => {
-                        if node.collider.enabled && trimesh_data.is_some() {
-                            if is_static { 5u8 } else { 6u8 }
-                        } else if !node.collider.enabled {
-                            255u8
-                        } else {
-                            0u8
+                let root_wt = self.ui.scene.world_transform(node.id);
+                let (collider_shape, model_collider) = if node.collider.enabled
+                    && node.collider.shape == ColliderShapeKind::Model
+                {
+                    let root_q = euler_yxz_deg_to_quat(root_wt.rotation_deg);
+                    let inv_root_q = root_q.conjugate();
+                    let rsx = if root_wt.scale[0].abs() > 1e-5 { root_wt.scale[0] } else { 1.0 };
+                    let rsy = if root_wt.scale[1].abs() > 1e-5 { root_wt.scale[1] } else { 1.0 };
+                    let rsz = if root_wt.scale[2].abs() > 1e-5 { root_wt.scale[2] } else { 1.0 };
+                    let mut children = Vec::new();
+                    for mid in self.ui.scene.descendant_mesh_ids(node.id) {
+                        if !self.ui.scene.is_effectively_visible(mid) {
+                            continue;
                         }
+                        let Some(mnode) = self.ui.scene.node_by_id(mid) else {
+                            continue;
+                        };
+                        let Some(mp) = mnode.mesh.mesh_path.as_deref() else {
+                            continue;
+                        };
+                        let Some(cc) = self
+                            .loaded_custom_meshes
+                            .get(mp)
+                            .and_then(|c| c.collider_cache.as_ref())
+                        else {
+                            continue;
+                        };
+                        let cwt = self.ui.scene.world_transform(mid);
+                        let world_diff =
+                            Vec3::from_array(cwt.position) - Vec3::from_array(root_wt.position);
+                        let unrot = inv_root_q * world_diff;
+                        let local_pos = [unrot.x / rsx, unrot.y / rsy, unrot.z / rsz];
+                        let local_q =
+                            (inv_root_q * euler_yxz_deg_to_quat(cwt.rotation_deg)).normalize();
+                        let local_rot_deg = quat_to_euler_yxz_deg(local_q);
+                        let local_scale = [
+                            cwt.scale[0] / rsx,
+                            cwt.scale[1] / rsy,
+                            cwt.scale[2] / rsz,
+                        ];
+                        children.push(ChildColliderPayload {
+                            local_pos,
+                            local_rot_deg,
+                            local_scale,
+                            static_trimesh: Some(Arc::clone(&cc.static_trimesh)),
+                            dynamic_hull: Some(Arc::clone(&cc.dynamic_hull)),
+                        });
                     }
-                    ColliderShapeKind::Box => 1u8,
-                    ColliderShapeKind::Sphere => 2u8,
-                    ColliderShapeKind::Capsule => 3u8,
-                    ColliderShapeKind::Cylinder => 4u8,
-                    ColliderShapeKind::Plane => 7u8,
+                    if children.is_empty() {
+                        (1u8, None)
+                    } else {
+                        (8u8, Some(ModelColliderPayload::Compound(children)))
+                    }
+                } else {
+                    let shape = match node.collider.shape {
+                        ColliderShapeKind::None => {
+                            if !node.collider.enabled { 255u8 } else { 0u8 }
+                        }
+                        ColliderShapeKind::Box => 1u8,
+                        ColliderShapeKind::Sphere => 2u8,
+                        ColliderShapeKind::Capsule => 3u8,
+                        ColliderShapeKind::Cylinder => 4u8,
+                        ColliderShapeKind::Plane => 7u8,
+                        ColliderShapeKind::Model => 8u8,
+                    };
+                    (shape, None)
+                };
+                scene.non_mesh_physics_transforms.insert(
+                    nid,
+                    (root_wt.position, root_wt.rotation_deg, root_wt.scale),
+                );
+                scene.set_node_physics_config(
+                    nid,
+                    bbe_engine::playtest::PhysicsBodyConfig {
+                        shape_kind: 0,
+                        enabled: true,
+                        is_static,
+                        body_type,
+                        mass: node.physics.mass,
+                        restitution: node.physics.restitution,
+                        gravity_scale: node.physics.gravity_scale,
+                        friction: node.collider.friction,
+                        linear_damping: node.physics.linear_damping,
+                        angular_damping: node.physics.angular_damping,
+                        ccd_enabled: node.physics.ccd_enabled,
+                        lock_rotation: node.physics.lock_rotation,
+                        collider_enabled: node.collider.enabled,
+                        collider_shape,
+                        collider_size: node.collider.size,
+                        collider_radius: node.collider.radius,
+                        collider_height: node.collider.height,
+                        collider_offset: node.collider.offset,
+                        collision_layer: node.collider.collision_layer,
+                        collision_mask: node.collider.collision_mask,
+                        trimesh_data: None,
+                        model_collider,
+                        is_sensor: node.collider.is_trigger,
+                    },
+                );
+            } else if node.kind.is_3d_mesh()
+                && (node.physics.enabled || node.collider.enabled)
+                && !self.has_ancestor_with_enabled_model_collider(node.id)
+            {
+                let body_type = if !node.physics.enabled {
+                    1u8
+                } else {
+                    match node.physics.body_type {
+                        BodyType3D::Dynamic => {
+                            if node.physics.is_static {
+                                1u8
+                            } else {
+                                0u8
+                            }
+                        }
+                        BodyType3D::Static => 1u8,
+                        BodyType3D::Kinematic => 2u8,
+                    }
+                };
+                let is_static = body_type == 1;
+                let (collider_shape, model_collider) = match node.collider.shape {
+                    ColliderShapeKind::None => {
+                        let s = if !node.collider.enabled { 255u8 } else { 0u8 };
+                        (s, None)
+                    }
+                    ColliderShapeKind::Box => (1u8, None),
+                    ColliderShapeKind::Sphere => (2u8, None),
+                    ColliderShapeKind::Capsule => (3u8, None),
+                    ColliderShapeKind::Cylinder => (4u8, None),
+                    ColliderShapeKind::Plane => (7u8, None),
+                    ColliderShapeKind::Model => {
+                        let payload = node
+                            .mesh
+                            .mesh_path
+                            .as_deref()
+                            .and_then(|p| self.loaded_custom_meshes.get(p))
+                            .and_then(|c| c.collider_cache.as_ref())
+                            .map(|cc| {
+                                if is_static {
+                                    ModelColliderPayload::TriMesh(Arc::clone(&cc.static_trimesh))
+                                } else {
+                                    ModelColliderPayload::ConvexHull(Arc::clone(&cc.dynamic_hull))
+                                }
+                            });
+                        (8u8, payload)
+                    }
                 };
                 scene.set_node_physics_config(
                     nid,
@@ -1961,7 +2971,8 @@ impl StudioHost {
                         collider_offset: node.collider.offset,
                         collision_layer: node.collider.collision_layer,
                         collision_mask: node.collider.collision_mask,
-                        trimesh_data,
+                        trimesh_data: None,
+                        model_collider,
                         is_sensor: node.collider.is_trigger,
                     },
                 );
@@ -2467,13 +3478,21 @@ impl StudioHost {
                         }
                     }
                     let out_str = out_path.to_string_lossy().to_string();
-                    let msg = scene.export_project_pak_with_assets(
+                    let options = ExportManifestOptions {
+                        orientation: Some(self.ui.project_settings.orientation.clone()),
+                        renderer_preference: Some(
+                            self.ui.project_settings.renderer_preference.clone(),
+                        ),
+                        target_fps: Some(self.ui.project_settings.target_fps),
+                    };
+                    let msg = scene.export_project_pak_with_options(
                         &app_name,
                         &package_id,
                         &out_str,
                         &full_scene_json,
                         &self.ui.scene.main_script,
                         &extra_assets,
+                        &options,
                     );
                     if let Some(orig_scene) = saved_scene {
                         self.ui.scene = orig_scene;
@@ -2571,11 +3590,34 @@ impl StudioHost {
                 node.visible = n2.enabled;
             }
         }
+        let mut updated_roots: Vec<u32> = Vec::new();
+        for (&nid, &(pos, rot, scale)) in &scene.non_mesh_physics_transforms {
+            let uid = nid as u32;
+            if let Some(node) = self.ui.scene.node_by_id_mut(uid) {
+                node.transform.position = pos;
+                node.transform.rotation_deg = rot;
+                node.transform.scale = scale;
+                updated_roots.push(uid);
+            }
+        }
+        for rid in updated_roots {
+            for mid in self.ui.scene.descendant_mesh_ids(rid) {
+                let cwt = self.ui.scene.world_transform(mid);
+                if let Some(obj) = scene.params.objects.iter_mut().find(|o| o.id == mid as u64) {
+                    obj.position = cwt.position;
+                    obj.rotation_deg = cwt.rotation_deg;
+                    obj.scale = cwt.scale;
+                }
+            }
+        }
         for obj in &scene.params.objects {
-            if let Some(node) = self.ui.scene.node_by_id_mut(obj.id as u32) {
-                node.transform.position = obj.position;
-                node.transform.rotation_deg = obj.rotation_deg;
-                node.transform.scale = obj.scale;
+            let uid = obj.id as u32;
+            if !self.has_ancestor_with_enabled_model_collider(uid) {
+                if let Some(node) = self.ui.scene.node_by_id_mut(uid) {
+                    node.transform.position = obj.position;
+                    node.transform.rotation_deg = obj.rotation_deg;
+                    node.transform.scale = obj.scale;
+                }
             }
         }
         self.ui.scene.environment.time_of_day = scene.params.time_of_day_hours;
@@ -2786,6 +3828,8 @@ impl StudioHost {
 
     fn render_frame(&mut self) -> bool {
         let now = Instant::now();
+        self.poll_pending_model_imports();
+        self.sync_import_progress_from_bridge();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame = now;
         let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
@@ -2970,6 +4014,8 @@ impl StudioHost {
                     self.sync_gizmo_selection_state(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
                     self.sync_custom_meshes(&mut scene.params);
+                    self.sync_custom_mesh_bounds(&mut scene.custom_mesh_bounds);
+                    self.sync_collider_wireframes(&mut scene.params);
                     self.sync_selection_highlight(&mut scene.params);
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
@@ -2989,6 +4035,8 @@ impl StudioHost {
                     self.sync_gizmo_selection_state(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
                     self.sync_custom_meshes(&mut scene.params);
+                    self.sync_custom_mesh_bounds(&mut scene.custom_mesh_bounds);
+                    self.sync_collider_wireframes(&mut scene.params);
                     self.sync_selection_highlight(&mut scene.params);
                     scene.parent_map.clear();
                     self.last_synced_revision = self.ui.scene_revision;
@@ -3510,12 +4558,27 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioNotifyImport
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     if let Ok(mut host) = studio_host().lock() {
-        let toast_exp = host.elapsed_secs() + 4.0;
+        let now = host.elapsed_secs();
+        let toast_exp = now + 4.0;
         let msg = if fname.is_empty() {
             format!("Import error: {err_reason}")
         } else {
             format!("Import failed for '{fname}': {err_reason}")
         };
+        let err_state = ImportProgressState {
+            active: false,
+            filename: fname.clone(),
+            stage: "Import failed".to_string(),
+            progress: 0.0,
+            detail: String::new(),
+            completed: true,
+            error: Some(err_reason.clone()),
+            finished_at: Some(now),
+            ..ImportProgressState::default()
+        };
+        super::set_import_progress_bridge(err_state.clone());
+        host.last_import_progress_version = super::import_progress_version();
+        host.ui.import_progress = Some(err_state);
         host.ui.file_browser.set_status_toast(msg.clone(), toast_exp);
         host.ui.log_error(msg);
     }
@@ -4116,10 +5179,22 @@ v 0 1 0
 f 1 2 3
 ";
         assert!(host.deliver_imported_file("tri.obj", obj));
+        for _ in 0..200 {
+            if host.poll_pending_model_imports() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         let sel = host.ui.selected_node_id.expect("spawned node selected");
         let node = host.ui.scene.node_by_id(sel).unwrap();
         assert_eq!(node.name, "tri");
-        assert!(node.mesh.mesh_path.as_deref().unwrap_or("").ends_with("tri.obj"));
+        assert!(
+            node.mesh
+                .mesh_path
+                .as_deref()
+                .unwrap_or("")
+                .ends_with("tri.obj#sub=0")
+        );
         let mut params = bbe_renderer::LiveSceneParams::default();
         host.sync_custom_meshes(&mut params);
         assert_eq!(params.custom_meshes.len(), 1);
@@ -4330,6 +5405,169 @@ f 1 2 3
         let before_count = host.ui.scene.nodes.len();
         host.process_file_browser_actions();
         assert_eq!(host.ui.scene.nodes.len(), before_count);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave2_arc_submesh_cache_version_and_model_collider_wireframes() {
+        let mut host = StudioHost::new();
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_wave2_multi_obj_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(tmp.join("projects"));
+        host.ui.set_storage_root(tmp.clone());
+        host.ui.storage.create_project("Wave2Proj", "empty_3d").unwrap();
+        host.ui.open_project("Wave2Proj");
+        host.ensure_file_manager();
+
+        let obj = b"o PartA
+v 0 0 0
+v 1 0 0
+v 0 1 0
+v 0 0 1
+f 1 2 3
+f 1 2 4
+f 2 3 4
+f 1 3 4
+o PartB
+v 2 0 0
+v 3 0 0
+v 2 1 0
+v 2 0 1
+f 5 6 7
+f 5 6 8
+f 6 7 8
+f 5 7 8
+";
+        assert!(host.deliver_imported_file("robot.obj", obj));
+        for _ in 0..200 {
+            if host.poll_pending_model_imports() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        let prog = host.ui.import_progress.as_ref().expect("import progress");
+        assert!(prog.completed);
+        assert!(prog.error.is_none());
+        assert!(prog.meshes_created >= 2);
+
+        let root_id = host.ui.selected_node_id.expect("root selected");
+        let root_node = host.ui.scene.node_by_id(root_id).unwrap();
+        assert_eq!(root_node.kind, NodeKind::Node3D);
+        assert!(root_node.collider.enabled);
+        assert_eq!(root_node.collider.shape, bbe_editor_ui::ColliderShapeKind::Model);
+
+        let mut scene = crate::SharedEditorScene::default();
+        host.ui.settings.show_collider_wireframes = true;
+        host.ui.sync_to_live_params(&mut scene.params);
+        host.sync_custom_meshes(&mut scene.params);
+        let v1 = scene.params.custom_meshes_version;
+        assert!(v1 >= 1);
+        host.sync_custom_meshes(&mut scene.params);
+        assert_eq!(scene.params.custom_meshes_version, v1);
+
+        host.sync_collider_wireframes(&mut scene.params);
+        let model_wires: Vec<_> = scene
+            .params
+            .collider_wireframes
+            .iter()
+            .filter(|w| w.shape == 4)
+            .collect();
+        assert!(model_wires.len() >= 2);
+        assert!(model_wires.iter().all(|w| w.custom_edges.is_some()));
+
+        host.sync_scene_metadata_for_playtest(&mut scene);
+        let root_phys = scene
+            .physics_configs
+            .get(&(root_id as u64))
+            .expect("root compound physics");
+        assert_eq!(root_phys.collider_shape, 8);
+        assert!(matches!(
+            root_phys.model_collider,
+            Some(bbe_engine::playtest::ModelColliderPayload::Compound(_))
+        ));
+        assert!(root_phys.trimesh_data.is_none());
+        for mid in host.ui.scene.descendant_mesh_ids(root_id) {
+            assert!(!scene.physics_configs.contains_key(&(mid as u64)));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave2_gap_fills_script_open_particle_flipbook_and_export_options() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_wave2_gaps_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(tmp.join("projects"));
+        host.ui.set_storage_root(tmp.clone());
+        host.ui.storage.create_project("GapProj", "empty_3d").unwrap();
+        host.ui.open_project("GapProj");
+        host.ensure_file_manager();
+
+        let proj_root = host.ui.storage.project_dir("GapProj");
+        let _ = std::fs::create_dir_all(proj_root.join("scripts"));
+        let _ = std::fs::write(
+            proj_root.join("scripts/hero.bb"),
+            "on once {\n    let init = 1\n}\n",
+        );
+
+        host.ui
+            .pending_file_actions
+            .push(bbe_editor_ui::file_browser::FileBrowserAction::OpenFile(
+                "scripts/hero.bb".to_string(),
+            ));
+        host.process_file_browser_actions();
+        assert!(host.ui.script_mode_active);
+        assert_eq!(host.ui.scene.main_script, "on once {\n    let init = 1\n}\n");
+
+        let em_id = host.ui.scene.add_node(NodeKind::ParticleEmitter, None);
+        if let Some(em) = host.ui.scene.node_by_id_mut(em_id) {
+            em.particles.flipbook_texture = Some("textures/fire.png".to_string());
+        }
+        let cube_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(c) = host.ui.scene.node_by_id_mut(cube_id) {
+            c.material.has_packed_ao = true;
+        }
+        host.sync_object_materials(&mut scene.params);
+        assert!(scene
+            .params
+            .particle_flipbook_texture
+            .as_deref()
+            .is_some_and(|p| p.ends_with("textures/fire.png")));
+        assert!(scene
+            .params
+            .object_materials
+            .get(&(cube_id as u64))
+            .is_some_and(|m| m.has_packed_ao));
+
+        host.ui.project_settings.orientation = "Portrait".to_string();
+        host.ui.project_settings.renderer_preference = "GLES3".to_string();
+        host.ui.project_settings.target_fps = 90;
+        let out_pak = tmp.join("opts.bbpak");
+        host.apply_studio_actions(
+            &mut scene,
+            vec![StudioAction::ExportBbpak {
+                app_name: "OptsGame".to_string(),
+                package_id: "com.test.opts".to_string(),
+                out_path: out_pak.clone(),
+            }],
+        );
+        let bytes = std::fs::read(&out_pak).expect("read opts.bbpak");
+        let pak = bbe_assets::BbpakArchive::from_bytes(&bytes).expect("valid bbpak");
+        let manifest_rec = pak.get_asset("manifest.json").expect("manifest.json");
+        let manifest = std::str::from_utf8(manifest_rec.data).expect("utf8 manifest");
+        assert!(manifest.contains("Portrait"));
+        assert!(manifest.contains("GLES3"));
+        assert!(manifest.contains("90"));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

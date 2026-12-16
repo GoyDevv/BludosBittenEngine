@@ -6,7 +6,7 @@ use rapier3d::pipeline::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
     CollisionEvent, CollisionEventFlags, Group, InteractionGroups, InteractionTestMode,
-    QueryFilter, Ray, RigidBodyBuilder, RigidBodyHandle,
+    QueryFilter, Ray, RigidBodyBuilder, RigidBodyHandle, SharedShape,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -116,12 +116,16 @@ pub enum ColliderShape {
     ConvexHull {
         points: Vec<[f32; 3]>,
     },
+    Compound {
+        shapes: Vec<(Vec3, Quat, ColliderShape)>,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct ColliderDesc {
     pub shape: ColliderShape,
     pub density: f32,
+    pub mass_override: Option<f32>,
     pub friction: f32,
     pub restitution: f32,
     pub is_sensor: bool,
@@ -135,6 +139,7 @@ impl ColliderDesc {
         Self {
             shape,
             density: 1.0,
+            mass_override: None,
             friction: 0.5,
             restitution: 0.0,
             is_sensor: false,
@@ -172,6 +177,10 @@ impl ColliderDesc {
 
     pub fn convex_hull(points: Vec<[f32; 3]>) -> Self {
         Self::new(ColliderShape::ConvexHull { points })
+    }
+
+    pub fn compound(shapes: Vec<(Vec3, Quat, ColliderShape)>) -> Self {
+        Self::new(ColliderShape::Compound { shapes })
     }
 }
 
@@ -418,14 +427,32 @@ impl PhysicsWorld {
                     ColliderBuilder::cuboid(half.x, half.y, half.z)
                 }
             }
+            ColliderShape::Compound { shapes } => {
+                let mut parts: Vec<(Pose, SharedShape)> = Vec::with_capacity(shapes.len());
+                for (pos, rot, sub_shape) in &shapes {
+                    if let Some(shared) = build_shared_shape(sub_shape) {
+                        let pose = Pose::from_parts(to_rapier_vec(*pos), to_rapier_rot(*rot));
+                        parts.push((pose, shared));
+                    }
+                }
+                if !parts.is_empty() {
+                    ColliderBuilder::compound(parts)
+                } else {
+                    ColliderBuilder::cuboid(0.5, 0.5, 0.5)
+                }
+            }
         };
         let groups = InteractionGroups::new(
             Group::from_bits_truncate(desc.collision_layer),
             Group::from_bits_truncate(desc.collision_mask),
             InteractionTestMode::And,
         );
+        if let Some(m) = desc.mass_override.filter(|m| m.is_finite() && *m > 0.0) {
+            builder = builder.mass(m);
+        } else {
+            builder = builder.density(desc.density);
+        }
         builder = builder
-            .density(desc.density)
             .friction(desc.friction)
             .restitution(desc.restitution)
             .sensor(desc.is_sensor)
@@ -658,6 +685,11 @@ impl PhysicsWorld {
         })
     }
 
+    pub fn body_mass(&self, body: BodyHandle) -> Option<f32> {
+        let rb = self.inner.bodies.get(body.0)?;
+        Some(rb.mass())
+    }
+
     pub fn raycast(
         &self,
         origin: Vec3,
@@ -692,6 +724,487 @@ impl PhysicsWorld {
             normal: from_rapier_vec(intersection.normal),
         })
     }
+}
+
+fn build_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
+    match shape {
+        ColliderShape::Box { half_extents } => {
+            if half_extents.x.is_finite()
+                && half_extents.y.is_finite()
+                && half_extents.z.is_finite()
+                && half_extents.x > 0.0
+                && half_extents.y > 0.0
+                && half_extents.z > 0.0
+            {
+                Some(SharedShape::cuboid(
+                    half_extents.x,
+                    half_extents.y,
+                    half_extents.z,
+                ))
+            } else {
+                None
+            }
+        }
+        ColliderShape::Sphere { radius } => {
+            if radius.is_finite() && *radius > 0.0 {
+                Some(SharedShape::ball(*radius))
+            } else {
+                None
+            }
+        }
+        ColliderShape::CapsuleY {
+            half_height,
+            radius,
+        } => {
+            if half_height.is_finite() && radius.is_finite() && *half_height >= 0.0 && *radius > 0.0
+            {
+                Some(SharedShape::capsule_y(*half_height, *radius))
+            } else {
+                None
+            }
+        }
+        ColliderShape::CapsuleX {
+            half_height,
+            radius,
+        } => {
+            if half_height.is_finite() && radius.is_finite() && *half_height >= 0.0 && *radius > 0.0
+            {
+                Some(SharedShape::capsule_x(*half_height, *radius))
+            } else {
+                None
+            }
+        }
+        ColliderShape::CapsuleZ {
+            half_height,
+            radius,
+        } => {
+            if half_height.is_finite() && radius.is_finite() && *half_height >= 0.0 && *radius > 0.0
+            {
+                Some(SharedShape::capsule_z(*half_height, *radius))
+            } else {
+                None
+            }
+        }
+        ColliderShape::Cylinder {
+            half_height,
+            radius,
+        } => {
+            if half_height.is_finite() && radius.is_finite() && *half_height > 0.0 && *radius > 0.0 {
+                Some(SharedShape::cylinder(*half_height, *radius))
+            } else {
+                None
+            }
+        }
+        ColliderShape::TriMesh { vertices, indices } => {
+            let all_finite = vertices
+                .iter()
+                .all(|v| v[0].is_finite() && v[1].is_finite() && v[2].is_finite());
+            if !all_finite || vertices.is_empty() {
+                return None;
+            }
+            let vert_count = vertices.len() as u32;
+            let valid_indices: Vec<[u32; 3]> = indices
+                .iter()
+                .copied()
+                .filter(|tri| {
+                    tri[0] < vert_count
+                        && tri[1] < vert_count
+                        && tri[2] < vert_count
+                        && tri[0] != tri[1]
+                        && tri[1] != tri[2]
+                        && tri[0] != tri[2]
+                })
+                .collect();
+            if valid_indices.is_empty() {
+                return None;
+            }
+            let rapier_verts: Vec<Vector> = vertices
+                .iter()
+                .map(|v| to_rapier_vec(Vec3::from_array(*v)))
+                .collect();
+            SharedShape::trimesh(rapier_verts, valid_indices).ok()
+        }
+        ColliderShape::ConvexHull { points } => {
+            let rapier_pts: Vec<Vector> = points
+                .iter()
+                .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+                .map(|p| to_rapier_vec(Vec3::from_array(*p)))
+                .collect();
+            if rapier_pts.len() >= 4 {
+                SharedShape::convex_hull(&rapier_pts)
+            } else {
+                None
+            }
+        }
+        ColliderShape::Compound { shapes } => {
+            let mut parts: Vec<(Pose, SharedShape)> = Vec::with_capacity(shapes.len());
+            for (pos, rot, sub) in shapes {
+                if let Some(shared) = build_shared_shape(sub) {
+                    let pose = Pose::from_parts(to_rapier_vec(*pos), to_rapier_rot(*rot));
+                    parts.push((pose, shared));
+                }
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(SharedShape::compound(parts))
+            }
+        }
+    }
+}
+
+pub fn compute_simplified_hull(
+    points: &[[f32; 3]],
+    max_sample_pts: usize,
+) -> Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)> {
+    let finite: Vec<Vec3> = points
+        .iter()
+        .filter_map(|p| {
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                Some(Vec3::from_array(*p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if finite.len() < 4 {
+        return None;
+    }
+
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for &v in &finite {
+        bmin = bmin.min(v);
+        bmax = bmax.max(v);
+    }
+    let extent = bmax - bmin;
+    if extent.x.max(extent.y).max(extent.z) <= 1e-6 {
+        return None;
+    }
+
+    let cap = max_sample_pts.max(8);
+    let sampled: Vec<Vec3> = if finite.len() <= cap {
+        finite
+    } else {
+        let center = (bmin + bmax) * 0.5;
+        let res = ((cap as f32).cbrt().floor() as u32).max(2);
+        let inv = Vec3::new(
+            if extent.x > 1e-6 { res as f32 / extent.x } else { 0.0 },
+            if extent.y > 1e-6 { res as f32 / extent.y } else { 0.0 },
+            if extent.z > 1e-6 { res as f32 / extent.z } else { 0.0 },
+        );
+        let mut cells: HashMap<(u32, u32, u32), (Vec3, f32)> = HashMap::new();
+        for &v in &finite {
+            let rel = (v - bmin) * inv;
+            let ix = (rel.x.floor() as u32).min(res - 1);
+            let iy = (rel.y.floor() as u32).min(res - 1);
+            let iz = (rel.z.floor() as u32).min(res - 1);
+            let d2 = (v - center).length_squared();
+            cells
+                .entry((ix, iy, iz))
+                .and_modify(|e| {
+                    if d2 > e.1 {
+                        *e = (v, d2);
+                    }
+                })
+                .or_insert((v, d2));
+        }
+        let mut entries: Vec<(Vec3, f32)> = cells.into_values().collect();
+        entries.sort_by(|a, b| b.1.total_cmp(&a.1));
+        entries.truncate(cap);
+        let mut out: Vec<Vec3> = entries.into_iter().map(|(v, _)| v).collect();
+        if out.len() < 4 {
+            let stride = (finite.len() / cap).max(1);
+            out = finite.iter().step_by(stride).take(cap).copied().collect();
+        }
+        out
+    };
+
+    if sampled.len() < 4 {
+        return None;
+    }
+
+    let rapier_pts: Vec<Vector> = sampled.into_iter().map(to_rapier_vec).collect();
+    let (hull_verts, hull_tris) =
+        rapier3d::parry::transformation::try_convex_hull(&rapier_pts).ok()?;
+    if hull_verts.len() < 4 || hull_tris.is_empty() {
+        return None;
+    }
+    let out_verts: Vec<[f32; 3]> = hull_verts
+        .into_iter()
+        .map(|v| from_rapier_vec(v).to_array())
+        .collect();
+    Some((out_verts, hull_tris))
+}
+
+fn compact_trimesh(
+    vertices: &[[f32; 3]],
+    tris: &[[u32; 3]],
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let mut remap: HashMap<u32, u32> = HashMap::new();
+    let mut out_verts: Vec<[f32; 3]> = Vec::new();
+    let mut out_tris: Vec<[u32; 3]> = Vec::with_capacity(tris.len());
+    for tri in tris {
+        let mut mapped = [0u32; 3];
+        for (slot, &idx) in tri.iter().enumerate() {
+            let next_id = *remap.entry(idx).or_insert_with(|| {
+                let id = out_verts.len() as u32;
+                out_verts.push(vertices[idx as usize]);
+                id
+            });
+            mapped[slot] = next_id;
+        }
+        if mapped[0] != mapped[1] && mapped[1] != mapped[2] && mapped[0] != mapped[2] {
+            out_tris.push(mapped);
+        }
+    }
+    (out_verts, out_tris)
+}
+
+fn cluster_trimesh_at_res(
+    vertices: &[[f32; 3]],
+    tris: &[[u32; 3]],
+    bmin: Vec3,
+    extent: Vec3,
+    res: u32,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let inv = Vec3::new(
+        if extent.x > 1e-6 { res as f32 / extent.x } else { 0.0 },
+        if extent.y > 1e-6 { res as f32 / extent.y } else { 0.0 },
+        if extent.z > 1e-6 { res as f32 / extent.z } else { 0.0 },
+    );
+    let mut cell_to_id: HashMap<u64, u32> = HashMap::new();
+    let mut accum: Vec<(Vec3, u32)> = Vec::new();
+    let mut vert_remap: Vec<u32> = vec![0; vertices.len()];
+
+    for (vi, v_arr) in vertices.iter().enumerate() {
+        let v = Vec3::from_array(*v_arr);
+        let rel = (v - bmin) * inv;
+        let ix = (rel.x.floor() as u32).min(res - 1);
+        let iy = (rel.y.floor() as u32).min(res - 1);
+        let iz = (rel.z.floor() as u32).min(res - 1);
+        let key = ((ix as u64) << 40) | ((iy as u64) << 20) | (iz as u64);
+        let cid = *cell_to_id.entry(key).or_insert_with(|| {
+            let id = accum.len() as u32;
+            accum.push((Vec3::ZERO, 0));
+            id
+        });
+        let entry = &mut accum[cid as usize];
+        entry.0 += v;
+        entry.1 += 1;
+        vert_remap[vi] = cid;
+    }
+
+    let clustered_verts: Vec<[f32; 3]> = accum
+        .into_iter()
+        .map(|(sum, cnt)| (sum / cnt.max(1) as f32).to_array())
+        .collect();
+
+    let mut seen: HashSet<(u32, u32, u32)> = HashSet::new();
+    let mut out_tris: Vec<[u32; 3]> = Vec::new();
+    for tri in tris {
+        let a = vert_remap[tri[0] as usize];
+        let b = vert_remap[tri[1] as usize];
+        let c = vert_remap[tri[2] as usize];
+        if a == b || b == c || a == c {
+            continue;
+        }
+        let mut sorted = [a, b, c];
+        sorted.sort_unstable();
+        if !seen.insert((sorted[0], sorted[1], sorted[2])) {
+            continue;
+        }
+        let v0 = Vec3::from_array(clustered_verts[a as usize]);
+        let v1 = Vec3::from_array(clustered_verts[b as usize]);
+        let v2 = Vec3::from_array(clustered_verts[c as usize]);
+        if (v1 - v0).cross(v2 - v0).length_squared() <= 1e-12 {
+            continue;
+        }
+        out_tris.push([a, b, c]);
+    }
+    compact_trimesh(&clustered_verts, &out_tris)
+}
+
+pub fn decimate_trimesh_clustered(
+    vertices: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    max_tris: usize,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    if vertices.is_empty() || indices.is_empty() || max_tris == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let vert_count = vertices.len() as u32;
+    let valid_tris: Vec<[u32; 3]> = indices
+        .iter()
+        .copied()
+        .filter(|tri| {
+            if tri[0] >= vert_count
+                || tri[1] >= vert_count
+                || tri[2] >= vert_count
+                || tri[0] == tri[1]
+                || tri[1] == tri[2]
+                || tri[0] == tri[2]
+            {
+                return false;
+            }
+            let v0 = vertices[tri[0] as usize];
+            let v1 = vertices[tri[1] as usize];
+            let v2 = vertices[tri[2] as usize];
+            v0[0].is_finite()
+                && v0[1].is_finite()
+                && v0[2].is_finite()
+                && v1[0].is_finite()
+                && v1[1].is_finite()
+                && v1[2].is_finite()
+                && v2[0].is_finite()
+                && v2[1].is_finite()
+                && v2[2].is_finite()
+        })
+        .collect();
+    if valid_tris.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let (clean_verts, clean_tris) = compact_trimesh(vertices, &valid_tris);
+    if clean_tris.len() <= max_tris {
+        return (clean_verts, clean_tris);
+    }
+
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for v in &clean_verts {
+        let p = Vec3::from_array(*v);
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    let extent = bmax - bmin;
+    if extent.x.max(extent.y).max(extent.z) <= 1e-7 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut lo = 2u32;
+    let mut hi = 128u32;
+    let mut best: Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)> = None;
+
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = cluster_trimesh_at_res(&clean_verts, &clean_tris, bmin, extent, mid);
+        if cand.1.len() <= max_tris {
+            if !cand.1.is_empty() {
+                best = Some(cand);
+            }
+            if mid == u32::MAX {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+
+    if let Some(res) = best {
+        return res;
+    }
+
+    let (fallback_verts, mut fallback_tris) =
+        cluster_trimesh_at_res(&clean_verts, &clean_tris, bmin, extent, 2);
+    if fallback_tris.len() > max_tris {
+        fallback_tris.truncate(max_tris);
+        return compact_trimesh(&fallback_verts, &fallback_tris);
+    }
+    if fallback_tris.is_empty() {
+        let mut capped = clean_tris;
+        capped.truncate(max_tris);
+        return compact_trimesh(&clean_verts, &capped);
+    }
+    (fallback_verts, fallback_tris)
+}
+
+struct EdgeAdjacency {
+    first_normal: Vec3,
+    count: u32,
+    min_dot: f32,
+}
+
+pub fn extract_wireframe_edges(
+    vertices: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    dihedral_deg: f32,
+    max_edges: usize,
+) -> Vec<([f32; 3], [f32; 3])> {
+    if vertices.is_empty() || indices.is_empty() || max_edges == 0 {
+        return Vec::new();
+    }
+    let vert_count = vertices.len() as u32;
+    let cos_thresh = dihedral_deg.clamp(0.0, 180.0).to_radians().cos();
+    let mut edges: HashMap<(u32, u32), EdgeAdjacency> = HashMap::new();
+
+    for tri in indices {
+        if tri[0] >= vert_count
+            || tri[1] >= vert_count
+            || tri[2] >= vert_count
+            || tri[0] == tri[1]
+            || tri[1] == tri[2]
+            || tri[0] == tri[2]
+        {
+            continue;
+        }
+        let v0 = Vec3::from_array(vertices[tri[0] as usize]);
+        let v1 = Vec3::from_array(vertices[tri[1] as usize]);
+        let v2 = Vec3::from_array(vertices[tri[2] as usize]);
+        if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
+            continue;
+        }
+        let cross = (v1 - v0).cross(v2 - v0);
+        let len_sq = cross.length_squared();
+        if len_sq <= 1e-12 {
+            continue;
+        }
+        let normal = cross / len_sq.sqrt();
+        for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+            let key = if a < b { (a, b) } else { (b, a) };
+            edges
+                .entry(key)
+                .and_modify(|adj| {
+                    adj.count += 1;
+                    let d = adj.first_normal.dot(normal);
+                    if d < adj.min_dot {
+                        adj.min_dot = d;
+                    }
+                })
+                .or_insert(EdgeAdjacency {
+                    first_normal: normal,
+                    count: 1,
+                    min_dot: 1.0,
+                });
+        }
+    }
+
+    let mut candidates: Vec<((u32, u32), f32)> = Vec::new();
+    for (key, adj) in edges {
+        let is_feature = adj.count == 1 || adj.count > 2 || adj.min_dot < cos_thresh;
+        if !is_feature {
+            continue;
+        }
+        let pa = Vec3::from_array(vertices[key.0 as usize]);
+        let pb = Vec3::from_array(vertices[key.1 as usize]);
+        let len = (pb - pa).length();
+        let sharpness = if adj.count == 1 || adj.count > 2 {
+            2.0
+        } else {
+            (1.0 - adj.min_dot).max(0.05)
+        };
+        candidates.push((key, len * sharpness));
+    }
+
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    candidates.truncate(max_edges);
+    candidates
+        .into_iter()
+        .map(|((a, b), _)| (vertices[a as usize], vertices[b as usize]))
+        .collect()
 }
 
 fn aabb_bounds_from_points(points: &[[f32; 3]]) -> (Vec3, Vec3) {
@@ -1099,5 +1612,140 @@ mod tests {
         assert!((world.gravity().y - (-20.0)).abs() < 1e-5);
         assert_eq!(world.solver_iterations(), 12);
         assert!((world.fixed_dt() - (1.0 / 120.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compound_collider_and_mass_override_simulate_correctly() {
+        let mut world = PhysicsWorld::default();
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(20.0, 0.5, 20.0)),
+        );
+        let mut compound_col = ColliderDesc::compound(vec![
+            (
+                Vec3::new(-0.5, 0.0, 0.0),
+                Quat::IDENTITY,
+                ColliderShape::Box {
+                    half_extents: Vec3::splat(0.5),
+                },
+            ),
+            (
+                Vec3::new(0.5, 0.0, 0.0),
+                Quat::IDENTITY,
+                ColliderShape::Sphere { radius: 0.5 },
+            ),
+        ]);
+        compound_col.mass_override = Some(7.5);
+        let (body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 3.0, 0.0)),
+            compound_col,
+        );
+        assert!((world.body_mass(body).unwrap() - 7.5).abs() < 1e-3);
+
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+        let tr = world.body_transform(body).unwrap();
+        assert!(
+            (tr.position.y - 0.5).abs() < 0.1,
+            "expected compound body resting near y=0.5, got {}",
+            tr.position.y
+        );
+
+        let (_empty_compound, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(5.0, 0.0, 0.0)),
+            ColliderDesc::compound(vec![]),
+        );
+    }
+
+    #[test]
+    fn compute_simplified_hull_clusters_dense_cloud_and_rejects_degenerate() {
+        assert!(compute_simplified_hull(&[], 256).is_none());
+        assert!(compute_simplified_hull(&[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], 256).is_none());
+
+        let mut pts = Vec::new();
+        for ix in 0..10 {
+            for iy in 0..10 {
+                for iz in 0..10 {
+                    pts.push([ix as f32 * 0.2, iy as f32 * 0.2, iz as f32 * 0.2]);
+                }
+            }
+        }
+        let (verts, tris) = compute_simplified_hull(&pts, 64).expect("expected hull");
+        assert!(verts.len() >= 4 && verts.len() <= 64);
+        assert!(!tris.is_empty());
+        let max_x = verts.iter().map(|v| v[0]).fold(f32::NEG_INFINITY, f32::max);
+        let min_x = verts.iter().map(|v| v[0]).fold(f32::INFINITY, f32::min);
+        assert!((max_x - 1.8).abs() < 1e-4);
+        assert!(min_x.abs() < 1e-4);
+    }
+
+    #[test]
+    fn decimate_trimesh_clustered_reduces_dense_mesh_within_budget() {
+        let n = 40usize;
+        let mut verts = Vec::with_capacity((n + 1) * (n + 1));
+        for z in 0..=n {
+            for x in 0..=n {
+                let fx = x as f32 / n as f32 * 4.0 - 2.0;
+                let fz = z as f32 / n as f32 * 4.0 - 2.0;
+                let fy = (fx * fx + fz * fz) * 0.25;
+                verts.push([fx, fy, fz]);
+            }
+        }
+        let mut tris = Vec::with_capacity(n * n * 2);
+        let stride = (n + 1) as u32;
+        for z in 0..n as u32 {
+            for x in 0..n as u32 {
+                let i0 = z * stride + x;
+                let i1 = i0 + 1;
+                let i2 = i0 + stride;
+                let i3 = i2 + 1;
+                tris.push([i0, i2, i1]);
+                tris.push([i1, i2, i3]);
+            }
+        }
+        assert_eq!(tris.len(), 3200);
+
+        let (dv, dt) = decimate_trimesh_clustered(&verts, &tris, 400);
+        assert!(!dv.is_empty());
+        assert!(!dt.is_empty());
+        assert!(dt.len() <= 400, "expected <= 400 tris, got {}", dt.len());
+
+        let (copy_v, copy_t) = decimate_trimesh_clustered(&verts, &tris, 5000);
+        assert_eq!(copy_t.len(), 3200);
+        assert_eq!(copy_v.len(), verts.len());
+    }
+
+    #[test]
+    fn extract_wireframe_edges_finds_cube_edges_and_caps_output() {
+        let verts = vec![
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ];
+        let tris = vec![
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [2, 3, 7],
+            [2, 7, 6],
+            [0, 4, 7],
+            [0, 7, 3],
+            [1, 2, 6],
+            [1, 6, 5],
+        ];
+        let edges = extract_wireframe_edges(&verts, &tris, 30.0, 300);
+        assert_eq!(edges.len(), 12, "cube should have 12 sharp edges, got {}", edges.len());
+
+        let capped = extract_wireframe_edges(&verts, &tris, 30.0, 5);
+        assert_eq!(capped.len(), 5);
     }
 }

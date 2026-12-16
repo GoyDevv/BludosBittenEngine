@@ -700,7 +700,6 @@ fn render_context_menu_item(
     label: &str,
     enabled: bool,
     danger: bool,
-    soon_tag: bool,
 ) -> bool {
     let row_w = ui.available_width().max(120.0);
     let row_h = 28.0;
@@ -749,18 +748,6 @@ fn render_context_menu_item(
                         .truncate()
                         .selectable(false),
                 );
-                if soon_tag {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(
-                            Label::new(
-                                RichText::new("(Soon)")
-                                    .size(8.5)
-                                    .color(Color32::from_rgb(0x5A, 0x5E, 0x6B)),
-                            )
-                            .selectable(false),
-                        );
-                    });
-                }
             });
         });
     });
@@ -903,7 +890,6 @@ pub fn render_explorer_context_menu(
                                 "Add Child Node",
                                 true,
                                 false,
-                                false,
                             ) {
                                 emitted = Some(ExplorerContextAction::AddChildNode(node_id));
                             }
@@ -914,8 +900,7 @@ pub fn render_explorer_context_menu(
                                     "Duplicate Selected",
                                     true,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::DuplicateSelected);
                                 }
                                 if render_context_menu_item(
@@ -924,8 +909,7 @@ pub fn render_explorer_context_menu(
                                     "Paste Node",
                                     has_clipboard,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::PasteNode(node_id));
                                 }
                                 if render_context_menu_item(
@@ -934,8 +918,7 @@ pub fn render_explorer_context_menu(
                                     "Focus Camera",
                                     true,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::FocusCamera(node_id));
                                 }
                                 if render_context_menu_item(
@@ -944,8 +927,7 @@ pub fn render_explorer_context_menu(
                                     "Toggle Visibility",
                                     true,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::ToggleVisibilitySelected);
                                 }
                                 if render_context_menu_item(
@@ -954,8 +936,7 @@ pub fn render_explorer_context_menu(
                                     if any_multi_locked { "Unlock Selected" } else { "Lock Selected" },
                                     true,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::ToggleLockSelected);
                                 }
                                 if render_context_menu_item(
@@ -964,8 +945,7 @@ pub fn render_explorer_context_menu(
                                     "Group Selected",
                                     can_group,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::GroupSelected);
                                 }
                                 if render_context_menu_item(
@@ -974,8 +954,7 @@ pub fn render_explorer_context_menu(
                                     "Unparent Selected",
                                     any_multi_unparentable,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::UnparentSelected);
                                 }
                                 if render_context_menu_item(
@@ -984,8 +963,7 @@ pub fn render_explorer_context_menu(
                                     "Delete Selected",
                                     any_multi_deletable,
                                     true,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::DeleteSelected);
                                 }
                             } else {
@@ -995,8 +973,7 @@ pub fn render_explorer_context_menu(
                                     "Duplicate",
                                     !is_env,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::Duplicate(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1005,8 +982,7 @@ pub fn render_explorer_context_menu(
                                     "Rename",
                                     !is_env,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::Rename(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1015,8 +991,7 @@ pub fn render_explorer_context_menu(
                                     "Copy Node",
                                     !is_env,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::CopyNode(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1025,8 +1000,7 @@ pub fn render_explorer_context_menu(
                                     "Cut Node",
                                     !is_env,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::CutNode(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1035,8 +1009,7 @@ pub fn render_explorer_context_menu(
                                     "Paste Node",
                                     has_clipboard,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::PasteNode(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1045,8 +1018,7 @@ pub fn render_explorer_context_menu(
                                     "Focus Camera",
                                     true,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::FocusCamera(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1055,8 +1027,7 @@ pub fn render_explorer_context_menu(
                                     "Toggle Visibility",
                                     true,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::ToggleVisibility(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1065,8 +1036,7 @@ pub fn render_explorer_context_menu(
                                     lock_label,
                                     !is_env,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::ToggleLock(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1075,8 +1045,7 @@ pub fn render_explorer_context_menu(
                                     "Unparent to Root",
                                     can_unparent,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::UnparentToRoot(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1085,8 +1054,7 @@ pub fn render_explorer_context_menu(
                                     "Group Selected",
                                     can_group,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::GroupSelected);
                                 }
                                 if render_context_menu_item(
@@ -1095,8 +1063,7 @@ pub fn render_explorer_context_menu(
                                     "Ungroup",
                                     can_ungroup,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::Ungroup(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1105,8 +1072,7 @@ pub fn render_explorer_context_menu(
                                     "Save Branch as Prefab",
                                     !is_env,
                                     false,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::SaveBranchAsPrefab(node_id));
                                 }
                                 if render_context_menu_item(
@@ -1115,8 +1081,7 @@ pub fn render_explorer_context_menu(
                                     "Delete",
                                     is_deletable,
                                     true,
-                                    false,
-                                ) {
+                            ) {
                                     emitted = Some(ExplorerContextAction::Delete(node_id));
                                 }
                             }
@@ -1365,53 +1330,6 @@ pub fn render_explorer_card_with_state(
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ui.shrink_clip_rect(rect);
         ui.style_mut().interaction.selectable_labels = false;
-        if studio.explorer_minimized {
-            state.close_context_menu();
-            state.long_press = None;
-            Frame::new()
-                .fill(Palette::BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(4, 6))
-                .show(ui, |ui| {
-                    ui.set_min_size(vec2(
-                        (rect.width() - 8.0).max(20.0),
-                        (rect.height() - 12.0).max(20.0),
-                    ));
-                    ui.vertical_centered(|ui| {
-                        if ui
-                            .add_sized(
-                                vec2(24.0, 24.0),
-                                Button::new(
-                                    RichText::new(icons::PANEL_LEFT_OPEN)
-                                        .size(13.0)
-                                        .color(Palette::TEXT_PRIMARY),
-                                )
-                                .fill(Palette::BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                .corner_radius(CornerRadius::same(5)),
-                            )
-                            .on_hover_text(format!(
-                                "Expand Explorer ({} nodes)",
-                                studio.scene.nodes.len()
-                            ))
-                            .clicked()
-                        {
-                            studio.explorer_minimized = false;
-                            ui.ctx().request_repaint();
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(format!("{}", studio.scene.nodes.len()))
-                                .size(9.5)
-                                .strong()
-                                .color(Palette::TEXT_MUTED),
-                        );
-                    });
-                });
-            return;
-        }
-
         Frame::new()
             .fill(Palette::BG_PANEL)
             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -1423,12 +1341,6 @@ pub fn render_explorer_card_with_state(
                     (rect.height() - 16.0).max(40.0),
                 ));
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Explorer")
-                            .size(11.5)
-                            .strong()
-                            .color(Palette::TEXT_PRIMARY),
-                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if ui

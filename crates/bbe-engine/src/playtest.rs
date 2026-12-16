@@ -3,13 +3,29 @@ use bbe_bb::bytecode::CompiledModule;
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{Diagnostic, HostCommand, LineIndex, Value, Vm, VmError, compile_source};
 use bbe_core::{Quat, Vec3};
-use bbe_physics::{BodyHandle, ColliderDesc, PhysicsWorld, RigidBodyDesc};
+use bbe_physics::{BodyHandle, ColliderDesc, ColliderShape, PhysicsWorld, RigidBodyDesc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlaytestState {
     Stopped,
     Running,
     Paused,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelColliderPayload {
+    TriMesh(std::sync::Arc<(Vec<[f32; 3]>, Vec<[u32; 3]>)>),
+    ConvexHull(std::sync::Arc<Vec<[f32; 3]>>),
+    Compound(Vec<ChildColliderPayload>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChildColliderPayload {
+    pub local_pos: [f32; 3],
+    pub local_rot_deg: [f32; 3],
+    pub local_scale: [f32; 3],
+    pub static_trimesh: Option<std::sync::Arc<(Vec<[f32; 3]>, Vec<[u32; 3]>)>>,
+    pub dynamic_hull: Option<std::sync::Arc<Vec<[f32; 3]>>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -35,6 +51,7 @@ pub struct PhysicsBodyConfig {
     pub collision_layer: u32,
     pub collision_mask: u32,
     pub trimesh_data: Option<(Vec<[f32; 3]>, Vec<[u32; 3]>)>,
+    pub model_collider: Option<ModelColliderPayload>,
     pub is_sensor: bool,
 }
 
@@ -62,6 +79,7 @@ impl Default for PhysicsBodyConfig {
             collision_layer: 1,
             collision_mask: 0xFFFF_FFFF,
             trimesh_data: None,
+            model_collider: None,
             is_sensor: false,
         }
     }
@@ -907,9 +925,9 @@ fn build_collider_desc(snap: &TransformSnapshot) -> ColliderDesc {
         (sx.max(sz) * 0.35).max(0.05)
     };
     let capsule_hh = if snap.physics.collider_height > 0.0 {
-        (snap.physics.collider_height.abs() * scale_y * 0.5).max(0.05)
+        ((snap.physics.collider_height.abs() * scale_y - 2.0 * capsule_r).max(0.0)) * 0.5
     } else {
-        (sy * 0.35).max(0.05)
+        ((sy - 2.0 * capsule_r).max(0.0)) * 0.5
     };
     let cyl_r = if snap.physics.collider_radius > 0.0 {
         (snap.physics.collider_radius.abs() * radial_scale).max(0.05)
@@ -957,30 +975,97 @@ fn build_collider_desc(snap: &TransformSnapshot) -> ColliderDesc {
             }
         }
         7 => ColliderDesc::cuboid(Vec3::new(sx.max(1.0) * 0.5, 0.04, sz.max(1.0) * 0.5)),
+        8 => {
+            let is_static = snap.physics.effective_body_type() == 1;
+            let scale_pts = |pts: &[[f32; 3]], s: [f32; 3]| -> Vec<[f32; 3]> {
+                pts.iter()
+                    .map(|v| [v[0] * s[0], v[1] * s[1], v[2] * s[2]])
+                    .collect()
+            };
+            if let Some(payload) = &snap.physics.model_collider {
+                match payload {
+                    ModelColliderPayload::TriMesh(arc) => {
+                        let sv = scale_pts(&arc.0, scale_vec);
+                        if is_static {
+                            ColliderDesc::trimesh(sv, arc.1.clone())
+                        } else {
+                            ColliderDesc::convex_hull(sv)
+                        }
+                    }
+                    ModelColliderPayload::ConvexHull(arc) => {
+                        let sv = scale_pts(arc, scale_vec);
+                        ColliderDesc::convex_hull(sv)
+                    }
+                    ModelColliderPayload::Compound(children) => {
+                        let mut parts = Vec::with_capacity(children.len());
+                        for child in children {
+                            let cpos = Vec3::new(
+                                child.local_pos[0] * scale_vec[0],
+                                child.local_pos[1] * scale_vec[1],
+                                child.local_pos[2] * scale_vec[2],
+                            );
+                            let crot = euler_deg_to_quat(child.local_rot_deg);
+                            let cs = [
+                                child.local_scale[0].abs().max(0.05) * scale_vec[0],
+                                child.local_scale[1].abs().max(0.05) * scale_vec[1],
+                                child.local_scale[2].abs().max(0.05) * scale_vec[2],
+                            ];
+                            let shape = if is_static {
+                                if let Some(tm) = &child.static_trimesh {
+                                    Some(ColliderShape::TriMesh {
+                                        vertices: scale_pts(&tm.0, cs),
+                                        indices: tm.1.clone(),
+                                    })
+                                } else {
+                                    child.dynamic_hull.as_ref().map(|hull| ColliderShape::ConvexHull {
+                                        points: scale_pts(hull, cs),
+                                    })
+                                }
+                            } else if let Some(hull) = &child.dynamic_hull {
+                                Some(ColliderShape::ConvexHull {
+                                    points: scale_pts(hull, cs),
+                                })
+                            } else {
+                                child.static_trimesh.as_ref().map(|tm| ColliderShape::ConvexHull {
+                                    points: scale_pts(&tm.0, cs),
+                                })
+                            };
+                            if let Some(sh) = shape {
+                                parts.push((cpos, crot, sh));
+                            }
+                        }
+                        if !parts.is_empty() {
+                            ColliderDesc::compound(parts)
+                        } else {
+                            ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5))
+                        }
+                    }
+                }
+            } else if let Some((verts, indices)) = scaled_mesh() {
+                if is_static {
+                    ColliderDesc::trimesh(verts, indices)
+                } else {
+                    ColliderDesc::convex_hull(verts)
+                }
+            } else {
+                ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5))
+            }
+        }
         _ => match snap.physics.shape_kind {
             1 => ColliderDesc::sphere(sphere_r),
             2 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, (sy * 0.05).max(0.05), sz * 0.5)),
             4 => ColliderDesc::cuboid(Vec3::new(sx.max(1.0) * 0.5, 0.04, sz.max(1.0) * 0.5)),
-            5 => {
-                if let Some((verts, indices)) = scaled_mesh() {
-                    ColliderDesc::trimesh(verts, indices)
-                } else {
-                    ColliderDesc::cylinder(cyl_hh, cyl_r)
-                }
-            }
-            6 => {
-                if let Some((verts, _)) = scaled_mesh() {
-                    ColliderDesc::convex_hull(verts)
-                } else {
-                    ColliderDesc::capsule_y(capsule_hh, capsule_r)
-                }
-            }
+            5 => ColliderDesc::cylinder(cyl_hh, cyl_r),
+            6 => ColliderDesc::capsule_y(capsule_hh, capsule_r),
             _ => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
         },
     };
 
     let volume = (sx * sy * sz).max(0.01);
     collider.density = (snap.physics.mass.max(0.05) / volume).clamp(0.05, 500.0);
+    if snap.physics.collider_shape == 8 && snap.physics.effective_body_type() != 1 {
+        collider.mass_override = Some(snap.physics.mass.max(0.01));
+    }
     collider.restitution = snap.physics.restitution.clamp(0.0, 1.0);
     collider.friction = snap.physics.friction.clamp(0.0, 10.0);
     collider.is_sensor = snap.physics.is_sensor;
@@ -1723,7 +1808,7 @@ on repeat(dt) {
         match super::build_collider_desc(&cap_snap).shape {
             bbe_physics::ColliderShape::CapsuleY { half_height, radius } => {
                 assert!((radius - 1.0).abs() < 1e-4);
-                assert!((half_height - 3.0).abs() < 1e-4);
+                assert!((half_height - 2.0).abs() < 1e-4);
             }
             other => panic!("expected CapsuleY collider, got {other:?}"),
         }
@@ -1742,5 +1827,158 @@ on repeat(dt) {
             }
             other => panic!("expected Cylinder collider, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn model_collider_builds_static_trimesh_dynamic_hull_and_compound() {
+        let verts = vec![
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [0.0, -1.0, 1.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let tris = vec![[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+
+        let static_snap = TransformSnapshot {
+            id: 10,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [2.0, 2.0, 2.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                body_type: 1,
+                collider_shape: 8,
+                model_collider: Some(ModelColliderPayload::TriMesh(std::sync::Arc::new((
+                    verts.clone(),
+                    tris.clone(),
+                )))),
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        let static_col = super::build_collider_desc(&static_snap);
+        assert!(static_col.mass_override.is_none());
+        match static_col.shape {
+            ColliderShape::TriMesh { vertices, indices } => {
+                assert_eq!(vertices.len(), 4);
+                assert!((vertices[1][0] - 2.0).abs() < 1e-4);
+                assert_eq!(indices.len(), 4);
+            }
+            other => panic!("expected TriMesh for static model collider, got {other:?}"),
+        }
+
+        let dyn_snap = TransformSnapshot {
+            id: 11,
+            position: [0.0, 4.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                body_type: 0,
+                mass: 4.5,
+                collider_shape: 8,
+                model_collider: Some(ModelColliderPayload::ConvexHull(std::sync::Arc::new(
+                    verts.clone(),
+                ))),
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        let dyn_col = super::build_collider_desc(&dyn_snap);
+        assert_eq!(dyn_col.mass_override, Some(4.5));
+        assert!(matches!(dyn_col.shape, ColliderShape::ConvexHull { .. }));
+
+        let child = ChildColliderPayload {
+            local_pos: [1.0, 0.0, 0.0],
+            local_rot_deg: [0.0, 90.0, 0.0],
+            local_scale: [1.0, 1.0, 1.0],
+            static_trimesh: Some(std::sync::Arc::new((verts.clone(), tris.clone()))),
+            dynamic_hull: Some(std::sync::Arc::new(verts.clone())),
+        };
+        let comp_static = TransformSnapshot {
+            id: 12,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                body_type: 1,
+                collider_shape: 8,
+                model_collider: Some(ModelColliderPayload::Compound(vec![child.clone()])),
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        match super::build_collider_desc(&comp_static).shape {
+            ColliderShape::Compound { shapes } => {
+                assert_eq!(shapes.len(), 1);
+                assert!(matches!(shapes[0].2, ColliderShape::TriMesh { .. }));
+            }
+            other => panic!("expected Compound of TriMesh, got {other:?}"),
+        }
+
+        let comp_dyn = TransformSnapshot {
+            id: 13,
+            position: [0.0, 3.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                body_type: 0,
+                mass: 3.0,
+                collider_shape: 8,
+                model_collider: Some(ModelColliderPayload::Compound(vec![child])),
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        let comp_dyn_col = super::build_collider_desc(&comp_dyn);
+        assert_eq!(comp_dyn_col.mass_override, Some(3.0));
+        match comp_dyn_col.shape {
+            ColliderShape::Compound { shapes } => {
+                assert_eq!(shapes.len(), 1);
+                assert!(matches!(shapes[0].2, ColliderShape::ConvexHull { .. }));
+            }
+            other => panic!("expected Compound of ConvexHull, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shape_kind_cylinder_and_capsule_never_fallback_to_trimesh_or_hull() {
+        let dummy_mesh = Some((
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![[0, 1, 2]],
+        ));
+        let cyl_snap = TransformSnapshot {
+            id: 21,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 2.0, 1.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                shape_kind: 5,
+                collider_shape: 0,
+                trimesh_data: dummy_mesh.clone(),
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        assert!(matches!(
+            super::build_collider_desc(&cyl_snap).shape,
+            ColliderShape::Cylinder { .. }
+        ));
+
+        let cap_snap = TransformSnapshot {
+            id: 22,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 2.0, 1.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                shape_kind: 6,
+                collider_shape: 0,
+                trimesh_data: dummy_mesh,
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        assert!(matches!(
+            super::build_collider_desc(&cap_snap).shape,
+            ColliderShape::CapsuleY { .. }
+        ));
     }
 }

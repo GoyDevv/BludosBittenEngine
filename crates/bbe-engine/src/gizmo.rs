@@ -241,6 +241,11 @@ fn ring_basis_oriented(axis: GizmoAxis, basis_rot: Quat) -> (Vec3, Vec3) {
     (basis_rot * u, basis_rot * v)
 }
 
+pub fn compute_gizmo_scale(dist: f32, fov_deg: f32) -> f32 {
+    let half_tan = (fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
+    (dist * half_tan * 0.28).clamp(0.35, 25.0)
+}
+
 pub fn pick_gizmo_axis(
     ray: CameraRay,
     origin: [f32; 3],
@@ -278,7 +283,7 @@ pub fn pick_gizmo_axis_oriented(
 
     match mode {
         GizmoMode::Translate => {
-            let hit_radius = 0.15 * gizmo_scale;
+            let hit_radius = 0.22 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
             let mut best_dist = f32::INFINITY;
             let mut best_t = f32::INFINITY;
@@ -332,10 +337,10 @@ pub fn pick_gizmo_axis_oriented(
             let inv_rot = basis_rot.conjugate();
             let local_o = inv_rot * (ray_o - orig);
             let local_d = (inv_rot * ray_d).normalize_or_zero();
-            let center_half = Vec3::splat(0.14 * gizmo_scale);
+            let center_half = Vec3::splat(0.22 * gizmo_scale);
             let center_t = ray_aabb_intersect(local_o, local_d, Vec3::ZERO, center_half);
 
-            let hit_radius = 0.15 * gizmo_scale;
+            let hit_radius = 0.22 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
             let mut best_dist = f32::INFINITY;
             let mut best_t = f32::INFINITY;
@@ -363,7 +368,7 @@ pub fn pick_gizmo_axis_oriented(
         GizmoMode::Rotate => {
             const RING_SEGMENTS: u32 = 32;
             let ring_radius = 0.85 * gizmo_scale;
-            let hit_radius = 0.14 * gizmo_scale;
+            let hit_radius = 0.22 * gizmo_scale;
             let mut best_axis = GizmoAxis::None;
             let mut best_score = f32::INFINITY;
             let mut best_t = f32::INFINITY;
@@ -515,6 +520,39 @@ pub fn pick_mesh_triangles(
     if !bmin.x.is_finite() || !bmax.x.is_finite() {
         return None;
     }
+    pick_mesh_triangles_with_bounds(
+        ray,
+        world_pos,
+        world_rot_deg,
+        world_scale,
+        positions,
+        indices,
+        bmin.to_array(),
+        bmax.to_array(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pick_mesh_triangles_with_bounds(
+    ray: Ray3,
+    world_pos: [f32; 3],
+    world_rot_deg: [f32; 3],
+    world_scale: [f32; 3],
+    positions: &[[f32; 3]],
+    indices: &[u32],
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+) -> Option<f32> {
+    if positions.is_empty() || indices.len() < 3 {
+        return None;
+    }
+    let a = Vec3::from_array(bounds_min);
+    let b = Vec3::from_array(bounds_max);
+    if !a.is_finite() || !b.is_finite() {
+        return None;
+    }
+    let bmin = a.min(b);
+    let bmax = a.max(b);
     let (local_o, local_d) = ray_to_object_local(ray, world_pos, world_rot_deg, world_scale)?;
     ray_aabb_minmax_intersect(local_o, local_d, bmin, bmax)?;
 
@@ -533,11 +571,11 @@ pub fn pick_mesh_triangles(
         let e1 = v1 - v0;
         let e2 = v2 - v0;
         let h = local_d.cross(e2);
-        let a = e1.dot(h);
-        if a.abs() <= 1e-8 {
+        let det = e1.dot(h);
+        if det.abs() <= 1e-8 {
             continue;
         }
-        let f = 1.0 / a;
+        let f = 1.0 / det;
         let s = local_o - v0;
         let u = f * s.dot(h);
         if !(0.0..=1.0).contains(&u) {
@@ -771,7 +809,7 @@ pub fn drag_gizmo_oriented(
                     let p0 = prev_o + prev_d * t0;
                     let p1 = curr_o + curr_d * t1;
                     let dist = (orig - curr_o).length().max(0.5);
-                    let ring_r = (dist * 0.125).clamp(0.30, 2.0) * 0.85;
+                    let ring_r = compute_gizmo_scale(dist, 60.0) * 0.90;
                     let world_delta = (p1 - p0).dot(tangent);
                     delta_deg = (world_delta / ring_r.max(0.25)).to_degrees();
                 }
@@ -801,9 +839,10 @@ pub fn drag_gizmo_oriented(
 mod tests {
     use super::{
         CameraRay, GizmoAxis, GizmoMode, GizmoSpace, PickableNode, camera_ray_from_norm,
-        drag_gizmo, drag_gizmo_oriented, euler_yxz_deg_to_quat, pick_gizmo_axis,
-        pick_gizmo_axis_oriented, pick_mesh_triangles, pick_node_aabb_oriented, pick_node_obb,
-        pick_scene_node, quat_to_euler_yxz_deg, world_delta_to_local,
+        compute_gizmo_scale, drag_gizmo, drag_gizmo_oriented, euler_yxz_deg_to_quat,
+        pick_gizmo_axis, pick_gizmo_axis_oriented, pick_mesh_triangles,
+        pick_mesh_triangles_with_bounds, pick_node_aabb_oriented, pick_node_obb, pick_scene_node,
+        quat_to_euler_yxz_deg, world_delta_to_local,
     };
     use bbe_core::{Mat4, Vec3};
 
@@ -1207,5 +1246,39 @@ mod tests {
         );
         assert!(local_pos[0].abs() < 1e-3);
         assert!((local_pos[2] - (-2.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn compute_gizmo_scale_clamps_and_wider_touch_radius_hits() {
+        let near_s = compute_gizmo_scale(0.1, 60.0);
+        let mid_s = compute_gizmo_scale(10.0, 60.0);
+        let far_s = compute_gizmo_scale(1000.0, 60.0);
+        assert!((near_s - 0.35).abs() < 1e-5);
+        assert!(mid_s > 1.0 && mid_s < 2.5);
+        assert!((far_s - 25.0).abs() < 1e-5);
+
+        let hit_wide = pick_gizmo_axis(
+            ray_toward(Vec3::new(0.6, 0.19, 5.0), Vec3::new(0.6, 0.19, 0.0)),
+            [0.0, 0.0, 0.0],
+            1.0,
+            GizmoMode::Translate,
+        );
+        assert_eq!(hit_wide, GizmoAxis::X);
+
+        let positions = vec![[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
+        let indices = vec![0, 1, 2];
+        let ray = ray_toward(Vec3::new(0.0, 0.5, 4.0), Vec3::new(0.0, 0.5, 0.0));
+        let t = pick_mesh_triangles_with_bounds(
+            ray,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            &positions,
+            &indices,
+            [-1.0, 0.0, -0.01],
+            [1.0, 2.0, 0.01],
+        );
+        assert!(t.is_some());
+        assert!((t.unwrap() - 4.0).abs() < 1e-3);
     }
 }

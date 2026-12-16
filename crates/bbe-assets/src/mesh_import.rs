@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::f32::consts::FRAC_PI_2;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::io::Read;
 use std::path::Path;
 
@@ -23,43 +23,116 @@ pub struct ExtractedTexture {
     pub name: String,
     pub bytes: Vec<u8>,
     pub extension: String,
+    pub content_hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportedLightKind {
+    Point,
+    Spot,
+    Directional,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedLight {
+    pub name: String,
+    pub kind: ImportedLightKind,
+    pub color: [f32; 3],
+    pub intensity: f32,
+    pub range: f32,
+    pub inner_cone_deg: f32,
+    pub outer_cone_deg: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedMaterial {
+    pub name: String,
     pub base_color: [f32; 4],
+    pub opacity: f32,
+    pub alpha_mode: u8,
+    pub alpha_cutoff: f32,
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: [f32; 3],
+    pub emissive_strength: f32,
     pub double_sided: bool,
     pub albedo_tex_index: Option<usize>,
     pub normal_tex_index: Option<usize>,
     pub orm_tex_index: Option<usize>,
+    pub occlusion_tex_index: Option<usize>,
     pub emissive_tex_index: Option<usize>,
     pub albedo_rel_path: Option<String>,
     pub normal_rel_path: Option<String>,
     pub orm_rel_path: Option<String>,
+    pub occlusion_rel_path: Option<String>,
     pub emissive_rel_path: Option<String>,
+    pub occlusion_strength: f32,
+    pub has_packed_ao: bool,
+    pub custom_properties: BTreeMap<String, String>,
 }
 
 impl Default for ImportedMaterial {
     fn default() -> Self {
         Self {
+            name: String::new(),
             base_color: [1.0, 1.0, 1.0, 1.0],
+            opacity: 1.0,
+            alpha_mode: 0,
+            alpha_cutoff: 0.5,
             metallic: 0.0,
             roughness: 1.0,
             emissive: [0.0, 0.0, 0.0],
+            emissive_strength: 1.0,
             double_sided: false,
             albedo_tex_index: None,
             normal_tex_index: None,
             orm_tex_index: None,
+            occlusion_tex_index: None,
             emissive_tex_index: None,
             albedo_rel_path: None,
             normal_rel_path: None,
             orm_rel_path: None,
+            occlusion_rel_path: None,
             emissive_rel_path: None,
+            occlusion_strength: 1.0,
+            has_packed_ao: false,
+            custom_properties: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedSubMesh {
+    pub name: String,
+    pub mesh: ImportedMesh,
+    pub material_index: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedSceneNode {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub translation: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+    pub submesh_indices: Vec<usize>,
+    pub light_index: Option<usize>,
+    pub custom_properties: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedScene {
+    pub root_name: String,
+    pub nodes: Vec<ImportedSceneNode>,
+    pub submeshes: Vec<ImportedSubMesh>,
+    pub materials: Vec<ImportedMaterial>,
+    pub textures: Vec<ExtractedTexture>,
+    pub lights: Vec<ImportedLight>,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub root_scale: f32,
+    pub root_offset: [f32; 3],
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -183,7 +256,7 @@ pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<Impo
             "vt" => {
                 let u = parse_f32_token(parts.next(), line_idx + 1, "vt.u")?;
                 let v = parse_f32_token(parts.next(), line_idx + 1, "vt.v")?;
-                raw_uvs.push([u, v]);
+                raw_uvs.push([u, 1.0 - v]);
             }
             "f" => {
                 face_verts.clear();
@@ -328,49 +401,106 @@ fn resolve_obj_material(
 
     let mut embedded_textures = Vec::new();
     let mut path_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut hash_map: HashMap<u64, Vec<usize>> = HashMap::new();
+    resolve_material_external_textures(
+        &mtl_dir,
+        &mut mat,
+        &mut embedded_textures,
+        &mut path_to_idx,
+        &mut hash_map,
+    );
 
+    (Some(mat), embedded_textures)
+}
+
+fn resolve_material_external_textures(
+    mtl_dir: &Path,
+    mat: &mut ImportedMaterial,
+    embedded_textures: &mut Vec<ExtractedTexture>,
+    path_to_idx: &mut HashMap<String, usize>,
+    hash_map: &mut HashMap<u64, Vec<usize>>,
+) {
     if let Some(rel) = mat.albedo_rel_path.clone() {
         if let Some(idx) = load_external_texture_if_exists(
-            &mtl_dir,
+            mtl_dir,
             &rel,
-            &mut embedded_textures,
-            &mut path_to_idx,
+            embedded_textures,
+            path_to_idx,
+            hash_map,
         ) {
             mat.albedo_tex_index = Some(idx);
         }
     }
     if let Some(rel) = mat.normal_rel_path.clone() {
         if let Some(idx) = load_external_texture_if_exists(
-            &mtl_dir,
+            mtl_dir,
             &rel,
-            &mut embedded_textures,
-            &mut path_to_idx,
+            embedded_textures,
+            path_to_idx,
+            hash_map,
         ) {
             mat.normal_tex_index = Some(idx);
         }
     }
     if let Some(rel) = mat.orm_rel_path.clone() {
         if let Some(idx) = load_external_texture_if_exists(
-            &mtl_dir,
+            mtl_dir,
             &rel,
-            &mut embedded_textures,
-            &mut path_to_idx,
+            embedded_textures,
+            path_to_idx,
+            hash_map,
         ) {
             mat.orm_tex_index = Some(idx);
         }
     }
+    if let Some(rel) = mat.occlusion_rel_path.clone() {
+        if let Some(idx) = load_external_texture_if_exists(
+            mtl_dir,
+            &rel,
+            embedded_textures,
+            path_to_idx,
+            hash_map,
+        ) {
+            mat.occlusion_tex_index = Some(idx);
+        }
+    }
     if let Some(rel) = mat.emissive_rel_path.clone() {
         if let Some(idx) = load_external_texture_if_exists(
-            &mtl_dir,
+            mtl_dir,
             &rel,
-            &mut embedded_textures,
-            &mut path_to_idx,
+            embedded_textures,
+            path_to_idx,
+            hash_map,
         ) {
             mat.emissive_tex_index = Some(idx);
         }
     }
+}
 
-    (Some(mat), embedded_textures)
+fn push_dedup_texture(
+    textures: &mut Vec<ExtractedTexture>,
+    hash_map: &mut HashMap<u64, Vec<usize>>,
+    name: String,
+    bytes: Vec<u8>,
+    extension: String,
+) -> usize {
+    let content_hash = crate::fnv1a_64(&bytes);
+    if let Some(candidates) = hash_map.get(&content_hash) {
+        for &idx in candidates {
+            if textures[idx].bytes == bytes {
+                return idx;
+            }
+        }
+    }
+    let idx = textures.len();
+    textures.push(ExtractedTexture {
+        name,
+        bytes,
+        extension,
+        content_hash,
+    });
+    hash_map.entry(content_hash).or_default().push(idx);
+    idx
 }
 
 fn load_external_texture_if_exists(
@@ -378,6 +508,7 @@ fn load_external_texture_if_exists(
     rel_path: &str,
     embedded_textures: &mut Vec<ExtractedTexture>,
     path_to_idx: &mut HashMap<String, usize>,
+    hash_map: &mut HashMap<u64, Vec<usize>>,
 ) -> Option<usize> {
     let normalized = rel_path.replace('\\', "/");
     if let Some(&existing) = path_to_idx.get(&normalized) {
@@ -404,12 +535,7 @@ fn load_external_texture_if_exists(
         .filter(|s| !s.is_empty())
         .map(sanitize_texture_name)
         .unwrap_or_else(|| format!("tex_{}", embedded_textures.len()));
-    let idx = embedded_textures.len();
-    embedded_textures.push(ExtractedTexture {
-        name,
-        bytes,
-        extension: ext,
-    });
+    let idx = push_dedup_texture(embedded_textures, hash_map, name, bytes, ext);
     path_to_idx.insert(normalized, idx);
     Some(idx)
 }
@@ -441,7 +567,10 @@ fn parse_mtl_str(src: &str) -> (HashMap<String, ImportedMaterial>, Option<String
                         first_name = Some(rest.to_string());
                     }
                     current_name = Some(rest.to_string());
-                    current_mat = ImportedMaterial::default();
+                    current_mat = ImportedMaterial {
+                        name: rest.to_string(),
+                        ..ImportedMaterial::default()
+                    };
                     explicit_pr = false;
                 }
             }
@@ -458,12 +587,22 @@ fn parse_mtl_str(src: &str) -> (HashMap<String, ImportedMaterial>, Option<String
             }
             "d" => {
                 if let Some(a) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
-                    current_mat.base_color[3] = a.clamp(0.0, 1.0);
+                    let clamped = a.clamp(0.0, 1.0);
+                    current_mat.base_color[3] = clamped;
+                    current_mat.opacity = clamped;
+                    if clamped < 0.999 {
+                        current_mat.alpha_mode = 2;
+                    }
                 }
             }
             "Tr" => {
                 if let Some(t) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
-                    current_mat.base_color[3] = (1.0 - t).clamp(0.0, 1.0);
+                    let clamped = (1.0 - t).clamp(0.0, 1.0);
+                    current_mat.base_color[3] = clamped;
+                    current_mat.opacity = clamped;
+                    if clamped < 0.999 {
+                        current_mat.alpha_mode = 2;
+                    }
                 }
             }
             "Ke" => {
@@ -516,6 +655,11 @@ fn parse_mtl_str(src: &str) -> (HashMap<String, ImportedMaterial>, Option<String
                     }
                 }
             }
+            "map_ao" | "map_AO" => {
+                if let Some(p) = extract_mtl_map_path(rest) {
+                    current_mat.occlusion_rel_path = Some(p);
+                }
+            }
             _ => {}
         }
     }
@@ -560,7 +704,7 @@ fn extract_mtl_map_path(rest: &str) -> Option<String> {
     None
 }
 
-pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
+fn parse_glb_to_json_and_buffers(bytes: &[u8]) -> Result<(JsonValue, Vec<Vec<u8>>), String> {
     if bytes.len() < 12 {
         return Err("GLB buffer too short for header".to_string());
     }
@@ -640,10 +784,13 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
         }
     }
 
-    load_gltf_document(&root, &buffers, None)
+    Ok((root, buffers))
 }
 
-pub fn load_gltf_str(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
+fn parse_gltf_to_json_and_buffers(
+    src: &str,
+    base_dir: Option<&Path>,
+) -> Result<(JsonValue, Vec<Vec<u8>>), String> {
     let root = parse_json(src)?;
     let mut buffers: Vec<Vec<u8>> = Vec::new();
     if let Some(buf_defs) = root.get_array("buffers") {
@@ -666,7 +813,31 @@ pub fn load_gltf_str(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh,
             }
         }
     }
+    Ok((root, buffers))
+}
+
+pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
+    let (root, buffers) = parse_glb_to_json_and_buffers(bytes)?;
+    load_gltf_document(&root, &buffers, None)
+}
+
+pub fn load_glb_scene_bytes(bytes: &[u8], root_name: &str) -> Result<ImportedScene, String> {
+    let (root, buffers) = parse_glb_to_json_and_buffers(bytes)?;
+    load_gltf_scene_document(&root, &buffers, None, root_name, &mut |_, _| {})
+}
+
+pub fn load_gltf_str(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
+    let (root, buffers) = parse_gltf_to_json_and_buffers(src, base_dir)?;
     load_gltf_document(&root, &buffers, base_dir)
+}
+
+pub fn load_gltf_scene_str(
+    src: &str,
+    base_dir: Option<&Path>,
+    root_name: &str,
+) -> Result<ImportedScene, String> {
+    let (root, buffers) = parse_gltf_to_json_and_buffers(src, base_dir)?;
+    load_gltf_scene_document(&root, &buffers, base_dir, root_name, &mut |_, _| {})
 }
 
 pub fn load_gltf_file(path: &Path) -> Result<ImportedMesh, String> {
@@ -738,6 +909,500 @@ pub fn load_model_file(path: &Path) -> Result<ImportedMesh, String> {
 
     mesh.normalize_for_editor();
     Ok(mesh)
+}
+
+pub fn load_model_scene(path: &Path) -> Result<ImportedScene, String> {
+    load_model_scene_with_progress(path, |_, _| {})
+}
+
+pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
+    path: &Path,
+    mut on_progress: F,
+) -> Result<ImportedScene, String> {
+    on_progress(0.05, "Inspecting model file");
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| "model file path has no extension".to_string())?;
+    let root_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Model")
+        .to_string();
+
+    let scene = match ext.as_str() {
+        "glb" => {
+            on_progress(0.15, "Reading GLB file");
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read GLB file: {e}"))?;
+            on_progress(0.30, "Parsing GLB document");
+            let (root, buffers) = parse_glb_to_json_and_buffers(&bytes)?;
+            load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+        }
+        "gltf" => {
+            on_progress(0.15, "Reading glTF file");
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read glTF file: {e}"))?;
+            on_progress(0.30, "Parsing glTF document");
+            let (root, buffers) = parse_gltf_to_json_and_buffers(&src, path.parent())?;
+            load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+        }
+        "obj" => {
+            on_progress(0.15, "Reading OBJ file");
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read OBJ file: {e}"))?;
+            on_progress(0.35, "Parsing OBJ groups and materials");
+            load_obj_scene_str_with_base(&src, path.parent(), &root_name)?
+        }
+        "fbx" => {
+            on_progress(0.20, "Reading FBX file");
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read FBX file: {e}"))?;
+            on_progress(0.50, "Parsing FBX geometry");
+            wrap_single_mesh_as_scene(root_name, load_fbx_bytes(&bytes)?)
+        }
+        "stl" => {
+            on_progress(0.20, "Reading STL file");
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read STL file: {e}"))?;
+            on_progress(0.50, "Parsing STL geometry");
+            wrap_single_mesh_as_scene(root_name, load_stl_bytes(&bytes)?)
+        }
+        "ply" => {
+            on_progress(0.20, "Reading PLY file");
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read PLY file: {e}"))?;
+            on_progress(0.50, "Parsing PLY geometry");
+            wrap_single_mesh_as_scene(root_name, load_ply_bytes(&bytes)?)
+        }
+        "dae" => {
+            on_progress(0.20, "Reading DAE file");
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read DAE file: {e}"))?;
+            on_progress(0.50, "Parsing COLLADA geometry");
+            wrap_single_mesh_as_scene(root_name, load_dae_str(&src)?)
+        }
+        "off" => {
+            on_progress(0.20, "Reading OFF file");
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read OFF file: {e}"))?;
+            on_progress(0.50, "Parsing OFF geometry");
+            wrap_single_mesh_as_scene(root_name, load_off_str(&src)?)
+        }
+        "blend" => {
+            on_progress(0.20, "Reading BLEND file");
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read BLEND file: {e}"))?;
+            on_progress(0.50, "Parsing BLEND geometry");
+            wrap_single_mesh_as_scene(root_name, load_blend_bytes(&bytes)?)
+        }
+        other => {
+            return Err(format!("unsupported 3D model extension: .{other}"));
+        }
+    };
+
+    on_progress(1.0, "Model import complete");
+    Ok(scene)
+}
+
+fn compute_scene_root_normalization(
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    has_bounds: bool,
+) -> (f32, [f32; 3]) {
+    if !has_bounds {
+        return (1.0, [0.0, 0.0, 0.0]);
+    }
+    let extent_x = bounds_max[0] - bounds_min[0];
+    let extent_y = bounds_max[1] - bounds_min[1];
+    let extent_z = bounds_max[2] - bounds_min[2];
+    let max_extent = extent_x.max(extent_y).max(extent_z);
+    let root_scale = if max_extent > 10.0 {
+        2.0 / max_extent
+    } else {
+        1.0
+    };
+    let center_x = (bounds_min[0] + bounds_max[0]) * 0.5;
+    let center_z = (bounds_min[2] + bounds_max[2]) * 0.5;
+    let base_y = bounds_min[1];
+    let root_offset = [
+        -center_x * root_scale,
+        -base_y * root_scale,
+        -center_z * root_scale,
+    ];
+    (root_scale, root_offset)
+}
+
+fn wrap_single_mesh_as_scene(root_name: String, mut mesh: ImportedMesh) -> ImportedScene {
+    if mesh.uvs.len() != mesh.positions.len() {
+        mesh.uvs.resize(mesh.positions.len(), [0.0, 0.0]);
+    }
+    let has_bounds = !mesh.positions.is_empty();
+    let (bounds_min, bounds_max) = if has_bounds {
+        compute_bounds(&mesh.positions)
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+    mesh.bounds_min = bounds_min;
+    mesh.bounds_max = bounds_max;
+    let (root_scale, root_offset) =
+        compute_scene_root_normalization(bounds_min, bounds_max, has_bounds);
+
+    let textures = std::mem::take(&mut mesh.embedded_textures);
+    let materials: Vec<ImportedMaterial> = mesh.material.take().into_iter().collect();
+    let material_index = if materials.is_empty() { None } else { Some(0) };
+
+    let submeshes = vec![ImportedSubMesh {
+        name: root_name.clone(),
+        mesh,
+        material_index,
+    }];
+    let nodes = vec![ImportedSceneNode {
+        name: root_name.clone(),
+        parent: None,
+        translation: [0.0, 0.0, 0.0],
+        rotation_deg: [0.0, 0.0, 0.0],
+        scale: [1.0, 1.0, 1.0],
+        submesh_indices: vec![0],
+        light_index: None,
+        custom_properties: BTreeMap::new(),
+    }];
+
+    ImportedScene {
+        root_name,
+        nodes,
+        submeshes,
+        materials,
+        textures,
+        lights: Vec::new(),
+        bounds_min,
+        bounds_max,
+        root_scale,
+        root_offset,
+        warnings: Vec::new(),
+    }
+}
+
+struct ObjBucket {
+    group_name: String,
+    material_name: Option<String>,
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    explicit_normal: Vec<bool>,
+    indices: Vec<u32>,
+    dedup: HashMap<(usize, Option<usize>, Option<usize>), u32>,
+}
+
+pub fn load_obj_scene_str_with_base(
+    src: &str,
+    base_dir: Option<&Path>,
+    root_name: &str,
+) -> Result<ImportedScene, String> {
+    let est_verts = (src.len() / 64).max(32);
+    let mut raw_positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut raw_normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
+    let mut raw_uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
+
+    let mut mtl_libs: Vec<String> = Vec::new();
+    let mut current_object = root_name.to_string();
+    let mut current_group: Option<String> = None;
+    let mut current_mtl: Option<String> = None;
+
+    let mut buckets: Vec<ObjBucket> = Vec::new();
+    let mut bucket_map: HashMap<(String, Option<String>), usize> = HashMap::new();
+    let mut face_verts: Vec<u32> = Vec::with_capacity(8);
+
+    for (line_idx, raw_line) in src.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else {
+            continue;
+        };
+        let rest = line[tag.len()..].trim();
+        match tag {
+            "mtllib" => {
+                if !rest.is_empty() {
+                    mtl_libs.push(rest.to_string());
+                }
+            }
+            "o" => {
+                current_object = if rest.is_empty() {
+                    root_name.to_string()
+                } else {
+                    rest.to_string()
+                };
+                current_group = None;
+            }
+            "g" => {
+                current_group = if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_string())
+                };
+            }
+            "usemtl" => {
+                current_mtl = if rest.is_empty() {
+                    None
+                } else {
+                    Some(rest.to_string())
+                };
+            }
+            "v" => {
+                let x = parse_f32_token(parts.next(), line_idx + 1, "v.x")?;
+                let y = parse_f32_token(parts.next(), line_idx + 1, "v.y")?;
+                let z = parse_f32_token(parts.next(), line_idx + 1, "v.z")?;
+                raw_positions.push([x, y, z]);
+            }
+            "vn" => {
+                let x = parse_f32_token(parts.next(), line_idx + 1, "vn.x")?;
+                let y = parse_f32_token(parts.next(), line_idx + 1, "vn.y")?;
+                let z = parse_f32_token(parts.next(), line_idx + 1, "vn.z")?;
+                raw_normals.push(normalize3([x, y, z]));
+            }
+            "vt" => {
+                let u = parse_f32_token(parts.next(), line_idx + 1, "vt.u")?;
+                let v = parse_f32_token(parts.next(), line_idx + 1, "vt.v")?;
+                raw_uvs.push([u, 1.0 - v]);
+            }
+            "f" => {
+                let group_name = current_group
+                    .clone()
+                    .unwrap_or_else(|| current_object.clone());
+                let bucket_key = (group_name.clone(), current_mtl.clone());
+                let bucket_idx = if let Some(&idx) = bucket_map.get(&bucket_key) {
+                    idx
+                } else {
+                    let idx = buckets.len();
+                    buckets.push(ObjBucket {
+                        group_name,
+                        material_name: current_mtl.clone(),
+                        positions: Vec::new(),
+                        normals: Vec::new(),
+                        uvs: Vec::new(),
+                        explicit_normal: Vec::new(),
+                        indices: Vec::new(),
+                        dedup: HashMap::new(),
+                    });
+                    bucket_map.insert(bucket_key, idx);
+                    idx
+                };
+                let bucket = &mut buckets[bucket_idx];
+                face_verts.clear();
+                for token in parts {
+                    let (v_opt, vt_opt, vn_opt) = parse_obj_face_vertex(token, line_idx + 1)?;
+                    let v_raw = v_opt.ok_or_else(|| {
+                        format!("line {}: face vertex missing position index", line_idx + 1)
+                    })?;
+                    let v_idx = resolve_obj_index(v_raw, raw_positions.len(), line_idx + 1, "v")?;
+                    let vt_idx = match vt_opt {
+                        Some(raw) => {
+                            Some(resolve_obj_index(raw, raw_uvs.len(), line_idx + 1, "vt")?)
+                        }
+                        None => None,
+                    };
+                    let vn_idx = match vn_opt {
+                        Some(raw) => Some(resolve_obj_index(
+                            raw,
+                            raw_normals.len(),
+                            line_idx + 1,
+                            "vn",
+                        )?),
+                        None => None,
+                    };
+                    let key = (v_idx, vt_idx, vn_idx);
+                    let out_idx = if let Some(&existing) = bucket.dedup.get(&key) {
+                        existing
+                    } else {
+                        let next_idx = u32::try_from(bucket.positions.len())
+                            .map_err(|_| "mesh exceeds u32 vertex limit".to_string())?;
+                        bucket.positions.push(raw_positions[v_idx]);
+                        bucket
+                            .uvs
+                            .push(vt_idx.map(|i| raw_uvs[i]).unwrap_or([0.0, 0.0]));
+                        if let Some(ni) = vn_idx {
+                            bucket.normals.push(raw_normals[ni]);
+                            bucket.explicit_normal.push(true);
+                        } else {
+                            bucket.normals.push([0.0, 0.0, 0.0]);
+                            bucket.explicit_normal.push(false);
+                        }
+                        bucket.dedup.insert(key, next_idx);
+                        next_idx
+                    };
+                    face_verts.push(out_idx);
+                }
+                if face_verts.len() < 3 {
+                    return Err(format!(
+                        "line {}: face requires at least 3 vertices",
+                        line_idx + 1
+                    ));
+                }
+                for k in 1..face_verts.len() - 1 {
+                    bucket.indices.push(face_verts[0]);
+                    bucket.indices.push(face_verts[k]);
+                    bucket.indices.push(face_verts[k + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    buckets.retain(|b| !b.positions.is_empty() && !b.indices.is_empty());
+    if buckets.is_empty() {
+        return Err("OBJ contains no geometry".to_string());
+    }
+
+    let mut parsed_mtls: HashMap<String, ImportedMaterial> = HashMap::new();
+    let mut mtl_dir = base_dir.map(Path::to_path_buf);
+    if let Some(dir) = base_dir {
+        for lib in &mtl_libs {
+            let normalized = lib.replace('\\', "/");
+            let candidate = dir.join(&normalized);
+            let mtl_path = if candidate.is_file() {
+                candidate
+            } else if let Some(file_name) = Path::new(&normalized).file_name() {
+                let fallback = dir.join(file_name);
+                if fallback.is_file() {
+                    fallback
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            };
+            if let Ok(mtl_src) = std::fs::read_to_string(&mtl_path) {
+                if let Some(parent) = mtl_path.parent() {
+                    mtl_dir = Some(parent.to_path_buf());
+                }
+                let (parsed, _) = parse_mtl_str(&mtl_src);
+                for (k, v) in parsed {
+                    parsed_mtls.entry(k).or_insert(v);
+                }
+            }
+        }
+    }
+
+    let mut materials: Vec<ImportedMaterial> = Vec::new();
+    let mut mat_name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut textures: Vec<ExtractedTexture> = Vec::new();
+    let mut path_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut hash_map: HashMap<u64, Vec<usize>> = HashMap::new();
+
+    let mut group_counts: HashMap<String, usize> = HashMap::new();
+    for b in &buckets {
+        *group_counts.entry(b.group_name.clone()).or_insert(0) += 1;
+    }
+
+    let mut submeshes: Vec<ImportedSubMesh> = Vec::with_capacity(buckets.len());
+    let mut nodes: Vec<ImportedSceneNode> = Vec::with_capacity(buckets.len());
+    let mut scene_min = [f32::INFINITY; 3];
+    let mut scene_max = [f32::NEG_INFINITY; 3];
+    let mut has_bounds = false;
+
+    for mut bucket in buckets {
+        if bucket.explicit_normal.iter().any(|&has| !has) {
+            let computed = compute_smooth_normals(&bucket.positions, &bucket.indices);
+            for (i, has) in bucket.explicit_normal.iter().enumerate() {
+                if !*has {
+                    bucket.normals[i] = computed[i];
+                }
+            }
+        }
+
+        let material_index = if let Some(ref mtl_name) = bucket.material_name {
+            if let Some(&idx) = mat_name_to_idx.get(mtl_name) {
+                Some(idx)
+            } else if let Some(mut mat) = parsed_mtls.remove(mtl_name) {
+                if mat.name.is_empty() {
+                    mat.name = mtl_name.clone();
+                }
+                if let Some(ref dir) = mtl_dir {
+                    resolve_material_external_textures(
+                        dir,
+                        &mut mat,
+                        &mut textures,
+                        &mut path_to_idx,
+                        &mut hash_map,
+                    );
+                }
+                let idx = materials.len();
+                materials.push(mat);
+                mat_name_to_idx.insert(mtl_name.clone(), idx);
+                Some(idx)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (bounds_min, bounds_max) = compute_bounds(&bucket.positions);
+        for axis in 0..3 {
+            scene_min[axis] = scene_min[axis].min(bounds_min[axis]);
+            scene_max[axis] = scene_max[axis].max(bounds_max[axis]);
+        }
+        has_bounds = true;
+
+        let multi_in_group = group_counts.get(&bucket.group_name).copied().unwrap_or(0) > 1;
+        let sub_name = match (&bucket.material_name, multi_in_group) {
+            (Some(mtl), true) => format!("{}_{}", bucket.group_name, mtl),
+            _ => bucket.group_name.clone(),
+        };
+
+        let sub_idx = submeshes.len();
+        submeshes.push(ImportedSubMesh {
+            name: sub_name.clone(),
+            mesh: ImportedMesh {
+                positions: bucket.positions,
+                normals: bucket.normals,
+                uvs: bucket.uvs,
+                indices: bucket.indices,
+                bounds_min,
+                bounds_max,
+                material: None,
+                embedded_textures: Vec::new(),
+            },
+            material_index,
+        });
+        nodes.push(ImportedSceneNode {
+            name: sub_name,
+            parent: None,
+            translation: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            submesh_indices: vec![sub_idx],
+            light_index: None,
+            custom_properties: BTreeMap::new(),
+        });
+    }
+
+    let (bounds_min, bounds_max) = if has_bounds {
+        (scene_min, scene_max)
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+    let (root_scale, root_offset) =
+        compute_scene_root_normalization(bounds_min, bounds_max, has_bounds);
+
+    Ok(ImportedScene {
+        root_name: root_name.to_string(),
+        nodes,
+        submeshes,
+        materials,
+        textures,
+        lights: Vec::new(),
+        bounds_min,
+        bounds_max,
+        root_scale,
+        root_offset,
+        warnings: Vec::new(),
+    })
 }
 
 struct MeshBuilder {
@@ -976,15 +1641,285 @@ fn estimate_gltf_counts(meshes: &[JsonValue], accessors: &[AccessorDef]) -> (usi
     (verts, indices)
 }
 
-fn extract_gltf_material_and_textures(
+fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
+    let n = if q.length_squared() > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let r12 = 2.0 * (n.y * n.z - n.w * n.x);
+    let rx = (-r12).clamp(-1.0, 1.0).asin();
+    let cos_x = rx.cos();
+    let (ry, rz) = if cos_x.abs() > 1e-5 {
+        let r02 = 2.0 * (n.x * n.z + n.w * n.y);
+        let r22 = 1.0 - 2.0 * (n.x * n.x + n.y * n.y);
+        let r10 = 2.0 * (n.x * n.y + n.w * n.z);
+        let r11 = 1.0 - 2.0 * (n.x * n.x + n.z * n.z);
+        (r02.atan2(r22), r10.atan2(r11))
+    } else {
+        let r20 = 2.0 * (n.x * n.z - n.w * n.y);
+        let r00 = 1.0 - 2.0 * (n.y * n.y + n.z * n.z);
+        ((-r20).atan2(r00), 0.0)
+    };
+    [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
+}
+
+fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let translation = [mat.w_axis.x, mat.w_axis.y, mat.w_axis.z];
+    let mut c0 = mat.x_axis.truncate();
+    let c1 = mat.y_axis.truncate();
+    let c2 = mat.z_axis.truncate();
+    let mut sx = c0.length();
+    let sy = c1.length();
+    let sz = c2.length();
+    let det = Mat3::from_cols(c0, c1, c2).determinant();
+    if det < 0.0 {
+        sx = -sx;
+        c0 = -c0;
+    }
+    let r0 = if sx.abs() > 1e-8 { c0 / sx.abs() } else { Vec3::X };
+    let r1 = if sy.abs() > 1e-8 { c1 / sy } else { Vec3::Y };
+    let r2 = if sz.abs() > 1e-8 { c2 / sz } else { Vec3::Z };
+    let rot_q = Quat::from_mat3(&Mat3::from_cols(r0, r1, r2));
+    let rotation_deg = quat_to_euler_yxz_deg(rot_q);
+    let scale = [
+        if sx.abs() > 1e-8 { sx } else { 1.0 },
+        if sy.abs() > 1e-8 { sy } else { 1.0 },
+        if sz.abs() > 1e-8 { sz } else { 1.0 },
+    ];
+    (translation, rotation_deg, scale)
+}
+
+fn gltf_node_trs_and_matrix(node: &JsonValue) -> ([f32; 3], [f32; 3], [f32; 3], Mat4) {
+    if let Some(mat_arr) = node.get_array("matrix") {
+        if mat_arr.len() == 16 {
+            let mut cols = [0.0f32; 16];
+            let mut ok = true;
+            for (i, val) in mat_arr.iter().enumerate() {
+                if let Some(f) = val.as_f32() {
+                    cols[i] = f;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let mat = Mat4::from_cols_array(&cols);
+                let (t, r, s) = decompose_mat4_trs_yxz_deg(mat);
+                return (t, r, s, mat);
+            }
+        }
+    }
+    let translation = node
+        .get_array("translation")
+        .and_then(parse_json_vec3)
+        .unwrap_or(Vec3::ZERO);
+    let rotation = node
+        .get_array("rotation")
+        .and_then(parse_json_quat)
+        .unwrap_or(Quat::IDENTITY);
+    let scale = node
+        .get_array("scale")
+        .and_then(parse_json_vec3)
+        .unwrap_or(Vec3::ONE);
+    let mat = Mat4::from_scale_rotation_translation(scale, rotation, translation);
+    (
+        translation.to_array(),
+        quat_to_euler_yxz_deg(rotation),
+        scale.to_array(),
+        mat,
+    )
+}
+
+fn json_value_to_string(val: &JsonValue) -> String {
+    match val {
+        JsonValue::Null => "null".to_string(),
+        JsonValue::Bool(b) => b.to_string(),
+        JsonValue::Number(n) => {
+            if n.is_finite() && n.fract() == 0.0 && n.abs() < 1e15 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Array(arr) => {
+            let parts: Vec<String> = arr.iter().map(json_value_to_string).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        JsonValue::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{k}: {}", json_value_to_string(&map[k])))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+fn flatten_json_extras_prefixed(
+    val: &JsonValue,
+    prefix: &str,
+    out: &mut BTreeMap<String, String>,
+    overwrite: bool,
+) {
+    match val {
+        JsonValue::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for k in keys {
+                let child_key = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match &map[k] {
+                    JsonValue::Object(_) => {
+                        flatten_json_extras_prefixed(&map[k], &child_key, out, overwrite);
+                    }
+                    other => {
+                        let value = json_value_to_string(other);
+                        if overwrite {
+                            out.insert(child_key, value);
+                        } else {
+                            out.entry(child_key).or_insert(value);
+                        }
+                    }
+                }
+            }
+        }
+        other => {
+            let key = if prefix.is_empty() {
+                "extras".to_string()
+            } else {
+                prefix.to_string()
+            };
+            let value = json_value_to_string(other);
+            if overwrite {
+                out.insert(key, value);
+            } else {
+                out.entry(key).or_insert(value);
+            }
+        }
+    }
+}
+
+fn normalize_gltf_light_intensity(kind: ImportedLightKind, raw: f32) -> f32 {
+    if !raw.is_finite() || raw <= 0.0 {
+        return 0.0;
+    }
+    match kind {
+        ImportedLightKind::Directional => raw.clamp(0.0, 50.0),
+        ImportedLightKind::Point | ImportedLightKind::Spot => {
+            if raw <= 50.0 {
+                raw
+            } else {
+                (50.0 + (raw - 50.0).sqrt()).min(100.0)
+            }
+        }
+    }
+}
+
+fn extract_gltf_lights(
+    root: &JsonValue,
+    warnings: &mut Vec<String>,
+) -> (Vec<ImportedLight>, Vec<Option<usize>>) {
+    let Some(lights_arr) = root
+        .get_object("extensions")
+        .and_then(|e| e.get_object("KHR_lights_punctual"))
+        .and_then(|lp| lp.get_array("lights"))
+    else {
+        return (Vec::new(), Vec::new());
+    };
+
+    let mut lights = Vec::with_capacity(lights_arr.len());
+    let mut index_map = vec![None; lights_arr.len()];
+
+    for (idx, light_json) in lights_arr.iter().enumerate() {
+        let kind = match light_json.get_str("type") {
+            Some("point") => ImportedLightKind::Point,
+            Some("spot") => ImportedLightKind::Spot,
+            Some("directional") => ImportedLightKind::Directional,
+            other => {
+                warnings.push(format!(
+                    "skipped unsupported KHR_lights_punctual type: {}",
+                    other.unwrap_or("<missing>")
+                ));
+                continue;
+            }
+        };
+        let name = light_json
+            .get_str("name")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Light_{idx}"));
+        let color = light_json
+            .get_array("color")
+            .and_then(|c| {
+                if c.len() >= 3 {
+                    Some([
+                        c[0].as_f32()?.max(0.0),
+                        c[1].as_f32()?.max(0.0),
+                        c[2].as_f32()?.max(0.0),
+                    ])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let raw_intensity = light_json.get_f32("intensity").unwrap_or(1.0);
+        let intensity = normalize_gltf_light_intensity(kind, raw_intensity);
+        let range = match kind {
+            ImportedLightKind::Directional => 0.0,
+            ImportedLightKind::Point | ImportedLightKind::Spot => light_json
+                .get_f32("range")
+                .filter(|r| r.is_finite() && *r > 0.0)
+                .unwrap_or(10.0),
+        };
+        let (inner_cone_deg, outer_cone_deg) = if kind == ImportedLightKind::Spot {
+            let spot_obj = light_json.get_object("spot");
+            let inner_rad = spot_obj
+                .and_then(|s| s.get_f32("innerConeAngle"))
+                .unwrap_or(0.0)
+                .max(0.0);
+            let outer_rad = spot_obj
+                .and_then(|s| s.get_f32("outerConeAngle"))
+                .unwrap_or(FRAC_PI_4)
+                .max(inner_rad);
+            let inner = inner_rad.to_degrees().clamp(0.0, 89.0);
+            let outer = outer_rad.to_degrees().clamp(inner.max(1.0), 89.9);
+            (inner, outer)
+        } else {
+            (0.0, 45.0)
+        };
+
+        let out_idx = lights.len();
+        lights.push(ImportedLight {
+            name,
+            kind,
+            color,
+            intensity,
+            range,
+            inner_cone_deg,
+            outer_cone_deg,
+        });
+        index_map[idx] = Some(out_idx);
+    }
+
+    (lights, index_map)
+}
+
+fn extract_gltf_all_materials_and_textures(
     root: &JsonValue,
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
     base_dir: Option<&Path>,
-    primary_material: Option<usize>,
-) -> (Option<ImportedMaterial>, Vec<ExtractedTexture>) {
+) -> (Vec<ImportedMaterial>, Vec<ExtractedTexture>) {
     let images_arr = root.get_array("images").unwrap_or(&[]);
     let mut embedded_textures: Vec<ExtractedTexture> = Vec::new();
+    let mut hash_map: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut image_to_embedded: Vec<Option<usize>> = vec![None; images_arr.len()];
     let mut image_to_rel_path: Vec<Option<String>> = vec![None; images_arr.len()];
 
@@ -1003,12 +1938,13 @@ fn extract_gltf_material_and_textures(
                             let data = buf[bv.byte_offset..end].to_vec();
                             let ext = detect_image_extension(&data, mime, None);
                             let name = explicit_name.unwrap_or_else(|| format!("tex_{img_idx}"));
-                            let emb_idx = embedded_textures.len();
-                            embedded_textures.push(ExtractedTexture {
+                            let emb_idx = push_dedup_texture(
+                                &mut embedded_textures,
+                                &mut hash_map,
                                 name,
-                                bytes: data,
-                                extension: ext,
-                            });
+                                data,
+                                ext,
+                            );
                             image_to_embedded[img_idx] = Some(emb_idx);
                         }
                     }
@@ -1020,12 +1956,13 @@ fn extract_gltf_material_and_textures(
                     let uri_mime = extract_data_uri_mime(uri);
                     let ext = detect_image_extension(&data, mime.or(uri_mime), None);
                     let name = explicit_name.unwrap_or_else(|| format!("tex_{img_idx}"));
-                    let emb_idx = embedded_textures.len();
-                    embedded_textures.push(ExtractedTexture {
+                    let emb_idx = push_dedup_texture(
+                        &mut embedded_textures,
+                        &mut hash_map,
                         name,
-                        bytes: data,
-                        extension: ext,
-                    });
+                        data,
+                        ext,
+                    );
                     image_to_embedded[img_idx] = Some(emb_idx);
                 }
             } else {
@@ -1047,12 +1984,13 @@ fn extract_gltf_material_and_textures(
                                             .map(sanitize_texture_name)
                                     })
                                     .unwrap_or_else(|| format!("tex_{img_idx}"));
-                                let emb_idx = embedded_textures.len();
-                                embedded_textures.push(ExtractedTexture {
+                                let emb_idx = push_dedup_texture(
+                                    &mut embedded_textures,
+                                    &mut hash_map,
                                     name,
-                                    bytes: data,
-                                    extension: ext,
-                                });
+                                    data,
+                                    ext,
+                                );
                                 image_to_embedded[img_idx] = Some(emb_idx);
                             }
                         }
@@ -1065,86 +2003,502 @@ fn extract_gltf_material_and_textures(
     let textures_arr = root.get_array("textures").unwrap_or(&[]);
     let materials_arr = root.get_array("materials").unwrap_or(&[]);
     if materials_arr.is_empty() {
-        return (None, embedded_textures);
+        return (Vec::new(), embedded_textures);
     }
 
-    let mat_idx = primary_material
-        .filter(|&i| i < materials_arr.len())
-        .unwrap_or(0);
-    let mat_json = &materials_arr[mat_idx];
+    let resolve_tex =
+        |tex_info: Option<&JsonValue>| -> (Option<usize>, Option<String>, Option<usize>) {
+            let Some(info) = tex_info else {
+                return (None, None, None);
+            };
+            let Some(tex_idx) = info.get_usize("index") else {
+                return (None, None, None);
+            };
+            let Some(tex_obj) = textures_arr.get(tex_idx) else {
+                return (None, None, None);
+            };
+            let img_idx = tex_obj.get_usize("source").or_else(|| {
+                tex_obj
+                    .get_object("extensions")
+                    .and_then(|ext| ext.get_object("EXT_texture_webp"))
+                    .and_then(|webp| webp.get_usize("source"))
+            });
+            let Some(img_i) = img_idx else {
+                return (None, None, None);
+            };
+            let emb = image_to_embedded.get(img_i).copied().flatten();
+            let rel = image_to_rel_path.get(img_i).cloned().flatten();
+            (emb, rel, Some(img_i))
+        };
 
-    let resolve_tex = |tex_info: Option<&JsonValue>| -> (Option<usize>, Option<String>) {
-        let Some(info) = tex_info else {
-            return (None, None);
+    let mut materials = Vec::with_capacity(materials_arr.len());
+    for (mat_idx, mat_json) in materials_arr.iter().enumerate() {
+        let mut mat = ImportedMaterial {
+            name: mat_json
+                .get_str("name")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Material_{mat_idx}")),
+            ..ImportedMaterial::default()
         };
-        let Some(tex_idx) = info.get_usize("index") else {
-            return (None, None);
-        };
-        let Some(tex_obj) = textures_arr.get(tex_idx) else {
-            return (None, None);
-        };
-        let img_idx = tex_obj.get_usize("source").or_else(|| {
-            tex_obj
-                .get_object("extensions")
-                .and_then(|ext| ext.get_object("EXT_texture_webp"))
-                .and_then(|webp| webp.get_usize("source"))
-        });
-        let Some(img_i) = img_idx else {
-            return (None, None);
-        };
-        let emb = image_to_embedded.get(img_i).copied().flatten();
-        let rel = image_to_rel_path.get(img_i).cloned().flatten();
-        (emb, rel)
-    };
 
-    let mut mat = ImportedMaterial::default();
-    if let Some(pbr) = mat_json.get_object("pbrMetallicRoughness") {
-        if let Some(bcf) = pbr.get_array("baseColorFactor") {
-            if bcf.len() >= 4 {
-                if let (Some(r), Some(g), Some(b), Some(a)) = (
-                    bcf[0].as_f32(),
-                    bcf[1].as_f32(),
-                    bcf[2].as_f32(),
-                    bcf[3].as_f32(),
-                ) {
-                    mat.base_color = [r, g, b, a];
+        let mut orm_img_idx: Option<usize> = None;
+        if let Some(pbr) = mat_json.get_object("pbrMetallicRoughness") {
+            if let Some(bcf) = pbr.get_array("baseColorFactor") {
+                if bcf.len() >= 4 {
+                    if let (Some(r), Some(g), Some(b), Some(a)) = (
+                        bcf[0].as_f32(),
+                        bcf[1].as_f32(),
+                        bcf[2].as_f32(),
+                        bcf[3].as_f32(),
+                    ) {
+                        mat.base_color = [r, g, b, a];
+                        mat.opacity = a.clamp(0.0, 1.0);
+                    }
+                }
+            }
+            let (albedo_idx, albedo_rel, _) = resolve_tex(pbr.get_object("baseColorTexture"));
+            mat.albedo_tex_index = albedo_idx;
+            mat.albedo_rel_path = albedo_rel;
+
+            let (orm_idx, orm_rel, orm_img) =
+                resolve_tex(pbr.get_object("metallicRoughnessTexture"));
+            mat.orm_tex_index = orm_idx;
+            mat.orm_rel_path = orm_rel;
+            orm_img_idx = orm_img;
+
+            let has_orm = mat.orm_tex_index.is_some() || mat.orm_rel_path.is_some();
+            mat.metallic = pbr
+                .get_f32("metallicFactor")
+                .unwrap_or(if has_orm { 1.0 } else { 0.0 })
+                .clamp(0.0, 1.0);
+            mat.roughness = pbr.get_f32("roughnessFactor").unwrap_or(1.0).clamp(0.0, 1.0);
+        }
+
+        let (normal_idx, normal_rel, _) = resolve_tex(mat_json.get_object("normalTexture"));
+        mat.normal_tex_index = normal_idx;
+        mat.normal_rel_path = normal_rel;
+
+        if let Some(occ_obj) = mat_json.get_object("occlusionTexture") {
+            let (occ_idx, occ_rel, occ_img) = resolve_tex(Some(occ_obj));
+            mat.occlusion_tex_index = occ_idx;
+            mat.occlusion_rel_path = occ_rel;
+            mat.occlusion_strength = occ_obj.get_f32("strength").unwrap_or(1.0).clamp(0.0, 1.0);
+            let shares_image = (occ_img.is_some() && occ_img == orm_img_idx)
+                || (occ_idx.is_some() && occ_idx == mat.orm_tex_index)
+                || (mat.occlusion_rel_path.is_some() && mat.occlusion_rel_path == mat.orm_rel_path);
+            mat.has_packed_ao = shares_image;
+        }
+
+        let (emissive_idx, emissive_rel, _) = resolve_tex(mat_json.get_object("emissiveTexture"));
+        mat.emissive_tex_index = emissive_idx;
+        mat.emissive_rel_path = emissive_rel;
+
+        if let Some(ef) = mat_json.get_array("emissiveFactor") {
+            if ef.len() >= 3 {
+                if let (Some(r), Some(g), Some(b)) =
+                    (ef[0].as_f32(), ef[1].as_f32(), ef[2].as_f32())
+                {
+                    mat.emissive = [r, g, b];
                 }
             }
         }
-        let (albedo_idx, albedo_rel) = resolve_tex(pbr.get_object("baseColorTexture"));
-        mat.albedo_tex_index = albedo_idx;
-        mat.albedo_rel_path = albedo_rel;
+        mat.emissive_strength = mat_json
+            .get_object("extensions")
+            .and_then(|e| e.get_object("KHR_materials_emissive_strength"))
+            .and_then(|es| es.get_f32("emissiveStrength"))
+            .unwrap_or(1.0)
+            .max(0.0);
 
-        let (orm_idx, orm_rel) = resolve_tex(pbr.get_object("metallicRoughnessTexture"));
-        mat.orm_tex_index = orm_idx;
-        mat.orm_rel_path = orm_rel;
+        mat.alpha_mode = match mat_json.get_str("alphaMode") {
+            Some("MASK") => 1,
+            Some("BLEND") => 2,
+            _ => 0,
+        };
+        mat.alpha_cutoff = mat_json.get_f32("alphaCutoff").unwrap_or(0.5).clamp(0.0, 1.0);
+        mat.double_sided = mat_json.get_bool("doubleSided").unwrap_or(false);
 
-        let has_orm = mat.orm_tex_index.is_some() || mat.orm_rel_path.is_some();
-        mat.metallic = pbr
-            .get_f32("metallicFactor")
-            .unwrap_or(if has_orm { 1.0 } else { 0.0 })
-            .clamp(0.0, 1.0);
-        mat.roughness = pbr.get_f32("roughnessFactor").unwrap_or(1.0).clamp(0.0, 1.0);
+        if let Some(extras) = mat_json.get("extras") {
+            flatten_json_extras_prefixed(extras, "", &mut mat.custom_properties, true);
+        }
+
+        materials.push(mat);
     }
 
-    let (normal_idx, normal_rel) = resolve_tex(mat_json.get_object("normalTexture"));
-    mat.normal_tex_index = normal_idx;
-    mat.normal_rel_path = normal_rel;
+    (materials, embedded_textures)
+}
 
-    let (emissive_idx, emissive_rel) = resolve_tex(mat_json.get_object("emissiveTexture"));
-    mat.emissive_tex_index = emissive_idx;
-    mat.emissive_rel_path = emissive_rel;
+fn extract_gltf_material_and_textures(
+    root: &JsonValue,
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+    base_dir: Option<&Path>,
+    primary_material: Option<usize>,
+) -> (Option<ImportedMaterial>, Vec<ExtractedTexture>) {
+    let (mut materials, embedded_textures) =
+        extract_gltf_all_materials_and_textures(root, buffer_views, buffers, base_dir);
+    if materials.is_empty() {
+        return (None, embedded_textures);
+    }
+    let mat_idx = primary_material
+        .filter(|&i| i < materials.len())
+        .unwrap_or(0);
+    let mat = materials.swap_remove(mat_idx);
+    (Some(mat), embedded_textures)
+}
 
-    if let Some(ef) = mat_json.get_array("emissiveFactor") {
-        if ef.len() >= 3 {
-            if let (Some(r), Some(g), Some(b)) = (ef[0].as_f32(), ef[1].as_f32(), ef[2].as_f32()) {
-                mat.emissive = [r, g, b];
+fn load_gltf_scene_document<F: FnMut(f32, &str)>(
+    root: &JsonValue,
+    buffers: &[Vec<u8>],
+    base_dir: Option<&Path>,
+    root_name: &str,
+    on_progress: &mut F,
+) -> Result<ImportedScene, String> {
+    let buffer_views = parse_buffer_views(root)?;
+    let accessors = parse_accessors(root)?;
+    let meshes = root.get_array("meshes").unwrap_or(&[]);
+    let mut warnings = Vec::new();
+
+    on_progress(0.45, "Extracting materials and textures");
+    let (materials, textures) =
+        extract_gltf_all_materials_and_textures(root, &buffer_views, buffers, base_dir);
+    let (lights, light_index_map) = extract_gltf_lights(root, &mut warnings);
+
+    let mut submeshes: Vec<ImportedSubMesh> = Vec::new();
+    let mut mesh_to_submeshes: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut nodes: Vec<ImportedSceneNode> = Vec::new();
+    let mut scene_min = [f32::INFINITY; 3];
+    let mut scene_max = [f32::NEG_INFINITY; 3];
+    let mut has_bounds = false;
+
+    on_progress(0.65, "Building scene hierarchy");
+    if let Some(nodes_arr) = root.get_array("nodes").filter(|n| !n.is_empty()) {
+        let root_indices = collect_gltf_root_nodes(root, nodes_arr);
+        for root_idx in root_indices {
+            traverse_gltf_scene_node(
+                root_idx,
+                None,
+                Mat4::IDENTITY,
+                nodes_arr,
+                meshes,
+                &accessors,
+                &buffer_views,
+                buffers,
+                materials.len(),
+                &light_index_map,
+                &mut submeshes,
+                &mut mesh_to_submeshes,
+                &mut nodes,
+                &mut scene_min,
+                &mut scene_max,
+                &mut has_bounds,
+                0,
+            )?;
+        }
+    } else if !meshes.is_empty() {
+        for (mesh_idx, mesh_val) in meshes.iter().enumerate() {
+            let sub_indices = emit_gltf_mesh_submeshes(
+                mesh_idx,
+                mesh_val,
+                None,
+                &accessors,
+                &buffer_views,
+                buffers,
+                materials.len(),
+                &mut submeshes,
+                &mut mesh_to_submeshes,
+            )?;
+            let mut custom_properties = BTreeMap::new();
+            if let Some(extras) = mesh_val.get("extras") {
+                flatten_json_extras_prefixed(extras, "", &mut custom_properties, true);
+            }
+            for &si in &sub_indices {
+                for &p in &submeshes[si].mesh.positions {
+                    for axis in 0..3 {
+                        scene_min[axis] = scene_min[axis].min(p[axis]);
+                        scene_max[axis] = scene_max[axis].max(p[axis]);
+                    }
+                    has_bounds = true;
+                }
+            }
+            let node_name = mesh_val
+                .get_str("name")
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Mesh_{mesh_idx}"));
+            nodes.push(ImportedSceneNode {
+                name: node_name,
+                parent: None,
+                translation: [0.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                submesh_indices: sub_indices,
+                light_index: None,
+                custom_properties,
+            });
+        }
+    }
+
+    if submeshes.is_empty() && lights.is_empty() {
+        return Err("glTF contains no triangle geometry or lights".to_string());
+    }
+
+    let (bounds_min, bounds_max) = if has_bounds {
+        (scene_min, scene_max)
+    } else {
+        ([0.0; 3], [0.0; 3])
+    };
+    let (root_scale, root_offset) =
+        compute_scene_root_normalization(bounds_min, bounds_max, has_bounds);
+
+    on_progress(0.90, "Finalizing imported scene");
+    Ok(ImportedScene {
+        root_name: root_name.to_string(),
+        nodes,
+        submeshes,
+        materials,
+        textures,
+        lights,
+        bounds_min,
+        bounds_max,
+        root_scale,
+        root_offset,
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traverse_gltf_scene_node(
+    gltf_node_idx: usize,
+    parent_scene_node: Option<usize>,
+    parent_world: Mat4,
+    nodes_arr: &[JsonValue],
+    meshes: &[JsonValue],
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+    material_count: usize,
+    light_index_map: &[Option<usize>],
+    submeshes: &mut Vec<ImportedSubMesh>,
+    mesh_to_submeshes: &mut HashMap<usize, Vec<usize>>,
+    out_nodes: &mut Vec<ImportedSceneNode>,
+    scene_min: &mut [f32; 3],
+    scene_max: &mut [f32; 3],
+    has_bounds: &mut bool,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 128 {
+        return Ok(());
+    }
+    let Some(node) = nodes_arr.get(gltf_node_idx) else {
+        return Ok(());
+    };
+
+    let (translation, rotation_deg, scale, local_mat) = gltf_node_trs_and_matrix(node);
+    let world = parent_world * local_mat;
+    let node_name = node
+        .get_str("name")
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Node_{gltf_node_idx}"));
+
+    let mut custom_properties = BTreeMap::new();
+    if let Some(extras) = node.get("extras") {
+        flatten_json_extras_prefixed(extras, "", &mut custom_properties, true);
+    }
+
+    let mut submesh_indices = Vec::new();
+    if let Some(mesh_idx) = node.get_usize("mesh") {
+        if let Some(mesh_val) = meshes.get(mesh_idx) {
+            if let Some(mesh_extras) = mesh_val.get("extras") {
+                flatten_json_extras_prefixed(mesh_extras, "", &mut custom_properties, false);
+            }
+            submesh_indices = emit_gltf_mesh_submeshes(
+                mesh_idx,
+                mesh_val,
+                Some(&node_name),
+                accessors,
+                buffer_views,
+                buffers,
+                material_count,
+                submeshes,
+                mesh_to_submeshes,
+            )?;
+            for &si in &submesh_indices {
+                for &p in &submeshes[si].mesh.positions {
+                    let wp = world.transform_point3(Vec3::from(p)).to_array();
+                    for axis in 0..3 {
+                        scene_min[axis] = scene_min[axis].min(wp[axis]);
+                        scene_max[axis] = scene_max[axis].max(wp[axis]);
+                    }
+                    *has_bounds = true;
+                }
             }
         }
     }
-    mat.double_sided = mat_json.get_bool("doubleSided").unwrap_or(false);
 
-    (Some(mat), embedded_textures)
+    let light_index = node
+        .get_object("extensions")
+        .and_then(|e| e.get_object("KHR_lights_punctual"))
+        .and_then(|lp| lp.get_usize("light"))
+        .and_then(|raw_idx| light_index_map.get(raw_idx).copied().flatten());
+
+    let my_scene_idx = out_nodes.len();
+    out_nodes.push(ImportedSceneNode {
+        name: node_name,
+        parent: parent_scene_node,
+        translation,
+        rotation_deg,
+        scale,
+        submesh_indices,
+        light_index,
+        custom_properties,
+    });
+
+    if let Some(children) = node.get_array("children") {
+        for child_val in children {
+            if let Some(child_idx) = child_val.as_usize() {
+                traverse_gltf_scene_node(
+                    child_idx,
+                    Some(my_scene_idx),
+                    world,
+                    nodes_arr,
+                    meshes,
+                    accessors,
+                    buffer_views,
+                    buffers,
+                    material_count,
+                    light_index_map,
+                    submeshes,
+                    mesh_to_submeshes,
+                    out_nodes,
+                    scene_min,
+                    scene_max,
+                    has_bounds,
+                    depth + 1,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_gltf_mesh_submeshes(
+    mesh_idx: usize,
+    mesh_val: &JsonValue,
+    fallback_name: Option<&str>,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+    material_count: usize,
+    submeshes: &mut Vec<ImportedSubMesh>,
+    mesh_to_submeshes: &mut HashMap<usize, Vec<usize>>,
+) -> Result<Vec<usize>, String> {
+    if let Some(existing) = mesh_to_submeshes.get(&mesh_idx) {
+        return Ok(existing.clone());
+    }
+    let Some(primitives) = mesh_val.get_array("primitives") else {
+        mesh_to_submeshes.insert(mesh_idx, Vec::new());
+        return Ok(Vec::new());
+    };
+    let base_name = mesh_val
+        .get_str("name")
+        .filter(|s| !s.is_empty())
+        .or(fallback_name)
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Mesh_{mesh_idx}"));
+
+    let mut indices_out = Vec::new();
+    for (prim_idx, prim) in primitives.iter().enumerate() {
+        let mode = prim.get_u32("mode").unwrap_or(4);
+        if !matches!(mode, 4 | 5 | 6) {
+            continue;
+        }
+        let attributes = prim
+            .get_object("attributes")
+            .ok_or_else(|| "glTF primitive missing attributes".to_string())?;
+        let pos_acc_idx = attributes
+            .get_usize("POSITION")
+            .ok_or_else(|| "glTF primitive missing POSITION attribute".to_string())?;
+
+        let prim_positions = read_vec3_accessor(pos_acc_idx, accessors, buffer_views, buffers)?;
+        if prim_positions.is_empty() {
+            continue;
+        }
+        let vert_count = prim_positions.len();
+
+        let prim_uvs = if let Some(uv_acc_idx) = attributes.get_usize("TEXCOORD_0") {
+            let mut loaded = read_vec2_accessor(uv_acc_idx, accessors, buffer_views, buffers)?;
+            if loaded.len() != vert_count {
+                loaded.resize(vert_count, [0.0, 0.0]);
+            }
+            loaded
+        } else {
+            vec![[0.0, 0.0]; vert_count]
+        };
+
+        let raw_indices = if let Some(idx_acc_idx) = prim.get_usize("indices") {
+            let loaded = read_index_accessor(idx_acc_idx, accessors, buffer_views, buffers)?;
+            for &idx in &loaded {
+                if (idx as usize) >= vert_count {
+                    return Err("glTF primitive index out of bounds".to_string());
+                }
+            }
+            loaded
+        } else {
+            (0..vert_count)
+                .map(|i| {
+                    u32::try_from(i)
+                        .map_err(|_| "glTF primitive exceeds u32 vertex limit".to_string())
+                })
+                .collect::<Result<Vec<u32>, String>>()?
+        };
+
+        let tri_indices = expand_gltf_primitive_indices(mode, &raw_indices);
+        if tri_indices.is_empty() {
+            continue;
+        }
+
+        let prim_normals = if let Some(norm_acc_idx) = attributes.get_usize("NORMAL") {
+            let loaded = read_vec3_accessor(norm_acc_idx, accessors, buffer_views, buffers)?;
+            if loaded.len() != vert_count {
+                return Err("glTF NORMAL count does not match POSITION count".to_string());
+            }
+            loaded.into_iter().map(normalize3).collect()
+        } else {
+            compute_smooth_normals(&prim_positions, &tri_indices)
+        };
+
+        let (bounds_min, bounds_max) = compute_bounds(&prim_positions);
+        let material_index = prim.get_usize("material").filter(|&m| m < material_count);
+        let sub_name = if primitives.len() > 1 {
+            format!("{base_name}_{prim_idx}")
+        } else {
+            base_name.clone()
+        };
+
+        let sub_idx = submeshes.len();
+        submeshes.push(ImportedSubMesh {
+            name: sub_name,
+            mesh: ImportedMesh {
+                positions: prim_positions,
+                normals: prim_normals,
+                uvs: prim_uvs,
+                indices: tri_indices,
+                bounds_min,
+                bounds_max,
+                material: None,
+                embedded_textures: Vec::new(),
+            },
+            material_index,
+        });
+        indices_out.push(sub_idx);
+    }
+
+    mesh_to_submeshes.insert(mesh_idx, indices_out.clone());
+    Ok(indices_out)
 }
 
 fn extract_data_uri_mime(uri: &str) -> Option<&str> {
@@ -5981,6 +7335,290 @@ f 1/1 2/2 3/3
         assert_eq!(mat.albedo_tex_index, Some(0));
         assert_eq!(mesh.embedded_textures.len(), 1);
         assert_eq!(mesh.embedded_textures[0].extension, "png");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glb_scene_multi_node_multi_material_lights_extras_and_packed_ao() {
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let tex0_off = bin.len();
+        let fake_png_a: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        bin.extend_from_slice(&fake_png_a);
+        let tex1_off = bin.len();
+        let fake_png_b: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0B];
+        bin.extend_from_slice(&fake_png_b);
+        let tex2_off = bin.len();
+        bin.extend_from_slice(&fake_png_a);
+
+        let rot_y_90 = Quat::from_rotation_y(FRAC_PI_2);
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "extensionsUsed":["KHR_lights_punctual","KHR_materials_emissive_strength"],
+                "extensions":{{
+                    "KHR_lights_punctual":{{
+                        "lights":[
+                            {{"name":"LampPoint","type":"point","color":[1.0,0.9,0.7],"intensity":12.0,"range":18.0}},
+                            {{"name":"StageSpot","type":"spot","color":[0.4,0.6,1.0],"intensity":25.0,"range":30.0,"spot":{{"innerConeAngle":0.2,"outerConeAngle":0.6}}}}
+                        ]
+                    }}
+                }},
+                "scene":0,
+                "scenes":[{{"nodes":[0]}}],
+                "nodes":[
+                    {{"name":"RootPivot","translation":[2.0,1.0,-3.0],"rotation":[{},{},{},{}],"scale":[1.0,2.0,1.0],"children":[1,2,3],"extras":{{"tag":"building","floors":3}}}},
+                    {{"name":"BodyMesh","translation":[0.0,0.5,0.0],"mesh":0,"extras":{{"role":"hull"}}}},
+                    {{"name":"LampNode","translation":[0.0,4.0,0.0],"extensions":{{"KHR_lights_punctual":{{"light":0}}}}}},
+                    {{"name":"SpotNode","translation":[3.0,5.0,0.0],"extensions":{{"KHR_lights_punctual":{{"light":1}}}}}}
+                ],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":{}}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "images":[
+                    {{"name":"orm_shared","mimeType":"image/png","bufferView":2}},
+                    {{"name":"leaf_alpha","mimeType":"image/png","bufferView":3}},
+                    {{"name":"orm_dup","mimeType":"image/png","bufferView":4}}
+                ],
+                "textures":[
+                    {{"source":0}},
+                    {{"source":1}},
+                    {{"source":2}}
+                ],
+                "materials":[
+                    {{
+                        "name":"PackedMetal",
+                        "pbrMetallicRoughness":{{"baseColorFactor":[0.8,0.7,0.6,0.9],"metallicFactor":0.9,"roughnessFactor":0.3,"metallicRoughnessTexture":{{"index":0}}}},
+                        "occlusionTexture":{{"index":2,"strength":0.75}},
+                        "emissiveFactor":[1.0,0.5,0.0],
+                        "extensions":{{"KHR_materials_emissive_strength":{{"emissiveStrength":4.5}}}},
+                        "extras":{{"surface":"metal"}}
+                    }},
+                    {{
+                        "name":"FoliageMask",
+                        "pbrMetallicRoughness":{{"baseColorFactor":[0.2,0.8,0.2,1.0],"baseColorTexture":{{"index":1}}}},
+                        "alphaMode":"MASK",
+                        "alphaCutoff":0.42,
+                        "doubleSided":true
+                    }}
+                ],
+                "meshes":[
+                    {{
+                        "name":"MultiPart",
+                        "extras":{{"mesh_hint":"static","role":"fallback_ignored"}},
+                        "primitives":[
+                            {{"attributes":{{"POSITION":0}},"indices":1,"material":0}},
+                            {{"attributes":{{"POSITION":0}},"indices":1,"material":1}}
+                        ]
+                    }}
+                ]
+            }}"#,
+            rot_y_90.x,
+            rot_y_90.y,
+            rot_y_90.z,
+            rot_y_90.w,
+            bin.len(),
+            pos_len,
+            pos_len,
+            tex0_off,
+            tex1_off,
+            tex2_off,
+        );
+
+        let glb = wrap_glb(json, bin);
+        let scene = load_glb_scene_bytes(&glb, "TestAsset").unwrap();
+
+        assert_eq!(scene.root_name, "TestAsset");
+        assert_eq!(scene.nodes.len(), 4);
+        assert_eq!(scene.submeshes.len(), 2);
+        assert_eq!(scene.materials.len(), 2);
+        assert_eq!(scene.textures.len(), 2);
+        assert_eq!(scene.lights.len(), 2);
+
+        let root_node = &scene.nodes[0];
+        assert_eq!(root_node.name, "RootPivot");
+        assert_eq!(root_node.parent, None);
+        assert_eq!(root_node.translation, [2.0, 1.0, -3.0]);
+        assert!((root_node.rotation_deg[1] - 90.0).abs() < 1e-3);
+        assert_eq!(root_node.scale, [1.0, 2.0, 1.0]);
+        assert_eq!(root_node.custom_properties.get("tag").map(String::as_str), Some("building"));
+        assert_eq!(root_node.custom_properties.get("floors").map(String::as_str), Some("3"));
+
+        let body_node = &scene.nodes[1];
+        assert_eq!(body_node.parent, Some(0));
+        assert_eq!(body_node.submesh_indices, vec![0, 1]);
+        assert_eq!(body_node.custom_properties.get("role").map(String::as_str), Some("hull"));
+        assert_eq!(body_node.custom_properties.get("mesh_hint").map(String::as_str), Some("static"));
+
+        assert_eq!(scene.submeshes[0].material_index, Some(0));
+        assert_eq!(scene.submeshes[1].material_index, Some(1));
+        assert_eq!(scene.submeshes[0].mesh.positions[0], [0.0, 0.0, 0.0]);
+        assert_eq!(scene.submeshes[0].mesh.positions[1], [1.0, 0.0, 0.0]);
+
+        let m0 = &scene.materials[0];
+        assert_eq!(m0.name, "PackedMetal");
+        assert!((m0.opacity - 0.9).abs() < 1e-5);
+        assert_eq!(m0.alpha_mode, 0);
+        assert_eq!(m0.orm_tex_index, Some(0));
+        assert_eq!(m0.occlusion_tex_index, Some(0));
+        assert!((m0.occlusion_strength - 0.75).abs() < 1e-5);
+        assert!(m0.has_packed_ao);
+        assert!((m0.emissive_strength - 4.5).abs() < 1e-5);
+        assert_eq!(m0.custom_properties.get("surface").map(String::as_str), Some("metal"));
+
+        let m1 = &scene.materials[1];
+        assert_eq!(m1.name, "FoliageMask");
+        assert_eq!(m1.alpha_mode, 1);
+        assert!((m1.alpha_cutoff - 0.42).abs() < 1e-5);
+        assert!(!m1.has_packed_ao);
+        assert!(m1.double_sided);
+
+        assert_eq!(scene.nodes[2].light_index, Some(0));
+        assert_eq!(scene.nodes[3].light_index, Some(1));
+        assert_eq!(scene.lights[0].kind, ImportedLightKind::Point);
+        assert!((scene.lights[0].intensity - 12.0).abs() < 1e-5);
+        assert!((scene.lights[0].range - 18.0).abs() < 1e-5);
+        assert_eq!(scene.lights[1].kind, ImportedLightKind::Spot);
+        assert!((scene.lights[1].inner_cone_deg - 0.2f32.to_degrees()).abs() < 1e-3);
+        assert!((scene.lights[1].outer_cone_deg - 0.6f32.to_degrees()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn obj_scene_multi_group_multi_material_and_uv_v_flip() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_obj_scene_multi_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fake_png: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        std::fs::write(dir.join("shared.png"), fake_png).unwrap();
+        std::fs::write(dir.join("shared_copy.png"), fake_png).unwrap();
+        std::fs::write(
+            dir.join("multi.mtl"),
+            "newmtl Wood
+Kd 0.6 0.3 0.1
+map_Kd shared.png
+
+newmtl Glass
+Kd 0.8 0.9 1.0
+d 0.4
+map_Kd shared_copy.png
+",
+        )
+        .unwrap();
+
+        let obj_path = dir.join("cabin.obj");
+        std::fs::write(
+            &obj_path,
+            "mtllib multi.mtl
+v 0 0 0
+v 2 0 0
+v 0 2 0
+v 2 2 0
+vt 0.25 0.2
+vt 0.75 0.2
+vt 0.25 0.9
+vt 0.75 0.9
+o Walls
+usemtl Wood
+f 1/1 2/2 3/3
+o Windows
+usemtl Glass
+f 2/2 4/4 3/3
+",
+        )
+        .unwrap();
+
+        let mut progress_steps = Vec::new();
+        let scene = load_model_scene_with_progress(&obj_path, |p, _| {
+            progress_steps.push(p);
+        })
+        .unwrap();
+
+        assert!(!progress_steps.is_empty());
+        assert!((progress_steps.last().copied().unwrap_or(0.0) - 1.0).abs() < 1e-5);
+        assert_eq!(scene.root_name, "cabin");
+        assert_eq!(scene.nodes.len(), 2);
+        assert_eq!(scene.submeshes.len(), 2);
+        assert_eq!(scene.materials.len(), 2);
+        assert_eq!(scene.textures.len(), 1);
+
+        assert_eq!(scene.nodes[0].name, "Walls");
+        assert_eq!(scene.nodes[1].name, "Windows");
+        assert_eq!(scene.submeshes[0].material_index, Some(0));
+        assert_eq!(scene.submeshes[1].material_index, Some(1));
+        assert_eq!(scene.materials[0].name, "Wood");
+        assert_eq!(scene.materials[1].name, "Glass");
+        assert!((scene.materials[1].opacity - 0.4).abs() < 1e-5);
+        assert_eq!(scene.materials[1].alpha_mode, 2);
+        assert_eq!(scene.materials[0].albedo_tex_index, Some(0));
+        assert_eq!(scene.materials[1].albedo_tex_index, Some(0));
+
+        assert!((scene.submeshes[0].mesh.uvs[0][0] - 0.25).abs() < 1e-5);
+        assert!((scene.submeshes[0].mesh.uvs[0][1] - 0.8).abs() < 1e-5);
+        assert!((scene.submeshes[0].mesh.uvs[2][1] - 0.1).abs() < 1e-5);
+
+        let legacy_mesh = load_obj_file(&obj_path).unwrap();
+        assert!((legacy_mesh.uvs[0][1] - 0.8).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_gltf_scene_wraps_single_node_and_computes_root_scale_offset() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_off_scene_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let off_path = dir.join("giant_tower.off");
+        std::fs::write(
+            &off_path,
+            "OFF
+3 1 0
+100.0 10.0 50.0
+120.0 10.0 50.0
+100.0 30.0 50.0
+3 0 1 2
+",
+        )
+        .unwrap();
+
+        let scene = load_model_scene(&off_path).unwrap();
+        assert_eq!(scene.root_name, "giant_tower");
+        assert_eq!(scene.nodes.len(), 1);
+        assert_eq!(scene.submeshes.len(), 1);
+        assert_eq!(scene.bounds_min, [100.0, 10.0, 50.0]);
+        assert_eq!(scene.bounds_max, [120.0, 30.0, 50.0]);
+        assert!((scene.root_scale - 0.1).abs() < 1e-5);
+        assert!((scene.root_offset[0] - (-11.0)).abs() < 1e-4);
+        assert!((scene.root_offset[1] - (-1.0)).abs() < 1e-4);
+        assert!((scene.root_offset[2] - (-5.0)).abs() < 1e-4);
+        assert_eq!(scene.submeshes[0].mesh.positions[0], [100.0, 10.0, 50.0]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

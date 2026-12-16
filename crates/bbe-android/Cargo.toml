@@ -14,6 +14,7 @@ bbe-bb = { workspace = true }
 bbe-core = { workspace = true }
 bbe-editor-ui = { path = "../bbe-editor-ui" }
 bbe-engine = { workspace = true }
+bbe-physics = { workspace = true }
 bbe-renderer = { workspace = true }
 egui = { workspace = true }
 jni = { workspace = true }

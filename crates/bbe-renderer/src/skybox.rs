@@ -200,6 +200,17 @@ fn evaluate_upper_sky(view_dir: Vec3, params: &AtmosphereParams) -> Vec3 {
 
 pub fn evaluate_sky_radiance(dir: Vec3, params: &AtmosphereParams) -> Vec3 {
     let view_dir = dir.normalize_or_zero();
+    if params.sky_mode == 2 {
+        let y = view_dir.y.clamp(-1.0, 1.0);
+        let zenith = Vec3::new(0.22, 0.25, 0.30);
+        let horizon = Vec3::new(0.42, 0.45, 0.50);
+        let floor_col = Vec3::new(0.14, 0.15, 0.18);
+        let upper = horizon.lerp(zenith, y.clamp(0.0, 1.0).powf(0.65));
+        let lower = (horizon * 0.72).lerp(floor_col, (-y).clamp(0.0, 1.0).powf(0.55));
+        let studio = lower.lerp(upper, smoothstep_f32(-0.08, 0.08, y));
+        let scale = (params.exposure * 3.2).max(0.35);
+        return (studio * scale).max(Vec3::ZERO);
+    }
     let sun_dir = params.sun_direction.normalize_or_zero();
     if view_dir.y >= 0.08 {
         return evaluate_upper_sky(view_dir, params);
@@ -777,5 +788,20 @@ mod tests {
             sunset_rb_ratio,
             noon_rb_ratio
         );
+    }
+
+    #[test]
+    fn studio_sky_mode_produces_neutral_studio_radiance_distinct_from_outdoor_sky() {
+        let mut studio = AtmosphereParams::default();
+        studio.sky_mode = 2;
+        let outdoor = AtmosphereParams::default();
+
+        let studio_up = evaluate_sky_radiance(Vec3::Y, &studio);
+        let studio_down = evaluate_sky_radiance(-Vec3::Y, &studio);
+        let outdoor_up = evaluate_sky_radiance(Vec3::Y, &outdoor);
+
+        assert!(studio_up.x.is_finite() && studio_up.y.is_finite() && studio_up.z.is_finite());
+        assert!(studio_up.x > studio_down.x);
+        assert!((studio_up - outdoor_up).length() > 0.05);
     }
 }

@@ -308,7 +308,7 @@ pub fn build_translate_gizmo_oriented(
     let mut verts = Vec::with_capacity(320);
     let mut indices = Vec::with_capacity(896);
 
-    push_oriented_cube(&mut verts, &mut indices, orig, rot, 0.032 * s, COLOR_CENTER);
+    push_oriented_cube(&mut verts, &mut indices, orig, rot, 0.060 * s, COLOR_CENTER);
     for axis_id in 1..=3 {
         let (axis, t0, t1) = axis_basis(axis_id, rot);
         let color = axis_color(axis_id, active_axis);
@@ -321,7 +321,7 @@ pub fn build_translate_gizmo_oriented(
             t1,
             0.0,
             0.78 * s,
-            0.013 * s,
+            0.026 * s,
             10,
             color,
         );
@@ -334,7 +334,7 @@ pub fn build_translate_gizmo_oriented(
             t1,
             0.78 * s,
             1.0 * s,
-            0.044 * s,
+            0.075 * s,
             12,
             color,
         );
@@ -343,8 +343,8 @@ pub fn build_translate_gizmo_oriented(
     let ax = rot * Vec3::X;
     let ay = rot * Vec3::Y;
     let az = rot * Vec3::Z;
-    let inner = 0.24 * s;
-    let outer = 0.46 * s;
+    let inner = 0.26 * s;
+    let outer = 0.52 * s;
     push_plane_quad(
         &mut verts,
         &mut indices,
@@ -409,8 +409,8 @@ pub fn build_rotate_gizmo_oriented(
             normal,
             t0,
             t1,
-            0.85 * s,
-            0.014 * s,
+            0.90 * s,
+            0.028 * s,
             36,
             8,
             color,
@@ -445,7 +445,7 @@ pub fn build_scale_gizmo_oriented(
     } else {
         COLOR_CENTER
     };
-    push_oriented_cube(&mut verts, &mut indices, orig, rot, 0.062 * s, center_color);
+    push_oriented_cube(&mut verts, &mut indices, orig, rot, 0.090 * s, center_color);
     for axis_id in 1..=3 {
         let (axis, t0, t1) = axis_basis(axis_id, rot);
         let color = axis_color(axis_id, active_axis);
@@ -458,7 +458,7 @@ pub fn build_scale_gizmo_oriented(
             t1,
             0.0,
             0.84 * s,
-            0.013 * s,
+            0.026 * s,
             10,
             color,
         );
@@ -467,7 +467,7 @@ pub fn build_scale_gizmo_oriented(
             &mut indices,
             orig + axis * (0.91 * s),
             rot,
-            0.042 * s,
+            0.068 * s,
             color,
         );
     }

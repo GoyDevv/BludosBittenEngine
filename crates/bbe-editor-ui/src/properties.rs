@@ -138,8 +138,13 @@ pub fn inspector_kv_row(
     key: &str,
     value_ui: impl FnOnce(&mut egui::Ui),
 ) {
-    let right_rect = alloc_inspector_row(ui, split_x, 22.0, key);
-    let inner = right_rect.shrink2(vec2(0.0, 1.0));
+    let compact = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(Id::new("bbe_compact_inspector")).unwrap_or(false));
+    let row_h = if compact { 18.0 } else { 22.0 };
+    let pad_y = if compact { 0.5 } else { 1.0 };
+    let right_rect = alloc_inspector_row(ui, split_x, row_h, key);
+    let inner = right_rect.shrink2(vec2(0.0, pad_y));
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(inner)
@@ -233,63 +238,27 @@ pub fn render_properties_card_with_all_assets(
     available_meshes: &[String],
     available_audio: &[String],
 ) {
+    let compact = studio.settings.compact_inspector;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(Id::new("bbe_compact_inspector"), compact));
+    let pad = if compact { 5i8 } else { 8i8 };
+    let pad_f = (pad as f32) * 2.0;
+
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ui.shrink_clip_rect(rect);
-        if studio.properties_minimized {
-            Frame::new()
-                .fill(Palette::BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(Margin::symmetric(4, 6))
-                .show(ui, |ui| {
-                    ui.set_min_size(vec2(
-                        (rect.width() - 8.0).max(20.0),
-                        (rect.height() - 12.0).max(20.0),
-                    ));
-                    ui.vertical_centered(|ui| {
-                        if ui
-                            .add_sized(
-                                vec2(24.0, 24.0),
-                                Button::new(
-                                    RichText::new(icons::PANEL_RIGHT_OPEN)
-                                        .size(13.0)
-                                        .color(Palette::TEXT_PRIMARY),
-                                )
-                                .fill(Palette::BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                .corner_radius(CornerRadius::same(5)),
-                            )
-                            .on_hover_text("Expand Properties")
-                            .clicked()
-                        {
-                            studio.properties_minimized = false;
-                            ui.ctx().request_repaint();
-                        }
-                    });
-                });
-            return;
-        }
-
         Frame::new()
             .fill(Palette::BG_PANEL)
             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
             .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::same(8))
+            .inner_margin(Margin::same(pad))
             .show(ui, |ui| {
+                if compact {
+                    ui.spacing_mut().item_spacing.y = 1.5;
+                }
                 ui.set_min_size(vec2(
-                    (rect.width() - 16.0).max(40.0),
-                    (rect.height() - 16.0).max(40.0),
+                    (rect.width() - pad_f).max(40.0),
+                    (rect.height() - pad_f).max(40.0),
                 ));
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Properties")
-                            .size(11.5)
-                            .strong()
-                            .color(Palette::TEXT_PRIMARY),
-                    );
-                });
-
-                ui.add_space(5.0);
                 Frame::new()
                     .fill(Palette::BG_INPUT)
                     .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -995,6 +964,11 @@ pub fn render_properties_card_with_all_assets(
                                 }
                             }
                             _ => {
+                                let has_mesh_children = studio
+                                    .scene
+                                    .nodes
+                                    .iter()
+                                    .any(|n| n.parent_id == Some(sel_id) && n.kind.is_3d_mesh());
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
                                     if kind.is_3d_mesh() {
                                         track.merge(section_bar(
@@ -1092,52 +1066,124 @@ pub fn render_properties_card_with_all_assets(
                                                     }
                                                     t.merge(estr_track);
                                                 }
+                                                if matches_filter(&filter, "Opacity")
+                                                    || matches_filter(&filter, "Alpha")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Opacity",
+                                                        &mut node.material.opacity,
+                                                        0.0..=1.0,
+                                                        0.01,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Alpha Mode")
+                                                    || matches_filter(&filter, "Alpha")
+                                                {
+                                                    kv_row(ui, split_x, "Alpha Mode", |ui| {
+                                                        let alpha_label = match node.material.alpha_mode {
+                                                            1 => "Mask",
+                                                            2 => "Blend",
+                                                            _ => "Opaque",
+                                                        };
+                                                        ComboBox::from_id_salt((
+                                                            "mat_alpha_mode",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(alpha_label)
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for (mode, lbl) in [
+                                                                (0u8, "Opaque"),
+                                                                (1u8, "Mask"),
+                                                                (2u8, "Blend"),
+                                                            ] {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node.material.alpha_mode,
+                                                                        mode,
+                                                                        lbl,
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if node.material.alpha_mode == 1
+                                                    && (matches_filter(&filter, "Alpha Cutoff")
+                                                        || matches_filter(&filter, "Alpha"))
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Alpha Cutoff",
+                                                        &mut node.material.alpha_cutoff,
+                                                        0.0..=1.0,
+                                                        0.01,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
                                                 if matches_filter(&filter, "Albedo Map")
                                                     || matches_filter(&filter, "Texture")
                                                 {
-                                                    t.merge(kv_texture_slot_row(
+                                                    t.merge(kv_asset_slot_row(
                                                         ui,
                                                         split_x,
                                                         "Albedo Map",
                                                         ("tex_albedo", sel_id),
                                                         &mut node.material.albedo_texture,
                                                         available_textures,
+                                                        "No textures",
+                                                        "Clear texture",
                                                     ));
                                                 }
                                                 if matches_filter(&filter, "Emission Map")
                                                     || matches_filter(&filter, "Texture")
                                                 {
-                                                    t.merge(kv_texture_slot_row(
+                                                    t.merge(kv_asset_slot_row(
                                                         ui,
                                                         split_x,
                                                         "Emission Map",
                                                         ("tex_emission", sel_id),
                                                         &mut node.material.emission_texture,
                                                         available_textures,
+                                                        "No textures",
+                                                        "Clear texture",
                                                     ));
                                                 }
                                                 if matches_filter(&filter, "Normal Map")
                                                     || matches_filter(&filter, "Texture")
                                                 {
-                                                    t.merge(kv_texture_slot_row(
+                                                    t.merge(kv_asset_slot_row(
                                                         ui,
                                                         split_x,
                                                         "Normal Map",
                                                         ("tex_normal", sel_id),
                                                         &mut node.material.normal_texture,
                                                         available_textures,
+                                                        "No textures",
+                                                        "Clear texture",
                                                     ));
                                                 }
                                                 if matches_filter(&filter, "ORM Map")
                                                     || matches_filter(&filter, "Texture")
                                                 {
-                                                    t.merge(kv_texture_slot_row(
+                                                    t.merge(kv_asset_slot_row(
                                                         ui,
                                                         split_x,
                                                         "ORM Map",
                                                         ("tex_orm", sel_id),
                                                         &mut node.material.orm_texture,
                                                         available_textures,
+                                                        "No textures",
+                                                        "Clear texture",
                                                     ));
                                                 }
                                                 t
@@ -1234,6 +1280,7 @@ pub fn render_properties_card_with_all_assets(
                                                                             NodeKind::Cylinder => ColliderShapeKind::Cylinder,
                                                                             NodeKind::Capsule => ColliderShapeKind::Capsule,
                                                                             NodeKind::Plane => ColliderShapeKind::Plane,
+                                                                            NodeKind::Mesh3D => ColliderShapeKind::Model,
                                                                             _ => node.collider.shape,
                                                                         };
                                                                     t.mark_discrete();
@@ -1247,66 +1294,16 @@ pub fn render_properties_card_with_all_assets(
                                                     || matches_filter(&filter, "Asset")
                                                     || matches_filter(&filter, "File")
                                                 {
-                                                    t.merge(kv_texture_slot_row(
+                                                    t.merge(kv_asset_slot_row(
                                                         ui,
                                                         split_x,
                                                         "Mesh Asset",
                                                         ("mesh_asset_slot", sel_id),
                                                         &mut node.mesh.mesh_path,
                                                         available_meshes,
+                                                        "No 3D models",
+                                                        "Clear mesh",
                                                     ));
-                                                }
-                                                if let Some(full_path) = node.mesh.mesh_path.clone() {
-                                                    if matches_filter(&filter, "Mesh")
-                                                        || matches_filter(&filter, "Model")
-                                                        || matches_filter(&filter, "Path")
-                                                        || matches_filter(&filter, "File")
-                                                    {
-                                                        let file_label = std::path::Path::new(&full_path)
-                                                            .file_name()
-                                                            .and_then(|s| s.to_str())
-                                                            .filter(|s| !s.is_empty())
-                                                            .unwrap_or(full_path.as_str())
-                                                            .to_string();
-                                                        let mut clear_mesh = false;
-                                                        kv_row(ui, split_x, "Mesh File", |ui| {
-                                                            ui.spacing_mut().item_spacing.x = 4.0;
-                                                            let clear_w = 20.0;
-                                                            let label_w = (ui.available_width() - clear_w - 4.0).max(32.0);
-                                                            ui.add_sized(
-                                                                vec2(label_w, 18.0),
-                                                                Label::new(
-                                                                    RichText::new(&file_label)
-                                                                        .size(10.0)
-                                                                        .color(Palette::TEXT_PRIMARY),
-                                                                )
-                                                                .truncate()
-                                                                .selectable(false),
-                                                            )
-                                                            .on_hover_text(&full_path);
-                                                            if ui
-                                                                .add(
-                                                                    Button::new(
-                                                                        RichText::new(icons::X)
-                                                                            .size(10.0)
-                                                                            .color(Palette::TEXT_MUTED),
-                                                                    )
-                                                                    .fill(Palette::BG_SURFACE)
-                                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                                                    .corner_radius(CornerRadius::same(4))
-                                                                    .min_size(vec2(18.0, 18.0)),
-                                                                )
-                                                                .on_hover_text("Clear imported mesh")
-                                                                .clicked()
-                                                            {
-                                                                clear_mesh = true;
-                                                            }
-                                                        });
-                                                        if clear_mesh {
-                                                            node.mesh.mesh_path = None;
-                                                            t.mark_discrete();
-                                                        }
-                                                    }
                                                 }
                                                 if matches_filter(&filter, "Cast Shadows") {
                                                     if kv_checkbox_row(
@@ -1341,7 +1338,9 @@ pub fn render_properties_card_with_all_assets(
                                                 t
                                             },
                                         ));
+                                    }
 
+                                    if kind.is_3d_mesh() || kind == NodeKind::Node3D {
                                         track.merge(section_bar(
                                             ui,
                                             "prop_sec_behavior",
@@ -1608,6 +1607,55 @@ pub fn render_properties_card_with_all_assets(
                                                                 2,
                                                                 "",
                                                             ));
+                                                        }
+                                                    }
+                                                    ColliderShapeKind::Model => {
+                                                        if matches_filter(&filter, "Mode")
+                                                            || matches_filter(&filter, "Model")
+                                                            || matches_filter(&filter, "Collision")
+                                                        {
+                                                            let mode_label = if kind == NodeKind::Node3D
+                                                                || has_mesh_children
+                                                            {
+                                                                "Compound Model (Multi-Part)"
+                                                            } else if node.physics.enabled
+                                                                && !node.physics.is_static
+                                                                && node.physics.body_type
+                                                                    != BodyType3D::Static
+                                                            {
+                                                                "Convex Hull (Dynamic)"
+                                                            } else {
+                                                                "Concave TriMesh (Static)"
+                                                            };
+                                                            kv_row(ui, split_x, "Mode", |ui| {
+                                                                Frame::new()
+                                                                    .fill(Palette::BG_SURFACE)
+                                                                    .stroke(Stroke::new(
+                                                                        1.0_f32,
+                                                                        Palette::BORDER_BRIGHT,
+                                                                    ))
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(4),
+                                                                    )
+                                                                    .inner_margin(
+                                                                        Margin::symmetric(6, 1),
+                                                                    )
+                                                                    .show(ui, |ui| {
+                                                                        ui.add(
+                                                                            Label::new(
+                                                                                RichText::new(
+                                                                                    mode_label,
+                                                                                )
+                                                                                .size(9.5)
+                                                                                .color(
+                                                                                    Palette::TEXT_PRIMARY,
+                                                                                ),
+                                                                            )
+                                                                            .truncate()
+                                                                            .selectable(false),
+                                                                        );
+                                                                    });
+                                                            });
                                                         }
                                                     }
                                                     ColliderShapeKind::None => {}
@@ -1934,26 +1982,26 @@ pub fn render_properties_card_with_all_assets(
                                                 if matches_filter(&filter, "Clip")
                                                     || matches_filter(&filter, "Audio")
                                                 {
-                                                    if !available_audio.is_empty() {
-                                                        let mut clip_opt = if node.audio.clip_name.is_empty() {
-                                                            None
-                                                        } else {
-                                                            Some(node.audio.clip_name.clone())
-                                                        };
-                                                        let slot_track = kv_texture_slot_row(
-                                                            ui,
-                                                            split_x,
-                                                            "Audio File",
-                                                            ("audio_clip_slot", sel_id),
-                                                            &mut clip_opt,
-                                                            available_audio,
-                                                        );
-                                                        if slot_track.changed {
-                                                            node.audio.clip_name =
-                                                                clip_opt.unwrap_or_default();
-                                                        }
-                                                        t.merge(slot_track);
+                                                    let mut clip_opt = if node.audio.clip_name.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(node.audio.clip_name.clone())
+                                                    };
+                                                    let slot_track = kv_asset_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Audio File",
+                                                        ("audio_clip_slot", sel_id),
+                                                        &mut clip_opt,
+                                                        available_audio,
+                                                        "No audio files",
+                                                        "Clear audio",
+                                                    );
+                                                    if slot_track.changed {
+                                                        node.audio.clip_name =
+                                                            clip_opt.unwrap_or_default();
                                                     }
+                                                    t.merge(slot_track);
                                                     kv_row(ui, split_x, "Clip", |ui| {
                                                         let resp = ui.add(
                                                             egui::TextEdit::singleline(
@@ -2179,7 +2227,7 @@ pub fn render_properties_card_with_all_assets(
                                                             &filter,
                                                             "Flipbook Texture",
                                                         ) {
-                                                            ft.merge(kv_texture_slot_row(
+                                                            ft.merge(kv_asset_slot_row(
                                                                 ui,
                                                                 split_x,
                                                                 "Texture",
@@ -2188,6 +2236,8 @@ pub fn render_properties_card_with_all_assets(
                                                                     .particles
                                                                     .flipbook_texture,
                                                                 available_textures,
+                                                                "No textures",
+                                                                "Clear texture",
                                                             ));
                                                         }
                                                         if matches_filter(
@@ -2338,6 +2388,120 @@ pub fn render_properties_card_with_all_assets(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_custom_properties_section(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    node: &mut crate::model::SceneNode,
+    filter: &str,
+) -> EditTrack {
+    let default_open = !node.custom_properties.is_empty();
+    let title = if node.custom_properties.is_empty() {
+        "Custom Properties".to_string()
+    } else {
+        format!("Custom Properties ({})", node.custom_properties.len())
+    };
+    section_bar(ui, "prop_sec_custom_props", &title, default_open, |ui| {
+        let mut t = EditTrack::default();
+        let keys: Vec<String> = node.custom_properties.keys().cloned().collect();
+        let mut delete_key: Option<String> = None;
+        for key in &keys {
+            if !matches_filter(filter, key) && !matches_filter(filter, "Custom Properties") {
+                continue;
+            }
+            if let Some(val) = node.custom_properties.get_mut(key) {
+                kv_row(ui, split_x, key, |ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let del_w = 18.0;
+                    let edit_w = (ui.available_width() - del_w - 3.0).max(36.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(val)
+                            .desired_width(edit_w)
+                            .font(FontId::proportional(10.0)),
+                    );
+                    t.text_edit(ui, resp);
+                    if ui
+                        .add_sized(
+                            vec2(16.0, 18.0),
+                            Button::new(
+                                RichText::new(icons::X)
+                                    .size(10.0)
+                                    .color(Palette::TEXT_MUTED),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Delete property")
+                        .clicked()
+                    {
+                        delete_key = Some(key.clone());
+                    }
+                });
+            }
+        }
+        if let Some(k) = delete_key {
+            node.custom_properties.remove(&k);
+            t.mark_discrete();
+        }
+
+        let draft_id = Id::new(("bbe_custom_prop_draft", node.id));
+        let (mut draft_k, mut draft_v) = ui
+            .ctx()
+            .data_mut(|d| d.get_temp_mut_or_default::<(String, String)>(draft_id).clone());
+
+        ui.add_space(3.0);
+        ui.horizontal(|ui| {
+            apply_input_visuals(ui);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let btn_w = 24.0;
+            let avail = (ui.available_width() - btn_w - 8.0).max(72.0);
+            let k_w = (avail * 0.44).max(34.0);
+            let v_w = (avail - k_w).max(34.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut draft_k)
+                    .hint_text("Key")
+                    .desired_width(k_w)
+                    .font(FontId::proportional(9.5)),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut draft_v)
+                    .hint_text("Value")
+                    .desired_width(v_w)
+                    .font(FontId::proportional(9.5)),
+            );
+            let can_add = !draft_k.trim().is_empty();
+            if ui
+                .add_enabled(
+                    can_add,
+                    Button::new(
+                        RichText::new(icons::PLUS)
+                            .size(10.5)
+                            .color(if can_add {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::TEXT_MUTED
+                            }),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .corner_radius(CornerRadius::same(4))
+                    .min_size(vec2(btn_w, 20.0)),
+                )
+                .on_hover_text("Add Property")
+                .clicked()
+            {
+                let trimmed = draft_k.trim().to_string();
+                if !trimmed.is_empty() {
+                    node.custom_properties.insert(trimmed, draft_v.clone());
+                    draft_k.clear();
+                    draft_v.clear();
+                    t.mark_discrete();
+                }
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(draft_id, (draft_k, draft_v)));
+        t
+    })
+}
+
 fn render_identity_section(
     ui: &mut egui::Ui,
     split_x: f32,
@@ -2349,7 +2513,8 @@ fn render_identity_section(
     open_script: &mut bool,
     open_save_prefab: &mut bool,
 ) -> EditTrack {
-    section_bar(ui, "prop_sec_identity", "Identity", false, |ui| {
+    let mut total = render_custom_properties_section(ui, split_x, node, filter);
+    total.merge(section_bar(ui, "prop_sec_identity", "Identity", false, |ui| {
         let mut t = EditTrack::default();
         if matches_filter(filter, "Name") {
             kv_row(ui, split_x, "Name", |ui| {
@@ -2436,7 +2601,8 @@ fn render_identity_section(
             });
         }
         t
-    })
+    }));
+    total
 }
 
 fn render_environment_properties(
@@ -2886,8 +3052,12 @@ fn section_bar(
         icons::CHEVRON_RIGHT
     };
 
+    let compact = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(Id::new("bbe_compact_inspector")).unwrap_or(false));
     let avail_w = ui.available_width().max(40.0);
-    let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(avail_w, 22.0), Sense::click());
+    let hdr_h = if compact { 19.0 } else { 22.0 };
+    let (hdr_rect, hdr_resp) = ui.allocate_exact_size(vec2(avail_w, hdr_h), Sense::click());
     let hdr_fill = if hdr_resp.hovered() {
         Palette::BG_HOVER
     } else {
@@ -2912,11 +3082,11 @@ fn section_bar(
 
     let mut track = EditTrack::default();
     if is_open {
-        ui.add_space(2.0);
+        ui.add_space(if compact { 1.0 } else { 2.0 });
         track.merge(body(ui));
-        ui.add_space(4.0);
+        ui.add_space(if compact { 2.0 } else { 4.0 });
     } else {
-        ui.add_space(3.0);
+        ui.add_space(if compact { 1.5 } else { 3.0 });
     }
     track
 }
@@ -3719,13 +3889,15 @@ fn render_multi_select_properties(
                             });
                             let label = if mixed { "Albedo Map —" } else { "Albedo Map" };
                             let mut slot = first_mat.albedo_texture.clone();
-                            let res = kv_texture_slot_row(
+                            let res = kv_asset_slot_row(
                                 ui,
                                 split_x,
                                 label,
                                 "multi_tex_albedo",
                                 &mut slot,
                                 available_textures,
+                                "No textures",
+                                "Clear texture",
                             );
                             if res.changed {
                                 for id in &mesh_ids {
@@ -3750,13 +3922,15 @@ fn render_multi_select_properties(
                                 "Emission Map"
                             };
                             let mut slot = first_mat.emission_texture.clone();
-                            let res = kv_texture_slot_row(
+                            let res = kv_asset_slot_row(
                                 ui,
                                 split_x,
                                 label,
                                 "multi_tex_emission",
                                 &mut slot,
                                 available_textures,
+                                "No textures",
+                                "Clear texture",
                             );
                             if res.changed {
                                 for id in &mesh_ids {
@@ -3777,13 +3951,15 @@ fn render_multi_select_properties(
                             });
                             let label = if mixed { "Normal Map —" } else { "Normal Map" };
                             let mut slot = first_mat.normal_texture.clone();
-                            let res = kv_texture_slot_row(
+                            let res = kv_asset_slot_row(
                                 ui,
                                 split_x,
                                 label,
                                 "multi_tex_normal",
                                 &mut slot,
                                 available_textures,
+                                "No textures",
+                                "Clear texture",
                             );
                             if res.changed {
                                 for id in &mesh_ids {
@@ -3803,13 +3979,15 @@ fn render_multi_select_properties(
                             });
                             let label = if mixed { "ORM Map —" } else { "ORM Map" };
                             let mut slot = first_mat.orm_texture.clone();
-                            let res = kv_texture_slot_row(
+                            let res = kv_asset_slot_row(
                                 ui,
                                 split_x,
                                 label,
                                 "multi_tex_orm",
                                 &mut slot,
                                 available_textures,
+                                "No textures",
+                                "Clear texture",
                             );
                             if res.changed {
                                 for id in &mesh_ids {
@@ -4154,13 +4332,16 @@ fn kv_inline_color_row(
     track
 }
 
-fn kv_texture_slot_row(
+#[allow(clippy::too_many_arguments)]
+fn kv_asset_slot_row(
     ui: &mut egui::Ui,
     split_x: f32,
     key: &str,
     id_salt: impl std::hash::Hash,
     slot: &mut Option<String>,
-    available_textures: &[String],
+    available_assets: &[String],
+    empty_label: &str,
+    clear_tooltip: &str,
 ) -> EditTrack {
     let mut track = EditTrack::default();
     kv_row(ui, split_x, key, |ui| {
@@ -4177,20 +4358,20 @@ fn kv_texture_slot_row(
                     *slot = None;
                     track.mark_discrete();
                 }
-                for tex in available_textures {
-                    let is_cur = slot.as_deref() == Some(tex.as_str());
+                for asset in available_assets {
+                    let is_cur = slot.as_deref() == Some(asset.as_str());
                     if ui
-                        .selectable_label(is_cur, short_texture_label(tex))
+                        .selectable_label(is_cur, short_texture_label(asset))
                         .clicked()
                         && !is_cur
                     {
-                        *slot = Some(tex.clone());
+                        *slot = Some(asset.clone());
                         track.mark_discrete();
                     }
                 }
-                if available_textures.is_empty() {
+                if available_assets.is_empty() {
                     ui.label(
-                        RichText::new("No textures")
+                        RichText::new(empty_label)
                             .size(9.5)
                             .color(Palette::TEXT_MUTED),
                     );
@@ -4207,7 +4388,7 @@ fn kv_texture_slot_row(
                     )
                     .frame(false),
                 )
-                .on_hover_text("Clear texture")
+                .on_hover_text(clear_tooltip)
                 .clicked()
         {
             *slot = None;

@@ -11,15 +11,16 @@ use crate::file_browser::{self, FileBrowserAction, FileBrowserState};
 use crate::icons;
 use crate::modal::show_draggable_modal;
 use crate::model::{
-    ColliderShapeKind, GizmoMode, NodeKind, PlaytestWindowMode, PrefabSubtree, ProjectSettings,
-    SceneDocument, StorageManager, UndoStack, WorkspaceMode,
+    ColliderShapeKind, GizmoMode, ImportProgressState, NodeKind, PlaytestWindowMode, PrefabSubtree,
+    ProjectSettings, SceneDocument, StorageManager, UndoStack, WorkspaceMode,
 };
 use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_windowed_playtest};
 use crate::properties::render_properties_card_with_all_assets;
 use crate::settings::{self, SettingsCategory, StudioSettings};
 use crate::theme::{DockMetrics, Palette, apply_input_visuals, apply_studio_theme};
 use crate::viewport::{
-    camera_focus_lock_enabled, render_2d_canvas, render_3d_viewport_overlay, set_camera_focus_lock,
+    bottom_action_pill_rect, camera_focus_lock_enabled, render_2d_canvas,
+    render_3d_viewport_overlay, set_camera_focus_lock,
 };
 use bbe_bb::{LineIndex, compile_source};
 use bbe_engine::PlaytestState;
@@ -291,6 +292,7 @@ pub struct BbeStudioUi {
     pub pending_file_actions: Vec<FileBrowserAction>,
     pub pending_import_request: bool,
     pub pending_import_kind: Option<ImportRequestKind>,
+    pub import_progress: Option<ImportProgressState>,
     pub camera_locked_to_selection: bool,
     pub node_clipboard: Option<(PrefabSubtree, bool, Option<u32>)>,
     pub explorer_search: String,
@@ -421,6 +423,7 @@ impl BbeStudioUi {
             pending_file_actions: Vec::new(),
             pending_import_request: false,
             pending_import_kind: None,
+            import_progress: None,
             camera_locked_to_selection: false,
             node_clipboard: None,
             explorer_search: String::new(),
@@ -568,199 +571,13 @@ impl BbeStudioUi {
             return true;
         }
         if self.new_scene_modal {
-            let mut close = false;
-            let mut create_scene = false;
-            let outcome = show_draggable_modal(
-                ctx,
-                "bbe_new_scene_modal",
-                "New Scene",
-                vec2(304.0, 174.0),
-                true,
-                |ui| {
-                    apply_input_visuals(ui);
-                    ui.label(
-                        RichText::new("Scene Name")
-                            .size(10.5)
-                            .color(Palette::TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.new_scene_name)
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed()
-                    {
-                        self.new_scene_error = None;
-                    }
-                    if self.dirty {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Current scene has unsaved changes and will be saved first.")
-                                .size(9.5)
-                                .color(Palette::TEXT_MUTED),
-                        );
-                    }
-                    if let Some(err) = &self.new_scene_error {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(err).size(10.0).color(Palette::DANGER));
-                    }
-                },
-                |ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Create")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Palette::BG_DEEP),
-                            )
-                            .fill(Palette::ACCENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(72.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        create_scene = true;
-                    }
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Cancel")
-                                    .size(11.0)
-                                    .color(Palette::TEXT_SECONDARY),
-                            )
-                            .fill(Palette::BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(64.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                },
-            );
-            if outcome.closed {
-                close = true;
-            }
-            if create_scene {
-                if let Some(proj) = self.active_project.clone() {
-                    let name = self.new_scene_name.trim().to_string();
-                    if name.is_empty() {
-                        self.new_scene_error = Some("Scene name cannot be empty.".to_string());
-                    } else if self
-                        .cached_scenes
-                        .iter()
-                        .any(|s| s.eq_ignore_ascii_case(&name))
-                    {
-                        self.new_scene_error =
-                            Some(format!("Scene '{name}' already exists."));
-                    } else {
-                        if self.dirty && !self.scene_load_failed {
-                            self.save_active_scene();
-                        }
-                        let doc = SceneDocument::from_template(&name, "empty_3d");
-                        if self.storage.save_scene(&proj, &name, &doc).is_ok() {
-                            self.scene = doc;
-                            self.active_scene_name = name;
-                            self.scene_load_failed = false;
-                            self.selected_node_id = self.scene.environment_id();
-                            self.collapsed_nodes.clear();
-                            self.explorer_search.clear();
-                            self.explorer_state = ExplorerInteractionState::default();
-                            self.node_clipboard = None;
-                            self.undo_stack.clear();
-                            self.undo_stack.mark_saved();
-                            self.dirty = false;
-                            self.sync_ui_overlay_default();
-                            self.active_script_tab = ScriptTab::Main;
-                            self.syntax_cache_src.clear();
-                            self.refresh_syntax_check();
-                            self.refresh_project_assets_cache();
-                            self.bump_scene_revision();
-                            self.new_scene_error = None;
-                            self.new_scene_modal = false;
-                        }
-                    }
-                }
-            } else if close {
-                self.new_scene_error = None;
-                self.new_scene_modal = false;
-            }
+            self.new_scene_error = None;
+            self.new_scene_modal = false;
+            return true;
         }
-
-        if let Some(old_scene) = self.rename_scene_modal.clone() {
-            let mut close = false;
-            let mut apply = false;
-            let outcome = show_draggable_modal(
-                ctx,
-                "bbe_rename_scene_modal",
-                "Rename Scene",
-                vec2(292.0, 146.0),
-                true,
-                |ui| {
-                    apply_input_visuals(ui);
-                    ui.label(
-                        RichText::new("New Scene Name")
-                            .size(10.5)
-                            .color(Palette::TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.rename_scene_buf)
-                            .desired_width(f32::INFINITY),
-                    );
-                },
-                |ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Rename")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Palette::BG_DEEP),
-                            )
-                            .fill(Palette::ACCENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(72.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        apply = true;
-                    }
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Cancel")
-                                    .size(11.0)
-                                    .color(Palette::TEXT_SECONDARY),
-                            )
-                            .fill(Palette::BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(64.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                },
-            );
-            if outcome.closed {
-                close = true;
-            }
-            if apply {
-                let target = self.rename_scene_buf.clone();
-                if let Err(e) = self.rename_scene(&old_scene, &target) {
-                    self.log_error(e);
-                }
-                self.rename_scene_modal = None;
-            } else if close {
-                self.rename_scene_modal = None;
-            }
+        if self.rename_scene_modal.is_some() {
+            self.rename_scene_modal = None;
+            return true;
         }
 
         if self.hamburger_menu_open {
@@ -1224,7 +1041,12 @@ impl BbeStudioUi {
 
     pub fn add_node_and_select(&mut self, kind: NodeKind) -> u32 {
         self.push_undo();
-        let id = self.scene.add_node(kind, self.selected_node_id);
+        let id = self.scene.add_node_with_defaults(
+            kind,
+            self.selected_node_id,
+            self.project_settings.default_colliders_on_primitives,
+            self.project_settings.ccd_default,
+        );
         self.expand_ancestors(id);
         self.selected_node_id = Some(id);
         if kind.is_ui_or_root() {
@@ -1872,16 +1694,26 @@ impl BbeStudioUi {
             } else {
                 [1.0, 0.96, 0.90]
             };
-            params.cast_shadows = sun.light.cast_shadows;
+            if sun.kind == NodeKind::DirectionalLight {
+                let wt = self.scene.world_transform(sun.id);
+                let ray = spot_direction_from_euler_deg(wt.rotation_deg);
+                let to_sun = [-ray[0], -ray[1], -ray[2]];
+                let az_deg = to_sun[2].atan2(to_sun[0]).to_degrees().rem_euclid(360.0);
+                let elev = to_sun[1].clamp(-1.0, 1.0).asin();
+                let tod = ((elev / std::f32::consts::TAU + 0.25) * 24.0).rem_euclid(24.0);
+                params.sun_angle_deg = az_deg;
+                params.time_of_day_hours = tod;
+            }
+            params.cast_shadows = sun.light.cast_shadows && self.settings.shadow_enabled;
             params.shadow_bias = sun.light.shadow_bias.clamp(0.00005, 0.05);
             params.shadow_distance = sun.light.shadow_distance.clamp(4.0, 500.0);
         } else {
             params.sun_enabled = true;
             params.sun_intensity = 1.0;
             params.sun_color = [1.0, 0.96, 0.90];
-            params.cast_shadows = true;
-            params.shadow_bias = 0.0005;
-            params.shadow_distance = 80.0;
+            params.cast_shadows = self.settings.shadow_enabled;
+            params.shadow_bias = 0.002;
+            params.shadow_distance = 40.0;
         }
 
         let pp = &self.scene.post_process;
@@ -2054,9 +1886,9 @@ impl BbeStudioUi {
                     roughness: node.material.roughness,
                     emissive,
                     mesh_path: node.mesh.mesh_path.clone(),
-                    opacity: 1.0,
-                    alpha_mode: 0,
-                    alpha_cutoff: 0.5,
+                    opacity: node.material.opacity.clamp(0.0, 1.0),
+                    alpha_mode: node.material.alpha_mode.min(2) as u32,
+                    alpha_cutoff: node.material.alpha_cutoff.clamp(0.0, 1.0),
                     double_sided: node.mesh.double_sided,
                     cast_shadows: node.mesh.cast_shadow,
                     receive_shadows: node.mesh.receive_shadows,
@@ -2096,6 +1928,7 @@ impl BbeStudioUi {
                         ColliderShapeKind::Sphere => 1,
                         ColliderShapeKind::Capsule => 2,
                         ColliderShapeKind::Cylinder => 3,
+                        ColliderShapeKind::Model => 4,
                         _ => 0,
                     }
                 };
@@ -2147,6 +1980,7 @@ impl BbeStudioUi {
                     scale,
                     shape: shape_code,
                     color,
+                    custom_edges: None,
                 });
             }
         }
@@ -2327,6 +2161,7 @@ impl BbeStudioUi {
         }
         self.dock.bottom_expanded = self.bottom_expanded;
 
+        let mut last_vp_rect = Rect::NOTHING;
         CentralPanel::default()
             .frame(central_frame)
             .show(ctx, |ui| {
@@ -2352,6 +2187,7 @@ impl BbeStudioUi {
                 let (_, left_rail_rect, right_rail_rect, zones) =
                     self.compute_effective_dock_layout(area);
                 let vp_rect = zones.viewport;
+                last_vp_rect = vp_rect;
 
                 if !self.script_mode_active && self.workspace_mode == WorkspaceMode::Mode3D {
                     let p = ui.painter();
@@ -2460,6 +2296,7 @@ impl BbeStudioUi {
             center_vp_px
         };
 
+        self.render_import_progress_overlay(ctx, last_vp_rect);
         self.render_hamburger_menu(ctx);
         self.render_modals(ctx, &mut actions);
 
@@ -2654,8 +2491,15 @@ impl BbeStudioUi {
             return;
         };
 
+        let bottom_solo_output = zone == DockZone::Bottom
+            && self
+                .dock
+                .bottom
+                .as_ref()
+                .is_some_and(|g| g.tabs.len() == 1 && g.tabs[0] == DockPanelId::Output);
+
         let mut close_clicked: Option<DockPanelId> = None;
-        let content_rect = if is_left_min || is_right_min {
+        let content_rect = if is_left_min || is_right_min || bottom_solo_output {
             zone_rect
         } else {
             let tab_h = 26.0;
@@ -2795,50 +2639,14 @@ impl BbeStudioUi {
                             }
                         }
                         FileBrowserAction::SpawnModelInScene(model_path) => {
-                            self.push_undo();
-                            let id = self.scene.add_node(NodeKind::Mesh3D, self.selected_node_id);
-                            if let Some(node) = self.scene.node_by_id_mut(id) {
-                                let stem = std::path::Path::new(&model_path)
-                                    .file_stem()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or("Mesh3D");
-                                node.name = stem.to_string();
-                                node.mesh.mesh_path = Some(model_path.clone());
-                            }
-                            self.expand_ancestors(id);
-                            self.selected_node_id = Some(id);
-                            self.scene.select_node(Some(id));
-                            self.dirty = true;
-                            self.bump_scene_revision();
-                            self.log_info(format!("Spawned model '{model_path}'"));
                             self.pending_file_actions
                                 .push(FileBrowserAction::SpawnModelInScene(model_path));
                         }
                         FileBrowserAction::AssignMeshToSelected(model_path) => {
-                            if !target_ids.is_empty() {
-                                self.push_undo();
-                                let mut updated = 0usize;
-                                for &id in &target_ids {
-                                    if let Some(node) = self.scene.node_by_id_mut(id) {
-                                        if node.kind.is_3d_mesh() {
-                                            node.mesh.mesh_path = Some(model_path.clone());
-                                            updated += 1;
-                                        }
-                                    }
-                                }
-                                if updated > 0 {
-                                    self.dirty = true;
-                                    self.bump_scene_revision();
-                                    self.log_info(format!(
-                                        "Assigned mesh '{model_path}' to {updated} node(s)"
-                                    ));
-                                }
-                            }
                             self.pending_file_actions
                                 .push(FileBrowserAction::AssignMeshToSelected(model_path));
                         }
                         FileBrowserAction::InspectMetadata(asset_path) => {
-                            self.log_info(format!("Asset: {asset_path}"));
                             self.pending_file_actions
                                 .push(FileBrowserAction::InspectMetadata(asset_path));
                         }
@@ -2872,7 +2680,7 @@ impl BbeStudioUi {
                 );
             }
             DockPanelId::Output => {
-                render_bottom_dock_card(self, ui, content_rect);
+                render_bottom_dock_card(self, ui, content_rect, bottom_solo_output);
             }
         }
     }
@@ -3893,8 +3701,8 @@ impl BbeStudioUi {
                                 );
                                 let script_active = self.script_mode_active;
                                 let ui_active = !script_active
-                                    && (self.workspace_mode == WorkspaceMode::Mode2D
-                                        || self.top_ribbon_tab == 2);
+                                    && (self.ui_overlay_enabled
+                                        || self.workspace_mode == WorkspaceMode::Mode2D);
                                 let model_active =
                                     !script_active && !ui_active && self.top_ribbon_tab == 1;
                                 let home_active = !script_active && !model_active && !ui_active;
@@ -3926,10 +3734,43 @@ impl BbeStudioUi {
                                         .clicked()
                                     {
                                         match idx {
-                                            0 | 1 => {
+                                            0 => {
                                                 self.script_mode_active = false;
-                                                self.top_ribbon_tab = idx;
+                                                self.top_ribbon_tab = 0;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
+                                            }
+                                            1 => {
+                                                self.script_mode_active = false;
+                                                self.top_ribbon_tab = 1;
+                                                self.workspace_mode = WorkspaceMode::Mode3D;
+                                                if let Some(zone) =
+                                                    self.dock.find_panel_zone(DockPanelId::Files)
+                                                {
+                                                    if let Some(group) = self.dock.group_mut(zone) {
+                                                        group.active = DockPanelId::Files;
+                                                    }
+                                                    match zone {
+                                                        DockZone::LeftTop | DockZone::LeftBottom => {
+                                                            self.explorer_minimized = false;
+                                                        }
+                                                        DockZone::RightTop | DockZone::RightBottom => {
+                                                            self.properties_minimized = false;
+                                                        }
+                                                        DockZone::Bottom => {
+                                                            self.set_bottom_expanded(true);
+                                                        }
+                                                    }
+                                                } else {
+                                                    self.restore_panel(DockPanelId::Files);
+                                                    if self
+                                                        .dock
+                                                        .find_panel_zone(DockPanelId::Files)
+                                                        .is_none()
+                                                    {
+                                                        self.bottom_tab = BottomTab::Assets;
+                                                        self.set_bottom_expanded(true);
+                                                    }
+                                                }
                                             }
                                             2 => {
                                                 self.script_mode_active = false;
@@ -5138,79 +4979,159 @@ impl BbeStudioUi {
         }
     }
 
-    pub fn handle_back_button(&mut self, actions: &mut Vec<StudioAction>) -> bool {
-        if self.add_node_popup_open {
-            self.add_node_popup_open = false;
-            return true;
+    fn render_import_progress_overlay(&mut self, ctx: &egui::Context, vp_rect: Rect) {
+        if vp_rect.width() < 40.0 || vp_rect.height() < 40.0 {
+            return;
         }
-        if self.save_prefab_modal {
-            self.save_prefab_modal = false;
-            return true;
+        let now = ctx.input(|i| i.time);
+        let mut dismiss = false;
+        let Some(state) = self.import_progress.as_mut() else {
+            return;
+        };
+        if !state.active && !state.completed && state.error.is_none() {
+            return;
         }
-        if self.new_scene_modal {
-            self.new_scene_modal = false;
-            self.new_scene_error = None;
-            return true;
-        }
-        if self.rename_scene_modal.is_some() {
-            self.rename_scene_modal = None;
-            return true;
-        }
-        if self.snap_popover_open {
-            self.snap_popover_open = false;
-            return true;
-        }
-        if self.rename_project_modal.is_some() {
-            self.rename_project_modal = None;
-            return true;
-        }
-        if self.create_project_modal {
-            self.create_project_modal = false;
-            return true;
-        }
-        if self.hamburger_menu_open {
-            self.hamburger_menu_open = false;
-            return true;
-        }
-        if self.project_settings_open {
-            self.project_settings_open = false;
-            return true;
-        }
-        if self.settings_modal {
-            self.settings_modal = false;
-            return true;
-        }
-        if self.project_menu_open.is_some() {
-            self.project_menu_open = None;
-            return true;
-        }
-        if self.renaming_node_id.is_some() {
-            self.renaming_node_id = None;
-            return true;
-        }
-        if self.playtest_running {
-            self.stop_playtest(actions);
-            return true;
-        }
-        if self.script_mode_active {
-            self.script_mode_active = false;
-            return true;
-        }
-        if self.bottom_expanded {
-            self.set_bottom_expanded(false);
-            return true;
-        }
-        if self.active_project.is_some() {
-            if self.settings.confirm_before_quit || self.dirty {
-                self.confirm_quit_open = true;
-            } else {
-                self.active_project = None;
-                self.project_name.clear();
-                self.refresh_projects_cache();
+        if state.completed && state.error.is_none() {
+            let finished_at = *state.finished_at.get_or_insert(now);
+            if now - finished_at >= 7.0 {
+                self.import_progress = None;
+                return;
             }
-            return true;
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        } else if state.active {
+            ctx.request_repaint_after(std::time::Duration::from_millis(60));
         }
-        false
+
+        let filename = state.filename.clone();
+        let stage = state.stage.clone();
+        let detail = state.detail.clone();
+        let progress = state.progress.clamp(0.0, 1.0);
+        let completed = state.completed;
+        let error = state.error.clone();
+        let nodes_created = state.nodes_created;
+        let textures_applied = state.textures_applied;
+        let textures_total = state.textures_total;
+        let lights_converted = state.lights_converted;
+        let custom_props_imported = state.custom_props_imported;
+
+        let card_w = (vp_rect.width() - 24.0).clamp(200.0, 310.0);
+        let pill_rect = bottom_action_pill_rect(vp_rect);
+        let card_left = vp_rect.right() - 12.0 - card_w;
+        let anchor_y = if card_left < pill_rect.right() + 8.0 {
+            (pill_rect.top() - 8.0).max(vp_rect.top() + 56.0)
+        } else {
+            (vp_rect.bottom() - 12.0).max(vp_rect.top() + 56.0)
+        };
+        let anchor_pos = pos2((vp_rect.right() - 12.0).max(vp_rect.left() + card_w), anchor_y);
+
+        Area::new(Id::new("bbe_import_progress_toast"))
+            .order(Order::Foreground)
+            .pivot(Align2::RIGHT_BOTTOM)
+            .fixed_pos(anchor_pos)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Palette::BG_ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(11, 9))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w);
+                        ui.horizontal(|ui| {
+                            let title = if filename.is_empty() {
+                                "Importing Asset".to_string()
+                            } else {
+                                filename.clone()
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(title)
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Palette::TEXT_PRIMARY),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if completed || error.is_some() {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(icons::X)
+                                                    .size(11.0)
+                                                    .color(Palette::TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Dismiss")
+                                        .clicked()
+                                    {
+                                        dismiss = true;
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(3.0);
+                        if let Some(err_msg) = &error {
+                            ui.label(
+                                RichText::new(err_msg)
+                                    .size(9.5)
+                                    .color(Palette::DANGER),
+                            );
+                        } else if !stage.is_empty() {
+                            ui.label(
+                                RichText::new(&stage)
+                                    .size(9.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                        }
+                        if !detail.is_empty() && error.is_none() {
+                            ui.label(
+                                RichText::new(&detail)
+                                    .size(9.0)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        }
+
+                        ui.add_space(5.0);
+                        let bar_w = ui.available_width().max(40.0);
+                        let (bar_rect, _) = ui.allocate_exact_size(vec2(bar_w, 4.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            bar_rect,
+                            CornerRadius::same(2),
+                            Palette::BG_SURFACE,
+                        );
+                        let fill_w = (bar_rect.width() * progress).clamp(0.0, bar_rect.width());
+                        if fill_w > 0.5 {
+                            let fill_col = if error.is_some() {
+                                Palette::DANGER
+                            } else if completed {
+                                Palette::SUCCESS
+                            } else {
+                                Palette::TEXT_PRIMARY
+                            };
+                            let fill_rect = Rect::from_min_size(bar_rect.min, vec2(fill_w, 4.0));
+                            ui.painter().rect_filled(fill_rect, CornerRadius::same(2), fill_col);
+                        }
+
+                        if completed && error.is_none() {
+                            ui.add_space(5.0);
+                            let stats = format!(
+                                "{nodes_created} nodes · {textures_applied}/{textures_total} tex · {lights_converted} lights · {custom_props_imported} props"
+                            );
+                            ui.label(
+                                RichText::new(stats)
+                                    .size(9.0)
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                        }
+                    });
+            });
+
+        if dismiss {
+            self.import_progress = None;
+        }
     }
 
 }
@@ -5450,6 +5371,95 @@ mod wave4b_tests {
             });
             assert!(studio.hamburger_btn_rect.is_some());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave1d_model_collider_alpha_custom_props_defaults_and_back_button() {
+        let dir = std::env::temp_dir().join("bbe_wave1d_ui_test");
+        let mut studio = BbeStudioUi::new(dir.clone());
+
+        let mesh_id = studio
+            .scene
+            .add_node_with_defaults(NodeKind::Mesh3D, None, true, true);
+        let mesh = studio.scene.node_by_id(mesh_id).unwrap();
+        assert_eq!(mesh.collider.shape, ColliderShapeKind::Model);
+        assert!(mesh.collider.enabled);
+        assert!(mesh.physics.ccd_enabled);
+
+        let cube_no_col = studio
+            .scene
+            .add_node_with_defaults(NodeKind::Cube, None, false, false);
+        let cube = studio.scene.node_by_id(cube_no_col).unwrap();
+        assert!(!cube.collider.enabled);
+        assert!(!cube.physics.ccd_enabled);
+
+        if let Some(m) = studio.scene.node_by_id_mut(mesh_id) {
+            m.material.opacity = 0.65;
+            m.material.alpha_mode = 2;
+            m.material.alpha_cutoff = 0.35;
+            m.material.has_packed_ao = true;
+            m.custom_properties
+                .insert("faction".to_string(), "rebels".to_string());
+        }
+
+        let json = serde_json::to_string(&studio.scene).unwrap();
+        let reloaded: SceneDocument = serde_json::from_str(&json).unwrap();
+        let rm = reloaded.node_by_id(mesh_id).unwrap();
+        assert!((rm.material.opacity - 0.65).abs() < 1e-5);
+        assert_eq!(rm.material.alpha_mode, 2);
+        assert!((rm.material.alpha_cutoff - 0.35).abs() < 1e-5);
+        assert!(rm.material.has_packed_ao);
+        assert_eq!(
+            rm.custom_properties.get("faction").map(|s| s.as_str()),
+            Some("rebels")
+        );
+
+        studio.settings.show_collider_wireframes = true;
+        studio.settings.shadow_enabled = false;
+        let mut params = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        assert!(!params.cast_shadows);
+        let obj = params.objects.iter().find(|o| o.id == mesh_id as u64).unwrap();
+        assert!((obj.opacity - 0.65).abs() < 1e-5);
+        assert_eq!(obj.alpha_mode, 2);
+        assert!((obj.alpha_cutoff - 0.35).abs() < 1e-5);
+        assert!(params.collider_wireframes.iter().any(|c| c.shape == 4));
+
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+        studio.new_scene_modal = true;
+        assert!(studio.handle_back_pressed(&ctx, &mut actions));
+        assert!(!studio.new_scene_modal);
+
+        studio.rename_scene_modal = Some("Main".to_string());
+        assert!(studio.handle_back_pressed(&ctx, &mut actions));
+        assert!(studio.rename_scene_modal.is_none());
+
+        studio.import_progress = Some(ImportProgressState {
+            active: false,
+            filename: "hero.glb".to_string(),
+            stage: "Done".to_string(),
+            progress: 1.0,
+            detail: String::new(),
+            completed: true,
+            error: None,
+            finished_at: None,
+            nodes_created: 5,
+            meshes_created: 3,
+            materials_applied: 2,
+            textures_applied: 4,
+            textures_total: 4,
+            lights_converted: 1,
+            custom_props_imported: 2,
+        });
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            studio.render_import_progress_overlay(
+                ctx,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 480.0)),
+            );
+        });
+        assert!(studio.import_progress.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

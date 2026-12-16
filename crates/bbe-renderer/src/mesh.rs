@@ -1,5 +1,6 @@
 use bbe_core::{Mat3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
+use std::sync::Arc;
 
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -698,10 +699,84 @@ impl SplitMesh {
         }
     }
 
+    pub fn build_local_custom(custom: &CpuMesh) -> Self {
+        let mut mesh = Self::new();
+        if custom.positions.is_empty() || custom.indices.len() < 3 {
+            return mesh;
+        }
+        let vert_count = custom.positions.len();
+        let has_normals = custom.normals.len() == vert_count;
+        let has_uvs = custom.uvs.len() == vert_count;
+        let flags = encode_vertex_flags(true, has_uvs);
+        let mut computed_normals = if has_normals {
+            Vec::new()
+        } else {
+            vec![Vec3::ZERO; vert_count]
+        };
+        if !has_normals {
+            for tri in custom.indices.chunks_exact(3) {
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+                    continue;
+                }
+                let p0 = Vec3::from_array(custom.positions[i0]);
+                let p1 = Vec3::from_array(custom.positions[i1]);
+                let p2 = Vec3::from_array(custom.positions[i2]);
+                let fn_vec = (p1 - p0).cross(p2 - p0);
+                computed_normals[i0] += fn_vec;
+                computed_normals[i1] += fn_vec;
+                computed_normals[i2] += fn_vec;
+            }
+        }
+        mesh.positions.reserve(vert_count);
+        mesh.attributes.reserve(vert_count);
+        for i in 0..vert_count {
+            let local_n = if has_normals {
+                Vec3::from_array(custom.normals[i]).normalize_or_zero()
+            } else {
+                computed_normals[i].normalize_or_zero()
+            };
+            let final_n = if local_n.length_squared() > 1e-8 {
+                local_n
+            } else {
+                Vec3::Y
+            };
+            let uv = if has_uvs {
+                custom.uvs[i]
+            } else {
+                [0.0, 0.0]
+            };
+            mesh.positions.push(PositionVertex {
+                pos: custom.positions[i],
+            });
+            mesh.attributes.push(AttributeVertex {
+                normal: final_n.to_array(),
+                base_color: [1.0, 1.0, 1.0],
+                metallic: 1.0,
+                roughness: 1.0,
+                emissive: [0.0, 0.0, 0.0],
+                uv,
+                flags,
+            });
+        }
+        mesh.indices.reserve(custom.indices.len());
+        for tri in custom.indices.chunks_exact(3) {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            if i0 < vert_count && i1 < vert_count && i2 < vert_count {
+                mesh.indices.extend_from_slice(&[tri[0], tri[1], tri[2]]);
+            }
+        }
+        mesh
+    }
+
     pub fn append_object_with_meshes(
         &mut self,
         obj: &LiveSceneObject,
-        custom_meshes: &HashMap<String, CpuMesh>,
+        custom_meshes: &HashMap<String, Arc<CpuMesh>>,
     ) {
         if let Some(ref path) = obj.mesh_path {
             if let Some(custom) = custom_meshes.get(path) {
@@ -722,7 +797,7 @@ impl SplitMesh {
 
     pub fn build_from_objects_with_meshes(
         objects: &[LiveSceneObject],
-        custom_meshes: &HashMap<String, CpuMesh>,
+        custom_meshes: &HashMap<String, Arc<CpuMesh>>,
     ) -> Self {
         let mut mesh = Self::new();
         for obj in objects {
@@ -815,6 +890,7 @@ mod tests {
     };
     use bbe_core::Vec3;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[test]
     fn build_from_objects_generates_transformed_cube_sphere_and_plane() {
@@ -1000,7 +1076,7 @@ mod tests {
         let mut custom_meshes = HashMap::new();
         custom_meshes.insert(
             "models/pyramid.obj".to_string(),
-            CpuMesh {
+            Arc::new(CpuMesh {
                 positions: vec![
                     [0.0, 1.0, 0.0],
                     [-1.0, 0.0, 1.0],
@@ -1009,7 +1085,7 @@ mod tests {
                 normals: Vec::new(),
                 uvs: Vec::new(),
                 indices: vec![0, 1, 2],
-            },
+            }),
         );
         let obj = LiveSceneObject {
             id: 42,
@@ -1029,7 +1105,7 @@ mod tests {
 
         custom_meshes.insert(
             "models/uv_tri.obj".to_string(),
-            CpuMesh {
+            Arc::new(CpuMesh {
                 positions: vec![
                     [0.0, 1.0, 0.0],
                     [-1.0, 0.0, 1.0],
@@ -1038,7 +1114,7 @@ mod tests {
                 normals: vec![[0.0, 0.0, 1.0]; 3],
                 uvs: vec![[0.5, 0.0], [0.0, 1.0], [1.0, 1.0]],
                 indices: vec![0, 1, 2],
-            },
+            }),
         );
         let uv_obj = LiveSceneObject {
             id: 43,

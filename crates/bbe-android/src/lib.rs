@@ -9,11 +9,12 @@ use bbe_bb::heap::ObjKind;
 use bbe_bb::{LineIndex, Value, Vm, compile_source};
 use bbe_core::Vec3;
 use bbe_engine::export::{
-    ExportConfig, ExtraPakAsset, export_project_bbpak, export_project_bbpak_with_assets,
+    ExportConfig, ExportManifestOptions, ExtraPakAsset, export_project_bbpak_with_options,
 };
 use bbe_engine::gizmo::{
-    CameraRay, GizmoAxis, GizmoMode, Ray3, camera_ray_from_norm, drag_gizmo_oriented,
-    pick_gizmo_axis_oriented, pick_mesh_triangles, pick_node_aabb_oriented, world_delta_to_local,
+    CameraRay, GizmoAxis, GizmoMode, Ray3, camera_ray_from_norm, compute_gizmo_scale,
+    drag_gizmo_oriented, pick_gizmo_axis_oriented, pick_mesh_triangles_with_bounds,
+    pick_node_aabb_oriented, world_delta_to_local,
 };
 use bbe_engine::playtest::{
     NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerEvent,
@@ -27,7 +28,7 @@ use bbe_renderer::{
 use jni::EnvUnowned;
 use jni::objects::{JByteArray, JClass, JFloatArray, JIntArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
-use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -39,6 +40,41 @@ const BACKEND_GLES3: u8 = 2;
 
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(BACKEND_NONE);
 static RENDER_FPS_X10: AtomicU32 = AtomicU32::new(0);
+static IMPORT_PROGRESS_BRIDGE: OnceLock<Mutex<Option<bbe_editor_ui::ImportProgressState>>> =
+    OnceLock::new();
+static IMPORT_PROGRESS_VERSION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn import_progress_bridge() -> &'static Mutex<Option<bbe_editor_ui::ImportProgressState>> {
+    IMPORT_PROGRESS_BRIDGE.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn import_progress_version() -> u64 {
+    IMPORT_PROGRESS_VERSION.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_import_progress_bridge(state: bbe_editor_ui::ImportProgressState) {
+    if let Ok(mut guard) = import_progress_bridge().lock() {
+        *guard = Some(state);
+        IMPORT_PROGRESS_VERSION.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn update_import_progress_bridge(
+    f: impl FnOnce(&mut bbe_editor_ui::ImportProgressState),
+) {
+    if let Ok(mut guard) = import_progress_bridge().lock() {
+        let state = guard.get_or_insert_with(bbe_editor_ui::ImportProgressState::default);
+        f(state);
+        IMPORT_PROGRESS_VERSION.fetch_add(1, Ordering::Release);
+    }
+}
+
+pub(crate) fn clone_import_progress_bridge() -> Option<bbe_editor_ui::ImportProgressState> {
+    import_progress_bridge()
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+}
 
 enum RenderCmd {
     Create {
@@ -282,6 +318,8 @@ struct SharedEditorScene {
     physics_gravity_y: f32,
     physics_solver_iterations: u32,
     physics_fixed_timestep_hz: u32,
+    custom_mesh_bounds: HashMap<String, ([f32; 3], [f32; 3])>,
+    non_mesh_physics_transforms: HashMap<u64, ([f32; 3], [f32; 3], [f32; 3])>,
 }
 
 impl Default for SharedEditorScene {
@@ -321,19 +359,21 @@ impl Default for SharedEditorScene {
             physics_gravity_y: -9.81,
             physics_solver_iterations: 8,
             physics_fixed_timestep_hz: 60,
+            custom_mesh_bounds: HashMap::new(),
+            non_mesh_physics_transforms: HashMap::new(),
         }
     }
 }
 
 impl SharedEditorScene {
     fn gizmo_scale_for(&self, origin: [f32; 3]) -> f32 {
-        let raw = if self.params.is_ortho {
-            self.params.camera_dist * 0.125
+        let dist = if self.params.is_ortho {
+            self.params.camera_dist
         } else {
             let cam_pos = self.params.camera_position();
-            (cam_pos - Vec3::from_array(origin)).length() * 0.125
+            (cam_pos - Vec3::from_array(origin)).length()
         };
-        raw.clamp(0.30, 2.0)
+        compute_gizmo_scale(dist, self.params.camera_fov_deg)
     }
 
     fn cast_ray(&self, norm_x: f32, norm_y: f32) -> CameraRay {
@@ -413,23 +453,35 @@ impl SharedEditorScene {
             } else {
                 self.compose_with_parents(obj.id, obj.position, obj.rotation_deg, obj.scale, &by_id)
             };
-            let hit_t = if let Some(mesh) = obj
+            let hit_t = if let Some((mesh_path, mesh)) = obj
                 .mesh_path
                 .as_ref()
-                .and_then(|p| self.params.custom_meshes.get(p))
+                .and_then(|p| self.params.custom_meshes.get(p).map(|m| (p, m)))
             {
-                let mut bmin = [f32::INFINITY; 3];
-                let mut bmax = [f32::NEG_INFINITY; 3];
-                for p in &mesh.positions {
-                    for k in 0..3 {
-                        bmin[k] = bmin[k].min(p[k]);
-                        bmax[k] = bmax[k].max(p[k]);
+                let (bmin, bmax) = if let Some(&bounds) = self.custom_mesh_bounds.get(mesh_path) {
+                    bounds
+                } else {
+                    let mut bmin = [f32::INFINITY; 3];
+                    let mut bmax = [f32::NEG_INFINITY; 3];
+                    for p in &mesh.positions {
+                        for k in 0..3 {
+                            bmin[k] = bmin[k].min(p[k]);
+                            bmax[k] = bmax[k].max(p[k]);
+                        }
                     }
-                }
-                if bmin[0].is_finite()
-                    && pick_node_aabb_oriented(ray3, wp, wr, ws, bmin, bmax).is_some()
-                {
-                    pick_mesh_triangles(ray3, wp, wr, ws, &mesh.positions, &mesh.indices)
+                    (bmin, bmax)
+                };
+                if bmin[0].is_finite() && bmax[0].is_finite() {
+                    pick_mesh_triangles_with_bounds(
+                        ray3,
+                        wp,
+                        wr,
+                        ws,
+                        &mesh.positions,
+                        &mesh.indices,
+                        bmin,
+                        bmax,
+                    )
                 } else {
                     None
                 }
@@ -1079,6 +1131,21 @@ impl SharedEditorScene {
                     }
                 })
                 .collect();
+            let mesh_ids: HashSet<u64> = snapshots.iter().map(|s| s.id).collect();
+            for (&nid, &(pos, rot, scale)) in &self.non_mesh_physics_transforms {
+                if mesh_ids.contains(&nid) {
+                    continue;
+                }
+                if let Some(phys) = self.physics_configs.get(&nid) {
+                    snapshots.push(TransformSnapshot {
+                        id: nid,
+                        position: pos,
+                        rotation_deg: rot,
+                        scale,
+                        physics: phys.clone(),
+                    });
+                }
+            }
             for (&nid, n2) in &self.nodes_2d {
                 if n2.enabled {
                     snapshots.push(TransformSnapshot {
@@ -1501,6 +1568,9 @@ impl SharedEditorScene {
                     if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == update.id) {
                         obj.position = update.position;
                         obj.rotation_deg = update.rotation_deg;
+                    } else if let Some(entry) = self.non_mesh_physics_transforms.get_mut(&update.id) {
+                        entry.0 = update.position;
+                        entry.1 = update.rotation_deg;
                     }
                 }
                 self.apply_host_commands(&tick.host_commands);
@@ -1641,6 +1711,28 @@ impl SharedEditorScene {
         script_source: &str,
         extra_assets: &[ExtraPakAsset],
     ) -> String {
+        self.export_project_pak_with_options(
+            app_name,
+            package_id,
+            output_path,
+            scene_json,
+            script_source,
+            extra_assets,
+            &ExportManifestOptions::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn export_project_pak_with_options(
+        &self,
+        app_name: &str,
+        package_id: &str,
+        output_path: &str,
+        scene_json: &str,
+        script_source: &str,
+        extra_assets: &[ExtraPakAsset],
+        options: &ExportManifestOptions,
+    ) -> String {
         let config = ExportConfig {
             app_name: app_name.to_string(),
             package_id: package_id.to_string(),
@@ -1651,11 +1743,13 @@ impl SharedEditorScene {
                 "x86_64".to_string(),
             ],
         };
-        let result = if extra_assets.is_empty() {
-            export_project_bbpak(&config, scene_json, script_source)
-        } else {
-            export_project_bbpak_with_assets(&config, scene_json, script_source, extra_assets)
-        };
+        let result = export_project_bbpak_with_options(
+            &config,
+            scene_json,
+            script_source,
+            extra_assets,
+            options,
+        );
         match result {
             Ok((bytes, report)) => match std::fs::write(output_path, &bytes) {
                 Ok(()) => format!(
@@ -3121,6 +3215,45 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioDeliverImpor
         return false;
     }
     studio_host::studio_deliver_imported_file(&parsed.0, &parsed.1)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioReportImportProgress<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    phase: JString<'local>,
+    filename: JString<'local>,
+    progress: jfloat,
+    detail: JString<'local>,
+) {
+    let parsed = unowned_env
+        .with_env(|env| -> jni::errors::Result<(String, String, String)> {
+            let p = phase.try_to_string(env)?;
+            let f = filename.try_to_string(env)?;
+            let d = detail.try_to_string(env)?;
+            Ok((p, f, d))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    let clamped = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    update_import_progress_bridge(|state| {
+        if !parsed.1.is_empty() && state.filename != parsed.1 {
+            *state = bbe_editor_ui::ImportProgressState::default();
+            state.filename = parsed.1.clone();
+        }
+        state.active = true;
+        state.completed = false;
+        state.error = None;
+        state.finished_at = None;
+        if !parsed.0.is_empty() {
+            state.stage = parsed.0.clone();
+        }
+        state.progress = clamped;
+        state.detail = parsed.2.clone();
+    });
 }
 
 #[cfg(test)]

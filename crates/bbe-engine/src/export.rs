@@ -15,6 +15,13 @@ pub struct ExportConfig {
     pub target_abis: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportManifestOptions {
+    pub orientation: Option<String>,
+    pub renderer_preference: Option<String>,
+    pub target_fps: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtraPakAsset {
     pub path: String,
@@ -134,6 +141,22 @@ pub fn export_project_bbpak_with_assets(
     script_source: &str,
     extra_assets: &[ExtraPakAsset],
 ) -> Result<(Vec<u8>, ExportReport), ExportError> {
+    export_project_bbpak_with_options(
+        config,
+        scene_json,
+        script_source,
+        extra_assets,
+        &ExportManifestOptions::default(),
+    )
+}
+
+pub fn export_project_bbpak_with_options(
+    config: &ExportConfig,
+    scene_json: &str,
+    script_source: &str,
+    extra_assets: &[ExtraPakAsset],
+    options: &ExportManifestOptions,
+) -> Result<(Vec<u8>, ExportReport), ExportError> {
     validate_config(config)?;
     compile_source(script_source)
         .map_err(|diags| ExportError::InvalidScript(format_diagnostics(script_source, &diags)))?;
@@ -155,7 +178,7 @@ pub fn export_project_bbpak_with_assets(
         }
     }
 
-    let manifest_json = build_manifest_json(config, extra_assets);
+    let manifest_json = build_manifest_json(config, extra_assets, options);
     let manifest_bytes = manifest_json.as_bytes();
     let scene_bytes = scene_json.as_bytes();
     let script_bytes = script_source.as_bytes();
@@ -277,7 +300,11 @@ fn is_valid_package_id(package_id: &str) -> bool {
     segment_count >= 2
 }
 
-fn build_manifest_json(config: &ExportConfig, extra_assets: &[ExtraPakAsset]) -> String {
+fn build_manifest_json(
+    config: &ExportConfig,
+    extra_assets: &[ExtraPakAsset],
+    options: &ExportManifestOptions,
+) -> String {
     let abis = config
         .target_abis
         .iter()
@@ -291,8 +318,8 @@ fn build_manifest_json(config: &ExportConfig, extra_assets: &[ExtraPakAsset]) ->
         .collect::<Vec<_>>()
         .join(",");
 
-    format!(
-        "{{\"app_name\":\"{}\",\"package_id\":\"{}\",\"version_name\":\"{}\",\"target_abis\":[{}],\"entry_scene\":\"{}\",\"entry_script\":\"{}\",\"page_size_bytes\":{},\"extra_assets\":[{}]}}",
+    let mut out = format!(
+        "{{\"app_name\":\"{}\",\"package_id\":\"{}\",\"version_name\":\"{}\",\"target_abis\":[{}],\"entry_scene\":\"{}\",\"entry_script\":\"{}\",\"page_size_bytes\":{},\"extra_assets\":[{}]",
         escape_json_string(&config.app_name),
         escape_json_string(&config.package_id),
         escape_json_string(&config.version_name),
@@ -301,7 +328,33 @@ fn build_manifest_json(config: &ExportConfig, extra_assets: &[ExtraPakAsset]) ->
         SCRIPT_ASSET_PATH,
         BBPAK_PAGE_SIZE,
         extra_paths,
-    )
+    );
+
+    if let Some(ref orientation) = options.orientation {
+        let trimmed = orientation.trim();
+        if !trimmed.is_empty() {
+            out.push_str(&format!(
+                ",\"orientation\":\"{}\"",
+                escape_json_string(trimmed)
+            ));
+        }
+    }
+    if let Some(ref renderer_preference) = options.renderer_preference {
+        let trimmed = renderer_preference.trim();
+        if !trimmed.is_empty() {
+            out.push_str(&format!(
+                ",\"renderer_preference\":\"{}\"",
+                escape_json_string(trimmed)
+            ));
+        }
+    }
+    if let Some(target_fps) = options.target_fps {
+        if target_fps > 0 {
+            out.push_str(&format!(",\"target_fps\":{target_fps}"));
+        }
+    }
+    out.push('}');
+    out
 }
 
 fn escape_json_string(input: &str) -> String {
@@ -384,6 +437,31 @@ mod tests {
             export_project_bbpak(&config, scene_json, script).unwrap();
         assert_eq!(bytes, bytes_second);
         assert_eq!(report, report_second);
+    }
+
+    #[test]
+    fn export_with_manifest_options_includes_orientation_renderer_and_fps() {
+        let config = sample_config();
+        let options = ExportManifestOptions {
+            orientation: Some("landscape".to_owned()),
+            renderer_preference: Some("vulkan".to_owned()),
+            target_fps: Some(60),
+        };
+        let (bytes, report) = export_project_bbpak_with_options(
+            &config,
+            sample_scene_json(),
+            sample_script(),
+            &[],
+            &options,
+        )
+        .unwrap();
+        assert!(report.page_aligned_16kb);
+        let archive = BbpakArchive::from_bytes(&bytes).unwrap();
+        let manifest = archive.get_asset(MANIFEST_ASSET_PATH).unwrap();
+        let manifest_text = std::str::from_utf8(manifest.data).unwrap();
+        assert!(manifest_text.contains("\"orientation\":\"landscape\""));
+        assert!(manifest_text.contains("\"renderer_preference\":\"vulkan\""));
+        assert!(manifest_text.contains("\"target_fps\":60"));
     }
 
     #[test]
