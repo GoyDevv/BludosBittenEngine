@@ -21,7 +21,7 @@ impl Default for PostFxUniform {
             post_params_a: [0.0, 1.0, 1.03, 1.04],
             post_params_b: [0.14, 0.70, 0.08, 1.05],
             post_params_c: [0.50, 0.0, 0.0, 0.0],
-            post_params_d: [0.0, 0.15, 0.0, 0.0],
+            post_params_d: [0.0, 0.0, 0.0, 0.0],
             post_params_e: [8.0, 0.0, 0.0, 0.5],
             camera_velocity: [0.0, 0.0, 0.0, 0.0],
             viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
@@ -664,7 +664,7 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
-    val = pow(val, vec3<f32>(1.35));
+    val = val * mix(vec3<f32>(1.0), sqrt(val), 0.7);
     let luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
     val = clamp(mix(vec3<f32>(luma), val, 1.4), vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
@@ -938,7 +938,7 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
-    val = pow(val, vec3<f32>(1.35));
+    val = val * mix(vec3<f32>(1.0), sqrt(val), 0.7);
     let luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
     val = clamp(mix(vec3<f32>(luma), val, 1.4), vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {

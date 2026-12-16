@@ -168,6 +168,18 @@ pub struct MaterialProps {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: f32,
+    #[serde(default)]
+    pub albedo_texture: Option<String>,
+    #[serde(default)]
+    pub normal_texture: Option<String>,
+    #[serde(default)]
+    pub orm_texture: Option<String>,
+    #[serde(default)]
+    pub emission_texture: Option<String>,
+    #[serde(default)]
+    pub emission_color: [f32; 3],
+    #[serde(default)]
+    pub emission_strength: f32,
 }
 
 impl Default for MaterialProps {
@@ -177,6 +189,12 @@ impl Default for MaterialProps {
             metallic: 0.05,
             roughness: 0.45,
             emissive: 0.0,
+            albedo_texture: None,
+            normal_texture: None,
+            orm_texture: None,
+            emission_texture: None,
+            emission_color: [0.0, 0.0, 0.0],
+            emission_strength: 0.0,
         }
     }
 }
@@ -484,6 +502,12 @@ pub struct ParticleEmitterProps {
     pub color: [f32; 4],
     pub burst_count: u32,
     pub playing: bool,
+    pub flipbook_enabled: bool,
+    pub flipbook_texture: Option<String>,
+    pub flipbook_columns: u32,
+    pub flipbook_rows: u32,
+    pub flipbook_fps: f32,
+    pub flipbook_loop: bool,
 }
 
 impl Default for ParticleEmitterProps {
@@ -498,6 +522,12 @@ impl Default for ParticleEmitterProps {
             color: [0.96, 0.62, 0.04, 1.0],
             burst_count: 16,
             playing: true,
+            flipbook_enabled: false,
+            flipbook_texture: None,
+            flipbook_columns: 4,
+            flipbook_rows: 4,
+            flipbook_fps: 12.0,
+            flipbook_loop: true,
         }
     }
 }
@@ -949,6 +979,10 @@ pub struct SceneDocument {
     pub environment: EnvironmentSettings,
     pub post_process: PostProcessSettings,
     pub nodes: Vec<SceneNode>,
+    #[serde(skip)]
+    pub selected_id: Option<u32>,
+    #[serde(skip)]
+    pub selected_ids: Vec<u32>,
 }
 
 impl Default for SceneDocument {
@@ -960,6 +994,8 @@ impl Default for SceneDocument {
             environment: EnvironmentSettings::default(),
             post_process: PostProcessSettings::default(),
             nodes: Vec::new(),
+            selected_id: None,
+            selected_ids: Vec::new(),
         }
     }
 }
@@ -982,6 +1018,8 @@ impl SceneDocument {
             environment: EnvironmentSettings::default(),
             post_process: PostProcessSettings::default(),
             nodes: vec![SceneNode::new(1, None, NodeKind::Environment, "Environment")],
+            selected_id: None,
+            selected_ids: Vec::new(),
         };
 
         match template {
@@ -1244,6 +1282,11 @@ impl SceneDocument {
             }
         }
 
+        self.selected_ids.retain(|sid| valid_ids.contains(sid));
+        if self.selected_id.is_some_and(|sid| !valid_ids.contains(&sid)) {
+            self.selected_id = self.selected_ids.last().copied();
+        }
+
         env_id
     }
 
@@ -1359,8 +1402,77 @@ impl SceneDocument {
         }
 
         self.nodes.retain(|n| !to_remove.contains(&n.id));
+        self.selected_ids.retain(|sid| !to_remove.contains(sid));
+        if self.selected_id.is_some_and(|sid| to_remove.contains(&sid)) {
+            self.selected_id = self.selected_ids.last().copied();
+        }
         self.ensure_hierarchy_roots();
         true
+    }
+
+    pub fn delete_node(&mut self, id: u32) -> bool {
+        self.remove_node(id)
+    }
+
+    pub fn select_node(&mut self, id: Option<u32>) {
+        self.selected_ids.clear();
+        self.selected_id = id.filter(|nid| self.node_by_id(*nid).is_some());
+    }
+
+    pub fn toggle_multi_select(&mut self, id: u32) {
+        if self.node_by_id(id).is_none() {
+            return;
+        }
+        if self.selected_ids.is_empty() {
+            if let Some(primary) = self.selected_id {
+                if primary == id {
+                    self.selected_id = None;
+                    return;
+                }
+                if self.node_by_id(primary).is_some() {
+                    self.selected_ids.push(primary);
+                }
+            }
+            self.selected_ids.push(id);
+            self.selected_id = Some(id);
+            return;
+        }
+        if let Some(pos) = self.selected_ids.iter().position(|&nid| nid == id) {
+            self.selected_ids.remove(pos);
+            if self.selected_id == Some(id) {
+                self.selected_id = self.selected_ids.last().copied();
+            }
+        } else {
+            self.selected_ids.push(id);
+            self.selected_id = Some(id);
+        }
+    }
+
+    pub fn clear_multi_select(&mut self) {
+        self.selected_ids.clear();
+    }
+
+    pub fn effective_selected_ids(&self) -> Vec<u32> {
+        if !self.selected_ids.is_empty() {
+            self.selected_ids
+                .iter()
+                .copied()
+                .filter(|id| self.node_by_id(*id).is_some())
+                .collect()
+        } else {
+            self.selected_id
+                .into_iter()
+                .filter(|id| self.node_by_id(*id).is_some())
+                .collect()
+        }
+    }
+
+    pub fn is_selected(&self, id: u32) -> bool {
+        if !self.selected_ids.is_empty() {
+            self.selected_ids.contains(&id)
+        } else {
+            self.selected_id == Some(id)
+        }
     }
 
     pub fn duplicate_node(&mut self, id: u32) -> Option<u32> {
@@ -1407,18 +1519,7 @@ impl SceneDocument {
                 }
                 used_names.insert(unique.clone());
                 copy.name = unique;
-                if *old_id == id {
-                    if orig.kind.is_ui() {
-                        copy.ui.offset_x_pct += 3.0;
-                        copy.ui.offset_y_pct += 3.0;
-                        copy.ui.clamp_to_viewport();
-                    } else if orig.kind.is_2d() {
-                        copy.node_2d.position[0] += 24.0;
-                        copy.node_2d.position[1] += 24.0;
-                    } else if !orig.kind.is_script() && orig.kind != NodeKind::ScreenGui {
-                        copy.transform.position[0] += 1.0;
-                    }
-                } else {
+                if *old_id != id {
                     copy.parent_id = orig.parent_id.and_then(|p| id_map.get(&p).copied());
                 }
                 clones.push(copy);
@@ -1429,6 +1530,124 @@ impl SceneDocument {
         self.nodes.extend(clones);
         self.ensure_hierarchy_roots();
         Some(new_root_id)
+    }
+
+    pub fn group_nodes(&mut self, ids: &[u32]) -> Option<u32> {
+        let env_id = self.ensure_hierarchy_roots();
+        let mut valid_ids: Vec<u32> = Vec::new();
+        for &id in ids {
+            if valid_ids.contains(&id) {
+                continue;
+            }
+            if let Some(node) = self.node_by_id(id) {
+                if node.kind != NodeKind::Environment {
+                    valid_ids.push(id);
+                }
+            }
+        }
+        if valid_ids.is_empty() {
+            return None;
+        }
+
+        let valid_set: HashSet<u32> = valid_ids.iter().copied().collect();
+        let top_ids: Vec<u32> = valid_ids
+            .into_iter()
+            .filter(|&id| {
+                let mut cur = self.node_by_id(id).and_then(|n| n.parent_id);
+                let mut steps = 0usize;
+                while let Some(pid) = cur {
+                    if steps > self.nodes.len() {
+                        break;
+                    }
+                    steps += 1;
+                    if valid_set.contains(&pid) {
+                        return false;
+                    }
+                    cur = self.node_by_id(pid).and_then(|n| n.parent_id);
+                }
+                true
+            })
+            .collect();
+
+        if top_ids.is_empty() {
+            return None;
+        }
+
+        let mut centroid = [0.0f32; 3];
+        let count = top_ids.len() as f32;
+        for &id in &top_ids {
+            if let Some(node) = self.node_by_id(id) {
+                centroid[0] += node.transform.position[0];
+                centroid[1] += node.transform.position[1];
+                centroid[2] += node.transform.position[2];
+            }
+        }
+        centroid[0] /= count;
+        centroid[1] /= count;
+        centroid[2] /= count;
+
+        let target_parent = self
+            .node_by_id(top_ids[0])
+            .and_then(|n| n.parent_id)
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
+
+        let group_id = self.alloc_id();
+        let group_name = self.unique_name("Group");
+        let mut group_node = SceneNode::new(group_id, target_parent, NodeKind::Node3D, group_name);
+        group_node.transform.position = centroid;
+        self.nodes.push(group_node);
+
+        for &id in &top_ids {
+            if let Some(node) = self.node_by_id_mut(id) {
+                node.parent_id = Some(group_id);
+                node.transform.position[0] -= centroid[0];
+                node.transform.position[1] -= centroid[1];
+                node.transform.position[2] -= centroid[2];
+            }
+        }
+
+        self.ensure_hierarchy_roots();
+        self.select_node(Some(group_id));
+        Some(group_id)
+    }
+
+    pub fn ungroup_node(&mut self, group_id: u32) -> bool {
+        let Some(group_node) = self.node_by_id(group_id) else {
+            return false;
+        };
+        if group_node.kind == NodeKind::Environment {
+            return false;
+        }
+        let child_ids = self.children_of(Some(group_id));
+        if child_ids.is_empty() {
+            return false;
+        }
+        let group_parent = group_node.parent_id;
+        let group_pos = group_node.transform.position;
+        let remove_group = group_node.kind == NodeKind::Node3D;
+
+        for &cid in &child_ids {
+            if let Some(child) = self.node_by_id_mut(cid) {
+                child.parent_id = group_parent;
+                child.transform.position[0] += group_pos[0];
+                child.transform.position[1] += group_pos[1];
+                child.transform.position[2] += group_pos[2];
+            }
+        }
+
+        if remove_group {
+            self.nodes.retain(|n| n.id != group_id);
+        }
+
+        self.ensure_hierarchy_roots();
+        if child_ids.len() == 1 {
+            self.select_node(Some(child_ids[0]));
+        } else {
+            self.selected_id = child_ids.first().copied();
+            self.selected_ids = child_ids;
+        }
+        true
     }
 
     pub fn insert_prefab(&mut self, mut node: SceneNode, selected_id: Option<u32>) -> u32 {
@@ -1839,5 +2058,187 @@ impl StorageManager {
             .collect();
         names.sort();
         names
+    }
+}
+
+#[cfg(test)]
+mod model_tests {
+    use super::*;
+
+    #[test]
+    fn material_props_backward_compatible_json_and_new_fields() {
+        let legacy = r#"{"base_color":[0.2,0.4,0.6],"metallic":0.8,"roughness":0.25,"emissive":1.5}"#;
+        let parsed: MaterialProps = serde_json::from_str(legacy).expect("legacy material json");
+        assert_eq!(parsed.base_color, [0.2, 0.4, 0.6]);
+        assert!((parsed.metallic - 0.8).abs() < 1e-6);
+        assert!((parsed.roughness - 0.25).abs() < 1e-6);
+        assert!((parsed.emissive - 1.5).abs() < 1e-6);
+        assert_eq!(parsed.albedo_texture, None);
+        assert_eq!(parsed.normal_texture, None);
+        assert_eq!(parsed.orm_texture, None);
+        assert_eq!(parsed.emission_texture, None);
+        assert_eq!(parsed.emission_color, [0.0, 0.0, 0.0]);
+        assert_eq!(parsed.emission_strength, 0.0);
+
+        let mut full = MaterialProps::default();
+        full.albedo_texture = Some("textures/brick_albedo.png".to_string());
+        full.normal_texture = Some("textures/brick_normal.png".to_string());
+        full.orm_texture = Some("textures/brick_orm.png".to_string());
+        full.emission_texture = Some("textures/brick_emit.png".to_string());
+        full.emission_color = [1.0, 0.5, 0.1];
+        full.emission_strength = 4.25;
+
+        let encoded = serde_json::to_string(&full).expect("serialize full material");
+        let decoded: MaterialProps = serde_json::from_str(&encoded).expect("deserialize full material");
+        assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn scene_document_multi_select_and_delete_consistency() {
+        let mut doc = SceneDocument::from_template("MultiTest", "empty_3d");
+        let env_id = doc.environment_id().expect("env");
+        let a = doc.add_node(NodeKind::Cube, Some(env_id));
+        let b = doc.add_node(NodeKind::Sphere, Some(env_id));
+        let c = doc.add_node(NodeKind::Cylinder, Some(b));
+
+        doc.select_node(Some(a));
+        assert_eq!(doc.selected_id, Some(a));
+        assert!(doc.selected_ids.is_empty());
+        assert_eq!(doc.effective_selected_ids(), vec![a]);
+        assert!(doc.is_selected(a));
+        assert!(!doc.is_selected(b));
+
+        doc.toggle_multi_select(b);
+        assert_eq!(doc.selected_ids, vec![a, b]);
+        assert_eq!(doc.effective_selected_ids(), vec![a, b]);
+        assert!(doc.is_selected(a));
+        assert!(doc.is_selected(b));
+
+        doc.toggle_multi_select(c);
+        assert_eq!(doc.selected_ids, vec![a, b, c]);
+
+        assert!(doc.delete_node(b));
+        assert_eq!(doc.selected_ids, vec![a]);
+        assert_eq!(doc.selected_id, Some(a));
+        assert!(!doc.is_selected(b));
+        assert!(!doc.is_selected(c));
+
+        doc.toggle_multi_select(a);
+        assert!(doc.selected_ids.is_empty());
+        assert_eq!(doc.selected_id, None);
+        assert!(doc.effective_selected_ids().is_empty());
+
+        let d = doc.add_node(NodeKind::Cube, Some(env_id));
+        doc.toggle_multi_select(a);
+        doc.toggle_multi_select(d);
+        assert_eq!(doc.selected_ids, vec![a, d]);
+        doc.clear_multi_select();
+        assert!(doc.selected_ids.is_empty());
+        assert_eq!(doc.effective_selected_ids(), vec![d]);
+
+        doc.select_node(Some(a));
+        assert!(doc.selected_ids.is_empty());
+        assert_eq!(doc.effective_selected_ids(), vec![a]);
+    }
+
+    #[test]
+    fn duplicate_node_preserves_exact_in_place_position() {
+        let mut doc = SceneDocument::from_template("DupInPlace", "empty_3d");
+        let env_id = doc.environment_id().expect("env");
+        let cube = doc.add_node(NodeKind::Cube, Some(env_id));
+        if let Some(n) = doc.node_by_id_mut(cube) {
+            n.transform.position = [3.5, 1.25, -4.0];
+        }
+        let dup_cube = doc.duplicate_node(cube).expect("dup cube");
+        assert_eq!(
+            doc.node_by_id(dup_cube).unwrap().transform.position,
+            [3.5, 1.25, -4.0]
+        );
+
+        let sprite = doc.add_node(NodeKind::Sprite2D, Some(env_id));
+        if let Some(n) = doc.node_by_id_mut(sprite) {
+            n.node_2d.position = [120.0, 80.0];
+        }
+        let dup_sprite = doc.duplicate_node(sprite).expect("dup sprite");
+        assert_eq!(
+            doc.node_by_id(dup_sprite).unwrap().node_2d.position,
+            [120.0, 80.0]
+        );
+
+        let btn = doc.add_node(NodeKind::UiButton, None);
+        if let Some(n) = doc.node_by_id_mut(btn) {
+            n.ui.offset_x_pct = 12.0;
+            n.ui.offset_y_pct = 18.0;
+        }
+        let dup_btn = doc.duplicate_node(btn).expect("dup btn");
+        let dup_ui = &doc.node_by_id(dup_btn).unwrap().ui;
+        assert!((dup_ui.offset_x_pct - 12.0).abs() < 1e-6);
+        assert!((dup_ui.offset_y_pct - 18.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn group_and_ungroup_nodes_preserve_world_positions() {
+        let mut doc = SceneDocument::from_template("GroupTest", "empty_3d");
+        let env_id = doc.environment_id().expect("env");
+        let a = doc.add_node(NodeKind::Cube, Some(env_id));
+        let b = doc.add_node(NodeKind::Sphere, Some(env_id));
+        doc.node_by_id_mut(a).unwrap().transform.position = [2.0, 0.0, 4.0];
+        doc.node_by_id_mut(b).unwrap().transform.position = [6.0, 2.0, 8.0];
+
+        assert_eq!(doc.group_nodes(&[env_id]), None);
+
+        let group_id = doc.group_nodes(&[env_id, a, b]).expect("group created");
+        let group = doc.node_by_id(group_id).expect("group exists");
+        assert_eq!(group.kind, NodeKind::Node3D);
+        assert_eq!(group.name, "Group");
+        assert_eq!(group.transform.position, [4.0, 1.0, 6.0]);
+        assert_eq!(group.parent_id, Some(env_id));
+        assert_eq!(doc.selected_id, Some(group_id));
+        assert!(doc.selected_ids.is_empty());
+
+        let node_a = doc.node_by_id(a).unwrap();
+        let node_b = doc.node_by_id(b).unwrap();
+        assert_eq!(node_a.parent_id, Some(group_id));
+        assert_eq!(node_b.parent_id, Some(group_id));
+        assert_eq!(node_a.transform.position, [-2.0, -1.0, -2.0]);
+        assert_eq!(node_b.transform.position, [2.0, 1.0, 2.0]);
+
+        assert!(doc.ungroup_node(group_id));
+        assert!(doc.node_by_id(group_id).is_none());
+        let node_a = doc.node_by_id(a).unwrap();
+        let node_b = doc.node_by_id(b).unwrap();
+        assert_eq!(node_a.parent_id, Some(env_id));
+        assert_eq!(node_b.parent_id, Some(env_id));
+        assert_eq!(node_a.transform.position, [2.0, 0.0, 4.0]);
+        assert_eq!(node_b.transform.position, [6.0, 2.0, 8.0]);
+        assert_eq!(doc.effective_selected_ids(), vec![a, b]);
+    }
+
+    #[test]
+    fn particle_emitter_flipbook_serde_backward_compatible() {
+        let legacy = r#"{"emission_rate":30.0,"lifetime":2.0,"speed":5.0,"size":0.3,"spread_deg":15.0,"gravity":-9.8,"color":[1.0,0.5,0.2,1.0],"burst_count":8,"playing":false}"#;
+        let parsed: ParticleEmitterProps =
+            serde_json::from_str(legacy).expect("legacy particle emitter json");
+        assert!((parsed.emission_rate - 30.0).abs() < 1e-6);
+        assert!(!parsed.playing);
+        assert!(!parsed.flipbook_enabled);
+        assert_eq!(parsed.flipbook_texture, None);
+        assert_eq!(parsed.flipbook_columns, 4);
+        assert_eq!(parsed.flipbook_rows, 4);
+        assert!((parsed.flipbook_fps - 12.0).abs() < 1e-6);
+        assert!(parsed.flipbook_loop);
+
+        let mut full = ParticleEmitterProps::default();
+        full.flipbook_enabled = true;
+        full.flipbook_texture = Some("textures/fire_4x4.png".to_string());
+        full.flipbook_columns = 8;
+        full.flipbook_rows = 4;
+        full.flipbook_fps = 24.0;
+        full.flipbook_loop = false;
+
+        let encoded = serde_json::to_string(&full).expect("serialize particle emitter");
+        let decoded: ParticleEmitterProps =
+            serde_json::from_str(&encoded).expect("deserialize particle emitter");
+        assert_eq!(decoded, full);
     }
 }

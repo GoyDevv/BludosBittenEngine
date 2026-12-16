@@ -12,6 +12,7 @@ pub mod postfx_pass;
 pub mod quirks;
 pub mod shader;
 pub mod skybox;
+pub mod texture_cache;
 pub mod vulkan;
 pub mod vulkan_live;
 
@@ -25,6 +26,7 @@ pub use mesh::{
     AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape, SplitMesh,
 };
 pub use pbr::VulkanPbrOffscreenRenderer;
+pub use pbr_shader::PBR_TEXTURED_WGSL;
 pub use postfx_pass::{POSTFX_WGSL, PostFxUniform};
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use shader::{CompiledShader, compile_wgsl};
@@ -32,7 +34,14 @@ pub use skybox::{
     ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT, SKY_LUT_WIDTH,
     SKYBOX_LUT_WGSL, SkyLut, bake_atmosphere_sh, bake_sky_sh, evaluate_sky_radiance,
 };
-pub use vulkan_live::{LiveSceneParams, PlaytestCameraOverride, VulkanLiveRenderer};
+pub use texture_cache::{
+    DecodedTexture, GpuTexture, GpuTextureCache, MAX_TEXTURE_DIM, decode_image_bytes,
+    decode_image_file,
+};
+pub use vulkan_live::{
+    LiveSceneParams, PbrMaterialUniform, PlaytestCameraOverride, SceneObjectMaterial,
+    VulkanLiveRenderer,
+};
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum BackendKind {

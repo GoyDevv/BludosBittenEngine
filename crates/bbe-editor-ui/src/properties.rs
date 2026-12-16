@@ -162,7 +162,27 @@ pub fn inspector_checkbox_row(
     toggled
 }
 
+#[allow(dead_code)]
 pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
+    render_properties_card_with_assets(studio, ui, rect, &[]);
+}
+
+#[allow(dead_code)]
+pub fn render_properties_panel_with_assets(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    available_textures: &[String],
+) {
+    render_properties_card_with_assets(studio, ui, rect, available_textures);
+}
+
+pub fn render_properties_card_with_assets(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    available_textures: &[String],
+) {
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ui.shrink_clip_rect(rect);
         if studio.properties_minimized {
@@ -276,7 +296,28 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                     });
                 ui.add_space(6.0);
 
-                let Some(sel_id) = studio.selected_node_id else {
+                let valid_multi_ids: Vec<u32> = studio
+                    .scene
+                    .selected_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| studio.scene.node_by_id(*id).is_some())
+                    .collect();
+                if valid_multi_ids.len() > 1 {
+                    render_multi_select_properties(
+                        studio,
+                        ui,
+                        &valid_multi_ids,
+                        available_textures,
+                    );
+                    return;
+                }
+
+                let Some(sel_id) = studio
+                    .selected_node_id
+                    .filter(|id| studio.scene.node_by_id(*id).is_some())
+                    .or_else(|| valid_multi_ids.first().copied())
+                else {
                     ui.label(
                         RichText::new("Select a node in Explorer.")
                             .size(10.5)
@@ -1000,6 +1041,75 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         0.05,
                                                         2,
                                                         "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Emission Color")
+                                                    || matches_filter(&filter, "Emissive")
+                                                {
+                                                    t.merge(kv_inline_color_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Emission Color",
+                                                        &mut node.material.emission_color,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Emission Strength")
+                                                    || matches_filter(&filter, "Emissive")
+                                                {
+                                                    t.merge(fx_slider(
+                                                        ui,
+                                                        split_x,
+                                                        "Emission Strength",
+                                                        &mut node.material.emission_strength,
+                                                        0.0..=10.0,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Albedo Map")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_texture_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Albedo Map",
+                                                        ("tex_albedo", sel_id),
+                                                        &mut node.material.albedo_texture,
+                                                        available_textures,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Emission Map")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_texture_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Emission Map",
+                                                        ("tex_emission", sel_id),
+                                                        &mut node.material.emission_texture,
+                                                        available_textures,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Normal Map")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_texture_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Normal Map",
+                                                        ("tex_normal", sel_id),
+                                                        &mut node.material.normal_texture,
+                                                        available_textures,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "ORM Map")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_texture_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "ORM Map",
+                                                        ("tex_orm", sel_id),
+                                                        &mut node.material.orm_texture,
+                                                        available_textures,
                                                     ));
                                                 }
                                                 t
@@ -1740,6 +1850,91 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         "s",
                                                     ));
                                                 }
+                                                t.merge(section_bar(
+                                                    ui,
+                                                    "prop_sec_vfx_flipbook",
+                                                    "Flipbook",
+                                                    true,
+                                                    |ui| {
+                                                        let mut ft = EditTrack::default();
+                                                        if matches_filter(&filter, "Flipbook Enable")
+                                                        {
+                                                            if kv_checkbox_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Enable",
+                                                                &mut node
+                                                                    .particles
+                                                                    .flipbook_enabled,
+                                                            ) {
+                                                                ft.mark_discrete();
+                                                            }
+                                                        }
+                                                        if matches_filter(
+                                                            &filter,
+                                                            "Flipbook Texture",
+                                                        ) {
+                                                            ft.merge(kv_texture_slot_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Texture",
+                                                                ("flipbook_tex", sel_id),
+                                                                &mut node
+                                                                    .particles
+                                                                    .flipbook_texture,
+                                                                available_textures,
+                                                            ));
+                                                        }
+                                                        if matches_filter(
+                                                            &filter,
+                                                            "Flipbook Columns",
+                                                        ) {
+                                                            ft.merge(kv_drag_u32_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Columns",
+                                                                &mut node
+                                                                    .particles
+                                                                    .flipbook_columns,
+                                                                1..=16,
+                                                            ));
+                                                        }
+                                                        if matches_filter(&filter, "Flipbook Rows")
+                                                        {
+                                                            ft.merge(kv_drag_u32_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Rows",
+                                                                &mut node.particles.flipbook_rows,
+                                                                1..=16,
+                                                            ));
+                                                        }
+                                                        if matches_filter(&filter, "Flipbook FPS") {
+                                                            ft.merge(kv_drag_row(
+                                                                ui,
+                                                                split_x,
+                                                                "FPS",
+                                                                &mut node.particles.flipbook_fps,
+                                                                1.0..=120.0,
+                                                                0.5,
+                                                                1,
+                                                                "",
+                                                            ));
+                                                        }
+                                                        if matches_filter(&filter, "Flipbook Loop")
+                                                        {
+                                                            if kv_checkbox_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Loop",
+                                                                &mut node.particles.flipbook_loop,
+                                                            ) {
+                                                                ft.mark_discrete();
+                                                            }
+                                                        }
+                                                        ft
+                                                    },
+                                                ));
                                                 ui.add_space(3.0);
                                                 if ui
                                                     .add(
@@ -2442,6 +2637,23 @@ fn kv_drag_i32_row(ui: &mut egui::Ui, split_x: f32, key: &str, val: &mut i32) ->
     track
 }
 
+fn kv_drag_u32_row(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    key: &str,
+    val: &mut u32,
+    range: std::ops::RangeInclusive<u32>,
+) -> EditTrack {
+    let mut track = EditTrack::default();
+    kv_row(ui, split_x, key, |ui| {
+        track.drag(ui.add_sized(
+            vec2(ui.available_width().max(44.0), 19.0),
+            DragValue::new(val).range(range).speed(0.25),
+        ));
+    });
+    track
+}
+
 fn kv_checkbox_row(ui: &mut egui::Ui, split_x: f32, key: &str, value: &mut bool) -> bool {
     inspector_checkbox_row(ui, split_x, key, value)
 }
@@ -2741,4 +2953,676 @@ fn fx_slider(
         },
     );
     track
+}
+
+fn render_multi_select_properties(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    selected_ids: &[u32],
+    available_textures: &[String],
+) {
+    let mut clear_requested = false;
+    Frame::new()
+        .fill(Palette::BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::symmetric(7, 5))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("{} Nodes Selected", selected_ids.len()))
+                            .size(10.5)
+                            .strong()
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Clear")
+                                    .size(9.5)
+                                    .color(Palette::TEXT_PRIMARY),
+                            )
+                            .fill(Palette::BG_INPUT)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(38.0, 18.0)),
+                        )
+                        .clicked()
+                    {
+                        clear_requested = true;
+                    }
+                });
+            });
+        });
+
+    if clear_requested {
+        studio.scene.clear_multi_select();
+        if studio
+            .selected_node_id
+            .is_none_or(|id| studio.scene.node_by_id(id).is_none())
+        {
+            studio.selected_node_id = selected_ids.first().copied();
+        }
+        ui.ctx().request_repaint();
+        return;
+    }
+
+    ui.add_space(4.0);
+    let filter = studio.properties_filter.trim().to_ascii_lowercase();
+    let has_input = ui.ctx().input(|i| {
+        i.pointer.any_pressed()
+            || i.pointer.any_released()
+            || i.pointer.any_down()
+            || !i.events.is_empty()
+    });
+    let pre_edit_snapshot = if has_input {
+        Some(studio.scene.clone())
+    } else {
+        None
+    };
+
+    let tf_ids: Vec<u32> = selected_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            studio.scene.node_by_id(*id).is_some_and(|n| {
+                !matches!(
+                    n.kind,
+                    NodeKind::Environment | NodeKind::ScreenGui | NodeKind::Script
+                ) && !n.kind.is_ui()
+                    && !n.kind.is_2d()
+            })
+        })
+        .collect();
+    let mesh_ids: Vec<u32> = selected_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            studio
+                .scene
+                .node_by_id(*id)
+                .is_some_and(|n| n.kind.is_3d_mesh())
+        })
+        .collect();
+
+    let mut track = EditTrack::default();
+    ScrollArea::vertical()
+        .id_salt("bbe_properties_multi_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let split_x = compute_inspector_split_x(ui);
+
+            track.merge(section_bar(
+                ui,
+                "prop_sec_multi_vis",
+                "Visibility",
+                true,
+                |ui| {
+                    let mut t = EditTrack::default();
+                    if matches_filter(&filter, "Visible") {
+                        let mut vis = selected_ids
+                            .iter()
+                            .all(|id| studio.scene.node_by_id(*id).is_some_and(|n| n.visible));
+                        if kv_checkbox_row(ui, split_x, "Visible", &mut vis) {
+                            for id in selected_ids {
+                                if let Some(node) = studio.scene.node_by_id_mut(*id) {
+                                    node.visible = vis;
+                                }
+                            }
+                            t.mark_discrete();
+                        }
+                    }
+                    t
+                },
+            ));
+
+            if !tf_ids.is_empty() {
+                track.merge(section_bar(
+                    ui,
+                    "prop_sec_multi_tf",
+                    "Transform",
+                    true,
+                    |ui| {
+                        let mut t = EditTrack::default();
+                        let count = tf_ids.len() as f32;
+                        let mut avg_pos = [0.0_f32; 3];
+                        let mut avg_rot = [0.0_f32; 3];
+                        let mut avg_scale = [0.0_f32; 3];
+                        for id in &tf_ids {
+                            if let Some(n) = studio.scene.node_by_id(*id) {
+                                for i in 0..3 {
+                                    avg_pos[i] += n.transform.position[i];
+                                    avg_rot[i] += n.transform.rotation_deg[i];
+                                    avg_scale[i] += n.transform.scale[i];
+                                }
+                            }
+                        }
+                        for i in 0..3 {
+                            avg_pos[i] /= count;
+                            avg_rot[i] /= count;
+                            avg_scale[i] /= count;
+                        }
+
+                        if matches_filter(&filter, "Position") {
+                            let mut pos = avg_pos;
+                            let res = kv_vec3_row(ui, split_x, "Position", &mut pos, 0.05);
+                            if res.changed {
+                                let delta = [
+                                    pos[0] - avg_pos[0],
+                                    pos[1] - avg_pos[1],
+                                    pos[2] - avg_pos[2],
+                                ];
+                                for id in &tf_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        for i in 0..3 {
+                                            n.transform.position[i] += delta[i];
+                                        }
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Rotation") {
+                            let mut rot = avg_rot;
+                            let res = kv_vec3_row(ui, split_x, "Rotation", &mut rot, 1.0);
+                            if res.changed {
+                                let delta = [
+                                    rot[0] - avg_rot[0],
+                                    rot[1] - avg_rot[1],
+                                    rot[2] - avg_rot[2],
+                                ];
+                                for id in &tf_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        for i in 0..3 {
+                                            n.transform.rotation_deg[i] += delta[i];
+                                        }
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Scale") {
+                            let mut scale = avg_scale;
+                            let res = kv_vec3_row(ui, split_x, "Scale", &mut scale, 0.05);
+                            if res.changed {
+                                let delta = [
+                                    scale[0] - avg_scale[0],
+                                    scale[1] - avg_scale[1],
+                                    scale[2] - avg_scale[2],
+                                ];
+                                for id in &tf_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        for i in 0..3 {
+                                            n.transform.scale[i] += delta[i];
+                                        }
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        t
+                    },
+                ));
+            }
+
+            if !mesh_ids.is_empty() {
+                track.merge(section_bar(
+                    ui,
+                    "prop_sec_multi_mat",
+                    "Material",
+                    true,
+                    |ui| {
+                        let mut t = EditTrack::default();
+                        let first_mat = studio
+                            .scene
+                            .node_by_id(mesh_ids[0])
+                            .map(|n| n.material.clone())
+                            .unwrap_or_default();
+
+                        if matches_filter(&filter, "Color") || matches_filter(&filter, "Albedo") {
+                            let mut col = first_mat.base_color;
+                            let res = kv_inline_color_row(ui, split_x, "Color", &mut col);
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.base_color = col;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Metallic") {
+                            let mut val = first_mat.metallic;
+                            let res = kv_drag_row(
+                                ui,
+                                split_x,
+                                "Metallic",
+                                &mut val,
+                                0.0..=1.0,
+                                0.01,
+                                2,
+                                "",
+                            );
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.metallic = val;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Roughness") {
+                            let mut val = first_mat.roughness;
+                            let res = kv_drag_row(
+                                ui,
+                                split_x,
+                                "Roughness",
+                                &mut val,
+                                0.04..=1.0,
+                                0.01,
+                                2,
+                                "",
+                            );
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.roughness = val;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Emission Color")
+                            || matches_filter(&filter, "Emissive")
+                        {
+                            let mut ecol = first_mat.emission_color;
+                            let res =
+                                kv_inline_color_row(ui, split_x, "Emission Color", &mut ecol);
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.emission_color = ecol;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Emission Strength")
+                            || matches_filter(&filter, "Emissive")
+                        {
+                            let mut estr = first_mat.emission_strength;
+                            let res = fx_slider(
+                                ui,
+                                split_x,
+                                "Emission Strength",
+                                &mut estr,
+                                0.0..=10.0,
+                            );
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.emission_strength = estr;
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Albedo Map")
+                            || matches_filter(&filter, "Texture")
+                        {
+                            let mut slot = first_mat.albedo_texture.clone();
+                            let res = kv_texture_slot_row(
+                                ui,
+                                split_x,
+                                "Albedo Map",
+                                "multi_tex_albedo",
+                                &mut slot,
+                                available_textures,
+                            );
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.albedo_texture = slot.clone();
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Emission Map")
+                            || matches_filter(&filter, "Texture")
+                        {
+                            let mut slot = first_mat.emission_texture.clone();
+                            let res = kv_texture_slot_row(
+                                ui,
+                                split_x,
+                                "Emission Map",
+                                "multi_tex_emission",
+                                &mut slot,
+                                available_textures,
+                            );
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.emission_texture = slot.clone();
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "Normal Map")
+                            || matches_filter(&filter, "Texture")
+                        {
+                            let mut slot = first_mat.normal_texture.clone();
+                            let res = kv_texture_slot_row(
+                                ui,
+                                split_x,
+                                "Normal Map",
+                                "multi_tex_normal",
+                                &mut slot,
+                                available_textures,
+                            );
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.normal_texture = slot.clone();
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        if matches_filter(&filter, "ORM Map") || matches_filter(&filter, "Texture")
+                        {
+                            let mut slot = first_mat.orm_texture.clone();
+                            let res = kv_texture_slot_row(
+                                ui,
+                                split_x,
+                                "ORM Map",
+                                "multi_tex_orm",
+                                &mut slot,
+                                available_textures,
+                            );
+                            if res.changed {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.material.orm_texture = slot.clone();
+                                    }
+                                }
+                            }
+                            t.merge(res);
+                        }
+                        t
+                    },
+                ));
+
+                track.merge(section_bar(
+                    ui,
+                    "prop_sec_multi_phys",
+                    "Physics / Collider",
+                    true,
+                    |ui| {
+                        let mut t = EditTrack::default();
+                        if matches_filter(&filter, "RigidBody") || matches_filter(&filter, "Physics")
+                        {
+                            let mut rb_enabled = mesh_ids.iter().all(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.physics.enabled)
+                            });
+                            if kv_checkbox_row(ui, split_x, "RigidBody", &mut rb_enabled) {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.physics.enabled = rb_enabled;
+                                    }
+                                }
+                                t.mark_discrete();
+                            }
+                        }
+                        if matches_filter(&filter, "Static") || matches_filter(&filter, "Anchored")
+                        {
+                            let mut is_static = mesh_ids.iter().all(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.physics.is_static)
+                            });
+                            if kv_checkbox_row(ui, split_x, "Static", &mut is_static) {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.physics.is_static = is_static;
+                                        n.physics.body_type = if is_static {
+                                            BodyType3D::Static
+                                        } else if n.physics.body_type == BodyType3D::Static {
+                                            BodyType3D::Dynamic
+                                        } else {
+                                            n.physics.body_type
+                                        };
+                                    }
+                                }
+                                t.mark_discrete();
+                            }
+                        }
+                        if matches_filter(&filter, "Collider") {
+                            let mut col_enabled = mesh_ids.iter().all(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.collider.enabled)
+                            });
+                            if kv_checkbox_row(ui, split_x, "Collider", &mut col_enabled) {
+                                for id in &mesh_ids {
+                                    if let Some(n) = studio.scene.node_by_id_mut(*id) {
+                                        n.collider.enabled = col_enabled;
+                                    }
+                                }
+                                t.mark_discrete();
+                            }
+                        }
+                        t
+                    },
+                ));
+            }
+        });
+
+    if track.record_undo {
+        if let Some(snap) = pre_edit_snapshot {
+            studio.undo_stack.push(snap);
+        } else {
+            studio.push_undo();
+        }
+    }
+    if track.changed {
+        studio.dirty = true;
+        studio.bump_scene_revision();
+    }
+}
+
+fn short_texture_label(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn kv_inline_color_row(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    key: &str,
+    rgb: &mut [f32; 3],
+) -> EditTrack {
+    let mut track = EditTrack::default();
+    kv_row(ui, split_x, key, |ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        let resp = ui.color_edit_button_rgb(rgb);
+        track.discrete(resp);
+        let col = rgb_to_color32(*rgb);
+        ui.add(
+            Label::new(
+                RichText::new(format!("{}, {}, {}", col.r(), col.g(), col.b()))
+                    .size(9.5)
+                    .color(Palette::TEXT_SECONDARY),
+            )
+            .truncate()
+            .selectable(false),
+        );
+    });
+    track
+}
+
+fn kv_texture_slot_row(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    key: &str,
+    id_salt: impl std::hash::Hash,
+    slot: &mut Option<String>,
+    available_textures: &[String],
+) -> EditTrack {
+    let mut track = EditTrack::default();
+    kv_row(ui, split_x, key, |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let has_val = slot.is_some();
+        let clear_w = if has_val { 18.0 } else { 0.0 };
+        let combo_w = (ui.available_width() - clear_w - 2.0).max(40.0);
+        let selected_label = slot.as_deref().map(short_texture_label).unwrap_or("None");
+        ComboBox::from_id_salt(id_salt)
+            .width(combo_w)
+            .selected_text(selected_label)
+            .show_ui(ui, |ui| {
+                if ui.selectable_label(slot.is_none(), "None").clicked() && slot.is_some() {
+                    *slot = None;
+                    track.mark_discrete();
+                }
+                for tex in available_textures {
+                    let is_cur = slot.as_deref() == Some(tex.as_str());
+                    if ui
+                        .selectable_label(is_cur, short_texture_label(tex))
+                        .clicked()
+                        && !is_cur
+                    {
+                        *slot = Some(tex.clone());
+                        track.mark_discrete();
+                    }
+                }
+                if available_textures.is_empty() {
+                    ui.label(
+                        RichText::new("No textures")
+                            .size(9.5)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                }
+            });
+        if has_val
+            && ui
+                .add_sized(
+                    vec2(16.0, 18.0),
+                    Button::new(
+                        RichText::new(icons::X)
+                            .size(10.0)
+                            .color(Palette::TEXT_MUTED),
+                    )
+                    .frame(false),
+                )
+                .on_hover_text("Clear texture")
+                .clicked()
+        {
+            *slot = None;
+            track.mark_discrete();
+        }
+    });
+    track
+}
+
+#[cfg(test)]
+mod properties_tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_studio(tag: &str) -> (BbeStudioUi, std::path::PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("bbe_prop_test_{tag}_{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        let studio = BbeStudioUi::new(dir.clone());
+        (studio, dir)
+    }
+
+    #[test]
+    fn multi_select_properties_renders_safely_with_mixed_and_stale_ids() {
+        let (mut studio, dir) = test_studio("multi_render");
+        let env_id = studio.scene.environment_id().expect("env");
+        let c1 = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        let c2 = studio.scene.add_node(NodeKind::Sphere, Some(env_id));
+        let l1 = studio.scene.add_node(NodeKind::PointLight, Some(env_id));
+        studio.scene.selected_ids = vec![c1, c2, l1, 999_999];
+        studio.selected_node_id = Some(c1);
+
+        let textures = vec![
+            "textures/brick_albedo.png".to_string(),
+            "textures/brick_emit.png".to_string(),
+        ];
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 700.0)));
+        let out = ctx.run(raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 640.0));
+                render_properties_card_with_assets(&mut studio, ui, rect, &textures);
+            });
+        });
+
+        let mut texts = Vec::new();
+        for clipped in &out.shapes {
+            fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => acc.push(t.galley.job.text.clone()),
+                    egui::Shape::Vec(v) => {
+                        for s in v {
+                            walk(s, acc);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            walk(&clipped.shape, &mut texts);
+        }
+        assert!(texts.iter().any(|t| t == "3 Nodes Selected"));
+        assert!(texts.iter().any(|t| t == "Clear"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_select_material_texture_and_emission_controls_render() {
+        let (mut studio, dir) = test_studio("single_tex");
+        let env_id = studio.scene.environment_id().expect("env");
+        let c1 = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        if let Some(n) = studio.scene.node_by_id_mut(c1) {
+            n.material.albedo_texture = Some("textures/wood.png".to_string());
+            n.material.emission_color = [1.0, 0.6, 0.2];
+            n.material.emission_strength = 3.0;
+        }
+        studio.selected_node_id = Some(c1);
+
+        let textures = vec![
+            "textures/wood.png".to_string(),
+            "textures/glow.png".to_string(),
+        ];
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 700.0)));
+        let _ = ctx.run(raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 640.0));
+                render_properties_card_with_assets(&mut studio, ui, rect, &textures);
+            });
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

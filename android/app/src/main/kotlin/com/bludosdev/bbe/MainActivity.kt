@@ -10,6 +10,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
 import android.view.Choreographer
@@ -27,8 +28,10 @@ import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 object BbeNativeBridge {
@@ -57,6 +60,9 @@ object BbeNativeBridge {
     external fun studioShouldStopAudio(): Boolean
     external fun studioAutoSave()
     external fun studioOnMultiTouch(pointerId: Int, action: Int, x: Float, y: Float)
+    external fun studioPollImportRequest(): Boolean
+    external fun studioDeliverImportedFile(filename: String, bytes: ByteArray): Boolean
+    external fun studioSetConfigDir(path: String)
 }
 
 private class StudioSurfaceView(
@@ -407,6 +413,11 @@ private class StudioSurfaceView(
 }
 
 class MainActivity : Activity(), SurfaceHolder.Callback {
+    companion object {
+        private const val REQUEST_CODE_IMPORT_FILE = 4102
+        private const val MAX_IMPORT_BYTES = 32 * 1024 * 1024
+    }
+
     private lateinit var surfaceView: StudioSurfaceView
     private lateinit var renderThread: HandlerThread
     private lateinit var renderHandler: Handler
@@ -419,6 +430,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     @Volatile
     private var lastKbToggleMs = 0L
     private var backInvokedCallback: OnBackInvokedCallback? = null
+    @Volatile
+    private var isActivityDestroyed = false
+    private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BbeImportIoThread").apply { isDaemon = true }
+    }
 
     private val renderFrameCallback = Choreographer.FrameCallback {
         renderFrameScheduled = false
@@ -447,6 +463,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 looping = cues[idx + 3] > 0.5f
             )
             idx += 4
+        }
+        if (BbeNativeBridge.studioPollImportRequest()) {
+            runOnUiThread {
+                launchFileImportPicker()
+            }
         }
         scheduleRenderFrameOnThread()
     }
@@ -510,6 +531,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        isActivityDestroyed = true
+        ioExecutor.shutdownNow()
         surfaceView.holder.removeCallback(this)
         runOnRenderThreadSync(1500L) {
             renderResumed = false
@@ -653,6 +676,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             fallback
         }
         BbeNativeBridge.studioSetStorageRoot(root.absolutePath)
+        BbeNativeBridge.studioSetConfigDir(filesDir.absolutePath)
     }
 
     private fun requestAllFilesAccessIfNeeded() {
@@ -673,6 +697,90 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 }
             }
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchFileImportPicker() {
+        if (isActivityDestroyed || isFinishing) {
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(
+                Intent.EXTRA_MIME_TYPES,
+                arrayOf("image/*", "model/*", "audio/*", "application/octet-stream", "text/*")
+            )
+        }
+        runCatching {
+            startActivityForResult(intent, REQUEST_CODE_IMPORT_FILE)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_CODE_IMPORT_FILE && resultCode == RESULT_OK) {
+            val uri = data?.data ?: return
+            importSelectedDocument(uri)
+        }
+    }
+
+    private fun importSelectedDocument(uri: Uri) {
+        ioExecutor.execute {
+            val name = resolveDisplayName(uri)
+            val bytes = readBoundedBytes(uri, MAX_IMPORT_BYTES) ?: return@execute
+            if (!isActivityDestroyed) {
+                renderHandler.post {
+                    if (!isActivityDestroyed) {
+                        BbeNativeBridge.studioDeliverImportedFile(name, bytes)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String {
+        val queried = runCatching {
+            contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (nameIdx >= 0 && cursor.moveToFirst()) {
+                    cursor.getString(nameIdx)
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+        val trimmed = queried?.trim().orEmpty()
+        return if (trimmed.isNotEmpty()) trimmed else "imported_asset.bin"
+    }
+
+    private fun readBoundedBytes(uri: Uri, maxBytes: Int): ByteArray? {
+        return runCatching {
+            contentResolver.openInputStream(uri)?.use { input ->
+                val out = ByteArrayOutputStream()
+                val buffer = ByteArray(16 * 1024)
+                var total = 0
+                while (total < maxBytes) {
+                    val toRead = minOf(buffer.size, maxBytes - total)
+                    val n = input.read(buffer, 0, toRead)
+                    if (n <= 0) break
+                    out.write(buffer, 0, n)
+                    total += n
+                }
+                if (total == maxBytes && input.read() != -1) {
+                    null
+                } else {
+                    out.toByteArray()
+                }
+            }
+        }.getOrNull()
     }
 
     private fun enableImmersiveMode() {

@@ -1,18 +1,45 @@
+use bbe_assets::file_manager::{AssetFileKind, ClipboardMode, FileEntry, ProjectFileManager};
+use bbe_editor_ui::file_browser::{FileBrowserAction, FileBrowserEntry};
+use bbe_editor_ui::settings::StudioSettings;
 use bbe_editor_ui::{
     BbeStudioUi, NodeKind, SceneDocument, StudioAction, StudioFrameOutput, WorkspaceMode,
 };
 use bbe_engine::playtest::TriggerZoneConfig;
-use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams};
+use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams, SceneObjectMaterial};
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-#[cfg(target_os = "android")]
-use std::sync::atomic::Ordering;
+static IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn asset_kind_tag(kind: AssetFileKind) -> &'static str {
+    match kind {
+        AssetFileKind::Folder => "folder",
+        AssetFileKind::Texture => "texture",
+        AssetFileKind::Mesh => "mesh",
+        AssetFileKind::Script => "script",
+        AssetFileKind::Scene => "scene",
+        AssetFileKind::Audio => "audio",
+        AssetFileKind::Material => "material",
+        AssetFileKind::Config => "config",
+        AssetFileKind::Unknown => "file",
+    }
+}
+
+fn entry_to_browser_entry(entry: FileEntry) -> FileBrowserEntry {
+    FileBrowserEntry {
+        name: entry.name,
+        rel_path: entry.rel_path,
+        is_dir: entry.is_dir,
+        size_bytes: entry.size_bytes,
+        kind_tag: asset_kind_tag(entry.kind),
+    }
+}
 
 #[cfg(target_os = "android")]
 struct SendBackend(super::LiveBackend);
@@ -79,6 +106,11 @@ struct StudioHost {
     last_viewport_rect_logical: [f32; 4],
     last_synced_revision: u64,
     last_synced_playtest: bool,
+    config_dir: Option<PathBuf>,
+    file_manager: Option<ProjectFileManager>,
+    file_manager_project: Option<String>,
+    cached_render_params: LiveSceneParams,
+    cached_render_params_valid: bool,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -108,6 +140,11 @@ impl StudioHost {
             last_viewport_rect_logical: [0.0, 0.0, 640.0, 360.0],
             last_synced_revision: 0,
             last_synced_playtest: false,
+            config_dir: None,
+            file_manager: None,
+            file_manager_project: None,
+            cached_render_params: LiveSceneParams::default(),
+            cached_render_params_valid: false,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -134,6 +171,425 @@ impl StudioHost {
                 self.ui.selected_node_id = self.ui.scene.environment_id();
             }
         }
+    }
+
+    fn elapsed_secs(&self) -> f64 {
+        (Instant::now() - self.start_time).as_secs_f64()
+    }
+
+    fn set_config_dir(&mut self, dir: PathBuf) {
+        let settings_path = dir.join("studio_settings.json");
+        self.config_dir = Some(dir);
+        self.ui.settings = StudioSettings::load_from_path(&settings_path);
+        self.ui.apply_settings();
+        self.ui.settings_dirty = false;
+    }
+
+    fn autosave_settings_if_dirty(&mut self) {
+        if !self.ui.settings_dirty {
+            return;
+        }
+        self.ui.settings_dirty = false;
+        if let Some(dir) = self.config_dir.as_ref() {
+            let path = dir.join("studio_settings.json");
+            if let Err(err) = self.ui.settings.save_to_path(&path) {
+                self.ui.log_error(err);
+            }
+        }
+    }
+
+    fn ensure_file_manager(&mut self) {
+        if self.file_manager_project == self.ui.active_project {
+            if self.ui.active_project.is_some() && self.file_manager.is_none() {
+                if let Some(proj) = self.ui.active_project.clone() {
+                    let root = self.ui.storage.project_dir(&proj);
+                    self.file_manager = ProjectFileManager::new(root).ok();
+                    self.sync_file_browser();
+                }
+            }
+            return;
+        }
+        match self.ui.active_project.clone() {
+            Some(proj) => {
+                let root = self.ui.storage.project_dir(&proj);
+                self.file_manager = ProjectFileManager::new(root).ok();
+                self.file_manager_project = Some(proj);
+                self.sync_file_browser();
+            }
+            None => {
+                self.file_manager = None;
+                self.file_manager_project = None;
+                self.ui.file_browser.current_rel.clear();
+                self.ui.file_browser.breadcrumbs.clear();
+                self.ui.file_browser.entries.clear();
+                self.ui.file_browser.selected_rel = None;
+                self.ui.file_browser.clear_clipboard();
+                self.ui.available_textures.clear();
+            }
+        }
+    }
+
+    fn sync_file_browser(&mut self) {
+        let Some(fm) = self.file_manager.as_ref() else {
+            self.ui.file_browser.current_rel.clear();
+            self.ui.file_browser.breadcrumbs.clear();
+            self.ui.file_browser.entries.clear();
+            self.ui.file_browser.clear_clipboard();
+            self.ui.available_textures.clear();
+            return;
+        };
+        self.ui.file_browser.current_rel = fm.current_rel().to_string();
+        self.ui.file_browser.breadcrumbs = fm.breadcrumbs();
+        if let Ok(entries) = fm.list_current() {
+            self.ui.file_browser.entries =
+                entries.into_iter().map(entry_to_browser_entry).collect();
+        }
+        if let Some(clip) = fm.clipboard() {
+            self.ui.file_browser.clipboard_label = Some(clip.display_name.clone());
+            self.ui.file_browser.clipboard_is_cut = clip.mode == ClipboardMode::Cut;
+        } else {
+            self.ui.file_browser.clear_clipboard();
+        }
+        self.ui.available_textures = fm.list_all_textures();
+    }
+
+    fn process_file_browser_actions(&mut self) {
+        if self.ui.take_import_request() {
+            IMPORT_REQUESTED.store(true, Ordering::Release);
+        }
+        let actions = self.ui.drain_file_actions();
+        if actions.is_empty() {
+            return;
+        }
+        self.ensure_file_manager();
+        let toast_exp = self.elapsed_secs() + 3.0;
+        for action in actions {
+            match action {
+                FileBrowserAction::RequestImport => {
+                    IMPORT_REQUESTED.store(true, Ordering::Release);
+                }
+                FileBrowserAction::Navigate(rel) => {
+                    let res = self
+                        .file_manager
+                        .as_mut()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.navigate_into(&rel));
+                    match res {
+                        Ok(()) => self.sync_file_browser(),
+                        Err(err) => self.ui.file_browser.set_status_toast(err, toast_exp),
+                    }
+                }
+                FileBrowserAction::NavigateUp => {
+                    if let Some(fm) = self.file_manager.as_mut() {
+                        if fm.navigate_up() {
+                            self.sync_file_browser();
+                        }
+                    }
+                }
+                FileBrowserAction::Refresh => {
+                    self.sync_file_browser();
+                    self.ui.file_browser.set_status_toast("Refreshed", toast_exp);
+                }
+                FileBrowserAction::CreateFolder(name) => {
+                    let res = self
+                        .file_manager
+                        .as_ref()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.create_folder(&name));
+                    match res {
+                        Ok(_) => {
+                            self.sync_file_browser();
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Created '{name}'"), toast_exp);
+                        }
+                        Err(err) => self.ui.file_browser.set_status_toast(err, toast_exp),
+                    }
+                }
+                FileBrowserAction::RenameEntry { rel_path, new_name } => {
+                    let res = self
+                        .file_manager
+                        .as_ref()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.rename_entry(&rel_path, &new_name));
+                    match res {
+                        Ok(dst_rel) => {
+                            if self.ui.file_browser.selected_rel.as_deref()
+                                == Some(rel_path.as_str())
+                            {
+                                self.ui.file_browser.selected_rel = Some(dst_rel);
+                            }
+                            self.sync_file_browser();
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Renamed to '{new_name}'"), toast_exp);
+                        }
+                        Err(err) => self.ui.file_browser.set_status_toast(err, toast_exp),
+                    }
+                }
+                FileBrowserAction::DuplicateEntry(rel_path) => {
+                    let res = self
+                        .file_manager
+                        .as_ref()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.duplicate_entry(&rel_path));
+                    match res {
+                        Ok(dst_rel) => {
+                            let label = dst_rel.rsplit('/').next().unwrap_or(&dst_rel);
+                            self.sync_file_browser();
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Duplicated '{label}'"), toast_exp);
+                        }
+                        Err(err) => self.ui.file_browser.set_status_toast(err, toast_exp),
+                    }
+                }
+                FileBrowserAction::CopyEntry {
+                    rel_path,
+                    display_name,
+                    ..
+                } => {
+                    let res = self
+                        .file_manager
+                        .as_mut()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.set_clipboard(ClipboardMode::Copy, &rel_path));
+                    match res {
+                        Ok(()) => {
+                            self.ui.file_browser.clipboard_label = Some(display_name.clone());
+                            self.ui.file_browser.clipboard_is_cut = false;
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Copied '{display_name}'"), toast_exp);
+                        }
+                        Err(err) => self.ui.file_browser.set_status_toast(err, toast_exp),
+                    }
+                }
+                FileBrowserAction::CutEntry {
+                    rel_path,
+                    display_name,
+                    ..
+                } => {
+                    let res = self
+                        .file_manager
+                        .as_mut()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.set_clipboard(ClipboardMode::Cut, &rel_path));
+                    match res {
+                        Ok(()) => {
+                            self.ui.file_browser.clipboard_label = Some(display_name.clone());
+                            self.ui.file_browser.clipboard_is_cut = true;
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Cut '{display_name}'"), toast_exp);
+                        }
+                        Err(err) => self.ui.file_browser.set_status_toast(err, toast_exp),
+                    }
+                }
+                FileBrowserAction::PasteIntoCurrent => {
+                    let res = self
+                        .file_manager
+                        .as_mut()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.paste_into_current());
+                    match res {
+                        Ok(dst_rel) => {
+                            let label = dst_rel.rsplit('/').next().unwrap_or(&dst_rel);
+                            self.sync_file_browser();
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Pasted '{label}'"), toast_exp);
+                        }
+                        Err(err) => self.ui.file_browser.set_status_toast(err, toast_exp),
+                    }
+                }
+                FileBrowserAction::DeleteEntry(rel_path) => {
+                    let res = self
+                        .file_manager
+                        .as_ref()
+                        .ok_or_else(|| "No active project".to_string())
+                        .and_then(|fm| fm.delete_entry(&rel_path));
+                    match res {
+                        Ok(()) => {
+                            if self.ui.file_browser.selected_rel.as_deref()
+                                == Some(rel_path.as_str())
+                            {
+                                self.ui.file_browser.selected_rel = None;
+                            }
+                            let label = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                            self.sync_file_browser();
+                            self.ui
+                                .file_browser
+                                .set_status_toast(format!("Deleted '{label}'"), toast_exp);
+                        }
+                        Err(err) => self.ui.file_browser.set_status_toast(err, toast_exp),
+                    }
+                }
+                FileBrowserAction::OpenFile(rel_path) => {
+                    let label = rel_path.rsplit('/').next().unwrap_or(&rel_path);
+                    if let Some(scene_file) = rel_path.strip_prefix("scenes/") {
+                        if let Some(stem) = scene_file.strip_suffix(".json") {
+                            if !stem.contains('/') {
+                                self.ui.switch_scene(stem);
+                                self.ui
+                                    .file_browser
+                                    .set_status_toast(format!("Opened scene '{stem}'"), toast_exp);
+                                continue;
+                            }
+                        }
+                    }
+                    self.ui
+                        .file_browser
+                        .set_status_toast(format!("Opened '{label}'"), toast_exp);
+                    self.ui.log_info(format!("Opened file '{rel_path}'"));
+                }
+                FileBrowserAction::AssignAsAlbedo(_) | FileBrowserAction::AssignAsEmission(_) => {}
+            }
+        }
+    }
+
+    fn deliver_imported_file(&mut self, filename: &str, data: &[u8]) -> bool {
+        self.ensure_file_manager();
+        let toast_exp = self.elapsed_secs() + 3.0;
+        let res = self
+            .file_manager
+            .as_ref()
+            .ok_or_else(|| "No active project".to_string())
+            .and_then(|fm| fm.import_bytes_into_current(filename, data));
+        match res {
+            Ok(dst_rel) => {
+                let display = dst_rel.rsplit('/').next().unwrap_or(filename);
+                self.sync_file_browser();
+                self.ui
+                    .file_browser
+                    .set_status_toast(format!("Imported {display}"), toast_exp);
+                self.ui.log_info(format!("Imported '{dst_rel}'"));
+                true
+            }
+            Err(err) => {
+                self.ui
+                    .file_browser
+                    .set_status_toast(format!("Import failed: {err}"), toast_exp);
+                self.ui.log_error(format!("Import failed: {err}"));
+                false
+            }
+        }
+    }
+
+    fn sync_object_materials(&self, params: &mut LiveSceneParams) {
+        params.object_materials.clear();
+        let project_root = self
+            .file_manager
+            .as_ref()
+            .map(|fm| fm.root().to_path_buf())
+            .or_else(|| {
+                self.ui
+                    .active_project
+                    .as_deref()
+                    .map(|p| self.ui.storage.project_dir(p))
+            });
+        let resolve_tex = |raw: &str| -> Option<String> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let p = Path::new(trimmed);
+            if p.is_absolute() {
+                return Some(trimmed.to_string());
+            }
+            if let Some(root) = project_root.as_ref() {
+                Some(root.join(trimmed).to_string_lossy().into_owned())
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        for node in &self.ui.scene.nodes {
+            if !self.ui.scene.is_effectively_visible(node.id)
+                || node.kind.primitive_shape().is_none()
+            {
+                continue;
+            }
+            let albedo_tex_path = node
+                .material
+                .albedo_texture
+                .as_deref()
+                .and_then(resolve_tex);
+            let emission_tex_path = node
+                .material
+                .emission_texture
+                .as_deref()
+                .and_then(resolve_tex);
+            let emission_strength = node.material.emission_strength.max(0.0);
+            if albedo_tex_path.is_some() || emission_tex_path.is_some() || emission_strength > 0.0 {
+                params.object_materials.insert(
+                    node.id as u64,
+                    SceneObjectMaterial {
+                        emission_color: node.material.emission_color,
+                        emission_strength,
+                        albedo_tex_path,
+                        emission_tex_path,
+                    },
+                );
+            }
+        }
+    }
+
+    fn sync_selection_highlight(&mut self, params: &mut LiveSceneParams) {
+        self.ui.sync_selection_with_explorer();
+        params.selected_ids.clear();
+        if !self.ui.playtest_running {
+            for id in self.ui.scene.effective_selected_ids() {
+                params.selected_ids.push(id as u64);
+            }
+        }
+        params.highlight_selected =
+            !self.ui.playtest_running && self.ui.settings.highlight_selected_outline;
+    }
+
+    fn sync_camera_lock_and_tick(&self, scene: &mut super::SharedEditorScene, dt: f32) {
+        if !self.ui.playtest_running && self.ui.camera_locked_to_selection {
+            let world_pos = self.ui.selected_node_id.and_then(|id| {
+                scene
+                    .selected_world_origin(id as u64)
+                    .or_else(|| self.ui.scene.node_by_id(id).map(|n| n.transform.position))
+            });
+            if let Some(pos) = world_pos {
+                scene.params.set_camera_lock(true, Some(pos));
+            } else {
+                scene.params.set_camera_lock(false, None);
+            }
+        } else {
+            scene.params.set_camera_lock(false, None);
+        }
+        scene.params.focus_lerp_speed = self.ui.settings.focus_lerp_speed;
+        scene.params.tick_camera_smooth(dt);
+    }
+
+    fn update_cached_render_params_fast(
+        &mut self,
+        src: &LiveSceneParams,
+        viewport_rect_px: Option<[f32; 4]>,
+    ) {
+        let dst = &mut self.cached_render_params;
+        dst.camera_yaw = src.camera_yaw;
+        dst.camera_pitch = src.camera_pitch;
+        dst.camera_dist = src.camera_dist;
+        dst.camera_target = src.camera_target;
+        dst.is_ortho = src.is_ortho;
+        dst.focus_target_goal = src.focus_target_goal;
+        dst.focus_distance_goal = src.focus_distance_goal;
+        dst.camera_locked_to_selection = src.camera_locked_to_selection;
+        dst.focus_lerp_speed = src.focus_lerp_speed;
+        dst.gizmo_mode = src.gizmo_mode;
+        dst.active_gizmo_axis = src.active_gizmo_axis;
+        dst.snap_enabled = src.snap_enabled;
+        dst.selected_node_id = src.selected_node_id;
+        dst.selected_origin = src.selected_origin;
+        dst.selected_ids.clear();
+        dst.selected_ids.extend_from_slice(&src.selected_ids);
+        dst.highlight_selected = src.highlight_selected;
+        dst.active_camera_override = None;
+        dst.viewport_rect_px = viewport_rect_px;
     }
 
     fn apply_pending_storage_root_if_idle(&mut self) {
@@ -318,6 +774,7 @@ impl StudioHost {
 
     fn sync_scene_metadata_for_playtest(&self, scene: &mut super::SharedEditorScene) {
         self.ui.sync_to_live_params(&mut scene.params);
+        self.sync_object_materials(&mut scene.params);
         scene.physics_configs.clear();
         scene.parent_map.clear();
         scene.camera_nodes.clear();
@@ -477,12 +934,22 @@ impl StudioHost {
                 }
                 StudioAction::FocusNode(node_id) => {
                     if let Some(node) = self.ui.scene.node_by_id(node_id) {
-                        scene.params.camera_target = node.transform.position;
+                        let world_pos = scene
+                            .selected_world_origin(node_id as u64)
+                            .unwrap_or(node.transform.position);
                         let max_scale = node.transform.scale[0]
                             .abs()
                             .max(node.transform.scale[1].abs())
                             .max(node.transform.scale[2].abs());
-                        scene.params.camera_dist = (max_scale * 3.5).clamp(2.5, 25.0);
+                        let dist = (max_scale * 3.5).clamp(2.5, 25.0);
+                        if self.ui.settings.smooth_camera_focus {
+                            scene.params.teleport_focus_to(world_pos, Some(dist));
+                        } else {
+                            scene.params.camera_target = world_pos;
+                            scene.params.camera_dist = dist;
+                            scene.params.focus_target_goal = None;
+                            scene.params.focus_distance_goal = None;
+                        }
                     }
                 }
                 StudioAction::TapPick3D(nx, ny) => {
@@ -490,6 +957,7 @@ impl StudioHost {
                     let new_sel = hit.map(|id| id as u32);
                     if self.ui.selected_node_id != new_sel {
                         self.ui.selected_node_id = new_sel;
+                        self.ui.scene.select_node(new_sel);
                         self.ui.bump_scene_revision();
                     }
                     scene.params.selected_node_id = hit;
@@ -621,6 +1089,7 @@ impl StudioHost {
                         None
                     };
                     self.ui.sync_to_live_params(&mut scene.params);
+                    self.sync_object_materials(&mut scene.params);
                     let out_str = out_path.to_string_lossy().to_string();
                     let msg = scene.export_project_pak(
                         &app_name,
@@ -883,7 +1352,11 @@ impl StudioHost {
             );
         });
 
-        let render_params: LiveSceneParams = if let Ok(mut scene) = super::scene_state().lock() {
+        self.ensure_file_manager();
+        self.process_file_browser_actions();
+        self.autosave_settings_if_dirty();
+
+        if let Ok(mut scene) = super::scene_state().lock() {
             if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
                 if vw > 1.0 && vh > 1.0 {
                     self.last_viewport_rect_logical = [vx / ppp, vy / ppp, vw / ppp, vh / ppp];
@@ -924,6 +1397,8 @@ impl StudioHost {
 
             self.apply_studio_actions(&mut scene, frame_out.actions);
             self.apply_pending_storage_root_if_idle();
+            self.sync_selection_highlight(&mut scene.params);
+            self.sync_camera_lock_and_tick(&mut scene, dt);
 
             if self.ui.playtest_running {
                 self.last_synced_playtest = true;
@@ -953,16 +1428,24 @@ impl StudioHost {
                     self.revalidate_selected_node();
                     self.ui.bump_scene_revision();
                     self.ui.sync_to_live_params(&mut scene.params);
+                    self.sync_object_materials(&mut scene.params);
+                    self.sync_selection_highlight(&mut scene.params);
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
                 }
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                 let mut rp = scene.render_params();
                 rp.viewport_rect_px = frame_out.viewport_rect_px;
-                rp
+                self.cached_render_params = rp;
+                self.cached_render_params_valid = true;
             } else {
-                if self.last_synced_revision != self.ui.scene_revision || self.last_synced_playtest {
+                let needs_full_sync = self.last_synced_revision != self.ui.scene_revision
+                    || self.last_synced_playtest
+                    || !self.cached_render_params_valid;
+                if needs_full_sync {
                     self.ui.sync_to_live_params(&mut scene.params);
+                    self.sync_object_materials(&mut scene.params);
+                    self.sync_selection_highlight(&mut scene.params);
                     scene.parent_map.clear();
                     for node in &self.ui.scene.nodes {
                         if let Some(pid) = node.parent_id {
@@ -971,15 +1454,20 @@ impl StudioHost {
                     }
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
+                    scene.params.viewport_rect_px = frame_out.viewport_rect_px;
+                    let mut rp = scene.render_params();
+                    rp.viewport_rect_px = frame_out.viewport_rect_px;
+                    self.cached_render_params = rp;
+                    self.cached_render_params_valid = true;
+                } else {
+                    scene.params.viewport_rect_px = frame_out.viewport_rect_px;
+                    self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
                 }
-                scene.params.viewport_rect_px = frame_out.viewport_rect_px;
-                let mut rp = scene.render_params();
-                rp.viewport_rect_px = frame_out.viewport_rect_px;
-                rp
             }
         } else {
-            LiveSceneParams::default()
-        };
+            self.cached_render_params = LiveSceneParams::default();
+            self.cached_render_params_valid = false;
+        }
 
         let primitives = self
             .egui_ctx
@@ -991,7 +1479,7 @@ impl StudioHost {
                 match &mut backend.0 {
                     super::LiveBackend::Vulkan(v) => {
                         if let Err(err) = v.render_frame_with_egui(
-                            &render_params,
+                            &self.cached_render_params,
                             full_output.pixels_per_point,
                             &full_output.textures_delta,
                             &primitives,
@@ -1001,7 +1489,7 @@ impl StudioHost {
                     }
                     super::LiveBackend::Gles(_) => {
                         backend.0.render_frame_with_egui(
-                            &render_params,
+                            &self.cached_render_params,
                             full_output.pixels_per_point,
                             &full_output.textures_delta,
                             &primitives,
@@ -1014,7 +1502,7 @@ impl StudioHost {
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (render_params, primitives, full_output.textures_delta);
+            let _ = (&self.cached_render_params, primitives, full_output.textures_delta);
         }
 
         self.wants_keyboard = full_output.platform_output.ime.is_some();
@@ -1026,6 +1514,23 @@ static STUDIO_HOST: OnceLock<Mutex<StudioHost>> = OnceLock::new();
 
 fn studio_host() -> &'static Mutex<StudioHost> {
     STUDIO_HOST.get_or_init(|| Mutex::new(StudioHost::new()))
+}
+
+pub(crate) fn studio_set_config_dir(dir: PathBuf) {
+    if let Ok(mut host) = studio_host().lock() {
+        host.set_config_dir(dir);
+    }
+}
+
+pub(crate) fn studio_poll_import_request() -> bool {
+    IMPORT_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn studio_deliver_imported_file(filename: &str, data: &[u8]) -> bool {
+    if let Ok(mut host) = studio_host().lock() {
+        return host.deliver_imported_file(filename, data);
+    }
+    false
 }
 
 #[unsafe(no_mangle)]
@@ -1665,13 +2170,218 @@ mod tests {
             s.script_source = "on once { log(2) }".to_owned();
         }
 
+        host.ui.settings.smooth_camera_focus = true;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(cube_id)]);
+        assert_eq!(scene.params.focus_target_goal, Some([4.0, 2.0, -3.0]));
+        assert!((scene.params.focus_distance_goal.unwrap() - 14.0).abs() < 1e-4);
+        for _ in 0..120 {
+            scene.params.tick_camera_smooth(0.016);
+        }
+        assert!((scene.params.camera_target[0] - 4.0).abs() < 1e-2);
+        assert!((scene.params.camera_target[1] - 2.0).abs() < 1e-2);
+        assert!((scene.params.camera_target[2] + 3.0).abs() < 1e-2);
+        assert!((scene.params.camera_dist - 14.0).abs() < 1e-2);
+
+        host.ui.settings.smooth_camera_focus = false;
+        scene.params.camera_target = [0.0, 0.0, 0.0];
+        scene.params.camera_dist = 5.0;
         host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(cube_id)]);
         assert_eq!(scene.params.camera_target, [4.0, 2.0, -3.0]);
         assert!((scene.params.camera_dist - 14.0).abs() < 1e-4);
+        assert!(scene.params.focus_target_goal.is_none());
 
         host.sync_scene_metadata_for_playtest(&mut scene);
         assert!(scene.node_scripts.contains_key(&u64::from(cube_id)));
         assert!(!scene.node_scripts.contains_key(&u64::from(script_id)));
         assert!(!scene.node_scripts.contains_key(&u64::from(hidden_script_id)));
+    }
+
+    #[test]
+    fn config_dir_loads_and_autosaves_studio_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_studio_host_cfg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut host = StudioHost::new();
+        host.set_config_dir(dir.clone());
+        host.ui.settings.show_grid = false;
+        host.ui.settings.focus_lerp_speed = 18.0;
+        host.ui.settings.highlight_selected_outline = false;
+        host.ui.settings_dirty = true;
+        host.autosave_settings_if_dirty();
+        assert!(!host.ui.settings_dirty);
+        assert!(dir.join("studio_settings.json").exists());
+
+        let mut host2 = StudioHost::new();
+        host2.set_config_dir(dir.clone());
+        assert!(!host2.ui.settings.show_grid);
+        assert!(!host2.ui.show_grid);
+        assert!((host2.ui.settings.focus_lerp_speed - 18.0).abs() < 1e-5);
+        assert!(!host2.ui.settings.highlight_selected_outline);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_browser_actions_and_import_flow_work_end_to_end() {
+        use bbe_editor_ui::file_browser::FileBrowserAction;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_studio_host_fb_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut host = StudioHost::new();
+        host.ui.set_storage_root(dir.clone());
+        host.ui
+            .storage
+            .create_project("TestProj", "empty_3d")
+            .unwrap();
+        host.ui.open_project("TestProj");
+        host.ensure_file_manager();
+        assert!(host.file_manager.is_some());
+
+        host.ui.pending_import_request = true;
+        host.process_file_browser_actions();
+        assert!(super::studio_poll_import_request());
+        assert!(!super::studio_poll_import_request());
+
+        host.ui
+            .pending_file_actions
+            .push(FileBrowserAction::CreateFolder("textures".to_string()));
+        host.ui
+            .pending_file_actions
+            .push(FileBrowserAction::Navigate("textures".to_string()));
+        host.process_file_browser_actions();
+        assert_eq!(host.ui.file_browser.current_rel, "textures");
+
+        let ok = host.deliver_imported_file("brick.png", &[137, 80, 78, 71]);
+        assert!(ok);
+        assert!(host
+            .ui
+            .available_textures
+            .contains(&"textures/brick.png".to_string()));
+        assert!(host
+            .ui
+            .file_browser
+            .entries
+            .iter()
+            .any(|e| e.name == "brick.png" && e.kind_tag == "texture"));
+        assert!(host
+            .ui
+            .file_browser
+            .status_toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Imported brick.png")));
+
+        host.ui
+            .pending_file_actions
+            .push(FileBrowserAction::DuplicateEntry(
+                "textures/brick.png".to_string(),
+            ));
+        host.ui.pending_file_actions.push(FileBrowserAction::CopyEntry {
+            rel_path: "textures/brick.png".to_string(),
+            display_name: "brick.png".to_string(),
+            is_dir: false,
+        });
+        host.ui.pending_file_actions.push(FileBrowserAction::NavigateUp);
+        host.ui
+            .pending_file_actions
+            .push(FileBrowserAction::PasteIntoCurrent);
+        host.process_file_browser_actions();
+        assert_eq!(host.ui.file_browser.current_rel, "");
+        assert!(host
+            .ui
+            .file_browser
+            .entries
+            .iter()
+            .any(|e| e.name == "brick.png"));
+
+        host.ui
+            .pending_file_actions
+            .push(FileBrowserAction::DeleteEntry("brick.png".to_string()));
+        host.process_file_browser_actions();
+        assert!(!host
+            .ui
+            .file_browser
+            .entries
+            .iter()
+            .any(|e| e.name == "brick.png"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn object_materials_selection_highlight_and_camera_lock_sync() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_studio_host_mat_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut host = StudioHost::new();
+        host.ui.set_storage_root(dir.clone());
+        host.ui
+            .storage
+            .create_project("MatProj", "empty_3d")
+            .unwrap();
+        host.ui.open_project("MatProj");
+        host.ensure_file_manager();
+
+        let cube_a = host.ui.scene.add_node(NodeKind::Cube, None);
+        let cube_b = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(n) = host.ui.scene.node_by_id_mut(cube_a) {
+            n.transform.position = [3.0, 1.5, -2.0];
+            n.material.albedo_texture = Some("textures/albedo.png".to_string());
+            n.material.emission_texture = Some("textures/emit.png".to_string());
+            n.material.emission_color = [1.0, 0.5, 0.2];
+            n.material.emission_strength = 2.5;
+        }
+        host.ui.selected_node_id = Some(cube_a);
+        host.ui.explorer_state.multi_select_mode = true;
+        host.ui.explorer_state.multi_selected_ids.insert(cube_a);
+        host.ui.explorer_state.multi_selected_ids.insert(cube_b);
+        host.ui.settings.highlight_selected_outline = true;
+        host.ui.camera_locked_to_selection = true;
+
+        let mut scene = SharedEditorScene::default();
+        host.ui.sync_to_live_params(&mut scene.params);
+        host.sync_object_materials(&mut scene.params);
+        host.sync_selection_highlight(&mut scene.params);
+        host.sync_camera_lock_and_tick(&mut scene, 0.016);
+
+        let mat = scene
+            .params
+            .object_materials
+            .get(&(cube_a as u64))
+            .expect("material entry");
+        assert!(mat
+            .albedo_tex_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("textures/albedo.png")));
+        assert!(mat
+            .emission_tex_path
+            .as_deref()
+            .is_some_and(|p| p.ends_with("textures/emit.png")));
+        assert_eq!(mat.emission_color, [1.0, 0.5, 0.2]);
+        assert!((mat.emission_strength - 2.5).abs() < 1e-5);
+
+        assert!(scene.params.highlight_selected);
+        assert!(scene.params.selected_ids.contains(&(cube_a as u64)));
+        assert!(scene.params.selected_ids.contains(&(cube_b as u64)));
+        assert!(scene.params.camera_locked_to_selection);
+        assert_eq!(scene.params.focus_target_goal, Some([3.0, 1.5, -2.0]));
+
+        host.ui.camera_locked_to_selection = false;
+        host.sync_camera_lock_and_tick(&mut scene, 0.016);
+        assert!(!scene.params.camera_locked_to_selection);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

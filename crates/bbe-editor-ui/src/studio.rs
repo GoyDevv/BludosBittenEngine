@@ -3,7 +3,11 @@ use crate::color_picker::{
     ActiveColorPicker, ColorPickerOutcome, ColorTarget, ColorWheelPickerState,
     render_color_wheel_modal,
 };
-use crate::explorer::{render_create_node_modal, render_explorer_card};
+use crate::dock::{self, DockLayout, DockPanelId, DockZone, DockZoneRects};
+use crate::explorer::{
+    self, ExplorerContextAction, ExplorerInteractionState, render_create_node_modal,
+};
+use crate::file_browser::{self, FileBrowserAction, FileBrowserState};
 use crate::icons;
 use crate::modal::show_draggable_modal;
 use crate::model::{
@@ -11,18 +15,19 @@ use crate::model::{
     UndoStack, WorkspaceMode,
 };
 use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_windowed_playtest};
-use crate::properties::{
-    compute_inspector_split_x, inspector_checkbox_row, inspector_kv_row, render_properties_card,
-};
+use crate::properties::render_properties_card_with_assets;
+use crate::settings::{self, SettingsCategory, StudioSettings};
 use crate::theme::{DockMetrics, Palette, apply_input_visuals, apply_studio_theme};
-use crate::viewport::{render_2d_canvas, render_3d_viewport_overlay};
+use crate::viewport::{
+    camera_focus_lock_enabled, render_2d_canvas, render_3d_viewport_overlay, set_camera_focus_lock,
+};
 use bbe_bb::{LineIndex, compile_source};
 use bbe_engine::PlaytestState;
 use bbe_renderer::mesh::{LiveLight, LiveSceneObject};
 use bbe_renderer::vulkan_live::{LiveSceneParams, PlaytestCameraOverride};
 use egui::{
-    Align, Align2, Area, Button, CentralPanel, Color32, ComboBox, CornerRadius, CursorIcon, FontId,
-    Frame, Id, Key, Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    Align, Align2, Area, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame,
+    Id, Key, Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
     TopBottomPanel, UiBuilder, Vec2, pos2, vec2,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -224,13 +229,7 @@ pub fn compute_dock_rects(
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum SettingsTab {
-    General,
-    Viewport,
-    Project,
-    Export,
-}
+pub type SettingsTab = SettingsCategory;
 
 pub struct BbeStudioUi {
     pub storage: StorageManager,
@@ -256,7 +255,17 @@ pub struct BbeStudioUi {
     pub bottom_tab: BottomTab,
     pub active_script_tab: ScriptTab,
     pub panel_layout: PanelLayoutState,
-    pub settings_tab: SettingsTab,
+    pub dock: DockLayout,
+    pub file_browser: FileBrowserState,
+    pub settings: StudioSettings,
+    pub settings_tab: SettingsCategory,
+    pub settings_dirty: bool,
+    pub explorer_state: ExplorerInteractionState,
+    pub available_textures: Vec<String>,
+    pub pending_file_actions: Vec<FileBrowserAction>,
+    pub pending_import_request: bool,
+    pub camera_locked_to_selection: bool,
+    pub node_clipboard: Option<(u32, bool)>,
     pub explorer_search: String,
     pub explorer_search_visible: bool,
     pub properties_filter: String,
@@ -353,7 +362,17 @@ impl BbeStudioUi {
             bottom_tab: BottomTab::Script,
             active_script_tab: ScriptTab::Main,
             panel_layout: PanelLayoutState::default(),
-            settings_tab: SettingsTab::General,
+            dock: DockLayout::default(),
+            file_browser: FileBrowserState::default(),
+            settings: StudioSettings::default(),
+            settings_tab: SettingsCategory::General,
+            settings_dirty: false,
+            explorer_state: ExplorerInteractionState::default(),
+            available_textures: Vec::new(),
+            pending_file_actions: Vec::new(),
+            pending_import_request: false,
+            camera_locked_to_selection: false,
+            node_clipboard: None,
             explorer_search: String::new(),
             explorer_search_visible: true,
             properties_filter: String::new(),
@@ -836,9 +855,196 @@ impl BbeStudioUi {
         if let Some(new_id) = self.scene.duplicate_node(id) {
             self.expand_ancestors(new_id);
             self.selected_node_id = Some(new_id);
+            self.scene.select_node(Some(new_id));
             self.dirty = true;
             self.bump_scene_revision();
             self.log_info(format!("Duplicated node #{id}"));
+        }
+    }
+
+    pub fn apply_settings(&mut self) {
+        self.show_grid = self.settings.show_grid;
+        self.wireframe = self.settings.wireframe_shading;
+        self.is_ortho = self.settings.orthographic;
+        self.snap_enabled = self.settings.snap_transforms;
+        self.show_stats = self.settings.show_fps_overlay;
+        self.scene.post_process.bloom_enabled = self.settings.bloom_enabled;
+        self.scene.post_process.bloom_intensity = self.settings.bloom_intensity;
+        self.scene.post_process.tonemap_mode = self.settings.tonemap_mode;
+        self.scene.post_process.exposure = self.settings.exposure;
+        self.project_settings.target_fps = self.settings.target_fps;
+        self.bump_scene_revision();
+    }
+
+    pub fn drain_file_actions(&mut self) -> Vec<FileBrowserAction> {
+        std::mem::take(&mut self.pending_file_actions)
+    }
+
+    pub fn take_import_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_import_request)
+    }
+
+    pub fn sync_selection_with_explorer(&mut self) {
+        self.scene.selected_id = self.selected_node_id;
+        if self.explorer_state.multi_select_mode {
+            let mut ids: Vec<u32> = self
+                .explorer_state
+                .multi_selected_ids
+                .iter()
+                .copied()
+                .filter(|id| self.scene.node_by_id(*id).is_some())
+                .collect();
+            ids.sort_unstable();
+            self.scene.selected_ids = ids;
+        } else {
+            self.scene.selected_ids.clear();
+        }
+        self.explorer_state.clipboard_has_node = self.node_clipboard.is_some();
+    }
+
+    pub fn handle_explorer_context_action(
+        &mut self,
+        action: ExplorerContextAction,
+        actions: &mut Vec<StudioAction>,
+    ) {
+        match action {
+            ExplorerContextAction::AddChildNode(id) => {
+                self.selected_node_id = Some(id);
+                self.scene.select_node(Some(id));
+                self.open_create_node_modal();
+            }
+            ExplorerContextAction::Duplicate(id) => {
+                self.duplicate_selected_or(id);
+            }
+            ExplorerContextAction::Rename(id) => {
+                if let Some(node) = self.scene.node_by_id(id) {
+                    if node.kind != NodeKind::Environment {
+                        self.renaming_node_id = Some(id);
+                        self.rename_node_buf = node.name.clone();
+                    }
+                }
+            }
+            ExplorerContextAction::CopyNode(id) => {
+                if self
+                    .scene
+                    .node_by_id(id)
+                    .is_some_and(|n| n.kind != NodeKind::Environment)
+                {
+                    self.node_clipboard = Some((id, false));
+                    self.explorer_state.clipboard_has_node = true;
+                    self.log_info(format!("Copied node #{id}"));
+                }
+            }
+            ExplorerContextAction::CutNode(id) => {
+                if self
+                    .scene
+                    .node_by_id(id)
+                    .is_some_and(|n| n.kind != NodeKind::Environment)
+                {
+                    self.node_clipboard = Some((id, true));
+                    self.explorer_state.clipboard_has_node = true;
+                    self.log_info(format!("Cut node #{id}"));
+                }
+            }
+            ExplorerContextAction::PasteNode(target_parent_id) => {
+                if let Some((src_id, is_cut)) = self.node_clipboard {
+                    if self.scene.node_by_id(src_id).is_some()
+                        && self.scene.node_by_id(target_parent_id).is_some()
+                    {
+                        if is_cut {
+                            self.push_undo();
+                            if self.scene.reparent_node(src_id, target_parent_id) {
+                                self.node_clipboard = None;
+                                self.explorer_state.clipboard_has_node = false;
+                                self.selected_node_id = Some(src_id);
+                                self.scene.select_node(Some(src_id));
+                                self.expand_ancestors(src_id);
+                                self.dirty = true;
+                                self.bump_scene_revision();
+                                self.log_info(format!("Moved node #{src_id}"));
+                            }
+                        } else {
+                            self.push_undo();
+                            if let Some(new_id) = self.scene.duplicate_node(src_id) {
+                                if self.scene.can_reparent(new_id, target_parent_id) {
+                                    let _ = self.scene.reparent_node(new_id, target_parent_id);
+                                }
+                                self.selected_node_id = Some(new_id);
+                                self.scene.select_node(Some(new_id));
+                                self.expand_ancestors(new_id);
+                                self.dirty = true;
+                                self.bump_scene_revision();
+                                self.log_info(format!("Pasted node #{new_id}"));
+                            }
+                        }
+                    } else {
+                        self.node_clipboard = None;
+                        self.explorer_state.clipboard_has_node = false;
+                    }
+                }
+            }
+            ExplorerContextAction::FocusCamera(id) => {
+                self.selected_node_id = Some(id);
+                self.scene.select_node(Some(id));
+                actions.push(StudioAction::FocusNode(id));
+            }
+            ExplorerContextAction::ToggleVisibility(id) => {
+                self.push_undo();
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.visible = !node.visible;
+                    self.dirty = true;
+                    self.bump_scene_revision();
+                }
+            }
+            ExplorerContextAction::UnparentToRoot(id) => {
+                if let Some(env_id) = self.scene.environment_id() {
+                    self.push_undo();
+                    if self.scene.reparent_node(id, env_id) {
+                        self.expand_ancestors(id);
+                        self.dirty = true;
+                        self.bump_scene_revision();
+                        self.log_info(format!("Unparented node #{id} to Environment"));
+                    }
+                }
+            }
+            ExplorerContextAction::GroupSelected => {
+                self.sync_selection_with_explorer();
+                let target_ids = if !self.scene.selected_ids.is_empty() {
+                    self.scene.selected_ids.clone()
+                } else {
+                    self.selected_node_id.into_iter().collect::<Vec<_>>()
+                };
+                self.push_undo();
+                if let Some(group_id) = self.scene.group_nodes(&target_ids) {
+                    self.selected_node_id = Some(group_id);
+                    self.explorer_state.multi_select_mode = false;
+                    self.explorer_state.multi_selected_ids.clear();
+                    self.expand_ancestors(group_id);
+                    self.dirty = true;
+                    self.bump_scene_revision();
+                    self.log_info(format!("Grouped {} node(s)", target_ids.len()));
+                }
+            }
+            ExplorerContextAction::Ungroup(id) => {
+                self.push_undo();
+                if self.scene.ungroup_node(id) {
+                    self.selected_node_id = self.scene.selected_id;
+                    if self.scene.selected_ids.len() > 1 {
+                        self.explorer_state.multi_select_mode = true;
+                        self.explorer_state.multi_selected_ids =
+                            self.scene.selected_ids.iter().copied().collect();
+                    } else {
+                        self.explorer_state.multi_select_mode = false;
+                        self.explorer_state.multi_selected_ids.clear();
+                    }
+                    self.dirty = true;
+                    self.bump_scene_revision();
+                    self.log_info(format!("Ungrouped node #{id}"));
+                }
+            }
+            ExplorerContextAction::Delete(id) => {
+                self.delete_node_by_id(id);
+            }
         }
     }
 
@@ -1304,38 +1510,41 @@ impl BbeStudioUi {
                 .inner_margin(Margin::same(6)),
         };
 
+        if self.selected_node_id.is_none() && self.scene.selected_id.is_none() {
+            self.camera_locked_to_selection = false;
+            set_camera_focus_lock(ctx, false);
+        } else {
+            self.camera_locked_to_selection = camera_focus_lock_enabled(ctx);
+        }
+        self.sync_selection_with_explorer();
+
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
+        if self
+            .dock
+            .tick_animations(dt, self.settings.panel_animation_speed)
+        {
+            ctx.request_repaint();
+        }
+        self.dock.bottom_expanded = self.bottom_expanded;
+
         CentralPanel::default()
             .frame(central_frame)
             .show(ctx, |ui| {
                 let outer = ui.clip_rect();
                 let area = ui.max_rect();
-                let initial_rects = compute_dock_rects(
-                    area,
-                    &self.panel_layout,
-                    self.explorer_minimized,
-                    self.properties_minimized,
-                    self.bottom_expanded,
-                );
+                let initial_zones = self.compute_effective_dock_zones(area);
 
                 let modal_open = self.any_modal_open();
                 let (left_hovered, right_hovered, bottom_hovered) = if !modal_open {
-                    self.handle_dock_splitters(ui, area, initial_rects)
+                    self.handle_dock_zone_splitters(ui, area, &initial_zones)
                 } else {
                     self.panel_layout.active_splitter = None;
                     (false, false, false)
                 };
 
-                let rects = compute_dock_rects(
-                    area,
-                    &self.panel_layout,
-                    self.explorer_minimized,
-                    self.properties_minimized,
-                    self.bottom_expanded,
-                );
-                let left_rect = rects.left_rect;
-                let right_rect = rects.right_rect;
-                let vp_rect = rects.vp_rect;
-                let dock_rect = rects.dock_rect;
+                self.dock.bottom_expanded = self.bottom_expanded;
+                let zones = self.compute_effective_dock_zones(area);
+                let vp_rect = zones.viewport;
 
                 if self.workspace_mode == WorkspaceMode::Mode3D {
                     let p = ui.painter();
@@ -1367,11 +1576,20 @@ impl BbeStudioUi {
                     );
                 }
 
-                render_explorer_card(self, ui, left_rect);
-                render_properties_card(self, ui, right_rect);
-
-                if let Some(dr) = dock_rect {
-                    render_bottom_dock_card(self, ui, dr);
+                if let Some(r) = zones.left_top {
+                    self.render_dock_zone(ui, DockZone::LeftTop, r, &mut actions);
+                }
+                if let Some(r) = zones.left_bottom {
+                    self.render_dock_zone(ui, DockZone::LeftBottom, r, &mut actions);
+                }
+                if let Some(r) = zones.right_top {
+                    self.render_dock_zone(ui, DockZone::RightTop, r, &mut actions);
+                }
+                if let Some(r) = zones.right_bottom {
+                    self.render_dock_zone(ui, DockZone::RightBottom, r, &mut actions);
+                }
+                if let Some(r) = zones.bottom {
+                    self.render_dock_zone(ui, DockZone::Bottom, r, &mut actions);
                 }
 
                 match self.workspace_mode {
@@ -1398,13 +1616,14 @@ impl BbeStudioUi {
                     }
                 }
 
-                self.paint_dock_splitter_handles(
+                self.paint_dock_zone_splitters(
                     ui,
-                    rects,
+                    &zones,
                     left_hovered,
                     right_hovered,
                     bottom_hovered,
                 );
+                dock::render_drop_overlay(ctx, area, &mut self.dock);
             });
 
         let viewport_rect_px = if self.playtest_running
@@ -1424,83 +1643,369 @@ impl BbeStudioUi {
         }
     }
 
-    fn handle_dock_splitters(
+    fn compute_effective_dock_zones(&self, area: Rect) -> DockZoneRects {
+        let mut zones = self.dock.compute_zone_rects(area);
+        let gap = DockMetrics::GAP;
+        if self.explorer_minimized && self.dock.has_left() {
+            let rail = Rect::from_min_size(area.min, vec2(DockMetrics::COLLAPSED_RAIL_W, area.height()));
+            zones.left_top = Some(rail);
+            zones.left_bottom = None;
+            zones.viewport.min.x = (rail.right() + gap).min(zones.viewport.max.x);
+            if let Some(ref mut b) = zones.bottom {
+                b.min.x = zones.viewport.min.x;
+            }
+        }
+        if self.properties_minimized && self.dock.has_right() {
+            let rail = Rect::from_min_max(
+                pos2(area.right() - DockMetrics::COLLAPSED_RAIL_W, area.top()),
+                area.max,
+            );
+            zones.right_top = Some(rail);
+            zones.right_bottom = None;
+            zones.viewport.max.x = (rail.left() - gap).max(zones.viewport.min.x);
+            if let Some(ref mut b) = zones.bottom {
+                b.max.x = zones.viewport.max.x;
+            }
+        }
+        zones
+    }
+
+    fn render_dock_zone(
+        &mut self,
+        ui: &mut egui::Ui,
+        zone: DockZone,
+        zone_rect: Rect,
+        actions: &mut Vec<StudioAction>,
+    ) {
+        let is_left_min =
+            self.explorer_minimized && matches!(zone, DockZone::LeftTop | DockZone::LeftBottom);
+        let is_right_min =
+            self.properties_minimized && matches!(zone, DockZone::RightTop | DockZone::RightBottom);
+
+        let active_panel = match zone {
+            DockZone::LeftTop => self.dock.left_top.as_ref().map(|g| g.active),
+            DockZone::LeftBottom => self.dock.left_bottom.as_ref().map(|g| g.active),
+            DockZone::RightTop => self.dock.right_top.as_ref().map(|g| g.active),
+            DockZone::RightBottom => self.dock.right_bottom.as_ref().map(|g| g.active),
+            DockZone::Bottom => self.dock.bottom.as_ref().map(|g| g.active),
+        };
+        let Some(panel_id) = active_panel else {
+            return;
+        };
+
+        let mut close_clicked: Option<DockPanelId> = None;
+        let content_rect = if is_left_min || is_right_min {
+            zone_rect
+        } else {
+            let tab_h = 26.0;
+            let tab_rect = Rect::from_min_size(zone_rect.min, vec2(zone_rect.width(), tab_h));
+            ui.scope_builder(UiBuilder::new().max_rect(tab_rect), |ui| {
+                ui.shrink_clip_rect(tab_rect);
+                let (group_opt, dragging, drag_origin) = match zone {
+                    DockZone::LeftTop => (
+                        self.dock.left_top.as_mut(),
+                        &mut self.dock.dragging_panel,
+                        &mut self.dock.drag_origin,
+                    ),
+                    DockZone::LeftBottom => (
+                        self.dock.left_bottom.as_mut(),
+                        &mut self.dock.dragging_panel,
+                        &mut self.dock.drag_origin,
+                    ),
+                    DockZone::RightTop => (
+                        self.dock.right_top.as_mut(),
+                        &mut self.dock.dragging_panel,
+                        &mut self.dock.drag_origin,
+                    ),
+                    DockZone::RightBottom => (
+                        self.dock.right_bottom.as_mut(),
+                        &mut self.dock.dragging_panel,
+                        &mut self.dock.drag_origin,
+                    ),
+                    DockZone::Bottom => (
+                        self.dock.bottom.as_mut(),
+                        &mut self.dock.dragging_panel,
+                        &mut self.dock.drag_origin,
+                    ),
+                };
+                if let Some(group) = group_opt {
+                    dock::render_tab_bar(ui, group, dragging, drag_origin, &mut close_clicked);
+                }
+            });
+            Rect::from_min_max(
+                pos2(zone_rect.left(), (zone_rect.top() + tab_h + 2.0).min(zone_rect.bottom())),
+                zone_rect.max,
+            )
+        };
+
+        if let Some(closed) = close_clicked {
+            self.dock.remove_panel(closed);
+            if !self.dock.has_bottom() {
+                self.bottom_expanded = false;
+            }
+            return;
+        }
+
+        match panel_id {
+            DockPanelId::Explorer => {
+                let mut state = std::mem::take(&mut self.explorer_state);
+                state.clipboard_has_node = self.node_clipboard.is_some();
+                let ctx_actions =
+                    explorer::render_explorer_card_with_state(self, ui, content_rect, &mut state);
+                self.explorer_state = state;
+                self.sync_selection_with_explorer();
+                for act in ctx_actions {
+                    self.handle_explorer_context_action(act, actions);
+                }
+            }
+            DockPanelId::Files => {
+                let selected_ids = self.scene.effective_selected_ids();
+                let target_ids = if selected_ids.is_empty() {
+                    self.selected_node_id.into_iter().collect::<Vec<_>>()
+                } else {
+                    selected_ids
+                };
+                let has_selected_3d = target_ids.iter().any(|&id| {
+                    self.scene.node_by_id(id).is_some_and(|n| {
+                        matches!(
+                            n.kind,
+                            NodeKind::Cube
+                                | NodeKind::Sphere
+                                | NodeKind::Cylinder
+                                | NodeKind::Capsule
+                                | NodeKind::Plane
+                        )
+                    })
+                });
+                let long_press_secs = (self.settings.long_press_ms as f64) / 1000.0;
+                let mut fb_actions = Vec::new();
+                ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
+                    ui.shrink_clip_rect(content_rect);
+                    Frame::new()
+                        .fill(Palette::BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_min_size(ui.available_size());
+                            file_browser::render_file_browser(
+                                ui,
+                                &mut self.file_browser,
+                                has_selected_3d,
+                                long_press_secs,
+                                &mut fb_actions,
+                            );
+                        });
+                });
+                for act in fb_actions {
+                    match act {
+                        FileBrowserAction::AssignAsAlbedo(tex_path) => {
+                            if !target_ids.is_empty() {
+                                self.push_undo();
+                                let mut updated = 0usize;
+                                for &id in &target_ids {
+                                    if let Some(node) = self.scene.node_by_id_mut(id) {
+                                        node.material.albedo_texture = Some(tex_path.clone());
+                                        updated += 1;
+                                    }
+                                }
+                                if updated > 0 {
+                                    self.dirty = true;
+                                    self.bump_scene_revision();
+                                    self.log_info(format!(
+                                        "Assigned albedo texture '{tex_path}' to {updated} node(s)"
+                                    ));
+                                }
+                            }
+                        }
+                        FileBrowserAction::AssignAsEmission(tex_path) => {
+                            if !target_ids.is_empty() {
+                                self.push_undo();
+                                let mut updated = 0usize;
+                                for &id in &target_ids {
+                                    if let Some(node) = self.scene.node_by_id_mut(id) {
+                                        node.material.emission_texture = Some(tex_path.clone());
+                                        if node.material.emission_strength == 0.0 {
+                                            node.material.emission_strength = 1.5;
+                                        }
+                                        updated += 1;
+                                    }
+                                }
+                                if updated > 0 {
+                                    self.dirty = true;
+                                    self.bump_scene_revision();
+                                    self.log_info(format!(
+                                        "Assigned emission texture '{tex_path}' to {updated} node(s)"
+                                    ));
+                                }
+                            }
+                        }
+                        FileBrowserAction::RequestImport => {
+                            self.pending_import_request = true;
+                        }
+                        other => {
+                            self.pending_file_actions.push(other);
+                        }
+                    }
+                }
+            }
+            DockPanelId::Properties => {
+                self.sync_selection_with_explorer();
+                let textures = self.available_textures.clone();
+                render_properties_card_with_assets(self, ui, content_rect, &textures);
+            }
+            DockPanelId::Output => {
+                render_bottom_dock_card(self, ui, content_rect);
+            }
+        }
+    }
+
+    fn handle_dock_zone_splitters(
         &mut self,
         ui: &mut egui::Ui,
         area: Rect,
-        rects: DockRects,
+        zones: &DockZoneRects,
     ) -> (bool, bool, bool) {
         let hit_t = DockMetrics::SPLITTER_HIT_THICKNESS;
         let gap = DockMetrics::GAP;
 
-        let left_cx = rects.left_rect.right() + gap * 0.5;
-        let left_hit = Rect::from_center_size(
-            pos2(left_cx, area.center().y),
-            vec2(hit_t, area.height()),
-        );
-        let left_resp = ui.interact(
-            left_hit,
-            Id::new("bbe_splitter_left"),
-            Sense::click_and_drag(),
-        );
-        if left_resp.hovered() || left_resp.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
-        }
-        if left_resp.double_clicked() {
-            self.explorer_minimized = false;
-            self.panel_layout.explorer_width = DockMetrics::EXPLORER_DEFAULT_W;
-        }
-        if left_resp.drag_started() || left_resp.dragged() {
-            self.panel_layout.active_splitter = Some(DockSplitter::Left);
-            if let Some(pos) = left_resp.interact_pointer_pos() {
-                let target_w = (pos.x - area.left()).max(0.0);
-                if target_w < DockMetrics::EXPLORER_COLLAPSE_THRESHOLD {
-                    self.explorer_minimized = true;
-                } else {
-                    self.explorer_minimized = false;
-                    self.panel_layout.explorer_width =
-                        target_w.clamp(DockMetrics::EXPLORER_MIN_W, DockMetrics::EXPLORER_MAX_W);
+        let mut left_hovered = false;
+        if let Some(left_ref) = zones.left_top.or(zones.left_bottom) {
+            let left_cx = left_ref.right() + gap * 0.5;
+            let left_hit = Rect::from_center_size(
+                pos2(left_cx, area.center().y),
+                vec2(hit_t, area.height()),
+            );
+            let left_resp = ui.interact(
+                left_hit,
+                Id::new("bbe_splitter_left"),
+                Sense::click_and_drag(),
+            );
+            left_hovered = left_resp.hovered() || left_resp.dragged();
+            if left_hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            if left_resp.double_clicked() {
+                self.explorer_minimized = false;
+                self.panel_layout.explorer_width = DockMetrics::EXPLORER_DEFAULT_W;
+                self.dock.set_left_width_target(DockMetrics::EXPLORER_DEFAULT_W);
+            }
+            if left_resp.drag_started() || left_resp.dragged() {
+                self.panel_layout.active_splitter = Some(DockSplitter::Left);
+                if let Some(pos) = left_resp.interact_pointer_pos() {
+                    let target_w = (pos.x - area.left()).max(0.0);
+                    if target_w < DockMetrics::EXPLORER_COLLAPSE_THRESHOLD {
+                        self.explorer_minimized = true;
+                    } else {
+                        self.explorer_minimized = false;
+                        let clamped = target_w
+                            .clamp(DockMetrics::EXPLORER_MIN_W, DockMetrics::EXPLORER_MAX_W);
+                        self.panel_layout.explorer_width = clamped;
+                        self.dock.set_left_width_target(clamped);
+                    }
                 }
             }
         }
 
-        let right_cx = rects.right_rect.left() - gap * 0.5;
-        let right_hit = Rect::from_center_size(
-            pos2(right_cx, area.center().y),
-            vec2(hit_t, area.height()),
-        );
-        let right_resp = ui.interact(
-            right_hit,
-            Id::new("bbe_splitter_right"),
-            Sense::click_and_drag(),
-        );
-        if right_resp.hovered() || right_resp.dragged() {
-            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        if let (Some(lt), Some(lb)) = (zones.left_top, zones.left_bottom) {
+            let split_cy = (lt.bottom() + lb.top()) * 0.5;
+            let split_hit = Rect::from_center_size(
+                pos2(lt.center().x, split_cy),
+                vec2(lt.width(), hit_t),
+            );
+            let split_resp = ui.interact(
+                split_hit,
+                Id::new("bbe_splitter_left_v"),
+                Sense::click_and_drag(),
+            );
+            if split_resp.hovered() || split_resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            if split_resp.double_clicked() {
+                self.dock.set_left_split_ratio_target(0.5);
+            }
+            if split_resp.drag_started() || split_resp.dragged() {
+                if let Some(pos) = split_resp.interact_pointer_pos() {
+                    if area.height() > 1.0 {
+                        let ratio = ((pos.y - area.top()) / area.height()).clamp(0.2, 0.8);
+                        self.dock.set_left_split_ratio_target(ratio);
+                    }
+                }
+            }
         }
-        if right_resp.double_clicked() {
-            self.properties_minimized = false;
-            self.panel_layout.properties_width = DockMetrics::PROPERTIES_DEFAULT_W;
+
+        let mut right_hovered = false;
+        if let Some(right_ref) = zones.right_top.or(zones.right_bottom) {
+            let right_cx = right_ref.left() - gap * 0.5;
+            let right_hit = Rect::from_center_size(
+                pos2(right_cx, area.center().y),
+                vec2(hit_t, area.height()),
+            );
+            let right_resp = ui.interact(
+                right_hit,
+                Id::new("bbe_splitter_right"),
+                Sense::click_and_drag(),
+            );
+            right_hovered = right_resp.hovered() || right_resp.dragged();
+            if right_hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            }
+            if right_resp.double_clicked() {
+                self.properties_minimized = false;
+                self.panel_layout.properties_width = DockMetrics::PROPERTIES_DEFAULT_W;
+                self.dock
+                    .set_right_width_target(DockMetrics::PROPERTIES_DEFAULT_W);
+            }
+            if right_resp.drag_started() || right_resp.dragged() {
+                self.panel_layout.active_splitter = Some(DockSplitter::Right);
+                if let Some(pos) = right_resp.interact_pointer_pos() {
+                    let target_w = (area.right() - pos.x).max(0.0);
+                    if target_w < DockMetrics::PROPERTIES_COLLAPSE_THRESHOLD {
+                        self.properties_minimized = true;
+                    } else {
+                        self.properties_minimized = false;
+                        let clamped = target_w
+                            .clamp(DockMetrics::PROPERTIES_MIN_W, DockMetrics::PROPERTIES_MAX_W);
+                        self.panel_layout.properties_width = clamped;
+                        self.dock.set_right_width_target(clamped);
+                    }
+                }
+            }
         }
-        if right_resp.drag_started() || right_resp.dragged() {
-            self.panel_layout.active_splitter = Some(DockSplitter::Right);
-            if let Some(pos) = right_resp.interact_pointer_pos() {
-                let target_w = (area.right() - pos.x).max(0.0);
-                if target_w < DockMetrics::PROPERTIES_COLLAPSE_THRESHOLD {
-                    self.properties_minimized = true;
-                } else {
-                    self.properties_minimized = false;
-                    self.panel_layout.properties_width = target_w
-                        .clamp(DockMetrics::PROPERTIES_MIN_W, DockMetrics::PROPERTIES_MAX_W);
+
+        if let (Some(rt), Some(rb)) = (zones.right_top, zones.right_bottom) {
+            let split_cy = (rt.bottom() + rb.top()) * 0.5;
+            let split_hit = Rect::from_center_size(
+                pos2(rt.center().x, split_cy),
+                vec2(rt.width(), hit_t),
+            );
+            let split_resp = ui.interact(
+                split_hit,
+                Id::new("bbe_splitter_right_v"),
+                Sense::click_and_drag(),
+            );
+            if split_resp.hovered() || split_resp.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical);
+            }
+            if split_resp.double_clicked() {
+                self.dock.set_right_split_ratio_target(0.5);
+            }
+            if split_resp.drag_started() || split_resp.dragged() {
+                if let Some(pos) = split_resp.interact_pointer_pos() {
+                    if area.height() > 1.0 {
+                        let ratio = ((pos.y - area.top()) / area.height()).clamp(0.2, 0.8);
+                        self.dock.set_right_split_ratio_target(ratio);
+                    }
                 }
             }
         }
 
         let mut bottom_hovered = false;
-        if self.bottom_expanded && rects.dock_rect.is_some() {
-            let bot_cy = rects.vp_rect.bottom() + gap * 0.5;
+        if self.bottom_expanded && zones.bottom.is_some() {
+            let bot_cy = zones.viewport.bottom() + gap * 0.5;
             let bot_hit = Rect::from_center_size(
-                pos2(rects.vp_rect.center().x, bot_cy),
-                vec2(rects.vp_rect.width(), hit_t),
+                pos2(zones.viewport.center().x, bot_cy),
+                vec2(zones.viewport.width(), hit_t),
             );
             let bot_resp = ui.interact(
                 bot_hit,
@@ -1513,6 +2018,8 @@ impl BbeStudioUi {
             }
             if bot_resp.double_clicked() {
                 self.panel_layout.bottom_dock_height = DockMetrics::BOTTOM_DEFAULT_H;
+                self.dock
+                    .set_bottom_height_target(DockMetrics::BOTTOM_DEFAULT_H);
             }
             if bot_resp.drag_started() || bot_resp.dragged() {
                 self.panel_layout.active_splitter = Some(DockSplitter::Bottom);
@@ -1523,8 +2030,9 @@ impl BbeStudioUi {
                     } else {
                         let max_h = (area.height() * DockMetrics::BOTTOM_MAX_FRAC)
                             .max(DockMetrics::BOTTOM_MIN_H);
-                        self.panel_layout.bottom_dock_height =
-                            target_h.clamp(DockMetrics::BOTTOM_MIN_H, max_h);
+                        let clamped = target_h.clamp(DockMetrics::BOTTOM_MIN_H, max_h);
+                        self.panel_layout.bottom_dock_height = clamped;
+                        self.dock.set_bottom_height_target(clamped);
                     }
                 }
             }
@@ -1534,17 +2042,13 @@ impl BbeStudioUi {
             self.panel_layout.active_splitter = None;
         }
 
-        (
-            left_resp.hovered() || left_resp.dragged(),
-            right_resp.hovered() || right_resp.dragged(),
-            bottom_hovered,
-        )
+        (left_hovered, right_hovered, bottom_hovered)
     }
 
-    fn paint_dock_splitter_handles(
+    fn paint_dock_zone_splitters(
         &self,
         ui: &mut egui::Ui,
-        rects: DockRects,
+        zones: &DockZoneRects,
         left_hovered: bool,
         right_hovered: bool,
         bottom_hovered: bool,
@@ -1552,33 +2056,37 @@ impl BbeStudioUi {
         let p = ui.painter();
         let gap = DockMetrics::GAP;
 
-        let left_col = if self.panel_layout.active_splitter == Some(DockSplitter::Left) {
-            Palette::ACCENT
-        } else if left_hovered {
-            Palette::BORDER_BRIGHT
-        } else {
-            Palette::BORDER
-        };
-        let left_pill = Rect::from_center_size(
-            pos2(rects.left_rect.right() + gap * 0.5, rects.left_rect.center().y),
-            vec2(3.0, 32.0),
-        );
-        p.rect_filled(left_pill, CornerRadius::same(2), left_col);
+        if let Some(left_ref) = zones.left_top.or(zones.left_bottom) {
+            let left_col = if self.panel_layout.active_splitter == Some(DockSplitter::Left) {
+                Palette::ACCENT
+            } else if left_hovered {
+                Palette::BORDER_BRIGHT
+            } else {
+                Palette::BORDER
+            };
+            let left_pill = Rect::from_center_size(
+                pos2(left_ref.right() + gap * 0.5, zones.viewport.center().y),
+                vec2(3.0, 32.0),
+            );
+            p.rect_filled(left_pill, CornerRadius::same(2), left_col);
+        }
 
-        let right_col = if self.panel_layout.active_splitter == Some(DockSplitter::Right) {
-            Palette::ACCENT
-        } else if right_hovered {
-            Palette::BORDER_BRIGHT
-        } else {
-            Palette::BORDER
-        };
-        let right_pill = Rect::from_center_size(
-            pos2(rects.right_rect.left() - gap * 0.5, rects.right_rect.center().y),
-            vec2(3.0, 32.0),
-        );
-        p.rect_filled(right_pill, CornerRadius::same(2), right_col);
+        if let Some(right_ref) = zones.right_top.or(zones.right_bottom) {
+            let right_col = if self.panel_layout.active_splitter == Some(DockSplitter::Right) {
+                Palette::ACCENT
+            } else if right_hovered {
+                Palette::BORDER_BRIGHT
+            } else {
+                Palette::BORDER
+            };
+            let right_pill = Rect::from_center_size(
+                pos2(right_ref.left() - gap * 0.5, zones.viewport.center().y),
+                vec2(3.0, 32.0),
+            );
+            p.rect_filled(right_pill, CornerRadius::same(2), right_col);
+        }
 
-        if self.bottom_expanded && rects.dock_rect.is_some() {
+        if self.bottom_expanded && zones.bottom.is_some() {
             let bot_col = if self.panel_layout.active_splitter == Some(DockSplitter::Bottom) {
                 Palette::ACCENT
             } else if bottom_hovered {
@@ -1587,7 +2095,10 @@ impl BbeStudioUi {
                 Palette::BORDER
             };
             let bot_pill = Rect::from_center_size(
-                pos2(rects.vp_rect.center().x, rects.vp_rect.bottom() + gap * 0.5),
+                pos2(
+                    zones.viewport.center().x,
+                    zones.viewport.bottom() + gap * 0.5,
+                ),
                 vec2(36.0, 3.0),
             );
             p.rect_filled(bot_pill, CornerRadius::same(2), bot_col);
@@ -2850,356 +3361,33 @@ impl BbeStudioUi {
         }
 
         if self.settings_modal {
-            let mut close = false;
-            let mut export_action: Option<StudioAction> = None;
-            let mut save_proj_settings = false;
-            let mut reset_layout = false;
-            let mut viewport_changed = false;
-
-            let outcome = show_draggable_modal(
+            let proj_name = self
+                .active_project
+                .clone()
+                .unwrap_or_else(|| self.project_settings.app_name.clone());
+            let proj_path = self.storage.project_dir(&proj_name);
+            let proj_path_str = proj_path.display().to_string();
+            let mut export_requested = false;
+            let changed = settings::render_settings_modal(
                 ctx,
-                "bbe_settings_modal",
-                "Studio Settings",
-                vec2(520.0, 348.0),
-                false,
-                |ui| {
-                    let avail = ui.max_rect();
-                    let sidebar_w = 138.0_f32.min((avail.width() * 0.34).max(96.0));
-                    let sidebar_rect =
-                        Rect::from_min_size(avail.min, vec2(sidebar_w, avail.height()));
-                    let divider_x = sidebar_rect.right() + 6.0;
-                    let content_rect = Rect::from_min_max(
-                        pos2(divider_x + 8.0, avail.top()),
-                        avail.max,
-                    );
-
-                    ui.scope_builder(UiBuilder::new().max_rect(sidebar_rect), |ui| {
-                        ui.set_clip_rect(sidebar_rect);
-                        ui.spacing_mut().item_spacing.y = 3.0;
-                        for (tab, icon, label) in [
-                            (SettingsTab::General, icons::SLIDERS_HORIZONTAL, "General"),
-                            (SettingsTab::Viewport, icons::EYE, "Viewport"),
-                            (SettingsTab::Project, icons::FOLDER_OPEN, "Project"),
-                            (SettingsTab::Export, icons::PACKAGE, "Export"),
-                        ] {
-                            let active = self.settings_tab == tab;
-                            let (r, resp) = ui.allocate_exact_size(
-                                vec2(sidebar_rect.width(), 28.0),
-                                Sense::click(),
-                            );
-                            if active {
-                                ui.painter().rect_filled(
-                                    r,
-                                    CornerRadius::same(6),
-                                    Palette::BG_ACTIVE,
-                                );
-                                ui.painter().rect_filled(
-                                    Rect::from_min_size(
-                                        pos2(r.left() + 2.0, r.top() + 5.0),
-                                        vec2(3.0, r.height() - 10.0),
-                                    ),
-                                    CornerRadius::same(2),
-                                    Palette::ACCENT,
-                                );
-                            } else if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    r,
-                                    CornerRadius::same(6),
-                                    Palette::BG_ELEVATED,
-                                );
-                            }
-                            let col = if active {
-                                Palette::TEXT_PRIMARY
-                            } else {
-                                Palette::TEXT_SECONDARY
-                            };
-                            ui.painter().text(
-                                pos2(r.left() + 12.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                format!("{icon}  {label}"),
-                                FontId::proportional(11.0),
-                                col,
-                            );
-                            if resp.clicked() {
-                                self.settings_tab = tab;
-                            }
-                        }
-                    });
-
-                    ui.painter().line_segment(
-                        [pos2(divider_x, avail.top()), pos2(divider_x, avail.bottom())],
-                        Stroke::new(1.0_f32, Palette::BORDER),
-                    );
-
-                    ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
-                        ui.set_clip_rect(content_rect);
-                        ScrollArea::vertical()
-                            .id_salt("bbe_settings_scroll")
-                            .auto_shrink([false, false])
-                            .max_height(content_rect.height())
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                let split_x = compute_inspector_split_x(ui);
-                                match self.settings_tab {
-                                    SettingsTab::General => {
-                                        settings_section_title(ui, "Editor");
-                                        inspector_checkbox_row(
-                                            ui,
-                                            split_x,
-                                            "Performance Stats",
-                                            &mut self.show_stats,
-                                        );
-                                        inspector_checkbox_row(
-                                            ui,
-                                            split_x,
-                                            "UI Overlay",
-                                            &mut self.ui_overlay_enabled,
-                                        );
-                                        ui.add_space(10.0);
-                                        if ui
-                                            .add_sized(
-                                                vec2(ui.available_width(), 26.0),
-                                                Button::new(
-                                                    RichText::new("Reset Panel Layout")
-                                                        .size(10.5)
-                                                        .color(Palette::TEXT_PRIMARY),
-                                                )
-                                                .fill(Palette::BG_SURFACE)
-                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                                .corner_radius(CornerRadius::same(5)),
-                                            )
-                                            .clicked()
-                                        {
-                                            reset_layout = true;
-                                        }
-                                    }
-                                    SettingsTab::Viewport => {
-                                        settings_section_title(ui, "3D Viewport");
-                                        if inspector_checkbox_row(
-                                            ui,
-                                            split_x,
-                                            "Show Grid",
-                                            &mut self.show_grid,
-                                        ) {
-                                            viewport_changed = true;
-                                        }
-                                        if inspector_checkbox_row(
-                                            ui,
-                                            split_x,
-                                            "Wireframe Shading",
-                                            &mut self.wireframe,
-                                        ) {
-                                            viewport_changed = true;
-                                        }
-                                        if inspector_checkbox_row(
-                                            ui,
-                                            split_x,
-                                            "Orthographic",
-                                            &mut self.is_ortho,
-                                        ) {
-                                            viewport_changed = true;
-                                        }
-                                        if inspector_checkbox_row(
-                                            ui,
-                                            split_x,
-                                            "Snap Transforms",
-                                            &mut self.snap_enabled,
-                                        ) {
-                                            viewport_changed = true;
-                                        }
-                                    }
-                                    SettingsTab::Project => {
-                                        settings_section_title(ui, "Application");
-                                        inspector_kv_row(ui, split_x, "App Name", |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.project_settings.app_name,
-                                                )
-                                                .desired_width(f32::INFINITY),
-                                            );
-                                        });
-                                        inspector_kv_row(ui, split_x, "Package ID", |ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.project_settings.package_id,
-                                                )
-                                                .desired_width(f32::INFINITY),
-                                            );
-                                        });
-                                        inspector_kv_row(ui, split_x, "Target FPS", |ui| {
-                                            ui.add_sized(
-                                                vec2(ui.available_width(), 20.0),
-                                                egui::DragValue::new(
-                                                    &mut self.project_settings.target_fps,
-                                                )
-                                                .range(30..=144),
-                                            );
-                                        });
-                                        inspector_kv_row(ui, split_x, "Orientation", |ui| {
-                                            let w = ui.available_width();
-                                            ComboBox::from_id_salt("settings_orient")
-                                                .width(w)
-                                                .selected_text(&self.project_settings.orientation)
-                                                .show_ui(ui, |ui| {
-                                                    ui.selectable_value(
-                                                        &mut self.project_settings.orientation,
-                                                        "Landscape".to_string(),
-                                                        "Landscape",
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut self.project_settings.orientation,
-                                                        "Portrait".to_string(),
-                                                        "Portrait",
-                                                    );
-                                                    ui.selectable_value(
-                                                        &mut self.project_settings.orientation,
-                                                        "Auto".to_string(),
-                                                        "Auto",
-                                                    );
-                                                });
-                                        });
-                                        ui.add_space(10.0);
-                                        if ui
-                                            .add_sized(
-                                                vec2(ui.available_width(), 26.0),
-                                                Button::new(
-                                                    RichText::new("Save Project Settings")
-                                                        .size(10.5)
-                                                        .strong()
-                                                        .color(Palette::BG_DEEP),
-                                                )
-                                                .fill(Palette::ACCENT)
-                                                .stroke(Stroke::NONE)
-                                                .corner_radius(CornerRadius::same(6)),
-                                            )
-                                            .clicked()
-                                        {
-                                            save_proj_settings = true;
-                                        }
-                                    }
-                                    SettingsTab::Export => {
-                                        settings_section_title(ui, "Package (.bbpak)");
-                                        let proj_name = self
-                                            .active_project
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                self.project_settings.app_name.clone()
-                                            });
-                                        let out_path = self
-                                            .storage
-                                            .project_dir(&proj_name)
-                                            .join(format!(
-                                                "{}.bbpak",
-                                                self.project_settings.app_name
-                                            ));
-                                        inspector_kv_row(ui, split_x, "App", |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&self.project_settings.app_name)
-                                                        .size(10.5)
-                                                        .color(Palette::TEXT_PRIMARY),
-                                                )
-                                                .truncate()
-                                                .selectable(false),
-                                            );
-                                        });
-                                        inspector_kv_row(ui, split_x, "Package", |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(
-                                                        &self.project_settings.package_id,
-                                                    )
-                                                    .size(10.5)
-                                                    .color(Palette::TEXT_SECONDARY),
-                                                )
-                                                .truncate()
-                                                .selectable(false),
-                                            );
-                                        });
-                                        inspector_kv_row(ui, split_x, "Output", |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(out_path.display().to_string())
-                                                        .size(9.5)
-                                                        .color(Palette::TEXT_MUTED),
-                                                )
-                                                .truncate()
-                                                .selectable(false),
-                                            );
-                                        });
-                                        ui.add_space(10.0);
-                                        if ui
-                                            .add_sized(
-                                                vec2(ui.available_width(), 28.0),
-                                                Button::new(
-                                                    RichText::new(format!(
-                                                        "{}  Export .bbpak",
-                                                        icons::PACKAGE
-                                                    ))
-                                                    .size(11.0)
-                                                    .strong()
-                                                    .color(Palette::BG_DEEP),
-                                                )
-                                                .fill(Palette::ACCENT)
-                                                .stroke(Stroke::NONE)
-                                                .corner_radius(CornerRadius::same(6)),
-                                            )
-                                            .clicked()
-                                        {
-                                            export_action = Some(StudioAction::ExportBbpak {
-                                                app_name: self.project_settings.app_name.clone(),
-                                                package_id: self
-                                                    .project_settings
-                                                    .package_id
-                                                    .clone(),
-                                                out_path,
-                                            });
-                                        }
-                                    }
-                                }
-                            });
-                    });
-                },
-                |ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Close")
-                                    .size(11.0)
-                                    .color(Palette::TEXT_SECONDARY),
-                            )
-                            .fill(Palette::BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(68.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        close = true;
-                    }
-                },
+                &mut self.settings_modal,
+                &mut self.settings_tab,
+                &mut self.settings,
+                &proj_name,
+                &proj_path_str,
+                &mut export_requested,
             );
-
-            if reset_layout {
-                self.panel_layout = PanelLayoutState::default();
-                self.explorer_minimized = false;
-                self.properties_minimized = false;
+            if changed {
+                self.settings_dirty = true;
+                self.apply_settings();
             }
-            if viewport_changed {
-                self.bump_scene_revision();
-            }
-            if save_proj_settings {
-                if let Some(proj) = self.active_project.clone() {
-                    let _ = self
-                        .storage
-                        .save_project_settings(&proj, &self.project_settings);
-                    self.log_info("Saved project settings.");
-                }
-            }
-            if let Some(act) = export_action {
-                actions.push(act);
-                self.settings_modal = false;
-            } else if close || outcome.closed {
+            if export_requested {
+                let out_path = proj_path.join(format!("{}.bbpak", self.project_settings.app_name));
+                actions.push(StudioAction::ExportBbpak {
+                    app_name: self.project_settings.app_name.clone(),
+                    package_id: self.project_settings.package_id.clone(),
+                    out_path,
+                });
                 self.settings_modal = false;
             }
         }
@@ -3394,16 +3582,6 @@ impl BbeStudioUi {
             }
         }
     }
-}
-
-fn settings_section_title(ui: &mut egui::Ui, title: &str) {
-    ui.label(
-        RichText::new(title)
-            .size(10.5)
-            .strong()
-            .color(Palette::TEXT_PRIMARY),
-    );
-    ui.add_space(4.0);
 }
 
 fn hub_menu_item(ui: &mut egui::Ui, icon: &str, label: &str, color: Color32) -> bool {

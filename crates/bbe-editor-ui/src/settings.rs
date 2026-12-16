@@ -1,0 +1,1517 @@
+use crate::icons;
+use crate::modal::show_draggable_modal;
+use crate::theme::{Palette, apply_input_visuals};
+use egui::{
+    Align, Button, ComboBox, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
+    ScrollArea, Sense, Slider, Stroke, UiBuilder, pos2, vec2,
+};
+use serde::{Deserialize, Serialize};
+use std::ops::RangeInclusive;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsCategory {
+    General,
+    Viewport,
+    Camera,
+    Rendering,
+    Physics,
+    Editor,
+    Project,
+    Export,
+}
+
+impl SettingsCategory {
+    pub const ALL: &'static [SettingsCategory] = &[
+        SettingsCategory::General,
+        SettingsCategory::Viewport,
+        SettingsCategory::Camera,
+        SettingsCategory::Rendering,
+        SettingsCategory::Physics,
+        SettingsCategory::Editor,
+        SettingsCategory::Project,
+        SettingsCategory::Export,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SettingsCategory::General => "General",
+            SettingsCategory::Viewport => "Viewport",
+            SettingsCategory::Camera => "Camera",
+            SettingsCategory::Rendering => "Rendering",
+            SettingsCategory::Physics => "Physics",
+            SettingsCategory::Editor => "Editor",
+            SettingsCategory::Project => "Project",
+            SettingsCategory::Export => "Export",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            SettingsCategory::General => icons::SLIDERS_HORIZONTAL,
+            SettingsCategory::Viewport => icons::GRID_3X3,
+            SettingsCategory::Camera => icons::CAMERA,
+            SettingsCategory::Rendering => icons::SPARKLES,
+            SettingsCategory::Physics => icons::ATOM,
+            SettingsCategory::Editor => icons::LAYOUT_DASHBOARD,
+            SettingsCategory::Project => icons::FOLDER,
+            SettingsCategory::Export => icons::PACKAGE,
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            SettingsCategory::General => "Autosave, interface scaling, and history limits",
+            SettingsCategory::Viewport => "Grid overlays, shading modes, and transform snapping",
+            SettingsCategory::Camera => "Field of view, clipping planes, and orbit navigation",
+            SettingsCategory::Rendering => "Shadows, post-processing, tonemapping, and frame pacing",
+            SettingsCategory::Physics => "Gravity, solver precision, and default collider rules",
+            SettingsCategory::Editor => "Touch gestures, panel motion, and gizmo visual aids",
+            SettingsCategory::Project => "Active project metadata and workspace location",
+            SettingsCategory::Export => "Package and deploy the active project",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StudioSettings {
+    pub autosave_enabled: bool,
+    pub autosave_interval_secs: u32,
+    pub confirm_before_quit: bool,
+    pub show_fps_overlay: bool,
+    pub ui_scale: f32,
+    pub compact_inspector: bool,
+    pub undo_history_limit: u32,
+
+    pub show_grid: bool,
+    pub grid_subdivisions: u32,
+    pub grid_size: f32,
+    pub wireframe_shading: bool,
+    pub orthographic: bool,
+    pub snap_transforms: bool,
+    pub translate_snap: f32,
+    pub rotate_snap_deg: f32,
+    pub scale_snap: f32,
+    pub show_orientation_cube: bool,
+    pub show_collider_wireframes: bool,
+
+    pub fov_deg: f32,
+    pub near_clip: f32,
+    pub far_clip: f32,
+    pub orbit_sensitivity: f32,
+    pub pan_sensitivity: f32,
+    pub zoom_sensitivity: f32,
+    pub invert_orbit_y: bool,
+    pub smooth_camera_focus: bool,
+    pub focus_lerp_speed: f32,
+
+    pub shadow_enabled: bool,
+    pub shadow_bias: f32,
+    pub bloom_enabled: bool,
+    pub bloom_intensity: f32,
+    pub tonemap_mode: u32,
+    pub exposure: f32,
+    pub msaa_samples: u32,
+    pub vsync_mailbox: bool,
+    pub target_fps: u32,
+
+    pub gravity_y: f32,
+    pub solver_iterations: u32,
+    pub fixed_timestep_hz: u32,
+    pub default_colliders_on_primitives: bool,
+    pub ccd_default: bool,
+
+    pub long_press_ms: u32,
+    pub panel_animation_speed: f32,
+    pub show_gizmo_labels: bool,
+    pub highlight_selected_outline: bool,
+}
+
+impl Default for StudioSettings {
+    fn default() -> Self {
+        Self {
+            autosave_enabled: true,
+            autosave_interval_secs: 60,
+            confirm_before_quit: true,
+            show_fps_overlay: true,
+            ui_scale: 1.0,
+            compact_inspector: false,
+            undo_history_limit: 128,
+
+            show_grid: true,
+            grid_subdivisions: 10,
+            grid_size: 1.0,
+            wireframe_shading: false,
+            orthographic: false,
+            snap_transforms: false,
+            translate_snap: 0.5,
+            rotate_snap_deg: 15.0,
+            scale_snap: 0.1,
+            show_orientation_cube: true,
+            show_collider_wireframes: false,
+
+            fov_deg: 60.0,
+            near_clip: 0.1,
+            far_clip: 1000.0,
+            orbit_sensitivity: 1.0,
+            pan_sensitivity: 1.0,
+            zoom_sensitivity: 1.0,
+            invert_orbit_y: false,
+            smooth_camera_focus: true,
+            focus_lerp_speed: 10.0,
+
+            shadow_enabled: true,
+            shadow_bias: 0.002,
+            bloom_enabled: true,
+            bloom_intensity: 0.35,
+            tonemap_mode: 0,
+            exposure: 1.0,
+            msaa_samples: 1,
+            vsync_mailbox: true,
+            target_fps: 60,
+
+            gravity_y: -9.81,
+            solver_iterations: 8,
+            fixed_timestep_hz: 60,
+            default_colliders_on_primitives: true,
+            ccd_default: false,
+
+            long_press_ms: 420,
+            panel_animation_speed: 14.0,
+            show_gizmo_labels: true,
+            highlight_selected_outline: true,
+        }
+    }
+}
+
+fn f32_differs(a: f32, b: f32) -> bool {
+    (a - b).abs() > 1e-5
+}
+
+impl StudioSettings {
+    pub fn load_from_path(path: &Path) -> StudioSettings {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => serde_json::from_str::<StudioSettings>(&raw).unwrap_or_default(),
+            Err(_) => StudioSettings::default(),
+        }
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create settings directory: {e}"))?;
+            }
+        }
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize settings: {e}"))?;
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("studio_settings.json");
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp"));
+        std::fs::write(&tmp_path, json)
+            .map_err(|e| format!("Failed to write temporary settings file: {e}"))?;
+        if let Err(e) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to commit settings file: {e}"));
+        }
+        Ok(())
+    }
+
+    pub fn is_modified(&self) -> bool {
+        SettingsCategory::ALL
+            .iter()
+            .any(|&cat| self.category_is_modified(cat))
+    }
+
+    pub fn category_is_modified(&self, category: SettingsCategory) -> bool {
+        let d = Self::default();
+        match category {
+            SettingsCategory::General => {
+                self.autosave_enabled != d.autosave_enabled
+                    || self.autosave_interval_secs != d.autosave_interval_secs
+                    || self.confirm_before_quit != d.confirm_before_quit
+                    || self.show_fps_overlay != d.show_fps_overlay
+                    || f32_differs(self.ui_scale, d.ui_scale)
+                    || self.compact_inspector != d.compact_inspector
+                    || self.undo_history_limit != d.undo_history_limit
+            }
+            SettingsCategory::Viewport => {
+                self.show_grid != d.show_grid
+                    || self.grid_subdivisions != d.grid_subdivisions
+                    || f32_differs(self.grid_size, d.grid_size)
+                    || self.wireframe_shading != d.wireframe_shading
+                    || self.orthographic != d.orthographic
+                    || self.snap_transforms != d.snap_transforms
+                    || f32_differs(self.translate_snap, d.translate_snap)
+                    || f32_differs(self.rotate_snap_deg, d.rotate_snap_deg)
+                    || f32_differs(self.scale_snap, d.scale_snap)
+                    || self.show_orientation_cube != d.show_orientation_cube
+                    || self.show_collider_wireframes != d.show_collider_wireframes
+            }
+            SettingsCategory::Camera => {
+                f32_differs(self.fov_deg, d.fov_deg)
+                    || f32_differs(self.near_clip, d.near_clip)
+                    || f32_differs(self.far_clip, d.far_clip)
+                    || f32_differs(self.orbit_sensitivity, d.orbit_sensitivity)
+                    || f32_differs(self.pan_sensitivity, d.pan_sensitivity)
+                    || f32_differs(self.zoom_sensitivity, d.zoom_sensitivity)
+                    || self.invert_orbit_y != d.invert_orbit_y
+                    || self.smooth_camera_focus != d.smooth_camera_focus
+                    || f32_differs(self.focus_lerp_speed, d.focus_lerp_speed)
+            }
+            SettingsCategory::Rendering => {
+                self.shadow_enabled != d.shadow_enabled
+                    || f32_differs(self.shadow_bias, d.shadow_bias)
+                    || self.bloom_enabled != d.bloom_enabled
+                    || f32_differs(self.bloom_intensity, d.bloom_intensity)
+                    || self.tonemap_mode != d.tonemap_mode
+                    || f32_differs(self.exposure, d.exposure)
+                    || self.msaa_samples != d.msaa_samples
+                    || self.vsync_mailbox != d.vsync_mailbox
+                    || self.target_fps != d.target_fps
+            }
+            SettingsCategory::Physics => {
+                f32_differs(self.gravity_y, d.gravity_y)
+                    || self.solver_iterations != d.solver_iterations
+                    || self.fixed_timestep_hz != d.fixed_timestep_hz
+                    || self.default_colliders_on_primitives != d.default_colliders_on_primitives
+                    || self.ccd_default != d.ccd_default
+            }
+            SettingsCategory::Editor => {
+                self.long_press_ms != d.long_press_ms
+                    || f32_differs(self.panel_animation_speed, d.panel_animation_speed)
+                    || self.show_gizmo_labels != d.show_gizmo_labels
+                    || self.highlight_selected_outline != d.highlight_selected_outline
+            }
+            SettingsCategory::Project | SettingsCategory::Export => false,
+        }
+    }
+
+    pub fn reset_category(&mut self, category: SettingsCategory) -> bool {
+        if !self.category_is_modified(category) {
+            return false;
+        }
+        let d = Self::default();
+        match category {
+            SettingsCategory::General => {
+                self.autosave_enabled = d.autosave_enabled;
+                self.autosave_interval_secs = d.autosave_interval_secs;
+                self.confirm_before_quit = d.confirm_before_quit;
+                self.show_fps_overlay = d.show_fps_overlay;
+                self.ui_scale = d.ui_scale;
+                self.compact_inspector = d.compact_inspector;
+                self.undo_history_limit = d.undo_history_limit;
+            }
+            SettingsCategory::Viewport => {
+                self.show_grid = d.show_grid;
+                self.grid_subdivisions = d.grid_subdivisions;
+                self.grid_size = d.grid_size;
+                self.wireframe_shading = d.wireframe_shading;
+                self.orthographic = d.orthographic;
+                self.snap_transforms = d.snap_transforms;
+                self.translate_snap = d.translate_snap;
+                self.rotate_snap_deg = d.rotate_snap_deg;
+                self.scale_snap = d.scale_snap;
+                self.show_orientation_cube = d.show_orientation_cube;
+                self.show_collider_wireframes = d.show_collider_wireframes;
+            }
+            SettingsCategory::Camera => {
+                self.fov_deg = d.fov_deg;
+                self.near_clip = d.near_clip;
+                self.far_clip = d.far_clip;
+                self.orbit_sensitivity = d.orbit_sensitivity;
+                self.pan_sensitivity = d.pan_sensitivity;
+                self.zoom_sensitivity = d.zoom_sensitivity;
+                self.invert_orbit_y = d.invert_orbit_y;
+                self.smooth_camera_focus = d.smooth_camera_focus;
+                self.focus_lerp_speed = d.focus_lerp_speed;
+            }
+            SettingsCategory::Rendering => {
+                self.shadow_enabled = d.shadow_enabled;
+                self.shadow_bias = d.shadow_bias;
+                self.bloom_enabled = d.bloom_enabled;
+                self.bloom_intensity = d.bloom_intensity;
+                self.tonemap_mode = d.tonemap_mode;
+                self.exposure = d.exposure;
+                self.msaa_samples = d.msaa_samples;
+                self.vsync_mailbox = d.vsync_mailbox;
+                self.target_fps = d.target_fps;
+            }
+            SettingsCategory::Physics => {
+                self.gravity_y = d.gravity_y;
+                self.solver_iterations = d.solver_iterations;
+                self.fixed_timestep_hz = d.fixed_timestep_hz;
+                self.default_colliders_on_primitives = d.default_colliders_on_primitives;
+                self.ccd_default = d.ccd_default;
+            }
+            SettingsCategory::Editor => {
+                self.long_press_ms = d.long_press_ms;
+                self.panel_animation_speed = d.panel_animation_speed;
+                self.show_gizmo_labels = d.show_gizmo_labels;
+                self.highlight_selected_outline = d.highlight_selected_outline;
+            }
+            SettingsCategory::Project | SettingsCategory::Export => return false,
+        }
+        true
+    }
+
+    pub fn reset_all(&mut self) -> bool {
+        if !self.is_modified() {
+            return false;
+        }
+        *self = Self::default();
+        true
+    }
+}
+
+const RESET_BTN_W: f32 = 22.0;
+const SETTING_ROW_H: f32 = 26.0;
+
+fn render_reset_slot(ui: &mut egui::Ui, is_modified: bool) -> bool {
+    if is_modified {
+        let btn = Button::new(
+            RichText::new(icons::ROTATE_CCW)
+                .size(11.0)
+                .color(Palette::AMBER),
+        )
+        .fill(Palette::BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+        .corner_radius(CornerRadius::same(4));
+        ui.add_sized(vec2(RESET_BTN_W, 20.0), btn)
+            .on_hover_text("Reset to default")
+            .clicked()
+    } else {
+        ui.allocate_exact_size(vec2(RESET_BTN_W, 20.0), Sense::hover());
+        false
+    }
+}
+
+fn render_setting_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    is_modified: bool,
+    control: impl FnOnce(&mut egui::Ui) -> bool,
+) -> (bool, bool) {
+    let avail_w = ui.available_width().max(180.0);
+    let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, SETTING_ROW_H), Sense::hover());
+
+    ui.painter().line_segment(
+        [
+            pos2(row_rect.left(), row_rect.bottom()),
+            pos2(row_rect.right(), row_rect.bottom()),
+        ],
+        Stroke::new(1.0_f32, Palette::ROW_SEP),
+    );
+
+    let reset_left = (row_rect.right() - RESET_BTN_W).max(row_rect.left() + 80.0);
+    let label_w = ((avail_w - RESET_BTN_W - 12.0) * 0.44).clamp(96.0, 176.0);
+    let label_rect = Rect::from_min_max(
+        row_rect.min,
+        pos2((row_rect.left() + label_w).min(reset_left - 8.0), row_rect.max.y),
+    );
+    let control_rect = Rect::from_min_max(
+        pos2(label_rect.right() + 6.0, row_rect.min.y),
+        pos2((reset_left - 6.0).max(label_rect.right() + 12.0), row_rect.max.y),
+    );
+    let reset_rect = Rect::from_min_max(pos2(reset_left, row_rect.min.y), row_rect.max);
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.shrink_clip_rect(label_rect);
+            let label_color = if is_modified {
+                Palette::TEXT_PRIMARY
+            } else {
+                Palette::TEXT_SECONDARY
+            };
+            ui.add(
+                egui::Label::new(RichText::new(label).size(10.5).color(label_color))
+                    .truncate()
+                    .selectable(false),
+            );
+        },
+    );
+
+    let mut control_changed = false;
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(control_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.shrink_clip_rect(control_rect);
+            apply_input_visuals(ui);
+            control_changed = control(ui);
+        },
+    );
+
+    let mut reset_clicked = false;
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(reset_rect)
+            .layout(Layout::right_to_left(Align::Center)),
+        |ui| {
+            ui.shrink_clip_rect(reset_rect);
+            reset_clicked = render_reset_slot(ui, is_modified);
+        },
+    );
+
+    (control_changed, reset_clicked)
+}
+
+pub fn setting_bool_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut bool,
+    default_val: bool,
+) -> bool {
+    let is_modified = *value != default_val;
+    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
+        let text = if *value { "Enabled" } else { "Disabled" };
+        let resp = ui.checkbox(value, RichText::new(text).size(10.0).color(Palette::TEXT_MUTED));
+        resp.changed()
+    });
+    if reset_clicked {
+        *value = default_val;
+        changed = true;
+    }
+    changed
+}
+
+pub fn setting_slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    default_val: f32,
+    range: RangeInclusive<f32>,
+    step: f64,
+    suffix: &str,
+) -> bool {
+    let is_modified = f32_differs(*value, default_val);
+    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
+        let slider_w = (ui.available_width() - 62.0).max(56.0);
+        ui.spacing_mut().slider_width = slider_w;
+        let mut slider = Slider::new(value, range).step_by(step);
+        if !suffix.is_empty() {
+            slider = slider.suffix(suffix);
+        }
+        ui.add(slider).changed()
+    });
+    if reset_clicked {
+        *value = default_val;
+        changed = true;
+    }
+    changed
+}
+
+pub fn setting_u32_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut u32,
+    default_val: u32,
+    range: RangeInclusive<u32>,
+    suffix: &str,
+) -> bool {
+    let is_modified = *value != default_val;
+    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
+        let slider_w = (ui.available_width() - 62.0).max(56.0);
+        ui.spacing_mut().slider_width = slider_w;
+        let mut slider = Slider::new(value, range);
+        if !suffix.is_empty() {
+            slider = slider.suffix(suffix);
+        }
+        ui.add(slider).changed()
+    });
+    if reset_clicked {
+        *value = default_val;
+        changed = true;
+    }
+    changed
+}
+
+pub fn setting_combo_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    value: &mut u32,
+    default_val: u32,
+    options: &[(u32, &str)],
+) -> bool {
+    let is_modified = *value != default_val;
+    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
+        let selected_label = options
+            .iter()
+            .find(|(v, _)| *v == *value)
+            .map(|(_, s)| *s)
+            .unwrap_or("Custom");
+        let mut local_changed = false;
+        let combo_w = ui.available_width().clamp(84.0, 172.0);
+        ComboBox::from_id_salt(id_salt)
+            .selected_text(RichText::new(selected_label).size(10.5).color(Palette::TEXT_PRIMARY))
+            .width(combo_w)
+            .show_ui(ui, |ui| {
+                for &(opt_val, opt_label) in options {
+                    if ui
+                        .selectable_value(
+                            value,
+                            opt_val,
+                            RichText::new(opt_label).size(10.5),
+                        )
+                        .changed()
+                    {
+                        local_changed = true;
+                    }
+                }
+            });
+        local_changed
+    });
+    if reset_clicked {
+        *value = default_val;
+        changed = true;
+    }
+    changed
+}
+
+fn render_section_header(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(6.0);
+    ui.label(
+        RichText::new(title.to_uppercase())
+            .size(9.0)
+            .strong()
+            .color(Palette::TEXT_MUTED),
+    );
+    ui.add_space(2.0);
+}
+
+fn render_info_card(ui: &mut egui::Ui, label: &str, value: &str) {
+    Frame::NONE
+        .fill(Palette::BG_SURFACE)
+        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(
+                RichText::new(label.to_uppercase())
+                    .size(8.5)
+                    .strong()
+                    .color(Palette::TEXT_MUTED),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new(value)
+                    .size(11.0)
+                    .color(Palette::TEXT_PRIMARY),
+            );
+        });
+}
+
+fn render_category_content(
+    ui: &mut egui::Ui,
+    category: SettingsCategory,
+    settings: &mut StudioSettings,
+    project_name: &str,
+    project_path: &str,
+    on_export_requested: &mut bool,
+    close_modal: &mut bool,
+) -> bool {
+    let d = StudioSettings::default();
+    let mut changed = false;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(category.icon())
+                .size(13.0)
+                .color(Palette::TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(category.label())
+                .size(12.5)
+                .strong()
+                .color(Palette::TEXT_PRIMARY),
+        );
+    });
+    ui.label(
+        RichText::new(category.subtitle())
+            .size(9.5)
+            .color(Palette::TEXT_MUTED),
+    );
+    ui.add_space(4.0);
+
+    match category {
+        SettingsCategory::General => {
+            render_section_header(ui, "Autosave & Session");
+            changed |= setting_bool_row(
+                ui,
+                "Autosave Enabled",
+                &mut settings.autosave_enabled,
+                d.autosave_enabled,
+            );
+            changed |= setting_u32_row(
+                ui,
+                "Autosave Interval",
+                &mut settings.autosave_interval_secs,
+                d.autosave_interval_secs,
+                10..=600,
+                " s",
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Confirm Before Quit",
+                &mut settings.confirm_before_quit,
+                d.confirm_before_quit,
+            );
+            render_section_header(ui, "Interface & History");
+            changed |= setting_bool_row(
+                ui,
+                "Show FPS Overlay",
+                &mut settings.show_fps_overlay,
+                d.show_fps_overlay,
+            );
+            changed |= setting_slider_row(
+                ui,
+                "UI Scale",
+                &mut settings.ui_scale,
+                d.ui_scale,
+                0.75..=1.5,
+                0.05,
+                "x",
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Compact Inspector",
+                &mut settings.compact_inspector,
+                d.compact_inspector,
+            );
+            changed |= setting_u32_row(
+                ui,
+                "Undo History Limit",
+                &mut settings.undo_history_limit,
+                d.undo_history_limit,
+                16..=512,
+                "",
+            );
+        }
+        SettingsCategory::Viewport => {
+            render_section_header(ui, "Grid & Guides");
+            changed |= setting_bool_row(ui, "Show Grid", &mut settings.show_grid, d.show_grid);
+            changed |= setting_u32_row(
+                ui,
+                "Grid Subdivisions",
+                &mut settings.grid_subdivisions,
+                d.grid_subdivisions,
+                2..=32,
+                "",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Grid Cell Size",
+                &mut settings.grid_size,
+                d.grid_size,
+                0.25..=10.0,
+                0.25,
+                " m",
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Orientation Cube",
+                &mut settings.show_orientation_cube,
+                d.show_orientation_cube,
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Collider Wireframes",
+                &mut settings.show_collider_wireframes,
+                d.show_collider_wireframes,
+            );
+            render_section_header(ui, "Shading & Projection");
+            changed |= setting_bool_row(
+                ui,
+                "Wireframe Shading",
+                &mut settings.wireframe_shading,
+                d.wireframe_shading,
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Orthographic View",
+                &mut settings.orthographic,
+                d.orthographic,
+            );
+            render_section_header(ui, "Transform Snapping");
+            changed |= setting_bool_row(
+                ui,
+                "Snap Transforms",
+                &mut settings.snap_transforms,
+                d.snap_transforms,
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Translate Snap",
+                &mut settings.translate_snap,
+                d.translate_snap,
+                0.05..=5.0,
+                0.05,
+                " m",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Rotate Snap",
+                &mut settings.rotate_snap_deg,
+                d.rotate_snap_deg,
+                1.0..=90.0,
+                1.0,
+                " deg",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Scale Snap",
+                &mut settings.scale_snap,
+                d.scale_snap,
+                0.05..=1.0,
+                0.05,
+                "x",
+            );
+        }
+        SettingsCategory::Camera => {
+            render_section_header(ui, "Lens & Clipping");
+            changed |= setting_slider_row(
+                ui,
+                "Field of View",
+                &mut settings.fov_deg,
+                d.fov_deg,
+                30.0..=110.0,
+                1.0,
+                " deg",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Near Clip Plane",
+                &mut settings.near_clip,
+                d.near_clip,
+                0.01..=5.0,
+                0.01,
+                " m",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Far Clip Plane",
+                &mut settings.far_clip,
+                d.far_clip,
+                50.0..=5000.0,
+                50.0,
+                " m",
+            );
+            render_section_header(ui, "Navigation");
+            changed |= setting_slider_row(
+                ui,
+                "Orbit Sensitivity",
+                &mut settings.orbit_sensitivity,
+                d.orbit_sensitivity,
+                0.2..=3.0,
+                0.05,
+                "x",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Pan Sensitivity",
+                &mut settings.pan_sensitivity,
+                d.pan_sensitivity,
+                0.2..=3.0,
+                0.05,
+                "x",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Zoom Sensitivity",
+                &mut settings.zoom_sensitivity,
+                d.zoom_sensitivity,
+                0.2..=3.0,
+                0.05,
+                "x",
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Invert Orbit Y",
+                &mut settings.invert_orbit_y,
+                d.invert_orbit_y,
+            );
+            render_section_header(ui, "Focus Transition");
+            changed |= setting_bool_row(
+                ui,
+                "Smooth Camera Focus",
+                &mut settings.smooth_camera_focus,
+                d.smooth_camera_focus,
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Focus Lerp Speed",
+                &mut settings.focus_lerp_speed,
+                d.focus_lerp_speed,
+                2.0..=30.0,
+                0.5,
+                "",
+            );
+        }
+        SettingsCategory::Rendering => {
+            render_section_header(ui, "Lighting & Shadows");
+            changed |= setting_bool_row(
+                ui,
+                "Shadows Enabled",
+                &mut settings.shadow_enabled,
+                d.shadow_enabled,
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Shadow Bias",
+                &mut settings.shadow_bias,
+                d.shadow_bias,
+                0.0..=0.02,
+                0.0005,
+                "",
+            );
+            render_section_header(ui, "Post-Processing");
+            changed |= setting_bool_row(
+                ui,
+                "Bloom Enabled",
+                &mut settings.bloom_enabled,
+                d.bloom_enabled,
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Bloom Intensity",
+                &mut settings.bloom_intensity,
+                d.bloom_intensity,
+                0.0..=2.0,
+                0.05,
+                "",
+            );
+            changed |= setting_combo_row(
+                ui,
+                "bbe_settings_tonemap_mode",
+                "Tonemap Mode",
+                &mut settings.tonemap_mode,
+                d.tonemap_mode,
+                &[(0, "AgX"), (1, "ACES"), (2, "Reinhard"), (3, "Linear")],
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Exposure",
+                &mut settings.exposure,
+                d.exposure,
+                0.25..=3.0,
+                0.05,
+                " EV",
+            );
+            render_section_header(ui, "Quality & Frame Pacing");
+            changed |= setting_combo_row(
+                ui,
+                "bbe_settings_msaa_samples",
+                "MSAA Samples",
+                &mut settings.msaa_samples,
+                d.msaa_samples,
+                &[(1, "Off (1x)"), (2, "2x MSAA"), (4, "4x MSAA"), (8, "8x MSAA")],
+            );
+            changed |= setting_bool_row(
+                ui,
+                "VSync Mailbox",
+                &mut settings.vsync_mailbox,
+                d.vsync_mailbox,
+            );
+            changed |= setting_u32_row(
+                ui,
+                "Target FPS",
+                &mut settings.target_fps,
+                d.target_fps,
+                30..=240,
+                " fps",
+            );
+        }
+        SettingsCategory::Physics => {
+            render_section_header(ui, "World Simulation");
+            changed |= setting_slider_row(
+                ui,
+                "Gravity Y",
+                &mut settings.gravity_y,
+                d.gravity_y,
+                -30.0..=30.0,
+                0.1,
+                " m/s2",
+            );
+            changed |= setting_u32_row(
+                ui,
+                "Solver Iterations",
+                &mut settings.solver_iterations,
+                d.solver_iterations,
+                1..=32,
+                "",
+            );
+            changed |= setting_u32_row(
+                ui,
+                "Fixed Timestep",
+                &mut settings.fixed_timestep_hz,
+                d.fixed_timestep_hz,
+                30..=240,
+                " Hz",
+            );
+            render_section_header(ui, "Defaults");
+            changed |= setting_bool_row(
+                ui,
+                "Default Colliders",
+                &mut settings.default_colliders_on_primitives,
+                d.default_colliders_on_primitives,
+            );
+            changed |= setting_bool_row(
+                ui,
+                "CCD by Default",
+                &mut settings.ccd_default,
+                d.ccd_default,
+            );
+        }
+        SettingsCategory::Editor => {
+            render_section_header(ui, "Input & Motion");
+            changed |= setting_u32_row(
+                ui,
+                "Long Press Delay",
+                &mut settings.long_press_ms,
+                d.long_press_ms,
+                180..=900,
+                " ms",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Panel Anim Speed",
+                &mut settings.panel_animation_speed,
+                d.panel_animation_speed,
+                4.0..=30.0,
+                0.5,
+                "",
+            );
+            render_section_header(ui, "Viewport Aids");
+            changed |= setting_bool_row(
+                ui,
+                "Show Gizmo Labels",
+                &mut settings.show_gizmo_labels,
+                d.show_gizmo_labels,
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Selection Outline",
+                &mut settings.highlight_selected_outline,
+                d.highlight_selected_outline,
+            );
+        }
+        SettingsCategory::Project => {
+            ui.add_space(4.0);
+            let display_name = if project_name.trim().is_empty() {
+                "No Active Project"
+            } else {
+                project_name
+            };
+            let display_path = if project_path.trim().is_empty() {
+                "Not set"
+            } else {
+                project_path
+            };
+            render_info_card(ui, "Active Project", display_name);
+            ui.add_space(6.0);
+            render_info_card(ui, "Project Path", display_path);
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(icons::INFO).size(11.0).color(Palette::TEXT_MUTED));
+                ui.label(
+                    RichText::new(
+                        "Studio settings auto-save immediately to disk whenever a field changes.",
+                    )
+                    .size(10.0)
+                    .color(Palette::TEXT_MUTED),
+                );
+            });
+        }
+        SettingsCategory::Export => {
+            ui.add_space(4.0);
+            let display_name = if project_name.trim().is_empty() {
+                "Untitled Project"
+            } else {
+                project_name
+            };
+            render_info_card(ui, "Target Project", display_name);
+            ui.add_space(8.0);
+            Frame::NONE
+                .fill(Palette::BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Build & Package")
+                            .size(11.0)
+                            .strong()
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(
+                            "Export the active scene, scripts, and assets into a runnable build bundle.",
+                        )
+                        .size(10.0)
+                        .color(Palette::TEXT_MUTED),
+                    );
+                    ui.add_space(8.0);
+                    let export_btn = Button::new(
+                        RichText::new(format!("{}  Export Project", icons::DOWNLOAD))
+                            .size(11.0)
+                            .strong()
+                            .color(Palette::BG_DEEP),
+                    )
+                    .fill(Palette::ACCENT)
+                    .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add_sized(vec2(148.0, 28.0), export_btn).clicked() {
+                        *on_export_requested = true;
+                        *close_modal = true;
+                    }
+                });
+        }
+    }
+
+    changed
+}
+
+pub fn render_settings_modal(
+    ctx: &egui::Context,
+    open: &mut bool,
+    active_tab: &mut SettingsCategory,
+    settings: &mut StudioSettings,
+    project_name: &str,
+    project_path: &str,
+    on_export_requested: &mut bool,
+) -> bool {
+    if !*open {
+        return false;
+    }
+
+    let mut changed = false;
+    let mut close_requested = false;
+    let mut footer_close = false;
+    let mut footer_reset_all = false;
+    let mut footer_reset_tab = false;
+    let all_modified = settings.is_modified();
+    let tab_modified = settings.category_is_modified(*active_tab);
+
+    let outcome = show_draggable_modal(
+        ctx,
+        "bbe_studio_settings_modal",
+        &format!("{}  Studio Settings", icons::SETTINGS),
+        vec2(620.0, 440.0),
+        false,
+        |ui| {
+            let body_rect = ui.max_rect();
+            let sidebar_w = if body_rect.width() < 460.0 {
+                104.0_f32
+            } else {
+                128.0_f32
+            };
+            let sidebar_rect = Rect::from_min_max(
+                body_rect.min,
+                pos2((body_rect.left() + sidebar_w).min(body_rect.right() - 120.0), body_rect.max.y),
+            );
+            let divider_x = sidebar_rect.right() + 4.0;
+            let content_rect = Rect::from_min_max(
+                pos2((divider_x + 8.0).min(body_rect.right()), body_rect.min.y),
+                body_rect.max,
+            );
+
+            ui.painter().line_segment(
+                [
+                    pos2(divider_x, body_rect.top()),
+                    pos2(divider_x, body_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, Palette::BORDER),
+            );
+
+            ui.scope_builder(UiBuilder::new().max_rect(sidebar_rect), |ui| {
+                ui.shrink_clip_rect(sidebar_rect);
+                ScrollArea::vertical()
+                    .id_salt("bbe_settings_sidebar_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        for &cat in SettingsCategory::ALL {
+                            let selected = *active_tab == cat;
+                            let modified = settings.category_is_modified(cat);
+                            let row_w = ui.available_width();
+                            let (btn_rect, resp) =
+                                ui.allocate_exact_size(vec2(row_w, 26.0), Sense::click());
+                            let fill = if selected {
+                                Palette::BG_ACTIVE
+                            } else if resp.hovered() {
+                                Palette::BG_HOVER
+                            } else {
+                                Palette::BG_PANEL
+                            };
+                            let stroke = if selected {
+                                Stroke::new(1.0_f32, Palette::BORDER_BRIGHT)
+                            } else {
+                                Stroke::NONE
+                            };
+                            ui.painter()
+                                .rect_filled(btn_rect, CornerRadius::same(5), fill);
+                            if stroke != Stroke::NONE {
+                                ui.painter().rect_stroke(
+                                    btn_rect,
+                                    CornerRadius::same(5),
+                                    stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let fg = if selected {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::TEXT_SECONDARY
+                            };
+                            ui.painter().text(
+                                pos2(btn_rect.left() + 8.0, btn_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                cat.icon(),
+                                FontId::proportional(11.0),
+                                fg,
+                            );
+                            ui.painter().text(
+                                pos2(btn_rect.left() + 26.0, btn_rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                cat.label(),
+                                FontId::proportional(10.5),
+                                fg,
+                            );
+                            if modified {
+                                ui.painter().circle_filled(
+                                    pos2(btn_rect.right() - 8.0, btn_rect.center().y),
+                                    2.5,
+                                    Palette::AMBER,
+                                );
+                            }
+                            if resp.clicked() {
+                                *active_tab = cat;
+                            }
+                        }
+                    });
+            });
+
+            if content_rect.width() > 24.0 {
+                ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
+                    ui.shrink_clip_rect(content_rect);
+                    ScrollArea::vertical()
+                        .id_salt(("bbe_settings_content_scroll", *active_tab as u8))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if render_category_content(
+                                ui,
+                                *active_tab,
+                                settings,
+                                project_name,
+                                project_path,
+                                on_export_requested,
+                                &mut close_requested,
+                            ) {
+                                changed = true;
+                            }
+                            ui.add_space(6.0);
+                        });
+                });
+            }
+        },
+        |ui| {
+            let done_btn = Button::new(
+                RichText::new("Done")
+                    .size(10.5)
+                    .strong()
+                    .color(Palette::BG_DEEP),
+            )
+            .fill(Palette::ACCENT)
+            .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+            .corner_radius(CornerRadius::same(5));
+            if ui.add_sized(vec2(64.0, 24.0), done_btn).clicked() {
+                footer_close = true;
+            }
+
+            let reset_all_btn = Button::new(
+                RichText::new(format!("{} Reset All", icons::ROTATE_CCW))
+                    .size(10.0)
+                    .color(if all_modified {
+                        Palette::TEXT_PRIMARY
+                    } else {
+                        Palette::TEXT_MUTED
+                    }),
+            )
+            .fill(Palette::BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(5));
+            if ui
+                .add_enabled(all_modified, reset_all_btn)
+                .on_hover_text("Restore all settings to factory defaults")
+                .clicked()
+            {
+                footer_reset_all = true;
+            }
+
+            let reset_tab_btn = Button::new(
+                RichText::new(format!("{} Reset Tab", icons::ROTATE_CCW))
+                    .size(10.0)
+                    .color(if tab_modified {
+                        Palette::AMBER
+                    } else {
+                        Palette::TEXT_MUTED
+                    }),
+            )
+            .fill(Palette::BG_SURFACE)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(5));
+            if ui
+                .add_enabled(tab_modified, reset_tab_btn)
+                .on_hover_text("Restore current tab settings to defaults")
+                .clicked()
+            {
+                footer_reset_tab = true;
+            }
+        },
+    );
+
+    if footer_close {
+        close_requested = true;
+    }
+    if footer_reset_all && settings.reset_all() {
+        changed = true;
+    }
+    if footer_reset_tab && settings.reset_category(*active_tab) {
+        changed = true;
+    }
+
+    if outcome.closed || close_requested {
+        *open = false;
+    }
+
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("bbe_settings_test_{tag}_{nanos}"))
+    }
+
+    #[test]
+    fn default_values_match_godot_grade_spec() {
+        let s = StudioSettings::default();
+        assert!(s.autosave_enabled);
+        assert_eq!(s.autosave_interval_secs, 60);
+        assert!(s.confirm_before_quit);
+        assert!(s.show_fps_overlay);
+        assert!(!f32_differs(s.ui_scale, 1.0));
+        assert!(!s.compact_inspector);
+        assert_eq!(s.undo_history_limit, 128);
+
+        assert!(s.show_grid);
+        assert_eq!(s.grid_subdivisions, 10);
+        assert!(!f32_differs(s.grid_size, 1.0));
+        assert!(!s.wireframe_shading);
+        assert!(!s.orthographic);
+        assert!(!s.snap_transforms);
+        assert!(!f32_differs(s.translate_snap, 0.5));
+        assert!(!f32_differs(s.rotate_snap_deg, 15.0));
+        assert!(!f32_differs(s.scale_snap, 0.1));
+        assert!(s.show_orientation_cube);
+        assert!(!s.show_collider_wireframes);
+
+        assert!(!f32_differs(s.fov_deg, 60.0));
+        assert!(!f32_differs(s.near_clip, 0.1));
+        assert!(!f32_differs(s.far_clip, 1000.0));
+        assert!(!f32_differs(s.orbit_sensitivity, 1.0));
+        assert!(!f32_differs(s.pan_sensitivity, 1.0));
+        assert!(!f32_differs(s.zoom_sensitivity, 1.0));
+        assert!(!s.invert_orbit_y);
+        assert!(s.smooth_camera_focus);
+        assert!(!f32_differs(s.focus_lerp_speed, 10.0));
+
+        assert!(s.shadow_enabled);
+        assert!(!f32_differs(s.shadow_bias, 0.002));
+        assert!(s.bloom_enabled);
+        assert!(!f32_differs(s.bloom_intensity, 0.35));
+        assert_eq!(s.tonemap_mode, 0);
+        assert!(!f32_differs(s.exposure, 1.0));
+        assert_eq!(s.msaa_samples, 1);
+        assert!(s.vsync_mailbox);
+        assert_eq!(s.target_fps, 60);
+
+        assert!(!f32_differs(s.gravity_y, -9.81));
+        assert_eq!(s.solver_iterations, 8);
+        assert_eq!(s.fixed_timestep_hz, 60);
+        assert!(s.default_colliders_on_primitives);
+        assert!(!s.ccd_default);
+
+        assert_eq!(s.long_press_ms, 420);
+        assert!(!f32_differs(s.panel_animation_speed, 14.0));
+        assert!(s.show_gizmo_labels);
+        assert!(s.highlight_selected_outline);
+
+        assert!(!s.is_modified());
+    }
+
+    #[test]
+    fn json_persistence_roundtrip_and_fallbacks() {
+        let dir = unique_temp_dir("roundtrip");
+        let path = dir.join("nested").join("studio_settings.json");
+
+        let missing = StudioSettings::load_from_path(&path);
+        assert_eq!(missing, StudioSettings::default());
+
+        let mut custom = StudioSettings::default();
+        custom.autosave_enabled = false;
+        custom.autosave_interval_secs = 180;
+        custom.ui_scale = 1.25;
+        custom.fov_deg = 75.0;
+        custom.tonemap_mode = 2;
+        custom.msaa_samples = 4;
+        custom.gravity_y = -15.0;
+        custom.long_press_ms = 550;
+
+        custom.save_to_path(&path).expect("save settings");
+        assert!(path.exists());
+        let loaded = StudioSettings::load_from_path(&path);
+        assert_eq!(loaded, custom);
+
+        std::fs::write(&path, "{ invalid json").expect("write corrupt");
+        let fallback = StudioSettings::load_from_path(&path);
+        assert_eq!(fallback, StudioSettings::default());
+
+        std::fs::write(&path, r#"{"fov_deg": 82.0, "target_fps": 120}"#).expect("write partial");
+        let partial = StudioSettings::load_from_path(&path);
+        assert!(!f32_differs(partial.fov_deg, 82.0));
+        assert_eq!(partial.target_fps, 120);
+        assert_eq!(partial.autosave_interval_secs, 60);
+        assert!(partial.show_grid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reset_category_and_reset_all_scope() {
+        let mut s = StudioSettings::default();
+        s.ui_scale = 1.3;
+        s.fov_deg = 85.0;
+        s.gravity_y = -3.7;
+        s.long_press_ms = 600;
+
+        assert!(s.category_is_modified(SettingsCategory::General));
+        assert!(s.category_is_modified(SettingsCategory::Camera));
+        assert!(s.category_is_modified(SettingsCategory::Physics));
+        assert!(s.category_is_modified(SettingsCategory::Editor));
+        assert!(!s.category_is_modified(SettingsCategory::Viewport));
+        assert!(!s.category_is_modified(SettingsCategory::Rendering));
+
+        assert!(s.reset_category(SettingsCategory::Camera));
+        assert!(!s.category_is_modified(SettingsCategory::Camera));
+        assert!(!f32_differs(s.fov_deg, 60.0));
+        assert!(s.category_is_modified(SettingsCategory::General));
+        assert!(s.category_is_modified(SettingsCategory::Physics));
+        assert!(!s.reset_category(SettingsCategory::Camera));
+
+        assert!(s.reset_all());
+        assert_eq!(s, StudioSettings::default());
+        assert!(!s.reset_all());
+    }
+
+    #[test]
+    fn single_field_reset_helpers_and_modal_render() {
+        let ctx = egui::Context::default();
+        let mut open = true;
+        let mut settings = StudioSettings::default();
+        settings.autosave_enabled = false;
+        settings.fov_deg = 90.0;
+        settings.tonemap_mode = 1;
+        let mut export_requested = false;
+
+        for &cat in SettingsCategory::ALL {
+            let mut active_tab = cat;
+            let mut raw = RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0)));
+            let _ = ctx.run(raw, |c| {
+                let _ = render_settings_modal(
+                    c,
+                    &mut open,
+                    &mut active_tab,
+                    &mut settings,
+                    "DemoProject",
+                    "/tmp/DemoProject",
+                    &mut export_requested,
+                );
+            });
+            assert!(open);
+        }
+
+        let mut bool_val = false;
+        let mut slider_val = 2.0_f32;
+        let mut u32_val = 99_u32;
+        let mut combo_val = 2_u32;
+        let mut reset_pos = None;
+
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 260.0)));
+        let _ = ctx.run(raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let _ = setting_bool_row(ui, "Autosave", &mut bool_val, true);
+                let last_row = ui.min_rect();
+                reset_pos = Some(pos2(last_row.right() - 11.0, last_row.top() + 13.0));
+                let _ = setting_slider_row(ui, "Scale", &mut slider_val, 1.0, 0.5..=2.0, 0.1, "x");
+                let _ = setting_u32_row(ui, "Limit", &mut u32_val, 64, 16..=256, "");
+                let _ = setting_combo_row(
+                    ui,
+                    "test_combo",
+                    "Mode",
+                    &mut combo_val,
+                    0,
+                    &[(0, "AgX"), (1, "ACES"), (2, "Reinhard")],
+                );
+            });
+        });
+
+        let click_pt = reset_pos.expect("reset button position");
+        let mut changed_on_click = false;
+        for pressed in [true, false] {
+            let mut click_raw = RawInput::default();
+            click_raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 260.0)));
+            click_raw.events = vec![
+                Event::PointerMoved(click_pt),
+                Event::PointerButton {
+                    pos: click_pt,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run(click_raw, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    if setting_bool_row(ui, "Autosave", &mut bool_val, true) {
+                        changed_on_click = true;
+                    }
+                });
+            });
+        }
+        assert!(changed_on_click);
+        assert!(bool_val);
+    }
+}

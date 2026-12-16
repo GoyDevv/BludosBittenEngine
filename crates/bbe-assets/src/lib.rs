@@ -1,5 +1,7 @@
 #![deny(warnings)]
 
+pub mod file_manager;
+
 use std::collections::HashMap;
 use std::fmt;
 

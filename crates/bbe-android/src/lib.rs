@@ -23,7 +23,7 @@ use bbe_renderer::{
     LiveLight, LiveSceneObject, LiveSceneParams, PlaytestCameraOverride, PrimitiveShape,
 };
 use jni::EnvUnowned;
-use jni::objects::{JClass, JFloatArray, JIntArray, JObject, JString};
+use jni::objects::{JByteArray, JClass, JFloatArray, JIntArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -888,9 +888,12 @@ impl SharedEditorScene {
 
     fn render_params(&self) -> LiveSceneParams {
         let mut out = self.params.clone();
-        let by_id: HashMap<u64, &LiveSceneObject> =
-            self.params.objects.iter().map(|o| (o.id, o)).collect();
-        if !self.parent_map.is_empty() {
+        let by_id: Option<HashMap<u64, &LiveSceneObject>> = if !self.parent_map.is_empty() {
+            Some(self.params.objects.iter().map(|o| (o.id, o)).collect())
+        } else {
+            None
+        };
+        if let Some(ref map) = by_id {
             for obj in &mut out.objects {
                 if obj.id == 0 {
                     continue;
@@ -900,7 +903,7 @@ impl SharedEditorScene {
                     obj.position,
                     obj.rotation_deg,
                     obj.scale,
-                    &by_id,
+                    map,
                 );
                 obj.position = wp;
                 obj.rotation_deg = wr;
@@ -909,6 +912,8 @@ impl SharedEditorScene {
         }
         if self.playtest.is_some() {
             out.selected_node_id = None;
+            out.selected_ids.clear();
+            out.highlight_selected = false;
             let active_cam = self
                 .camera_nodes
                 .values()
@@ -921,13 +926,17 @@ impl SharedEditorScene {
                         .min_by_key(|c| c.node_id)
                 });
             if let Some(cam) = active_cam {
-                let (wp, wr, _) = self.compose_with_parents(
-                    cam.node_id,
-                    cam.position,
-                    cam.rotation_deg,
-                    [1.0, 1.0, 1.0],
-                    &by_id,
-                );
+                let (wp, wr, _) = if let Some(ref map) = by_id {
+                    self.compose_with_parents(
+                        cam.node_id,
+                        cam.position,
+                        cam.rotation_deg,
+                        [1.0, 1.0, 1.0],
+                        map,
+                    )
+                } else {
+                    (cam.position, cam.rotation_deg, [1.0, 1.0, 1.0])
+                };
                 out.active_camera_override = Some(PlaytestCameraOverride {
                     position: wp,
                     rotation_deg: wr,
@@ -2889,6 +2898,49 @@ pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestVisibili
     _class: JClass<'local>,
 ) -> JIntArray<'local> {
     drain_playtest_visibility_updates_impl(unowned_env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetConfigDir<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    let dir = unowned_env
+        .with_env(|env| path.try_to_string(env))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    if dir.is_empty() {
+        return;
+    }
+    studio_host::studio_set_config_dir(std::path::PathBuf::from(dir));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioPollImportRequest<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    studio_host::studio_poll_import_request()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioDeliverImportedFile<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    filename: JString<'local>,
+    bytes: JByteArray<'local>,
+) -> jboolean {
+    let parsed = unowned_env
+        .with_env(|env| -> jni::errors::Result<(String, Vec<u8>)> {
+            let name = filename.try_to_string(env)?;
+            let data = env.convert_byte_array(&bytes)?;
+            Ok((name, data))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    if parsed.0.is_empty() {
+        return false;
+    }
+    studio_host::studio_deliver_imported_file(&parsed.0, &parsed.1)
 }
 
 #[cfg(test)]

@@ -5,7 +5,8 @@ use crate::gizmo_mesh::{
     build_translate_gizmo,
 };
 use crate::mesh::{AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, SplitMesh};
-use crate::pbr_shader::{GRID_WGSL, PBR_WGSL, SHADOW_WGSL};
+use crate::pbr_shader::{GRID_WGSL, PBR_TEXTURED_WGSL, SHADOW_WGSL};
+use crate::texture_cache::GpuTextureCache;
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
     POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, is_srgb_format, select_ao_format,
@@ -20,6 +21,7 @@ use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
 use bbe_core::{Mat4, Quat, Vec3};
 use std::f32::consts::{PI, TAU};
+use std::collections::HashMap;
 use std::ffi::CStr;
 
 #[cfg(target_os = "android")]
@@ -34,6 +36,74 @@ const BLOOM_MIP_COUNT: usize = 3;
 const BLOOM_PASS_SLOTS: usize = 5;
 const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
+const MAX_MATERIAL_SLOTS: usize = 64;
+const MATERIAL_UBO_STRIDE: usize = 256;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SceneObjectMaterial {
+    pub emission_color: [f32; 3],
+    pub emission_strength: f32,
+    pub albedo_tex_path: Option<String>,
+    pub emission_tex_path: Option<String>,
+}
+
+impl Default for SceneObjectMaterial {
+    fn default() -> Self {
+        Self {
+            emission_color: [0.0, 0.0, 0.0],
+            emission_strength: 0.0,
+            albedo_tex_path: None,
+            emission_tex_path: None,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PbrMaterialUniform {
+    pub albedo_tint: [f32; 4],
+    pub emission_color_strength: [f32; 4],
+    pub tex_flags: [f32; 4],
+}
+
+impl Default for PbrMaterialUniform {
+    fn default() -> Self {
+        Self {
+            albedo_tint: [1.0, 1.0, 1.0, 1.0],
+            emission_color_strength: [0.0, 0.0, 0.0, 0.0],
+            tex_flags: [0.0, 0.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl PbrMaterialUniform {
+    pub fn from_material(
+        mat: &SceneObjectMaterial,
+        has_albedo_tex: bool,
+        has_emission_tex: bool,
+    ) -> Self {
+        Self {
+            albedo_tint: [1.0, 1.0, 1.0, 1.0],
+            emission_color_strength: [
+                mat.emission_color[0].max(0.0),
+                mat.emission_color[1].max(0.0),
+                mat.emission_color[2].max(0.0),
+                mat.emission_strength.max(0.0),
+            ],
+            tex_flags: [
+                if has_albedo_tex { 1.0 } else { 0.0 },
+                if has_emission_tex { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+        }
+    }
+
+    pub fn with_selected(mut self, selected: bool) -> Self {
+        self.tex_flags[2] = if selected { 1.0 } else { 0.0 };
+        self
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlaytestCameraOverride {
@@ -66,6 +136,8 @@ pub struct LiveSceneParams {
     pub active_gizmo_axis: u32,
     pub selected_node_id: Option<u64>,
     pub selected_origin: Option<[f32; 3]>,
+    pub selected_ids: Vec<u64>,
+    pub highlight_selected: bool,
     pub sun_angle_deg: f32,
     pub atmosphere_density: f32,
     pub is_ortho: bool,
@@ -93,7 +165,12 @@ pub struct LiveSceneParams {
     pub active_camera_override: Option<PlaytestCameraOverride>,
     pub viewport_rect_px: Option<[f32; 4]>,
     pub objects: Vec<LiveSceneObject>,
+    pub object_materials: HashMap<u64, SceneObjectMaterial>,
     pub lights: Vec<LiveLight>,
+    pub focus_target_goal: Option<[f32; 3]>,
+    pub focus_distance_goal: Option<f32>,
+    pub camera_locked_to_selection: bool,
+    pub focus_lerp_speed: f32,
 }
 
 impl Default for LiveSceneParams {
@@ -119,6 +196,8 @@ impl Default for LiveSceneParams {
             active_gizmo_axis: 0,
             selected_node_id: None,
             selected_origin: None,
+            selected_ids: Vec::new(),
+            highlight_selected: true,
             sun_angle_deg: 38.0,
             atmosphere_density: 0.45,
             is_ortho: false,
@@ -137,7 +216,7 @@ impl Default for LiveSceneParams {
             temperature: 0.0,
             tint: 0.0,
             chromatic_intensity: 0.0,
-            sharpen_strength: 0.15,
+            sharpen_strength: 0.0,
             dof_focus_dist: 8.0,
             dof_aperture: 0.0,
             motion_blur_intensity: 0.0,
@@ -146,7 +225,12 @@ impl Default for LiveSceneParams {
             active_camera_override: None,
             viewport_rect_px: None,
             objects: Vec::new(),
+            object_materials: HashMap::new(),
             lights: Vec::new(),
+            focus_target_goal: None,
+            focus_distance_goal: None,
+            camera_locked_to_selection: false,
+            focus_lerp_speed: 10.0,
         }
     }
 }
@@ -263,7 +347,66 @@ impl LiveSceneParams {
         self.camera_dist = (self.camera_dist + delta_zoom).clamp(0.8, 120.0);
     }
 
+    pub fn teleport_focus_to(&mut self, target: [f32; 3], distance: Option<f32>) {
+        self.focus_target_goal = Some(target);
+        if let Some(d) = distance {
+            self.focus_distance_goal = Some(d.clamp(0.8, 120.0));
+        }
+    }
+
+    pub fn set_camera_lock(&mut self, locked: bool, target: Option<[f32; 3]>) {
+        match target {
+            None => {
+                self.camera_locked_to_selection = false;
+            }
+            Some(pos) => {
+                self.camera_locked_to_selection = locked;
+                if locked {
+                    self.focus_target_goal = Some(pos);
+                }
+            }
+        }
+    }
+
+    pub fn tick_camera_smooth(&mut self, dt: f32) -> bool {
+        let speed = self.focus_lerp_speed.max(0.1);
+        let dt_clamped = dt.clamp(0.0, 0.25);
+        let alpha = 1.0 - (-speed * dt_clamped).exp();
+        let mut moving = false;
+
+        if let Some(goal) = self.focus_target_goal {
+            let cur = Vec3::from_array(self.camera_target);
+            let dst = Vec3::from_array(goal);
+            let next = cur.lerp(dst, alpha);
+            if (dst - next).length_squared() < 1e-6 {
+                self.camera_target = goal;
+                self.focus_target_goal = None;
+            } else {
+                self.camera_target = next.to_array();
+                moving = true;
+            }
+        }
+
+        if let Some(goal_dist) = self.focus_distance_goal {
+            let clamped = goal_dist.clamp(0.8, 120.0);
+            let next_dist = self.camera_dist + (clamped - self.camera_dist) * alpha;
+            if (clamped - next_dist).abs() < 1e-3 {
+                self.camera_dist = clamped;
+                self.focus_distance_goal = None;
+            } else {
+                self.camera_dist = next_dist;
+                moving = true;
+            }
+        }
+
+        moving
+    }
+
     pub fn pan_camera(&mut self, delta_right: f32, delta_up: f32) {
+        if self.camera_locked_to_selection {
+            return;
+        }
+        self.focus_target_goal = None;
         let pos = self.camera_position();
         let target = self.camera_target();
         let forward = (target - pos).normalize_or_zero();
@@ -367,6 +510,19 @@ struct GizmoCacheKey {
     scale: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SceneDrawBatch {
+    object_id: u64,
+    first_index: u32,
+    index_count: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MaterialSlotViews {
+    albedo: vk::ImageView,
+    emission: vk::ImageView,
+}
+
 struct ImageAlloc {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -413,6 +569,7 @@ pub struct VulkanLiveRenderer {
     shadow_fb: vk::Framebuffer,
     swapchain_rp: vk::RenderPass,
     pbr_ds_layout: vk::DescriptorSetLayout,
+    material_ds_layout: vk::DescriptorSetLayout,
     sky_ds_layout: vk::DescriptorSetLayout,
     gizmo_ds_layout: vk::DescriptorSetLayout,
     bloom_ds_layout: vk::DescriptorSetLayout,
@@ -421,7 +578,10 @@ pub struct VulkanLiveRenderer {
     ao_blur_ds_layout: vk::DescriptorSetLayout,
     postfx_ds_layout: vk::DescriptorSetLayout,
     ds_pool: vk::DescriptorPool,
+    material_ds_pool: vk::DescriptorPool,
     pbr_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    material_sets: [[vk::DescriptorSet; MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT],
+    material_slot_views: [[Option<MaterialSlotViews>; MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT],
     sky_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     gizmo_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     bloom_down_sets: [[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
@@ -453,6 +613,9 @@ pub struct VulkanLiveRenderer {
     attr_buf: BufferAlloc,
     idx_buf: BufferAlloc,
     index_count: u32,
+    draw_batches: Vec<SceneDrawBatch>,
+    texture_cache: GpuTextureCache,
+    material_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     scene_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     atmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
@@ -547,7 +710,7 @@ impl VulkanLiveRenderer {
     ) -> Result<Self, RenderError> {
         let shadow_spv = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
-        let pbr_spv = compile_wgsl(PBR_WGSL, "vs_pbr", "fs_pbr")?;
+        let pbr_spv = compile_wgsl(PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr")?;
         let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
         let gizmo_spv = compile_wgsl(GIZMO_WGSL, "vs_gizmo", "fs_gizmo")?;
         let bloom_down_spv = compile_wgsl(BLOOM_DOWN_WGSL, "vs_bloom", "fs_bloom_down")?;
@@ -746,7 +909,7 @@ impl VulkanLiveRenderer {
             SHADOW_SIZE,
         )?;
 
-        let mesh = build_scene_mesh(&initial_params.objects);
+        let (mesh, draw_batches) = build_scene_mesh_batches(&initial_params.objects);
         let index_count = mesh.indices.len() as u32;
         let pos_buf = create_buffer_with_data(
             &instance,
@@ -982,6 +1145,157 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
+
+        let texture_cache = GpuTextureCache::new(
+            &instance,
+            physical_device,
+            &device,
+            graphics_queue,
+            command_pool,
+        )?;
+        let default_mat_u = PbrMaterialUniform::default();
+        let mut init_mat_bytes = vec![0u8; MAX_MATERIAL_SLOTS * MATERIAL_UBO_STRIDE];
+        let mat_slice = unsafe {
+            std::slice::from_raw_parts(
+                (&default_mat_u as *const PbrMaterialUniform) as *const u8,
+                std::mem::size_of::<PbrMaterialUniform>(),
+            )
+        };
+        for slot in 0..MAX_MATERIAL_SLOTS {
+            let off = slot * MATERIAL_UBO_STRIDE;
+            init_mat_bytes[off..off + mat_slice.len()].copy_from_slice(mat_slice);
+        }
+        let material_ubos = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &init_mat_bytes,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &init_mat_bytes,
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+        ];
+
+        let material_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(2)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(3)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let material_ds_layout = unsafe {
+            device
+                .create_descriptor_set_layout(
+                    &vk::DescriptorSetLayoutCreateInfo::default().bindings(&material_bindings),
+                    None,
+                )
+                .map_err(RenderError::Vulkan)?
+        };
+        let total_mat_sets = (FRAMES_IN_FLIGHT * MAX_MATERIAL_SLOTS) as u32;
+        let mat_pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: total_mat_sets,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLER,
+                descriptor_count: total_mat_sets,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::SAMPLED_IMAGE,
+                descriptor_count: total_mat_sets * 2,
+            },
+        ];
+        let material_ds_pool = unsafe {
+            device
+                .create_descriptor_pool(
+                    &vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(total_mat_sets)
+                        .pool_sizes(&mat_pool_sizes),
+                    None,
+                )
+                .map_err(RenderError::Vulkan)?
+        };
+        let mat_alloc_layouts = vec![material_ds_layout; total_mat_sets as usize];
+        let mat_sets_vec = unsafe {
+            device
+                .allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(material_ds_pool)
+                        .set_layouts(&mat_alloc_layouts),
+                )
+                .map_err(RenderError::Vulkan)?
+        };
+        let mut material_sets = [[vk::DescriptorSet::null(); MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT];
+        let mut material_slot_views =
+            [[None; MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT];
+        let default_views = MaterialSlotViews {
+            albedo: texture_cache.white_view(),
+            emission: texture_cache.black_view(),
+        };
+        for fi in 0..FRAMES_IN_FLIGHT {
+            for slot in 0..MAX_MATERIAL_SLOTS {
+                let ds = mat_sets_vec[fi * MAX_MATERIAL_SLOTS + slot];
+                material_sets[fi][slot] = ds;
+                material_slot_views[fi][slot] = Some(default_views);
+                let ubo_info = [vk::DescriptorBufferInfo::default()
+                    .buffer(material_ubos[fi].buffer)
+                    .offset((slot * MATERIAL_UBO_STRIDE) as u64)
+                    .range(std::mem::size_of::<PbrMaterialUniform>() as u64)];
+                let smp_info =
+                    [vk::DescriptorImageInfo::default().sampler(texture_cache.sampler())];
+                let albedo_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.albedo)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let emission_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.emission)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let mat_writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                        .buffer_info(&ubo_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLER)
+                        .image_info(&smp_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(2)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&albedo_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(3)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&emission_info),
+                ];
+                unsafe { device.update_descriptor_sets(&mat_writes, &[]) };
+            }
+        }
 
         let sky_bindings = [vk::DescriptorSetLayoutBinding::default()
             .binding(0)
@@ -1319,7 +1633,7 @@ impl VulkanLiveRenderer {
             &postfx_ubos,
         );
 
-        let pbr_layouts = [pbr_ds_layout];
+        let pbr_layouts = [pbr_ds_layout, material_ds_layout];
         let pbr_pipeline_layout = unsafe {
             device
                 .create_pipeline_layout(
@@ -1543,6 +1857,7 @@ impl VulkanLiveRenderer {
             shadow_fb,
             swapchain_rp,
             pbr_ds_layout,
+            material_ds_layout,
             sky_ds_layout,
             gizmo_ds_layout,
             bloom_ds_layout,
@@ -1551,7 +1866,10 @@ impl VulkanLiveRenderer {
             ao_blur_ds_layout,
             postfx_ds_layout,
             ds_pool,
+            material_ds_pool,
             pbr_sets,
+            material_sets,
+            material_slot_views,
             sky_sets,
             gizmo_sets,
             bloom_down_sets,
@@ -1583,6 +1901,9 @@ impl VulkanLiveRenderer {
             attr_buf,
             idx_buf,
             index_count,
+            draw_batches,
+            texture_cache,
+            material_ubos,
             scene_ubos,
             atmo_ubos,
             gizmo_ubos,
@@ -1874,7 +2195,7 @@ impl VulkanLiveRenderer {
                     .wait_for_fences(&self.in_flight, true, u64::MAX)
                     .map_err(RenderError::Vulkan)?;
             }
-            let mesh = build_scene_mesh(&self.params.objects);
+            let (mesh, draw_batches) = build_scene_mesh_batches(&self.params.objects);
             let new_pos = create_buffer_with_data(
                 &self.instance,
                 self.physical_device,
@@ -1905,6 +2226,7 @@ impl VulkanLiveRenderer {
             self.attr_buf = new_attr;
             self.idx_buf = new_idx;
             self.index_count = mesh.indices.len() as u32;
+            self.draw_batches = draw_batches;
             self.baked_objects = self.params.objects.clone();
             self.mesh_dirty = false;
             self.shadow_dirty = true;
@@ -2001,6 +2323,97 @@ impl VulkanLiveRenderer {
                 [0.0, 0.0, 1.0, 1.0],
             );
             write_buffer_data(&self.device, &self.bloom_ubos[fi], &bloom_packed)?;
+        }
+
+        let mut batch_slots: Vec<usize> = Vec::with_capacity(self.draw_batches.len());
+        if should_use_object_batches(&self.params) && !self.draw_batches.is_empty() {
+            let mut next_slot = 1usize;
+            let default_mat = SceneObjectMaterial::default();
+            for batch in &self.draw_batches {
+                let is_selected = is_object_highlighted(&self.params, batch.object_id);
+                let mat_opt = self.params.object_materials.get(&batch.object_id);
+                let needs_custom = is_selected
+                    || mat_opt.is_some_and(|mat| {
+                        mat.albedo_tex_path.is_some()
+                            || mat.emission_tex_path.is_some()
+                            || mat.emission_strength > 0.0
+                    });
+                if needs_custom && next_slot < MAX_MATERIAL_SLOTS {
+                    let slot = next_slot;
+                    next_slot += 1;
+                    let mat = mat_opt.unwrap_or(&default_mat);
+                    let (albedo_view, has_albedo) = match mat.albedo_tex_path.as_deref() {
+                        Some(p) => match self.texture_cache.get_or_load(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            self.graphics_queue,
+                            self.command_pool,
+                            p,
+                        ) {
+                            Some(v) => (v, true),
+                            None => (self.texture_cache.white_view(), false),
+                        },
+                        None => (self.texture_cache.white_view(), false),
+                    };
+                    let (emission_view, has_emission) = match mat.emission_tex_path.as_deref() {
+                        Some(p) => match self.texture_cache.get_or_load(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            self.graphics_queue,
+                            self.command_pool,
+                            p,
+                        ) {
+                            Some(v) => (v, true),
+                            None => (self.texture_cache.black_view(), false),
+                        },
+                        None => (self.texture_cache.black_view(), false),
+                    };
+                    let mat_u = PbrMaterialUniform::from_material(mat, has_albedo, has_emission)
+                        .with_selected(is_selected);
+                    unsafe {
+                        let dst = self.material_ubos[fi]
+                            .mapped
+                            .add(slot * MATERIAL_UBO_STRIDE);
+                        std::ptr::copy_nonoverlapping(
+                            (&mat_u as *const PbrMaterialUniform) as *const u8,
+                            dst,
+                            std::mem::size_of::<PbrMaterialUniform>(),
+                        );
+                    }
+                    let desired = MaterialSlotViews {
+                        albedo: albedo_view,
+                        emission: emission_view,
+                    };
+                    if self.material_slot_views[fi][slot] != Some(desired) {
+                        let ds = self.material_sets[fi][slot];
+                        let albedo_info = [vk::DescriptorImageInfo::default()
+                            .image_view(desired.albedo)
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                        let emission_info = [vk::DescriptorImageInfo::default()
+                            .image_view(desired.emission)
+                            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                        let writes = [
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(ds)
+                                .dst_binding(2)
+                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                .image_info(&albedo_info),
+                            vk::WriteDescriptorSet::default()
+                                .dst_set(ds)
+                                .dst_binding(3)
+                                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                                .image_info(&emission_info),
+                        ];
+                        unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+                        self.material_slot_views[fi][slot] = Some(desired);
+                    }
+                    batch_slots.push(slot);
+                } else {
+                    batch_slots.push(0);
+                }
+            }
         }
 
         let mut gizmo_index_count = 0u32;
@@ -2219,8 +2632,44 @@ impl VulkanLiveRenderer {
                         0,
                         vk::IndexType::UINT32,
                     );
-                    self.device
-                        .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+                    if batch_slots.is_empty() {
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pbr_pipeline_layout,
+                            1,
+                            &[self.material_sets[fi][0]],
+                            &[],
+                        );
+                        self.device
+                            .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+                    } else {
+                        let mut bound_slot: Option<usize> = None;
+                        for (batch, &slot) in self.draw_batches.iter().zip(batch_slots.iter()) {
+                            if batch.index_count == 0 {
+                                continue;
+                            }
+                            if bound_slot != Some(slot) {
+                                self.device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.pbr_pipeline_layout,
+                                    1,
+                                    &[self.material_sets[fi][slot]],
+                                    &[],
+                                );
+                                bound_slot = Some(slot);
+                            }
+                            self.device.cmd_draw_indexed(
+                                cmd,
+                                batch.index_count,
+                                1,
+                                batch.first_index,
+                                0,
+                                0,
+                            );
+                        }
+                    }
                 }
 
                 self.device.cmd_bind_pipeline(
@@ -2252,7 +2701,7 @@ impl VulkanLiveRenderer {
                         &[self.pbr_sets[fi]],
                         &[],
                     );
-                    self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                    self.device.cmd_draw(cmd, 6, 1, 0, 0);
                 }
 
                 self.device.cmd_end_render_pass(cmd);
@@ -2652,6 +3101,7 @@ impl Drop for VulkanLiveRenderer {
                 .destroy_pipeline_layout(self.sky_pipeline_layout, None);
             self.device
                 .destroy_pipeline_layout(self.pbr_pipeline_layout, None);
+            self.device.destroy_descriptor_pool(self.material_ds_pool, None);
             self.device.destroy_descriptor_pool(self.ds_pool, None);
             self.device
                 .destroy_descriptor_set_layout(self.postfx_ds_layout, None);
@@ -2667,6 +3117,8 @@ impl Drop for VulkanLiveRenderer {
                 .destroy_descriptor_set_layout(self.gizmo_ds_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.sky_ds_layout, None);
+            self.device
+                .destroy_descriptor_set_layout(self.material_ds_layout, None);
             self.device
                 .destroy_descriptor_set_layout(self.pbr_ds_layout, None);
             self.device.destroy_render_pass(self.swapchain_rp, None);
@@ -2690,6 +3142,7 @@ impl Drop for VulkanLiveRenderer {
             destroy_image(&self.device, &self.hdr_color_img);
             destroy_image(&self.device, &self.shadow_img);
             destroy_image(&self.device, &self.dfg_img);
+            self.texture_cache.destroy(&self.device);
             for b in &self.postfx_ubos {
                 destroy_buffer(&self.device, b);
             }
@@ -2711,6 +3164,9 @@ impl Drop for VulkanLiveRenderer {
             for b in &self.atmo_ubos {
                 destroy_buffer(&self.device, b);
             }
+            for b in &self.material_ubos {
+                destroy_buffer(&self.device, b);
+            }
             for b in &self.scene_ubos {
                 destroy_buffer(&self.device, b);
             }
@@ -2729,8 +3185,31 @@ impl Drop for VulkanLiveRenderer {
     }
 }
 
+#[cfg(test)]
 fn build_scene_mesh(objects: &[LiveSceneObject]) -> SplitMesh {
     SplitMesh::build_from_objects(objects)
+}
+
+fn build_scene_mesh_batches(objects: &[LiveSceneObject]) -> (SplitMesh, Vec<SceneDrawBatch>) {
+    let mut combined = SplitMesh::new();
+    let mut batches = Vec::with_capacity(objects.len());
+    for obj in objects {
+        let part = SplitMesh::build_from_objects(std::slice::from_ref(obj));
+        let base_vertex = combined.positions.len() as u32;
+        let first_index = combined.indices.len() as u32;
+        let index_count = part.indices.len() as u32;
+        combined.positions.extend_from_slice(&part.positions);
+        combined.attributes.extend_from_slice(&part.attributes);
+        combined
+            .indices
+            .extend(part.indices.iter().map(|&idx| idx + base_vertex));
+        batches.push(SceneDrawBatch {
+            object_id: obj.id,
+            first_index,
+            index_count,
+        });
+    }
+    (combined, batches)
 }
 
 fn compute_hdr_extent(
@@ -3093,13 +3572,22 @@ fn build_ao_uniform(
     }
 }
 
+fn should_use_object_batches(params: &LiveSceneParams) -> bool {
+    !params.object_materials.is_empty()
+        || (params.highlight_selected && !params.selected_ids.is_empty())
+}
+
+fn is_object_highlighted(params: &LiveSceneParams, object_id: u64) -> bool {
+    params.highlight_selected && params.selected_ids.contains(&object_id)
+}
+
 fn build_bloom_pass_ubo_bytes(
     params: &LiveSceneParams,
     extent: vk::Extent2D,
     bloom_extents: &[vk::Extent2D; BLOOM_MIP_COUNT],
     viewport_uv_min_max: [f32; 4],
-) -> Vec<u8> {
-    let mut buf = vec![0u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE];
+) -> [u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE] {
+    let mut buf = [0u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE];
     let threshold = params.bloom_threshold.clamp(0.1, 3.0);
     let knee = 0.5_f32;
     let mut passes = [BloomPassUniform::default(); BLOOM_PASS_SLOTS];
@@ -4989,7 +5477,7 @@ mod tests {
         assert!((params.ao_intensity - 0.50).abs() < 1e-6);
         assert!((params.vignette_intensity - 0.14).abs() < 1e-6);
         assert!((params.vignette_smoothness - 0.70).abs() < 1e-6);
-        assert!((params.sharpen_strength - 0.15).abs() < 1e-6);
+        assert_eq!(params.sharpen_strength, 0.0);
         assert_eq!(params.grain_intensity, 0.0);
         assert_eq!(params.dof_aperture, 0.0);
         assert_eq!(params.chromatic_intensity, 0.0);
@@ -5031,5 +5519,136 @@ mod tests {
         );
         assert_eq!(ao_u.viewport_uv_min_max, [0.0, 0.0, 1.0, 1.0]);
         assert!((ao_u.blur_dir[3] - 1.0 / (0.65 * 0.65)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn teleport_focus_to_smoothly_interpolates_target_and_distance() {
+        let mut params = LiveSceneParams::default();
+        assert_eq!(params.focus_lerp_speed, 10.0);
+        assert!(!params.camera_locked_to_selection);
+        assert_eq!(params.focus_target_goal, None);
+        assert_eq!(params.focus_distance_goal, None);
+        assert!(!params.tick_camera_smooth(0.016));
+
+        params.teleport_focus_to([10.0, 4.0, -6.0], Some(5.0));
+        assert_eq!(params.focus_target_goal, Some([10.0, 4.0, -6.0]));
+        assert_eq!(params.focus_distance_goal, Some(5.0));
+
+        let still_moving = params.tick_camera_smooth(0.016);
+        assert!(still_moving);
+        assert!(params.camera_target[0] > 0.0 && params.camera_target[0] < 10.0);
+        assert!(params.camera_dist < 8.8 && params.camera_dist > 5.0);
+
+        for _ in 0..120 {
+            if !params.tick_camera_smooth(0.016) {
+                break;
+            }
+        }
+        assert!(!params.tick_camera_smooth(0.016));
+        assert_eq!(params.camera_target, [10.0, 4.0, -6.0]);
+        assert!((params.camera_dist - 5.0).abs() < 1e-3);
+        assert_eq!(params.focus_target_goal, None);
+        assert_eq!(params.focus_distance_goal, None);
+    }
+
+    #[test]
+    fn camera_lock_blocks_pan_allows_orbit_and_unlocks_on_none() {
+        let mut params = LiveSceneParams::default();
+        params.set_camera_lock(true, Some([3.0, 2.0, -1.0]));
+        assert!(params.camera_locked_to_selection);
+        assert_eq!(params.focus_target_goal, Some([3.0, 2.0, -1.0]));
+
+        for _ in 0..120 {
+            params.tick_camera_smooth(0.016);
+        }
+        assert_eq!(params.camera_target, [3.0, 2.0, -1.0]);
+
+        let locked_target = params.camera_target;
+        params.pan_camera(4.0, -2.5);
+        assert_eq!(params.camera_target, locked_target);
+
+        let before_yaw = params.camera_yaw;
+        let before_dist = params.camera_dist;
+        params.orbit(0.4, 0.1, -1.0);
+        assert_ne!(params.camera_yaw, before_yaw);
+        assert_ne!(params.camera_dist, before_dist);
+        assert_eq!(params.camera_target, locked_target);
+
+        params.set_camera_lock(true, None);
+        assert!(!params.camera_locked_to_selection);
+
+        params.pan_camera(2.0, 0.0);
+        assert_ne!(params.camera_target, locked_target);
+    }
+
+    #[test]
+    fn material_uniform_alignment_and_scene_draw_batches_match_objects() {
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 48);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
+
+        let def_mat = super::SceneObjectMaterial::default();
+        assert_eq!(def_mat.emission_color, [0.0, 0.0, 0.0]);
+        assert_eq!(def_mat.emission_strength, 0.0);
+        assert_eq!(def_mat.albedo_tex_path, None);
+        assert_eq!(def_mat.emission_tex_path, None);
+
+        let mat = super::SceneObjectMaterial {
+            emission_color: [1.0, 0.5, 0.25],
+            emission_strength: 3.5,
+            albedo_tex_path: Some("albedo.png".to_string()),
+            emission_tex_path: Some("emit.png".to_string()),
+        };
+        let u = super::PbrMaterialUniform::from_material(&mat, true, true);
+        assert_eq!(u.emission_color_strength, [1.0, 0.5, 0.25, 3.5]);
+        assert_eq!(u.tex_flags, [1.0, 1.0, 0.0, 0.0]);
+
+        let objs = vec![
+            crate::mesh::LiveSceneObject {
+                id: 7,
+                ..crate::mesh::LiveSceneObject::default()
+            },
+            crate::mesh::LiveSceneObject {
+                id: 9,
+                shape: crate::mesh::PrimitiveShape::Plane,
+                ..crate::mesh::LiveSceneObject::default()
+            },
+        ];
+        let (mesh, batches) = super::build_scene_mesh_batches(&objs);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].object_id, 7);
+        assert_eq!(batches[0].first_index, 0);
+        assert_eq!(batches[1].object_id, 9);
+        assert_eq!(batches[1].first_index, batches[0].index_count);
+        assert_eq!(
+            batches[0].index_count + batches[1].index_count,
+            mesh.indices.len() as u32
+        );
+    }
+
+    #[test]
+    fn selection_highlight_activates_object_batches_and_sets_tex_flags_z() {
+        let mut params = LiveSceneParams::default();
+        assert!(params.highlight_selected);
+        assert!(params.selected_ids.is_empty());
+        assert!(!super::should_use_object_batches(&params));
+        assert!(!super::is_object_highlighted(&params, 7));
+
+        params.selected_ids.push(7);
+        assert!(super::should_use_object_batches(&params));
+        assert!(super::is_object_highlighted(&params, 7));
+        assert!(!super::is_object_highlighted(&params, 9));
+
+        let def_mat = super::SceneObjectMaterial::default();
+        let selected_u = super::PbrMaterialUniform::from_material(&def_mat, false, false)
+            .with_selected(super::is_object_highlighted(&params, 7));
+        let unselected_u = super::PbrMaterialUniform::from_material(&def_mat, false, false)
+            .with_selected(super::is_object_highlighted(&params, 9));
+        assert_eq!(selected_u.tex_flags, [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(unselected_u.tex_flags, [0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 48);
+
+        params.highlight_selected = false;
+        assert!(!super::should_use_object_batches(&params));
+        assert!(!super::is_object_highlighted(&params, 7));
     }
 }

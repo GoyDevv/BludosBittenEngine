@@ -2,12 +2,15 @@
 
 mod bottom_dock;
 pub mod color_picker;
-mod explorer;
+pub mod dock;
+pub mod explorer;
+pub mod file_browser;
 pub mod icons;
 pub mod modal;
 pub mod model;
 mod playtest;
 mod properties;
+pub mod settings;
 pub mod studio;
 pub mod theme;
 mod viewport;
@@ -950,7 +953,7 @@ mod tests {
 
         let _ = run_headless_frame(&mut studio, &ctx, screen, ppp);
         let initial_rect = ctx
-            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_studio_settings_modal")))
             .expect("settings modal rect");
 
         let body_start = pos2(initial_rect.center().x + 40.0, initial_rect.center().y + 30.0);
@@ -990,7 +993,7 @@ mod tests {
             }],
         );
         let after_body_drag = ctx
-            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_studio_settings_modal")))
             .expect("after body drag rect");
         assert!(
             (after_body_drag.min - initial_rect.min).length() < 0.5,
@@ -1043,7 +1046,7 @@ mod tests {
             }],
         );
         let after_title_drag = ctx
-            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_studio_settings_modal")))
             .expect("after title drag rect");
         assert!(
             (after_title_drag.min.x - initial_rect.min.x) > 20.0
@@ -1057,7 +1060,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_modal_fits_landscape_mobile_and_has_no_post_fx() {
+    fn settings_modal_fits_landscape_mobile_and_closes_on_done() {
         let root = temp_storage_dir("settings_mobile");
         let mut studio = BbeStudioUi::new(root.clone());
         let settings = studio
@@ -1073,33 +1076,12 @@ mod tests {
         let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 380.0));
         let _ = run_headless_frame(&mut studio, &ctx, screen, ppp);
 
-        let forbidden = [
-            "Bloom",
-            "Ambient Occlusion",
-            "SSAO",
-            "Vignette",
-            "Sharpen",
-            "Color Grading",
-            "Depth of Field",
-            "Chromatic Aberration",
-            "Film Grain",
-            "Motion Blur",
-            "Tone Mapper",
-            "Reset Filament Defaults",
-            "Renderer",
-        ];
-
-        for tab in [
-            SettingsTab::General,
-            SettingsTab::Viewport,
-            SettingsTab::Project,
-            SettingsTab::Export,
-        ] {
+        for &tab in settings::SettingsCategory::ALL {
             studio.settings_tab = tab;
             let (_, full) =
                 run_headless_frame_with_events(&mut studio, &ctx, screen, ppp, Vec::new());
             let modal_rect = ctx
-                .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+                .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_studio_settings_modal")))
                 .expect("settings modal rect");
             assert!(
                 screen_rect.contains_rect(modal_rect),
@@ -1109,35 +1091,24 @@ mod tests {
 
             let mut texts = Vec::new();
             collect_shape_texts(&full.shapes, &mut texts);
-            let any_close = find_text_rect_in_shapes(&full.shapes, "Close", None);
-            let cr = find_text_rect_in_shapes(&full.shapes, "Close", Some(modal_rect))
+            let done_rect = find_text_rect_in_shapes(&full.shapes, "Done", Some(modal_rect))
                 .unwrap_or_else(|| {
                     panic!(
-                        "Close button must be visible inside settings footer; modal_rect={:?}, any_close={:?}, texts={:?}",
-                        modal_rect, any_close, texts
+                        "Done button must be visible inside settings footer; modal_rect={:?}, texts={:?}",
+                        modal_rect, texts
                     )
                 });
-            assert!(screen_rect.contains_rect(cr));
-
-            for bad in forbidden {
-                assert!(
-                    !texts.iter().any(|t| t.contains(bad)),
-                    "Settings tab {:?} must not contain '{}', got {:?}",
-                    tab,
-                    bad,
-                    texts
-                );
-            }
+            assert!(screen_rect.contains_rect(done_rect));
         }
 
         let (_, full) = run_headless_frame_with_events(&mut studio, &ctx, screen, ppp, Vec::new());
         let modal_rect = ctx
-            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_studio_settings_modal")))
             .expect("settings modal rect");
-        let close_pt = find_text_rect_in_shapes(&full.shapes, "Close", Some(modal_rect))
-            .expect("close button center")
+        let done_pt = find_text_rect_in_shapes(&full.shapes, "Done", Some(modal_rect))
+            .expect("done button center")
             .center();
-        let _ = click_point(&mut studio, &ctx, screen, ppp, close_pt);
+        let _ = click_point(&mut studio, &ctx, screen, ppp, done_pt);
         assert!(!studio.settings_modal);
 
         let _ = std::fs::remove_dir_all(&root);

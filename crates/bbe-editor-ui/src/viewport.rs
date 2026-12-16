@@ -8,6 +8,66 @@ use egui::{
 };
 use std::f32::consts::{FRAC_PI_2, PI};
 
+fn capsule_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(24, 26, 30, 224)
+}
+
+fn capsule_border() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+}
+
+fn capsule_active_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(236, 238, 242, 34)
+}
+
+fn capsule_active_border() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 44)
+}
+
+fn capsule_hover_fill() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 18)
+}
+
+fn capsule_divider() -> Color32 {
+    Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+}
+
+fn capsule_danger_hover() -> Color32 {
+    Color32::from_rgba_unmultiplied(235, 87, 87, 36)
+}
+
+fn icon_disabled() -> Color32 {
+    Color32::from_rgba_unmultiplied(0x88, 0x8D, 0x99, 100)
+}
+
+const ICON_ACTIVE: Color32 = Color32::WHITE;
+const ICON_INACTIVE: Color32 = Color32::from_rgb(0xC4, 0xC8, 0xD2);
+const CAMERA_LOCK_ID: &str = "bbe_camera_focus_lock";
+const CAMERA_LOCK_TRACK_ID: &str = "bbe_camera_focus_lock_track";
+
+pub fn camera_focus_lock_enabled(ctx: &egui::Context) -> bool {
+    ctx.data(|d| d.get_temp::<bool>(Id::new(CAMERA_LOCK_ID)).unwrap_or(false))
+}
+
+pub fn set_camera_focus_lock(ctx: &egui::Context, enabled: bool) {
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new(CAMERA_LOCK_ID), enabled);
+        if !enabled {
+            d.remove::<(u32, [u32; 3])>(Id::new(CAMERA_LOCK_TRACK_ID));
+        }
+    });
+}
+
+fn selected_node_pos_bits(studio: &BbeStudioUi, id: u32) -> Option<[u32; 3]> {
+    studio.scene.node_by_id(id).map(|n| {
+        [
+            n.transform.position[0].to_bits(),
+            n.transform.position[1].to_bits(),
+            n.transform.position[2].to_bits(),
+        ]
+    })
+}
+
 pub fn ui_control_rect(viewport: Rect, props: &UiControlProps) -> Rect {
     let w_pct = props.width_pct.clamp(4.0, 100.0);
     let h_pct = props.height_pct.clamp(3.0, 100.0);
@@ -23,17 +83,31 @@ pub fn ui_control_rect(viewport: Rect, props: &UiControlProps) -> Rect {
 }
 
 pub fn gizmo_toolbar_rect(vp_rect: Rect) -> Rect {
-    if vp_rect.height() < 200.0 {
-        Rect::from_min_size(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0), vec2(178.0, 32.0))
+    if vp_rect.height() < 224.0 {
+        Rect::from_min_size(
+            pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0),
+            vec2(212.0, 36.0),
+        )
     } else {
-        Rect::from_min_size(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0), vec2(32.0, 178.0))
+        Rect::from_min_size(
+            pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0),
+            vec2(36.0, 212.0),
+        )
     }
 }
 
+pub fn bottom_action_pill_rect(vp_rect: Rect) -> Rect {
+    let pill_w = 128.0_f32.min((vp_rect.width() - 16.0).max(96.0));
+    let pill_h = 38.0;
+    let x = vp_rect.center().x - pill_w * 0.5;
+    let y = (vp_rect.bottom() - pill_h - 14.0).max(vp_rect.top() + 4.0);
+    Rect::from_min_size(pos2(x, y), vec2(pill_w, pill_h))
+}
+
 pub fn view_mode_bar_rect(vp_rect: Rect) -> Rect {
-    let bar_w = 160.0_f32.min((vp_rect.width() - 54.0).max(110.0));
-    let bar_h = 26.0;
-    let bar_x = (vp_rect.right() - bar_w - 8.0).max(vp_rect.left() + 46.0);
+    let bar_w = 172.0_f32.min((vp_rect.width() - 56.0).max(120.0));
+    let bar_h = 30.0;
+    let bar_x = (vp_rect.right() - bar_w - 8.0).max(vp_rect.left() + 48.0);
     Rect::from_min_size(pos2(bar_x, vp_rect.top() + 8.0), vec2(bar_w, bar_h))
 }
 
@@ -41,7 +115,7 @@ pub fn orientation_cube_rect(vp_rect: Rect) -> Rect {
     let cube_size = 60.0;
     let show_bar = vp_rect.width() >= 220.0 && vp_rect.height() >= 52.0;
     let cube_y = if show_bar {
-        vp_rect.top() + 40.0
+        vp_rect.top() + 44.0
     } else {
         vp_rect.top() + 8.0
     };
@@ -52,6 +126,65 @@ pub fn orientation_cube_rect(vp_rect: Rect) -> Rect {
         ),
         vec2(cube_size, cube_size),
     )
+}
+
+fn capsule_frame(margin: Margin) -> Frame {
+    Frame::new()
+        .fill(capsule_fill())
+        .stroke(Stroke::new(1.0_f32, capsule_border()))
+        .corner_radius(CornerRadius::same(22))
+        .inner_margin(margin)
+}
+
+fn draw_capsule_icon_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    icon: &str,
+    font_size: f32,
+    active: bool,
+    enabled: bool,
+    danger_hover: bool,
+    tip: &str,
+) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(size, sense);
+    let hovered = enabled && resp.hovered();
+    if active && enabled {
+        ui.painter()
+            .rect_filled(r, CornerRadius::same(14), capsule_active_fill());
+        ui.painter().rect_stroke(
+            r,
+            CornerRadius::same(14),
+            Stroke::new(1.0_f32, capsule_active_border()),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered {
+        let fill = if danger_hover {
+            capsule_danger_hover()
+        } else {
+            capsule_hover_fill()
+        };
+        ui.painter().rect_filled(r, CornerRadius::same(14), fill);
+    }
+    let icon_color = if !enabled {
+        icon_disabled()
+    } else if active {
+        ICON_ACTIVE
+    } else if hovered && danger_hover {
+        Palette::DANGER
+    } else if hovered {
+        ICON_ACTIVE
+    } else {
+        ICON_INACTIVE
+    };
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(font_size),
+        icon_color,
+    );
+    resp.on_hover_text(tip).clicked() && enabled
 }
 
 pub fn render_3d_viewport_overlay(
@@ -79,7 +212,14 @@ pub fn render_3d_viewport_overlay(
         egui::StrokeKind::Inside,
     );
 
-    let short_vp = vp_rect.height() < 200.0;
+    let has_selection = studio.selected_node_id.is_some();
+    if !has_selection {
+        set_camera_focus_lock(ui.ctx(), false);
+    }
+    let mut camera_locked = has_selection && camera_focus_lock_enabled(ui.ctx());
+    let mut focus_emitted = false;
+
+    let short_vp = vp_rect.height() < 224.0;
     let tool_rect = gizmo_toolbar_rect(vp_rect);
     let tool_block = ui.interact(
         tool_rect.intersect(vp_rect),
@@ -92,123 +232,112 @@ pub fn render_3d_viewport_overlay(
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(tool_rect), |ui| {
         ui.set_clip_rect(vp_rect);
-        Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(0x14, 0x15, 0x1A, 232))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
-            .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::same(3))
-            .show(ui, |ui| {
-                let btn_sz = vec2(24.0, 24.0);
-                let render_tools = |ui: &mut egui::Ui| {
-                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
-                    for (mode, icon, tip) in [
-                        (GizmoMode::Select, icons::MOUSE_POINTER_2, "Select (Q)"),
-                        (GizmoMode::Move, icons::MOVE, "Move (W)"),
-                        (GizmoMode::Rotate, icons::ROTATE_CW, "Rotate (E)"),
-                        (GizmoMode::Scale, icons::MAXIMIZE_2, "Scale (R)"),
-                    ] {
-                        let active = studio.gizmo_mode == mode;
-                        let (r, resp) = ui.allocate_exact_size(btn_sz, Sense::click());
-                        if active {
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(5),
-                                Color32::from_rgb(0x36, 0x3A, 0x46),
-                            );
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(
-                                r,
-                                CornerRadius::same(5),
-                                Color32::from_rgb(0x22, 0x25, 0x2E),
-                            );
-                        }
-                        ui.painter().text(
-                            r.center(),
-                            Align2::CENTER_CENTER,
-                            icon,
-                            FontId::proportional(13.0),
-                            if active {
-                                Color32::WHITE
-                            } else {
-                                Color32::from_rgb(0xC2, 0xC6, 0xD0)
-                            },
-                        );
-                        if resp.on_hover_text(tip).clicked() {
-                            studio.gizmo_mode = mode;
-                            studio.bump_scene_revision();
-                            overlay_consumed = true;
-                        }
-                    }
-
-                    let add_active = studio.add_node_popup_open;
-                    let (ar, aresp) = ui.allocate_exact_size(btn_sz, Sense::click());
-                    if add_active {
-                        ui.painter().rect_filled(
-                            ar,
-                            CornerRadius::same(5),
-                            Color32::from_rgb(0x36, 0x3A, 0x46),
-                        );
-                    } else if aresp.hovered() {
-                        ui.painter().rect_filled(
-                            ar,
-                            CornerRadius::same(5),
-                            Color32::from_rgb(0x22, 0x25, 0x2E),
-                        );
-                    }
-                    ui.painter().text(
-                        ar.center(),
-                        Align2::CENTER_CENTER,
-                        icons::PLUS,
-                        FontId::proportional(13.0),
-                        if add_active {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(0xC2, 0xC6, 0xD0)
-                        },
-                    );
-                    if aresp.on_hover_text("Create New Node").clicked() {
-                        studio.open_create_node_modal();
-                        overlay_consumed = true;
-                    }
-
-                    let snap_active = studio.snap_enabled;
-                    let (sr, sresp) = ui.allocate_exact_size(btn_sz, Sense::click());
-                    if snap_active {
-                        ui.painter().rect_filled(
-                            sr,
-                            CornerRadius::same(5),
-                            Color32::from_rgb(0x36, 0x3A, 0x46),
-                        );
-                    } else if sresp.hovered() {
-                        ui.painter().rect_filled(
-                            sr,
-                            CornerRadius::same(5),
-                            Color32::from_rgb(0x22, 0x25, 0x2E),
-                        );
-                    }
-                    ui.painter().text(
-                        sr.center(),
-                        Align2::CENTER_CENTER,
-                        icons::MAGNET,
-                        FontId::proportional(13.0),
-                        if snap_active {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(0xC2, 0xC6, 0xD0)
-                        },
-                    );
-                    if sresp.on_hover_text("Toggle Grid Snap").clicked() {
-                        studio.snap_enabled = !studio.snap_enabled;
+        capsule_frame(Margin::same(4)).show(ui, |ui| {
+            let btn_sz = vec2(28.0, 28.0);
+            let render_tools = |ui: &mut egui::Ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (mode, icon, tip) in [
+                    (GizmoMode::Select, icons::MOUSE_POINTER_2, "Select (Q)"),
+                    (GizmoMode::Move, icons::MOVE, "Move (W)"),
+                    (GizmoMode::Rotate, icons::ROTATE_CW, "Rotate (E)"),
+                    (GizmoMode::Scale, icons::MAXIMIZE_2, "Scale (R)"),
+                ] {
+                    if draw_capsule_icon_button(
+                        ui,
+                        btn_sz,
+                        icon,
+                        13.5,
+                        studio.gizmo_mode == mode,
+                        true,
+                        false,
+                        tip,
+                    ) {
+                        studio.gizmo_mode = mode;
                         studio.bump_scene_revision();
                         overlay_consumed = true;
                     }
-                };
-                if short_vp {
-                    ui.horizontal(render_tools);
-                } else {
-                    ui.vertical_centered(render_tools);
                 }
-            });
+
+                let div_sz = if short_vp {
+                    vec2(7.0, 28.0)
+                } else {
+                    vec2(28.0, 7.0)
+                };
+                let (div_rect, _) = ui.allocate_exact_size(div_sz, Sense::hover());
+                if short_vp {
+                    ui.painter().line_segment(
+                        [
+                            pos2(div_rect.center().x, div_rect.top() + 5.0),
+                            pos2(div_rect.center().x, div_rect.bottom() - 5.0),
+                        ],
+                        Stroke::new(1.0_f32, capsule_divider()),
+                    );
+                } else {
+                    ui.painter().line_segment(
+                        [
+                            pos2(div_rect.left() + 5.0, div_rect.center().y),
+                            pos2(div_rect.right() - 5.0, div_rect.center().y),
+                        ],
+                        Stroke::new(1.0_f32, capsule_divider()),
+                    );
+                }
+
+                if draw_capsule_icon_button(
+                    ui,
+                    btn_sz,
+                    icons::MAGNET,
+                    13.5,
+                    studio.snap_enabled,
+                    true,
+                    false,
+                    "Toggle Grid Snap",
+                ) {
+                    studio.snap_enabled = !studio.snap_enabled;
+                    studio.bump_scene_revision();
+                    overlay_consumed = true;
+                }
+
+                let lock_tip = if has_selection {
+                    if camera_locked {
+                        "Unlock Camera Focus"
+                    } else {
+                        "Focus-Lock Camera to Selection"
+                    }
+                } else {
+                    "Select a node to lock camera focus"
+                };
+                if draw_capsule_icon_button(
+                    ui,
+                    btn_sz,
+                    icons::CROSSHAIR,
+                    13.5,
+                    camera_locked,
+                    has_selection,
+                    false,
+                    lock_tip,
+                ) {
+                    camera_locked = !camera_locked;
+                    set_camera_focus_lock(ui.ctx(), camera_locked);
+                    if camera_locked {
+                        if let Some(sel_id) = studio.selected_node_id {
+                            actions.push(StudioAction::FocusNode(sel_id));
+                            focus_emitted = true;
+                            if let Some(bits) = selected_node_pos_bits(studio, sel_id) {
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(Id::new(CAMERA_LOCK_TRACK_ID), (sel_id, bits));
+                                });
+                            }
+                        }
+                    }
+                    overlay_consumed = true;
+                }
+            };
+            if short_vp {
+                ui.horizontal(render_tools);
+            } else {
+                ui.vertical_centered(render_tools);
+            }
+        });
     });
 
     let show_bar = vp_rect.width() >= 220.0 && vp_rect.height() >= 52.0;
@@ -233,13 +362,48 @@ pub fn render_3d_viewport_overlay(
         None
     };
 
+    let show_bottom_pill = vp_rect.width() >= 150.0 && vp_rect.height() >= 100.0;
+    let bottom_pill_rect = if show_bottom_pill {
+        let r = bottom_action_pill_rect(vp_rect);
+        if render_bottom_action_pill(studio, ui, vp_rect, r) {
+            overlay_consumed = true;
+        }
+        Some(r)
+    } else {
+        None
+    };
+
+    if camera_locked {
+        if let Some(sel_id) = studio.selected_node_id {
+            if let Some(bits) = selected_node_pos_bits(studio, sel_id) {
+                let prev = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(u32, [u32; 3])>(Id::new(CAMERA_LOCK_TRACK_ID)));
+                if prev != Some((sel_id, bits)) {
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(Id::new(CAMERA_LOCK_TRACK_ID), (sel_id, bits));
+                    });
+                    if !focus_emitted {
+                        actions.push(StudioAction::FocusNode(sel_id));
+                    }
+                }
+            } else {
+                set_camera_focus_lock(ui.ctx(), false);
+            }
+        } else {
+            set_camera_focus_lock(ui.ctx(), false);
+        }
+    }
+
     let pointer_on_overlay = ui.rect_contains_pointer(tool_rect)
         || bar_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || cube_rect.is_some_and(|r| ui.rect_contains_pointer(r))
+        || bottom_pill_rect.is_some_and(|r| ui.rect_contains_pointer(r))
         || bg_resp.interact_pointer_pos().is_some_and(|p| {
             tool_rect.contains(p)
                 || bar_rect.is_some_and(|r| r.contains(p))
                 || cube_rect.is_some_and(|r| r.contains(p))
+                || bottom_pill_rect.is_some_and(|r| r.contains(p))
         });
 
     let allow_vp_input = !overlay_consumed
@@ -311,6 +475,102 @@ pub fn render_3d_viewport_overlay(
     }
 }
 
+fn render_bottom_action_pill(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    vp_rect: Rect,
+    pill_rect: Rect,
+) -> bool {
+    let mut consumed = false;
+
+    let block = ui.interact(
+        pill_rect.intersect(vp_rect),
+        Id::new("bbe_bottom_pill_block"),
+        Sense::click_and_drag(),
+    );
+    if block.hovered() || block.dragged() || block.clicked() {
+        consumed = true;
+    }
+
+    let has_selection = studio.selected_node_id.is_some();
+
+    ui.scope_builder(egui::UiBuilder::new().max_rect(pill_rect), |ui| {
+        ui.set_clip_rect(vp_rect);
+        capsule_frame(Margin::symmetric(6, 4)).show(ui, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                if draw_capsule_icon_button(
+                    ui,
+                    vec2(30.0, 30.0),
+                    icons::TRASH_2,
+                    14.0,
+                    false,
+                    has_selection,
+                    true,
+                    if has_selection {
+                        "Delete Selected Node (Del)"
+                    } else {
+                        "Select a node to delete"
+                    },
+                ) {
+                    if let Some(sel_id) = studio.selected_node_id {
+                        studio.delete_node_by_id(sel_id);
+                        if studio.selected_node_id.is_none() {
+                            set_camera_focus_lock(ui.ctx(), false);
+                        }
+                    }
+                    consumed = true;
+                }
+
+                let (add_rect, add_resp) = ui.allocate_exact_size(vec2(42.0, 30.0), Sense::click());
+                let add_fill = if studio.add_node_popup_open {
+                    Color32::WHITE
+                } else if add_resp.hovered() {
+                    Color32::from_rgb(0xF4, 0xF5, 0xF8)
+                } else {
+                    Palette::ACCENT
+                };
+                ui.painter()
+                    .rect_filled(add_rect, CornerRadius::same(15), add_fill);
+                ui.painter().text(
+                    add_rect.center(),
+                    Align2::CENTER_CENTER,
+                    icons::PLUS,
+                    FontId::proportional(15.0),
+                    Palette::BG_DEEP,
+                );
+                if add_resp.on_hover_text("Create New Node").clicked() {
+                    studio.open_create_node_modal();
+                    consumed = true;
+                }
+
+                if draw_capsule_icon_button(
+                    ui,
+                    vec2(30.0, 30.0),
+                    icons::COPY,
+                    14.0,
+                    false,
+                    has_selection,
+                    false,
+                    if has_selection {
+                        "Duplicate Selected Node (Ctrl+D)"
+                    } else {
+                        "Select a node to duplicate"
+                    },
+                ) {
+                    if let Some(sel_id) = studio.selected_node_id {
+                        studio.duplicate_selected_or(sel_id);
+                    }
+                    consumed = true;
+                }
+            });
+        });
+    });
+
+    consumed
+}
+
 fn render_view_mode_bar(
     studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
@@ -329,50 +589,76 @@ fn render_view_mode_bar(
         consumed = true;
     }
 
+    let has_selection = studio.selected_node_id.is_some();
+
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(bar_rect)
             .layout(egui::Layout::right_to_left(egui::Align::Center)),
         |ui| {
             ui.shrink_clip_rect(vp_rect);
-            Frame::new()
-            .fill(Color32::from_rgba_unmultiplied(0x14, 0x15, 0x1A, 228))
-            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
-            .corner_radius(CornerRadius::same(6))
-            .inner_margin(Margin::symmetric(4, 2))
-            .show(ui, |ui| {
+            capsule_frame(Margin::symmetric(6, 3)).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     let proj_label = if studio.is_ortho { "Ortho" } else { "Persp" };
                     if view_mode_chip(
                         ui,
                         proj_label,
+                        42.0,
                         studio.is_ortho,
+                        true,
                         "Toggle Orthographic / Perspective",
                     ) {
                         studio.is_ortho = !studio.is_ortho;
                         studio.bump_scene_revision();
                         consumed = true;
                     }
-                    if view_mode_chip(ui, icons::BOX, studio.wireframe, "Toggle Wireframe") {
+                    if view_mode_chip(
+                        ui,
+                        icons::BOX,
+                        24.0,
+                        studio.wireframe,
+                        true,
+                        "Toggle Wireframe",
+                    ) {
                         studio.wireframe = !studio.wireframe;
                         studio.bump_scene_revision();
                         consumed = true;
                     }
-                    if view_mode_chip(ui, icons::GRID_3X3, studio.show_grid, "Toggle Grid") {
+                    if view_mode_chip(
+                        ui,
+                        icons::GRID_3X3,
+                        24.0,
+                        studio.show_grid,
+                        true,
+                        "Toggle Grid",
+                    ) {
                         studio.show_grid = !studio.show_grid;
                         studio.bump_scene_revision();
                         consumed = true;
                     }
-                    if view_mode_chip(ui, icons::ACTIVITY, studio.show_stats, "Toggle Stats") {
+                    if view_mode_chip(
+                        ui,
+                        icons::ACTIVITY,
+                        24.0,
+                        studio.show_stats,
+                        true,
+                        "Toggle Stats",
+                    ) {
                         studio.show_stats = !studio.show_stats;
                         consumed = true;
                     }
                     if view_mode_chip(
                         ui,
                         icons::FOCUS,
+                        24.0,
                         false,
-                        "Focus Selected Node (F)",
+                        has_selection,
+                        if has_selection {
+                            "Teleport / Focus Camera to Selected (F)"
+                        } else {
+                            "Select a node to focus camera"
+                        },
                     ) {
                         if let Some(sel_id) = studio.selected_node_id {
                             actions.push(StudioAction::FocusNode(sel_id));
@@ -387,25 +673,45 @@ fn render_view_mode_bar(
     consumed
 }
 
-fn view_mode_chip(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -> bool {
-    let resp = ui
-        .add(
-            egui::Button::new(RichText::new(label).size(10.0).color(if active {
-                Color32::WHITE
-            } else {
-                Palette::TEXT_SECONDARY
-            }))
-            .fill(if active {
-                Color32::from_rgb(0x36, 0x3A, 0x46)
-            } else {
-                Color32::TRANSPARENT
-            })
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(4))
-            .min_size(vec2(22.0, 20.0)),
-        )
-        .on_hover_text(tip);
-    resp.clicked()
+fn view_mode_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    active: bool,
+    enabled: bool,
+    tip: &str,
+) -> bool {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 24.0), sense);
+    let hovered = enabled && resp.hovered();
+    if active && enabled {
+        ui.painter()
+            .rect_filled(r, CornerRadius::same(14), capsule_active_fill());
+        ui.painter().rect_stroke(
+            r,
+            CornerRadius::same(14),
+            Stroke::new(1.0_f32, capsule_active_border()),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered {
+        ui.painter()
+            .rect_filled(r, CornerRadius::same(14), capsule_hover_fill());
+    }
+    let text_col = if !enabled {
+        icon_disabled()
+    } else if active || hovered {
+        ICON_ACTIVE
+    } else {
+        ICON_INACTIVE
+    };
+    ui.painter().text(
+        r.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.0),
+        text_col,
+    );
+    resp.on_hover_text(tip).clicked() && enabled
 }
 
 fn cube_glyph_strokes(ch: u8) -> &'static [&'static [(f32, f32)]] {
@@ -811,10 +1117,10 @@ fn render_profiler_card(
         .fixed_pos(pos2(vp_rect.left() + 58.0, vp_rect.top() + 8.0))
         .show(ui.ctx(), |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(0x11, 0x13, 0x18, 224))
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(6))
+                .fill(capsule_fill())
+                .stroke(Stroke::new(1.0_f32, capsule_border()))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
                     ui.set_width(168.0);
                     let ms = if fps > 0.1 { 1000.0 / fps } else { 0.0 };
@@ -1483,4 +1789,180 @@ fn rgba_to_color32(c: [f32; 4]) -> Color32 {
         (c[2].clamp(0.0, 1.0) * 255.0) as u8,
         (c[3].clamp(0.0, 1.0) * 255.0) as u8,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static VP_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let n = VP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("bbe_vp_test_{tag}_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    fn run_vp_frame(
+        studio: &mut BbeStudioUi,
+        ctx: &egui::Context,
+        vp_rect: Rect,
+        events: Vec<egui::Event>,
+    ) -> (Vec<StudioAction>, egui::FullOutput) {
+        let mut actions = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+        let full = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_3d_viewport_overlay(
+                    studio,
+                    ui,
+                    vp_rect,
+                    60.0,
+                    "Vulkan",
+                    0.0,
+                    0.0,
+                    &mut actions,
+                );
+            });
+        });
+        (actions, full)
+    }
+
+    fn find_glyph_center(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+        within: Rect,
+    ) -> Option<Pos2> {
+        for cs in shapes {
+            if let egui::epaint::Shape::Text(ts) = &cs.shape {
+                if ts.galley.text() == needle {
+                    let r = Rect::from_min_size(ts.pos, ts.galley.size());
+                    if within.intersects(r) {
+                        return Some(r.center());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn click_vp(
+        studio: &mut BbeStudioUi,
+        ctx: &egui::Context,
+        vp_rect: Rect,
+        pt: Pos2,
+    ) -> Vec<StudioAction> {
+        let _ = run_vp_frame(studio, ctx, vp_rect, vec![egui::Event::PointerMoved(pt)]);
+        let _ = run_vp_frame(
+            studio,
+            ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (actions, _) = run_vp_frame(
+            studio,
+            ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        actions
+    }
+
+    #[test]
+    fn bottom_pill_is_centered_near_bottom_and_clear_of_other_bars() {
+        let vp = Rect::from_min_size(pos2(200.0, 40.0), vec2(640.0, 400.0));
+        let pill = bottom_action_pill_rect(vp);
+        let left = gizmo_toolbar_rect(vp);
+        let bar = view_mode_bar_rect(vp);
+        let cube = orientation_cube_rect(vp);
+        assert!((pill.center().x - vp.center().x).abs() < 0.5);
+        assert!((pill.bottom() - (vp.bottom() - 14.0)).abs() < 0.5);
+        assert!(!pill.intersects(left));
+        assert!(!pill.intersects(bar));
+        assert!(!pill.intersects(cube));
+    }
+
+    #[test]
+    fn bottom_pill_add_duplicate_delete_and_camera_focus_lock_work() {
+        let root = temp_dir("pill_and_lock");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let cube_id = studio.add_node_and_select(NodeKind::Cube);
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(100.0, 40.0), vec2(800.0, 520.0));
+
+        let (_, full) = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+        let tool_rect = gizmo_toolbar_rect(vp_rect);
+        let pill_rect = bottom_action_pill_rect(vp_rect);
+        let bar_rect = view_mode_bar_rect(vp_rect);
+
+        let focus_pt = find_glyph_center(&full.shapes, icons::FOCUS, bar_rect)
+            .expect("focus button in top-right capsule");
+        let focus_actions = click_vp(&mut studio, &ctx, vp_rect, focus_pt);
+        assert!(focus_actions.contains(&StudioAction::FocusNode(cube_id)));
+
+        let lock_pt = find_glyph_center(&full.shapes, icons::CROSSHAIR, tool_rect)
+            .expect("focus-lock button in left capsule");
+        assert!(!camera_focus_lock_enabled(&ctx));
+        let lock_actions = click_vp(&mut studio, &ctx, vp_rect, lock_pt);
+        assert!(camera_focus_lock_enabled(&ctx));
+        assert!(lock_actions.contains(&StudioAction::FocusNode(cube_id)));
+
+        if let Some(n) = studio.scene.node_by_id_mut(cube_id) {
+            n.transform.position[0] += 2.0;
+        }
+        let (follow_actions, _) = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+        assert!(follow_actions.contains(&StudioAction::FocusNode(cube_id)));
+
+        studio.selected_node_id = None;
+        let _ = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+        assert!(!camera_focus_lock_enabled(&ctx));
+
+        let add_pt = find_glyph_center(&full.shapes, icons::PLUS, pill_rect)
+            .expect("add button in bottom pill");
+        let add_actions = click_vp(&mut studio, &ctx, vp_rect, add_pt);
+        assert!(studio.add_node_popup_open);
+        assert!(!add_actions.iter().any(|a| matches!(a, StudioAction::TapPick3D(_, _))));
+        studio.add_node_popup_open = false;
+
+        studio.selected_node_id = Some(cube_id);
+        let count_before_dup = studio.scene.nodes.len();
+        let dup_pt = find_glyph_center(&full.shapes, icons::COPY, pill_rect)
+            .expect("duplicate button in bottom pill");
+        let _ = click_vp(&mut studio, &ctx, vp_rect, dup_pt);
+        assert_eq!(studio.scene.nodes.len(), count_before_dup + 1);
+        let dup_id = studio.selected_node_id.expect("duplicated node selected");
+        assert_ne!(dup_id, cube_id);
+
+        let del_pt = find_glyph_center(&full.shapes, icons::TRASH_2, pill_rect)
+            .expect("delete button in bottom pill");
+        let _ = click_vp(&mut studio, &ctx, vp_rect, del_pt);
+        assert_eq!(studio.scene.nodes.len(), count_before_dup);
+        assert!(studio.scene.node_by_id(dup_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
