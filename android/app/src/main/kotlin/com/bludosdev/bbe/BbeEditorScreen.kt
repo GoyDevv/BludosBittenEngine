@@ -254,6 +254,8 @@ private fun EditorWorkspaceScreen(
         val grade = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.ColorGrading && it.enabled }
         val chroma = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.ChromaticAberration && it.enabled }
         val sharp = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.Sharpening && it.enabled }
+        val dof = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.DepthOfField && it.enabled }
+        val mb = pp.addedEffects.firstOrNull { it.kind == PostProcessEffectKind.MotionBlur && it.enabled }
         safeJni {
             BbeNativeBridge.updatePostProcess(
                 tonemapMode = pp.tonemapping.ordinal,
@@ -270,6 +272,12 @@ private fun EditorWorkspaceScreen(
                 tint = grade?.secondaryValue ?: 0f,
                 chromaticIntensity = chroma?.primaryValue ?: 0f,
                 sharpenStrength = sharp?.primaryValue ?: 0f
+            )
+            BbeNativeBridge.updatePostProcessExtended(
+                dofFocusDist = dof?.primaryValue ?: 0f,
+                dofAperture = dof?.secondaryValue ?: 0f,
+                motionBlurIntensity = mb?.primaryValue ?: 0f,
+                motionBlurShutter = mb?.secondaryValue ?: 0f
             )
         }
     }
@@ -620,10 +628,6 @@ private fun EditorWorkspaceScreen(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
-            EditorToolStrip(state = state)
-
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
-
             BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
@@ -633,10 +637,20 @@ private fun EditorWorkspaceScreen(
                 val rightWidth = (maxWidth * 0.28f).coerceIn(210.dp, 285.dp)
 
                 Row(modifier = Modifier.fillMaxSize()) {
-                    SceneHierarchyPanel(
-                        state = state,
-                        modifier = Modifier.width(leftWidth)
-                    )
+                    if (state.leftDockMinimized) {
+                        MinimizedDockRail(
+                            iconKey = "layers",
+                            expandIconKey = "chevron_right",
+                            contentDescription = "Restore Hierarchy",
+                            badgeText = "${state.nodes.size}",
+                            onClick = { state.leftDockMinimized = false }
+                        )
+                    } else {
+                        SceneHierarchyPanel(
+                            state = state,
+                            modifier = Modifier.width(leftWidth)
+                        )
+                    }
 
                     VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
@@ -648,19 +662,29 @@ private fun EditorWorkspaceScreen(
 
                     VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
-                    InspectorPanel(
-                        state = state,
-                        onSavePrefab = { node ->
-                            val proj = state.activeProject
-                            if (proj != null) {
-                                val savedName = ProjectStorage.savePrefab(proj, node.name, node)
-                                state.availablePrefabs.clear()
-                                state.availablePrefabs.addAll(ProjectStorage.listPrefabs(proj))
-                                state.log("Saved prefab '$savedName'")
-                            }
-                        },
-                        modifier = Modifier.width(rightWidth)
-                    )
+                    if (state.rightDockMinimized) {
+                        MinimizedDockRail(
+                            iconKey = "tune",
+                            expandIconKey = "chevron_left",
+                            contentDescription = "Restore Inspector",
+                            badgeText = null,
+                            onClick = { state.rightDockMinimized = false }
+                        )
+                    } else {
+                        InspectorPanel(
+                            state = state,
+                            onSavePrefab = { node ->
+                                val proj = state.activeProject
+                                if (proj != null) {
+                                    val savedName = ProjectStorage.savePrefab(proj, node.name, node)
+                                    state.availablePrefabs.clear()
+                                    state.availablePrefabs.addAll(ProjectStorage.listPrefabs(proj))
+                                    state.log("Saved prefab '$savedName'")
+                                }
+                            },
+                            modifier = Modifier.width(rightWidth)
+                        )
+                    }
                 }
             }
 
@@ -1086,155 +1110,61 @@ private fun EditorTopHeaderBar(
 }
 
 @Composable
-private fun EditorToolStrip(state: EditorStateHolder) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(30.dp)
-            .background(MaterialTheme.colorScheme.surfaceContainerLow)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            StripIconToggle("select", "Select", state.transformMode == TransformMode.Select) {
-                state.transformMode = TransformMode.Select
-            }
-            StripIconToggle("move", "Move", state.transformMode == TransformMode.Translate) {
-                state.transformMode = TransformMode.Translate
-            }
-            StripIconToggle("rotate", "Rotate", state.transformMode == TransformMode.Rotate) {
-                state.transformMode = TransformMode.Rotate
-            }
-            StripIconToggle("scale", "Scale", state.transformMode == TransformMode.Scale) {
-                state.transformMode = TransformMode.Scale
-            }
-            StripIconToggle("snap", "Snap", state.snapEnabled) {
-                state.snapEnabled = !state.snapEnabled
-            }
-
-            VerticalDivider(
-                modifier = Modifier
-                    .height(16.dp)
-                    .padding(horizontal = 3.dp),
-                color = MaterialTheme.colorScheme.outlineVariant
-            )
-
-            StripIconToggle("cube", "Add Cube", false) { state.addNode(NodeKind.Cube) }
-            StripIconToggle("sun_light", "Add SunLight", false) { state.addNode(NodeKind.SunLight) }
-            StripIconToggle("camera", "Add Camera", false) { state.addNode(NodeKind.Camera) }
-
-            VerticalDivider(
-                modifier = Modifier
-                    .height(16.dp)
-                    .padding(horizontal = 3.dp),
-                color = MaterialTheme.colorScheme.outlineVariant
-            )
-
-            StripIconToggle("undo", "Undo", false, enabled = state.canUndo) { state.undo() }
-            StripIconToggle("redo", "Redo", false, enabled = state.canRedo) { state.redo() }
-            StripIconToggle("search", "Focus Selected", false) {
-                val pos = state.nodeWorldPosition(state.selectedNodeId) ?: Triple(0f, 0.5f, 0f)
-                safeJni { BbeNativeBridge.focusCameraOn(pos.first, pos.second, pos.third, 6.0f) }
-            }
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
-        ) {
-            StripTextChip(
-                label = if (state.viewportProjection == "Persp") "Perspective" else "Ortho",
-                active = state.viewportProjection == "Ortho"
-            ) {
-                state.viewportProjection = if (state.viewportProjection == "Persp") "Ortho" else "Persp"
-            }
-            StripTextChip(
-                label = state.viewportShading,
-                active = state.viewportShading != "Shaded"
-            ) {
-                state.viewportShading = when (state.viewportShading) {
-                    "Shaded" -> "Wire"
-                    "Wire" -> "Unlit"
-                    else -> "Shaded"
-                }
-            }
-            StripTextChip(
-                label = "# Grid",
-                active = state.showGrid
-            ) {
-                state.showGrid = !state.showGrid
-            }
-        }
-    }
-}
-
-@Composable
-private fun StripIconToggle(
+private fun MinimizedDockRail(
     iconKey: String,
+    expandIconKey: String,
     contentDescription: String,
-    active: Boolean,
-    enabled: Boolean = true,
+    badgeText: String?,
     onClick: () -> Unit
 ) {
-    Surface(
-        shape = RoundedCornerShape(5.dp),
-        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(
-            1.dp,
-            if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-        ),
+    Column(
         modifier = Modifier
-            .size(width = 28.dp, height = 22.dp)
-            .clip(RoundedCornerShape(5.dp))
-            .clickable(enabled = enabled, onClick = onClick)
-    ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = BbeIcons.get(iconKey),
-                contentDescription = contentDescription,
-                tint = when {
-                    active -> MaterialTheme.colorScheme.onPrimary
-                    enabled -> MaterialTheme.colorScheme.onSurfaceVariant
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.32f)
-                },
-                modifier = Modifier.size(14.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun StripTextChip(
-    label: String,
-    active: Boolean,
-    onClick: () -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(5.dp),
-        color = if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = BorderStroke(
-            1.dp,
-            if (active) MaterialTheme.colorScheme.primary.copy(alpha = 0.65f) else MaterialTheme.colorScheme.outlineVariant
-        ),
-        modifier = Modifier
-            .height(22.dp)
-            .clip(RoundedCornerShape(5.dp))
+            .width(40.dp)
+            .fillMaxHeight()
+            .background(MaterialTheme.colorScheme.surfaceContainer)
             .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier.padding(horizontal = 8.dp)
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.size(28.dp)
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                color = if (active) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
-            )
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = BbeIcons.get(iconKey),
+                    contentDescription = contentDescription,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
         }
+        if (badgeText != null) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.primaryContainer
+            ) {
+                Text(
+                    text = badgeText,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace
+                    ),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
+        }
+        Icon(
+            imageVector = BbeIcons.get(expandIconKey),
+            contentDescription = contentDescription,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(14.dp)
+        )
     }
 }
 

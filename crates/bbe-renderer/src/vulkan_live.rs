@@ -3,10 +3,8 @@ use crate::gizmo_mesh::{
     GIZMO_WGSL, GizmoUniform, GizmoVertex, build_rotate_gizmo, build_scale_gizmo,
     build_translate_gizmo,
 };
-use crate::mesh::{
-    AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape, SplitMesh,
-};
-use crate::pbr_shader::{PBR_WGSL, SHADOW_WGSL};
+use crate::mesh::{AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, SplitMesh};
+use crate::pbr_shader::{GRID_WGSL, PBR_WGSL, SHADOW_WGSL};
 use crate::quirks::{DeviceQuirks, DeviceTier};
 use crate::skybox::{
     AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT, SKY_LUT_WIDTH, SKYBOX_LUT_WGSL, SkyLut,
@@ -16,7 +14,7 @@ use crate::vulkan::{pick_pre_transform, select_depth_format};
 use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
 use bbe_core::{Mat4, Quat, Vec3};
-use std::f32::consts::TAU;
+use std::f32::consts::{PI, TAU};
 use std::ffi::CStr;
 
 const SHADOW_SIZE: u32 = 2048;
@@ -70,6 +68,11 @@ pub struct LiveSceneParams {
     pub tint: f32,
     pub chromatic_intensity: f32,
     pub sharpen_strength: f32,
+    pub dof_focus_dist: f32,
+    pub dof_aperture: f32,
+    pub motion_blur_intensity: f32,
+    pub motion_blur_shutter: f32,
+    pub show_grid: bool,
     pub active_camera_override: Option<PlaytestCameraOverride>,
     pub objects: Vec<LiveSceneObject>,
     pub lights: Vec<LiveLight>,
@@ -112,19 +115,13 @@ impl Default for LiveSceneParams {
             tint: 0.0,
             chromatic_intensity: 0.0,
             sharpen_strength: 0.0,
+            dof_focus_dist: 8.0,
+            dof_aperture: 0.0,
+            motion_blur_intensity: 0.0,
+            motion_blur_shutter: 0.5,
+            show_grid: true,
             active_camera_override: None,
-            objects: vec![
-                LiveSceneObject {
-                    id: 0,
-                    shape: PrimitiveShape::Plane,
-                    position: [0.0, 0.0, 0.0],
-                    rotation_deg: [0.0, 0.0, 0.0],
-                    scale: [36.0, 1.0, 36.0],
-                    base_color: [0.16, 0.18, 0.21],
-                    metallic: 0.0,
-                    roughness: 0.88,
-                },
-            ],
+            objects: Vec::new(),
             lights: Vec::new(),
         }
     }
@@ -198,8 +195,8 @@ impl LiveSceneParams {
             return Vec3::from_array(cam.position);
         }
         let target = self.camera_target();
-        let pitch = self.camera_pitch.clamp(-0.08, 1.40);
-        let dist = self.camera_dist.clamp(2.5, 28.0);
+        let pitch = self.camera_pitch.clamp(-1.553, 1.553);
+        let dist = self.camera_dist.clamp(0.8, 120.0);
         let cp = pitch.cos();
         let sp = pitch.sin();
         let offset = Vec3::new(
@@ -207,9 +204,7 @@ impl LiveSceneParams {
             dist * sp,
             dist * cp * self.camera_yaw.cos(),
         );
-        let mut pos = target + offset;
-        pos.y = pos.y.max(0.25);
-        pos
+        target + offset
     }
 
     pub fn atmosphere_params(&self) -> AtmosphereParams {
@@ -239,15 +234,15 @@ impl LiveSceneParams {
 
     pub fn orbit(&mut self, delta_yaw: f32, delta_pitch: f32, delta_zoom: f32) {
         self.camera_yaw = (self.camera_yaw + delta_yaw).rem_euclid(TAU);
-        self.camera_pitch = (self.camera_pitch + delta_pitch).clamp(-0.08, 1.40);
-        self.camera_dist = (self.camera_dist + delta_zoom).clamp(2.5, 28.0);
+        self.camera_pitch = (self.camera_pitch - delta_pitch).clamp(-1.553, 1.553);
+        self.camera_dist = (self.camera_dist + delta_zoom).clamp(0.8, 120.0);
     }
 
     pub fn pan_camera(&mut self, delta_right: f32, delta_up: f32) {
         let pos = self.camera_position();
         let target = self.camera_target();
         let forward = (target - pos).normalize_or_zero();
-        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let right = Vec3::new(self.camera_yaw.cos(), 0.0, -self.camera_yaw.sin());
         let up = right.cross(forward).normalize_or_zero();
         let next = target + right * delta_right + up * delta_up;
         self.camera_target = next.to_array();
@@ -271,11 +266,11 @@ impl LiveSceneParams {
         let target = self.camera_target();
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
         let proj = if self.is_ortho {
-            let half_h = (self.camera_dist * 0.42).clamp(1.2, 16.0);
+            let half_h = (self.camera_dist * 0.42).clamp(0.5, 80.0);
             let half_w = half_h * asp;
-            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.1, 100.0)
+            Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, 0.1, 400.0)
         } else {
-            Mat4::perspective_rh(42.0_f32.to_radians(), asp, 0.1, 80.0)
+            Mat4::perspective_rh(42.0_f32.to_radians(), asp, 0.1, 400.0)
         };
         (proj * view).to_cols_array_2d()
     }
@@ -314,6 +309,8 @@ struct SceneUniform {
     post_params_b: [f32; 4],
     post_params_c: [f32; 4],
     post_params_d: [f32; 4],
+    post_params_e: [f32; 4],
+    camera_velocity: [f32; 4],
     screen_size: [f32; 4],
 }
 
@@ -361,6 +358,7 @@ pub struct VulkanLiveRenderer {
     shadow_pipeline: vk::Pipeline,
     sky_pipeline: vk::Pipeline,
     pbr_pipeline: vk::Pipeline,
+    grid_pipeline: vk::Pipeline,
     gizmo_pipeline: vk::Pipeline,
     pos_buf: BufferAlloc,
     attr_buf: BufferAlloc,
@@ -384,6 +382,9 @@ pub struct VulkanLiveRenderer {
     in_flight: [vk::Fence; FRAMES_IN_FLIGHT],
     frame_index: usize,
     frame_counter: u64,
+    prev_yaw: f32,
+    prev_pitch: f32,
+    smooth_vel: [f32; 2],
     params: LiveSceneParams,
     baked_sky_params: LiveSceneParams,
     baked_objects: Vec<LiveSceneObject>,
@@ -451,6 +452,7 @@ impl VulkanLiveRenderer {
         let shadow_spv = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
         let pbr_spv = compile_wgsl(PBR_WGSL, "vs_pbr", "fs_pbr")?;
+        let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
         let gizmo_spv = compile_wgsl(GIZMO_WGSL, "vs_gizmo", "fs_gizmo")?;
 
         let physical_devices = unsafe { instance.enumerate_physical_devices() }
@@ -604,7 +606,7 @@ impl VulkanLiveRenderer {
         let atmo_params = initial_params.atmosphere_params();
         let cached_sky_sh =
             bake_atmosphere_sh(&atmo_params, SKY_SH_SAMPLES).convolve_lambertian();
-        let (init_scene, init_atmo) = build_uniforms(&initial_params, extent, &cached_sky_sh, 0);
+        let (init_scene, init_atmo) = build_uniforms(&initial_params, extent, &cached_sky_sh, 0, [0.0; 4]);
 
         let scene_ubos = [
             create_buffer_with_data(
@@ -964,12 +966,14 @@ impl VulkanLiveRenderer {
         let shadow_mod = create_shader_module(&device, &shadow_spv.spirv)?;
         let sky_mod = create_shader_module(&device, &sky_spv.spirv)?;
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
+        let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
         let gizmo_mod = create_shader_module(&device, &gizmo_spv.spirv)?;
 
         let shadow_pipeline =
             create_shadow_pipeline(&device, shadow_rp, pbr_pipeline_layout, shadow_mod)?;
         let sky_pipeline = create_sky_pipeline(&device, main_rp, sky_pipeline_layout, sky_mod)?;
         let pbr_pipeline = create_pbr_pipeline(&device, main_rp, pbr_pipeline_layout, pbr_mod)?;
+        let grid_pipeline = create_grid_pipeline(&device, main_rp, pbr_pipeline_layout, grid_mod)?;
         let gizmo_pipeline =
             create_gizmo_pipeline(&device, main_rp, gizmo_pipeline_layout, gizmo_mod)?;
 
@@ -977,6 +981,7 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(shadow_mod, None);
             device.destroy_shader_module(sky_mod, None);
             device.destroy_shader_module(pbr_mod, None);
+            device.destroy_shader_module(grid_mod, None);
             device.destroy_shader_module(gizmo_mod, None);
         }
 
@@ -1024,6 +1029,7 @@ impl VulkanLiveRenderer {
             shadow_pipeline,
             sky_pipeline,
             pbr_pipeline,
+            grid_pipeline,
             gizmo_pipeline,
             pos_buf,
             attr_buf,
@@ -1047,6 +1053,9 @@ impl VulkanLiveRenderer {
             in_flight,
             frame_index: 0,
             frame_counter: 0,
+            prev_yaw: initial_params.camera_yaw,
+            prev_pitch: initial_params.camera_pitch,
+            smooth_vel: [0.0, 0.0],
             baked_sky_params: initial_params.clone(),
             baked_objects: initial_params.objects.clone(),
             params: initial_params,
@@ -1216,7 +1225,28 @@ impl RenderBackend for VulkanLiveRenderer {
         };
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
-        let (scene_u, atmo_u) = build_uniforms(&self.params, self.extent, &self.cached_sky_sh, self.frame_counter);
+        let mut dyaw = self.params.camera_yaw - self.prev_yaw;
+        if dyaw > PI {
+            dyaw -= TAU;
+        } else if dyaw < -PI {
+            dyaw += TAU;
+        }
+        let dpitch = self.params.camera_pitch - self.prev_pitch;
+        self.prev_yaw = self.params.camera_yaw;
+        self.prev_pitch = self.params.camera_pitch;
+        self.smooth_vel[0] = self.smooth_vel[0] * 0.65 + dyaw * 0.35;
+        self.smooth_vel[1] = self.smooth_vel[1] * 0.65 + dpitch * 0.35;
+        let vel_mag = (self.smooth_vel[0] * self.smooth_vel[0]
+            + self.smooth_vel[1] * self.smooth_vel[1])
+            .sqrt();
+        let cam_vel = [self.smooth_vel[0], self.smooth_vel[1], vel_mag, 0.0];
+        let (scene_u, atmo_u) = build_uniforms(
+            &self.params,
+            self.extent,
+            &self.cached_sky_sh,
+            self.frame_counter,
+            cam_vel,
+        );
         write_buffer_data(
             &self.device,
             &self.scene_ubos[fi],
@@ -1354,7 +1384,7 @@ impl RenderBackend for VulkanLiveRenderer {
                 .clear_values(&shadow_clear);
             self.device
                 .cmd_begin_render_pass(cmd, &shadow_begin, vk::SubpassContents::INLINE);
-            if self.params.cast_shadows && self.params.sun_enabled {
+            if self.params.cast_shadows && self.params.sun_enabled && self.index_count > 0 {
                 self.device.cmd_bind_pipeline(
                     cmd,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -1435,33 +1465,52 @@ impl RenderBackend for VulkanLiveRenderer {
             );
             self.device.cmd_draw(cmd, 3, 1, 0, 0);
 
-            self.device.cmd_bind_pipeline(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pbr_pipeline,
-            );
-            self.device.cmd_bind_descriptor_sets(
-                cmd,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.pbr_pipeline_layout,
-                0,
-                &[self.pbr_sets[fi]],
-                &[],
-            );
-            self.device.cmd_bind_vertex_buffers(
-                cmd,
-                0,
-                &[self.pos_buf.buffer, self.attr_buf.buffer],
-                &[0, 0],
-            );
-            self.device.cmd_bind_index_buffer(
-                cmd,
-                self.idx_buf.buffer,
-                0,
-                vk::IndexType::UINT32,
-            );
-            self.device
-                .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+            if self.index_count > 0 {
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pbr_pipeline,
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pbr_pipeline_layout,
+                    0,
+                    &[self.pbr_sets[fi]],
+                    &[],
+                );
+                self.device.cmd_bind_vertex_buffers(
+                    cmd,
+                    0,
+                    &[self.pos_buf.buffer, self.attr_buf.buffer],
+                    &[0, 0],
+                );
+                self.device.cmd_bind_index_buffer(
+                    cmd,
+                    self.idx_buf.buffer,
+                    0,
+                    vk::IndexType::UINT32,
+                );
+                self.device
+                    .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
+            }
+
+            if self.params.show_grid {
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.grid_pipeline,
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.pbr_pipeline_layout,
+                    0,
+                    &[self.pbr_sets[fi]],
+                    &[],
+                );
+                self.device.cmd_draw(cmd, 3, 1, 0, 0);
+            }
 
             if gizmo_index_count > 0 {
                 self.device.cmd_bind_pipeline(
@@ -1554,6 +1603,7 @@ impl Drop for VulkanLiveRenderer {
             }
             self.device.destroy_framebuffer(self.shadow_fb, None);
             self.device.destroy_pipeline(self.gizmo_pipeline, None);
+            self.device.destroy_pipeline(self.grid_pipeline, None);
             self.device.destroy_pipeline(self.pbr_pipeline, None);
             self.device.destroy_pipeline(self.sky_pipeline, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
@@ -1611,11 +1661,7 @@ impl Drop for VulkanLiveRenderer {
 }
 
 fn build_scene_mesh(objects: &[LiveSceneObject]) -> SplitMesh {
-    if objects.is_empty() {
-        SplitMesh::build_pbr_showcase()
-    } else {
-        SplitMesh::build_from_objects(objects)
-    }
+    SplitMesh::build_from_objects(objects)
 }
 
 fn build_uniforms(
@@ -1623,6 +1669,7 @@ fn build_uniforms(
     extent: vk::Extent2D,
     sky_sh: &ShL2,
     frame_counter: u64,
+    camera_velocity: [f32; 4],
 ) -> (SceneUniform, AtmosphereUniform) {
     let camera_pos = params.camera_position();
     let aspect = extent.width.max(1) as f32 / extent.height.max(1) as f32;
@@ -1697,6 +1744,12 @@ fn build_uniforms(
         params.shading_mode as f32,
         frame_t,
     ];
+    let post_params_e = [
+        params.dof_focus_dist.clamp(0.5, 200.0),
+        params.dof_aperture.clamp(0.0, 2.0),
+        params.motion_blur_intensity.clamp(0.0, 1.0),
+        params.motion_blur_shutter.clamp(0.05, 1.0),
+    ];
 
     let sun_col = cel.active_light_color * exposure;
     let scene_u = SceneUniform {
@@ -1714,6 +1767,8 @@ fn build_uniforms(
         post_params_b,
         post_params_c,
         post_params_d,
+        post_params_e,
+        camera_velocity,
         screen_size,
     };
 
@@ -1723,6 +1778,8 @@ fn build_uniforms(
     atmo_u.post_params_b = post_params_b;
     atmo_u.post_params_c = post_params_c;
     atmo_u.post_params_d = post_params_d;
+    atmo_u.post_params_e = post_params_e;
+    atmo_u.camera_velocity = camera_velocity;
     atmo_u.screen_size = screen_size;
     (scene_u, atmo_u)
 }
@@ -2527,6 +2584,72 @@ fn create_pbr_pipeline(
     }
 }
 
+fn create_grid_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    module: vk::ShaderModule,
+) -> Result<vk::Pipeline, RenderError> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(module)
+            .name(c"vs_grid"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(module)
+            .name(c"fs_grid"),
+    ];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(0)];
+    unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+            .map(|v| v[0])
+            .map_err(|(_, e)| RenderError::Vulkan(e))
+    }
+}
+
 fn create_gizmo_pipeline(
     device: &ash::Device,
     render_pass: vk::RenderPass,
@@ -2654,10 +2777,11 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 608);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 640);
 
         let mut params = LiveSceneParams::default();
-        assert_eq!(params.objects.len(), 1);
+        assert!(params.objects.is_empty());
+        assert!(params.show_grid);
         let initial_target = params.camera_target();
         params.pan_camera(1.2, 0.5);
         assert_ne!(params.camera_target(), initial_target);
@@ -2682,14 +2806,46 @@ mod tests {
         params.selected_node_id = Some(10);
         assert_eq!(params.selected_origin(), Some([1.5, 2.5, -1.0]));
 
+        params.tonemap_mode = 3;
+        params.bloom_intensity = 1.2;
+        params.vignette_intensity = 0.6;
+        params.dof_aperture = 0.8;
+        params.motion_blur_intensity = 0.5;
+
         let extent = vk::Extent2D {
             width: 1280,
             height: 720,
         };
-        let (scene_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0);
+        let (scene_u, atmo_u) =
+            build_uniforms(&params, extent, &ShL2::default(), 0, [0.02, -0.01, 0.022, 0.0]);
         assert_eq!(scene_u.point_light_count[0], 1);
         assert_eq!(scene_u.point_lights_pos_range[0], [1.5, 2.5, -1.0, 9.0]);
         assert!(scene_u.point_lights_color_int[0][3] > 0.0);
+        assert_eq!(scene_u.post_params_a[0], 3.0);
+        assert_eq!(scene_u.post_params_b[2], 1.2);
+        assert_eq!(scene_u.post_params_e[1], 0.8);
+        assert_eq!(scene_u.post_params_e[2], 0.5);
+        assert_eq!(atmo_u.post_params_e, scene_u.post_params_e);
+        assert_eq!(atmo_u.camera_velocity, scene_u.camera_velocity);
+    }
+
+    #[test]
+    fn free_editor_camera_orbits_full_360_and_below_horizon() {
+        let mut params = LiveSceneParams::default();
+        let initial_pitch = params.camera_pitch;
+        params.orbit(0.0, -0.3, 0.0);
+        assert!(params.camera_pitch > initial_pitch);
+
+        params.orbit(0.0, 5.0, 0.0);
+        assert!((params.camera_pitch - (-1.553)).abs() < 1e-4);
+        assert!(params.camera_position().y < 0.0);
+
+        params.orbit(0.0, -10.0, 0.0);
+        assert!((params.camera_pitch - 1.553).abs() < 1e-4);
+        assert!(params.camera_position().y > params.camera_target().y);
+
+        let empty_mesh = super::build_scene_mesh(&params.objects);
+        assert!(empty_mesh.indices.is_empty());
     }
 
     #[test]

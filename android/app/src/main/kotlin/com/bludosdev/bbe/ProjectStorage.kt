@@ -164,13 +164,23 @@ object ProjectStorage {
         scriptsDir.mkdirs()
 
         val now = System.currentTimeMillis()
+        val initialEnv = EnvironmentProps()
+        val initialNodes = listOf(
+            SceneNode(
+                id = 1,
+                parentId = null,
+                name = "Environment",
+                kind = NodeKind.Environment,
+                environment = initialEnv
+            )
+        )
         val project = BbeProject(
             id = projectDir.name,
             name = trimmedName,
             description = description.trim(),
             iconKey = iconKey.ifBlank { "rocket" },
             folderPath = projectDir.absolutePath,
-            nodeCount = 0,
+            nodeCount = initialNodes.size,
             createdAt = now,
             updatedAt = now
         )
@@ -180,8 +190,8 @@ object ProjectStorage {
             serializeScene(
                 sceneName = "main.scene",
                 showGrid = true,
-                nodes = emptyList(),
-                worldEnvironment = EnvironmentProps(),
+                nodes = initialNodes,
+                worldEnvironment = initialEnv,
                 worldSun = SunLightProps(),
                 postProcess = PostProcessSettings()
             ).toString(2),

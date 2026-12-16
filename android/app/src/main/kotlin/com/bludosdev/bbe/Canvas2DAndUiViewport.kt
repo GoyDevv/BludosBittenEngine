@@ -35,6 +35,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,6 +56,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -386,89 +388,247 @@ fun Editor2DCanvas(
     }
 }
 
+private data class UiNodeRect(
+    val leftPx: Float,
+    val topPx: Float,
+    val widthPx: Float,
+    val heightPx: Float
+)
+
+private fun computeUiNodeRect(
+    ui: UiControlProps,
+    frameWidthPx: Float,
+    frameHeightPx: Float
+): UiNodeRect {
+    val safeW = frameWidthPx.coerceAtLeast(1f)
+    val safeH = frameHeightPx.coerceAtLeast(1f)
+    val widthPx = (safeW * (ui.width / 100f)).coerceIn(24f, safeW)
+    val heightPx = (safeH * (ui.height / 100f)).coerceIn(16f, safeH)
+    val leftPx = (safeW * ui.anchor.normX - widthPx * ui.anchor.normX + safeW * (ui.offsetX / 100f))
+        .coerceIn(0f, (safeW - widthPx).coerceAtLeast(0f))
+    val topPx = (safeH * ui.anchor.normY - heightPx * ui.anchor.normY + safeH * (ui.offsetY / 100f))
+        .coerceIn(0f, (safeH - heightPx).coerceAtLeast(0f))
+    return UiNodeRect(leftPx, topPx, widthPx, heightPx)
+}
+
 @Composable
 fun EditorUiCanvas(
     state: EditorStateHolder,
     modifier: Modifier = Modifier
 ) {
-    val uiNodes = state.nodes.filter { it.kind.isUiKind() && it.visible }
+    val uiNodes = state.nodes.filter { it.kind.isUiKind() && it.kind != NodeKind.ScreenGui && it.visible }
     val density = LocalDensity.current
+    var snapGuideX by remember { mutableStateOf(false) }
+    var snapGuideY by remember { mutableStateOf(false) }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(Color(0xFF12141B))
+            .background(Color(0xFF0E1016))
             .padding(14.dp),
         contentAlignment = Alignment.Center
     ) {
-        BoxWithConstraints(
+        val availW = maxWidth
+        val availH = maxHeight
+        val targetAspect = 16f / 9f
+        val availAspect = if (availH.value > 0f) availW.value / availH.value else targetAspect
+        val frameW = if (availAspect > targetAspect) availH * targetAspect else availW
+        val frameH = if (availAspect > targetAspect) availH else availW / targetAspect
+        val frameWidthPx = with(density) { frameW.toPx() }.coerceAtLeast(1f)
+        val frameHeightPx = with(density) { frameH.toPx() }.coerceAtLeast(1f)
+        val resizeHitRadiusPx = with(density) { 22.dp.toPx() }
+
+        val latestUiNodes by rememberUpdatedState(uiNodes)
+        val latestFrameW by rememberUpdatedState(frameWidthPx)
+        val latestFrameH by rememberUpdatedState(frameHeightPx)
+        val latestSelectedId by rememberUpdatedState(state.selectedNodeId)
+
+        Box(
             modifier = Modifier
-                .fillMaxSize()
+                .size(frameW, frameH)
                 .clip(RoundedCornerShape(8.dp))
                 .background(Color(0xFF1A1E29))
-                .border(1.5.dp, Color(0xFF3A435C), RoundedCornerShape(8.dp))
-        ) {
-            val canvasW = with(density) { maxWidth.toPx() }
-            val canvasH = with(density) { maxHeight.toPx() }
+                .border(1.5.dp, Color(0xFF475569), RoundedCornerShape(8.dp))
+                .pointerInput(Unit) {
+                    detectTapGestures { tap ->
+                        val hit = latestUiNodes.reversed().firstOrNull { node ->
+                            val r = computeUiNodeRect(node.uiControl ?: UiControlProps(), latestFrameW, latestFrameH)
+                            tap.x in r.leftPx..(r.leftPx + r.widthPx) && tap.y in r.topPx..(r.topPx + r.heightPx)
+                        }
+                        if (hit != null) {
+                            state.selectNode(hit.id)
+                        } else {
+                            state.screenGuiNode?.let { state.selectNode(it.id) }
+                        }
+                    }
+                }
+                .pointerInput(Unit) {
+                    var dragTargetId = -1
+                    var dragResize = false
+                    detectDragGestures(
+                        onDragStart = { startPos ->
+                            dragTargetId = -1
+                            dragResize = false
+                            snapGuideX = false
+                            snapGuideY = false
 
+                            val sel = latestUiNodes.firstOrNull { it.id == latestSelectedId }
+                            if (sel != null && !sel.locked) {
+                                val sr = computeUiNodeRect(sel.uiControl ?: UiControlProps(), latestFrameW, latestFrameH)
+                                val brX = sr.leftPx + sr.widthPx
+                                val brY = sr.topPx + sr.heightPx
+                                if (hypot(startPos.x - brX, startPos.y - brY) <= resizeHitRadiusPx) {
+                                    dragTargetId = sel.id
+                                    dragResize = true
+                                    state.pushUndoSnapshot()
+                                    return@detectDragGestures
+                                }
+                            }
+
+                            val hit = latestUiNodes.reversed().firstOrNull { node ->
+                                val r = computeUiNodeRect(node.uiControl ?: UiControlProps(), latestFrameW, latestFrameH)
+                                startPos.x in r.leftPx..(r.leftPx + r.widthPx) && startPos.y in r.topPx..(r.topPx + r.heightPx)
+                            }
+                            if (hit != null) {
+                                state.selectNode(hit.id)
+                                if (!hit.locked) {
+                                    dragTargetId = hit.id
+                                    dragResize = false
+                                    state.pushUndoSnapshot()
+                                }
+                            }
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            if (dragTargetId < 0) return@detectDragGestures
+                            val dxPct = (dragAmount.x / latestFrameW.coerceAtLeast(1f)) * 100f
+                            val dyPct = (dragAmount.y / latestFrameH.coerceAtLeast(1f)) * 100f
+                            if (dragResize) {
+                                state.updateUiControlById(dragTargetId) { cur ->
+                                    cur.copy(
+                                        width = (cur.width + dxPct).coerceIn(4f, 100f),
+                                        height = (cur.height + dyPct).coerceIn(4f, 100f)
+                                    )
+                                }
+                                snapGuideX = false
+                                snapGuideY = false
+                            } else {
+                                state.updateUiControlById(dragTargetId) { cur ->
+                                    cur.copy(
+                                        offsetX = (cur.offsetX + dxPct).coerceIn(-100f, 100f),
+                                        offsetY = (cur.offsetY + dyPct).coerceIn(-100f, 100f)
+                                    )
+                                }
+                                val updatedUi = state.nodes.firstOrNull { it.id == dragTargetId }?.uiControl
+                                if (updatedUi != null) {
+                                    val r = computeUiNodeRect(updatedUi, latestFrameW, latestFrameH)
+                                    val centerXPct = ((r.leftPx + r.widthPx * 0.5f) / latestFrameW.coerceAtLeast(1f)) * 100f
+                                    val centerYPct = ((r.topPx + r.heightPx * 0.5f) / latestFrameH.coerceAtLeast(1f)) * 100f
+                                    snapGuideX = abs(centerXPct - 50f) <= 2f
+                                    snapGuideY = abs(centerYPct - 50f) <= 2f
+                                }
+                            }
+                        },
+                        onDragEnd = {
+                            dragTargetId = -1
+                            dragResize = false
+                            snapGuideX = false
+                            snapGuideY = false
+                        },
+                        onDragCancel = {
+                            dragTargetId = -1
+                            dragResize = false
+                            snapGuideX = false
+                            snapGuideY = false
+                        }
+                    )
+                }
+        ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val step = 28f
+                val cols = 16
+                val rows = 9
+                val stepX = size.width / cols
+                val stepY = size.height / rows
                 val gridCol = Color(0xFF232938)
-                var x = step
-                while (x < size.width) {
+                for (c in 1 until cols) {
+                    val x = c * stepX
                     drawLine(gridCol, Offset(x, 0f), Offset(x, size.height), 1f)
-                    x += step
                 }
-                var y = step
-                while (y < size.height) {
+                for (r in 1 until rows) {
+                    val y = r * stepY
                     drawLine(gridCol, Offset(0f, y), Offset(size.width, y), 1f)
-                    y += step
                 }
-                drawRect(
-                    color = Color(0x447C4DFF),
-                    topLeft = Offset(12f, 12f),
-                    size = Size((size.width - 24f).coerceAtLeast(1f), (size.height - 24f).coerceAtLeast(1f)),
-                    style = Stroke(width = 1f)
-                )
+
+                val insetX = size.width * 0.04f
+                val insetY = size.height * 0.05f
+                val markerLen = 14f
+                val safeCol = Color(0x8864B5F6)
+                drawLine(safeCol, Offset(insetX, insetY), Offset(insetX + markerLen, insetY), 1.5f)
+                drawLine(safeCol, Offset(insetX, insetY), Offset(insetX, insetY + markerLen), 1.5f)
+                drawLine(safeCol, Offset(size.width - insetX, insetY), Offset(size.width - insetX - markerLen, insetY), 1.5f)
+                drawLine(safeCol, Offset(size.width - insetX, insetY), Offset(size.width - insetX, insetY + markerLen), 1.5f)
+                drawLine(safeCol, Offset(insetX, size.height - insetY), Offset(insetX + markerLen, size.height - insetY), 1.5f)
+                drawLine(safeCol, Offset(insetX, size.height - insetY), Offset(insetX, size.height - insetY - markerLen), 1.5f)
+                drawLine(safeCol, Offset(size.width - insetX, size.height - insetY), Offset(size.width - insetX - markerLen, size.height - insetY), 1.5f)
+                drawLine(safeCol, Offset(size.width - insetX, size.height - insetY), Offset(size.width - insetX, size.height - insetY - markerLen), 1.5f)
             }
 
             uiNodes.forEach { node ->
                 val ui = node.uiControl ?: UiControlProps()
                 val isSelected = node.id == state.selectedNodeId
-                val wPx = with(density) { ui.width.dp.toPx() }
-                val hPx = with(density) { ui.height.dp.toPx() }
-                val posX = (canvasW * ui.anchor.normX - wPx * ui.anchor.normX + with(density) { ui.offsetX.dp.toPx() })
-                    .coerceIn(0f, (canvasW - wPx).coerceAtLeast(0f))
-                val posY = (canvasH * ui.anchor.normY - hPx * ui.anchor.normY + with(density) { ui.offsetY.dp.toPx() })
-                    .coerceIn(0f, (canvasH - hPx).coerceAtLeast(0f))
+                val rect = computeUiNodeRect(ui, frameWidthPx, frameHeightPx)
+                val wDp = with(density) { rect.widthPx.toDp() }
+                val hDp = with(density) { rect.heightPx.toDp() }
 
                 Box(
                     modifier = Modifier
-                        .offset { IntOffset(posX.roundToInt(), posY.roundToInt()) }
-                        .size(ui.width.dp, ui.height.dp)
-                        .pointerInput(node.id) {
-                            detectTapGestures { state.selectNode(node.id) }
-                        }
-                        .pointerInput(node.id, node.locked) {
-                            detectDragGestures(
-                                onDragStart = { state.selectNode(node.id) },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    if (!node.locked) {
-                                        val dxDp = with(density) { dragAmount.x.toDp().value }
-                                        val dyDp = with(density) { dragAmount.y.toDp().value }
-                                        state.updateSelectedUiControl { cur ->
-                                            cur.copy(
-                                                offsetX = cur.offsetX + dxDp,
-                                                offsetY = cur.offsetY + dyDp
-                                            )
-                                        }
-                                    }
-                                }
-                            )
-                        }
+                        .offset { IntOffset(rect.leftPx.roundToInt(), rect.topPx.roundToInt()) }
+                        .size(wDp, hDp)
                 ) {
                     UiControlVisual(node = node, ui = ui, selected = isSelected, interactive = false)
+                }
+            }
+
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                if (snapGuideX) {
+                    drawLine(
+                        color = Color(0xDD38BDF8),
+                        start = Offset(size.width * 0.5f, 0f),
+                        end = Offset(size.width * 0.5f, size.height),
+                        strokeWidth = 1.6f
+                    )
+                }
+                if (snapGuideY) {
+                    drawLine(
+                        color = Color(0xDDFFCA28),
+                        start = Offset(0f, size.height * 0.5f),
+                        end = Offset(size.width, size.height * 0.5f),
+                        strokeWidth = 1.6f
+                    )
+                }
+
+                val selectedNode = uiNodes.firstOrNull { it.id == state.selectedNodeId }
+                if (selectedNode != null) {
+                    val r = computeUiNodeRect(selectedNode.uiControl ?: UiControlProps(), size.width, size.height)
+                    drawRect(
+                        color = Color(0xFFFFCA28),
+                        topLeft = Offset(r.leftPx, r.topPx),
+                        size = Size(r.widthPx, r.heightPx),
+                        style = Stroke(width = 2f)
+                    )
+                    val handleRadius = 4.5f
+                    val corners = listOf(
+                        Offset(r.leftPx, r.topPx),
+                        Offset(r.leftPx + r.widthPx, r.topPx),
+                        Offset(r.leftPx, r.topPx + r.heightPx)
+                    )
+                    for (pt in corners) {
+                        drawCircle(color = Color.White, radius = handleRadius, center = pt)
+                        drawCircle(color = Color(0xFFFFCA28), radius = handleRadius, center = pt, style = Stroke(width = 1.5f))
+                    }
+                    val br = Offset(r.leftPx + r.widthPx, r.topPx + r.heightPx)
+                    drawCircle(color = Color(0xFF38BDF8), radius = 6.5f, center = br)
+                    drawCircle(color = Color.White, radius = 6.5f, center = br, style = Stroke(width = 1.6f))
                 }
             }
 
@@ -481,7 +641,7 @@ fun EditorUiCanvas(
                     .padding(6.dp)
             ) {
                 Text(
-                    text = "UI Layout  •  ${uiNodes.size} controls",
+                    text = "ScreenGUI 16:9  •  ${uiNodes.size} controls",
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
@@ -495,18 +655,18 @@ fun EditorUiCanvas(
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Icon(
-                        imageVector = BbeIcons.get("layers"),
+                        imageVector = BbeIcons.get("view_quilt"),
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f),
                         modifier = Modifier.size(28.dp)
                     )
                     Text(
-                        text = "UI Mode (No Default HUD)",
+                        text = "ScreenGUI 16:9 Frame",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.9f)
                     )
                     Text(
-                        text = "Tap + in Scene to add Panel, Label, Button, ProgressBar, or Joystick",
+                        text = "Tap + in Hierarchy to add Frame, Label, Button, ProgressBar, or Joystick",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -521,7 +681,7 @@ fun PlaytestUiHudOverlay(
     state: EditorStateHolder,
     modifier: Modifier = Modifier
 ) {
-    val uiNodes = state.nodes.filter { it.kind.isUiKind() && state.effectiveNodeVisible(it) }
+    val uiNodes = state.nodes.filter { it.kind.isUiKind() && it.kind != NodeKind.ScreenGui && state.effectiveNodeVisible(it) }
     if (uiNodes.isEmpty()) return
 
     var moveX by remember { mutableFloatStateOf(0f) }
@@ -541,17 +701,14 @@ fun PlaytestUiHudOverlay(
 
         uiNodes.forEach { node ->
             val ui = node.uiControl ?: UiControlProps()
-            val wPx = with(density) { ui.width.dp.toPx() }
-            val hPx = with(density) { ui.height.dp.toPx() }
-            val posX = (canvasW * ui.anchor.normX - wPx * ui.anchor.normX + with(density) { ui.offsetX.dp.toPx() })
-                .coerceIn(0f, (canvasW - wPx).coerceAtLeast(0f))
-            val posY = (canvasH * ui.anchor.normY - hPx * ui.anchor.normY + with(density) { ui.offsetY.dp.toPx() })
-                .coerceIn(0f, (canvasH - hPx).coerceAtLeast(0f))
+            val rect = computeUiNodeRect(ui, canvasW, canvasH)
+            val wDp = with(density) { rect.widthPx.toDp() }
+            val hDp = with(density) { rect.heightPx.toDp() }
 
             Box(
                 modifier = Modifier
-                    .offset { IntOffset(posX.roundToInt(), posY.roundToInt()) }
-                    .size(ui.width.dp, ui.height.dp)
+                    .offset { IntOffset(rect.leftPx.roundToInt(), rect.topPx.roundToInt()) }
+                    .size(wDp, hDp)
             ) {
                 when (node.kind) {
                     NodeKind.UiButton -> {
@@ -763,7 +920,7 @@ private fun UiJoystickVisual(
         blue = ui.colorB.coerceIn(0f, 1f),
         alpha = ui.opacity.coerceIn(0.15f, 0.9f)
     )
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .clip(CircleShape)
@@ -771,11 +928,12 @@ private fun UiJoystickVisual(
             .border(if (selected) 2.dp else 1.5.dp, if (selected) Color(0xFFFFCA28) else ringCol, CircleShape),
         contentAlignment = Alignment.Center
     ) {
-        val travel = (minOf(ui.width, ui.height) * 0.26f)
+        val minDim = minOf(maxWidth.value, maxHeight.value).coerceAtLeast(24f)
+        val travel = minDim * 0.26f
         Box(
             modifier = Modifier
                 .offset(x = (knobX * travel).dp, y = (knobY * travel).dp)
-                .size((minOf(ui.width, ui.height) * 0.42f).dp)
+                .size((minDim * 0.42f).dp)
                 .clip(CircleShape)
                 .background(Color.White.copy(alpha = 0.78f))
                 .border(1.dp, ringCol, CircleShape)

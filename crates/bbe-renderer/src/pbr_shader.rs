@@ -14,6 +14,8 @@ struct SceneUniform {
     post_params_b: vec4<f32>,
     post_params_c: vec4<f32>,
     post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
 };
 
@@ -28,6 +30,128 @@ fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
 @fragment
 fn fs_shadow() -> @location(0) vec4<f32> {
     return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+}
+"#;
+
+pub const GRID_WGSL: &str = r#"
+struct SceneUniform {
+    view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    point_lights_pos_range: array<vec4<f32>, 4>,
+    point_lights_color_int: array<vec4<f32>, 4>,
+    point_light_count: vec4<u32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
+    screen_size: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> scene: SceneUniform;
+
+struct GridVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+struct GridFsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@vertex
+fn vs_grid(@builtin(vertex_index) vid: u32) -> GridVsOut {
+    var verts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    var out: GridVsOut;
+    let p = verts[vid];
+    out.pos = vec4<f32>(p, 0.5, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+@fragment
+fn fs_grid(in: GridVsOut) -> GridFsOut {
+    let near_w = scene.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
+    let far_w = scene.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let near_p = near_w.xyz / near_w.w;
+    let far_p = far_w.xyz / far_w.w;
+
+    let denom = far_p.y - near_p.y;
+    let valid_denom = abs(denom) > 1e-6;
+    let safe_denom = select(1.0, denom, valid_denom);
+    let t = -near_p.y / safe_denom;
+    let t_clamped = clamp(t, 0.0, 1.0);
+    let world_pos = near_p + (far_p - near_p) * t_clamped;
+
+    let coord = world_pos.xz;
+    let deriv = max(fwidth(coord), vec2<f32>(1e-4));
+    let minor_grid = abs(fract(coord - 0.5) - 0.5) / deriv;
+    let minor_line = 1.0 - min(min(minor_grid.x, minor_grid.y), 1.0);
+
+    let coord5 = coord * 0.2;
+    let deriv5 = max(fwidth(coord5), vec2<f32>(1e-4));
+    let major_grid = abs(fract(coord5 - 0.5) - 0.5) / deriv5;
+    let major_line = 1.0 - min(min(major_grid.x, major_grid.y), 1.0);
+
+    let axis_x = 1.0 - clamp(abs(world_pos.z) / max(deriv.y * 1.65, 1e-4), 0.0, 1.0);
+    let axis_z = 1.0 - clamp(abs(world_pos.x) / max(deriv.x * 1.65, 1e-4), 0.0, 1.0);
+
+    if (!valid_denom || t <= 0.0 || t >= 1.0) {
+        discard;
+    }
+
+    let clip = scene.view_proj * vec4<f32>(world_pos, 1.0);
+    let frag_depth = clip.z / clip.w;
+    if (frag_depth <= 0.0 || frag_depth >= 1.0) {
+        discard;
+    }
+
+    let cam_vec = world_pos - scene.camera_pos.xyz;
+    let cam_dist = length(cam_vec);
+    let view_dir = cam_vec / max(cam_dist, 1e-4);
+    let dist_fade = exp(-cam_dist * 0.028) * smoothstep(95.0, 10.0, cam_dist);
+    let angle_fade = smoothstep(0.015, 0.14, abs(view_dir.y));
+    let fade = dist_fade * angle_fade;
+
+    var line_col = vec3<f32>(0.68, 0.72, 0.78);
+    var line_alpha = minor_line * 0.24;
+
+    if (major_line > 0.01) {
+        line_col = mix(line_col, vec3<f32>(0.84, 0.87, 0.92), major_line);
+        line_alpha = max(line_alpha, major_line * 0.44);
+    }
+
+    if (axis_x > 0.01) {
+        line_col = mix(line_col, vec3<f32>(0.90, 0.28, 0.30), axis_x);
+        line_alpha = max(line_alpha, axis_x * 0.82);
+    }
+
+    if (axis_z > 0.01) {
+        line_col = mix(line_col, vec3<f32>(0.28, 0.54, 0.96), axis_z);
+        line_alpha = max(line_alpha, axis_z * 0.82);
+    }
+
+    let final_alpha = line_alpha * fade;
+    if (final_alpha < 0.005) {
+        discard;
+    }
+
+    var out: GridFsOut;
+    out.color = vec4<f32>(line_col, final_alpha);
+    out.depth = frag_depth;
+    return out;
 }
 "#;
 
@@ -47,6 +171,8 @@ struct SceneUniform {
     post_params_b: vec4<f32>,
     post_params_c: vec4<f32>,
     post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
 };
 
@@ -136,7 +262,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let blur = roughness * roughness;
     let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.45, 1.1, blur)));
     let down_col = mix(horizon * 0.28, ground, pow(clamp(-y, 0.0, 1.0), 0.35));
-    let blend = smoothstep(-0.04 - blur * 0.35, 0.04 + blur * 0.35, y);
+    let blend = smoothstep(-0.08 - blur * 0.35, 0.08 + blur * 0.35, y);
     var env = mix(down_col, up_col, blend);
 
     let sun_dot = max(dot(dir, sun_dir), 0.0);
@@ -227,13 +353,17 @@ fn reinhard_tonemap_srgb(x: vec3<f32>) -> vec3<f32> {
     return pow(clamp(mapped, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
 }
 
+fn linear_tonemap_srgb(x: vec3<f32>) -> vec3<f32> {
+    return clamp(pow(max(x, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 fn hash12(p: vec2<f32>) -> f32 {
     let p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
     let d = dot(p3, vec3<f32>(p3.y + 33.33, p3.z + 33.33, p3.x + 33.33));
     return fract((p3.x + p3.y) * p3.z + d);
 }
 
-fn apply_post_process(hdr_in: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
+fn apply_post_process(hdr_in: vec3<f32>, frag_xy: vec2<f32>, cam_dist: f32) -> vec3<f32> {
     let tonemap_mode = scene.post_params_a.x;
     let pp_exposure = max(scene.post_params_a.y, 0.05);
     let contrast = scene.post_params_a.z;
@@ -249,19 +379,29 @@ fn apply_post_process(hdr_in: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
     let tint = scene.post_params_c.w;
 
     let chroma = scene.post_params_d.x;
+    let sharpen = scene.post_params_d.y;
     let frame_t = scene.post_params_d.w;
+
+    let dof_focus = scene.post_params_e.x;
+    let dof_aperture = scene.post_params_e.y;
+    let mb_int = scene.post_params_e.z;
+    let mb_shutter = scene.post_params_e.w;
 
     var hdr = max(hdr_in, vec3<f32>(0.0)) * pp_exposure;
 
+    var bloom_lift = vec3<f32>(0.0);
     if (bloom_int > 0.001) {
         let luma = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let excess = max(luma - bloom_thresh, 0.0);
-        let knee = excess / (excess + 0.65);
-        hdr = hdr + hdr * (knee * bloom_int * 1.15);
+        let excess = max(luma - bloom_thresh * 0.45, 0.0);
+        let knee = excess / (excess + 0.45);
+        hdr = hdr + hdr * (knee * bloom_int * 1.45);
+        bloom_lift = hdr * (knee * bloom_int * 0.24);
     }
 
     var col: vec3<f32>;
-    if (tonemap_mode > 1.5) {
+    if (tonemap_mode > 2.5) {
+        col = linear_tonemap_srgb(hdr);
+    } else if (tonemap_mode > 1.5) {
         col = reinhard_tonemap_srgb(hdr);
     } else if (tonemap_mode > 0.5) {
         col = aces_tonemap_srgb(hdr);
@@ -269,8 +409,37 @@ fn apply_post_process(hdr_in: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
         col = agx_tonemap_srgb(hdr);
     }
 
+    col = clamp(col + bloom_lift, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let gx = dpdx(col);
+    let gy = dpdy(col);
+
+    if (dof_aperture > 0.01) {
+        let coc = clamp(abs(cam_dist - dof_focus) / max(dof_aperture * 2.2, 0.5), 0.0, 1.0)
+            * smoothstep(0.01, 0.25, dof_aperture);
+        if (coc > 0.001) {
+            let defocus_luma = vec3<f32>(dot(col, vec3<f32>(0.2126, 0.7152, 0.0722)));
+            let haze_col = mix(defocus_luma, vec3<f32>(0.52, 0.58, 0.68), 0.35);
+            let softened = col - (gx + gy) * (coc * 0.55);
+            col = clamp(mix(softened, haze_col, coc * 0.48), vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+    }
+
+    let vel_speed = scene.camera_velocity.z;
+    if (mb_int > 0.001 && vel_speed > 0.0005) {
+        let vel_dir = scene.camera_velocity.xy / max(vel_speed, 1e-4);
+        let smear = (gx * vel_dir.x + gy * vel_dir.y) * clamp(vel_speed * 22.0, 0.0, 1.5) * (mb_int * mb_shutter * 1.6);
+        col = clamp(col - smear, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    if (sharpen > 0.001) {
+        let edge_boost = (gx + gy) * (sharpen * 1.45);
+        let luma_sh = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+        col = clamp(col + edge_boost + (col - vec3<f32>(luma_sh)) * (sharpen * 0.18), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
     if (abs(temp) > 0.001 || abs(tint) > 0.001) {
-        let warm = vec3<f32>(1.0 + temp * 0.22, 1.0 + tint * 0.14, 1.0 - temp * 0.22);
+        let warm = vec3<f32>(1.0 + temp * 0.28, 1.0 + tint * 0.18, 1.0 - temp * 0.28);
         col = clamp(col * warm, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
@@ -283,19 +452,29 @@ fn apply_post_process(hdr_in: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
     let dist = length(centered) * 1.4142135;
 
     if (chroma > 0.001) {
-        let fringe = dist * chroma * 0.28;
-        col = clamp(vec3<f32>(col.r * (1.0 + fringe), col.g, col.b * (1.0 - fringe * 0.7)), vec3<f32>(0.0), vec3<f32>(1.0));
+        let r_shift = (gx.r * centered.x + gy.r * centered.y) * (chroma * 16.0);
+        let b_shift = (gx.b * centered.x + gy.b * centered.y) * (chroma * 16.0);
+        let fringe = dist * chroma * 0.26;
+        col = clamp(
+            vec3<f32>(
+                col.r * (1.0 + fringe) + r_shift,
+                col.g,
+                col.b * (1.0 - fringe * 0.75) - b_shift
+            ),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0)
+        );
     }
 
     if (vig_int > 0.001) {
-        let edge_start = clamp(0.85 - vig_smooth * 0.55, 0.15, 0.85);
-        let vig = smoothstep(edge_start, 1.15, dist);
+        let edge_start = clamp(0.76 - vig_smooth * 0.56, 0.10, 0.78);
+        let vig = pow(smoothstep(edge_start, 1.04, dist), 1.15);
         col = col * (1.0 - vig * clamp(vig_int, 0.0, 1.0));
     }
 
     if (grain_int > 0.001) {
         let n = hash12(frag_xy + vec2<f32>(frame_t * 17.0, frame_t * 31.0)) - 0.5;
-        col = clamp(col + vec3<f32>(n * grain_int * 0.16), vec3<f32>(0.0), vec3<f32>(1.0));
+        col = clamp(col + vec3<f32>(n * grain_int * 0.24), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     return col;
@@ -304,38 +483,19 @@ fn apply_post_process(hdr_in: vec3<f32>, frag_xy: vec2<f32>) -> vec3<f32> {
 @fragment
 fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let v = normalize(scene.camera_pos.xyz - in.world_pos);
+    let to_cam = scene.camera_pos.xyz - in.world_pos;
+    let cam_dist = length(to_cam);
+    let v = to_cam / max(cam_dist, 1e-4);
     let l = normalize(scene.sun_dir.xyz);
     let h = normalize(v + l);
 
-    var albedo = in.base_color;
-    var rough = clamp(in.roughness, 0.045, 1.0);
+    let albedo = in.base_color;
+    let rough = clamp(in.roughness, 0.045, 1.0);
     let metal = clamp(in.metallic, 0.0, 1.0);
-    let is_ground = in.world_pos.y < 0.005 && abs(n.y) > 0.95;
-
-    if (is_ground) {
-        let fx = abs(fract(in.world_pos.x + 0.5) - 0.5);
-        let fz = abs(fract(in.world_pos.z + 0.5) - 0.5);
-        let line = 1.0 - smoothstep(0.015, 0.032, min(fx, fz));
-        let major_x = abs(fract(in.world_pos.x * 0.2 + 0.5) - 0.5);
-        let major_z = abs(fract(in.world_pos.z * 0.2 + 0.5) - 0.5);
-        let major = 1.0 - smoothstep(0.008, 0.018, min(major_x, major_z));
-        let axis_x = 1.0 - smoothstep(0.018, 0.036, abs(in.world_pos.z));
-        let axis_z = 1.0 - smoothstep(0.018, 0.036, abs(in.world_pos.x));
-        let dist_fade = 1.0 - clamp(length(in.world_pos.xz) / 18.0, 0.0, 1.0);
-
-        var grid_col = vec3<f32>(0.11, 0.12, 0.145);
-        grid_col = mix(grid_col, vec3<f32>(0.22, 0.24, 0.28), line * 0.65 * dist_fade);
-        grid_col = mix(grid_col, vec3<f32>(0.34, 0.37, 0.43), major * 0.85 * dist_fade);
-        grid_col = mix(grid_col, vec3<f32>(0.85, 0.24, 0.24), axis_x * 0.90 * dist_fade);
-        grid_col = mix(grid_col, vec3<f32>(0.24, 0.48, 0.92), axis_z * 0.90 * dist_fade);
-        albedo = grid_col;
-        rough = 0.78;
-    }
 
     let shading_mode = scene.post_params_d.z;
     if (shading_mode > 1.5) {
-        return vec4<f32>(apply_post_process(albedo, in.clip_pos.xy), 1.0);
+        return vec4<f32>(apply_post_process(albedo, in.clip_pos.xy, cam_dist), 1.0);
     }
 
     let a = rough * rough;
@@ -400,12 +560,14 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
     let ao_strength = clamp(scene.post_params_c.x, 0.0, 2.0);
-    let base_ao = clamp(0.45 + 0.55 * clamp(in.world_pos.y * 0.9 + 0.25, 0.0, 1.0), 0.25, 1.0);
-    let height_ao = clamp(mix(1.0, base_ao, ao_strength), 0.15, 1.0);
-    let ibl = (diff_ibl + spec_ibl) * height_ao;
+    let hemi_ao = 0.55 + 0.45 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);
+    let contact_ao = smoothstep(-0.35, 1.35, in.world_pos.y);
+    let base_ao = clamp(0.26 + 0.74 * contact_ao * hemi_ao, 0.14, 1.0);
+    let ao_factor = clamp(mix(1.0, base_ao, ao_strength), 0.10, 1.0);
+    let ibl = (diff_ibl + spec_ibl) * ao_factor;
 
-    var color = direct + ibl;
-    if (shading_mode > 0.5 && !is_ground) {
+    var color = direct * mix(1.0, ao_factor, 0.35) + ibl;
+    if (shading_mode > 0.5) {
         let edge_x = abs(fract(in.world_pos.x * 2.0) - 0.5);
         let edge_y = abs(fract(in.world_pos.y * 2.0) - 0.5);
         let edge_z = abs(fract(in.world_pos.z * 2.0) - 0.5);
@@ -413,6 +575,6 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color * 0.35, vec3<f32>(0.35, 0.78, 1.0), wire);
     }
 
-    return vec4<f32>(apply_post_process(color * 0.95, in.clip_pos.xy), 1.0);
+    return vec4<f32>(apply_post_process(color * 0.95, in.clip_pos.xy, cam_dist), 1.0);
 }
 "#;

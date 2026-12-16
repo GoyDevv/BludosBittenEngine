@@ -418,6 +418,10 @@ impl SharedEditorScene {
         range: f32,
         enabled: bool,
     ) {
+        if node_id == 0 {
+            self.params.show_grid = enabled;
+            return;
+        }
         match kind {
             0 | 1 | 2 | 5 | 6 => {
                 if !enabled {
@@ -1695,7 +1699,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcess<
     sharpen_strength: jfloat,
 ) {
     if let Ok(mut scene) = scene_state().lock() {
-        scene.params.tonemap_mode = tonemap_mode.clamp(0, 2) as u32;
+        scene.params.tonemap_mode = tonemap_mode.clamp(0, 3) as u32;
         scene.params.pp_exposure = pp_exposure.clamp(0.1, 3.0);
         scene.params.contrast = contrast.clamp(0.4, 2.0);
         scene.params.saturation = saturation.clamp(0.0, 2.5);
@@ -1709,6 +1713,26 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcess<
         scene.params.tint = tint.clamp(-1.0, 1.0);
         scene.params.chromatic_intensity = chromatic_intensity.clamp(0.0, 1.0);
         scene.params.sharpen_strength = sharpen_strength.clamp(0.0, 1.0);
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcessExtended<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    dof_focus_dist: jfloat,
+    dof_aperture: jfloat,
+    motion_blur_intensity: jfloat,
+    motion_blur_shutter: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.dof_focus_dist = dof_focus_dist.clamp(0.5, 200.0);
+        scene.params.dof_aperture = dof_aperture.clamp(0.0, 2.0);
+        scene.params.motion_blur_intensity = motion_blur_intensity.clamp(0.0, 1.0);
+        scene.params.motion_blur_shutter = motion_blur_shutter.clamp(0.05, 1.0);
         let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
@@ -1795,7 +1819,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_focusCameraOn<'loc
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.camera_target = [x, y, z];
-        scene.params.camera_dist = distance.clamp(2.0, 28.0);
+        scene.params.camera_dist = distance.clamp(0.8, 120.0);
         let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
@@ -2726,6 +2750,43 @@ mod tests {
         assert!(vals[0] > 0.1);
         scene.end_drag();
         assert_eq!(scene.params.active_gizmo_axis, 0);
+    }
+
+    #[test]
+    fn shared_scene_node_zero_toggles_grid_without_solid_plane() {
+        let mut scene = SharedEditorScene::default();
+        assert!(scene.params.show_grid);
+        assert!(scene.params.objects.is_empty());
+        scene.upsert_node(
+            0,
+            2,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [36.0, 1.0, 36.0],
+            [0.2, 0.2, 0.2],
+            0.0,
+            0.88,
+            0.0,
+            0.0,
+            false,
+        );
+        assert!(!scene.params.show_grid);
+        assert!(scene.params.objects.is_empty());
+        scene.upsert_node(
+            0,
+            2,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [36.0, 1.0, 36.0],
+            [0.2, 0.2, 0.2],
+            0.0,
+            0.88,
+            0.0,
+            0.0,
+            true,
+        );
+        assert!(scene.params.show_grid);
+        assert!(scene.params.objects.is_empty());
     }
 
     #[test]

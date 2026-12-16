@@ -50,6 +50,12 @@ object BbeNativeBridge {
         chromaticIntensity: Float,
         sharpenStrength: Float
     )
+    external fun updatePostProcessExtended(
+        dofFocusDist: Float,
+        dofAperture: Float,
+        motionBlurIntensity: Float,
+        motionBlurShutter: Float
+    )
     external fun updateViewportOptions(
         isOrtho: Boolean,
         shadingMode: Int,

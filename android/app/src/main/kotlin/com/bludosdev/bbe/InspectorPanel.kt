@@ -77,86 +77,48 @@ fun InspectorPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(30.dp)
-                .background(MaterialTheme.colorScheme.surfaceContainer),
-            verticalAlignment = Alignment.CenterVertically
+                .background(MaterialTheme.colorScheme.surfaceContainer)
+                .clickable { state.rightDockMinimized = true }
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            InspectorTabButton(
-                label = "Inspector",
-                iconKey = "info",
-                selected = state.rightPanelTab == RightPanelTab.Inspector,
-                onClick = { state.rightPanelTab = RightPanelTab.Inspector },
-                modifier = Modifier.weight(1f)
-            )
-            InspectorTabButton(
-                label = "Environment",
-                iconKey = "environment",
-                selected = state.rightPanelTab == RightPanelTab.Environment,
-                onClick = { state.rightPanelTab = RightPanelTab.Environment },
-                modifier = Modifier.weight(1f)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = BbeIcons.get("tune"),
+                    contentDescription = "Inspector",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = "Inspector",
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 11.5.sp
+                    ),
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            Icon(
+                imageVector = BbeIcons.get("chevron_right"),
+                contentDescription = "Minimize Inspector",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(14.dp)
             )
         }
 
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
-        when (state.rightPanelTab) {
-            RightPanelTab.Inspector -> NodeInspectorContent(state = state, onSavePrefab = onSavePrefab)
-            RightPanelTab.Environment -> EnvironmentTabContent(state = state)
-        }
-    }
-}
-
-@Composable
-private fun InspectorTabButton(
-    label: String,
-    iconKey: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier = modifier
-            .fillMaxHeight()
-            .background(
-                if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)
-                else Color.Transparent
-            )
-            .clickable(onClick = onClick),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.SpaceBetween
-    ) {
-        Spacer(modifier = Modifier.height(2.dp))
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(
-                imageVector = BbeIcons.get(iconKey),
-                contentDescription = label,
-                tint = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(13.dp)
-            )
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                    fontSize = 11.sp
-                ),
-                color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1
-            )
-        }
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(2.dp)
-                .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
-        )
+        NodeInspectorContent(state = state, onSavePrefab = onSavePrefab)
     }
 }
 
 @Composable
 private fun NodeInspectorContent(state: EditorStateHolder, onSavePrefab: (SceneNode) -> Unit) {
-    val node = state.selectedNode
+    val node = state.selectedNode ?: state.environmentNode
     var renameOpen by remember { mutableStateOf(false) }
 
     if (node == null) {
@@ -307,6 +269,7 @@ private fun NodeInspectorContent(state: EditorStateHolder, onSavePrefab: (SceneN
             NodeKind.Sprite2D, NodeKind.Camera2D -> Node2DInspectorSection(node.kind, node.node2d ?: Node2DProps(), state)
             NodeKind.Tilemap2D -> Tilemap2DInspectorSection(node, node.tilemap2D ?: Tilemap2DProps(), state)
             NodeKind.ParticleEmitter -> ParticleEmitterInspectorSection(node, node.particles ?: ParticleEmitterProps(), state)
+            NodeKind.ScreenGui -> ScreenGuiInspectorSection(state)
             NodeKind.UiPanel, NodeKind.UiLabel, NodeKind.UiButton, NodeKind.UiProgressBar, NodeKind.UiJoystick -> UiControlInspectorSection(node.kind, node.uiControl ?: UiControlProps(), state)
             NodeKind.Cube, NodeKind.Sphere, NodeKind.Cylinder, NodeKind.Capsule, NodeKind.Plane, NodeKind.Empty -> {
                 MeshInspectorSection(
@@ -423,15 +386,115 @@ private fun NodeMetadataAndScriptSections(
 }
 
 @Composable
-private fun EnvironmentTabContent(state: EditorStateHolder) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        EnvironmentSections(state)
+private fun ScreenGuiInspectorSection(state: EditorStateHolder) {
+    val uiCount = state.nodes.count { it.kind.isUiKind() && it.kind != NodeKind.ScreenGui }
+    CollapsibleSection(title = "ScreenGUI Canvas", initiallyExpanded = true) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Scale Mode",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "Fit 16:9 (%)",
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold
+                ),
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Safe Area",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "Inset Guides Active",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Controls",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "$uiCount",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                color = MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+
+    CollapsibleSection(title = "Quick Add UI", initiallyExpanded = true) {
+        val quickKinds = listOf(
+            NodeKind.UiPanel to "+ Frame",
+            NodeKind.UiButton to "+ Button",
+            NodeKind.UiJoystick to "+ Joystick",
+            NodeKind.UiLabel to "+ Label",
+            NodeKind.UiProgressBar to "+ ProgressBar"
+        )
+        quickKinds.chunked(2).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                rowItems.forEach { (kind, label) ->
+                    Surface(
+                        shape = RoundedCornerShape(5.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(5.dp))
+                            .clickable { state.addNode(kind, parentId = state.selectedNodeId) }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(
+                                imageVector = BbeIcons.forNodeKind(kind),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                ),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+                if (rowItems.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
     }
 }
 
@@ -1848,16 +1911,16 @@ private fun UiControlInspectorSection(
                 state.updateSelectedUiControl { it.copy(anchor = UiAnchorPreset.entries[idx]) }
             }
         )
-        CompactSliderRow("Offset X", ui.offsetX, -320f..320f, "%.0f") { v ->
+        CompactSliderRow("Offset X", ui.offsetX, -100f..100f, suffix = "%", decimals = 1) { v ->
             state.updateSelectedUiControl { it.copy(offsetX = v) }
         }
-        CompactSliderRow("Offset Y", ui.offsetY, -240f..240f, "%.0f") { v ->
+        CompactSliderRow("Offset Y", ui.offsetY, -100f..100f, suffix = "%", decimals = 1) { v ->
             state.updateSelectedUiControl { it.copy(offsetY = v) }
         }
-        CompactSliderRow("Width", ui.width, 24f..360f, "%.0f") { v ->
+        CompactSliderRow("Width", ui.width, 4f..100f, suffix = "%", decimals = 1) { v ->
             state.updateSelectedUiControl { it.copy(width = v) }
         }
-        CompactSliderRow("Height", ui.height, 12f..240f, "%.0f") { v ->
+        CompactSliderRow("Height", ui.height, 4f..100f, suffix = "%", decimals = 1) { v ->
             state.updateSelectedUiControl { it.copy(height = v) }
         }
     }

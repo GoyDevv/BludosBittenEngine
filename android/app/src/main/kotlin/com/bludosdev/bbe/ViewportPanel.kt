@@ -234,6 +234,54 @@ fun ViewportPanel(
             }
         }
 
+        if (is3dViewport && !state.isPlaying) {
+            Surface(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 8.dp),
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.88f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f))
+            ) {
+                Column(
+                    modifier = Modifier.padding(4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    ViewportToolButton(
+                        iconKey = "select",
+                        contentDescription = "Select",
+                        active = state.transformMode == TransformMode.Select
+                    ) { state.transformMode = TransformMode.Select }
+                    ViewportToolButton(
+                        iconKey = "move",
+                        contentDescription = "Move",
+                        active = state.transformMode == TransformMode.Translate
+                    ) { state.transformMode = TransformMode.Translate }
+                    ViewportToolButton(
+                        iconKey = "rotate",
+                        contentDescription = "Rotate",
+                        active = state.transformMode == TransformMode.Rotate
+                    ) { state.transformMode = TransformMode.Rotate }
+                    ViewportToolButton(
+                        iconKey = "scale",
+                        contentDescription = "Scale",
+                        active = state.transformMode == TransformMode.Scale
+                    ) { state.transformMode = TransformMode.Scale }
+                    HorizontalDivider(
+                        modifier = Modifier.width(20.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                        thickness = 1.dp
+                    )
+                    ViewportToolButton(
+                        iconKey = "snap",
+                        contentDescription = "Snap",
+                        active = state.snapEnabled
+                    ) { state.snapEnabled = !state.snapEnabled }
+                }
+            }
+        }
+
         Column(
             modifier = Modifier
                 .align(Alignment.TopEnd)
@@ -241,52 +289,82 @@ fun ViewportPanel(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(6.dp),
-                color = if (state.showProfilerOverlay) {
-                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
-                } else {
-                    MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.82f)
-                },
-                border = BorderStroke(
-                    1.dp,
-                    if (state.showProfilerOverlay) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)
-                    }
-                ),
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable { state.showProfilerOverlay = !state.showProfilerOverlay }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(
-                        imageVector = BbeIcons.get("insights"),
-                        contentDescription = "Toggle Profiler",
-                        tint = if (state.showProfilerOverlay) {
+                if (is3dViewport) {
+                    ViewportHeaderPill(
+                        label = state.viewportProjection,
+                        active = state.viewportProjection == "Ortho"
+                    ) {
+                        state.viewportProjection = if (state.viewportProjection == "Persp") "Ortho" else "Persp"
+                    }
+                    ViewportHeaderPill(
+                        label = state.viewportShading,
+                        active = state.viewportShading != "Shaded"
+                    ) {
+                        state.viewportShading = when (state.viewportShading) {
+                            "Shaded" -> "Wire"
+                            "Wire" -> "Unlit"
+                            else -> "Shaded"
+                        }
+                    }
+                    ViewportHeaderPill(
+                        label = "# Grid",
+                        active = state.showGrid
+                    ) {
+                        state.showGrid = !state.showGrid
+                    }
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = if (state.showProfilerOverlay) {
+                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.82f)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        if (state.showProfilerOverlay) {
                             MaterialTheme.colorScheme.primary
                         } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = "Stats",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        color = if (state.showProfilerOverlay) {
-                            MaterialTheme.colorScheme.onPrimaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)
                         }
-                    )
+                    ),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable { state.showProfilerOverlay = !state.showProfilerOverlay }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = BbeIcons.get("insights"),
+                            contentDescription = "Toggle Profiler",
+                            tint = if (state.showProfilerOverlay) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "Stats",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = if (state.showProfilerOverlay) {
+                                MaterialTheme.colorScheme.onPrimaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                    }
                 }
             }
 
@@ -591,27 +669,22 @@ private fun OrientationAxesGizmo(
         val cy = size.height * 0.5f
         val arm = size.minDimension * 0.34f
 
-        val cyw = cos(yaw)
-        val syw = sin(yaw)
-        val cph = cos(pitch)
-        val sph = sin(pitch)
+        val fwdX = -cos(pitch) * sin(yaw)
+        val fwdY = -sin(pitch)
+        val fwdZ = -cos(pitch) * cos(yaw)
 
-        val rightX = -syw
+        val rightX = cos(yaw)
         val rightY = 0f
-        val rightZ = cyw
+        val rightZ = -sin(yaw)
 
-        val fwdX = -cyw * cph
-        val fwdY = -sph
-        val fwdZ = -syw * cph
+        val upX = -sin(yaw) * sin(pitch)
+        val upY = cos(pitch)
+        val upZ = -cos(yaw) * sin(pitch)
 
-        val upX = rightY * fwdZ - rightZ * fwdY
-        val upY = rightZ * fwdX - rightX * fwdZ
-        val upZ = rightX * fwdY - rightY * fwdX
-
-        fun projectAxis(vx: Float, vy: Float, vz: Float, label: String, color: Color): AxisProjection {
-            val sx = vx * rightX + vy * rightY + vz * rightZ
-            val sy = vx * upX + vy * upY + vz * upZ
-            val sz = vx * fwdX + vy * fwdY + vz * fwdZ
+        fun projectAxis(ax: Float, ay: Float, az: Float, label: String, color: Color): AxisProjection {
+            val sx = ax * rightX + ay * rightY + az * rightZ
+            val sy = ax * upX + ay * upY + az * upZ
+            val sz = ax * fwdX + ay * fwdY + az * fwdZ
             return AxisProjection(
                 label = label,
                 color = color,
@@ -665,6 +738,74 @@ private fun OrientationAxesGizmo(
             color = Color(0xFFE2E8F0),
             radius = 3.2f,
             center = Offset(cx, cy)
+        )
+    }
+}
+
+
+@Composable
+private fun ViewportToolButton(
+    iconKey: String,
+    contentDescription: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(7.dp),
+        color = if (active) MaterialTheme.colorScheme.primary else Color.Transparent,
+        modifier = Modifier
+            .size(28.dp)
+            .clip(RoundedCornerShape(7.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = BbeIcons.get(iconKey),
+                contentDescription = contentDescription,
+                tint = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(15.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ViewportHeaderPill(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (active) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.82f)
+        },
+        border = BorderStroke(
+            1.dp,
+            if (active) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)
+            }
+        ),
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold
+            ),
+            color = if (active) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            },
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
         )
     }
 }

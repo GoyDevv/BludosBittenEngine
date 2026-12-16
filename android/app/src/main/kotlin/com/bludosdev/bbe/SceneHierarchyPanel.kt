@@ -61,7 +61,6 @@ fun SceneHierarchyPanel(
 ) {
     var addMenuExpanded by remember { mutableStateOf(false) }
     var searchExpanded by remember { mutableStateOf(false) }
-    var rootExpanded by remember { mutableStateOf(true) }
     val collapsedIds = remember { mutableStateMapOf<Int, Boolean>() }
     var renameTarget by remember { mutableStateOf<SceneNode?>(null) }
     var addChildParentId by remember { mutableStateOf<Int?>(null) }
@@ -82,7 +81,18 @@ fun SceneHierarchyPanel(
             }
             val out = mutableListOf<FlattenedTreeNode>()
             fun visit(parentId: Int?, depth: Int) {
-                val children = byParent[parentId].orEmpty()
+                val rawChildren = byParent[parentId].orEmpty()
+                val children = if (parentId == null) {
+                    rawChildren.sortedBy { n ->
+                        when (n.kind) {
+                            NodeKind.Environment -> 0
+                            NodeKind.ScreenGui -> 1
+                            else -> 2
+                        }
+                    }
+                } else {
+                    rawChildren
+                }
                 for (child in children) {
                     val kids = byParent[child.id].orEmpty()
                     val hasKids = kids.isNotEmpty()
@@ -113,11 +123,15 @@ fun SceneHierarchyPanel(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable { state.leftDockMinimized = true }
+                    .padding(horizontal = 2.dp, vertical = 2.dp)
             ) {
                 Icon(
                     imageVector = BbeIcons.get("layers"),
-                    contentDescription = null,
+                    contentDescription = "Collapse Hierarchy",
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(13.dp)
                 )
@@ -128,6 +142,12 @@ fun SceneHierarchyPanel(
                         fontSize = 11.5.sp
                     ),
                     color = MaterialTheme.colorScheme.onSurface
+                )
+                Icon(
+                    imageVector = BbeIcons.get("chevron_left"),
+                    contentDescription = "Minimize Hierarchy",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(13.dp)
                 )
             }
 
@@ -188,7 +208,7 @@ fun SceneHierarchyPanel(
                         expanded = addMenuExpanded,
                         onDismissRequest = { addMenuExpanded = false }
                     ) {
-                        NodeKind.entries.forEach { kind ->
+                        NodeKind.entries.filter { it != NodeKind.Environment }.forEach { kind ->
                             DropdownMenuItem(
                                 text = {
                                     Row(
@@ -268,118 +288,59 @@ fun SceneHierarchyPanel(
             }
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 3.dp)
-                .height(25.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(
-                    if (state.selectedNodeId < 0) {
-                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                    } else {
-                        Color.Transparent
-                    }
+        if (visibleTree.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(10.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "No Matches",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                .clickable {
-                    rootExpanded = !rootExpanded
-                    state.selectedNodeId = -1
-                    state.rightPanelTab = RightPanelTab.Environment
-                }
-                .padding(horizontal = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Icon(
-                imageVector = BbeIcons.get(if (rootExpanded) "expand_more" else "chevron_right"),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.size(13.dp)
-            )
-            Icon(
-                imageVector = BbeIcons.get("cube"),
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(13.dp)
-            )
-            Text(
-                text = "Scene",
-                style = MaterialTheme.typography.labelMedium.copy(
-                    fontWeight = FontWeight.Medium,
-                    fontSize = 11.sp
-                ),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Text(
-                text = "${state.nodes.size}",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
-        if (rootExpanded) {
-            if (visibleTree.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(10.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Text(
-                            text = if (state.nodes.isEmpty()) "Empty Scene" else "No Matches",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        if (state.nodes.isEmpty()) {
-                            Text(
-                                text = "Tap + to add",
-                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
-                            )
-                        }
-                    }
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 6.dp, end = 4.dp, top = 1.dp, bottom = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(1.dp)
-                ) {
-                    items(visibleTree, key = { it.node.id }) { item ->
-                        val node = item.node
-                        val isCollapsed = collapsedIds[node.id] == true
-                        CompactNodeRow(
-                            node = node,
-                            depth = item.depth,
-                            hasChildren = item.hasChildren,
-                            expanded = !isCollapsed,
-                            selected = node.id == state.selectedNodeId,
-                            onToggleExpand = { collapsedIds[node.id] = !isCollapsed },
-                            onSelect = { state.selectNode(node.id) },
-                            onToggleVisible = { state.toggleVisibility(node.id) },
-                            onRename = { renameTarget = node },
-                            onDuplicate = { state.duplicateNode(node.id) },
-                            onAddChild = { addChildParentId = node.id },
-                            onFocus = {
-                                val pos = state.nodeWorldPosition(node.id)
-                                if (pos != null) {
-                                    safeJni { BbeNativeBridge.focusCameraOn(pos.first, pos.second, pos.third, 6.0f) }
-                                }
-                            },
-                            onMoveUp = { state.moveNodeUp(node.id) },
-                            onMoveDown = { state.moveNodeDown(node.id) },
-                            onUnparent = { state.reparentNode(node.id, null) },
-                            onToggleLock = { state.toggleLock(node.id) },
-                            onDelete = { state.removeNode(node.id) }
-                        )
-                    }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(1.dp)
+            ) {
+                items(visibleTree, key = { it.node.id }) { item ->
+                    val node = item.node
+                    val isCollapsed = collapsedIds[node.id] == true
+                    CompactNodeRow(
+                        node = node,
+                        depth = item.depth,
+                        hasChildren = item.hasChildren,
+                        expanded = !isCollapsed,
+                        selected = node.id == state.selectedNodeId,
+                        onToggleExpand = { collapsedIds[node.id] = !isCollapsed },
+                        onSelect = { state.selectNode(node.id) },
+                        onToggleVisible = { state.toggleVisibility(node.id) },
+                        onRename = { renameTarget = node },
+                        onDuplicate = { state.duplicateNode(node.id) },
+                        onAddChild = { addChildParentId = node.id },
+                        onFocus = {
+                            val pos = state.nodeWorldPosition(node.id)
+                            if (pos != null) {
+                                safeJni { BbeNativeBridge.focusCameraOn(pos.first, pos.second, pos.third, 6.0f) }
+                            }
+                        },
+                        onMoveUp = { state.moveNodeUp(node.id) },
+                        onMoveDown = { state.moveNodeDown(node.id) },
+                        onUnparent = {
+                            val fallbackRoot = if (node.kind.isUiKind()) {
+                                state.screenGuiNode?.id
+                            } else {
+                                state.environmentNode?.id
+                            }
+                            state.reparentNode(node.id, fallbackRoot)
+                        },
+                        onToggleLock = { state.toggleLock(node.id) },
+                        onDelete = { state.removeNode(node.id) }
+                    )
                 }
             }
         }
@@ -615,7 +576,7 @@ private fun CompactNodeRow(
                         text = { Text("Move Down", style = MaterialTheme.typography.bodySmall) },
                         onClick = { menuOpen = false; onMoveDown() }
                     )
-                    if (node.parentId != null) {
+                    if (node.parentId != null && node.kind != NodeKind.Environment && node.kind != NodeKind.ScreenGui) {
                         DropdownMenuItem(
                             text = { Text("Unparent to Root", style = MaterialTheme.typography.bodySmall) },
                             onClick = { menuOpen = false; onUnparent() }
@@ -625,11 +586,13 @@ private fun CompactNodeRow(
                         text = { Text(if (node.locked) "Unlock" else "Lock", style = MaterialTheme.typography.bodySmall) },
                         onClick = { menuOpen = false; onToggleLock() }
                     )
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    DropdownMenuItem(
-                        text = { Text("Delete", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) },
-                        onClick = { menuOpen = false; onDelete() }
-                    )
+                    if (node.kind != NodeKind.Environment) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        DropdownMenuItem(
+                            text = { Text("Delete", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) },
+                            onClick = { menuOpen = false; onDelete() }
+                        )
+                    }
                 }
             }
         }
@@ -653,6 +616,7 @@ private fun nodeAccentColor(kind: NodeKind): Color = when (kind) {
     NodeKind.Sprite2D -> Color(0xFF4FC3F7)
     NodeKind.Camera2D -> Color(0xFF9575CD)
     NodeKind.Tilemap2D -> Color(0xFF56C596)
+    NodeKind.ScreenGui -> Color(0xFF64B5F6)
     NodeKind.UiPanel -> Color(0xFF66BB6A)
     NodeKind.UiLabel -> Color(0xFF81C784)
     NodeKind.UiButton -> Color(0xFF4CAF50)

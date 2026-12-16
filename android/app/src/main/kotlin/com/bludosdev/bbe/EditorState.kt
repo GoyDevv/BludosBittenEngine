@@ -29,7 +29,8 @@ enum class NodeKind(val displayLabel: String, val category: String) {
     Sprite2D("Sprite2D", "2D"),
     Camera2D("Camera2D", "2D"),
     Tilemap2D("Tilemap2D", "2D"),
-    UiPanel("Panel", "UI"),
+    ScreenGui("ScreenGUI", "UI"),
+    UiPanel("Frame", "UI"),
     UiLabel("Label", "UI"),
     UiButton("Button", "UI"),
     UiProgressBar("ProgressBar", "UI"),
@@ -72,7 +73,7 @@ fun NodeKind.is2DKind(): Boolean = when (this) {
 }
 
 fun NodeKind.isUiKind(): Boolean = when (this) {
-    NodeKind.UiPanel, NodeKind.UiLabel, NodeKind.UiButton, NodeKind.UiProgressBar, NodeKind.UiJoystick -> true
+    NodeKind.ScreenGui, NodeKind.UiPanel, NodeKind.UiLabel, NodeKind.UiButton, NodeKind.UiProgressBar, NodeKind.UiJoystick -> true
     else -> false
 }
 
@@ -85,7 +86,8 @@ enum class SkyMode(val displayLabel: String) {
 enum class TonemappingMode(val displayLabel: String) {
     AgX("AgX"),
     ACES("ACES Filmic"),
-    Reinhard("Reinhard")
+    Reinhard("Reinhard"),
+    Linear("Linear")
 }
 
 enum class TransformMode(val shortLabel: String, val nativeCode: Int) {
@@ -93,11 +95,6 @@ enum class TransformMode(val shortLabel: String, val nativeCode: Int) {
     Translate("Move", 0),
     Rotate("Rotate", 1),
     Scale("Scale", 2)
-}
-
-enum class RightPanelTab(val label: String) {
-    Inspector("Inspector"),
-    Environment("Environment")
 }
 
 enum class PostProcessEffectKind(
@@ -117,7 +114,7 @@ enum class PostProcessEffectKind(
     Ssao("Ambient Occlusion", "filter_focus", "Intensity", 0.65f, 0f, 2f, "Radius", 0.50f, 0.1f, 2f),
     ChromaticAberration("Chromatic Aberration", "photo_filter", "Intensity", 0.18f, 0f, 1f, null, 0f, 0f, 1f),
     FilmGrain("Film Grain", "grain", "Intensity", 0.15f, 0f, 1f, "Grain Size", 1.0f, 0.5f, 3f),
-    DepthOfField("Depth of Field", "lens_blur", "Focus Dist", 8.0f, 0.5f, 40f, "Aperture", 2.8f, 1.2f, 16f),
+    DepthOfField("Depth of Field", "lens_blur", "Focus Dist", 8.0f, 0.5f, 40f, "Aperture", 0.65f, 0.0f, 2.0f),
     ColorGrading("Color Grading", "thermostat", "Temperature", 0.0f, -1f, 1f, "Tint", 0.0f, -1f, 1f),
     MotionBlur("Motion Blur", "shutter_speed", "Intensity", 0.35f, 0f, 1f, "Shutter", 0.50f, 0.1f, 1f),
     Sharpening("Sharpening (CAS)", "deblur", "Strength", 0.40f, 0f, 1f, null, 0f, 0f, 1f)
@@ -333,10 +330,10 @@ data class ParticleEmitterProps(
 
 data class UiControlProps(
     val anchor: UiAnchorPreset = UiAnchorPreset.TopLeft,
-    val offsetX: Float = 16.0f,
-    val offsetY: Float = 16.0f,
-    val width: Float = 120.0f,
-    val height: Float = 40.0f,
+    val offsetX: Float = 4.0f,
+    val offsetY: Float = 4.0f,
+    val width: Float = 22.0f,
+    val height: Float = 10.0f,
     val text: String = "Label",
     val fontSizeSp: Float = 14.0f,
     val colorR: Float = 0.28f,
@@ -442,7 +439,8 @@ class EditorStateHolder {
     var viewportShading by mutableStateOf("Shaded")
     var workspaceMode by mutableStateOf(WorkspaceMode.Mode3D)
     val is2DMode: Boolean get() = workspaceMode == WorkspaceMode.Mode2D
-    var rightPanelTab by mutableStateOf(RightPanelTab.Environment)
+    var leftDockMinimized by mutableStateOf(false)
+    var rightDockMinimized by mutableStateOf(false)
     var hierarchyFilter by mutableStateOf("")
     var worldEnvironment by mutableStateOf(EnvironmentProps())
     var worldSun by mutableStateOf(SunLightProps())
@@ -494,6 +492,77 @@ class EditorStateHolder {
 
     val environmentNode: SceneNode?
         get() = nodes.firstOrNull { it.kind == NodeKind.Environment }
+
+    val screenGuiNode: SceneNode?
+        get() = nodes.firstOrNull { it.kind == NodeKind.ScreenGui }
+
+    init {
+        ensureHierarchyRoots()
+    }
+
+    fun ensureHierarchyRoots() {
+        var maxId = nodes.maxOfOrNull { it.id } ?: 0
+        if (nextNodeId <= maxId) {
+            nextNodeId = maxId + 1
+        }
+        var envIdx = nodes.indexOfFirst { it.kind == NodeKind.Environment }
+        val envId = if (envIdx < 0) {
+            val newId = nextNodeId++
+            val envNode = SceneNode(
+                id = newId,
+                parentId = null,
+                name = "Environment",
+                kind = NodeKind.Environment,
+                environment = worldEnvironment
+            )
+            nodes.add(0, envNode)
+            newId
+        } else {
+            val cur = nodes[envIdx]
+            if (cur.parentId != null) {
+                nodes[envIdx] = cur.copy(parentId = null)
+            }
+            cur.id
+        }
+
+        val hasOrphanUi = nodes.any {
+            it.kind.isUiKind() && it.kind != NodeKind.ScreenGui && it.parentId == null
+        }
+        var guiId = nodes.firstOrNull { it.kind == NodeKind.ScreenGui }?.id
+        if (hasOrphanUi && guiId == null) {
+            val newGuiId = nextNodeId++
+            nodes.add(
+                SceneNode(
+                    id = newGuiId,
+                    parentId = null,
+                    name = "ScreenGUI",
+                    kind = NodeKind.ScreenGui
+                )
+            )
+            guiId = newGuiId
+        }
+
+        for (i in nodes.indices) {
+            val n = nodes[i]
+            if (n.kind == NodeKind.Environment || n.kind == NodeKind.ScreenGui) {
+                if (n.parentId != null) {
+                    nodes[i] = n.copy(parentId = null)
+                }
+            } else if (n.kind.isUiKind()) {
+                if (n.parentId == null && guiId != null) {
+                    nodes[i] = n.copy(parentId = guiId)
+                }
+            } else {
+                if (n.parentId == null) {
+                    nodes[i] = n.copy(parentId = envId)
+                }
+            }
+        }
+
+        if (selectedNodeId < 0 || nodes.none { it.id == selectedNodeId }) {
+            selectedNodeId = envId
+        }
+    }
 
     val environmentProps: EnvironmentProps
         get() = environmentNode?.environment ?: worldEnvironment
@@ -569,16 +638,18 @@ class EditorStateHolder {
         postProcess = snap.postProcess
         scriptSource = snap.scriptSource
         workspaceMode = snap.workspaceMode
+        ensureHierarchyRoots()
         scriptRevision++
         markDirty()
     }
 
     fun clearScene() {
-        if (nodes.isEmpty()) return
+        if (nodes.size <= 1 && nodes.any { it.kind == NodeKind.Environment }) return
         pushUndoSnapshot()
         nodes.clear()
+        nextNodeId = 1
         selectedNodeId = -1
-        rightPanelTab = RightPanelTab.Environment
+        ensureHierarchyRoots()
         markDirty()
         log("Cleared scene")
     }
@@ -614,10 +685,10 @@ class EditorStateHolder {
         nextNodeId = 1
         selectedNodeId = -1
         transformMode = TransformMode.Translate
-        rightPanelTab = RightPanelTab.Environment
         worldEnvironment = EnvironmentProps()
         worldSun = SunLightProps()
         postProcess = PostProcessSettings()
+        ensureHierarchyRoots()
         scriptSource = DefaultBbScript
         scriptRevision = 1
         scriptStatusOk = true
@@ -656,11 +727,11 @@ class EditorStateHolder {
         redoStack.clear()
         clearPlaytestLiveOverrides()
         nextNodeId = (data.nodes.maxOfOrNull { it.id } ?: 0) + 1
-        selectedNodeId = data.nodes.firstOrNull()?.id ?: -1
-        rightPanelTab = if (selectedNodeId >= 0) RightPanelTab.Inspector else RightPanelTab.Environment
         worldEnvironment = data.worldEnvironment
         worldSun = data.worldSun
         postProcess = data.postProcess
+        selectedNodeId = data.nodes.firstOrNull()?.id ?: -1
+        ensureHierarchyRoots()
         showGrid = data.showGrid
         scriptSource = data.scriptSource.ifBlank { DefaultBbScript }
         scriptRevision++
@@ -688,10 +759,10 @@ class EditorStateHolder {
         clearPlaytestLiveOverrides()
         nextNodeId = 1
         selectedNodeId = -1
-        rightPanelTab = RightPanelTab.Environment
         worldEnvironment = EnvironmentProps()
         worldSun = SunLightProps()
         postProcess = PostProcessSettings()
+        ensureHierarchyRoots()
         isPlaying = false
         isPaused = false
         playtestStatus = "Stopped"
@@ -703,14 +774,6 @@ class EditorStateHolder {
 
     fun selectNode(id: Int) {
         selectedNodeId = id
-        val node = nodes.firstOrNull { it.id == id }
-        if (node != null) {
-            rightPanelTab = if (node.kind == NodeKind.Environment) {
-                RightPanelTab.Environment
-            } else {
-                RightPanelTab.Inspector
-            }
-        }
     }
 
     fun nodeWorldPosition(id: Int): Triple<Float, Float, Float>? {
@@ -767,13 +830,41 @@ class EditorStateHolder {
     }
 
     fun addNode(kind: NodeKind, parentId: Int? = null, recordUndo: Boolean = true) {
-        if (kind == NodeKind.Environment && nodes.any { it.kind == NodeKind.Environment }) {
+        ensureHierarchyRoots()
+        if (kind == NodeKind.Environment) {
             selectedNodeId = nodes.first { it.kind == NodeKind.Environment }.id
-            rightPanelTab = RightPanelTab.Environment
             return
         }
         if (recordUndo) {
             pushUndoSnapshot()
+        }
+        val resolvedParentId: Int? = when {
+            kind == NodeKind.ScreenGui -> null
+            kind.isUiKind() -> {
+                val existingGui = nodes.firstOrNull { it.kind == NodeKind.ScreenGui }
+                val guiRootId = if (existingGui != null) {
+                    existingGui.id
+                } else {
+                    val newGuiId = nextNodeId++
+                    nodes.add(
+                        SceneNode(
+                            id = newGuiId,
+                            parentId = null,
+                            name = "ScreenGUI",
+                            kind = NodeKind.ScreenGui
+                        )
+                    )
+                    newGuiId
+                }
+                when {
+                    parentId != null -> parentId
+                    selectedNode?.kind == NodeKind.ScreenGui || selectedNode?.kind == NodeKind.UiPanel -> selectedNode!!.id
+                    else -> guiRootId
+                }
+            }
+            else -> {
+                parentId ?: nodes.first { it.kind == NodeKind.Environment }.id
+            }
         }
         val count = nodes.count { it.kind == kind }
         val baseName = if (count == 0) kind.displayLabel else "${kind.displayLabel} ${count + 1}"
@@ -782,127 +873,133 @@ class EditorStateHolder {
         val newNode = when (kind) {
             NodeKind.Environment -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = null,
                 name = baseName,
                 kind = kind,
                 environment = worldEnvironment
             )
+            NodeKind.ScreenGui -> SceneNode(
+                id = id,
+                parentId = null,
+                name = baseName,
+                kind = kind
+            )
             NodeKind.SunLight -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 sunLight = worldSun
             )
             NodeKind.PointLight -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 pointLight = PointLightProps(posX = offset, posY = 2.4f, posZ = 0f)
             )
             NodeKind.SpotLight -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 spotLight = SpotLightProps(posX = -offset, posY = 3.2f, posZ = 2f)
             )
             NodeKind.Camera -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 camera = CameraProps()
             )
             NodeKind.Cube -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = offset, posY = 0.5f, posZ = 0f)
             )
             NodeKind.Sphere -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = offset, posY = 0.6f, posZ = 0f, colorR = 0.55f, colorG = 0.74f, colorB = 0.94f)
             )
             NodeKind.Cylinder -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = offset, posY = 0.5f, posZ = 0f, colorR = 0.88f, colorG = 0.72f, colorB = 0.45f)
             )
             NodeKind.Capsule -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = offset, posY = 0.7f, posZ = 0f, colorR = 0.56f, colorG = 0.84f, colorB = 0.66f)
             )
             NodeKind.Plane -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = 0f, posY = 0.02f, posZ = 0f, scaleX = 6f, scaleY = 1f, scaleZ = 6f, colorR = 0.32f, colorG = 0.35f, colorB = 0.40f, roughness = 0.85f)
             )
             NodeKind.AudioSource -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 audioSource = AudioSourceProps(posX = offset, posY = 1.0f, posZ = 0f)
             )
             NodeKind.TriggerZone -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 triggerZone = TriggerZoneProps(posX = offset, posY = 1.0f, posZ = 0f)
             )
             NodeKind.Empty -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 mesh = MeshProps(posX = 0f, posY = 0f, posZ = 0f)
             )
             NodeKind.Sprite2D -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 node2d = Node2DProps(posX = count * 36f, posY = 0f)
             )
             NodeKind.Camera2D -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 node2d = Node2DProps(posX = 0f, posY = 0f, width = 160f, height = 90f, zoom = 1.0f)
             )
             NodeKind.Tilemap2D -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 tilemap2D = Tilemap2DProps()
             )
             NodeKind.UiPanel -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 uiControl = UiControlProps(
                     anchor = UiAnchorPreset.TopLeft,
-                    offsetX = 16f,
-                    offsetY = 16f,
-                    width = 160f,
-                    height = 72f,
+                    offsetX = 4f,
+                    offsetY = 4f,
+                    width = 28f,
+                    height = 22f,
                     colorR = 0.12f,
                     colorG = 0.15f,
                     colorB = 0.22f,
@@ -911,15 +1008,15 @@ class EditorStateHolder {
             )
             NodeKind.UiLabel -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 uiControl = UiControlProps(
                     anchor = UiAnchorPreset.TopLeft,
-                    offsetX = 20f,
-                    offsetY = 18f,
-                    width = 140f,
-                    height = 30f,
+                    offsetX = 5f,
+                    offsetY = 5f,
+                    width = 24f,
+                    height = 9f,
                     text = "Score: 0",
                     fontSizeSp = 15f,
                     colorR = 0.95f,
@@ -930,15 +1027,15 @@ class EditorStateHolder {
             )
             NodeKind.UiButton -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 uiControl = UiControlProps(
                     anchor = UiAnchorPreset.BottomRight,
-                    offsetX = -20f,
-                    offsetY = -20f,
-                    width = 96f,
-                    height = 42f,
+                    offsetX = -5f,
+                    offsetY = -6f,
+                    width = 16f,
+                    height = 12f,
                     text = "Jump",
                     fontSizeSp = 14f,
                     colorR = 0.35f,
@@ -951,15 +1048,15 @@ class EditorStateHolder {
             )
             NodeKind.UiProgressBar -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 uiControl = UiControlProps(
                     anchor = UiAnchorPreset.TopCenter,
                     offsetX = 0f,
-                    offsetY = 16f,
-                    width = 160f,
-                    height = 18f,
+                    offsetY = 5f,
+                    width = 28f,
+                    height = 6f,
                     colorR = 0.25f,
                     colorG = 0.84f,
                     colorB = 0.48f,
@@ -970,15 +1067,15 @@ class EditorStateHolder {
             )
             NodeKind.UiJoystick -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 uiControl = UiControlProps(
                     anchor = UiAnchorPreset.BottomLeft,
-                    offsetX = 24f,
-                    offsetY = -24f,
-                    width = 92f,
-                    height = 92f,
+                    offsetX = 6f,
+                    offsetY = -6f,
+                    width = 15f,
+                    height = 26f,
                     colorR = 0.65f,
                     colorG = 0.74f,
                     colorB = 0.95f,
@@ -987,7 +1084,7 @@ class EditorStateHolder {
             )
             NodeKind.ParticleEmitter -> SceneNode(
                 id = id,
-                parentId = parentId,
+                parentId = resolvedParentId,
                 name = baseName,
                 kind = kind,
                 particles = ParticleEmitterProps()
@@ -1000,7 +1097,6 @@ class EditorStateHolder {
         } else if (kind.is2DKind()) {
             workspaceMode = WorkspaceMode.Mode2D
         }
-        rightPanelTab = if (kind == NodeKind.Environment) RightPanelTab.Environment else RightPanelTab.Inspector
         markDirty()
         log("Added ${newNode.name}")
     }
@@ -1021,31 +1117,40 @@ class EditorStateHolder {
             triggerZone = src.triggerZone?.copy(posX = src.triggerZone.posX + 0.5f),
             node2d = src.node2d?.copy(posX = src.node2d.posX + 24f, posY = src.node2d.posY + 24f),
             tilemap2D = src.tilemap2D?.copy(originX = src.tilemap2D.originX + 24f, originY = src.tilemap2D.originY + 24f),
-            uiControl = src.uiControl?.copy(offsetX = src.uiControl.offsetX + 24f, offsetY = src.uiControl.offsetY + 24f),
+            uiControl = src.uiControl?.copy(offsetX = src.uiControl.offsetX + 3f, offsetY = src.uiControl.offsetY + 3f),
             particles = src.particles?.copy(posX = src.particles.posX + 0.5f)
         )
         nodes.add(clone)
         selectedNodeId = newId
-        rightPanelTab = RightPanelTab.Inspector
         markDirty()
         log("Duplicated ${src.name}")
         return clone
     }
 
     fun spawnPrefabNode(templateNode: SceneNode): SceneNode {
+        ensureHierarchyRoots()
         pushUndoSnapshot()
+        val targetParentId = when {
+            templateNode.kind == NodeKind.Environment || templateNode.kind == NodeKind.ScreenGui -> null
+            templateNode.kind.isUiKind() -> {
+                val existingGui = nodes.firstOrNull { it.kind == NodeKind.ScreenGui }
+                if (existingGui != null) {
+                    existingGui.id
+                } else {
+                    val newGuiId = nextNodeId++
+                    nodes.add(SceneNode(id = newGuiId, parentId = null, name = "ScreenGUI", kind = NodeKind.ScreenGui))
+                    newGuiId
+                }
+            }
+            else -> nodes.firstOrNull { it.kind == NodeKind.Environment }?.id
+        }
         val newId = nextNodeId++
         val spawned = templateNode.copy(
             id = newId,
-            parentId = null
+            parentId = targetParentId
         )
         nodes.add(spawned)
         selectedNodeId = newId
-        rightPanelTab = if (spawned.kind == NodeKind.Environment) {
-            RightPanelTab.Environment
-        } else {
-            RightPanelTab.Inspector
-        }
         markDirty()
         log("Spawned prefab ${templateNode.name}")
         return spawned
@@ -1085,6 +1190,7 @@ class EditorStateHolder {
 
     fun removeNode(id: Int) {
         val target = nodes.firstOrNull { it.id == id } ?: return
+        if (target.kind == NodeKind.Environment) return
         pushUndoSnapshot()
         val toRemove = mutableSetOf(id)
         var grew = true
@@ -1098,11 +1204,9 @@ class EditorStateHolder {
             }
         }
         nodes.removeAll { it.id in toRemove }
+        ensureHierarchyRoots()
         if (selectedNodeId in toRemove) {
             selectedNodeId = nodes.firstOrNull()?.id ?: -1
-            if (selectedNodeId < 0) {
-                rightPanelTab = RightPanelTab.Environment
-            }
         }
         markDirty()
         log("Removed ${target.name}")
@@ -1318,7 +1422,11 @@ class EditorStateHolder {
     }
 
     fun updateSelectedUiControl(transform: (UiControlProps) -> UiControlProps) {
-        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind.isUiKind() }
+        updateUiControlById(selectedNodeId, transform)
+    }
+
+    fun updateUiControlById(nodeId: Int, transform: (UiControlProps) -> UiControlProps) {
+        val idx = nodes.indexOfFirst { it.id == nodeId && it.kind.isUiKind() && it.kind != NodeKind.ScreenGui }
         if (idx >= 0) {
             val cur = nodes[idx]
             nodes[idx] = cur.copy(uiControl = transform(cur.uiControl ?: UiControlProps()))
@@ -1371,6 +1479,7 @@ class EditorStateHolder {
         nodes.clear()
         nextNodeId = 1
         clearPlaytestLiveOverrides()
+        ensureHierarchyRoots()
         when (templateId) {
             "3d_sandbox" -> {
                 workspaceMode = WorkspaceMode.Mode3D
