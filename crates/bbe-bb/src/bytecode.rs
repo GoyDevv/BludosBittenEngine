@@ -78,6 +78,7 @@ pub enum HostFn {
     SetUiProgress = 15,
     SetVelocity = 16,
     ApplyImpulse = 17,
+    EmitParticles = 18,
 }
 
 #[inline]

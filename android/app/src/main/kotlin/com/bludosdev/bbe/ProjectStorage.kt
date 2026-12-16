@@ -651,6 +651,22 @@ object ProjectStorage {
                         put("actionId", u.actionId)
                     })
                 }
+                node.particles?.let { pt ->
+                    put("particles", JSONObject().apply {
+                        put("posX", pt.posX.toDouble())
+                        put("posY", pt.posY.toDouble())
+                        put("posZ", pt.posZ.toDouble())
+                        put("rate", pt.rate.toDouble())
+                        put("lifetime", pt.lifetime.toDouble())
+                        put("speed", pt.speed.toDouble())
+                        put("spreadDeg", pt.spreadDeg.toDouble())
+                        put("size", pt.size.toDouble())
+                        put("gravity", pt.gravity.toDouble())
+                        put("startColorHex", pt.startColorHex)
+                        put("endColorHex", pt.endColorHex)
+                        put("emitting", pt.emitting)
+                    })
+                }
             }
             nodesArr.put(nObj)
         }
@@ -712,6 +728,7 @@ object ProjectStorage {
                 val n2Obj = nObj.optJSONObject("node2d")
                 val tmObj = nObj.optJSONObject("tilemap2D")
                 val uiObj = nObj.optJSONObject("uiControl")
+                val ptObj = nObj.optJSONObject("particles")
                 nodes.add(
                     SceneNode(
                         id = nObj.optInt("id", i + 1),
@@ -880,6 +897,22 @@ object ProjectStorage {
                                 cornerRadius = it.optDouble("cornerRadius", 8.0).toFloat(),
                                 progress = it.optDouble("progress", 0.75).toFloat(),
                                 actionId = it.optInt("actionId", 1)
+                            )
+                        },
+                        particles = ptObj?.let {
+                            ParticleEmitterProps(
+                                posX = it.optDouble("posX", 0.0).toFloat(),
+                                posY = it.optDouble("posY", 0.0).toFloat(),
+                                posZ = it.optDouble("posZ", 0.0).toFloat(),
+                                rate = it.optDouble("rate", 18.0).toFloat(),
+                                lifetime = it.optDouble("lifetime", 1.2).toFloat(),
+                                speed = it.optDouble("speed", 120.0).toFloat(),
+                                spreadDeg = it.optDouble("spreadDeg", 360.0).toFloat(),
+                                size = it.optDouble("size", 8.0).toFloat(),
+                                gravity = it.optDouble("gravity", 140.0).toFloat(),
+                                startColorHex = it.optLong("startColorHex", 0xFFFFB74DL),
+                                endColorHex = it.optLong("endColorHex", 0xFFE53935L),
+                                emitting = it.optBoolean("emitting", true)
                             )
                         }
                     )

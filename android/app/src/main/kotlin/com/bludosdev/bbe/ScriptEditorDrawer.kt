@@ -57,6 +57,7 @@ private val BbQuickSnippets = listOf(
     "ui value" to "\n    set_ui_value(1, 100.0)",
     "ui bar" to "\n    set_ui_progress(1, 0.75)",
     "sound" to "\n    play_sound(1)",
+    "emit" to "\n    emit_particles(0, 24)",
     "bite" to "\n    bite speed = 10.0",
     "lock" to "\n    lock MAX = 100",
     "if" to "\n    if speed > 0.0 {\n        speed += 1.0\n    }",
@@ -78,7 +79,8 @@ private val BbQuickRefItems = listOf(
     "is_pressed(action_id)" to "Returns 1.0 while UI Button is held",
     "set_ui_value(id, val)" to "Update UI Label numeric value live",
     "set_ui_progress(id, 0..1)" to "Update UI ProgressBar fill live",
-    "play_sound(id) / set_time(h)" to "Play SFX cue / set sky hour (0..24)"
+    "play_sound(id) / set_time(h)" to "Play SFX cue / set sky hour (0..24)",
+    "emit_particles(id, count)" to "Spawn instant particle burst at node"
 )
 
 @Composable

@@ -774,6 +774,10 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
             iy,
             iz,
         },
+        HostCommand::EmitParticles { node_id: 0, count } => HostCommand::EmitParticles {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            count,
+        },
         other => other,
     }
 }

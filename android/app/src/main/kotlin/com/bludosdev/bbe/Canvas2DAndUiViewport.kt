@@ -267,6 +267,14 @@ fun Editor2DCanvas(
             }
         }
 
+        if (state.nodes.any { it.kind == NodeKind.ParticleEmitter && it.visible } || state.particleBurstEvents.isNotEmpty()) {
+            ParticleSimulationOverlay(
+                state = state,
+                is2DMode = true,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
         Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -806,11 +814,12 @@ fun Playtest2DViewport(
     val camX = activeCam2D?.posX ?: 0f
     val camY = activeCam2D?.posY ?: 0f
 
-    Canvas(
-        modifier = modifier
-            .fillMaxSize()
-            .background(Color(0xFF10131A))
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xFF10131A))
+        ) {
         val cx = size.width * 0.5f - camX * camZoom
         val cy = size.height * 0.5f - camY * camZoom
         for (tmNode in tilemaps2D) {
@@ -879,5 +888,11 @@ fun Playtest2DViewport(
                 }
             }
         }
+        }
+        ParticleSimulationOverlay(
+            state = state,
+            is2DMode = true,
+            modifier = Modifier.fillMaxSize()
+        )
     }
 }

@@ -531,6 +531,18 @@ private fun EditorWorkspaceScreen(
                         u += 3
                     }
                 }
+                val bursts = runCatching { BbeNativeBridge.drainPlaytestParticleBursts() }.getOrNull()
+                if (bursts != null && bursts.size >= 2) {
+                    val parsed = ArrayList<Pair<Int, Int>>(bursts.size / 2)
+                    var b = 0
+                    while (b + 1 < bursts.size) {
+                        parsed.add(bursts[b] to bursts[b + 1])
+                        b += 2
+                    }
+                    if (parsed.isNotEmpty()) {
+                        state.queueParticleBursts(parsed)
+                    }
+                }
             }
             delay(50L)
         }

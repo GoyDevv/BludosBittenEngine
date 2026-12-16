@@ -330,6 +330,14 @@ fun ViewportPanel(
         }
 
         if (is3dViewport) {
+            if (state.isPlaying || state.nodes.any { it.kind == NodeKind.ParticleEmitter && it.visible } || state.particleBurstEvents.isNotEmpty()) {
+                ParticleSimulationOverlay(
+                    state = state,
+                    is2DMode = false,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+
             Surface(
                 modifier = Modifier
                     .align(Alignment.BottomStart)

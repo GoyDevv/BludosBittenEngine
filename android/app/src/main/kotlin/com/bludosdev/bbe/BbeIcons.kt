@@ -642,5 +642,6 @@ object BbeIcons {
         NodeKind.UiButton -> Icons.Rounded.TouchApp
         NodeKind.UiProgressBar -> Icons.Rounded.LinearScale
         NodeKind.UiJoystick -> Icons.Rounded.SportsEsports
+        NodeKind.ParticleEmitter -> Icons.Rounded.AutoAwesome
     }
 }

@@ -33,7 +33,8 @@ enum class NodeKind(val displayLabel: String, val category: String) {
     UiLabel("Label", "UI"),
     UiButton("Button", "UI"),
     UiProgressBar("ProgressBar", "UI"),
-    UiJoystick("Joystick", "UI")
+    UiJoystick("Joystick", "UI"),
+    ParticleEmitter("ParticleEmitter", "FX")
 }
 
 enum class WorkspaceMode(val label: String) {
@@ -315,6 +316,21 @@ data class Tilemap2DProps(
     )
 )
 
+data class ParticleEmitterProps(
+    val posX: Float = 0f,
+    val posY: Float = 0f,
+    val posZ: Float = 0f,
+    val rate: Float = 18f,
+    val lifetime: Float = 1.2f,
+    val speed: Float = 120f,
+    val spreadDeg: Float = 360f,
+    val size: Float = 8f,
+    val gravity: Float = 140f,
+    val startColorHex: Long = 0xFFFFB74DL,
+    val endColorHex: Long = 0xFFE53935L,
+    val emitting: Boolean = true
+)
+
 data class UiControlProps(
     val anchor: UiAnchorPreset = UiAnchorPreset.TopLeft,
     val offsetX: Float = 16.0f,
@@ -355,7 +371,8 @@ data class SceneNode(
     val triggerZone: TriggerZoneProps? = null,
     val node2d: Node2DProps? = null,
     val tilemap2D: Tilemap2DProps? = null,
-    val uiControl: UiControlProps? = null
+    val uiControl: UiControlProps? = null,
+    val particles: ParticleEmitterProps? = null
 )
 
 data class EditorUndoSnapshot(
@@ -459,6 +476,7 @@ class EditorStateHolder {
     val liveUiValues = mutableStateMapOf<Int, Float>()
     val liveUiProgress = mutableStateMapOf<Int, Float>()
     val live2DTransforms = mutableStateMapOf<Int, Triple<Float, Float, Float>>()
+    var particleBurstEvents by mutableStateOf<List<Pair<Int, Int>>>(emptyList())
     var saveBannerText by mutableStateOf("")
     var tilemapEraseMode by mutableStateOf(false)
 
@@ -692,6 +710,7 @@ class EditorStateHolder {
             node.camera != null -> Triple(node.camera.posX, node.camera.posY, node.camera.posZ)
             node.audioSource != null -> Triple(node.audioSource.posX, node.audioSource.posY, node.audioSource.posZ)
             node.triggerZone != null -> Triple(node.triggerZone.posX, node.triggerZone.posY, node.triggerZone.posZ)
+            node.particles != null -> Triple(node.particles.posX, node.particles.posY, node.particles.posZ)
             else -> Triple(0f, 0.5f, 0f)
         }
     }
@@ -954,6 +973,13 @@ class EditorStateHolder {
                     opacity = 0.62f
                 )
             )
+            NodeKind.ParticleEmitter -> SceneNode(
+                id = id,
+                parentId = parentId,
+                name = baseName,
+                kind = kind,
+                particles = ParticleEmitterProps()
+            )
         }
         nodes.add(newNode)
         selectedNodeId = id
@@ -983,7 +1009,8 @@ class EditorStateHolder {
             triggerZone = src.triggerZone?.copy(posX = src.triggerZone.posX + 0.5f),
             node2d = src.node2d?.copy(posX = src.node2d.posX + 24f, posY = src.node2d.posY + 24f),
             tilemap2D = src.tilemap2D?.copy(originX = src.tilemap2D.originX + 24f, originY = src.tilemap2D.originY + 24f),
-            uiControl = src.uiControl?.copy(offsetX = src.uiControl.offsetX + 24f, offsetY = src.uiControl.offsetY + 24f)
+            uiControl = src.uiControl?.copy(offsetX = src.uiControl.offsetX + 24f, offsetY = src.uiControl.offsetY + 24f),
+            particles = src.particles?.copy(posX = src.particles.posX + 0.5f)
         )
         nodes.add(clone)
         selectedNodeId = newId
@@ -1078,6 +1105,9 @@ class EditorStateHolder {
             )
             cur.triggerZone != null -> nodes[idx] = cur.copy(
                 triggerZone = cur.triggerZone.copy(posX = 0f, posY = 1f, posZ = 0f, sizeX = 2f, sizeY = 2f, sizeZ = 2f)
+            )
+            cur.particles != null -> nodes[idx] = cur.copy(
+                particles = cur.particles.copy(posX = 0f, posY = 0f, posZ = 0f)
             )
         }
         markDirty()
@@ -1265,6 +1295,28 @@ class EditorStateHolder {
         }
     }
 
+    fun updateSelectedParticles(transform: (ParticleEmitterProps) -> ParticleEmitterProps) {
+        val idx = nodes.indexOfFirst { it.id == selectedNodeId && it.kind == NodeKind.ParticleEmitter }
+        if (idx >= 0) {
+            val cur = nodes[idx]
+            nodes[idx] = cur.copy(particles = transform(cur.particles ?: ParticleEmitterProps()))
+            markDirty()
+        }
+    }
+
+    fun queueParticleBursts(bursts: List<Pair<Int, Int>>) {
+        if (bursts.isEmpty()) return
+        particleBurstEvents = particleBurstEvents + bursts
+    }
+
+    fun consumeParticleBursts(): List<Pair<Int, Int>> {
+        val current = particleBurstEvents
+        if (current.isNotEmpty()) {
+            particleBurstEvents = emptyList()
+        }
+        return current
+    }
+
     fun updateNodeScriptSource(nodeId: Int, source: String) {
         val idx = nodes.indexOfFirst { it.id == nodeId }
         if (idx >= 0) {
@@ -1279,6 +1331,7 @@ class EditorStateHolder {
         liveUiValues.clear()
         liveUiProgress.clear()
         live2DTransforms.clear()
+        particleBurstEvents = emptyList()
     }
 
     fun applyStarterTemplate(templateId: String) {

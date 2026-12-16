@@ -68,6 +68,7 @@ on repeat(dt) {
 | `set_time(hours)` | Set the world's sky time of day (`0.0`–`24.0`) |
 | `log(value)` | Print a numeric value to the Playtest console |
 | `play_sound(id)` | Trigger a sound effect cue |
+| `emit_particles(id, count)` | Emit a particle burst (`count` clamped to `1`–`256`; `0` = owner node in per-node scripts) |
 | `input_x()`, `input_y()` | Read `-1.0`..`1.0` axes from any user-placed `Joystick` in UI Mode |
 | `is_pressed(action_id)` | Returns `1.0` while a user-placed `Button` with `action_id` is held |
 | `set_ui_value(node_id, val)` | Live-updates a `UiLabel` numeric display during Playtest |

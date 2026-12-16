@@ -267,6 +267,7 @@ private fun NodeInspectorContent(state: EditorStateHolder) {
             NodeKind.TriggerZone -> TriggerZoneInspectorSection(node.triggerZone ?: TriggerZoneProps(), state)
             NodeKind.Sprite2D, NodeKind.Camera2D -> Node2DInspectorSection(node.kind, node.node2d ?: Node2DProps(), state)
             NodeKind.Tilemap2D -> Tilemap2DInspectorSection(node, node.tilemap2D ?: Tilemap2DProps(), state)
+            NodeKind.ParticleEmitter -> ParticleEmitterInspectorSection(node, node.particles ?: ParticleEmitterProps(), state)
             NodeKind.UiPanel, NodeKind.UiLabel, NodeKind.UiButton, NodeKind.UiProgressBar, NodeKind.UiJoystick -> UiControlInspectorSection(node.kind, node.uiControl ?: UiControlProps(), state)
             NodeKind.Cube, NodeKind.Sphere, NodeKind.Cylinder, NodeKind.Capsule, NodeKind.Plane, NodeKind.Empty -> {
                 MeshInspectorSection(
@@ -1463,6 +1464,139 @@ private fun Node2DInspectorSection(
             }
             CompactSliderRow("Restitution", props.restitution, 0f..1f) { v ->
                 state.updateSelectedNode2D { it.copy(restitution = v) }
+            }
+        }
+    }
+}
+
+private val ParticleColorSwatches = listOf(
+    0xFFFFB74DL,
+    0xFFE53935L,
+    0xFFFFEE58L,
+    0xFF4FC3F7L,
+    0xFF66BB6AL,
+    0xFFAB47BCL,
+    0xFFFFFFFFL
+)
+
+@Composable
+private fun ParticleEmitterInspectorSection(
+    node: SceneNode,
+    props: ParticleEmitterProps,
+    state: EditorStateHolder
+) {
+    CollapsibleSection(
+        title = "Particle Emitter",
+        initiallyExpanded = true,
+        trailingAction = {
+            Text(
+                text = "Reset",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.5.sp),
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.clickable { state.resetSelectedTransform() }
+            )
+        }
+    ) {
+        CompactToggleRow("Emitting", props.emitting) { v ->
+            state.updateSelectedParticles { it.copy(emitting = v) }
+        }
+        Vec3Row("Position", props.posX, props.posY, props.posZ) { x, y, z ->
+            state.updateSelectedParticles { it.copy(posX = x, posY = y, posZ = z) }
+        }
+        CompactSliderRow("Rate", props.rate, 0f..80f, suffix = "/s", decimals = 0) { v ->
+            state.updateSelectedParticles { it.copy(rate = v) }
+        }
+        CompactSliderRow("Lifetime", props.lifetime, 0.2f..4.0f, suffix = "s", decimals = 2) { v ->
+            state.updateSelectedParticles { it.copy(lifetime = v) }
+        }
+        CompactSliderRow("Speed", props.speed, 10f..400f, decimals = 0) { v ->
+            state.updateSelectedParticles { it.copy(speed = v) }
+        }
+        CompactSliderRow("Spread", props.spreadDeg, 5f..360f, suffix = "°", decimals = 0) { v ->
+            state.updateSelectedParticles { it.copy(spreadDeg = v) }
+        }
+        CompactSliderRow("Size", props.size, 2f..28f, suffix = "px", decimals = 0) { v ->
+            state.updateSelectedParticles { it.copy(size = v) }
+        }
+        CompactSliderRow("Gravity", props.gravity, -300f..400f, decimals = 0) { v ->
+            state.updateSelectedParticles { it.copy(gravity = v) }
+        }
+        ParticleColorSwatchPickerRow(
+            label = "Start Color",
+            selectedHex = props.startColorHex,
+            onSelect = { hex -> state.updateSelectedParticles { it.copy(startColorHex = hex) } }
+        )
+        ParticleColorSwatchPickerRow(
+            label = "End Color",
+            selectedHex = props.endColorHex,
+            onSelect = { hex -> state.updateSelectedParticles { it.copy(endColorHex = hex) } }
+        )
+        Surface(
+            shape = RoundedCornerShape(5.dp),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(5.dp))
+                .clickable { state.queueParticleBursts(listOf(node.id to 24)) }
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = BbeIcons.forNodeKind(NodeKind.ParticleEmitter),
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(modifier = Modifier.width(5.dp))
+                Text(
+                    text = "Test Burst (+24)",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ParticleColorSwatchPickerRow(
+    label: String,
+    selectedHex: Long,
+    onSelect: (Long) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.5.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.width(64.dp)
+        )
+        Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            ParticleColorSwatches.forEach { hex ->
+                val active = selectedHex == hex
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(Color(hex))
+                        .border(
+                            width = if (active) 2.dp else 1.dp,
+                            color = if (active) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.outlineVariant,
+                            shape = CircleShape
+                        )
+                        .clickable { onSelect(hex) }
+                )
             }
         }
     }

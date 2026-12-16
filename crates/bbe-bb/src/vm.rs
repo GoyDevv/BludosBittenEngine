@@ -73,6 +73,7 @@ pub enum HostCommand {
     SetUiProgress { id: u64, progress: f32 },
     SetVelocity { node_id: u32, vx: f32, vy: f32, vz: f32 },
     ApplyImpulse { node_id: u32, ix: f32, iy: f32, iz: f32 },
+    EmitParticles { node_id: u32, count: u32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -680,6 +681,20 @@ impl Vm {
                             });
                             *regs.add(base + a) = Value::NIL;
                         }
+                        x if x == HostFn::EmitParticles as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let arg1 = *regs.add(base + b + 1);
+                            let raw_count = if arg1.is_i32() {
+                                arg1.as_i32_unchecked()
+                            } else if arg1.is_f64() {
+                                arg1.as_f64_unchecked() as i32
+                            } else {
+                                1
+                            };
+                            let count = raw_count.clamp(1, 256) as u32;
+                            self.host_commands.push(HostCommand::EmitParticles { node_id, count });
+                            *regs.add(base + a) = Value::NIL;
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
                 },
@@ -1089,6 +1104,43 @@ on once {
                 ix: 0.0,
                 iy: -400.0,
                 iz: 1.5,
+            }
+        );
+    }
+
+    #[test]
+    fn bb_emit_particles_host_call_compiles_and_clamps() {
+        let src = r#"
+on once {
+    emit_particles(7, 24)
+    emit_particles(7, 0)
+    emit_particles(7, 999)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.call("on_once", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::EmitParticles {
+                node_id: 7,
+                count: 24,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::EmitParticles {
+                node_id: 7,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            cmds[2],
+            super::HostCommand::EmitParticles {
+                node_id: 7,
+                count: 256,
             }
         );
     }

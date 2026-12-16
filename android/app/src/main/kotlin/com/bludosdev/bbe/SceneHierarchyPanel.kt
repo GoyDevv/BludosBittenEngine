@@ -658,4 +658,5 @@ private fun nodeAccentColor(kind: NodeKind): Color = when (kind) {
     NodeKind.UiButton -> Color(0xFF4CAF50)
     NodeKind.UiProgressBar -> Color(0xFF26A69A)
     NodeKind.UiJoystick -> Color(0xFF29B6F6)
+    NodeKind.ParticleEmitter -> Color(0xFFFFB74D)
 }

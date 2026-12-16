@@ -199,6 +199,7 @@ struct SharedEditorScene {
     input_pressed_mask: u64,
     node_scripts: HashMap<u64, String>,
     pending_ui_updates: Vec<UiUpdateEvent>,
+    pending_particle_bursts: Vec<(u32, u32)>,
     nodes_2d: HashMap<u64, Node2DState>,
     saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
     tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
@@ -225,6 +226,7 @@ impl Default for SharedEditorScene {
             input_pressed_mask: 0,
             node_scripts: HashMap::new(),
             pending_ui_updates: Vec::new(),
+            pending_particle_bursts: Vec::new(),
             nodes_2d: HashMap::new(),
             saved_nodes_2d: None,
             tilemaps_2d: HashMap::new(),
@@ -554,6 +556,10 @@ impl SharedEditorScene {
         std::mem::take(&mut self.pending_console_logs)
     }
 
+    fn drain_particle_bursts(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.pending_particle_bursts)
+    }
+
     fn upsert_node_2d(&mut self, node_id: u64, pos_x: f32, pos_y: f32, rot_deg: f32, enabled: bool) {
         if let Some(existing) = self.nodes_2d.get_mut(&node_id) {
             existing.pos_x = pos_x;
@@ -775,6 +781,7 @@ impl SharedEditorScene {
                     self.pending_audio_cues.clear();
                     self.pending_console_logs.clear();
                     self.pending_ui_updates.clear();
+                    self.pending_particle_bursts.clear();
                     for (&nid, src) in &self.audio_sources {
                         if src.enabled && src.play_on_start {
                             self.pending_audio_cues.push(AudioCueEvent {
@@ -813,6 +820,7 @@ impl SharedEditorScene {
             self.active_2d_overlaps.clear();
             self.pending_audio_cues.clear();
             self.pending_ui_updates.clear();
+            self.pending_particle_bursts.clear();
             self.input_x = 0.0;
             self.input_y = 0.0;
             self.input_pressed_mask = 0;
@@ -951,6 +959,9 @@ impl SharedEditorScene {
                             n2.vy += iy;
                         }
                     }
+                }
+                HostCommand::EmitParticles { node_id, count } => {
+                    self.pending_particle_bursts.push((node_id, count));
                 }
             }
         }
@@ -2507,6 +2518,47 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_removeTilemap2D<'l
     }
 }
 
+fn drain_playtest_particle_bursts_impl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+) -> JIntArray<'local> {
+    let packed: Vec<i32> = if let Ok(mut scene) = scene_state().lock() {
+        let bursts = scene.drain_particle_bursts();
+        let mut out = Vec::with_capacity(bursts.len() * 2);
+        for (node_id, count) in bursts {
+            out.push(node_id as i32);
+            out.push(count as i32);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_int_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestParticleBursts<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_particle_bursts_impl(unowned_env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestParticleBursts<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_particle_bursts_impl(unowned_env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SharedEditorScene, active_backend_label, execute_bb_script};
@@ -2895,5 +2947,40 @@ on trigger(other) {
         assert!(restored.vx.abs() < 1e-4);
         assert!(restored.vy.abs() < 1e-4);
         assert!(!restored.grounded);
+    }
+
+    #[test]
+    fn playtest_per_node_emit_particles_retargets_queues_and_drains() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(
+            42,
+            0,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            0.0,
+            0.5,
+            1.0,
+            10.0,
+            true,
+        );
+        scene.node_scripts.insert(
+            42,
+            r#"
+on once {
+    emit_particles(0, 32)
+}
+"#
+            .to_owned(),
+        );
+        assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
+        let _ = scene.step_playtest_frame_for_test(1.0 / 60.0).unwrap();
+        let drained = scene.drain_particle_bursts();
+        assert_eq!(drained, vec![(42, 32)]);
+        assert!(scene.drain_particle_bursts().is_empty());
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!(scene.drain_particle_bursts().is_empty());
     }
 }
