@@ -482,7 +482,6 @@ pub fn render_color_wheel_modal_with_preview(
                     changed_this_frame |= draw_alpha_bar(ui, &mut picker.state, bar_w);
                     ui.label(
                         RichText::new(format!("{:.0}%", picker.state.alpha * 100.0))
-                            .monospace()
                             .size(9.5)
                             .color(Palette::TEXT_SECONDARY),
                     );
@@ -569,7 +568,7 @@ pub fn render_color_wheel_modal_with_preview(
                             let hex_resp = ui.add(
                                 TextEdit::singleline(&mut picker.state.hex_input)
                                     .desired_width(92.0)
-                                    .font(egui::TextStyle::Monospace)
+                                    .font(egui::TextStyle::Body)
                                     .hint_text("#RRGGBB"),
                             );
                             if hex_resp.changed() {

@@ -400,6 +400,18 @@ mod tests {
         let mut studio = BbeStudioUi::new(root.clone());
         studio.playtest_window_mode = PlaytestWindowMode::Windowed;
 
+        let mut blocked_actions = Vec::new();
+        studio.start_playtest(&mut blocked_actions);
+        assert!(!studio.playtest_running);
+        assert!(studio.missing_camera_modal);
+        assert!(blocked_actions.is_empty());
+
+        let cam_id = studio.scene.add_node(NodeKind::Camera, None);
+        if let Some(cam) = studio.scene.node_by_id_mut(cam_id) {
+            cam.camera.is_active = true;
+        }
+        studio.missing_camera_modal = false;
+
         let mut actions = Vec::new();
         studio.start_playtest(&mut actions);
         assert!(studio.playtest_running);
@@ -546,7 +558,7 @@ mod tests {
         assert!(doc.post_process.bloom_enabled);
         assert!(doc.post_process.ao_enabled);
         assert!(doc.post_process.vignette_enabled);
-        assert!(doc.post_process.sharpen_enabled);
+        assert!(!doc.post_process.sharpen_enabled);
 
         let compiled = bbe_bb::compile_source(&doc.main_script);
         assert!(
@@ -1482,6 +1494,37 @@ mod tests {
             texts
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave_1c_camera_3d_and_diagnostics() {
+        assert_eq!(NodeKind::Camera.display_name(), "Camera3D");
+        let mut doc = SceneDocument::default_3d();
+        assert!(doc.active_camera_3d().is_none());
+
+        let c1 = doc.add_node(NodeKind::Camera, None);
+        let c2 = doc.add_node(NodeKind::Camera, None);
+        if let Some(n) = doc.node_by_id_mut(c1) {
+            n.camera.is_active = false;
+        }
+        if let Some(n) = doc.node_by_id_mut(c2) {
+            n.camera.is_active = true;
+        }
+        assert_eq!(doc.active_camera_3d().map(|n| n.id), Some(c2));
+
+        if let Some(n) = doc.node_by_id_mut(c2) {
+            n.visible = false;
+        }
+        assert_eq!(doc.active_camera_3d().map(|n| n.id), Some(c1));
+
+        let root = temp_storage_dir("wave_1c_diags");
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio.scene.main_script = "on once { let = }".to_string();
+        studio.refresh_syntax_check();
+        assert!(!studio.syntax_diagnostics.is_empty());
+        assert_eq!(studio.syntax_diagnostics[0].line, 1);
+        assert!(studio.syntax_diagnostics[0].col >= 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

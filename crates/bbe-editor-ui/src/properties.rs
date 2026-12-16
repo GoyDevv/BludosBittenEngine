@@ -1063,6 +1063,13 @@ pub fn render_properties_card_with_all_assets(
                                                     if estr_track.changed {
                                                         node.material.emissive =
                                                             node.material.emission_strength;
+                                                        if node.material.emission_strength > 0.0
+                                                            && node.material.emission_color
+                                                                == [0.0, 0.0, 0.0]
+                                                        {
+                                                            node.material.emission_color =
+                                                                [1.0, 1.0, 1.0];
+                                                        }
                                                     }
                                                     t.merge(estr_track);
                                                 }
@@ -1846,7 +1853,7 @@ pub fn render_properties_card_with_all_assets(
                                         track.merge(section_bar(
                                             ui,
                                             "prop_sec_cam",
-                                            "Camera",
+                                            "Camera3D",
                                             true,
                                             |ui| {
                                                 let mut t = EditTrack::default();

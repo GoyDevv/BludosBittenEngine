@@ -53,7 +53,7 @@ impl NodeKind {
             Self::DirectionalLight => "DirectionalLight",
             Self::PointLight => "PointLight",
             Self::SpotLight => "SpotLight",
-            Self::Camera => "Camera",
+            Self::Camera => "Camera3D",
             Self::AudioSource => "AudioSource",
             Self::TriggerZone => "TriggerZone",
             Self::Node3D => "Node3D",
@@ -1054,7 +1054,7 @@ impl Default for PostProcessSettings {
             motion_blur_enabled: false,
             motion_blur_intensity: 0.25,
             motion_blur_shutter: 0.5,
-            sharpen_enabled: true,
+            sharpen_enabled: false,
             sharpen_strength: 0.15,
             custom_passes: Vec::new(),
         }
@@ -2137,6 +2137,21 @@ impl SceneDocument {
             current = node.parent_id;
         }
         true
+    }
+
+    pub fn active_camera_3d(&self) -> Option<&SceneNode> {
+        self.nodes
+            .iter()
+            .find(|n| {
+                self.is_effectively_visible(n.id)
+                    && n.kind == NodeKind::Camera
+                    && n.camera.is_active
+            })
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|n| self.is_effectively_visible(n.id) && n.kind == NodeKind::Camera)
+            })
     }
 }
 

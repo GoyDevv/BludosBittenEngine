@@ -129,17 +129,24 @@ impl LiveBackend {
         }
     }
 
-    fn render_frame_with_egui(
+    fn render_frame_with_egui_layered(
         &mut self,
         params: &LiveSceneParams,
         pixels_per_point: f32,
         textures_delta: &egui::TexturesDelta,
         primitives: &[egui::ClippedPrimitive],
+        foreground_egui_start: Option<usize>,
     ) {
         use bbe_renderer::RenderBackend;
         match self {
             Self::Vulkan(v) => {
-                let _ = v.render_frame_with_egui(params, pixels_per_point, textures_delta, primitives);
+                let _ = v.render_frame_with_egui_layered(
+                    params,
+                    pixels_per_point,
+                    textures_delta,
+                    primitives,
+                    foreground_egui_start,
+                );
             }
             Self::Gles(g) => {
                 let _ = g.render_frame();
@@ -385,11 +392,23 @@ impl SharedEditorScene {
         let by_id: HashMap<u64, &LiveSceneObject> =
             self.params.objects.iter().map(|o| (o.id, o)).collect();
         if let Some(obj) = by_id.get(&node_id) {
-            let (wp, _, _) = if self.parent_map.is_empty() {
+            let (wp, wr, ws) = if self.objects_in_world_space || self.parent_map.is_empty() {
                 (obj.position, obj.rotation_deg, obj.scale)
             } else {
                 self.compose_with_parents(obj.id, obj.position, obj.rotation_deg, obj.scale, &by_id)
             };
+            if let Some(mp) = obj.mesh_path.as_deref() {
+                if let Some(&(bmin, bmax)) = self.custom_mesh_bounds.get(mp) {
+                    let cx = (bmin[0] + bmax[0]) * 0.5;
+                    let cy = (bmin[1] + bmax[1]) * 0.5;
+                    let cz = (bmin[2] + bmax[2]) * 0.5;
+                    if (cx * cx + cy * cy + cz * cz).sqrt() > 1e-3 {
+                        let q = bbe_engine::gizmo::euler_yxz_deg_to_quat(wr);
+                        let offset = q * Vec3::new(ws[0] * cx, ws[1] * cy, ws[2] * cz);
+                        return Some([wp[0] + offset.x, wp[1] + offset.y, wp[2] + offset.z]);
+                    }
+                }
+            }
             return Some(wp);
         }
         if let Some(light) = self.params.lights.iter().find(|l| l.id == node_id) {

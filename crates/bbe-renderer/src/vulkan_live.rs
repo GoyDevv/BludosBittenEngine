@@ -30,6 +30,7 @@ use std::f32::consts::{PI, TAU};
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::sync::Arc;
+use std::time::Instant;
 
 #[cfg(target_os = "android")]
 const SHADOW_SIZE: u32 = 1024;
@@ -50,7 +51,7 @@ const PARTICLE_MAX_COUNT: usize = 4096;
 const PARTICLE_MAX_VERTICES: usize = PARTICLE_MAX_COUNT * 4;
 const PARTICLE_MAX_INDICES: usize = PARTICLE_MAX_COUNT * 6;
 const DEBUG_LINE_MAX_VERTICES: usize = 32768;
-const OUTLINE_VISIBLE_COLOR: [f32; 4] = [0.231, 0.510, 0.965, 1.0];
+const OUTLINE_VISIBLE_COLOR: [f32; 4] = [0.35, 0.90, 2.20, 1.0];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneObjectMaterial {
@@ -317,6 +318,9 @@ pub struct LiveSceneParams {
     pub collider_wireframes: Vec<DebugWireframeCollider>,
     pub show_collider_wireframes: bool,
     pub custom_postfx: Vec<CustomPostFxPassSpec>,
+    pub ui_pixels_per_point: f32,
+    pub playtest_foreground: bool,
+    pub scene_revision: u64,
 }
 
 impl PartialEq for LiveSceneParams {
@@ -397,6 +401,9 @@ impl PartialEq for LiveSceneParams {
             && self.collider_wireframes == other.collider_wireframes
             && self.show_collider_wireframes == other.show_collider_wireframes
             && self.custom_postfx == other.custom_postfx
+            && self.ui_pixels_per_point == other.ui_pixels_per_point
+            && self.playtest_foreground == other.playtest_foreground
+            && self.scene_revision == other.scene_revision
     }
 }
 
@@ -475,6 +482,9 @@ impl Default for LiveSceneParams {
             collider_wireframes: Vec::new(),
             show_collider_wireframes: false,
             custom_postfx: Vec::new(),
+            ui_pixels_per_point: 1.0,
+            playtest_foreground: false,
+            scene_revision: 0,
         }
     }
 }
@@ -549,7 +559,7 @@ impl LiveSceneParams {
         }
         let target = self.camera_target();
         let pitch = self.camera_pitch.clamp(-1.553, 1.553);
-        let dist = self.camera_dist.clamp(0.8, 120.0);
+        let dist = self.camera_dist.clamp(0.15, 2500.0);
         let cp = pitch.cos();
         let sp = pitch.sin();
         let offset = Vec3::new(
@@ -598,13 +608,34 @@ impl LiveSceneParams {
         }
         self.camera_yaw = (self.camera_yaw + delta_yaw).rem_euclid(TAU);
         self.camera_pitch = (self.camera_pitch - delta_pitch).clamp(-1.553, 1.553);
-        self.camera_dist = (self.camera_dist + delta_zoom).clamp(0.8, 120.0);
+        self.camera_dist = (self.camera_dist + delta_zoom).clamp(0.15, 2500.0);
+    }
+
+    pub fn zoom_infinite(&mut self, zoom_factor: f32) {
+        const DOLLY_FLOOR: f32 = 0.35;
+        const MAX_DIST: f32 = 2500.0;
+        self.focus_distance_goal = None;
+        let factor = zoom_factor.clamp(0.1, 10.0);
+        let proposed = self.camera_dist / factor;
+        if proposed >= DOLLY_FLOOR {
+            self.camera_dist = proposed.min(MAX_DIST);
+        } else {
+            let pos = self.camera_position();
+            let target = Vec3::from_array(self.camera_target);
+            let forward = (target - pos).normalize_or_zero();
+            let advance = (DOLLY_FLOOR - proposed).max(self.camera_dist * (1.0 - 1.0 / factor));
+            if forward.length_squared() > 1e-6 && advance > 0.0 {
+                self.focus_target_goal = None;
+                self.camera_target = (target + forward * advance).to_array();
+            }
+            self.camera_dist = DOLLY_FLOOR;
+        }
     }
 
     pub fn teleport_focus_to(&mut self, target: [f32; 3], distance: Option<f32>) {
         self.focus_target_goal = Some(target);
         if let Some(d) = distance {
-            self.focus_distance_goal = Some(d.clamp(0.8, 120.0));
+            self.focus_distance_goal = Some(d.clamp(0.15, 2500.0));
         }
     }
 
@@ -642,7 +673,7 @@ impl LiveSceneParams {
         }
 
         if let Some(goal_dist) = self.focus_distance_goal {
-            let clamped = goal_dist.clamp(0.8, 120.0);
+            let clamped = goal_dist.clamp(0.15, 2500.0);
             let next_dist = self.camera_dist + (clamped - self.camera_dist) * alpha;
             if (clamped - next_dist).abs() < 1e-3 {
                 self.camera_dist = clamped;
@@ -712,11 +743,12 @@ impl LiveSceneParams {
         let target = self.camera_target();
         let view = Mat4::look_at_rh(camera_pos, target, Vec3::Y);
         let proj = if self.is_ortho {
-            let half_h = (self.camera_dist * 0.42).clamp(0.5, 80.0);
+            let half_h = (self.camera_dist * 0.42).clamp(0.05, 1500.0);
             let half_w = half_h * asp;
             Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, -200.0, 400.0)
         } else {
-            let near = self.camera_near.clamp(0.01, 10.0);
+            let max_near = self.camera_near.clamp(0.01, 10.0);
+            let near = (self.camera_dist * 0.04).clamp(0.01, max_near);
             let far = self.camera_far.max(near + 1.0).clamp(10.0, 4000.0);
             let fov = self.camera_fov_deg.clamp(20.0, 120.0).to_radians();
             Mat4::perspective_rh(fov, asp, near, far)
@@ -908,6 +940,8 @@ struct GpuCachedCustomMesh {
     outline_ib: BufferAlloc,
     outline_index_count: u32,
     mesh_ptr: usize,
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
 }
 
 struct DeferredCustomMeshDestroy {
@@ -1098,6 +1132,16 @@ pub struct VulkanLiveRenderer {
     cached_gizmo_verts: Vec<GizmoVertex>,
     cached_gizmo_indices: Vec<u32>,
     gizmo_slot_keys: [Option<GizmoCacheKey>; FRAMES_IN_FLIGHT],
+    gizmo_ring_alphas: [f32; 3],
+    last_gizmo_time: Option<Instant>,
+    last_scene_revision: u64,
+    scratch_material_dedup: HashMap<MaterialDedupKey, usize>,
+    scratch_custom_draw_indices: Vec<(usize, usize)>,
+    scratch_visible_custom_draws: Vec<(u32, bool, usize, usize, usize)>,
+    scratch_batch_slots: Vec<usize>,
+    scratch_opaque_order: Vec<usize>,
+    scratch_blend_indices: Vec<(bool, usize, usize, f32)>,
+    scratch_selected_custom_outlines: Vec<(String, [[f32; 4]; 4])>,
     pub quirks: DeviceQuirks,
 }
 
@@ -1469,6 +1513,9 @@ impl VulkanLiveRenderer {
         ];
         let init_gizmo = GizmoUniform {
             view_proj: init_scene.view_proj,
+            ring_alphas: [1.0, 1.0, 1.0, 1.0],
+            view_dir_and_mode: [0.0, 0.0, 1.0, 0.0],
+            origin_and_pad: [0.0, 0.0, 0.0, 0.0],
         };
         let gizmo_ubos = [
             create_buffer_with_data(
@@ -1944,7 +1991,7 @@ impl VulkanLiveRenderer {
             .binding(0)
             .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
             .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX)];
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
         let gizmo_ds_layout = unsafe {
             device
                 .create_descriptor_set_layout(
@@ -2780,6 +2827,7 @@ impl VulkanLiveRenderer {
             prev_yaw: initial_params.camera_yaw,
             prev_pitch: initial_params.camera_pitch,
             smooth_vel: [0.0, 0.0],
+            last_scene_revision: initial_params.scene_revision,
             baked_sky_params: initial_params.clone(),
             baked_objects: init_prim_objects,
             baked_outline_objects: init_outline_objects,
@@ -2797,6 +2845,15 @@ impl VulkanLiveRenderer {
             cached_gizmo_verts: Vec::new(),
             cached_gizmo_indices: Vec::new(),
             gizmo_slot_keys: [None; FRAMES_IN_FLIGHT],
+            gizmo_ring_alphas: [1.0, 1.0, 1.0],
+            last_gizmo_time: None,
+            scratch_material_dedup: HashMap::new(),
+            scratch_custom_draw_indices: Vec::new(),
+            scratch_visible_custom_draws: Vec::new(),
+            scratch_batch_slots: Vec::new(),
+            scratch_opaque_order: Vec::new(),
+            scratch_blend_indices: Vec::new(),
+            scratch_selected_custom_outlines: Vec::new(),
             quirks,
         })
     }
@@ -2805,17 +2862,22 @@ impl VulkanLiveRenderer {
         if params.sky_cache_key_changed(&self.baked_sky_params) {
             self.sky_sh_dirty = true;
         }
-        let prim_objects = primitive_objects_only(&params.objects, &params.custom_meshes);
-        if prim_objects != self.baked_objects {
-            self.mesh_dirty = true;
-        }
-        let prim_outlines = selected_primitive_outline_objects(&params);
-        if prim_outlines != self.baked_outline_objects {
-            self.outline_dirty = true;
-        }
-        let custom_hash = custom_shadow_hash(&params.objects, &params.custom_meshes);
-        if custom_hash != self.baked_custom_shadow_hash {
-            self.shadow_dirty = true;
+        let skip_scene_scan =
+            params.scene_revision != 0 && params.scene_revision == self.last_scene_revision;
+        if !skip_scene_scan {
+            let prim_objects = primitive_objects_only(&params.objects, &params.custom_meshes);
+            if prim_objects != self.baked_objects {
+                self.mesh_dirty = true;
+            }
+            let prim_outlines = selected_primitive_outline_objects(&params);
+            if prim_outlines != self.baked_outline_objects {
+                self.outline_dirty = true;
+            }
+            let custom_hash = custom_shadow_hash(&params.objects, &params.custom_meshes);
+            if custom_hash != self.baked_custom_shadow_hash {
+                self.shadow_dirty = true;
+            }
+            self.last_scene_revision = params.scene_revision;
         }
         self.params = params;
     }
@@ -2835,9 +2897,31 @@ impl VulkanLiveRenderer {
         textures_delta: &egui::TexturesDelta,
         primitives: &[egui::ClippedPrimitive],
     ) -> Result<(), String> {
+        self.render_frame_with_egui_layered(
+            params,
+            pixels_per_point,
+            textures_delta,
+            primitives,
+            None,
+        )
+    }
+
+    pub fn render_frame_with_egui_layered(
+        &mut self,
+        params: &LiveSceneParams,
+        pixels_per_point: f32,
+        textures_delta: &egui::TexturesDelta,
+        primitives: &[egui::ClippedPrimitive],
+        foreground_egui_start: Option<usize>,
+    ) -> Result<(), String> {
         self.set_params(params.clone());
-        self.render_frame_internal(pixels_per_point, textures_delta, primitives)
-            .map_err(|e| format!("{:?}", e))
+        self.render_frame_internal(
+            pixels_per_point,
+            textures_delta,
+            primitives,
+            foreground_egui_start,
+        )
+        .map_err(|e| format!("{:?}", e))
     }
 
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
@@ -3018,7 +3102,7 @@ impl RenderBackend for VulkanLiveRenderer {
 
     fn render_frame(&mut self) -> Result<(), RenderError> {
         let empty_delta = egui::TexturesDelta::default();
-        self.render_frame_internal(1.0, &empty_delta, &[])
+        self.render_frame_internal(1.0, &empty_delta, &[], None)
     }
 }
 
@@ -3028,6 +3112,7 @@ impl VulkanLiveRenderer {
         pixels_per_point: f32,
         textures_delta: &egui::TexturesDelta,
         primitives: &[egui::ClippedPrimitive],
+        foreground_egui_start: Option<usize>,
     ) -> Result<(), RenderError> {
         let fi = self.frame_index;
         let fence = self.in_flight[fi];
@@ -3043,17 +3128,13 @@ impl VulkanLiveRenderer {
         self.egui_pass.flush_pending_frees(&self.device, fi);
 
         if !textures_delta.set.is_empty() {
-            unsafe {
-                self.device
-                    .wait_for_fences(&self.in_flight, true, u64::MAX)
-                    .map_err(RenderError::Vulkan)?;
-            }
             self.egui_pass
-                .apply_texture_sets(
+                .apply_texture_sets_deferred(
                     &self.device,
                     self.physical_device,
                     self.command_pool,
                     self.graphics_queue,
+                    fi,
                     &textures_delta.set,
                 )
                 .map_err(RenderError::ShaderCompile)?;
@@ -3263,7 +3344,7 @@ impl VulkanLiveRenderer {
         let run_ao = self.params.ao_intensity > 0.001;
         let run_dof = self.params.dof_focus_dist > 0.0 && self.params.dof_aperture > 0.001;
         let need_depth_read = run_ao || run_dof;
-        let run_bloom = self.params.bloom_intensity > 0.001;
+        let run_bloom = self.params.bloom_intensity > 0.005;
         let use_full_postfx = run_dof
             || self.params.motion_blur_intensity > 0.001
             || self.params.chromatic_intensity > 0.001
@@ -3285,8 +3366,10 @@ impl VulkanLiveRenderer {
         }
 
         let mut next_slot = 1usize;
-        let mut dedup_map: HashMap<MaterialDedupKey, usize> = HashMap::new();
-        let mut custom_draw_indices: Vec<(usize, usize)> = Vec::new();
+        let mut dedup_map = std::mem::take(&mut self.scratch_material_dedup);
+        dedup_map.clear();
+        let mut custom_draw_indices = std::mem::take(&mut self.scratch_custom_draw_indices);
+        custom_draw_indices.clear();
         let obj_count = self.params.objects.len();
         for obj_idx in 0..obj_count {
             let obj_id_if_custom = self.params.objects[obj_idx]
@@ -3305,7 +3388,8 @@ impl VulkanLiveRenderer {
             }
         }
 
-        let mut batch_slots: Vec<usize> = Vec::with_capacity(self.draw_batches.len());
+        let mut batch_slots = std::mem::take(&mut self.scratch_batch_slots);
+        batch_slots.clear();
         let needs_per_batch_draw = should_use_object_batches(&self.params)
             || self
                 .draw_batches
@@ -3323,8 +3407,9 @@ impl VulkanLiveRenderer {
                 batch_slots.push(slot);
             }
         }
+        self.scratch_material_dedup = dedup_map;
 
-        let mut selected_custom_outlines: Vec<(String, [[f32; 4]; 4])> = Vec::new();
+        self.scratch_selected_custom_outlines.clear();
         if self.params.highlight_selected && !self.params.selected_ids.is_empty() {
             for obj in &self.params.objects {
                 if self.params.selected_ids.contains(&obj.id) {
@@ -3332,7 +3417,7 @@ impl VulkanLiveRenderer {
                         if let Some(cached) = self.gpu_custom_meshes.get(mp) {
                             if cached.outline_index_count > 0 {
                                 let (model, _, _) = object_transform_matrices(obj);
-                                selected_custom_outlines
+                                self.scratch_selected_custom_outlines
                                     .push((mp.clone(), model.to_cols_array_2d()));
                             }
                         }
@@ -3341,9 +3426,13 @@ impl VulkanLiveRenderer {
             }
         }
 
-        if (self.outline_index_count > 0 || !selected_custom_outlines.is_empty())
+        if (self.outline_index_count > 0 || !self.scratch_selected_custom_outlines.is_empty())
             && viewport_3d.is_some()
         {
+            let thickness_px = (2.4
+                * self.params.ui_pixels_per_point.clamp(1.0, 4.0)
+                * self.params.render_scale)
+                .clamp(3.8, 9.5);
             let outline_vis = OutlineUniform {
                 view_proj: scene_u.view_proj,
                 camera_pos: scene_u.camera_pos,
@@ -3351,7 +3440,7 @@ impl VulkanLiveRenderer {
                 screen_params: [
                     self.hdr_extent.width.max(1) as f32,
                     self.hdr_extent.height.max(1) as f32,
-                    2.5,
+                    thickness_px,
                     0.0,
                 ],
             };
@@ -3507,8 +3596,59 @@ impl VulkanLiveRenderer {
         }
 
         if gizmo_index_count > 0 || debug_line_vertex_count > 0 {
+            let now = Instant::now();
+            let dt = self
+                .last_gizmo_time
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.001, 0.1))
+                .unwrap_or(1.0 / 60.0);
+            self.last_gizmo_time = Some(now);
+            let (ring_alphas, view_dir_and_mode, origin_and_pad) =
+                if self.params.gizmo_mode == 2 {
+                    if let Some(origin) = self.params.selected_origin() {
+                        let cam_pos = self.params.camera_position();
+                        let view_dir = (cam_pos - Vec3::from_array(origin)).normalize_or_zero();
+                        let rot = euler_deg_to_quat_yxz(self.params.gizmo_rotation_deg);
+                        let axes = [rot * Vec3::X, rot * Vec3::Y, rot * Vec3::Z];
+                        let active_idx = match self.params.active_gizmo_axis {
+                            1 => Some(0),
+                            2 => Some(1),
+                            3 => Some(2),
+                            _ => None,
+                        };
+                        let lerp_alpha = 1.0 - (-16.0 * dt).exp();
+                        for i in 0..3 {
+                            let ndotv = view_dir.dot(axes[i]).abs();
+                            let target = if active_idx == Some(i) {
+                                1.0
+                            } else {
+                                smoothstep_f32(0.08, 0.25, ndotv)
+                            };
+                            self.gizmo_ring_alphas[i] +=
+                                (target - self.gizmo_ring_alphas[i]) * lerp_alpha;
+                        }
+                        (
+                            [
+                                self.gizmo_ring_alphas[0],
+                                self.gizmo_ring_alphas[1],
+                                self.gizmo_ring_alphas[2],
+                                1.0,
+                            ],
+                            [view_dir.x, view_dir.y, view_dir.z, 1.0],
+                            [origin[0], origin[1], origin[2], 0.0],
+                        )
+                    } else {
+                        self.gizmo_ring_alphas = [1.0, 1.0, 1.0];
+                        ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4])
+                    }
+                } else {
+                    self.gizmo_ring_alphas = [1.0, 1.0, 1.0];
+                    ([1.0, 1.0, 1.0, 1.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4])
+                };
             let gizmo_u = GizmoUniform {
                 view_proj: scene_u.view_proj,
+                ring_alphas,
+                view_dir_and_mode,
+                origin_and_pad,
             };
             write_buffer_data(
                 &self.device,
@@ -3721,7 +3861,9 @@ impl VulkanLiveRenderer {
                 let use_hw_wireframe =
                     self.params.shading_mode == 1 && self.pbr_wireframe_pipeline.is_some();
                 let cam_pos = self.params.camera_position();
-                let mut blend_indices: Vec<(bool, usize, usize, f32)> = Vec::new();
+                let view_proj_mat = Mat4::from_cols_array_2d(&scene_u.view_proj);
+                let frustum_planes = extract_frustum_planes(&view_proj_mat);
+                self.scratch_blend_indices.clear();
                 if self.index_count > 0 || !custom_draw_indices.is_empty() {
                     self.device.cmd_bind_descriptor_sets(
                         cmd,
@@ -3774,8 +3916,7 @@ impl VulkanLiveRenderer {
                         self.device
                             .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
                     } else {
-                        let mut opaque_order: Vec<usize> =
-                            Vec::with_capacity(self.draw_batches.len());
+                        self.scratch_opaque_order.clear();
                         for (idx, batch) in self.draw_batches.iter().enumerate() {
                             if batch.index_count == 0 {
                                 continue;
@@ -3783,17 +3924,17 @@ impl VulkanLiveRenderer {
                             if batch.alpha_mode == 2 && !use_hw_wireframe {
                                 let d2 = (Vec3::from_array(batch.center) - cam_pos)
                                     .length_squared();
-                                blend_indices.push((false, idx, batch_slots[idx], d2));
+                                self.scratch_blend_indices.push((false, idx, batch_slots[idx], d2));
                             } else {
-                                opaque_order.push(idx);
+                                self.scratch_opaque_order.push(idx);
                             }
                         }
-                        opaque_order.sort_by_key(|&idx| {
+                        self.scratch_opaque_order.sort_by_key(|&idx| {
                             (self.draw_batches[idx].double_sided, batch_slots[idx])
                         });
                         let mut bound_pipe: Option<vk::Pipeline> = None;
                         let mut bound_slot: Option<usize> = None;
-                        for idx in opaque_order {
+                        for &idx in &self.scratch_opaque_order {
                             let batch = self.draw_batches[idx];
                             let slot = batch_slots[idx];
                             let pipe = if let Some(wp) =
@@ -3837,27 +3978,60 @@ impl VulkanLiveRenderer {
                 }
 
                 if !custom_draw_indices.is_empty() {
-                    let mut bound_pipe: Option<vk::Pipeline> = None;
-                    let mut bound_slot: Option<usize> = None;
+                    self.scratch_visible_custom_draws.clear();
                     for &(obj_idx, slot) in &custom_draw_indices {
                         let obj = &self.params.objects[obj_idx];
-                        if obj.alpha_mode == 2 && !use_hw_wireframe {
-                            let d2 =
-                                (Vec3::from_array(obj.position) - cam_pos).length_squared();
-                            blend_indices.push((true, obj_idx, slot, d2));
+                        let Some(ref mp) = obj.mesh_path else {
+                            continue;
+                        };
+                        let Some(cached) = self.gpu_custom_meshes.get(mp) else {
+                            continue;
+                        };
+                        if cached.index_count == 0 {
                             continue;
                         }
+                        let (model, _, flip_winding) = object_transform_matrices(obj);
+                        let (center, radius) = transform_bounds_sphere(
+                            &model,
+                            cached.bounds_min,
+                            cached.bounds_max,
+                        );
+                        if !sphere_in_frustum(&frustum_planes, center, radius) {
+                            continue;
+                        }
+                        if obj.alpha_mode == 2 && !use_hw_wireframe {
+                            let d2 = (center - cam_pos).length_squared();
+                            self.scratch_blend_indices.push((true, obj_idx, slot, d2));
+                            continue;
+                        }
+                        let eff_double_sided = obj.double_sided || flip_winding;
+                        self.scratch_visible_custom_draws.push((
+                            obj.alpha_mode,
+                            eff_double_sided,
+                            slot,
+                            cached.mesh_ptr,
+                            obj_idx,
+                        ));
+                    }
+                    self.scratch_visible_custom_draws.sort_unstable_by_key(
+                        |&(alpha_mode, double_sided, slot, mesh_ptr, _)| {
+                            (alpha_mode, double_sided, slot, mesh_ptr)
+                        },
+                    );
+                    let mut bound_pipe: Option<vk::Pipeline> = None;
+                    let mut bound_slot: Option<usize> = None;
+                    let mut bound_mesh_ptr: Option<usize> = None;
+                    for &(_, eff_double_sided, slot, mesh_ptr, obj_idx) in
+                        &self.scratch_visible_custom_draws
+                    {
+                        let obj = &self.params.objects[obj_idx];
                         if let Some(ref mp) = obj.mesh_path {
                             if let Some(cached) = self.gpu_custom_meshes.get(mp) {
-                                if cached.index_count == 0 {
-                                    continue;
-                                }
-                                let (_, _, flip_winding) = object_transform_matrices(obj);
                                 let pipe = if let Some(wp) =
                                     self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe)
                                 {
                                     wp
-                                } else if obj.double_sided || flip_winding {
+                                } else if eff_double_sided {
                                     self.pbr_double_sided_pipeline
                                 } else {
                                     self.pbr_pipeline
@@ -3881,6 +4055,21 @@ impl VulkanLiveRenderer {
                                     );
                                     bound_slot = Some(slot);
                                 }
+                                if bound_mesh_ptr != Some(mesh_ptr) {
+                                    self.device.cmd_bind_vertex_buffers(
+                                        cmd,
+                                        0,
+                                        &[cached.pos_buf.buffer, cached.attr_buf.buffer],
+                                        &[0, 0],
+                                    );
+                                    self.device.cmd_bind_index_buffer(
+                                        cmd,
+                                        cached.idx_buf.buffer,
+                                        0,
+                                        vk::IndexType::UINT32,
+                                    );
+                                    bound_mesh_ptr = Some(mesh_ptr);
+                                }
                                 let obj_pc = ObjectPushConstants::for_custom_object(obj);
                                 self.device.cmd_push_constants(
                                     cmd,
@@ -3888,18 +4077,6 @@ impl VulkanLiveRenderer {
                                     vk::ShaderStageFlags::VERTEX,
                                     0,
                                     push_constants_bytes(&obj_pc),
-                                );
-                                self.device.cmd_bind_vertex_buffers(
-                                    cmd,
-                                    0,
-                                    &[cached.pos_buf.buffer, cached.attr_buf.buffer],
-                                    &[0, 0],
-                                );
-                                self.device.cmd_bind_index_buffer(
-                                    cmd,
-                                    cached.idx_buf.buffer,
-                                    0,
-                                    vk::IndexType::UINT32,
                                 );
                                 self.device.cmd_draw_indexed(
                                     cmd,
@@ -3929,8 +4106,8 @@ impl VulkanLiveRenderer {
                 );
                 self.device.cmd_draw(cmd, 3, 1, 0, 0);
 
-                if !blend_indices.is_empty() {
-                    blend_indices.sort_by(|a, b| {
+                if !self.scratch_blend_indices.is_empty() {
+                    self.scratch_blend_indices.sort_by(|a, b| {
                         b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal)
                     });
                     self.device.cmd_bind_pipeline(
@@ -3947,7 +4124,7 @@ impl VulkanLiveRenderer {
                         &[],
                     );
                     let mut bound_slot: Option<usize> = None;
-                    for (is_custom, idx, slot, _) in blend_indices {
+                    for &(is_custom, idx, slot, _) in &self.scratch_blend_indices {
                         if bound_slot != Some(slot) {
                             self.device.cmd_bind_descriptor_sets(
                                 cmd,
@@ -4103,7 +4280,7 @@ impl VulkanLiveRenderer {
                         .cmd_draw(cmd, debug_line_vertex_count, 1, 0, 0);
                 }
 
-                if self.outline_index_count > 0 || !selected_custom_outlines.is_empty() {
+                if self.outline_index_count > 0 || !self.scratch_selected_custom_outlines.is_empty() {
                     self.device.cmd_bind_pipeline(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
@@ -4139,7 +4316,7 @@ impl VulkanLiveRenderer {
                         self.device
                             .cmd_draw_indexed(cmd, self.outline_index_count, 1, 0, 0, 0);
                     }
-                    for (mp, model_cols) in &selected_custom_outlines {
+                    for (mp, model_cols) in &self.scratch_selected_custom_outlines {
                         if let Some(cached) = self.gpu_custom_meshes.get(mp) {
                             if cached.outline_index_count > 0 {
                                 let obj_pc = OutlinePushConstants { model: *model_cols };
@@ -4406,6 +4583,29 @@ impl VulkanLiveRenderer {
             self.device
                 .cmd_begin_render_pass(cmd, &swap_begin, vk::SubpassContents::INLINE);
 
+            let uploaded_egui = self
+                .egui_pass
+                .upload_primitives(&self.device, fi, primitives)
+                .map_err(RenderError::ShaderCompile)?;
+            let layered_split = if self.params.playtest_foreground {
+                foreground_egui_start.map(|s| s.min(primitives.len()))
+            } else {
+                None
+            };
+
+            if let Some(split) = layered_split {
+                if uploaded_egui > 0 && split > 0 {
+                    self.egui_pass.draw_uploaded_range(
+                        &self.device,
+                        cmd,
+                        self.extent,
+                        fi,
+                        pixels_per_point,
+                        0..split,
+                    );
+                }
+            }
+
             if let Some((vp, sc)) = viewport_3d {
                 let viewport = [vp];
                 let scissor = [sc];
@@ -4462,17 +4662,22 @@ impl VulkanLiveRenderer {
                 }
             }
 
-            self.egui_pass
-                .draw(
-                    &self.device,
-                    self.physical_device,
-                    cmd,
-                    self.extent,
-                    fi,
-                    pixels_per_point,
-                    primitives,
-                )
-                .map_err(RenderError::ShaderCompile)?;
+            if uploaded_egui > 0 {
+                let final_range = match layered_split {
+                    Some(split) => split..primitives.len(),
+                    None => 0..primitives.len(),
+                };
+                if !final_range.is_empty() {
+                    self.egui_pass.draw_uploaded_range(
+                        &self.device,
+                        cmd,
+                        self.extent,
+                        fi,
+                        pixels_per_point,
+                        final_range,
+                    );
+                }
+            }
 
             self.device.cmd_end_render_pass(cmd);
 
@@ -4512,6 +4717,8 @@ impl VulkanLiveRenderer {
             }
         }
 
+        self.scratch_custom_draw_indices = custom_draw_indices;
+        self.scratch_batch_slots = batch_slots;
         self.frame_index = (self.frame_index + 1) % FRAMES_IN_FLIGHT;
         Ok(())
     }
@@ -5078,6 +5285,75 @@ pub fn build_local_custom_outline(custom: &CpuMesh) -> (Vec<OutlineVertex>, Vec<
     (verts, split.indices)
 }
 
+
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let denom = (edge1 - edge0).max(1e-6);
+    let t = ((x - edge0) / denom).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn compute_mesh_bounds(mesh: &CpuMesh) -> ([f32; 3], [f32; 3]) {
+    if mesh.positions.is_empty() {
+        return ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+    }
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for p in &mesh.positions {
+        let v = Vec3::from_array(*p);
+        bmin = bmin.min(v);
+        bmax = bmax.max(v);
+    }
+    (bmin.to_array(), bmax.to_array())
+}
+
+fn extract_frustum_planes(vp: &Mat4) -> [[f32; 4]; 6] {
+    let r0 = [vp.x_axis.x, vp.y_axis.x, vp.z_axis.x, vp.w_axis.x];
+    let r1 = [vp.x_axis.y, vp.y_axis.y, vp.z_axis.y, vp.w_axis.y];
+    let r2 = [vp.x_axis.z, vp.y_axis.z, vp.z_axis.z, vp.w_axis.z];
+    let r3 = [vp.x_axis.w, vp.y_axis.w, vp.z_axis.w, vp.w_axis.w];
+    let norm = |p: [f32; 4]| -> [f32; 4] {
+        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if len > 1e-6 {
+            [p[0] / len, p[1] / len, p[2] / len, p[3] / len]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    };
+    let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    [
+        norm(add(r3, r0)),
+        norm(sub(r3, r0)),
+        norm(add(r3, r1)),
+        norm(sub(r3, r1)),
+        norm(r2),
+        norm(sub(r3, r2)),
+    ]
+}
+
+fn transform_bounds_sphere(model: &Mat4, bmin: [f32; 3], bmax: [f32; 3]) -> (Vec3, f32) {
+    let min_v = Vec3::from_array(bmin);
+    let max_v = Vec3::from_array(bmax);
+    let local_center = (min_v + max_v) * 0.5;
+    let local_half = (max_v - min_v) * 0.5;
+    let world_center = model.transform_point3(local_center);
+    let sx = model.x_axis.truncate().length();
+    let sy = model.y_axis.truncate().length();
+    let sz = model.z_axis.truncate().length();
+    let world_radius = (local_half * Vec3::new(sx, sy, sz)).length();
+    (world_center, world_radius)
+}
+
+fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: Vec3, radius: f32) -> bool {
+    for p in planes {
+        let dist = p[0] * center.x + p[1] * center.y + p[2] * center.z + p[3];
+        if dist < -radius {
+            return false;
+        }
+    }
+    true
+}
+
 fn upload_gpu_custom_mesh(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -5121,6 +5397,7 @@ fn upload_gpu_custom_mesh(
         &outline_indices,
         vk::BufferUsageFlags::INDEX_BUFFER,
     )?;
+    let (bounds_min, bounds_max) = compute_mesh_bounds(arc_mesh);
     Ok(GpuCachedCustomMesh {
         pos_buf,
         attr_buf,
@@ -5130,6 +5407,8 @@ fn upload_gpu_custom_mesh(
         outline_ib,
         outline_index_count: outline_indices.len() as u32,
         mesh_ptr: Arc::as_ptr(arc_mesh) as usize,
+        bounds_min,
+        bounds_max,
     })
 }
 
@@ -5361,10 +5640,12 @@ fn build_collider_wireframe_lines(colliders: &[DebugWireframeCollider]) -> Vec<G
         verts.push(GizmoVertex {
             position: a.to_array(),
             color: col,
+            axis_id: 3.0,
         });
         verts.push(GizmoVertex {
             position: b.to_array(),
             color: col,
+            axis_id: 3.0,
         });
     };
     for c in colliders {
@@ -5801,7 +6082,8 @@ fn build_postfx_uniform(
     } else if params.is_ortho {
         (-200.0, 400.0, 1.0)
     } else {
-        let near = params.camera_near.clamp(0.01, 10.0);
+        let max_near = params.camera_near.clamp(0.01, 10.0);
+        let near = (params.camera_dist * 0.04).clamp(0.01, max_near);
         let far = params.camera_far.max(near + 1.0).clamp(10.0, 4000.0);
         (near, far, 0.0)
     };
@@ -5816,7 +6098,11 @@ fn build_postfx_uniform(
         post_params_b: [
             params.vignette_intensity.clamp(0.0, 1.0),
             params.vignette_smoothness.clamp(0.05, 1.0),
-            params.bloom_intensity.clamp(0.0, 2.5),
+            if params.bloom_intensity > 0.005 {
+                params.bloom_intensity.clamp(0.0, 2.5)
+            } else {
+                0.0
+            },
             params.bloom_threshold.clamp(0.1, 3.0),
         ],
         post_params_c: [
@@ -7727,6 +8013,12 @@ fn create_gizmo_pipeline(
             format: vk::Format::R32G32B32A32_SFLOAT,
             offset: 12,
         },
+        vk::VertexInputAttributeDescription {
+            location: 2,
+            binding: 0,
+            format: vk::Format::R32_SFLOAT,
+            offset: 28,
+        },
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
@@ -8055,6 +8347,7 @@ mod tests {
         assert_eq!(full_pfx.far_plane, 400.0);
 
         params.is_ortho = false;
+        params.camera_dist = 20.0;
         params.camera_near = 0.5;
         params.camera_far = 1200.0;
         let persp_pfx = super::build_postfx_uniform(
@@ -8686,5 +8979,56 @@ mod tests {
         };
         let fallback_lines = super::build_collider_wireframe_lines(&[model_fallback]);
         assert_eq!(fallback_lines.len(), 24);
+    }
+
+    #[test]
+    fn wave1b_infinite_zoom_frustum_culling_and_params_contract() {
+        let mut params = super::LiveSceneParams::default();
+        assert_eq!(params.ui_pixels_per_point, 1.0);
+        assert!(!params.playtest_foreground);
+        assert_eq!(params.scene_revision, 0);
+
+        let initial_target = bbe_core::Vec3::from_array(params.camera_target);
+        params.camera_dist = 1.0;
+        params.zoom_infinite(2.0);
+        assert!((params.camera_dist - 0.5).abs() < 1e-5);
+        assert_eq!(params.camera_target, initial_target.to_array());
+
+        params.zoom_infinite(4.0);
+        assert!((params.camera_dist - 0.35).abs() < 1e-5);
+        let moved_target = bbe_core::Vec3::from_array(params.camera_target);
+        assert!((moved_target - initial_target).length() > 0.2);
+
+        params.camera_dist = 1000.0;
+        params.zoom_infinite(0.1);
+        assert!((params.camera_dist - 2500.0).abs() < 1e-3);
+
+        params.camera_dist = 0.35;
+        params.camera_near = 0.1;
+        let extent = ash::vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        params.bloom_intensity = 0.004;
+        let pfx_no_bloom = super::build_postfx_uniform(
+            &params,
+            extent,
+            None,
+            ash::vk::Format::R8G8B8A8_UNORM,
+            1,
+            [0.0; 4],
+        );
+        assert_eq!(pfx_no_bloom.post_params_b[2], 0.0);
+        assert!((pfx_no_bloom.near_plane - 0.014).abs() < 1e-5);
+
+        let vp = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let planes = super::extract_frustum_planes(&vp);
+        let target = params.camera_target();
+        assert!(super::sphere_in_frustum(&planes, target, 0.5));
+        assert!(!super::sphere_in_frustum(
+            &planes,
+            target + bbe_core::Vec3::new(0.0, 5000.0, 0.0),
+            0.5
+        ));
     }
 }

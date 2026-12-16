@@ -294,21 +294,37 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
     let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
-    let zenith = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0)) * 0.32;
-    let horizon = eval_sh_irradiance(horiz_dir) * 0.32;
-    let ground = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0)) * 0.22;
+    let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
+    let horizon_sh = eval_sh_irradiance(horiz_dir);
+    let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
+    let hemi_ambient = eval_sh_irradiance(dir) * 0.28;
 
-    let blur = roughness * roughness;
-    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.45, 1.1, blur)));
-    let down_col = mix(horizon * 0.38, ground, pow(clamp(-y, 0.0, 1.0), 0.35));
-    let blend = smoothstep(-0.08 - blur * 0.35, 0.08 + blur * 0.35, y);
+    let r = clamp(roughness, 0.04, 1.0);
+    let blur = r * r;
+    let crisp = 1.0 - smoothstep(0.04, 0.45, r);
+    let rough_mix = smoothstep(0.42, 0.88, r);
+
+    let zenith = zenith_sh * mix(0.28, 0.44, crisp);
+    let horizon = horizon_sh * mix(0.32, 0.52, crisp);
+    let ground = ground_sh * mix(0.22, 0.11, crisp);
+
+    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.38, 1.15, blur)));
+    let down_col = mix(horizon * mix(0.22, 0.45, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.32));
+    let band_edge = mix(0.018, 0.42, blur);
+    let blend = smoothstep(-band_edge, band_edge, y);
     var env = mix(down_col, up_col, blend);
 
+    let horizon_band = exp(-abs(y) * mix(16.0, 2.2, blur)) * crisp;
+    env = env + horizon * horizon_band * 0.65;
+
     let sun_dot = max(dot(dir, sun_dir), 0.0);
-    let spec_pow = mix(220.0, 4.0, roughness);
-    let sun_lobe = pow(sun_dot, spec_pow) * mix(5.5, 0.4, roughness);
-    env = env + scene.sun_color.xyz * sun_lobe * 0.38;
-    return env;
+    let disk_pow = mix(420.0, 10.0, pow(r, 0.72));
+    let halo_pow = mix(34.0, 3.0, r);
+    let sun_disk = pow(sun_dot, disk_pow) * mix(9.5, 0.18, smoothstep(0.04, 0.52, r));
+    let sun_halo = pow(sun_dot, halo_pow) * mix(1.35, 0.16, r);
+    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.42;
+
+    return mix(env, hemi_ambient + scene.sun_color.xyz * sun_halo * 0.22, rough_mix);
 }
 
 fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
@@ -433,7 +449,14 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 
     let r_dir = reflect(-v, n);
     let prefiltered = sample_sky_ibl(r_dir, rough, l);
-    let f_env = f0 * dfg.x + vec3<f32>(dfg.y);
+    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
+    let grazing_fresnel = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 5.0);
+    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
+    let f_env = clamp(
+        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0)
+    );
     let spec_ibl = prefiltered * f_env * energy_comp;
 
     let irradiance = eval_sh_irradiance(n) * 0.25;
@@ -612,7 +635,7 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3
     let invmax = inverseSqrt(max_sq);
     let t_norm = t * invmax;
     let b_norm = b * invmax;
-    return normalize(t_norm * map_n.x - b_norm * map_n.y + n * map_n.z);
+    return normalize(t_norm * map_n.x + b_norm * map_n.y + n * map_n.z);
 }
 
 fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
@@ -653,21 +676,37 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
     let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
-    let zenith = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0)) * 0.32;
-    let horizon = eval_sh_irradiance(horiz_dir) * 0.32;
-    let ground = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0)) * 0.22;
+    let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
+    let horizon_sh = eval_sh_irradiance(horiz_dir);
+    let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
+    let hemi_ambient = eval_sh_irradiance(dir) * 0.28;
 
-    let blur = roughness * roughness;
-    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.45, 1.1, blur)));
-    let down_col = mix(horizon * 0.38, ground, pow(clamp(-y, 0.0, 1.0), 0.35));
-    let blend = smoothstep(-0.08 - blur * 0.35, 0.08 + blur * 0.35, y);
+    let r = clamp(roughness, 0.04, 1.0);
+    let blur = r * r;
+    let crisp = 1.0 - smoothstep(0.04, 0.45, r);
+    let rough_mix = smoothstep(0.42, 0.88, r);
+
+    let zenith = zenith_sh * mix(0.28, 0.44, crisp);
+    let horizon = horizon_sh * mix(0.32, 0.52, crisp);
+    let ground = ground_sh * mix(0.22, 0.11, crisp);
+
+    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.38, 1.15, blur)));
+    let down_col = mix(horizon * mix(0.22, 0.45, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.32));
+    let band_edge = mix(0.018, 0.42, blur);
+    let blend = smoothstep(-band_edge, band_edge, y);
     var env = mix(down_col, up_col, blend);
 
+    let horizon_band = exp(-abs(y) * mix(16.0, 2.2, blur)) * crisp;
+    env = env + horizon * horizon_band * 0.65;
+
     let sun_dot = max(dot(dir, sun_dir), 0.0);
-    let spec_pow = mix(220.0, 4.0, roughness);
-    let sun_lobe = pow(sun_dot, spec_pow) * mix(5.5, 0.4, roughness);
-    env = env + scene.sun_color.xyz * sun_lobe * 0.38;
-    return env;
+    let disk_pow = mix(420.0, 10.0, pow(r, 0.72));
+    let halo_pow = mix(34.0, 3.0, r);
+    let sun_disk = pow(sun_dot, disk_pow) * mix(9.5, 0.18, smoothstep(0.04, 0.52, r));
+    let sun_halo = pow(sun_dot, halo_pow) * mix(1.35, 0.16, r);
+    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.42;
+
+    return mix(env, hemi_ambient + scene.sun_color.xyz * sun_halo * 0.22, rough_mix);
 }
 
 fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
@@ -762,13 +801,14 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let mat_emit_strength = max(material.emission_color_strength.w, 0.0);
     var emission = vec3<f32>(0.0);
-    if (mat_emit_strength > 0.0 || material.tex_flags.y > 0.5) {
-        let emit_base = select(
-            max(in.emissive, vec3<f32>(0.0)),
-            max(material.emission_color_strength.rgb, vec3<f32>(0.0)) * mat_emit_strength,
-            mat_emit_strength > 0.0
-        );
-        emission = emit_base * emissive_sample;
+    if (mat_emit_strength > 0.0) {
+        let raw_emit_rgb = max(material.emission_color_strength.rgb, vec3<f32>(0.0));
+        let emit_peak = max(raw_emit_rgb.r, max(raw_emit_rgb.g, raw_emit_rgb.b));
+        let fallback_rgb = select(albedo, vec3<f32>(1.0), material.tex_flags.y > 0.5);
+        let emit_rgb = select(raw_emit_rgb, fallback_rgb, emit_peak <= 1e-4);
+        emission = emit_rgb * mat_emit_strength * emissive_sample;
+    } else if (material.tex_flags.y > 0.5) {
+        emission = max(in.emissive, vec3<f32>(0.0)) * emissive_sample;
     } else {
         emission = max(in.emissive, vec3<f32>(0.0));
     }
@@ -846,7 +886,14 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let r_dir = reflect(-v, n);
     let prefiltered = sample_sky_ibl(r_dir, rough, l);
-    let f_env = f0 * dfg.x + vec3<f32>(dfg.y);
+    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
+    let grazing_fresnel = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 5.0);
+    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
+    let f_env = clamp(
+        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0)
+    );
     let spec_ibl = prefiltered * f_env * energy_comp;
 
     let irradiance = eval_sh_irradiance(n) * 0.25;
@@ -916,7 +963,7 @@ fn vs_outline(
         outline.screen_params.xy,
         outline.screen_params.x > 1.0 && outline.screen_params.y > 1.0
     );
-    let thickness_px = select(2.5, outline.screen_params.z, outline.screen_params.z > 0.1);
+    let thickness_px = select(3.8, outline.screen_params.z, outline.screen_params.z > 0.1);
     if (clip_n_len > 1e-5 && clip_pos.w > 1e-4) {
         let ndc_offset = (clip_n / clip_n_len) * (thickness_px * 2.0 / screen_px) * clip_pos.w;
         return vec4<f32>(clip_pos.xy + ndc_offset, clip_pos.z, clip_pos.w);

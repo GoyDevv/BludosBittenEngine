@@ -107,6 +107,7 @@ struct FrameBuffers {
 }
 
 struct DrawBatch {
+    primitive_index: usize,
     texture_id: egui::TextureId,
     clip_rect: egui::Rect,
     index_count: u32,
@@ -123,6 +124,7 @@ pub struct EguiVulkanPass {
     mem_props: vk::PhysicalDeviceMemoryProperties,
     textures: HashMap<egui::TextureId, EguiTexture>,
     pending_frees: [Vec<egui::TextureId>; EGUI_FRAMES_IN_FLIGHT],
+    pending_replaced: [Vec<EguiTexture>; EGUI_FRAMES_IN_FLIGHT],
     frames: [FrameBuffers; EGUI_FRAMES_IN_FLIGHT],
     draw_batches: Vec<DrawBatch>,
     destroyed: bool,
@@ -321,6 +323,7 @@ impl EguiVulkanPass {
             mem_props,
             textures: HashMap::new(),
             pending_frees: [Vec::new(), Vec::new()],
+            pending_replaced: [Vec::new(), Vec::new()],
             frames: [
                 FrameBuffers { vb: None, ib: None },
                 FrameBuffers { vb: None, ib: None },
@@ -338,7 +341,21 @@ impl EguiVulkanPass {
         queue: vk::Queue,
         sets: &[(egui::TextureId, egui::epaint::ImageDelta)],
     ) -> Result<(), String> {
+        self.apply_texture_sets_deferred(device, physical_device, command_pool, queue, 0, sets)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_texture_sets_deferred(
+        &mut self,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        command_pool: vk::CommandPool,
+        queue: vk::Queue,
+        frame_index: usize,
+        sets: &[(egui::TextureId, egui::epaint::ImageDelta)],
+    ) -> Result<(), String> {
         let _ = physical_device;
+        let slot = frame_index % EGUI_FRAMES_IN_FLIGHT;
         for (id, image_delta) in sets {
             for bucket in &mut self.pending_frees {
                 bucket.retain(|pending_id| pending_id != id);
@@ -415,7 +432,7 @@ impl EguiVulkanPass {
                         );
                         if res.is_ok() {
                             if let Some(old) = self.textures.insert(*id, tex) {
-                                destroy_texture(device, self.descriptor_pool, &old);
+                                self.pending_replaced[slot].push(old);
                             }
                         } else {
                             destroy_texture(device, self.descriptor_pool, &tex);
@@ -448,22 +465,20 @@ impl EguiVulkanPass {
                 destroy_texture(device, self.descriptor_pool, &tex);
             }
         }
+        for tex in self.pending_replaced[slot].drain(..) {
+            destroy_texture(device, self.descriptor_pool, &tex);
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn draw(
+    pub fn upload_primitives(
         &mut self,
         device: &ash::Device,
-        physical_device: vk::PhysicalDevice,
-        cmd: vk::CommandBuffer,
-        extent: vk::Extent2D,
         frame_index: usize,
-        pixels_per_point: f32,
         primitives: &[egui::ClippedPrimitive],
-    ) -> Result<(), String> {
-        let _ = physical_device;
-        if primitives.is_empty() || extent.width == 0 || extent.height == 0 {
-            return Ok(());
+    ) -> Result<usize, String> {
+        self.draw_batches.clear();
+        if primitives.is_empty() {
+            return Ok(0);
         }
 
         let mut total_verts = 0usize;
@@ -480,7 +495,7 @@ impl EguiVulkanPass {
             }
         }
         if total_verts == 0 || total_indices == 0 {
-            return Ok(());
+            return Ok(0);
         }
 
         let vb_bytes = (total_verts * size_of::<egui::epaint::Vertex>()) as u64;
@@ -505,14 +520,13 @@ impl EguiVulkanPass {
         let vb = self.frames[slot].vb.as_ref().unwrap();
         let ib = self.frames[slot].ib.as_ref().unwrap();
 
-        self.draw_batches.clear();
         unsafe {
             let vptr = vb.mapped as *mut egui::epaint::Vertex;
             let iptr = ib.mapped as *mut u32;
 
             let mut v_cursor = 0usize;
             let mut i_cursor = 0usize;
-            for clipped in primitives {
+            for (prim_idx, clipped) in primitives.iter().enumerate() {
                 if let egui::epaint::Primitive::Mesh(mesh) = &clipped.primitive {
                     if mesh.vertices.is_empty()
                         || mesh.indices.is_empty()
@@ -531,6 +545,7 @@ impl EguiVulkanPass {
                         mesh.indices.len(),
                     );
                     self.draw_batches.push(DrawBatch {
+                        primitive_index: prim_idx,
                         texture_id: mesh.texture_id,
                         clip_rect: clipped.clip_rect,
                         index_count: mesh.indices.len() as u32,
@@ -542,6 +557,32 @@ impl EguiVulkanPass {
                 }
             }
         }
+
+        Ok(self.draw_batches.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_uploaded_range(
+        &self,
+        device: &ash::Device,
+        cmd: vk::CommandBuffer,
+        extent: vk::Extent2D,
+        frame_index: usize,
+        pixels_per_point: f32,
+        prim_range: std::ops::Range<usize>,
+    ) {
+        if self.draw_batches.is_empty()
+            || prim_range.is_empty()
+            || extent.width == 0
+            || extent.height == 0
+        {
+            return;
+        }
+        let slot = frame_index % EGUI_FRAMES_IN_FLIGHT;
+        let (Some(vb), Some(ib)) = (self.frames[slot].vb.as_ref(), self.frames[slot].ib.as_ref())
+        else {
+            return;
+        };
 
         let ppp = pixels_per_point.max(0.01);
         let screen_size_points = [extent.width as f32 / ppp, extent.height as f32 / ppp];
@@ -575,6 +616,11 @@ impl EguiVulkanPass {
 
             let mut bound_tex: Option<egui::TextureId> = None;
             for batch in &self.draw_batches {
+                if batch.primitive_index < prim_range.start
+                    || batch.primitive_index >= prim_range.end
+                {
+                    continue;
+                }
                 let min_x = (batch.clip_rect.min.x * ppp)
                     .round()
                     .clamp(0.0, extent.width as f32) as i32;
@@ -625,7 +671,34 @@ impl EguiVulkanPass {
                 );
             }
         }
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &mut self,
+        device: &ash::Device,
+        physical_device: vk::PhysicalDevice,
+        cmd: vk::CommandBuffer,
+        extent: vk::Extent2D,
+        frame_index: usize,
+        pixels_per_point: f32,
+        primitives: &[egui::ClippedPrimitive],
+    ) -> Result<(), String> {
+        let _ = physical_device;
+        if primitives.is_empty() || extent.width == 0 || extent.height == 0 {
+            return Ok(());
+        }
+        let count = self.upload_primitives(device, frame_index, primitives)?;
+        if count > 0 {
+            self.draw_uploaded_range(
+                device,
+                cmd,
+                extent,
+                frame_index,
+                pixels_per_point,
+                0..primitives.len(),
+            );
+        }
         Ok(())
     }
 
@@ -636,6 +709,11 @@ impl EguiVulkanPass {
         self.destroyed = true;
         for bucket in &mut self.pending_frees {
             bucket.clear();
+        }
+        for bucket in &mut self.pending_replaced {
+            for tex in bucket.drain(..) {
+                destroy_texture(device, self.descriptor_pool, &tex);
+            }
         }
         for (_, tex) in self.textures.drain() {
             destroy_texture(device, self.descriptor_pool, &tex);

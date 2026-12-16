@@ -44,6 +44,25 @@ pub struct ImportedLight {
     pub outer_cone_deg: f32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TextureTransform {
+    pub offset: [f32; 2],
+    pub rotation: f32,
+    pub scale: [f32; 2],
+    pub tex_coord: Option<usize>,
+}
+
+impl Default for TextureTransform {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            rotation: 0.0,
+            scale: [1.0, 1.0],
+            tex_coord: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedMaterial {
     pub name: String,
@@ -68,6 +87,8 @@ pub struct ImportedMaterial {
     pub emissive_rel_path: Option<String>,
     pub occlusion_strength: f32,
     pub has_packed_ao: bool,
+    pub uv_transform: Option<TextureTransform>,
+    pub uv_tex_coord: usize,
     pub custom_properties: BTreeMap<String, String>,
 }
 
@@ -96,6 +117,8 @@ impl Default for ImportedMaterial {
             emissive_rel_path: None,
             occlusion_strength: 1.0,
             has_packed_ao: false,
+            uv_transform: None,
+            uv_tex_coord: 0,
             custom_properties: BTreeMap::new(),
         }
     }
@@ -106,6 +129,7 @@ pub struct ImportedSubMesh {
     pub name: String,
     pub mesh: ImportedMesh,
     pub material_index: Option<usize>,
+    pub pivot_offset: [f32; 3],
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1058,6 +1082,7 @@ fn wrap_single_mesh_as_scene(root_name: String, mut mesh: ImportedMesh) -> Impor
         name: root_name.clone(),
         mesh,
         material_index,
+        pivot_offset: [0.0, 0.0, 0.0],
     }];
     let nodes = vec![ImportedSceneNode {
         name: root_name.clone(),
@@ -1369,6 +1394,7 @@ pub fn load_obj_scene_str_with_base(
                 embedded_textures: Vec::new(),
             },
             material_index,
+            pivot_offset: [0.0, 0.0, 0.0],
         });
         nodes.push(ImportedSceneNode {
             name: sub_name,
@@ -1389,6 +1415,7 @@ pub fn load_obj_scene_str_with_base(
     };
     let (root_scale, root_offset) =
         compute_scene_root_normalization(bounds_min, bounds_max, has_bounds);
+    recenter_scene_submesh_pivots(&mut nodes, &mut submeshes);
 
     Ok(ImportedScene {
         root_name: root_name.to_string(),
@@ -1639,6 +1666,138 @@ fn estimate_gltf_counts(meshes: &[JsonValue], accessors: &[AccessorDef]) -> (usi
         }
     }
     (verts, indices)
+}
+
+fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
+    (Quat::from_rotation_y(rot_deg[1].to_radians())
+        * Quat::from_rotation_x(rot_deg[0].to_radians())
+        * Quat::from_rotation_z(rot_deg[2].to_radians()))
+    .normalize()
+}
+
+fn parse_gltf_texture_transform(tex_info: &JsonValue) -> Option<TextureTransform> {
+    let khr = tex_info
+        .get_object("extensions")
+        .and_then(|e| e.get_object("KHR_texture_transform"))?;
+    let offset = khr
+        .get_array("offset")
+        .filter(|a| a.len() >= 2)
+        .and_then(|a| Some([a[0].as_f32()?, a[1].as_f32()?]))
+        .unwrap_or([0.0, 0.0]);
+    let rotation = khr.get_f32("rotation").unwrap_or(0.0);
+    let scale = khr
+        .get_array("scale")
+        .filter(|a| a.len() >= 2)
+        .and_then(|a| Some([a[0].as_f32()?, a[1].as_f32()?]))
+        .unwrap_or([1.0, 1.0]);
+    let tex_coord = khr.get_usize("texCoord");
+    Some(TextureTransform {
+        offset,
+        rotation,
+        scale,
+        tex_coord,
+    })
+}
+
+fn apply_texture_transform(uvs: &mut [[f32; 2]], tf: TextureTransform) {
+    let cos_r = tf.rotation.cos();
+    let sin_r = tf.rotation.sin();
+    for uv in uvs {
+        let su = uv[0] * tf.scale[0];
+        let sv = uv[1] * tf.scale[1];
+        let ru = su * cos_r + sv * sin_r;
+        let rv = -su * sin_r + sv * cos_r;
+        uv[0] = ru + tf.offset[0];
+        uv[1] = rv + tf.offset[1];
+    }
+}
+
+fn recenter_scene_submesh_pivots(
+    nodes: &mut [ImportedSceneNode],
+    submeshes: &mut [ImportedSubMesh],
+) {
+    let mut has_children = vec![false; nodes.len()];
+    for node in nodes.iter() {
+        if let Some(p) = node.parent {
+            if p < has_children.len() {
+                has_children[p] = true;
+            }
+        }
+    }
+
+    let mut referenced = vec![false; submeshes.len()];
+    let mut can_absorb_into_node = vec![true; submeshes.len()];
+    for (node_idx, node) in nodes.iter().enumerate() {
+        let single_leaf =
+            !has_children[node_idx] && node.submesh_indices.len() == 1 && node.light_index.is_none();
+        for &si in &node.submesh_indices {
+            if si < submeshes.len() {
+                referenced[si] = true;
+                if !single_leaf {
+                    can_absorb_into_node[si] = false;
+                }
+            }
+        }
+    }
+    for si in 0..submeshes.len() {
+        if !referenced[si] {
+            can_absorb_into_node[si] = false;
+        }
+    }
+
+    for sub in submeshes.iter_mut() {
+        if sub.mesh.positions.is_empty() {
+            sub.pivot_offset = [0.0, 0.0, 0.0];
+            continue;
+        }
+        let (min_b, max_b) = compute_bounds(&sub.mesh.positions);
+        let c = [
+            (min_b[0] + max_b[0]) * 0.5,
+            (min_b[1] + max_b[1]) * 0.5,
+            (min_b[2] + max_b[2]) * 0.5,
+        ];
+        let c_len_sq = c[0] * c[0] + c[1] * c[1] + c[2] * c[2];
+        if c_len_sq > 1e-4 {
+            for pos in &mut sub.mesh.positions {
+                pos[0] -= c[0];
+                pos[1] -= c[1];
+                pos[2] -= c[2];
+            }
+            sub.mesh.bounds_min = [min_b[0] - c[0], min_b[1] - c[1], min_b[2] - c[2]];
+            sub.mesh.bounds_max = [max_b[0] - c[0], max_b[1] - c[1], max_b[2] - c[2]];
+            sub.pivot_offset = c;
+        } else {
+            sub.pivot_offset = [0.0, 0.0, 0.0];
+        }
+    }
+
+    for (node_idx, node) in nodes.iter_mut().enumerate() {
+        if !has_children[node_idx] && node.submesh_indices.len() == 1 && node.light_index.is_none()
+        {
+            let si = node.submesh_indices[0];
+            if si < submeshes.len() && can_absorb_into_node[si] {
+                let c = submeshes[si].pivot_offset;
+                if c[0] != 0.0 || c[1] != 0.0 || c[2] != 0.0 {
+                    let q = euler_yxz_deg_to_quat(node.rotation_deg);
+                    let scaled_c = Vec3::new(
+                        node.scale[0] * c[0],
+                        node.scale[1] * c[1],
+                        node.scale[2] * c[2],
+                    );
+                    let delta = q * scaled_c;
+                    node.translation[0] += delta.x;
+                    node.translation[1] += delta.y;
+                    node.translation[2] += delta.z;
+                }
+            }
+        }
+    }
+
+    for (si, sub) in submeshes.iter_mut().enumerate() {
+        if can_absorb_into_node[si] {
+            sub.pivot_offset = [0.0, 0.0, 0.0];
+        }
+    }
 }
 
 fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
@@ -2043,6 +2202,33 @@ fn extract_gltf_all_materials_and_textures(
         };
 
         let mut orm_img_idx: Option<usize> = None;
+        let mut base_color_tf: Option<TextureTransform> = None;
+        let mut base_color_tc: Option<usize> = None;
+        let mut fallback_tf: Option<TextureTransform> = None;
+        let mut fallback_tc: Option<usize> = None;
+
+        let mut record_tex_info =
+            |tex_info: Option<&JsonValue>, is_base_color: bool| {
+                let Some(info) = tex_info else {
+                    return;
+                };
+                let tf = parse_gltf_texture_transform(info);
+                let eff_tc = tf
+                    .and_then(|t| t.tex_coord)
+                    .or_else(|| info.get_usize("texCoord"));
+                if is_base_color {
+                    base_color_tf = tf;
+                    base_color_tc = eff_tc;
+                } else {
+                    if fallback_tf.is_none() {
+                        fallback_tf = tf;
+                    }
+                    if fallback_tc.is_none() {
+                        fallback_tc = eff_tc;
+                    }
+                }
+            };
+
         if let Some(pbr) = mat_json.get_object("pbrMetallicRoughness") {
             if let Some(bcf) = pbr.get_array("baseColorFactor") {
                 if bcf.len() >= 4 {
@@ -2057,12 +2243,15 @@ fn extract_gltf_all_materials_and_textures(
                     }
                 }
             }
-            let (albedo_idx, albedo_rel, _) = resolve_tex(pbr.get_object("baseColorTexture"));
+            let base_tex_obj = pbr.get_object("baseColorTexture");
+            record_tex_info(base_tex_obj, true);
+            let (albedo_idx, albedo_rel, _) = resolve_tex(base_tex_obj);
             mat.albedo_tex_index = albedo_idx;
             mat.albedo_rel_path = albedo_rel;
 
-            let (orm_idx, orm_rel, orm_img) =
-                resolve_tex(pbr.get_object("metallicRoughnessTexture"));
+            let mr_tex_obj = pbr.get_object("metallicRoughnessTexture");
+            record_tex_info(mr_tex_obj, false);
+            let (orm_idx, orm_rel, orm_img) = resolve_tex(mr_tex_obj);
             mat.orm_tex_index = orm_idx;
             mat.orm_rel_path = orm_rel;
             orm_img_idx = orm_img;
@@ -2075,11 +2264,14 @@ fn extract_gltf_all_materials_and_textures(
             mat.roughness = pbr.get_f32("roughnessFactor").unwrap_or(1.0).clamp(0.0, 1.0);
         }
 
-        let (normal_idx, normal_rel, _) = resolve_tex(mat_json.get_object("normalTexture"));
+        let normal_tex_obj = mat_json.get_object("normalTexture");
+        record_tex_info(normal_tex_obj, false);
+        let (normal_idx, normal_rel, _) = resolve_tex(normal_tex_obj);
         mat.normal_tex_index = normal_idx;
         mat.normal_rel_path = normal_rel;
 
         if let Some(occ_obj) = mat_json.get_object("occlusionTexture") {
+            record_tex_info(Some(occ_obj), false);
             let (occ_idx, occ_rel, occ_img) = resolve_tex(Some(occ_obj));
             mat.occlusion_tex_index = occ_idx;
             mat.occlusion_rel_path = occ_rel;
@@ -2090,9 +2282,17 @@ fn extract_gltf_all_materials_and_textures(
             mat.has_packed_ao = shares_image;
         }
 
-        let (emissive_idx, emissive_rel, _) = resolve_tex(mat_json.get_object("emissiveTexture"));
+        let emissive_tex_obj = mat_json.get_object("emissiveTexture");
+        record_tex_info(emissive_tex_obj, false);
+        let (emissive_idx, emissive_rel, _) = resolve_tex(emissive_tex_obj);
         mat.emissive_tex_index = emissive_idx;
         mat.emissive_rel_path = emissive_rel;
+
+        mat.uv_transform = base_color_tf.or(fallback_tf);
+        mat.uv_tex_coord = base_color_tc
+            .or_else(|| mat.uv_transform.and_then(|t| t.tex_coord))
+            .or(fallback_tc)
+            .unwrap_or(0);
 
         if let Some(ef) = mat_json.get_array("emissiveFactor") {
             if ef.len() >= 3 {
@@ -2184,7 +2384,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 &accessors,
                 &buffer_views,
                 buffers,
-                materials.len(),
+                &materials,
                 &light_index_map,
                 &mut submeshes,
                 &mut mesh_to_submeshes,
@@ -2204,7 +2404,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 &accessors,
                 &buffer_views,
                 buffers,
-                materials.len(),
+                &materials,
                 &mut submeshes,
                 &mut mesh_to_submeshes,
             )?;
@@ -2250,6 +2450,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
     };
     let (root_scale, root_offset) =
         compute_scene_root_normalization(bounds_min, bounds_max, has_bounds);
+    recenter_scene_submesh_pivots(&mut nodes, &mut submeshes);
 
     on_progress(0.90, "Finalizing imported scene");
     Ok(ImportedScene {
@@ -2277,7 +2478,7 @@ fn traverse_gltf_scene_node(
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
-    material_count: usize,
+    materials: &[ImportedMaterial],
     light_index_map: &[Option<usize>],
     submeshes: &mut Vec<ImportedSubMesh>,
     mesh_to_submeshes: &mut HashMap<usize, Vec<usize>>,
@@ -2320,7 +2521,7 @@ fn traverse_gltf_scene_node(
                 accessors,
                 buffer_views,
                 buffers,
-                material_count,
+                materials,
                 submeshes,
                 mesh_to_submeshes,
             )?;
@@ -2367,7 +2568,7 @@ fn traverse_gltf_scene_node(
                     accessors,
                     buffer_views,
                     buffers,
-                    material_count,
+                    materials,
                     light_index_map,
                     submeshes,
                     mesh_to_submeshes,
@@ -2392,7 +2593,7 @@ fn emit_gltf_mesh_submeshes(
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
-    material_count: usize,
+    materials: &[ImportedMaterial],
     submeshes: &mut Vec<ImportedSubMesh>,
     mesh_to_submeshes: &mut HashMap<usize, Vec<usize>>,
 ) -> Result<Vec<usize>, String> {
@@ -2429,7 +2630,16 @@ fn emit_gltf_mesh_submeshes(
         }
         let vert_count = prim_positions.len();
 
-        let prim_uvs = if let Some(uv_acc_idx) = attributes.get_usize("TEXCOORD_0") {
+        let material_index = prim.get_usize("material").filter(|&m| m < materials.len());
+        let mat_opt = material_index.and_then(|mi| materials.get(mi));
+        let requested_tc = mat_opt.map(|m| m.uv_tex_coord).unwrap_or(0);
+        let uv_attr_key = if requested_tc == 1 && attributes.get_usize("TEXCOORD_1").is_some() {
+            "TEXCOORD_1"
+        } else {
+            "TEXCOORD_0"
+        };
+
+        let mut prim_uvs = if let Some(uv_acc_idx) = attributes.get_usize(uv_attr_key) {
             let mut loaded = read_vec2_accessor(uv_acc_idx, accessors, buffer_views, buffers)?;
             if loaded.len() != vert_count {
                 loaded.resize(vert_count, [0.0, 0.0]);
@@ -2438,6 +2648,9 @@ fn emit_gltf_mesh_submeshes(
         } else {
             vec![[0.0, 0.0]; vert_count]
         };
+        if let Some(tf) = mat_opt.and_then(|m| m.uv_transform) {
+            apply_texture_transform(&mut prim_uvs, tf);
+        }
 
         let raw_indices = if let Some(idx_acc_idx) = prim.get_usize("indices") {
             let loaded = read_index_accessor(idx_acc_idx, accessors, buffer_views, buffers)?;
@@ -2472,7 +2685,6 @@ fn emit_gltf_mesh_submeshes(
         };
 
         let (bounds_min, bounds_max) = compute_bounds(&prim_positions);
-        let material_index = prim.get_usize("material").filter(|&m| m < material_count);
         let sub_name = if primitives.len() > 1 {
             format!("{base_name}_{prim_idx}")
         } else {
@@ -2493,6 +2705,7 @@ fn emit_gltf_mesh_submeshes(
                 embedded_textures: Vec::new(),
             },
             material_index,
+            pivot_offset: [0.0, 0.0, 0.0],
         });
         indices_out.push(sub_idx);
     }
@@ -7473,8 +7686,9 @@ f 1/1 2/2 3/3
 
         assert_eq!(scene.submeshes[0].material_index, Some(0));
         assert_eq!(scene.submeshes[1].material_index, Some(1));
-        assert_eq!(scene.submeshes[0].mesh.positions[0], [0.0, 0.0, 0.0]);
-        assert_eq!(scene.submeshes[0].mesh.positions[1], [1.0, 0.0, 0.0]);
+        assert_eq!(scene.submeshes[0].pivot_offset, [0.5, 0.5, 0.0]);
+        assert_eq!(scene.submeshes[0].mesh.positions[0], [-0.5, -0.5, 0.0]);
+        assert_eq!(scene.submeshes[0].mesh.positions[1], [0.5, -0.5, 0.0]);
 
         let m0 = &scene.materials[0];
         assert_eq!(m0.name, "PackedMetal");
@@ -7621,6 +7835,256 @@ f 2/2 4/4 3/3
         assert_eq!(scene.submeshes[0].mesh.positions[0], [100.0, 10.0, 50.0]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
+    #[test]
+    fn gltf_khr_texture_transform_and_texcoord_1_bake_into_submesh_uvs() {
+        let mut bin: Vec<u8> = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv0_off = bin.len();
+        for f in [0.25f32, 0.5, 1.0, 0.0, 0.0, 1.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv1_off = bin.len();
+        for f in [0.5f32, 0.25, 0.0, 1.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let tex_off = bin.len();
+        let fake_png: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        bin.extend_from_slice(&fake_png);
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "extensionsUsed":["KHR_texture_transform"],
+                "scene":0,
+                "scenes":[{{"nodes":[0,1,2]}}],
+                "nodes":[
+                    {{"name":"Planks","mesh":0}},
+                    {{"name":"RotatedTC1","mesh":1}},
+                    {{"name":"FallbackNormalTf","mesh":2}}
+                ],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}},
+                    {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}},
+                    {{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "images":[{{"name":"wood","mimeType":"image/png","bufferView":4}}],
+                "textures":[{{"source":0}}],
+                "materials":[
+                    {{
+                        "name":"WoodPlanks",
+                        "pbrMetallicRoughness":{{
+                            "baseColorTexture":{{
+                                "index":0,
+                                "extensions":{{
+                                    "KHR_texture_transform":{{
+                                        "offset":[0.1,0.2],
+                                        "scale":[4.0,2.0]
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }},
+                    {{
+                        "name":"RotatedMat",
+                        "pbrMetallicRoughness":{{
+                            "baseColorTexture":{{
+                                "index":0,
+                                "texCoord":0,
+                                "extensions":{{
+                                    "KHR_texture_transform":{{
+                                        "offset":[1.0,-1.0],
+                                        "rotation":{},
+                                        "scale":[2.0,4.0],
+                                        "texCoord":1
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }},
+                    {{
+                        "name":"NormalOnlyTf",
+                        "normalTexture":{{
+                            "index":0,
+                            "extensions":{{
+                                "KHR_texture_transform":{{
+                                    "offset":[0.5,0.25],
+                                    "scale":[3.0,3.0],
+                                    "texCoord":1
+                                }}
+                            }}
+                        }}
+                    }}
+                ],
+                "meshes":[
+                    {{"name":"M0","primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"indices":3,"material":0}}]}},
+                    {{"name":"M1","primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2}},"indices":3,"material":1}}]}},
+                    {{"name":"M2","primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"indices":3,"material":2}}]}}
+                ]
+            }}"#,
+            bin.len(),
+            uv0_off,
+            uv1_off,
+            idx_off,
+            tex_off,
+            FRAC_PI_2,
+        );
+
+        let glb = wrap_glb(json, bin);
+        let scene = load_glb_scene_bytes(&glb, "TransformTest").unwrap();
+
+        let uv0_m0 = scene.submeshes[0].mesh.uvs[0];
+        assert!((uv0_m0[0] - (0.25 * 4.0 + 0.1)).abs() < 1e-5, "got {uv0_m0:?}");
+        assert!((uv0_m0[1] - (0.5 * 2.0 + 0.2)).abs() < 1e-5, "got {uv0_m0:?}");
+
+        let uv0_m1 = scene.submeshes[1].mesh.uvs[0];
+        assert!((uv0_m1[0] - 2.0).abs() < 1e-4, "got {uv0_m1:?}");
+        assert!((uv0_m1[1] - (-2.0)).abs() < 1e-4, "got {uv0_m1:?}");
+
+        let uv0_m2 = scene.submeshes[2].mesh.uvs[0];
+        assert!((uv0_m2[0] - (0.25 * 3.0 + 0.5)).abs() < 1e-5, "got {uv0_m2:?}");
+        assert!((uv0_m2[1] - (0.5 * 3.0 + 0.25)).abs() < 1e-5, "got {uv0_m2:?}");
+    }
+
+    #[test]
+    fn gltf_off_center_submesh_pivot_recentering_preserves_exact_world_positions() {
+        let orig_verts: [[f32; 3]; 3] = [
+            [10.0, 2.0, -4.0],
+            [12.0, 2.0, -4.0],
+            [10.0, 6.0, -2.0],
+        ];
+        let mut bin: Vec<u8> = Vec::new();
+        for v in &orig_verts {
+            for f in v {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let chair_rot = Quat::from_rotation_y(FRAC_PI_2) * Quat::from_rotation_x(FRAC_PI_4);
+        let chair_t = Vec3::new(3.0, -1.0, 5.0);
+        let chair_s = Vec3::new(2.0, 0.5, 3.0);
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "scene":0,
+                "scenes":[{{"nodes":[0,1]}}],
+                "nodes":[
+                    {{
+                        "name":"adirondack_chair_1",
+                        "translation":[{},{},{}],
+                        "rotation":[{},{},{},{}],
+                        "scale":[{},{},{}],
+                        "mesh":0
+                    }},
+                    {{
+                        "name":"parent_with_mesh",
+                        "translation":[1.0,2.0,3.0],
+                        "mesh":1,
+                        "children":[2]
+                    }},
+                    {{
+                        "name":"grandchild_empty",
+                        "translation":[0.0,5.0,0.0]
+                    }}
+                ],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "meshes":[
+                    {{"name":"ChairMesh","primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}},
+                    {{"name":"ParentMesh","primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}
+                ]
+            }}"#,
+            chair_t.x,
+            chair_t.y,
+            chair_t.z,
+            chair_rot.x,
+            chair_rot.y,
+            chair_rot.z,
+            chair_rot.w,
+            chair_s.x,
+            chair_s.y,
+            chair_s.z,
+            bin.len(),
+            idx_off,
+        );
+
+        let glb = wrap_glb(json, bin);
+        let scene = load_glb_scene_bytes(&glb, "CabinScene").unwrap();
+
+        let chair_node = &scene.nodes[0];
+        let chair_sub = &scene.submeshes[chair_node.submesh_indices[0]];
+        assert_eq!(chair_sub.pivot_offset, [0.0, 0.0, 0.0]);
+        let chair_center = [
+            (chair_sub.mesh.bounds_min[0] + chair_sub.mesh.bounds_max[0]) * 0.5,
+            (chair_sub.mesh.bounds_min[1] + chair_sub.mesh.bounds_max[1]) * 0.5,
+            (chair_sub.mesh.bounds_min[2] + chair_sub.mesh.bounds_max[2]) * 0.5,
+        ];
+        assert!(chair_center[0].abs() < 1e-5);
+        assert!(chair_center[1].abs() < 1e-5);
+        assert!(chair_center[2].abs() < 1e-5);
+
+        let new_q = euler_yxz_deg_to_quat(chair_node.rotation_deg);
+        let new_t = Vec3::from(chair_node.translation);
+        let new_s = Vec3::from(chair_node.scale);
+        for (i, &orig_v) in orig_verts.iter().enumerate() {
+            let expected_w = chair_t + chair_rot * (chair_s * Vec3::from(orig_v));
+            let actual_w = new_t + new_q * (new_s * Vec3::from(chair_sub.mesh.positions[i]));
+            assert!(
+                (expected_w - actual_w).length() < 1e-4,
+                "vertex {i}: expected {expected_w:?}, got {actual_w:?}"
+            );
+        }
+
+        let parent_node = &scene.nodes[1];
+        assert_eq!(parent_node.translation, [1.0, 2.0, 3.0]);
+        let parent_sub = &scene.submeshes[parent_node.submesh_indices[0]];
+        assert_eq!(parent_sub.pivot_offset, [11.0, 4.0, -3.0]);
+        for (i, &orig_v) in orig_verts.iter().enumerate() {
+            let p = parent_sub.mesh.positions[i];
+            let reconstructed = [
+                p[0] + parent_sub.pivot_offset[0],
+                p[1] + parent_sub.pivot_offset[1],
+                p[2] + parent_sub.pivot_offset[2],
+            ];
+            assert!((reconstructed[0] - orig_v[0]).abs() < 1e-5);
+            assert!((reconstructed[1] - orig_v[1]).abs() < 1e-5);
+            assert!((reconstructed[2] - orig_v[2]).abs() < 1e-5);
+        }
     }
 
     fn encode_base64_for_test(input: &[u8]) -> String {

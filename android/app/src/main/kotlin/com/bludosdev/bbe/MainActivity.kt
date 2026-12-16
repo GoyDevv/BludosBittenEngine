@@ -85,14 +85,10 @@ private class StudioSurfaceView(
     private val onImeActionDone: () -> Unit = {}
 ) : SurfaceView(context) {
     private var multiTouchActive = false
-    private var dualThumbActive = false
-    private var primaryStartedInThumbstick = false
     private var hasLastCentroid = false
     private var lastCx = 0f
     private var lastCy = 0f
     private var primaryPointerId = MotionEvent.INVALID_POINTER_ID
-    private var primaryDownX = 0f
-    private var primaryDownY = 0f
     private var pinchId0 = MotionEvent.INVALID_POINTER_ID
     private var pinchId1 = MotionEvent.INVALID_POINTER_ID
     private var composingLength = 0
@@ -101,7 +97,7 @@ private class StudioSurfaceView(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                if (!multiTouchActive || dualThumbActive) {
+                if (!multiTouchActive) {
                     return false
                 }
                 val sf = detector.scaleFactor
@@ -191,6 +187,10 @@ private class StudioSurfaceView(
 
             override fun performEditorAction(editorAction: Int): Boolean {
                 finishComposingText()
+                if (BbeNativeBridge.studioWantsMultilineIme()) {
+                    BbeNativeBridge.studioOnTextInput("\n")
+                    return true
+                }
                 onImeActionDone()
                 return true
             }
@@ -295,23 +295,10 @@ private class StudioSurfaceView(
         }
     }
 
-    private fun isInThumbstickRegion(x: Float, y: Float): Boolean {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) {
-            return false
-        }
-        return x >= 0f && x <= w * 0.36f && y >= h * 0.58f && y <= h
-    }
-
     private fun resetGestureState() {
         multiTouchActive = false
-        dualThumbActive = false
-        primaryStartedInThumbstick = false
         hasLastCentroid = false
         primaryPointerId = MotionEvent.INVALID_POINTER_ID
-        primaryDownX = 0f
-        primaryDownY = 0f
         pinchId0 = MotionEvent.INVALID_POINTER_ID
         pinchId1 = MotionEvent.INVALID_POINTER_ID
     }
@@ -324,8 +311,6 @@ private class StudioSurfaceView(
         val playtestActive = BbeNativeBridge.studioIsPlaytestRunning()
         if (playtestActive) {
             multiTouchActive = false
-            dualThumbActive = false
-            primaryStartedInThumbstick = false
             hasLastCentroid = false
             pinchId0 = MotionEvent.INVALID_POINTER_ID
             pinchId1 = MotionEvent.INVALID_POINTER_ID
@@ -408,16 +393,6 @@ private class StudioSurfaceView(
         }
 
         if (masked == MotionEvent.ACTION_CANCEL) {
-            if (dualThumbActive) {
-                for (i in 0 until event.pointerCount) {
-                    BbeNativeBridge.studioOnMultiTouch(
-                        event.getPointerId(i),
-                        3,
-                        event.getX(i),
-                        event.getY(i)
-                    )
-                }
-            }
             if (event.pointerCount > 0) {
                 val cancelPid = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
                     primaryPointerId
@@ -443,118 +418,12 @@ private class StudioSurfaceView(
             val px = event.getX(idx)
             val py = event.getY(idx)
             primaryPointerId = pid
-            primaryStartedInThumbstick = isInThumbstickRegion(px, py)
-            primaryDownX = px
-            primaryDownY = py
             scaleDetector.onTouchEvent(event)
             BbeNativeBridge.studioOnPointerEvent(0, px, py, pid)
             return true
         }
 
-        if (dualThumbActive) {
-            when (masked) {
-                MotionEvent.ACTION_POINTER_DOWN -> {
-                    val idx = event.actionIndex
-                    BbeNativeBridge.studioOnMultiTouch(
-                        event.getPointerId(idx),
-                        0,
-                        event.getX(idx),
-                        event.getY(idx)
-                    )
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    for (i in 0 until event.pointerCount) {
-                        BbeNativeBridge.studioOnMultiTouch(
-                            event.getPointerId(i),
-                            2,
-                            event.getX(i),
-                            event.getY(i)
-                        )
-                    }
-                    if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
-                        val idx = event.findPointerIndex(primaryPointerId)
-                        if (idx >= 0) {
-                            BbeNativeBridge.studioOnPointerEvent(
-                                2,
-                                event.getX(idx),
-                                event.getY(idx),
-                                primaryPointerId
-                            )
-                        }
-                    }
-                }
-                MotionEvent.ACTION_POINTER_UP -> {
-                    val upIdx = event.actionIndex
-                    val upPid = event.getPointerId(upIdx)
-                    val upX = event.getX(upIdx)
-                    val upY = event.getY(upIdx)
-                    BbeNativeBridge.studioOnMultiTouch(upPid, 1, upX, upY)
-                    val liftedPrimary = upPid == primaryPointerId
-                    if (liftedPrimary) {
-                        primaryPointerId = MotionEvent.INVALID_POINTER_ID
-                        primaryStartedInThumbstick = false
-                        BbeNativeBridge.studioOnPointerEvent(1, upX, upY, upPid)
-                    }
-                    if (event.pointerCount <= 2) {
-                        dualThumbActive = false
-                        if (event.pointerCount == 2) {
-                            val remIdx = if (upIdx == 0) 1 else 0
-                            val remPid = event.getPointerId(remIdx)
-                            val remX = event.getX(remIdx)
-                            val remY = event.getY(remIdx)
-                            BbeNativeBridge.studioOnMultiTouch(remPid, 1, remX, remY)
-                            if (liftedPrimary) {
-                                primaryPointerId = remPid
-                                primaryStartedInThumbstick = isInThumbstickRegion(remX, remY)
-                                primaryDownX = remX
-                                primaryDownY = remY
-                                BbeNativeBridge.studioOnPointerEvent(4, remX, remY, remPid)
-                            }
-                        }
-                    }
-                }
-                MotionEvent.ACTION_UP -> {
-                    val idx = event.actionIndex
-                    val pid = event.getPointerId(idx)
-                    val px = event.getX(idx)
-                    val py = event.getY(idx)
-                    BbeNativeBridge.studioOnMultiTouch(pid, 1, px, py)
-                    if (pid == primaryPointerId) {
-                        BbeNativeBridge.studioOnPointerEvent(1, px, py, pid)
-                    }
-                    resetGestureState()
-                }
-            }
-            return true
-        }
-
         if (!multiTouchActive && masked == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
-            val newIdx = event.actionIndex
-            val newPid = event.getPointerId(newIdx)
-            val newX = event.getX(newIdx)
-            val newY = event.getY(newIdx)
-            if (primaryStartedInThumbstick && !isInThumbstickRegion(newX, newY)) {
-                dualThumbActive = true
-                if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    val primIdx = event.findPointerIndex(primaryPointerId)
-                    if (primIdx >= 0) {
-                        BbeNativeBridge.studioOnMultiTouch(
-                            primaryPointerId,
-                            0,
-                            primaryDownX,
-                            primaryDownY
-                        )
-                        BbeNativeBridge.studioOnMultiTouch(
-                            primaryPointerId,
-                            2,
-                            event.getX(primIdx),
-                            event.getY(primIdx)
-                        )
-                    }
-                }
-                BbeNativeBridge.studioOnMultiTouch(newPid, 0, newX, newY)
-                return true
-            }
             multiTouchActive = true
             hasLastCentroid = false
             pinchId0 = event.getPointerId(0)
@@ -566,7 +435,6 @@ private class StudioSurfaceView(
             }
             val cancelIdx = event.findPointerIndex(cancelPid).let { if (it >= 0) it else 0 }
             primaryPointerId = MotionEvent.INVALID_POINTER_ID
-            primaryStartedInThumbstick = false
             BbeNativeBridge.studioOnPointerEvent(
                 3,
                 event.getX(cancelIdx),
@@ -621,13 +489,9 @@ private class StudioSurfaceView(
                             val remX = event.getX(remIdx)
                             val remY = event.getY(remIdx)
                             primaryPointerId = remPid
-                            primaryStartedInThumbstick = isInThumbstickRegion(remX, remY)
-                            primaryDownX = remX
-                            primaryDownY = remY
                             BbeNativeBridge.studioOnPointerEvent(4, remX, remY, remPid)
                         } else {
                             primaryPointerId = MotionEvent.INVALID_POINTER_ID
-                            primaryStartedInThumbstick = false
                         }
                     }
                 }
@@ -696,7 +560,6 @@ private class StudioSurfaceView(
                 val pid = event.getPointerId(idx)
                 if (pid == primaryPointerId) {
                     primaryPointerId = MotionEvent.INVALID_POINTER_ID
-                    primaryStartedInThumbstick = false
                     BbeNativeBridge.studioOnPointerEvent(1, event.getX(idx), event.getY(idx), pid)
                 }
             }

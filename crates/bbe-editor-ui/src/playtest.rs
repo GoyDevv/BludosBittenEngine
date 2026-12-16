@@ -131,13 +131,14 @@ pub fn render_windowed_playtest(
     let default_h = 340.0_f32.min((screen.height() - 64.0).max(160.0));
     let max_x = (screen.right() - default_w - 8.0).max(screen.left() + 8.0);
     let max_y = (screen.bottom() - default_h - 8.0).max(screen.top() + 38.0);
-    let default_x = 260.0_f32.clamp(screen.left() + 8.0, max_x);
-    let default_y = 72.0_f32.clamp(screen.top() + 38.0, max_y);
+    let default_x = (screen.center().x - default_w * 0.5).clamp(screen.left() + 8.0, max_x);
+    let default_y = (screen.center().y - default_h * 0.5).clamp(screen.top() + 38.0, max_y);
     let min_w = 280.0_f32.min(default_w);
     let min_h = 180.0_f32.min(default_h);
 
     Window::new("Playtest")
         .id(Id::new("bbe_windowed_playtest_win"))
+        .order(Order::Foreground)
         .default_pos(pos2(default_x, default_y))
         .default_size(vec2(default_w, default_h))
         .min_size(vec2(min_w, min_h))

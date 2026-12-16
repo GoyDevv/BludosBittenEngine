@@ -418,6 +418,8 @@ struct StudioHost {
     start_time: Instant,
     last_frame: Instant,
     smoothed_fps: f32,
+    displayed_fps: f32,
+    last_fps_display_update: Instant,
     wants_keyboard: bool,
     gizmo_drag_tried: bool,
     saved_playtest_doc: Option<SceneDocument>,
@@ -435,16 +437,12 @@ struct StudioHost {
     cached_render_params: LiveSceneParams,
     cached_render_params_valid: bool,
     suppress_next_tap_pick: bool,
-    last_primary_down_pos: Option<egui::Pos2>,
     pending_import_kind_host: Option<ImportRequestKind>,
     loaded_custom_meshes: HashMap<String, CachedCustomMesh>,
     mesh_cache_tick: u64,
     failed_mesh_paths: HashSet<String>,
     multi_drag_targets: Vec<MultiDragTarget>,
     playtest_keys_held: HashSet<i32>,
-    editor_left_thumb_ptr: Option<(i32, egui::Pos2, egui::Pos2)>,
-    editor_right_orbit_ptr: Option<(i32, egui::Pos2)>,
-    editor_dual_thumb_axis: [f32; 2],
     last_autosave_time: Instant,
     particle_sim: EditorParticleSim,
     model_import_tx: mpsc::Sender<ModelImportJobResult>,
@@ -469,6 +467,8 @@ impl StudioHost {
             start_time: now,
             last_frame: now,
             smoothed_fps: 60.0,
+            displayed_fps: 60.0,
+            last_fps_display_update: now,
             wants_keyboard: false,
             gizmo_drag_tried: false,
             saved_playtest_doc: None,
@@ -486,16 +486,12 @@ impl StudioHost {
             cached_render_params: LiveSceneParams::default(),
             cached_render_params_valid: false,
             suppress_next_tap_pick: false,
-            last_primary_down_pos: None,
             pending_import_kind_host: None,
             loaded_custom_meshes: HashMap::new(),
             mesh_cache_tick: 0,
             failed_mesh_paths: HashSet::new(),
             multi_drag_targets: Vec::new(),
             playtest_keys_held: HashSet::new(),
-            editor_left_thumb_ptr: None,
-            editor_right_orbit_ptr: None,
-            editor_dual_thumb_axis: [0.0, 0.0],
             last_autosave_time: now,
             particle_sim: EditorParticleSim::new(),
             model_import_tx,
@@ -513,6 +509,29 @@ impl StudioHost {
     fn update_density(&mut self, density: f32) {
         if density.is_finite() && density > 0.0 {
             self.pixels_per_point = (density * 0.85).clamp(1.25, 3.0);
+        }
+    }
+
+    fn effective_ppp(&self) -> f32 {
+        (self.pixels_per_point.clamp(1.0, 3.5) * self.ui.settings.ui_scale.clamp(0.80, 1.25))
+            .clamp(1.0, 4.5)
+    }
+
+    fn push_text_input(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let mut parts = normalized.split('\n').peekable();
+        while let Some(chunk) = parts.next() {
+            if !chunk.is_empty() {
+                self.pending_events
+                    .push(egui::Event::Text(chunk.to_string()));
+            }
+            if parts.peek().is_some() {
+                self.push_key_event(66, true);
+                self.push_key_event(66, false);
+            }
         }
     }
 
@@ -966,6 +985,15 @@ impl StudioHost {
             None
         };
 
+        let mut node_has_children = vec![false; import.scene.nodes.len()];
+        for imp_node in &import.scene.nodes {
+            if let Some(pi) = imp_node.parent {
+                if pi < node_has_children.len() {
+                    node_has_children[pi] = true;
+                }
+            }
+        }
+
         let mut node_id_map: Vec<Option<u32>> = vec![None; import.scene.nodes.len()];
         let mut first_spawned_id = root_id_opt;
 
@@ -1002,41 +1030,116 @@ impl StudioHost {
 
             if imp_node.submesh_indices.len() == 1 && imp_node.light_index.is_none() {
                 let sub_idx = imp_node.submesh_indices[0];
-                let nid = self.ui.scene.add_node(NodeKind::Mesh3D, parent_id);
-                if let Some(node) = self.ui.scene.node_by_id_mut(nid) {
-                    node.name = node_name;
-                    node.transform.position = spawn_pos;
-                    node.transform.rotation_deg = imp_node.rotation_deg;
-                    node.transform.scale = spawn_scale;
-                    node.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
-                    node.collider.shape = ColliderShapeKind::Model;
-                    node.collider.enabled = !needs_root;
-                    for (k, v) in &imp_node.custom_properties {
-                        node.custom_properties.insert(k.clone(), v.clone());
-                        custom_props_imported += 1;
-                    }
-                }
-                if let Some(sub) = import.scene.submeshes.get(sub_idx) {
-                    if let Some(mi) = sub.material_index {
-                        if let Some(mat) = import.scene.materials.get(mi) {
-                            self.apply_imported_material_to_node(
-                                nid,
-                                mat,
-                                &import.rel_path,
-                                &import.extracted_tex_rels,
-                                &mut materials_applied,
-                                &mut textures_applied,
-                                &mut custom_props_imported,
-                            );
+                let pivot = import
+                    .scene
+                    .submeshes
+                    .get(sub_idx)
+                    .map(|s| s.pivot_offset)
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let has_pivot =
+                    pivot[0].abs() > 1e-6 || pivot[1].abs() > 1e-6 || pivot[2].abs() > 1e-6;
+                if has_pivot && node_has_children[idx] {
+                    let group_id = self.ui.scene.add_node(NodeKind::Node3D, parent_id);
+                    if let Some(node) = self.ui.scene.node_by_id_mut(group_id) {
+                        node.name = node_name.clone();
+                        node.transform.position = spawn_pos;
+                        node.transform.rotation_deg = imp_node.rotation_deg;
+                        node.transform.scale = spawn_scale;
+                        for (k, v) in &imp_node.custom_properties {
+                            node.custom_properties.insert(k.clone(), v.clone());
+                            custom_props_imported += 1;
                         }
                     }
+                    let mid = self.ui.scene.add_node(NodeKind::Mesh3D, Some(group_id));
+                    if let Some(mnode) = self.ui.scene.node_by_id_mut(mid) {
+                        mnode.name = import
+                            .scene
+                            .submeshes
+                            .get(sub_idx)
+                            .map(|s| s.name.clone())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("{node_name}_Mesh"));
+                        mnode.transform.position = pivot;
+                        mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
+                        mnode.transform.scale = [1.0, 1.0, 1.0];
+                        mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        mnode.collider.shape = ColliderShapeKind::Model;
+                        mnode.collider.enabled = false;
+                    }
+                    if let Some(sub) = import.scene.submeshes.get(sub_idx) {
+                        if let Some(mi) = sub.material_index {
+                            if let Some(mat) = import.scene.materials.get(mi) {
+                                self.apply_imported_material_to_node(
+                                    mid,
+                                    mat,
+                                    &import.rel_path,
+                                    &import.extracted_tex_rels,
+                                    &mut materials_applied,
+                                    &mut textures_applied,
+                                    &mut custom_props_imported,
+                                );
+                            }
+                        }
+                    }
+                    node_id_map[idx] = Some(group_id);
+                    if first_spawned_id.is_none() {
+                        first_spawned_id = Some(group_id);
+                    }
+                    nodes_created += 2;
+                    meshes_created += 1;
+                } else {
+                    let final_pos = if has_pivot {
+                        let rot_yxz = euler_yxz_deg_to_quat(imp_node.rotation_deg);
+                        let delta = rot_yxz
+                            * Vec3::new(
+                                spawn_scale[0] * pivot[0],
+                                spawn_scale[1] * pivot[1],
+                                spawn_scale[2] * pivot[2],
+                            );
+                        [
+                            spawn_pos[0] + delta.x,
+                            spawn_pos[1] + delta.y,
+                            spawn_pos[2] + delta.z,
+                        ]
+                    } else {
+                        spawn_pos
+                    };
+                    let nid = self.ui.scene.add_node(NodeKind::Mesh3D, parent_id);
+                    if let Some(node) = self.ui.scene.node_by_id_mut(nid) {
+                        node.name = node_name;
+                        node.transform.position = final_pos;
+                        node.transform.rotation_deg = imp_node.rotation_deg;
+                        node.transform.scale = spawn_scale;
+                        node.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        node.collider.shape = ColliderShapeKind::Model;
+                        node.collider.enabled = !needs_root;
+                        for (k, v) in &imp_node.custom_properties {
+                            node.custom_properties.insert(k.clone(), v.clone());
+                            custom_props_imported += 1;
+                        }
+                    }
+                    if let Some(sub) = import.scene.submeshes.get(sub_idx) {
+                        if let Some(mi) = sub.material_index {
+                            if let Some(mat) = import.scene.materials.get(mi) {
+                                self.apply_imported_material_to_node(
+                                    nid,
+                                    mat,
+                                    &import.rel_path,
+                                    &import.extracted_tex_rels,
+                                    &mut materials_applied,
+                                    &mut textures_applied,
+                                    &mut custom_props_imported,
+                                );
+                            }
+                        }
+                    }
+                    node_id_map[idx] = Some(nid);
+                    if first_spawned_id.is_none() {
+                        first_spawned_id = Some(nid);
+                    }
+                    nodes_created += 1;
+                    meshes_created += 1;
                 }
-                node_id_map[idx] = Some(nid);
-                if first_spawned_id.is_none() {
-                    first_spawned_id = Some(nid);
-                }
-                nodes_created += 1;
-                meshes_created += 1;
             } else if imp_node.submesh_indices.is_empty() && imp_node.light_index.is_some() {
                 let li = imp_node.light_index.unwrap();
                 if let Some(light) = import.scene.lights.get(li) {
@@ -1094,10 +1197,16 @@ impl StudioHost {
                         .map(|s| s.name.clone())
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| format!("SubMesh_{sub_idx}"));
+                    let sub_pivot = import
+                        .scene
+                        .submeshes
+                        .get(sub_idx)
+                        .map(|s| s.pivot_offset)
+                        .unwrap_or([0.0, 0.0, 0.0]);
                     let mid = self.ui.scene.add_node(NodeKind::Mesh3D, Some(group_id));
                     if let Some(mnode) = self.ui.scene.node_by_id_mut(mid) {
                         mnode.name = sub_name;
-                        mnode.transform.position = [0.0, 0.0, 0.0];
+                        mnode.transform.position = sub_pivot;
                         mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
                         mnode.transform.scale = [1.0, 1.0, 1.0];
                         mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
@@ -1159,10 +1268,15 @@ impl StudioHost {
                         sub.name.clone()
                     };
                     if !needs_root {
-                        mnode.transform.position = import.scene.root_offset;
-                        mnode.transform.scale = [import.scene.root_scale; 3];
+                        let rs = import.scene.root_scale;
+                        mnode.transform.position = [
+                            import.scene.root_offset[0] + rs * sub.pivot_offset[0],
+                            import.scene.root_offset[1] + rs * sub.pivot_offset[1],
+                            import.scene.root_offset[2] + rs * sub.pivot_offset[2],
+                        ];
+                        mnode.transform.scale = [rs; 3];
                     } else {
-                        mnode.transform.position = [0.0, 0.0, 0.0];
+                        mnode.transform.position = sub.pivot_offset;
                         mnode.transform.scale = [1.0, 1.0, 1.0];
                     }
                     mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
@@ -2370,6 +2484,9 @@ impl StudioHost {
         dst.particles.extend_from_slice(&src.particles);
         dst.active_camera_override = None;
         dst.viewport_rect_px = viewport_rect_px;
+        dst.ui_pixels_per_point = src.ui_pixels_per_point;
+        dst.scene_revision = src.scene_revision;
+        dst.playtest_foreground = src.playtest_foreground;
     }
 
     fn apply_pending_storage_root_if_idle(&mut self) {
@@ -2492,12 +2609,11 @@ impl StudioHost {
         if !x_px.is_finite() || !y_px.is_finite() {
             return;
         }
-        let ppp = self.pixels_per_point.clamp(1.0, 3.5);
+        let ppp = self.effective_ppp();
         let pos = egui::pos2(x_px / ppp, y_px / ppp);
         match action {
             0 => {
                 self.suppress_next_tap_pick = false;
-                self.last_primary_down_pos = Some(pos);
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -2508,7 +2624,6 @@ impl StudioHost {
             }
             4 => {
                 self.suppress_next_tap_pick = true;
-                self.last_primary_down_pos = Some(pos);
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -2521,7 +2636,6 @@ impl StudioHost {
                 self.pending_events.push(egui::Event::PointerMoved(pos));
             }
             1 => {
-                self.last_primary_down_pos = None;
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -2533,10 +2647,6 @@ impl StudioHost {
             }
             3 => {
                 self.suppress_next_tap_pick = true;
-                self.last_primary_down_pos = None;
-                self.editor_left_thumb_ptr = None;
-                self.editor_right_orbit_ptr = None;
-                self.editor_dual_thumb_axis = [0.0, 0.0];
                 let offscreen = egui::pos2(-10_000.0, -10_000.0);
                 self.pending_events.push(egui::Event::PointerGone);
                 self.pending_events.push(egui::Event::PointerButton {
@@ -2685,6 +2795,104 @@ impl StudioHost {
         }
     }
 
+    fn node_gizmo_world_origin(&self, node_id: u32) -> [f32; 3] {
+        let wt = self.ui.scene.world_transform(node_id);
+        if let Some(node) = self.ui.scene.node_by_id(node_id) {
+            if node.kind == NodeKind::Mesh3D {
+                if let Some(mp) = node.mesh.mesh_path.as_deref() {
+                    if let Some(cached) = self.loaded_custom_meshes.get(mp) {
+                        let cx = (cached.bounds_min[0] + cached.bounds_max[0]) * 0.5;
+                        let cy = (cached.bounds_min[1] + cached.bounds_max[1]) * 0.5;
+                        let cz = (cached.bounds_min[2] + cached.bounds_max[2]) * 0.5;
+                        if (cx * cx + cy * cy + cz * cz).sqrt() > 1e-3 {
+                            let rot = euler_yxz_deg_to_quat(wt.rotation_deg);
+                            let offset = rot
+                                * Vec3::new(wt.scale[0] * cx, wt.scale[1] * cy, wt.scale[2] * cz);
+                            return [
+                                wt.position[0] + offset.x,
+                                wt.position[1] + offset.y,
+                                wt.position[2] + offset.z,
+                            ];
+                        }
+                    }
+                }
+            }
+        }
+        wt.position
+    }
+
+    fn compute_node_subtree_world_aabb(&self, root_id: u32) -> Option<([f32; 3], [f32; 3])> {
+        self.ui.scene.node_by_id(root_id)?;
+        let mut stack = vec![root_id];
+        let mut visited = HashSet::new();
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+
+        while let Some(nid) = stack.pop() {
+            if !visited.insert(nid) {
+                continue;
+            }
+            for child in &self.ui.scene.nodes {
+                if child.parent_id == Some(nid) {
+                    stack.push(child.id);
+                }
+            }
+            let Some(node) = self.ui.scene.node_by_id(nid) else {
+                continue;
+            };
+            let is_visual = matches!(
+                node.kind,
+                NodeKind::Cube
+                    | NodeKind::Sphere
+                    | NodeKind::Plane
+                    | NodeKind::Cylinder
+                    | NodeKind::Capsule
+                    | NodeKind::Mesh3D
+            );
+            if !is_visual {
+                continue;
+            }
+            let wt = self.ui.scene.world_transform(nid);
+            let (lmin, lmax) = if let Some(cached) = node
+                .mesh
+                .mesh_path
+                .as_deref()
+                .and_then(|mp| self.loaded_custom_meshes.get(mp))
+            {
+                (cached.bounds_min, cached.bounds_max)
+            } else if node.kind == NodeKind::Plane {
+                ([-0.5, -0.02, -0.5], [0.5, 0.02, 0.5])
+            } else {
+                ([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5])
+            };
+            let rot = euler_yxz_deg_to_quat(wt.rotation_deg);
+            let pos = Vec3::from_array(wt.position);
+            let sc = Vec3::from_array(wt.scale);
+            for &x in &[lmin[0], lmax[0]] {
+                for &y in &[lmin[1], lmax[1]] {
+                    for &z in &[lmin[2], lmax[2]] {
+                        let corner = pos + rot * (sc * Vec3::new(x, y, z));
+                        bmin = bmin.min(corner);
+                        bmax = bmax.max(corner);
+                    }
+                }
+            }
+        }
+
+        if bmin.x.is_finite() && bmax.x.is_finite() {
+            return Some((bmin.to_array(), bmax.to_array()));
+        }
+
+        let wt = self.ui.scene.world_transform(root_id);
+        let p = Vec3::from_array(wt.position);
+        let half = Vec3::new(
+            (wt.scale[0].abs() * 0.5).max(0.5),
+            (wt.scale[1].abs() * 0.5).max(0.5),
+            (wt.scale[2].abs() * 0.5).max(0.5),
+        );
+        Some(((p - half).to_array(), (p + half).to_array()))
+    }
+
     fn sync_gizmo_selection_state(&self, params: &mut LiveSceneParams) {
         let movable_ids = if self.ui.playtest_running {
             Vec::new()
@@ -2707,7 +2915,7 @@ impl StudioHost {
         } else {
             let mut sum = [0.0_f32; 3];
             for &id in &movable_ids {
-                let wp = self.ui.scene.world_transform(id).position;
+                let wp = self.node_gizmo_world_origin(id);
                 sum[0] += wp[0];
                 sum[1] += wp[1];
                 sum[2] += wp[2];
@@ -3086,7 +3294,8 @@ impl StudioHost {
                 }
                 StudioAction::ZoomCamera(dz) => {
                     let sens = self.ui.settings.zoom_sensitivity.clamp(0.25, 4.0);
-                    scene.params.orbit(0.0, 0.0, dz * sens);
+                    let adjusted_sf = (-dz * sens * 0.25).exp().clamp(0.1, 10.0);
+                    scene.params.zoom_infinite(adjusted_sf);
                 }
                 StudioAction::SnapCameraView(yaw, pitch) => {
                     let clamped_pitch = pitch.clamp(-1.553, 1.553);
@@ -3101,19 +3310,22 @@ impl StudioHost {
                     }
                 }
                 StudioAction::FocusNode(node_id) => {
-                    if let Some(node) = self.ui.scene.node_by_id(node_id) {
-                        let world_pos = scene
-                            .selected_world_origin(node_id as u64)
-                            .unwrap_or_else(|| self.ui.scene.world_transform(node_id).position);
-                        let max_scale = node.transform.scale[0]
-                            .abs()
-                            .max(node.transform.scale[1].abs())
-                            .max(node.transform.scale[2].abs());
-                        let dist = (max_scale * 3.5).clamp(2.5, 25.0);
+                    if let Some((bmin, bmax)) = self.compute_node_subtree_world_aabb(node_id) {
+                        let center = [
+                            (bmin[0] + bmax[0]) * 0.5,
+                            (bmin[1] + bmax[1]) * 0.5,
+                            (bmin[2] + bmax[2]) * 0.5,
+                        ];
+                        let dx = bmax[0] - bmin[0];
+                        let dy = bmax[1] - bmin[1];
+                        let dz = bmax[2] - bmin[2];
+                        let radius = ((dx * dx + dy * dy + dz * dz).sqrt() * 0.5).max(0.1);
+                        let fov_rad = scene.params.camera_fov_deg.clamp(15.0, 120.0).to_radians();
+                        let dist = ((radius / (fov_rad * 0.5).sin()) * 1.35).clamp(0.35, 2500.0);
                         if self.ui.settings.smooth_camera_focus {
-                            scene.params.teleport_focus_to(world_pos, Some(dist));
+                            scene.params.teleport_focus_to(center, Some(dist));
                         } else {
-                            scene.params.camera_target = world_pos;
+                            scene.params.camera_target = center;
                             scene.params.camera_dist = dist;
                             scene.params.focus_target_goal = None;
                             scene.params.focus_distance_goal = None;
@@ -3332,6 +3544,16 @@ impl StudioHost {
                     }
                 }
                 StudioAction::StartPlaytest => {
+                    if self.ui.workspace_mode == WorkspaceMode::Mode3D
+                        && self.ui.scene.active_camera_3d().is_none()
+                    {
+                        self.ui.missing_camera_modal = true;
+                        self.ui
+                            .log_warn("Playtest requires a Camera3D node in the scene.");
+                        self.ui.playtest_running = false;
+                        self.ui.playtest_paused = false;
+                        continue;
+                    }
                     self.saved_playtest_doc = Some(self.ui.scene.clone());
                     self.saved_playtest_scene_name = Some(self.ui.active_scene_name.clone());
                     self.saved_playtest_dirty = self.ui.dirty;
@@ -3709,105 +3931,10 @@ impl StudioHost {
         x_px: f32,
         y_px: f32,
     ) {
-        let ppp = self.pixels_per_point.clamp(1.0, 3.5);
         if !self.ui.playtest_running {
-            if self.ui.active_project.is_none()
-                || self.ui.any_modal_open()
-                || self.ui.workspace_mode != WorkspaceMode::Mode3D
-            {
-                self.editor_left_thumb_ptr = None;
-                self.editor_right_orbit_ptr = None;
-                self.editor_dual_thumb_axis = [0.0, 0.0];
-                return;
-            }
-            if !x_px.is_finite() || !y_px.is_finite() {
-                return;
-            }
-            let pos = egui::pos2(x_px / ppp, y_px / ppp);
-            let [vx, vy, vw, vh] = self.last_viewport_rect_logical;
-            if vw <= 1.0 || vh <= 1.0 {
-                return;
-            }
-            let vp_rect = egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh));
-            let left_zone = egui::Rect::from_min_max(
-                egui::pos2(vp_rect.left(), vp_rect.top() + vh * 0.45),
-                egui::pos2(vp_rect.left() + vw * 0.42, vp_rect.bottom()),
-            );
-            let right_zone = egui::Rect::from_min_max(
-                egui::pos2(vp_rect.left() + vw * 0.42, vp_rect.top()),
-                vp_rect.max,
-            );
-            match action {
-                0 => {
-                    if self.editor_left_thumb_ptr.is_none() && left_zone.contains(pos) {
-                        let origin = self
-                            .last_primary_down_pos
-                            .filter(|p| left_zone.contains(*p))
-                            .unwrap_or(pos);
-                        let d = pos - origin;
-                        let max_r = 44.0_f32;
-                        self.editor_left_thumb_ptr = Some((pointer_id, origin, pos));
-                        self.editor_dual_thumb_axis = [
-                            (d.x / max_r).clamp(-1.0, 1.0),
-                            (-d.y / max_r).clamp(-1.0, 1.0),
-                        ];
-                    } else if self.editor_left_thumb_ptr.is_some()
-                        && self.editor_right_orbit_ptr.is_none()
-                        && right_zone.contains(pos)
-                    {
-                        self.editor_right_orbit_ptr = Some((pointer_id, pos));
-                        self.suppress_next_tap_pick = true;
-                    }
-                }
-                2 => {
-                    if let Some((pid, origin, ref mut cur)) = self.editor_left_thumb_ptr {
-                        if pid == pointer_id {
-                            *cur = pos;
-                            let d = pos - origin;
-                            let max_r = 44.0_f32;
-                            self.editor_dual_thumb_axis = [
-                                (d.x / max_r).clamp(-1.0, 1.0),
-                                (-d.y / max_r).clamp(-1.0, 1.0),
-                            ];
-                            return;
-                        }
-                    }
-                    if let Some((pid, ref mut last_pos)) = self.editor_right_orbit_ptr {
-                        if pid == pointer_id {
-                            let delta = pos - *last_pos;
-                            *last_pos = pos;
-                            let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
-                            let y_sign = if self.ui.settings.invert_orbit_y {
-                                -1.0
-                            } else {
-                                1.0
-                            };
-                            let dyaw = -(delta.x / vw.max(1.0)) * 3.2 * sens;
-                            let dpitch = -(delta.y / vh.max(1.0)) * 2.4 * sens * y_sign;
-                            scene.params.orbit(dyaw, dpitch, 0.0);
-                            return;
-                        }
-                    }
-                }
-                1 | 3 => {
-                    if self
-                        .editor_left_thumb_ptr
-                        .is_some_and(|(pid, _, _)| pid == pointer_id)
-                    {
-                        self.editor_left_thumb_ptr = None;
-                        self.editor_dual_thumb_axis = [0.0, 0.0];
-                    }
-                    if self
-                        .editor_right_orbit_ptr
-                        .is_some_and(|(pid, _)| pid == pointer_id)
-                    {
-                        self.editor_right_orbit_ptr = None;
-                    }
-                }
-                _ => {}
-            }
             return;
         }
+        let ppp = self.effective_ppp();
         match action {
             0 | 2 => {
                 if x_px.is_finite() && y_px.is_finite() {
@@ -3834,8 +3961,12 @@ impl StudioHost {
         self.last_frame = now;
         let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
         self.smoothed_fps = self.smoothed_fps * 0.9 + inst_fps * 0.1;
+        if now.duration_since(self.last_fps_display_update).as_secs_f32() >= 0.25 {
+            self.displayed_fps = self.smoothed_fps;
+            self.last_fps_display_update = now;
+        }
 
-        let ppp = self.pixels_per_point.clamp(1.0, 3.5);
+        let ppp = self.effective_ppp();
         let screen_w = self.screen_px[0].max(1);
         let screen_h = self.screen_px[1].max(1);
         let logical_size = egui::vec2(screen_w as f32 / ppp, screen_h as f32 / ppp);
@@ -3875,17 +4006,30 @@ impl StudioHost {
             );
         }
         let ui_ref = &mut self.ui;
-        let smoothed_fps = self.smoothed_fps;
+        let displayed_fps = self.displayed_fps;
+        let mut base_shape_count: Option<usize> = None;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
             frame_out = ui_ref.update_frame(
                 ctx,
                 [screen_w, screen_h],
                 ppp,
-                smoothed_fps,
+                displayed_fps,
                 backend_label,
                 yaw,
                 pitch,
             );
+            if ui_ref.is_playtest_foreground() {
+                let layers: Vec<egui::LayerId> = ctx.memory(|m| m.layer_ids().collect());
+                let count = ctx.graphics(|g| {
+                    layers
+                        .iter()
+                        .filter(|lid| lid.order < egui::Order::Foreground)
+                        .filter_map(|lid| g.get(*lid))
+                        .map(|pl| pl.all_entries().len())
+                        .sum::<usize>()
+                });
+                base_shape_count = Some(count);
+            }
         });
 
         self.ensure_file_manager();
@@ -3933,41 +4077,6 @@ impl StudioHost {
             self.sync_gizmo_selection_state(&mut scene.params);
 
             self.apply_studio_actions(&mut scene, frame_out.actions);
-            if !self.ui.playtest_running {
-                let ui_thumb_active =
-                    bbe_editor_ui::viewport::editor_thumbstick_active(&self.egui_ctx);
-                let mut axis = if ui_thumb_active {
-                    bbe_editor_ui::viewport::editor_thumbstick_axis(&self.egui_ctx)
-                } else {
-                    [0.0, 0.0]
-                };
-                if self.editor_left_thumb_ptr.is_some()
-                    && (self.editor_dual_thumb_axis[0].abs() > 0.01
-                        || self.editor_dual_thumb_axis[1].abs() > 0.01)
-                {
-                    axis = self.editor_dual_thumb_axis;
-                }
-                let elev = bbe_editor_ui::viewport::editor_thumbstick_elevation(&self.egui_ctx);
-                if axis[0].abs() > 0.01 || axis[1].abs() > 0.01 || elev.abs() > 0.01 {
-                    let yaw_rad = scene.params.camera_yaw;
-                    let fwd = [-yaw_rad.sin(), 0.0, -yaw_rad.cos()];
-                    let right = [yaw_rad.cos(), 0.0, -yaw_rad.sin()];
-                    let speed = (scene.params.camera_dist * 0.85).clamp(3.0, 24.0)
-                        * self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
-                    let dx = (right[0] * axis[0] + fwd[0] * axis[1]) * speed * dt;
-                    let dz = (right[2] * axis[0] + fwd[2] * axis[1]) * speed * dt;
-                    scene.params.camera_target[0] += dx;
-                    scene.params.camera_target[1] += elev * speed * dt;
-                    scene.params.camera_target[2] += dz;
-                    scene.params.focus_target_goal = None;
-                    scene.params.focus_distance_goal = None;
-                    if self.ui.camera_locked_to_selection {
-                        self.ui.camera_locked_to_selection = false;
-                        scene.params.set_camera_lock(false, None);
-                        bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
-                    }
-                }
-            }
             self.apply_pending_storage_root_if_idle();
             self.sync_selection_highlight(&mut scene.params);
             self.sync_camera_lock_and_tick(&mut scene, dt);
@@ -4021,6 +4130,9 @@ impl StudioHost {
                     self.last_synced_playtest = false;
                 }
                 scene.params.particles = self.particle_sim.to_live_particles();
+                scene.params.ui_pixels_per_point = ppp;
+                scene.params.scene_revision = self.ui.scene_revision;
+                scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                 let mut rp = scene.render_params();
                 rp.viewport_rect_px = frame_out.viewport_rect_px;
@@ -4041,12 +4153,18 @@ impl StudioHost {
                     scene.parent_map.clear();
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
+                    scene.params.ui_pixels_per_point = ppp;
+                    scene.params.scene_revision = self.ui.scene_revision;
+                    scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                     let mut rp = scene.render_params();
                     rp.viewport_rect_px = frame_out.viewport_rect_px;
                     self.cached_render_params = rp;
                     self.cached_render_params_valid = true;
                 } else {
+                    scene.params.ui_pixels_per_point = ppp;
+                    scene.params.scene_revision = self.ui.scene_revision;
+                    scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                     self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
                 }
@@ -4056,30 +4174,43 @@ impl StudioHost {
             self.cached_render_params_valid = false;
         }
 
-        let primitives = self
-            .egui_ctx
-            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        let (primitives, fg_split) = if self.ui.is_playtest_foreground() {
+            let split_at = base_shape_count
+                .unwrap_or(full_output.shapes.len())
+                .min(full_output.shapes.len());
+            let mut base_shapes = full_output.shapes;
+            let fg_shapes = base_shapes.split_off(split_at);
+            let mut prims = self.egui_ctx.tessellate(base_shapes, ppp);
+            let split = prims.len();
+            let fg_prims = self.egui_ctx.tessellate(fg_shapes, ppp);
+            prims.extend(fg_prims);
+            (prims, Some(split))
+        } else {
+            (self.egui_ctx.tessellate(full_output.shapes, ppp), None)
+        };
 
         #[cfg(target_os = "android")]
         {
             if let Some(backend) = self.renderer.as_mut() {
                 match &mut backend.0 {
                     super::LiveBackend::Vulkan(v) => {
-                        if let Err(err) = v.render_frame_with_egui(
+                        if let Err(err) = v.render_frame_with_egui_layered(
                             &self.cached_render_params,
-                            full_output.pixels_per_point,
+                            ppp,
                             &full_output.textures_delta,
                             &primitives,
+                            fg_split,
                         ) {
                             self.ui.log_error(format!("Vulkan render error: {err}"));
                         }
                     }
                     super::LiveBackend::Gles(_) => {
-                        backend.0.render_frame_with_egui(
+                        backend.0.render_frame_with_egui_layered(
                             &self.cached_render_params,
-                            full_output.pixels_per_point,
+                            ppp,
                             &full_output.textures_delta,
                             &primitives,
+                            fg_split,
                         );
                     }
                 }
@@ -4089,7 +4220,12 @@ impl StudioHost {
         }
         #[cfg(not(target_os = "android"))]
         {
-            let _ = (&self.cached_render_params, primitives, full_output.textures_delta);
+            let _ = (
+                &self.cached_render_params,
+                primitives,
+                fg_split,
+                full_output.textures_delta,
+            );
         }
 
         self.wants_keyboard = full_output.platform_output.ime.is_some();
@@ -4316,7 +4452,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
             {
                 return;
             }
-            let ppp = host.pixels_per_point.clamp(1.0, 3.5);
+            let ppp = host.effective_ppp();
             let [vx, vy, vw, vh] = host.last_viewport_rect_logical;
             if vw <= 1.0 || vh <= 1.0 {
                 return;
@@ -4360,11 +4496,11 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
         if scale_factor.is_finite() && scale_factor > 0.0 {
             let sf = scale_factor.clamp(0.5, 2.0);
             if (sf - 1.0).abs() > 1e-4 {
-                let adjusted_sf = 1.0 + (sf - 1.0) * zoom_sens;
+                let adjusted_sf = (1.0 + (sf - 1.0) * zoom_sens).max(0.2);
                 let old_dist = scene.params.camera_dist;
-                let new_dist = (old_dist / adjusted_sf.max(0.2)).clamp(0.8, 120.0);
+                scene.params.zoom_infinite(adjusted_sf);
+                let new_dist = scene.params.camera_dist;
                 let shift_factor = (old_dist - new_dist) * 0.42;
-                scene.params.camera_dist = new_dist;
                 if shift_factor.abs() > 1e-5
                     && (focus_offset[0].abs() > 1e-3 || focus_offset[1].abs() > 1e-3)
                 {
@@ -4377,7 +4513,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
             }
         }
         if pan_dx_px.is_finite() && pan_dy_px.is_finite() {
-            let pan_scale = (scene.params.camera_dist * 0.0018).clamp(0.002, 0.25) * pan_sens;
+            let pan_scale = (scene.params.camera_dist * 0.0018).clamp(0.0005, 5.0) * pan_sens;
             let dx = -(pan_dx_px / ppp) * pan_scale;
             let dy = (pan_dy_px / ppp) * pan_scale;
             if dx.abs() > 1e-5 || dy.abs() > 1e-5 {
@@ -4421,7 +4557,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnTextInput<
         return;
     }
     if let Ok(mut host) = studio_host().lock() {
-        host.pending_events.push(egui::Event::Text(s));
+        host.push_text_input(&s);
     }
 }
 
@@ -4514,7 +4650,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetImeInset<
     bottom_px: jint,
 ) {
     if let Ok(mut host) = studio_host().lock() {
-        let ppp = host.pixels_per_point.clamp(1.0, 3.5);
+        let ppp = host.effective_ppp();
         host.ui.ime_inset_px = (bottom_px.max(0) as f32) / ppp;
     }
 }
@@ -4887,24 +5023,28 @@ mod tests {
             s.script_source = "on once { log(2) }".to_owned();
         }
 
+        let expected_radius = (1.0_f32 + 4.0 + 0.25).sqrt();
+        let fov_rad = scene.params.camera_fov_deg.clamp(15.0, 120.0).to_radians();
+        let expected_dist = ((expected_radius / (fov_rad * 0.5).sin()) * 1.35).clamp(0.35, 2500.0);
+
         host.ui.settings.smooth_camera_focus = true;
         host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(cube_id)]);
         assert_eq!(scene.params.focus_target_goal, Some([4.0, 2.0, -3.0]));
-        assert!((scene.params.focus_distance_goal.unwrap() - 14.0).abs() < 1e-4);
+        assert!((scene.params.focus_distance_goal.unwrap() - expected_dist).abs() < 1e-4);
         for _ in 0..120 {
             scene.params.tick_camera_smooth(0.016);
         }
         assert!((scene.params.camera_target[0] - 4.0).abs() < 1e-2);
         assert!((scene.params.camera_target[1] - 2.0).abs() < 1e-2);
         assert!((scene.params.camera_target[2] + 3.0).abs() < 1e-2);
-        assert!((scene.params.camera_dist - 14.0).abs() < 1e-2);
+        assert!((scene.params.camera_dist - expected_dist).abs() < 1e-2);
 
         host.ui.settings.smooth_camera_focus = false;
         scene.params.camera_target = [0.0, 0.0, 0.0];
         scene.params.camera_dist = 5.0;
         host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(cube_id)]);
         assert_eq!(scene.params.camera_target, [4.0, 2.0, -3.0]);
-        assert!((scene.params.camera_dist - 14.0).abs() < 1e-4);
+        assert!((scene.params.camera_dist - expected_dist).abs() < 1e-4);
         assert!(scene.params.focus_target_goal.is_none());
 
         host.sync_scene_metadata_for_playtest(&mut scene);
@@ -5337,13 +5477,7 @@ f 1 2 3
         assert!(!host.suppress_next_tap_pick);
 
         host.handle_multi_touch(&mut scene, 1, 0, 122.0, 500.0);
-        let (_, origin, cur) = host.editor_left_thumb_ptr.expect("left thumb seeded");
-        assert!((origin.x - 100.0).abs() < 1e-4);
-        assert!((cur.x - 122.0).abs() < 1e-4);
-        assert!(host.editor_dual_thumb_axis[0] > 0.4);
-        host.handle_multi_touch(&mut scene, 1, 1, 122.0, 500.0);
-        assert!(host.editor_left_thumb_ptr.is_none());
-        assert_eq!(host.editor_dual_thumb_axis, [0.0, 0.0]);
+        assert!(host.playtest_pointers.is_empty());
 
         let a = host.ui.scene.add_node(NodeKind::Cube, None);
         let b = host.ui.scene.add_node(NodeKind::Cube, None);
@@ -5569,5 +5703,110 @@ f 5 7 8
         assert!(manifest.contains("90"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn wave2_android_host_text_input_effective_ppp_focus_zoom_and_camera3d() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+
+        host.pending_events.clear();
+        host.push_text_input("line1\r\nline2\r\n");
+        let text_chunks: Vec<String> = host
+            .pending_events
+            .iter()
+            .filter_map(|ev| match ev {
+                egui::Event::Text(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text_chunks, vec!["line1".to_string(), "line2".to_string()]);
+        let enter_events: Vec<bool> = host
+            .pending_events
+            .iter()
+            .filter_map(|ev| match ev {
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed,
+                    ..
+                } => Some(*pressed),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(enter_events, vec![true, false, true, false]);
+
+        host.pixels_per_point = 2.0;
+        host.ui.settings.ui_scale = 1.25;
+        assert!((host.effective_ppp() - 2.5).abs() < 1e-5);
+        host.pending_events.clear();
+        host.push_pointer_event(0, 250.0, 500.0);
+        assert!(matches!(
+            host.pending_events.first(),
+            Some(egui::Event::PointerMoved(p)) if (p.x - 100.0).abs() < 1e-3 && (p.y - 200.0).abs() < 1e-3
+        ));
+
+        let group_id = host.ui.scene.add_node(NodeKind::Node3D, None);
+        if let Some(g) = host.ui.scene.node_by_id_mut(group_id) {
+            g.transform.position = [0.0, 0.0, 0.0];
+        }
+        let mesh_id = host.ui.scene.add_node(NodeKind::Mesh3D, Some(group_id));
+        if let Some(m) = host.ui.scene.node_by_id_mut(mesh_id) {
+            m.transform.position = [10.0, 0.0, 0.0];
+            m.mesh.mesh_path = Some("models/offcenter.glb#sub=0".to_string());
+        }
+        let dummy_mesh = super::Arc::new(super::CpuMesh {
+            positions: vec![[4.0, 0.0, 0.0], [6.0, 2.0, 2.0], [4.0, 2.0, 0.0]],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+        });
+        host.insert_cached_mesh(
+            "models/offcenter.glb#sub=0".to_string(),
+            dummy_mesh,
+            [4.0, 0.0, 0.0],
+            [6.0, 2.0, 2.0],
+            None,
+        );
+        host.ui.selected_node_id = Some(mesh_id);
+        host.ui.scene.select_node(Some(mesh_id));
+        host.sync_gizmo_selection_state(&mut scene.params);
+        assert_eq!(scene.params.selected_origin, Some([15.0, 1.0, 1.0]));
+
+        host.ui.sync_to_live_params(&mut scene.params);
+        host.sync_custom_mesh_bounds(&mut scene.custom_mesh_bounds);
+        scene.objects_in_world_space = true;
+        assert_eq!(
+            scene.selected_world_origin(mesh_id as u64),
+            Some([15.0, 1.0, 1.0])
+        );
+
+        host.ui.settings.smooth_camera_focus = false;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(group_id)]);
+        assert_eq!(scene.params.camera_target, [15.0, 1.0, 1.0]);
+        assert!(scene.params.camera_dist >= 0.35 && scene.params.camera_dist <= 2500.0);
+
+        scene.params.camera_dist = 0.35;
+        let before_target = scene.params.camera_target;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::ZoomCamera(-4.0)]);
+        assert!((scene.params.camera_dist - 0.35).abs() < 1e-4);
+        let moved = (super::Vec3::from_array(scene.params.camera_target)
+            - super::Vec3::from_array(before_target))
+            .length();
+        assert!(moved > 0.01);
+
+        host.ui.scene.nodes.retain(|n| n.kind != NodeKind::Camera);
+        host.ui.workspace_mode = super::WorkspaceMode::Mode3D;
+        host.ui.playtest_running = true;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::StartPlaytest]);
+        assert!(!host.ui.playtest_running);
+        assert!(host.ui.missing_camera_modal);
+        assert!(scene.playtest.is_none());
+
+        host.render_frame();
+        assert!((host.cached_render_params.ui_pixels_per_point - 2.5).abs() < 1e-4);
+        assert_eq!(
+            host.cached_render_params.scene_revision,
+            host.ui.scene_revision
+        );
     }
 }

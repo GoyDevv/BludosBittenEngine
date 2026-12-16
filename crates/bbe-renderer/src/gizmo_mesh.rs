@@ -16,17 +16,24 @@ pub const GIZMO_AXIS_ALL: u32 = 7;
 pub struct GizmoVertex {
     pub position: [f32; 3],
     pub color: [f32; 4],
+    pub axis_id: f32,
 }
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct GizmoUniform {
     pub view_proj: [[f32; 4]; 4],
+    pub ring_alphas: [f32; 4],
+    pub view_dir_and_mode: [f32; 4],
+    pub origin_and_pad: [f32; 4],
 }
 
 pub const GIZMO_WGSL: &str = r#"
 struct GizmoUniform {
     view_proj: mat4x4<f32>,
+    ring_alphas: vec4<f32>,
+    view_dir_and_mode: vec4<f32>,
+    origin_and_pad: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -35,22 +42,49 @@ var<uniform> gizmo: GizmoUniform;
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) color: vec4<f32>,
+    @location(1) local_pos: vec3<f32>,
+    @location(2) axis_id: f32,
 };
 
 @vertex
 fn vs_gizmo(
     @location(0) pos: vec3<f32>,
     @location(1) color: vec4<f32>,
+    @location(2) axis_id: f32,
 ) -> VsOut {
     var out: VsOut;
     out.clip_pos = gizmo.view_proj * vec4<f32>(pos, 1.0);
     out.color = color;
+    out.local_pos = pos - gizmo.origin_and_pad.xyz;
+    out.axis_id = axis_id;
     return out;
 }
 
 @fragment
 fn fs_gizmo(in: VsOut) -> @location(0) vec4<f32> {
-    return in.color;
+    let axis_idx = u32(clamp(in.axis_id + 0.5, 0.0, 3.0));
+    var ring_alpha = gizmo.ring_alphas.w;
+    if (axis_idx == 0u) {
+        ring_alpha = gizmo.ring_alphas.x;
+    } else if (axis_idx == 1u) {
+        ring_alpha = gizmo.ring_alphas.y;
+    } else if (axis_idx == 2u) {
+        ring_alpha = gizmo.ring_alphas.z;
+    }
+    var alpha = in.color.a * ring_alpha;
+    if (gizmo.view_dir_and_mode.w > 0.5) {
+        let lp_len = length(in.local_pos);
+        if (lp_len > 1e-5) {
+            let nd = dot(in.local_pos / lp_len, gizmo.view_dir_and_mode.xyz);
+            if (nd < 0.0) {
+                alpha = alpha * 0.40;
+            }
+        }
+    }
+    if (alpha < 0.02) {
+        discard;
+    }
+    return vec4<f32>(in.color.rgb, alpha);
 }
 "#;
 
@@ -63,6 +97,15 @@ const COLOR_PLANE_XY: [f32; 4] = [0.25, 0.55, 1.0, 0.42];
 const COLOR_PLANE_XZ: [f32; 4] = [0.25, 0.95, 0.30, 0.42];
 const COLOR_PLANE_YZ: [f32; 4] = [1.0, 0.25, 0.25, 0.42];
 const COLOR_PLANE_ACTIVE: [f32; 4] = [1.0, 0.90, 0.20, 0.82];
+
+fn axis_shader_id(axis_id: u32) -> f32 {
+    match axis_id {
+        GIZMO_AXIS_X => 0.0,
+        GIZMO_AXIS_Y => 1.0,
+        GIZMO_AXIS_Z => 2.0,
+        _ => 3.0,
+    }
+}
 
 fn axis_color(axis_id: u32, active_axis: u32) -> [f32; 4] {
     if active_axis == axis_id {
@@ -95,6 +138,7 @@ fn axis_basis(axis_id: u32, rot: Quat) -> (Vec3, Vec3, Vec3) {
     (rot * a, rot * t0, rot * t1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_cylinder(
     verts: &mut Vec<GizmoVertex>,
     indices: &mut Vec<u32>,
@@ -107,6 +151,7 @@ fn push_cylinder(
     radius: f32,
     segments: u32,
     color: [f32; 4],
+    axis_id: f32,
 ) {
     let base = verts.len() as u32;
     for i in 0..segments {
@@ -117,10 +162,12 @@ fn push_cylinder(
         verts.push(GizmoVertex {
             position: p0.to_array(),
             color,
+            axis_id,
         });
         verts.push(GizmoVertex {
             position: p1.to_array(),
             color,
+            axis_id,
         });
     }
     for i in 0..segments {
@@ -133,6 +180,7 @@ fn push_cylinder(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_cone(
     verts: &mut Vec<GizmoVertex>,
     indices: &mut Vec<u32>,
@@ -145,16 +193,19 @@ fn push_cone(
     radius: f32,
     segments: u32,
     color: [f32; 4],
+    axis_id: f32,
 ) {
     let tip_idx = verts.len() as u32;
     verts.push(GizmoVertex {
         position: (origin + axis * tip_dist).to_array(),
         color,
+        axis_id,
     });
     let center_idx = verts.len() as u32;
     verts.push(GizmoVertex {
         position: (origin + axis * base_dist).to_array(),
         color,
+        axis_id,
     });
     let ring_base = verts.len() as u32;
     for i in 0..segments {
@@ -164,6 +215,7 @@ fn push_cone(
         verts.push(GizmoVertex {
             position: p.to_array(),
             color,
+            axis_id,
         });
     }
     for i in 0..segments {
@@ -182,6 +234,7 @@ fn push_oriented_cube(
     rot: Quat,
     half: f32,
     color: [f32; 4],
+    axis_id: f32,
 ) {
     let base = verts.len() as u32;
     let corners = [
@@ -198,6 +251,7 @@ fn push_oriented_cube(
         verts.push(GizmoVertex {
             position: (center + rot * c).to_array(),
             color,
+            axis_id,
         });
     }
     let tris: [[u32; 3]; 12] = [
@@ -219,6 +273,7 @@ fn push_oriented_cube(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_plane_quad(
     verts: &mut Vec<GizmoVertex>,
     indices: &mut Vec<u32>,
@@ -228,6 +283,7 @@ fn push_plane_quad(
     inner: f32,
     outer: f32,
     color: [f32; 4],
+    axis_id: f32,
 ) {
     let base = verts.len() as u32;
     let p0 = origin + u_axis * inner + v_axis * inner;
@@ -238,6 +294,7 @@ fn push_plane_quad(
         verts.push(GizmoVertex {
             position: p.to_array(),
             color,
+            axis_id,
         });
     }
     indices.extend_from_slice(&[
@@ -256,6 +313,7 @@ fn push_plane_quad(
     ]);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_torus_ring(
     verts: &mut Vec<GizmoVertex>,
     indices: &mut Vec<u32>,
@@ -268,6 +326,7 @@ fn push_torus_ring(
     major_segs: u32,
     minor_segs: u32,
     color: [f32; 4],
+    axis_id: f32,
 ) {
     let base = verts.len() as u32;
     for i in 0..major_segs {
@@ -280,6 +339,7 @@ fn push_torus_ring(
             verts.push(GizmoVertex {
                 position: (ring_center + offset).to_array(),
                 color,
+                axis_id,
             });
         }
     }
@@ -308,10 +368,19 @@ pub fn build_translate_gizmo_oriented(
     let mut verts = Vec::with_capacity(320);
     let mut indices = Vec::with_capacity(896);
 
-    push_oriented_cube(&mut verts, &mut indices, orig, rot, 0.060 * s, COLOR_CENTER);
+    push_oriented_cube(
+        &mut verts,
+        &mut indices,
+        orig,
+        rot,
+        0.060 * s,
+        COLOR_CENTER,
+        3.0,
+    );
     for axis_id in 1..=3 {
         let (axis, t0, t1) = axis_basis(axis_id, rot);
         let color = axis_color(axis_id, active_axis);
+        let shader_axis = axis_shader_id(axis_id);
         push_cylinder(
             &mut verts,
             &mut indices,
@@ -324,6 +393,7 @@ pub fn build_translate_gizmo_oriented(
             0.026 * s,
             10,
             color,
+            shader_axis,
         );
         push_cone(
             &mut verts,
@@ -337,6 +407,7 @@ pub fn build_translate_gizmo_oriented(
             0.075 * s,
             12,
             color,
+            shader_axis,
         );
     }
 
@@ -354,6 +425,7 @@ pub fn build_translate_gizmo_oriented(
         inner,
         outer,
         plane_color(GIZMO_AXIS_XY, active_axis),
+        3.0,
     );
     push_plane_quad(
         &mut verts,
@@ -364,6 +436,7 @@ pub fn build_translate_gizmo_oriented(
         inner,
         outer,
         plane_color(GIZMO_AXIS_XZ, active_axis),
+        3.0,
     );
     push_plane_quad(
         &mut verts,
@@ -374,6 +447,7 @@ pub fn build_translate_gizmo_oriented(
         inner,
         outer,
         plane_color(GIZMO_AXIS_YZ, active_axis),
+        3.0,
     );
 
     (verts, indices)
@@ -402,6 +476,7 @@ pub fn build_rotate_gizmo_oriented(
     for axis_id in 1..=3 {
         let (normal, t0, t1) = axis_basis(axis_id, rot);
         let color = axis_color(axis_id, active_axis);
+        let shader_axis = axis_shader_id(axis_id);
         push_torus_ring(
             &mut verts,
             &mut indices,
@@ -414,6 +489,7 @@ pub fn build_rotate_gizmo_oriented(
             36,
             8,
             color,
+            shader_axis,
         );
     }
 
@@ -445,10 +521,19 @@ pub fn build_scale_gizmo_oriented(
     } else {
         COLOR_CENTER
     };
-    push_oriented_cube(&mut verts, &mut indices, orig, rot, 0.090 * s, center_color);
+    push_oriented_cube(
+        &mut verts,
+        &mut indices,
+        orig,
+        rot,
+        0.090 * s,
+        center_color,
+        3.0,
+    );
     for axis_id in 1..=3 {
         let (axis, t0, t1) = axis_basis(axis_id, rot);
         let color = axis_color(axis_id, active_axis);
+        let shader_axis = axis_shader_id(axis_id);
         push_cylinder(
             &mut verts,
             &mut indices,
@@ -461,6 +546,7 @@ pub fn build_scale_gizmo_oriented(
             0.026 * s,
             10,
             color,
+            shader_axis,
         );
         push_oriented_cube(
             &mut verts,
@@ -469,6 +555,7 @@ pub fn build_scale_gizmo_oriented(
             rot,
             0.068 * s,
             color,
+            shader_axis,
         );
     }
 
@@ -486,7 +573,7 @@ pub fn build_scale_gizmo(
 #[cfg(test)]
 mod tests {
     use super::{
-        COLOR_ACTIVE, COLOR_PLANE_ACTIVE, GIZMO_AXIS_ALL, GIZMO_AXIS_XY, GIZMO_WGSL,
+        COLOR_ACTIVE, COLOR_PLANE_ACTIVE, GIZMO_AXIS_ALL, GIZMO_AXIS_XY, GIZMO_WGSL, GizmoVertex,
         build_rotate_gizmo, build_rotate_gizmo_oriented, build_scale_gizmo,
         build_scale_gizmo_oriented, build_translate_gizmo, build_translate_gizmo_oriented,
     };
@@ -498,6 +585,7 @@ mod tests {
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
         assert!(compiled.glsl_vs.contains("#version 300 es"));
         assert!(compiled.glsl_fs.contains("#version 300 es"));
+        assert_eq!(std::mem::size_of::<GizmoVertex>(), 32);
     }
 
     #[test]
@@ -531,5 +619,8 @@ mod tests {
             build_rotate_gizmo_oriented([0.0, 0.0, 0.0], [15.0, 45.0, 0.0], 1.0, 2);
         assert!(!r_verts.is_empty());
         assert!(!r_idx.is_empty());
+        assert!(r_verts.iter().any(|v| (v.axis_id - 0.0).abs() < 1e-6));
+        assert!(r_verts.iter().any(|v| (v.axis_id - 1.0).abs() < 1e-6));
+        assert!(r_verts.iter().any(|v| (v.axis_id - 2.0).abs() < 1e-6));
     }
 }

@@ -22,7 +22,7 @@ use crate::viewport::{
     bottom_action_pill_rect, camera_focus_lock_enabled, render_2d_canvas,
     render_3d_viewport_overlay, set_camera_focus_lock,
 };
-use bbe_bb::{LineIndex, compile_source};
+use bbe_bb::{LineIndex, Severity, Span, compile_source};
 use bbe_engine::PlaytestState;
 use bbe_renderer::mesh::{LiveLight, LiveSceneObject};
 use bbe_renderer::vulkan_live::{CustomPostFxPassSpec, DebugWireframeCollider, LiveSceneParams, PlaytestCameraOverride};
@@ -77,7 +77,7 @@ pub enum BottomTab {
     Script,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ScriptTab {
     Main,
     Node(u32),
@@ -94,6 +94,22 @@ pub enum ConsoleLevel {
 pub struct ConsoleEntry {
     pub level: ConsoleLevel,
     pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptDiagnostic {
+    pub span: Span,
+    pub line: u32,
+    pub col: u32,
+    pub message: String,
+    pub help: Option<String>,
+    pub is_warning: bool,
+}
+
+impl ScriptDiagnostic {
+    pub fn formatted(&self) -> String {
+        format!("L{}:{} {}", self.line, self.col, self.message)
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -333,6 +349,7 @@ pub struct BbeStudioUi {
     pub settings_modal: bool,
     pub save_prefab_modal: bool,
     pub confirm_quit_open: bool,
+    pub missing_camera_modal: bool,
     pub prefab_name_buf: String,
     pub tilemap_erase_mode: bool,
     pub console_logs: Vec<ConsoleEntry>,
@@ -346,7 +363,7 @@ pub struct BbeStudioUi {
     pub ui_drag_state: Option<UiDragState>,
     pub gizmo_drag_start: Option<[f32; 2]>,
     pub particle_burst_timer: f32,
-    pub syntax_diagnostics: Vec<String>,
+    pub syntax_diagnostics: Vec<ScriptDiagnostic>,
     pub joystick_axis: [f32; 2],
     pub pressed_ui_buttons: HashSet<u32>,
     pub scene_revision: u64,
@@ -464,6 +481,7 @@ impl BbeStudioUi {
             settings_modal: false,
             save_prefab_modal: false,
             confirm_quit_open: false,
+            missing_camera_modal: false,
             prefab_name_buf: String::new(),
             tilemap_erase_mode: false,
             console_logs: vec![ConsoleEntry {
@@ -541,6 +559,7 @@ impl BbeStudioUi {
             || self.rename_scene_modal.is_some()
             || self.save_prefab_modal
             || self.confirm_quit_open
+            || self.missing_camera_modal
     }
 
     pub fn handle_back_pressed(
@@ -553,6 +572,10 @@ impl BbeStudioUi {
                 ctx.memory_mut(|m| m.surrender_focus(focused_id));
                 return true;
             }
+        }
+        if self.missing_camera_modal {
+            self.missing_camera_modal = false;
+            return true;
         }
         if self.confirm_quit_open {
             self.confirm_quit_open = false;
@@ -1536,7 +1559,16 @@ impl BbeStudioUi {
         }
     }
 
+    pub fn is_playtest_foreground(&self) -> bool {
+        self.playtest_running && self.playtest_window_mode == PlaytestWindowMode::Windowed
+    }
+
     pub fn start_playtest(&mut self, actions: &mut Vec<StudioAction>) {
+        if self.workspace_mode == WorkspaceMode::Mode3D && self.scene.active_camera_3d().is_none() {
+            self.missing_camera_modal = true;
+            self.log_warn("Playtest requires a Camera3D node in the scene.");
+            return;
+        }
         self.playtest_running = true;
         self.playtest_paused = false;
         self.playtest_window_mode = PlaytestWindowMode::Fullscreen;
@@ -1624,8 +1656,14 @@ impl BbeStudioUi {
             let lines = LineIndex::new(&src);
             for d in diags {
                 let (line, col) = lines.line_col(d.span.start);
-                let msg = format!("L{line}:{col} {}", d.message);
-                self.syntax_diagnostics.push(msg);
+                self.syntax_diagnostics.push(ScriptDiagnostic {
+                    span: d.span,
+                    line,
+                    col,
+                    message: d.message,
+                    help: d.help,
+                    is_warning: d.severity == Severity::Warning,
+                });
             }
         }
     }
@@ -1834,25 +1872,19 @@ impl BbeStudioUi {
         params.highlight_selected =
             self.settings.highlight_selected_outline && !self.playtest_running && !selected_is_env;
 
+        params.playtest_foreground = self.is_playtest_foreground();
+        params.scene_revision = self.scene_revision;
         params.active_camera_override = if self.playtest_running {
-            self.scene
-                .nodes
-                .iter()
-                .find(|n| {
-                    self.scene.is_effectively_visible(n.id)
-                        && n.kind == NodeKind::Camera
-                        && n.camera.is_active
-                })
-                .map(|cam| {
-                    let wt = self.scene.world_transform(cam.id);
-                    PlaytestCameraOverride {
-                        position: wt.position,
-                        rotation_deg: wt.rotation_deg,
-                        fov_deg: cam.camera.fov_deg,
-                        near_clip: cam.camera.near_clip,
-                        far_clip: cam.camera.far_clip,
-                    }
-                })
+            self.scene.active_camera_3d().map(|cam| {
+                let wt = self.scene.world_transform(cam.id);
+                PlaytestCameraOverride {
+                    position: wt.position,
+                    rotation_deg: wt.rotation_deg,
+                    fov_deg: cam.camera.fov_deg,
+                    near_clip: cam.camera.near_clip,
+                    far_clip: cam.camera.far_clip,
+                }
+            })
         } else {
             None
         };
@@ -2077,10 +2109,6 @@ impl BbeStudioUi {
             self.theme_applied = true;
         }
         self.script_editor_focused = false;
-        let desired_zoom = self.settings.ui_scale.clamp(0.75, 1.5);
-        if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
-            ctx.set_zoom_factor(desired_zoom);
-        }
 
         let frame_dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.1);
         if self.settings.autosave_enabled
@@ -2168,8 +2196,7 @@ impl BbeStudioUi {
                 let outer = ui.clip_rect();
                 let mut area = ui.max_rect();
                 if self.ime_inset_px > 0.0 {
-                    let inset_pts = (self.ime_inset_px / pixels_per_point.max(1.0)).max(0.0);
-                    area.max.y = (area.max.y - inset_pts).max(area.min.y + 80.0);
+                    area.max.y = (area.max.y - self.ime_inset_px).max(area.min.y + 80.0);
                 }
                 let (initial_dock_area, _, _, initial_zones) =
                     self.compute_effective_dock_layout(area);
@@ -3735,11 +3762,13 @@ impl BbeStudioUi {
                                     {
                                         match idx {
                                             0 => {
+                                                self.ui_overlay_enabled = false;
                                                 self.script_mode_active = false;
                                                 self.top_ribbon_tab = 0;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                             }
                                             1 => {
+                                                self.ui_overlay_enabled = false;
                                                 self.script_mode_active = false;
                                                 self.top_ribbon_tab = 1;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
@@ -3774,11 +3803,22 @@ impl BbeStudioUi {
                                             }
                                             2 => {
                                                 self.script_mode_active = false;
-                                                self.top_ribbon_tab = 2;
                                                 self.ui_overlay_enabled = !self.ui_overlay_enabled;
+                                                self.top_ribbon_tab = if self.ui_overlay_enabled {
+                                                    2
+                                                } else {
+                                                    0
+                                                };
                                             }
                                             3 => {
                                                 self.script_mode_active = !self.script_mode_active;
+                                                self.top_ribbon_tab = if self.script_mode_active {
+                                                    3
+                                                } else if self.ui_overlay_enabled {
+                                                    2
+                                                } else {
+                                                    0
+                                                };
                                             }
                                             _ => {}
                                         }
@@ -4352,6 +4392,75 @@ impl BbeStudioUi {
 
         if self.add_node_popup_open {
             render_create_node_modal(self, ctx);
+        }
+
+        if self.missing_camera_modal {
+            let mut close = false;
+            let mut add_and_play = false;
+            let outcome = show_draggable_modal(
+                ctx,
+                "bbe_missing_camera_modal",
+                "Camera3D Required",
+                vec2(340.0, 148.0),
+                false,
+                |ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Playtest requires a Camera3D node in the scene.")
+                            .size(11.0)
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Add an active Camera3D now to launch Playtest from its viewpoint.",
+                        )
+                        .size(10.0)
+                        .color(Palette::TEXT_MUTED),
+                    );
+                },
+                |ui| {
+                    let add_btn = Button::new(
+                        RichText::new(format!("{} Add Camera3D", icons::PLUS))
+                            .size(10.5)
+                            .strong()
+                            .color(Palette::BG_DEEP),
+                    )
+                    .fill(Palette::ACCENT)
+                    .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add_sized(vec2(126.0, 24.0), add_btn).clicked() {
+                        add_and_play = true;
+                    }
+                    let cancel_btn = Button::new(
+                        RichText::new("Cancel")
+                            .size(10.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .corner_radius(CornerRadius::same(5));
+                    if ui.add_sized(vec2(68.0, 24.0), cancel_btn).clicked() {
+                        close = true;
+                    }
+                },
+            );
+            if add_and_play {
+                self.push_undo();
+                let cam_id = self.scene.add_node(NodeKind::Camera, None);
+                for node in &mut self.scene.nodes {
+                    if node.kind == NodeKind::Camera {
+                        node.camera.is_active = node.id == cam_id;
+                    }
+                }
+                self.selected_node_id = Some(cam_id);
+                self.scene.select_node(Some(cam_id));
+                self.dirty = true;
+                self.missing_camera_modal = false;
+                self.start_playtest(actions);
+            } else if close || outcome.closed {
+                self.missing_camera_modal = false;
+            }
         }
 
         if self.create_project_modal {

@@ -526,7 +526,6 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
                                                 ui.add(
                                                     Label::new(
                                                         RichText::new(kind.badge())
-                                                            .monospace()
                                                             .size(9.0)
                                                             .color(Palette::TEXT_MUTED),
                                                     )
@@ -861,7 +860,6 @@ pub fn render_explorer_context_menu(
                             ui.add(
                                 Label::new(
                                     RichText::new(node.kind.badge())
-                                        .monospace()
                                         .size(8.5)
                                         .color(Palette::TEXT_MUTED),
                                 )
@@ -2034,7 +2032,7 @@ fn render_tree_node(
                     ui.spacing_mut().item_spacing.x = 2.0;
                     if node.kind != NodeKind::Environment && (node.locked || (is_selected && !multi_mode)) {
                         let lock_ic = if node.locked { icons::LOCK } else { icons::UNLOCK };
-                        let lock_col = if node.locked { Palette::AMBER } else { Palette::TEXT_MUTED };
+                        let lock_col = if node.locked { Palette::ACCENT } else { Palette::TEXT_MUTED };
                         if ui
                             .add(
                                 Button::new(RichText::new(lock_ic).size(10.0).color(lock_col))

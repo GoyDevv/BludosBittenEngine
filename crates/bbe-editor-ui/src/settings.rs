@@ -3,8 +3,8 @@ use crate::modal::show_draggable_modal;
 use crate::model::ProjectSettings;
 use crate::theme::{Palette, apply_input_visuals};
 use egui::{
-    Align, Button, ComboBox, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
-    ScrollArea, Sense, Slider, Stroke, TextEdit, UiBuilder, pos2, vec2,
+    Align, Button, ComboBox, CornerRadius, DragValue, FontId, Frame, Layout, Margin, Rect,
+    RichText, ScrollArea, Sense, Slider, Stroke, TextEdit, UiBuilder, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
@@ -443,34 +443,16 @@ pub fn reset_project_category(ps: &mut ProjectSettings, category: SettingsCatego
     true
 }
 
-const RESET_BTN_W: f32 = 22.0;
 const SETTING_ROW_H: f32 = 26.0;
-
-fn render_reset_slot(ui: &mut egui::Ui, is_modified: bool) -> bool {
-    if is_modified {
-        let btn = Button::new(
-            RichText::new(icons::ROTATE_CCW)
-                .size(11.0)
-                .color(Palette::AMBER),
-        )
-        .fill(Palette::BG_SURFACE)
-        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
-        .corner_radius(CornerRadius::same(4));
-        ui.add_sized(vec2(RESET_BTN_W, 20.0), btn)
-            .on_hover_text("Reset to default")
-            .clicked()
-    } else {
-        ui.allocate_exact_size(vec2(RESET_BTN_W, 20.0), Sense::hover());
-        false
-    }
-}
+const SETTING_RIGHT_PAD: f32 = 6.0;
+const SETTING_VAL_BOX_W: f32 = 88.0;
 
 fn render_setting_row(
     ui: &mut egui::Ui,
     label: &str,
     is_modified: bool,
     control: impl FnOnce(&mut egui::Ui) -> bool,
-) -> (bool, bool) {
+) -> bool {
     let avail_w = ui.available_width().max(180.0);
     let (row_rect, _) = ui.allocate_exact_size(vec2(avail_w, SETTING_ROW_H), Sense::hover());
 
@@ -482,17 +464,16 @@ fn render_setting_row(
         Stroke::new(1.0_f32, Palette::ROW_SEP),
     );
 
-    let reset_left = (row_rect.right() - RESET_BTN_W).max(row_rect.left() + 80.0);
-    let label_w = ((avail_w - RESET_BTN_W - 12.0) * 0.44).clamp(96.0, 176.0);
+    let right_edge = (row_rect.right() - SETTING_RIGHT_PAD).max(row_rect.left() + 80.0);
+    let label_w = ((avail_w - SETTING_RIGHT_PAD - 12.0) * 0.42).clamp(92.0, 168.0);
     let label_rect = Rect::from_min_max(
         row_rect.min,
-        pos2((row_rect.left() + label_w).min(reset_left - 8.0), row_rect.max.y),
+        pos2((row_rect.left() + label_w).min(right_edge - 8.0), row_rect.max.y),
     );
     let control_rect = Rect::from_min_max(
         pos2(label_rect.right() + 6.0, row_rect.min.y),
-        pos2((reset_left - 6.0).max(label_rect.right() + 12.0), row_rect.max.y),
+        pos2(right_edge.max(label_rect.right() + 12.0), row_rect.max.y),
     );
-    let reset_rect = Rect::from_min_max(pos2(reset_left, row_rect.min.y), row_rect.max);
 
     ui.scope_builder(
         UiBuilder::new()
@@ -525,18 +506,7 @@ fn render_setting_row(
         },
     );
 
-    let mut reset_clicked = false;
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(reset_rect)
-            .layout(Layout::right_to_left(Align::Center)),
-        |ui| {
-            ui.shrink_clip_rect(reset_rect);
-            reset_clicked = render_reset_slot(ui, is_modified);
-        },
-    );
-
-    (control_changed, reset_clicked)
+    control_changed
 }
 
 pub fn setting_bool_row(
@@ -546,16 +516,11 @@ pub fn setting_bool_row(
     default_val: bool,
 ) -> bool {
     let is_modified = *value != default_val;
-    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
+    render_setting_row(ui, label, is_modified, |ui| {
         let text = if *value { "Enabled" } else { "Disabled" };
         let resp = ui.checkbox(value, RichText::new(text).size(10.0).color(Palette::TEXT_MUTED));
         resp.changed()
-    });
-    if reset_clicked {
-        *value = default_val;
-        changed = true;
-    }
-    changed
+    })
 }
 
 pub fn setting_slider_row(
@@ -568,20 +533,45 @@ pub fn setting_slider_row(
     suffix: &str,
 ) -> bool {
     let is_modified = f32_differs(*value, default_val);
-    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
-        let slider_w = (ui.available_width() - 62.0).max(56.0);
-        ui.spacing_mut().slider_width = slider_w;
-        let mut slider = Slider::new(value, range).step_by(step);
-        if !suffix.is_empty() {
-            slider = slider.suffix(suffix);
-        }
-        ui.add(slider).changed()
-    });
-    if reset_clicked {
-        *value = default_val;
-        changed = true;
-    }
-    changed
+    render_setting_row(ui, label, is_modified, |ui| {
+        let full = ui.available_rect_before_wrap();
+        let gap = 6.0;
+        let val_w = SETTING_VAL_BOX_W.min((full.width() - 48.0).max(56.0));
+        let track_w = (full.width() - val_w - gap).max(36.0);
+        let track_rect = Rect::from_min_size(full.min, vec2(track_w, full.height()));
+        let val_rect = Rect::from_min_size(
+            pos2(track_rect.right() + gap, full.min.y),
+            vec2(val_w, full.height()),
+        );
+        let mut changed = false;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(track_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().slider_width = (track_w - 4.0).max(32.0);
+                let slider = Slider::new(value, range.clone())
+                    .step_by(step)
+                    .show_value(false);
+                changed |= ui.add(slider).changed();
+            },
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(val_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                let mut drag = DragValue::new(value)
+                    .range(range)
+                    .speed(step.max(0.005));
+                if !suffix.is_empty() {
+                    drag = drag.suffix(suffix);
+                }
+                changed |= ui.add_sized(vec2(val_w, 20.0), drag).changed();
+            },
+        );
+        changed
+    })
 }
 
 pub fn setting_u32_row(
@@ -593,20 +583,41 @@ pub fn setting_u32_row(
     suffix: &str,
 ) -> bool {
     let is_modified = *value != default_val;
-    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
-        let slider_w = (ui.available_width() - 62.0).max(56.0);
-        ui.spacing_mut().slider_width = slider_w;
-        let mut slider = Slider::new(value, range);
-        if !suffix.is_empty() {
-            slider = slider.suffix(suffix);
-        }
-        ui.add(slider).changed()
-    });
-    if reset_clicked {
-        *value = default_val;
-        changed = true;
-    }
-    changed
+    render_setting_row(ui, label, is_modified, |ui| {
+        let full = ui.available_rect_before_wrap();
+        let gap = 6.0;
+        let val_w = SETTING_VAL_BOX_W.min((full.width() - 48.0).max(56.0));
+        let track_w = (full.width() - val_w - gap).max(36.0);
+        let track_rect = Rect::from_min_size(full.min, vec2(track_w, full.height()));
+        let val_rect = Rect::from_min_size(
+            pos2(track_rect.right() + gap, full.min.y),
+            vec2(val_w, full.height()),
+        );
+        let mut changed = false;
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(track_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                ui.spacing_mut().slider_width = (track_w - 4.0).max(32.0);
+                let slider = Slider::new(value, range.clone()).show_value(false);
+                changed |= ui.add(slider).changed();
+            },
+        );
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(val_rect)
+                .layout(Layout::left_to_right(Align::Center)),
+            |ui| {
+                let mut drag = DragValue::new(value).range(range).speed(1.0);
+                if !suffix.is_empty() {
+                    drag = drag.suffix(suffix);
+                }
+                changed |= ui.add_sized(vec2(val_w, 20.0), drag).changed();
+            },
+        );
+        changed
+    })
 }
 
 pub fn setting_combo_row(
@@ -618,7 +629,7 @@ pub fn setting_combo_row(
     options: &[(u32, &str)],
 ) -> bool {
     let is_modified = *value != default_val;
-    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
+    render_setting_row(ui, label, is_modified, |ui| {
         let selected_label = options
             .iter()
             .find(|(v, _)| *v == *value)
@@ -644,12 +655,7 @@ pub fn setting_combo_row(
                 }
             });
         local_changed
-    });
-    if reset_clicked {
-        *value = default_val;
-        changed = true;
-    }
-    changed
+    })
 }
 
 pub fn setting_text_row(
@@ -658,7 +664,7 @@ pub fn setting_text_row(
     value: &mut String,
     hint: &str,
 ) -> bool {
-    let (changed, _) = render_setting_row(ui, label, false, |ui| {
+    render_setting_row(ui, label, false, |ui| {
         let w = ui.available_width().max(80.0);
         ui.add(
             TextEdit::singleline(value)
@@ -667,8 +673,7 @@ pub fn setting_text_row(
                 .font(FontId::proportional(10.5)),
         )
         .changed()
-    });
-    changed
+    })
 }
 
 pub fn setting_string_combo_row(
@@ -680,7 +685,7 @@ pub fn setting_string_combo_row(
     options: &[&str],
 ) -> bool {
     let is_modified = value.as_str() != default_val;
-    let (mut changed, reset_clicked) = render_setting_row(ui, label, is_modified, |ui| {
+    render_setting_row(ui, label, is_modified, |ui| {
         let mut local_changed = false;
         let combo_w = ui.available_width().clamp(84.0, 172.0);
         ComboBox::from_id_salt(id_salt)
@@ -700,12 +705,7 @@ pub fn setting_string_combo_row(
                 }
             });
         local_changed
-    });
-    if reset_clicked {
-        *value = default_val.to_string();
-        changed = true;
-    }
-    changed
+    })
 }
 
 fn render_section_header(ui: &mut egui::Ui, title: &str) {
@@ -799,7 +799,7 @@ fn render_studio_category_content(
                 "UI Scale",
                 &mut settings.ui_scale,
                 d.ui_scale,
-                0.75..=1.5,
+                0.80..=1.25,
                 0.05,
                 "x",
             );
@@ -1368,7 +1368,7 @@ fn render_settings_shell(
                                 ui.painter().circle_filled(
                                     pos2(btn_rect.right() - 8.0, btn_rect.center().y),
                                     2.5,
-                                    Palette::AMBER,
+                                    Palette::TEXT_SECONDARY,
                                 );
                             }
                             if resp.clicked() {
@@ -1385,7 +1385,7 @@ fn render_settings_shell(
                         .id_salt((modal_id, "content_scroll", *active_tab as u8))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                            ui.set_width((ui.available_width() - 6.0).max(180.0));
                             if render_content(ui, *active_tab, &mut close_requested) {
                                 changed = true;
                             }
@@ -1432,7 +1432,7 @@ fn render_settings_shell(
                 RichText::new(format!("{} Reset Tab", icons::ROTATE_CCW))
                     .size(10.0)
                     .color(if tab_modified {
-                        Palette::AMBER
+                        Palette::TEXT_PRIMARY
                     } else {
                         Palette::TEXT_MUTED
                     }),
@@ -1695,18 +1695,18 @@ mod tests {
         }
 
         let mut bool_val = false;
-        let mut reset_pos = None;
+        let mut toggle_pos = None;
         let mut raw = RawInput::default();
         raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 260.0)));
         let _ = ctx.run(raw, |c| {
             egui::CentralPanel::default().show(c, |ui| {
                 let _ = setting_bool_row(ui, "Autosave", &mut bool_val, true);
                 let last_row = ui.min_rect();
-                reset_pos = Some(pos2(last_row.right() - 11.0, last_row.top() + 13.0));
+                toggle_pos = Some(pos2(last_row.left() + 190.0, last_row.top() + 13.0));
             });
         });
 
-        let click_pt = reset_pos.expect("reset button position");
+        let click_pt = toggle_pos.expect("toggle checkbox position");
         let mut changed_on_click = false;
         for pressed in [true, false] {
             let mut click_raw = RawInput::default();

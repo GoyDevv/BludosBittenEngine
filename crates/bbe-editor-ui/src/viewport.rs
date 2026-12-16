@@ -58,290 +58,6 @@ pub fn set_camera_focus_lock(ctx: &egui::Context, enabled: bool) {
     });
 }
 
-const THUMBSTICK_STATE_ID: &str = "bbe_editor_dynamic_thumbstick";
-const THUMBSTICK_PENDING_ID: &str = "bbe_editor_dynamic_thumbstick_pending";
-const THUMBSTICK_ELEVATION_ID: &str = "bbe_editor_thumbstick_elevation";
-const THUMBSTICK_MAX_RADIUS: f32 = 44.0;
-const THUMBSTICK_KNOB_RADIUS: f32 = 18.0;
-const THUMBSTICK_DRAG_THRESHOLD: f32 = 4.0;
-const THUMBSTICK_HOLD_SECS: f64 = 0.14;
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct DynamicThumbstickState {
-    pub active: bool,
-    pub origin: egui::Pos2,
-    pub current: egui::Pos2,
-    pub axis: [f32; 2],
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ThumbstickPending {
-    press_pos: egui::Pos2,
-    origin: egui::Pos2,
-    press_time: f64,
-}
-
-#[allow(dead_code)]
-pub fn editor_thumbstick_axis(ctx: &egui::Context) -> [f32; 2] {
-    ctx.data(|d| {
-        d.get_temp::<DynamicThumbstickState>(Id::new(THUMBSTICK_STATE_ID))
-            .filter(|s| s.active)
-            .map(|s| s.axis)
-            .unwrap_or([0.0, 0.0])
-    })
-}
-
-#[allow(dead_code)]
-pub fn editor_thumbstick_active(ctx: &egui::Context) -> bool {
-    ctx.data(|d| {
-        d.get_temp::<DynamicThumbstickState>(Id::new(THUMBSTICK_STATE_ID))
-            .is_some_and(|s| s.active)
-    })
-}
-
-#[allow(dead_code)]
-pub fn editor_thumbstick_elevation(ctx: &egui::Context) -> f32 {
-    ctx.data(|d| {
-        d.get_temp::<f32>(Id::new(THUMBSTICK_ELEVATION_ID))
-            .unwrap_or(0.0)
-    })
-}
-
-fn thumbstick_activation_rect(vp_rect: Rect) -> Rect {
-    let min_x = vp_rect.left() + 52.0;
-    let max_x = (vp_rect.left() + (vp_rect.width() * 0.36).clamp(110.0, 220.0)).max(min_x);
-    let max_y = (vp_rect.bottom() - 8.0).max(vp_rect.top());
-    let min_y = (vp_rect.bottom() - (vp_rect.height() * 0.42).clamp(110.0, 200.0))
-        .clamp(vp_rect.top(), max_y);
-    Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y)).intersect(vp_rect)
-}
-
-fn clamp_thumbstick_origin(vp_rect: Rect, pos: Pos2) -> Pos2 {
-    let pad = THUMBSTICK_MAX_RADIUS + 4.0;
-    let min_x = (vp_rect.left() + pad).min(vp_rect.center().x);
-    let max_x = (vp_rect.right() - pad).max(vp_rect.center().x);
-    let min_y = (vp_rect.top() + pad).min(vp_rect.center().y);
-    let max_y = (vp_rect.bottom() - pad).max(vp_rect.center().y);
-    pos2(pos.x.clamp(min_x, max_x), pos.y.clamp(min_y, max_y))
-}
-
-fn compute_thumbstick_drag(origin: Pos2, pointer: Pos2, max_radius: f32) -> (Pos2, [f32; 2]) {
-    let r = max_radius.max(1.0);
-    let d = pointer - origin;
-    let len = d.length();
-    let clamped = if len > r && len > 1e-4 {
-        d * (r / len)
-    } else {
-        d
-    };
-    let current = origin + clamped;
-    let axis = [
-        (clamped.x / r).clamp(-1.0, 1.0),
-        (-clamped.y / r).clamp(-1.0, 1.0),
-    ];
-    (current, axis)
-}
-
-fn update_and_render_dynamic_thumbstick(
-    studio: &BbeStudioUi,
-    ui: &mut egui::Ui,
-    vp_rect: Rect,
-    tool_rect: Rect,
-    bottom_pill_rect: Option<Rect>,
-    blocked_by_overlay: bool,
-    _actions: &mut Vec<StudioAction>,
-) -> (bool, bool) {
-    let ctx = ui.ctx();
-    if studio.playtest_running
-        || studio.any_modal_open()
-        || studio.panel_layout.active_splitter.is_some()
-        || studio.ui_drag_state.is_some()
-    {
-        ctx.data_mut(|d| {
-            d.insert_temp(Id::new(THUMBSTICK_STATE_ID), DynamicThumbstickState::default());
-            d.insert_temp(Id::new(THUMBSTICK_ELEVATION_ID), 0.0_f32);
-            d.remove::<ThumbstickPending>(Id::new(THUMBSTICK_PENDING_ID));
-        });
-        return (false, false);
-    }
-
-    let mut state = ctx
-        .data(|d| d.get_temp::<DynamicThumbstickState>(Id::new(THUMBSTICK_STATE_ID)))
-        .unwrap_or_default();
-    let mut pending = ctx.data(|d| d.get_temp::<ThumbstickPending>(Id::new(THUMBSTICK_PENDING_ID)));
-
-    let (primary_pressed, primary_down, pointer_pos, now) = ui.input(|i| {
-        (
-            i.pointer.primary_pressed(),
-            i.pointer.primary_down(),
-            i.pointer.interact_pos(),
-            i.time,
-        )
-    });
-
-    let zone = thumbstick_activation_rect(vp_rect);
-    let in_zone = |p: Pos2| {
-        zone.contains(p)
-            && !tool_rect.contains(p)
-            && !bottom_pill_rect.is_some_and(|r| r.contains(p))
-    };
-
-    let mut consumed = false;
-    let mut suppress_orbit = false;
-
-    if !primary_down {
-        if state.active {
-            consumed = true;
-        }
-        state = DynamicThumbstickState::default();
-        pending = None;
-    } else {
-        if primary_pressed && !state.active && !blocked_by_overlay {
-            if let Some(p) = pointer_pos {
-                if in_zone(p) {
-                    pending = Some(ThumbstickPending {
-                        press_pos: p,
-                        origin: clamp_thumbstick_origin(vp_rect, p),
-                        press_time: now,
-                    });
-                }
-            }
-        }
-
-        if state.active {
-            if let Some(p) = pointer_pos {
-                let (current, axis) =
-                    compute_thumbstick_drag(state.origin, p, THUMBSTICK_MAX_RADIUS);
-                state.current = current;
-                state.axis = axis;
-            }
-            consumed = true;
-            suppress_orbit = true;
-        } else if let Some(pend) = pending {
-            suppress_orbit = true;
-            if let Some(p) = pointer_pos {
-                let dist = (p - pend.press_pos).length();
-                let held = (now - pend.press_time) >= THUMBSTICK_HOLD_SECS;
-                if dist > THUMBSTICK_DRAG_THRESHOLD || held {
-                    let (current, axis) =
-                        compute_thumbstick_drag(pend.origin, p, THUMBSTICK_MAX_RADIUS);
-                    state = DynamicThumbstickState {
-                        active: true,
-                        origin: pend.origin,
-                        current,
-                        axis,
-                    };
-                    consumed = true;
-                }
-            }
-        }
-    }
-
-    ctx.data_mut(|d| {
-        d.insert_temp(Id::new(THUMBSTICK_STATE_ID), state);
-        if let Some(pend) = pending {
-            d.insert_temp(Id::new(THUMBSTICK_PENDING_ID), pend);
-        } else {
-            d.remove::<ThumbstickPending>(Id::new(THUMBSTICK_PENDING_ID));
-        }
-    });
-
-    let mut elevation = 0.0_f32;
-    if state.active {
-        set_camera_focus_lock(ctx, false);
-        let painter = ui.painter().with_clip_rect(vp_rect);
-        painter.circle(
-            state.origin,
-            THUMBSTICK_MAX_RADIUS,
-            Color32::from_rgba_unmultiplied(18, 21, 28, 132),
-            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(232, 238, 248, 178)),
-        );
-        painter.circle_stroke(
-            state.origin,
-            THUMBSTICK_MAX_RADIUS * 0.62,
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
-        );
-        let tick_offset = THUMBSTICK_MAX_RADIUS - 11.0;
-        let tick_col = Color32::from_rgba_unmultiplied(230, 236, 246, 145);
-        for offset in [
-            vec2(0.0, -tick_offset),
-            vec2(0.0, tick_offset),
-            vec2(-tick_offset, 0.0),
-            vec2(tick_offset, 0.0),
-        ] {
-            painter.circle_filled(state.origin + offset, 2.0, tick_col);
-        }
-        painter.circle_filled(
-            state.current,
-            THUMBSTICK_KNOB_RADIUS + 3.5,
-            Color32::from_rgba_unmultiplied(236, 242, 252, 42),
-        );
-        painter.circle(
-            state.current,
-            THUMBSTICK_KNOB_RADIUS,
-            Color32::from_rgba_unmultiplied(236, 240, 248, 172),
-            Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 228)),
-        );
-        painter.circle_filled(
-            state.current - vec2(4.0, 4.0),
-            5.0,
-            Color32::from_rgba_unmultiplied(255, 255, 255, 68),
-        );
-        let elev_x = (state.origin.x + THUMBSTICK_MAX_RADIUS + 26.0)
-            .min(vp_rect.right() - 22.0);
-        let up_min_y = vp_rect.top() + 20.0;
-        let up_max_y = (vp_rect.bottom() - 56.0).max(up_min_y);
-        let up_center = pos2(
-            elev_x,
-            (state.origin.y - 20.0).clamp(up_min_y, up_max_y),
-        );
-        let down_min_y = vp_rect.top() + 56.0;
-        let down_max_y = (vp_rect.bottom() - 20.0).max(down_min_y);
-        let down_center = pos2(
-            elev_x,
-            (state.origin.y + 20.0).clamp(down_min_y, down_max_y),
-        );
-        for (btn_id, center, icon, dir) in [
-            ("bbe_thumb_elev_up", up_center, icons::CHEVRON_UP, 1.0_f32),
-            ("bbe_thumb_elev_dn", down_center, icons::CHEVRON_DOWN, -1.0_f32),
-        ] {
-            let r = Rect::from_center_size(center, vec2(32.0, 32.0));
-            let resp = ui.interact(r, Id::new(btn_id), Sense::click_and_drag());
-            let active_btn = resp.is_pointer_button_down_on() || resp.clicked() || resp.hovered();
-            if resp.is_pointer_button_down_on() || resp.clicked() {
-                elevation += dir;
-            }
-            painter.circle(
-                center,
-                15.0,
-                if active_btn {
-                    Color32::from_rgba_unmultiplied(236, 240, 248, 56)
-                } else {
-                    Color32::from_rgba_unmultiplied(18, 21, 28, 170)
-                },
-                Stroke::new(
-                    1.2_f32,
-                    Color32::from_rgba_unmultiplied(232, 238, 248, if active_btn { 220 } else { 140 }),
-                ),
-            );
-            painter.text(
-                center,
-                Align2::CENTER_CENTER,
-                icon,
-                FontId::proportional(14.0),
-                if active_btn { ICON_ACTIVE } else { ICON_INACTIVE },
-            );
-        }
-        ctx.request_repaint();
-    }
-    ctx.data_mut(|d| {
-        d.insert_temp(Id::new(THUMBSTICK_ELEVATION_ID), elevation);
-    });
-
-    (consumed, suppress_orbit)
-}
-
 fn selected_node_pos_bits(studio: &BbeStudioUi, id: u32) -> Option<[u32; 3]> {
     studio.scene.node_by_id(id).map(|n| {
         [
@@ -831,19 +547,6 @@ pub fn render_3d_viewport_overlay(
                 || bottom_pill_rect.is_some_and(|r| r.contains(p))
         });
 
-    let (thumb_consumed, thumb_suppress_orbit) = update_and_render_dynamic_thumbstick(
-        studio,
-        ui,
-        vp_rect,
-        tool_rect,
-        bottom_pill_rect,
-        overlay_consumed || pointer_on_overlay,
-        actions,
-    );
-    if thumb_consumed {
-        overlay_consumed = true;
-    }
-
     let allow_vp_input = !overlay_consumed
         && !pointer_on_overlay
         && !studio.any_modal_open()
@@ -887,7 +590,7 @@ pub fn render_3d_viewport_overlay(
                     });
                     studio.gizmo_drag_start = Some([ex, ey]);
                 }
-            } else if !thumb_suppress_orbit {
+            } else {
                 let d = bg_resp.drag_delta();
                 if d.length_sq() > 0.01 {
                     actions.push(StudioAction::OrbitCamera(
@@ -1111,9 +814,9 @@ fn render_view_mode_bar(
                         false,
                         true,
                         if focus_target_id.is_some() {
-                            "Teleport / Focus Camera to Selected (F)"
+                            "Focus Selected (F)"
                         } else {
-                            "Frame All Scene Objects (F)"
+                            "Frame All (F)"
                         },
                     ) {
                         if let Some(sel_id) = focus_target_id {
@@ -1873,7 +1576,7 @@ pub fn render_2d_canvas(
         let is_sel = !playtest_live && studio.selected_node_id == Some(node.id);
         let stroke = Stroke::new(
             if is_sel { 2.0_f32 } else { 1.0_f32 },
-            if is_sel { Palette::AMBER } else { Palette::BORDER },
+            if is_sel { Palette::ACCENT } else { Palette::BORDER },
         );
         let label_top = if node.node_2d.rotation_deg.abs() > 0.01 {
             let (sin_a, cos_a) = node.node_2d.rotation_deg.to_radians().sin_cos();
@@ -1932,7 +1635,7 @@ pub fn render_2d_canvas(
                 pos2(rect.left() + 4.0, rect.top() + 4.0),
                 Align2::LEFT_TOP,
                 &node.name,
-                FontId::monospace(10.0),
+                FontId::proportional(10.0),
                 Palette::ACCENT,
             );
         }
@@ -2106,7 +1809,7 @@ pub fn render_screen_gui_overlay(
             }
             NodeKind::UiButton => {
                 let pressed = interactive_playtest && studio.pressed_ui_buttons.contains(&node_id);
-                let btn_fill = if pressed { Palette::AMBER } else { fill };
+                let btn_fill = if pressed { Palette::ACCENT } else { fill };
                 painter.rect_filled(rect, CornerRadius::same(5), btn_fill);
                 painter.rect_stroke(
                     rect,
@@ -2374,14 +2077,14 @@ pub fn render_screen_gui_overlay(
             let cx = vp_rect.center().x;
             painter.line_segment(
                 [pos2(cx, vp_rect.top()), pos2(cx, vp_rect.bottom())],
-                Stroke::new(1.0_f32, Palette::AMBER),
+                Stroke::new(1.0_f32, Palette::ACCENT),
             );
         }
         if show_center_y_guide {
             let cy = vp_rect.center().y;
             painter.line_segment(
                 [pos2(vp_rect.left(), cy), pos2(vp_rect.right(), cy)],
-                Stroke::new(1.0_f32, Palette::AMBER),
+                Stroke::new(1.0_f32, Palette::ACCENT),
             );
         }
     }
@@ -2641,102 +2344,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn dynamic_thumbstick_axis_math_and_lifecycle() {
-        let origin = pos2(200.0, 400.0);
-        let (cur_up, axis_up) = compute_thumbstick_drag(origin, pos2(200.0, 356.0), 44.0);
-        assert!((cur_up.y - 356.0).abs() < 1e-3);
-        assert!(axis_up[0].abs() < 1e-4);
-        assert!((axis_up[1] - 1.0).abs() < 1e-4);
-
-        let (cur_right, axis_right) = compute_thumbstick_drag(origin, pos2(320.0, 400.0), 44.0);
-        assert!((cur_right.x - 244.0).abs() < 1e-3);
-        assert!((axis_right[0] - 1.0).abs() < 1e-4);
-        assert!(axis_right[1].abs() < 1e-4);
-
-        let (cur_diag, axis_diag) = compute_thumbstick_drag(origin, pos2(300.0, 300.0), 44.0);
-        assert!(((cur_diag - origin).length() - 44.0).abs() < 1e-2);
-        assert!(axis_diag[0] > 0.7 && axis_diag[1] > 0.7);
-
-        let root = temp_dir("thumbstick_lifecycle");
-        let mut studio = BbeStudioUi::new(root.clone());
-        let ctx = egui::Context::default();
-        let vp_rect = Rect::from_min_size(pos2(100.0, 40.0), vec2(800.0, 520.0));
-        let zone = thumbstick_activation_rect(vp_rect);
-        let start = zone.center();
-        let dragged = pos2(start.x + 22.0, start.y - 22.0);
-
-        let _ = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
-        assert!(!editor_thumbstick_active(&ctx));
-        assert_eq!(editor_thumbstick_axis(&ctx), [0.0, 0.0]);
-
-        let _ = run_vp_frame(
-            &mut studio,
-            &ctx,
-            vp_rect,
-            vec![
-                egui::Event::PointerMoved(start),
-                egui::Event::PointerButton {
-                    pos: start,
-                    button: egui::PointerButton::Primary,
-                    pressed: true,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-        assert!(!editor_thumbstick_active(&ctx));
-
-        let (drag_actions, _) = run_vp_frame(
-            &mut studio,
-            &ctx,
-            vp_rect,
-            vec![egui::Event::PointerMoved(dragged)],
-        );
-        assert!(editor_thumbstick_active(&ctx));
-        let ax = editor_thumbstick_axis(&ctx);
-        assert!(ax[0] > 0.35 && ax[1] > 0.35);
-        assert!(!drag_actions.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))));
-
-        let (rel_actions, _) = run_vp_frame(
-            &mut studio,
-            &ctx,
-            vp_rect,
-            vec![
-                egui::Event::PointerMoved(dragged),
-                egui::Event::PointerButton {
-                    pos: dragged,
-                    button: egui::PointerButton::Primary,
-                    pressed: false,
-                    modifiers: egui::Modifiers::NONE,
-                },
-            ],
-        );
-        assert!(!editor_thumbstick_active(&ctx));
-        assert_eq!(editor_thumbstick_axis(&ctx), [0.0, 0.0]);
-        assert!(!rel_actions.iter().any(|a| matches!(a, StudioAction::TapPick3D(_, _))));
-
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn thumbstick_elevation_tiny_viewport_does_not_panic_or_emit_action() {
-        let root = temp_dir("thumb_tiny");
-        let mut studio = BbeStudioUi::new(root.clone());
-        let ctx = egui::Context::default();
-        let tiny_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 50.0));
-        ctx.data_mut(|d| {
-            d.insert_temp(
-                Id::new(THUMBSTICK_STATE_ID),
-                DynamicThumbstickState {
-                    active: true,
-                    origin: pos2(60.0, 25.0),
-                    current: pos2(60.0, 25.0),
-                    axis: [0.0, 0.0],
-                },
-            );
-        });
-        let (actions, _) = run_vp_frame(&mut studio, &ctx, tiny_rect, Vec::new());
-        assert!(!actions.iter().any(|a| matches!(a, StudioAction::ElevateCamera(_))));
-        let _ = std::fs::remove_dir_all(&root);
-    }
 }

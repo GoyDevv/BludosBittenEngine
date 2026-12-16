@@ -367,13 +367,17 @@ pub fn pick_gizmo_axis_oriented(
         }
         GizmoMode::Rotate => {
             const RING_SEGMENTS: u32 = 32;
-            let ring_radius = 0.85 * gizmo_scale;
+            let ring_radius = 0.90 * gizmo_scale;
             let hit_radius = 0.22 * gizmo_scale;
+            let view_dir = (orig - ray_o).normalize_or_zero();
             let mut best_axis = GizmoAxis::None;
             let mut best_score = f32::INFINITY;
             let mut best_t = f32::INFINITY;
 
             for (axis, normal) in axes {
+                if view_dir.dot(normal).abs() < 0.14 {
+                    continue;
+                }
                 let (t0, t1) = ring_basis_oriented(axis, basis_rot);
                 let mut ring_min_dist = f32::INFINITY;
                 let mut ring_min_t = f32::INFINITY;
@@ -995,15 +999,17 @@ mod tests {
     #[test]
     fn pick_and_drag_rotate_ring_works_at_grazing_angles_without_45_cap() {
         let origin = [0.0, 0.0, 0.0];
-        let eye_edge_y = Vec3::new(0.0, 0.0, 5.0);
-        let target_on_y_ring = Vec3::new(0.601, 0.0, 0.601);
+        let eye_low_y = Vec3::new(0.0, 0.85, 5.0);
+        let target_on_y_ring = Vec3::new(0.636, 0.0, 0.636);
         let picked = pick_gizmo_axis(
-            ray_toward(eye_edge_y, target_on_y_ring),
+            ray_toward(eye_low_y, target_on_y_ring),
             origin,
             1.0,
             GizmoMode::Rotate,
         );
         assert_eq!(picked, GizmoAxis::Y);
+
+        let eye_edge_y = Vec3::new(0.0, 0.0, 5.0);
 
         let prev_r = ray_toward(eye_edge_y, Vec3::new(-0.5, 0.0, 0.0));
         let curr_r = ray_toward(eye_edge_y, Vec3::new(0.5, 0.0, 0.0));
@@ -1280,5 +1286,58 @@ mod tests {
         );
         assert!(t.is_some());
         assert!((t.unwrap() - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn pick_gizmo_axis_oriented_skips_edge_on_rotate_rings() {
+        let origin = [0.0, 0.0, 0.0];
+        let eye_z = Vec3::new(0.0, 0.0, 5.0);
+
+        let skipped_edge_xy = pick_gizmo_axis_oriented(
+            ray_toward(eye_z, Vec3::new(0.0, 0.0, 0.90)),
+            origin,
+            [0.0, 0.0, 0.0],
+            1.0,
+            GizmoMode::Rotate,
+        );
+        assert_eq!(skipped_edge_xy, GizmoAxis::None);
+
+        let z_unblocked_by_edge_y = pick_gizmo_axis_oriented(
+            ray_toward(eye_z, Vec3::new(0.90, 0.0, 0.0)),
+            origin,
+            [0.0, 0.0, 0.0],
+            1.0,
+            GizmoMode::Rotate,
+        );
+        assert_eq!(z_unblocked_by_edge_y, GizmoAxis::Z);
+
+        let aligned_outer_z = pick_gizmo_axis_oriented(
+            ray_toward(eye_z, Vec3::new(0.0, 1.11, 0.0)),
+            origin,
+            [0.0, 0.0, 0.0],
+            1.0,
+            GizmoMode::Rotate,
+        );
+        assert_eq!(aligned_outer_z, GizmoAxis::Z);
+
+        let eye_below_threshold = Vec3::new(0.0, 0.5, 5.0);
+        let skipped_shallow_y = pick_gizmo_axis_oriented(
+            ray_toward(eye_below_threshold, Vec3::new(0.0, 0.0, 0.90)),
+            origin,
+            [0.0, 0.0, 0.0],
+            1.0,
+            GizmoMode::Rotate,
+        );
+        assert_eq!(skipped_shallow_y, GizmoAxis::None);
+
+        let eye_above_threshold = Vec3::new(0.0, 1.05, 5.0);
+        let picked_visible_y = pick_gizmo_axis_oriented(
+            ray_toward(eye_above_threshold, Vec3::new(0.0, 0.0, 0.90)),
+            origin,
+            [0.0, 0.0, 0.0],
+            1.0,
+            GizmoMode::Rotate,
+        );
+        assert_eq!(picked_visible_y, GizmoAxis::Y);
     }
 }

@@ -1,10 +1,13 @@
 use crate::icons;
 use crate::model::NodeKind;
-use crate::studio::{BbeStudioUi, BottomTab, ConsoleLevel, ScriptTab};
+use crate::studio::{BbeStudioUi, BottomTab, ConsoleLevel, ScriptDiagnostic, ScriptTab};
 use crate::theme::Palette;
+use bbe_bb::lexer::{TokenKind, lex};
 use egui::{
-    Align, Button, Color32, CornerRadius, FontId, Frame, Layout, Margin, Rect, RichText,
-    ScrollArea, Stroke, TextEdit, UiBuilder, vec2,
+    Align, Area, Button, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Order, Rect,
+    RichText, ScrollArea, Stroke, TextEdit, TextFormat, UiBuilder,
+    text::{CCursor, CCursorRange, LayoutJob},
+    pos2, vec2,
 };
 
 const MATERIAL_PRESETS: &[(&str, [f32; 3], f32, f32)] = &[
@@ -327,9 +330,11 @@ fn render_output_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
     let mut visible_lines: Vec<(Color32, String)> = Vec::new();
     if studio.output_filter_error {
         for diag in &studio.syntax_diagnostics {
-            let line = format!("[SCRIPT ERR] {diag}");
+            let tag = if diag.is_warning { "[SCRIPT WARN]" } else { "[SCRIPT ERR]" };
+            let col = if diag.is_warning { Palette::WARNING } else { Palette::DANGER };
+            let line = format!("{tag} {}", diag.formatted());
             if q.is_empty() || line.to_ascii_lowercase().contains(&q) {
-                visible_lines.push((Palette::DANGER, line));
+                visible_lines.push((col, line));
             }
         }
     }
@@ -800,6 +805,20 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
     } else {
         "bbe_script_editor_scroll"
     };
+    let editor_id = Id::new((
+        if is_center_view {
+            "bbe_center_script_textedit"
+        } else {
+            "bbe_dock_script_textedit"
+        },
+        studio.active_script_tab,
+    ));
+    let prev_len_id = Id::new(("bbe_script_prev_len", editor_id));
+    let prev_len: usize = ui.ctx().data(|d| d.get_temp(prev_len_id)).unwrap_or(usize::MAX);
+    let diags_snapshot: Vec<ScriptDiagnostic> = studio.syntax_diagnostics.clone();
+    let scene_node_names: Vec<String> = studio.scene.nodes.iter().map(|n| n.name.clone()).collect();
+    let mut completion_anchor: Option<(Rect, usize, usize, String)> = None;
+    let mut editor_state_out: Option<egui::text_edit::TextEditState> = None;
 
     Frame::new()
         .fill(Palette::BG_INPUT)
@@ -821,21 +840,131 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
                             )
                             .selectable(false),
                         );
+                        let mut layouter =
+                            |ui: &egui::Ui, text: &str, wrap_width: f32| {
+                                let job = highlight_bb_layout_job(text, font_size, wrap_width);
+                                ui.fonts(|f| f.layout_job(job))
+                            };
                         let buf = studio.active_script_mut();
-                        let resp = ui.add(
-                            TextEdit::multiline(buf)
-                                .frame(false)
-                                .code_editor()
-                                .font(FontId::monospace(font_size))
-                                .desired_rows(min_rows)
-                                .desired_width(f32::INFINITY),
-                        );
-                        gained_focus = resp.gained_focus();
-                        script_changed = resp.changed();
-                        has_focus = resp.has_focus();
+                        let mut output = TextEdit::multiline(buf)
+                            .id(editor_id)
+                            .frame(false)
+                            .code_editor()
+                            .font(FontId::monospace(font_size))
+                            .desired_rows(min_rows)
+                            .desired_width(f32::INFINITY)
+                            .layouter(&mut layouter)
+                            .show(ui);
+                        gained_focus = output.response.gained_focus();
+                        script_changed = output.response.changed();
+                        has_focus = output.response.has_focus();
+
+                        if script_changed && prev_len != usize::MAX {
+                            if let Some(crange) = output.cursor_range {
+                                if let Some(new_cidx) = apply_script_smart_edits(
+                                    buf,
+                                    prev_len,
+                                    crange.primary.ccursor.index,
+                                ) {
+                                    output.state.cursor.set_char_range(Some(CCursorRange::one(
+                                        CCursor::new(new_cidx),
+                                    )));
+                                    output.state.clone().store(ui.ctx(), output.response.id);
+                                }
+                            }
+                        }
+
+                        paint_diagnostic_squiggles(ui, buf, &output, &diags_snapshot);
+
+                        if has_focus {
+                            if let Some(crange) = output.cursor_range {
+                                let cidx = crange.primary.ccursor.index;
+                                if let Some((start_b, end_b, prefix)) =
+                                    extract_identifier_prefix(buf, cidx)
+                                {
+                                    let caret_rect = output
+                                        .galley
+                                        .pos_from_cursor(&crange.primary)
+                                        .translate(output.galley_pos.to_vec2());
+                                    completion_anchor = Some((caret_rect, start_b, end_b, prefix));
+                                    editor_state_out = Some(output.state.clone());
+                                }
+                            }
+                        }
                     });
                 });
         });
+
+    let cur_len = studio.active_script_str().len();
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(prev_len_id, cur_len);
+    });
+
+    if let (Some((caret_rect, start_b, end_b, prefix)), Some(mut ed_state)) =
+        (completion_anchor, editor_state_out)
+    {
+        let items = build_bb_completions(&prefix, &scene_node_names);
+        if !items.is_empty() {
+            let popup_w = 240.0_f32;
+            let popup_h = (items.len() as f32 * 22.0 + 10.0).min(188.0);
+            let screen = ui.ctx().screen_rect();
+            let x = caret_rect
+                .left()
+                .clamp(screen.left() + 6.0, (screen.right() - popup_w - 6.0).max(screen.left() + 6.0));
+            let y_below = caret_rect.bottom() + 2.0;
+            let y = if y_below + popup_h <= screen.bottom() - 6.0 {
+                y_below
+            } else {
+                (caret_rect.top() - popup_h - 2.0).max(screen.top() + 6.0)
+            };
+            let mut chosen: Option<String> = None;
+            Area::new(Id::new("bbe_script_autocomplete"))
+                .order(Order::Foreground)
+                .fixed_pos(pos2(x, y))
+                .show(ui.ctx(), |ui| {
+                    Frame::new()
+                        .fill(Palette::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::same(4))
+                        .show(ui, |ui| {
+                            ui.set_width(popup_w - 8.0);
+                            for item in items.iter().take(8) {
+                                let row = ui.add(
+                                    Button::new(
+                                        RichText::new(format!("{}  {}", item.tag, item.display))
+                                            .font(FontId::monospace(10.0))
+                                            .color(Palette::TEXT_PRIMARY),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE)
+                                    .min_size(vec2(popup_w - 12.0, 20.0)),
+                                );
+                                if row.clicked() {
+                                    chosen = Some(item.insert.clone());
+                                }
+                            }
+                        });
+                });
+            if let Some(insert) = chosen {
+                let buf = studio.active_script_mut();
+                if start_b <= end_b && end_b <= buf.len() && buf.is_char_boundary(start_b) && buf.is_char_boundary(end_b) {
+                    buf.replace_range(start_b..end_b, &insert);
+                    let new_byte = start_b + insert.len();
+                    let new_cidx = byte_to_char_idx(buf, new_byte);
+                    ed_state
+                        .cursor
+                        .set_char_range(Some(CCursorRange::one(CCursor::new(new_cidx))));
+                    ed_state.store(ui.ctx(), editor_id);
+                    ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(prev_len_id, buf.len());
+                    });
+                    script_changed = true;
+                }
+            }
+        }
+    }
 
     if has_focus {
         studio.script_editor_focused = true;
@@ -852,11 +981,492 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
         ui.add_space(3.0);
         let max_diags = if is_center_view { 4 } else { 2 };
         for diag in studio.syntax_diagnostics.iter().take(max_diags) {
+            let col = if diag.is_warning {
+                Palette::WARNING
+            } else {
+                Palette::DANGER
+            };
+            let text = match &diag.help {
+                Some(h) => format!("{}  ({h})", diag.formatted()),
+                None => diag.formatted(),
+            };
             ui.label(
-                RichText::new(diag)
+                RichText::new(text)
                     .font(FontId::monospace(9.5))
-                    .color(Palette::DANGER),
+                    .color(col),
             );
         }
+    }
+}
+
+const COL_BB_DEFAULT: Color32 = Color32::from_rgb(0xBC, 0xBE, 0xC4);
+const COL_BB_KEYWORD: Color32 = Color32::from_rgb(0xCF, 0x8E, 0x6D);
+const COL_BB_CALL: Color32 = Color32::from_rgb(0x56, 0xA8, 0xF5);
+const COL_BB_FN_DECL: Color32 = Color32::from_rgb(0xD5, 0xB7, 0x78);
+const COL_BB_STRING: Color32 = Color32::from_rgb(0x6A, 0xAB, 0x73);
+const COL_BB_NUMBER: Color32 = Color32::from_rgb(0x2A, 0xAC, 0xB8);
+const COL_BB_COMMENT: Color32 = Color32::from_rgb(0x7A, 0x7E, 0x85);
+const COL_BB_TYPE: Color32 = Color32::from_rgb(0xB3, 0xAE, 0x60);
+const COL_BB_INVALID: Color32 = Color32::from_rgb(0xF7, 0x54, 0x64);
+
+fn is_bb_builtin_or_hook(ident: &str) -> bool {
+    matches!(
+        ident,
+        "once"
+            | "repeat"
+            | "move"
+            | "set_pos"
+            | "rotate"
+            | "set_rot"
+            | "set_scale"
+            | "get_pos_x"
+            | "get_pos_y"
+            | "get_pos_z"
+            | "log"
+            | "input_x"
+            | "input_y"
+            | "is_pressed"
+            | "set_velocity"
+            | "apply_impulse"
+            | "emit_particles"
+            | "play_sound"
+            | "load_scene"
+            | "set_visible"
+            | "elapsed"
+            | "sqrt"
+            | "sin"
+            | "cos"
+            | "abs"
+            | "rand"
+            | "clamp"
+            | "lerp"
+            | "min"
+            | "max"
+    )
+}
+
+fn is_bb_type(ident: &str) -> bool {
+    matches!(
+        ident,
+        "num" | "int" | "float" | "bool" | "str" | "void" | "vec2" | "vec3" | "node"
+    )
+}
+
+fn append_gap_with_comments(job: &mut LayoutJob, gap: &str, font: &FontId) {
+    let bytes = gap.as_bytes();
+    let mut i = 0usize;
+    let mut seg_start = 0usize;
+    while i < bytes.len() {
+        let is_hash = bytes[i] == b'#';
+        let is_slash = bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/';
+        if is_hash || is_slash {
+            if i > seg_start {
+                job.append(
+                    &gap[seg_start..i],
+                    0.0,
+                    TextFormat::simple(font.clone(), COL_BB_DEFAULT),
+                );
+            }
+            let comment_start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            job.append(
+                &gap[comment_start..i],
+                0.0,
+                TextFormat::simple(font.clone(), COL_BB_COMMENT),
+            );
+            seg_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start < gap.len() {
+        job.append(
+            &gap[seg_start..],
+            0.0,
+            TextFormat::simple(font.clone(), COL_BB_DEFAULT),
+        );
+    }
+}
+
+fn highlight_bb_layout_job(text: &str, font_size: f32, wrap_width: f32) -> LayoutJob {
+    let font = FontId::monospace(font_size);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+
+    let tokens = lex(text);
+    let mut cursor = 0usize;
+    let mut prev_kind: Option<TokenKind> = None;
+
+    for idx in 0..tokens.len() {
+        let tok = &tokens[idx];
+        if tok.kind == TokenKind::Eof {
+            break;
+        }
+        let start = (tok.span.start as usize).min(text.len());
+        let end = (tok.span.end as usize).min(text.len());
+        if start < cursor || end < start || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if start > cursor {
+            append_gap_with_comments(&mut job, &text[cursor..start], &font);
+        }
+        let slice = &text[start..end];
+        let next_kind = tokens.get(idx + 1).map(|t| t.kind);
+        let color = match tok.kind {
+            TokenKind::On
+            | TokenKind::Fn
+            | TokenKind::Let
+            | TokenKind::Var
+            | TokenKind::Mut
+            | TokenKind::Lock
+            | TokenKind::Bite
+            | TokenKind::Act
+            | TokenKind::Shape
+            | TokenKind::Struct
+            | TokenKind::End
+            | TokenKind::If
+            | TokenKind::Elif
+            | TokenKind::Else
+            | TokenKind::While
+            | TokenKind::For
+            | TokenKind::In
+            | TokenKind::Repeat
+            | TokenKind::Times
+            | TokenKind::Give
+            | TokenKind::Return
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Nil
+            | TokenKind::And
+            | TokenKind::Or
+            | TokenKind::Not => COL_BB_KEYWORD,
+            TokenKind::Str => COL_BB_STRING,
+            TokenKind::Int | TokenKind::Float => COL_BB_NUMBER,
+            TokenKind::Invalid => COL_BB_INVALID,
+            TokenKind::Ident => {
+                if matches!(prev_kind, Some(TokenKind::Fn | TokenKind::Act)) {
+                    COL_BB_FN_DECL
+                } else if matches!(prev_kind, Some(TokenKind::Colon | TokenKind::Arrow))
+                    || is_bb_type(slice)
+                {
+                    COL_BB_TYPE
+                } else if is_bb_builtin_or_hook(slice) || next_kind == Some(TokenKind::LParen) {
+                    COL_BB_CALL
+                } else {
+                    COL_BB_DEFAULT
+                }
+            }
+            _ => COL_BB_DEFAULT,
+        };
+        job.append(slice, 0.0, TextFormat::simple(font.clone(), color));
+        cursor = end;
+        prev_kind = Some(tok.kind);
+    }
+
+    if cursor < text.len() {
+        append_gap_with_comments(&mut job, &text[cursor..], &font);
+    }
+
+    job
+}
+
+fn byte_to_char_idx(text: &str, byte_idx: usize) -> usize {
+    let clamped = byte_idx.min(text.len());
+    let mut b = clamped;
+    while b > 0 && !text.is_char_boundary(b) {
+        b -= 1;
+    }
+    text[..b].chars().count()
+}
+
+fn char_to_byte_idx(text: &str, char_idx: usize) -> usize {
+    text.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(text.len())
+}
+
+fn paint_diagnostic_squiggles(
+    ui: &egui::Ui,
+    src: &str,
+    output: &egui::text_edit::TextEditOutput,
+    diags: &[ScriptDiagnostic],
+) {
+    if diags.is_empty() || src.is_empty() {
+        return;
+    }
+    let total_chars = src.chars().count();
+    let painter = ui.painter();
+    let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+    let mut hovered_tip: Option<String> = None;
+
+    for diag in diags {
+        let start_c = byte_to_char_idx(src, diag.span.start as usize).min(total_chars);
+        let raw_end_c = byte_to_char_idx(src, diag.span.end as usize).min(total_chars);
+        let end_c = raw_end_c.max(start_c + 1).min(total_chars);
+
+        let cur_start = output.galley.from_ccursor(CCursor::new(start_c));
+        let cur_end = output.galley.from_ccursor(CCursor::new(end_c));
+        let r_start = output
+            .galley
+            .pos_from_cursor(&cur_start)
+            .translate(output.galley_pos.to_vec2());
+        let r_end = output
+            .galley
+            .pos_from_cursor(&cur_end)
+            .translate(output.galley_pos.to_vec2());
+
+        let x0 = r_start.left();
+        let x1 = if (r_end.bottom() - r_start.bottom()).abs() < 2.0 {
+            r_end.right().max(x0 + 8.0)
+        } else {
+            (output.galley_pos.x + output.galley.rect.width()).max(x0 + 12.0)
+        };
+        let y_base = r_start.bottom() - 1.0;
+        let col = if diag.is_warning {
+            Palette::WARNING
+        } else {
+            COL_BB_INVALID
+        };
+
+        let mut pts = Vec::new();
+        let mut x = x0;
+        let mut up = false;
+        while x < x1 {
+            let y = if up { y_base - 1.5 } else { y_base + 1.0 };
+            pts.push(pos2(x, y));
+            x += 3.0;
+            up = !up;
+        }
+        pts.push(pos2(x1, if up { y_base - 1.5 } else { y_base + 1.0 }));
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(pts, Stroke::new(1.2_f32, col)));
+        }
+
+        let hit_rect = Rect::from_min_max(pos2(x0, r_start.top()), pos2(x1, r_start.bottom() + 2.0));
+        if pointer_pos.is_some_and(|p| hit_rect.contains(p)) && hovered_tip.is_none() {
+            hovered_tip = Some(match &diag.help {
+                Some(h) => format!("{}\nHelp: {h}", diag.formatted()),
+                None => diag.formatted(),
+            });
+        }
+    }
+
+    if let Some(tip) = hovered_tip {
+        egui::show_tooltip_at_pointer(ui.ctx(), ui.layer_id(), Id::new("bbe_script_diag_tip"), |ui| {
+            ui.label(
+                RichText::new(tip)
+                    .font(FontId::monospace(10.0))
+                    .color(Palette::TEXT_PRIMARY),
+            );
+        });
+    }
+}
+
+fn apply_script_smart_edits(buf: &mut String, prev_len: usize, cursor_char: usize) -> Option<usize> {
+    if buf.len() != prev_len + 1 || cursor_char == 0 {
+        return None;
+    }
+    let cursor_byte = char_to_byte_idx(buf, cursor_char);
+    let before = &buf[..cursor_byte];
+    let inserted = before.chars().next_back()?;
+    let after = &buf[cursor_byte..];
+    let next_ch = after.chars().next();
+
+    if inserted == '\n' {
+        let prev_part = &before[..before.len() - 1];
+        let line_start = prev_part.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let prev_line = &prev_part[line_start..];
+        let indent_len = prev_line.bytes().take_while(|b| *b == b' ').count();
+        let indent = " ".repeat(indent_len);
+        let opens_brace = prev_line.trim_end().ends_with('{');
+        if opens_brace && next_ch == Some('}') {
+            let insertion = format!("{indent}    \n{indent}");
+            buf.insert_str(cursor_byte, &insertion);
+            return Some(cursor_char + indent_len + 4);
+        } else if opens_brace {
+            let insertion = format!("{indent}    ");
+            buf.insert_str(cursor_byte, &insertion);
+            return Some(cursor_char + indent_len + 4);
+        } else if indent_len > 0 {
+            buf.insert_str(cursor_byte, &indent);
+            return Some(cursor_char + indent_len);
+        }
+        return None;
+    }
+
+    let close = match inserted {
+        '{' => Some('}'),
+        '(' => Some(')'),
+        '[' => Some(']'),
+        '"' => Some('"'),
+        _ => None,
+    }?;
+
+    if inserted == '"' {
+        if next_ch == Some('"') {
+            return None;
+        }
+        let line_start = before.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = after.find('\n').map(|i| cursor_byte + i).unwrap_or(buf.len());
+        let quote_count = buf[line_start..line_end].bytes().filter(|b| *b == b'"').count();
+        if quote_count % 2 == 0 {
+            return None;
+        }
+    } else if let Some(nc) = next_ch {
+        if !nc.is_whitespace() && !matches!(nc, ')' | ']' | '}' | ',' | ';') {
+            return None;
+        }
+    }
+
+    buf.insert(cursor_byte, close);
+    Some(cursor_char)
+}
+
+fn extract_identifier_prefix(buf: &str, cursor_char: usize) -> Option<(usize, usize, String)> {
+    let end_b = char_to_byte_idx(buf, cursor_char);
+    let before = &buf[..end_b];
+    let mut start_b = end_b;
+    for (idx, ch) in before.char_indices().rev() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            start_b = idx;
+        } else {
+            break;
+        }
+    }
+    let prefix = &buf[start_b..end_b];
+    if prefix.is_empty() {
+        return None;
+    }
+    let first = prefix.chars().next()?;
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return None;
+    }
+    Some((start_b, end_b, prefix.to_string()))
+}
+
+struct CompletionItem {
+    tag: &'static str,
+    display: String,
+    insert: String,
+}
+
+fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionItem> {
+    let q = prefix.to_ascii_lowercase();
+    let mut out: Vec<CompletionItem> = Vec::new();
+
+    const SNIPPETS: &[(&str, &str)] = &[
+        ("on once", "on once {\n    \n}"),
+        ("on repeat", "on repeat(dt: num) {\n    \n}"),
+    ];
+    for &(label, ins) in SNIPPETS {
+        if label.starts_with(&q) && label != q {
+            out.push(CompletionItem {
+                tag: "snp",
+                display: label.to_string(),
+                insert: ins.to_string(),
+            });
+        }
+    }
+
+    const BUILTINS: &[(&str, &str)] = &[
+        ("move(node, dx, dy, dz)", "move("),
+        ("set_pos(node, x, y, z)", "set_pos("),
+        ("rotate(node, rx, ry, rz)", "rotate("),
+        ("set_rot(node, rx, ry, rz)", "set_rot("),
+        ("set_scale(node, sx, sy, sz)", "set_scale("),
+        ("get_pos_x(node)", "get_pos_x("),
+        ("get_pos_y(node)", "get_pos_y("),
+        ("get_pos_z(node)", "get_pos_z("),
+        ("log(msg)", "log("),
+        ("input_x()", "input_x()"),
+        ("input_y()", "input_y()"),
+        ("is_pressed(key)", "is_pressed("),
+        ("set_velocity(node, vx, vy, vz)", "set_velocity("),
+        ("apply_impulse(node, ix, iy, iz)", "apply_impulse("),
+        ("emit_particles(node, count)", "emit_particles("),
+        ("play_sound(name)", "play_sound("),
+        ("load_scene(name)", "load_scene("),
+        ("set_visible(node, vis)", "set_visible("),
+        ("elapsed()", "elapsed()"),
+        ("sqrt(x)", "sqrt("),
+        ("sin(x)", "sin("),
+        ("cos(x)", "cos("),
+        ("abs(x)", "abs("),
+        ("rand()", "rand()"),
+    ];
+    for &(sig, ins) in BUILTINS {
+        let name = sig.split('(').next().unwrap_or(sig);
+        if name.starts_with(&q) && name != q {
+            out.push(CompletionItem {
+                tag: "fn ",
+                display: sig.to_string(),
+                insert: ins.to_string(),
+            });
+        }
+    }
+
+    const KEYWORDS: &[&str] = &[
+        "on", "fn", "let", "var", "if", "elif", "else", "while", "for", "in", "repeat", "return",
+        "true", "false", "and", "or", "not",
+    ];
+    for &kw in KEYWORDS {
+        if kw.starts_with(&q) && kw != q {
+            out.push(CompletionItem {
+                tag: "kw ",
+                display: kw.to_string(),
+                insert: kw.to_string(),
+            });
+        }
+    }
+
+    for name in scene_nodes {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with(&q) && lower != q {
+            out.push(CompletionItem {
+                tag: "nod",
+                display: name.clone(),
+                insert: format!("\"{name}\""),
+            });
+        }
+    }
+
+    out
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bb_highlighter_and_smart_edits_and_autocomplete() {
+        let code = "on once {\n    let x: num = 42\n    log(\"hi\")\n}\n";
+        let job = highlight_bb_layout_job(code, 11.0, 400.0);
+        assert!(job.sections.len() >= 6);
+        assert!(job.sections.iter().any(|s| s.format.color == COL_BB_KEYWORD));
+        assert!(job.sections.iter().any(|s| s.format.color == COL_BB_NUMBER));
+        assert!(job.sections.iter().any(|s| s.format.color == COL_BB_STRING));
+        assert!(job.sections.iter().any(|s| s.format.color == COL_BB_CALL));
+        assert!(job.sections.iter().any(|s| s.format.color == COL_BB_TYPE));
+
+        let mut buf = "on once {\n}".to_string();
+        let prev = buf.len() - 1;
+        let next = apply_script_smart_edits(&mut buf, prev, 10);
+        assert_eq!(next, Some(14));
+        assert_eq!(buf, "on once {\n    \n}");
+
+        let mut pair_buf = "log(".to_string();
+        let pair_cursor = apply_script_smart_edits(&mut pair_buf, 3, 4);
+        assert_eq!(pair_cursor, Some(4));
+        assert_eq!(pair_buf, "log()");
+
+        let nodes = vec!["HeroCube".to_string(), "MainCamera".to_string()];
+        let comps = build_bb_completions("set_", &nodes);
+        assert!(comps.iter().any(|c| c.insert == "set_pos("));
+        let node_comps = build_bb_completions("Hero", &nodes);
+        assert!(node_comps.iter().any(|c| c.display == "HeroCube"));
     }
 }

@@ -4,7 +4,7 @@ use egui::{
 };
 use std::sync::Arc;
 
-const INTER_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/inter.ttf");
+const PLUS_JAKARTA_SANS_FONT_BYTES: &[u8] = include_bytes!("../assets/fonts/plus_jakarta_sans.ttf");
 
 pub struct DockMetrics;
 
@@ -60,15 +60,15 @@ impl Palette {
 pub fn apply_studio_theme(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
-        "inter".to_owned(),
-        Arc::new(FontData::from_static(INTER_FONT_BYTES)),
+        "plus_jakarta_sans".to_owned(),
+        Arc::new(FontData::from_static(PLUS_JAKARTA_SANS_FONT_BYTES)),
     );
     fonts.font_data.insert(
         "lucide".to_owned(),
         Arc::new(FontData::from_static(crate::icons::LUCIDE_FONT_BYTES)),
     );
     if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
-        prop.insert(0, "inter".to_owned());
+        prop.insert(0, "plus_jakarta_sans".to_owned());
         prop.insert(1, "lucide".to_owned());
     }
     if let Some(mono) = fonts.families.get_mut(&FontFamily::Monospace) {
