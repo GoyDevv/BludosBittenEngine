@@ -11,8 +11,7 @@ use crate::postfx_pass::{
 };
 use crate::quirks::{DeviceQuirks, DeviceTier};
 use crate::skybox::{
-    AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT, SKY_LUT_WIDTH, SKYBOX_LUT_WGSL, SkyLut,
-    bake_atmosphere_sh,
+    AtmosphereParams, AtmosphereUniform, SKYBOX_LUT_WGSL, bake_atmosphere_sh,
 };
 use crate::vulkan::{pick_pre_transform, select_depth_format};
 use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
@@ -45,6 +44,10 @@ pub struct LiveSceneParams {
     pub sky_mode: u32,
     pub sun_enabled: bool,
     pub sun_intensity: f32,
+    pub sun_color: [f32; 3],
+    pub fog_enabled: bool,
+    pub fog_color: [f32; 3],
+    pub fog_density: f32,
     pub cast_shadows: bool,
     pub camera_yaw: f32,
     pub camera_pitch: f32,
@@ -93,6 +96,10 @@ impl Default for LiveSceneParams {
             sky_mode: 1,
             sun_enabled: true,
             sun_intensity: 1.0,
+            sun_color: [1.0, 0.96, 0.90],
+            fog_enabled: false,
+            fog_color: [0.68, 0.76, 0.86],
+            fog_density: 0.025,
             cast_shadows: true,
             camera_yaw: 0.0,
             camera_pitch: 0.14,
@@ -163,11 +170,12 @@ impl LiveSceneParams {
         let moon_factor = ((moon_y + 0.05) / 0.35).clamp(0.0, 1.0);
         let moon_color = Vec3::new(0.55, 0.68, 0.96);
 
+        let user_sun_tint = Vec3::from_array(self.sun_color).max(Vec3::ZERO);
         let scale = self.sun_intensity.max(0.0);
         let (active_light_dir, active_light_color) = if !self.sun_enabled {
             (if is_day { sun_dir } else { moon_dir }, Vec3::ZERO)
         } else if is_day {
-            (sun_dir, sun_color * (sun_factor * scale))
+            (sun_dir, sun_color * user_sun_tint * (sun_factor * scale))
         } else {
             (moon_dir, moon_color * (0.14 * moon_factor * scale))
         };
@@ -310,7 +318,10 @@ struct SceneUniform {
     sh_irradiance: [[f32; 4]; 9],
     point_lights_pos_range: [[f32; 4]; 4],
     point_lights_color_int: [[f32; 4]; 4],
+    point_lights_dir_cos_outer: [[f32; 4]; 4],
+    point_lights_spot_params: [[f32; 4]; 4],
     point_light_count: [u32; 4],
+    fog_color_density: [f32; 4],
     post_params_a: [f32; 4],
     post_params_b: [f32; 4],
     post_params_c: [f32; 4],
@@ -386,11 +397,8 @@ pub struct VulkanLiveRenderer {
     gizmo_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_ibs: [BufferAlloc; FRAMES_IN_FLIGHT],
     dfg_img: ImageAlloc,
-    sky_lut_img: ImageAlloc,
-    sky_lut_staging: BufferAlloc,
     shadow_sampler: vk::Sampler,
     dfg_sampler: vk::Sampler,
-    sky_lut_sampler: vk::Sampler,
     postfx_sampler: vk::Sampler,
     command_pool: vk::CommandPool,
     command_buffers: [vk::CommandBuffer; FRAMES_IN_FLIGHT],
@@ -406,7 +414,7 @@ pub struct VulkanLiveRenderer {
     baked_sky_params: LiveSceneParams,
     baked_objects: Vec<LiveSceneObject>,
     cached_sky_sh: ShL2,
-    sky_lut_dirty: bool,
+    sky_sh_dirty: bool,
     mesh_dirty: bool,
     pub quirks: DeviceQuirks,
 }
@@ -765,29 +773,8 @@ impl VulkanLiveRenderer {
             &dfg_bytes,
         )?;
 
-        let sky_lut = SkyLut::bake_default(&atmo_params);
-        let sky_bytes = sky_lut.to_rgba16f_bytes();
-        let sky_lut_img = upload_rgba16f_image(
-            &instance,
-            physical_device,
-            &device,
-            graphics_queue,
-            command_pool,
-            sky_lut.width(),
-            sky_lut.height(),
-            &sky_bytes,
-        )?;
-        let sky_lut_staging = create_buffer_with_data(
-            &instance,
-            physical_device,
-            &device,
-            &sky_bytes,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-        )?;
-
         let shadow_sampler = create_sampler(&device, vk::Filter::NEAREST)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
-        let sky_lut_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
 
         let pbr_bindings = [
@@ -826,23 +813,11 @@ impl VulkanLiveRenderer {
                 .map_err(RenderError::Vulkan)?
         };
 
-        let sky_bindings = [
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-        ];
+        let sky_bindings = [vk::DescriptorSetLayoutBinding::default()
+            .binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
         let sky_ds_layout = unsafe {
             device
                 .create_descriptor_set_layout(
@@ -904,11 +879,11 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * 5) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 4) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * 4) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * 3) as u32,
             },
         ];
         let ds_pool = unsafe {
@@ -963,10 +938,6 @@ impl VulkanLiveRenderer {
                 .buffer(atmo_ubos[i].buffer)
                 .offset(0)
                 .range(std::mem::size_of::<AtmosphereUniform>() as u64)];
-            let sky_img_info = [vk::DescriptorImageInfo::default()
-                .image_view(sky_lut_img.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let sky_smp_info = [vk::DescriptorImageInfo::default().sampler(sky_lut_sampler)];
             let gizmo_info = [vk::DescriptorBufferInfo::default()
                 .buffer(gizmo_ubos[i].buffer)
                 .offset(0)
@@ -1003,16 +974,6 @@ impl VulkanLiveRenderer {
                     .dst_binding(0)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .buffer_info(&atmo_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(sky_sets[i])
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&sky_img_info),
-                vk::WriteDescriptorSet::default()
-                    .dst_set(sky_sets[i])
-                    .dst_binding(2)
-                    .descriptor_type(vk::DescriptorType::SAMPLER)
-                    .image_info(&sky_smp_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(gizmo_sets[i])
                     .dst_binding(0)
@@ -1168,11 +1129,8 @@ impl VulkanLiveRenderer {
             gizmo_vbs,
             gizmo_ibs,
             dfg_img,
-            sky_lut_img,
-            sky_lut_staging,
             shadow_sampler,
             dfg_sampler,
-            sky_lut_sampler,
             postfx_sampler,
             command_pool,
             command_buffers,
@@ -1188,7 +1146,7 @@ impl VulkanLiveRenderer {
             baked_objects: initial_params.objects.clone(),
             params: initial_params,
             cached_sky_sh,
-            sky_lut_dirty: false,
+            sky_sh_dirty: false,
             mesh_dirty: false,
             quirks,
         })
@@ -1196,7 +1154,7 @@ impl VulkanLiveRenderer {
 
     pub fn set_params(&mut self, params: LiveSceneParams) {
         if params.sky_cache_key_changed(&self.baked_sky_params) {
-            self.sky_lut_dirty = true;
+            self.sky_sh_dirty = true;
         }
         if params.objects != self.baked_objects {
             self.mesh_dirty = true;
@@ -1343,22 +1301,12 @@ impl VulkanLiveRenderer {
             self.egui_pass.queue_texture_frees(fi, &textures_delta.free);
         }
 
-        let mut upload_sky_lut = false;
-        if self.sky_lut_dirty {
-            unsafe {
-                self.device
-                    .wait_for_fences(&self.in_flight, true, u64::MAX)
-                    .map_err(RenderError::Vulkan)?;
-            }
+        if self.sky_sh_dirty {
             let atmo_params = self.params.atmosphere_params();
-            let sky_lut = SkyLut::bake_default(&atmo_params);
-            let sky_bytes = sky_lut.to_rgba16f_bytes();
-            write_buffer_data(&self.device, &self.sky_lut_staging, &sky_bytes)?;
             self.cached_sky_sh =
                 bake_atmosphere_sh(&atmo_params, SKY_SH_SAMPLES).convolve_lambertian();
             self.baked_sky_params = self.params.clone();
-            self.sky_lut_dirty = false;
-            upload_sky_lut = true;
+            self.sky_sh_dirty = false;
         }
 
         if self.mesh_dirty {
@@ -1507,71 +1455,6 @@ impl VulkanLiveRenderer {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(RenderError::Vulkan)?;
-
-            if upload_sky_lut {
-                let subresource_range = vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                };
-                let to_dst = [vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(self.sky_lut_img.image)
-                    .subresource_range(subresource_range)
-                    .src_access_mask(vk::AccessFlags::SHADER_READ)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
-                self.device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &to_dst,
-                );
-                let region = vk::BufferImageCopy::default()
-                    .image_subresource(vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    })
-                    .image_extent(vk::Extent3D {
-                        width: SKY_LUT_WIDTH,
-                        height: SKY_LUT_HEIGHT,
-                        depth: 1,
-                    });
-                self.device.cmd_copy_buffer_to_image(
-                    cmd,
-                    self.sky_lut_staging.buffer,
-                    self.sky_lut_img.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &[region],
-                );
-                let to_read = [vk::ImageMemoryBarrier::default()
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .image(self.sky_lut_img.image)
-                    .subresource_range(subresource_range)
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ)];
-                self.device.cmd_pipeline_barrier(
-                    cmd,
-                    vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::FRAGMENT_SHADER,
-                    vk::DependencyFlags::empty(),
-                    &[],
-                    &[],
-                    &to_read,
-                );
-            }
 
             if let Some((vp, sc)) = viewport_3d {
                 let shadow_clear = [vk::ClearValue {
@@ -1938,15 +1821,12 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_render_pass(self.scene_rp, None);
             self.device.destroy_render_pass(self.shadow_rp, None);
             self.device.destroy_sampler(self.postfx_sampler, None);
-            self.device.destroy_sampler(self.sky_lut_sampler, None);
             self.device.destroy_sampler(self.dfg_sampler, None);
             self.device.destroy_sampler(self.shadow_sampler, None);
             destroy_image(&self.device, &self.hdr_depth_img);
             destroy_image(&self.device, &self.hdr_color_img);
             destroy_image(&self.device, &self.shadow_img);
-            destroy_image(&self.device, &self.sky_lut_img);
             destroy_image(&self.device, &self.dfg_img);
-            destroy_buffer(&self.device, &self.sky_lut_staging);
             for b in &self.postfx_ubos {
                 destroy_buffer(&self.device, b);
             }
@@ -2091,6 +1971,8 @@ fn build_uniforms(
 
     let mut point_lights_pos_range = [[0.0f32; 4]; 4];
     let mut point_lights_color_int = [[0.0f32; 4]; 4];
+    let mut point_lights_dir_cos_outer = [[0.0f32, -1.0, 0.0, -2.0]; 4];
+    let mut point_lights_spot_params = [[-1.0f32, 0.0, 0.0, 0.0]; 4];
     let light_count = params.lights.len().min(4);
     for (idx, light) in params.lights.iter().take(4).enumerate() {
         point_lights_pos_range[idx] = [
@@ -2105,6 +1987,21 @@ fn build_uniforms(
             light.color[2],
             light.intensity.max(0.0) * exposure,
         ];
+        let raw_dir = Vec3::from_array(light.direction);
+        let spot_dir = if raw_dir.length_squared() > 1e-6 {
+            raw_dir.normalize()
+        } else {
+            Vec3::NEG_Y
+        };
+        let (cos_outer, cos_inner) = if light.spot_angle_deg > 0.0 {
+            let outer_rad = light.spot_angle_deg.clamp(1.0, 89.0).to_radians();
+            let inner_rad = (outer_rad * 0.8).max(0.0);
+            (outer_rad.cos(), inner_rad.cos())
+        } else {
+            (-2.0, -1.0)
+        };
+        point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, cos_outer];
+        point_lights_spot_params[idx] = [cos_inner, 0.0, 0.0, 0.0];
     }
 
     let screen_size = [vp_w, vp_h, 1.0 / vp_w, 1.0 / vp_h];
@@ -2140,6 +2037,16 @@ fn build_uniforms(
         params.motion_blur_shutter.clamp(0.05, 1.0),
     ];
 
+    let fog_color_density = [
+        params.fog_color[0].max(0.0),
+        params.fog_color[1].max(0.0),
+        params.fog_color[2].max(0.0),
+        if params.fog_enabled {
+            params.fog_density.max(0.0)
+        } else {
+            0.0
+        },
+    ];
     let sun_col = cel.active_light_color * exposure;
     let scene_u = SceneUniform {
         view_proj: view_proj_arr,
@@ -2151,7 +2058,10 @@ fn build_uniforms(
         sh_irradiance: scaled_sh.to_gpu_vec4_array(),
         point_lights_pos_range,
         point_lights_color_int,
+        point_lights_dir_cos_outer,
+        point_lights_spot_params,
         point_light_count: [light_count as u32, 0, 0, 0],
+        fog_color_density,
         post_params_a,
         post_params_b,
         post_params_c,
@@ -3108,6 +3018,12 @@ fn create_pbr_pipeline(
             format: vk::Format::R32_SFLOAT,
             offset: 28,
         },
+        vk::VertexInputAttributeDescription {
+            location: 5,
+            binding: 1,
+            format: vk::Format::R32G32B32_SFLOAT,
+            offset: 32,
+        },
     ];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
@@ -3406,7 +3322,8 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 640);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 784);
+        assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
 
         let mut params = LiveSceneParams::default();
         assert!(params.objects.is_empty());
@@ -3431,6 +3348,8 @@ mod tests {
             color: [1.0, 0.6, 0.2],
             intensity: 12.0,
             range: 9.0,
+            direction: [0.0, -1.0, 0.0],
+            spot_angle_deg: 0.0,
         });
         params.selected_node_id = Some(10);
         assert_eq!(params.selected_origin(), Some([1.5, 2.5, -1.0]));
@@ -3582,5 +3501,56 @@ mod tests {
         assert_eq!(sub_pfx.far_plane, 250.0);
         assert_eq!(sub_pfx.post_params_d[2], 1.0);
         assert_eq!(sub_pfx.camera_velocity[3], 0.0);
+    }
+
+    #[test]
+    fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 784);
+        assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
+
+        let mut params = LiveSceneParams::default();
+        assert_eq!(params.sun_color, [1.0, 0.96, 0.90]);
+        assert!(!params.fog_enabled);
+        assert_eq!(params.fog_color, [0.68, 0.76, 0.86]);
+        assert!((params.fog_density - 0.025).abs() < 1e-6);
+
+        let extent = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let (default_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4]);
+        assert_eq!(default_u.fog_color_density[3], 0.0);
+        assert_eq!(default_u.fog_color_density[0], 0.68);
+        assert_eq!(default_u.fog_color_density[1], 0.76);
+        assert_eq!(default_u.fog_color_density[2], 0.86);
+
+        params.sun_color = [0.25, 0.50, 1.0];
+        params.fog_enabled = true;
+        params.fog_color = [0.4, 0.5, 0.6];
+        params.fog_density = 0.04;
+        params.lights.push(LiveLight::default());
+        params.lights.push(LiveLight {
+            id: 2,
+            position: [0.0, 5.0, 0.0],
+            color: [1.0, 0.9, 0.7],
+            intensity: 8.0,
+            range: 15.0,
+            direction: [0.0, -3.0, 4.0],
+            spot_angle_deg: 30.0,
+        });
+
+        let (custom_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4]);
+        assert!(custom_u.sun_color[2] > custom_u.sun_color[0]);
+        assert_eq!(custom_u.fog_color_density, [0.4, 0.5, 0.6, 0.04]);
+
+        assert!(custom_u.point_lights_dir_cos_outer[0][3] < -0.5);
+
+        let dir_spot = custom_u.point_lights_dir_cos_outer[1];
+        assert!((dir_spot[0]).abs() < 1e-5);
+        assert!((dir_spot[1] - (-0.6)).abs() < 1e-5);
+        assert!((dir_spot[2] - 0.8).abs() < 1e-5);
+        let expected_cos_outer = 30.0_f32.to_radians().cos();
+        assert!((dir_spot[3] - expected_cos_outer).abs() < 1e-5);
+        assert!(custom_u.point_lights_spot_params[1][0] > dir_spot[3]);
     }
 }

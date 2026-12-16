@@ -271,27 +271,93 @@ impl SharedEditorScene {
         camera_ray_from_norm(norm_x, norm_y, inv_vp)
     }
 
+    fn selected_world_origin(&self, node_id: u64) -> Option<[f32; 3]> {
+        let by_id: HashMap<u64, &LiveSceneObject> =
+            self.params.objects.iter().map(|o| (o.id, o)).collect();
+        if let Some(obj) = by_id.get(&node_id) {
+            let (wp, _, _) = if self.parent_map.is_empty() {
+                (obj.position, obj.rotation_deg, obj.scale)
+            } else {
+                self.compose_with_parents(obj.id, obj.position, obj.rotation_deg, obj.scale, &by_id)
+            };
+            return Some(wp);
+        }
+        if let Some(light) = self.params.lights.iter().find(|l| l.id == node_id) {
+            let (wp, _, _) = if self.parent_map.is_empty() {
+                (light.position, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+            } else {
+                self.compose_with_parents(
+                    light.id,
+                    light.position,
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    &by_id,
+                )
+            };
+            return Some(wp);
+        }
+        None
+    }
+
+    fn parent_world_scale(
+        &self,
+        node_id: u64,
+        by_id: &HashMap<u64, &LiveSceneObject>,
+    ) -> [f32; 3] {
+        if let Some(&pid) = self.parent_map.get(&node_id) {
+            if let Some(parent) = by_id.get(&pid) {
+                let (_, _, p_ws) = self.compose_with_parents(
+                    pid,
+                    parent.position,
+                    parent.rotation_deg,
+                    parent.scale,
+                    by_id,
+                );
+                return p_ws;
+            }
+        }
+        [1.0, 1.0, 1.0]
+    }
+
     fn pick_node(&self, norm_x: f32, norm_y: f32) -> Option<u64> {
         let ray = self.cast_ray(norm_x, norm_y);
+        let by_id: HashMap<u64, &LiveSceneObject> =
+            self.params.objects.iter().map(|o| (o.id, o)).collect();
         let mut pickables = Vec::with_capacity(self.params.objects.len() + self.params.lights.len());
         for obj in &self.params.objects {
             if obj.id == 0 {
                 continue;
             }
+            let (wp, _, ws) = if self.parent_map.is_empty() {
+                (obj.position, obj.rotation_deg, obj.scale)
+            } else {
+                self.compose_with_parents(obj.id, obj.position, obj.rotation_deg, obj.scale, &by_id)
+            };
             pickables.push(PickableNode {
                 id: obj.id,
-                position: obj.position,
+                position: wp,
                 half_extents: [
-                    (obj.scale[0].abs() * 0.5).max(0.25),
-                    (obj.scale[1].abs() * 0.5).max(0.25),
-                    (obj.scale[2].abs() * 0.5).max(0.25),
+                    (ws[0].abs() * 0.5).max(0.25),
+                    (ws[1].abs() * 0.5).max(0.25),
+                    (ws[2].abs() * 0.5).max(0.25),
                 ],
             });
         }
         for light in &self.params.lights {
+            let (wp, _, _) = if self.parent_map.is_empty() {
+                (light.position, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+            } else {
+                self.compose_with_parents(
+                    light.id,
+                    light.position,
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    &by_id,
+                )
+            };
             pickables.push(PickableNode {
                 id: light.id,
-                position: light.position,
+                position: wp,
                 half_extents: [0.35, 0.35, 0.35],
             });
         }
@@ -307,7 +373,7 @@ impl SharedEditorScene {
         let Some(node_id) = self.params.selected_node_id else {
             return 0;
         };
-        let Some(origin) = self.params.selected_origin() else {
+        let Some(origin) = self.selected_world_origin(node_id) else {
             return 0;
         };
         let ray = self.cast_ray(norm_x, norm_y);
@@ -336,69 +402,118 @@ impl SharedEditorScene {
         let prev_ray = drag.prev_ray;
         let curr_ray = self.cast_ray(norm_x, norm_y);
 
-        if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
-            let (new_pos, new_rot, new_scale) = drag_gizmo(
-                axis,
-                mode,
-                prev_ray,
-                curr_ray,
-                obj.position,
-                obj.position,
-                obj.rotation_deg,
-                obj.scale,
-            );
-            let snap = self.params.snap_enabled;
-            let (final_pos, final_rot, final_scale) = if snap {
-                (
-                    [
-                        (new_pos[0] * 4.0).round() / 4.0,
-                        (new_pos[1] * 4.0).round() / 4.0,
-                        (new_pos[2] * 4.0).round() / 4.0,
-                    ],
-                    [
-                        (new_rot[0] / 15.0).round() * 15.0,
-                        (new_rot[1] / 15.0).round() * 15.0,
-                        (new_rot[2] / 15.0).round() * 15.0,
-                    ],
-                    [
-                        ((new_scale[0] * 10.0).round() / 10.0).max(0.1),
-                        ((new_scale[1] * 10.0).round() / 10.0).max(0.1),
-                        ((new_scale[2] * 10.0).round() / 10.0).max(0.1),
-                    ],
-                )
+        let world_info = {
+            let by_id: HashMap<u64, &LiveSceneObject> =
+                self.params.objects.iter().map(|o| (o.id, o)).collect();
+            if let Some(obj) = by_id.get(&node_id) {
+                let (wp, _, _) = if self.parent_map.is_empty() {
+                    (obj.position, obj.rotation_deg, obj.scale)
+                } else {
+                    self.compose_with_parents(
+                        obj.id,
+                        obj.position,
+                        obj.rotation_deg,
+                        obj.scale,
+                        &by_id,
+                    )
+                };
+                let p_scale = self.parent_world_scale(node_id, &by_id);
+                Some((true, wp, p_scale))
+            } else if let Some(light) = self.params.lights.iter().find(|l| l.id == node_id) {
+                let (wp, _, _) = if self.parent_map.is_empty() {
+                    (light.position, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+                } else {
+                    self.compose_with_parents(
+                        light.id,
+                        light.position,
+                        [0.0, 0.0, 0.0],
+                        [1.0, 1.0, 1.0],
+                        &by_id,
+                    )
+                };
+                let p_scale = self.parent_world_scale(node_id, &by_id);
+                Some((false, wp, p_scale))
             } else {
-                (new_pos, new_rot, new_scale)
-            };
-            obj.position = final_pos;
-            obj.rotation_deg = final_rot;
-            obj.scale = final_scale;
-            if let Some(d) = self.drag.as_mut() {
-                d.prev_ray = curr_ray;
+                None
             }
-            return Some([
-                final_pos[0],
-                final_pos[1],
-                final_pos[2],
-                final_rot[0],
-                final_rot[1],
-                final_rot[2],
-                final_scale[0],
-                final_scale[1],
-                final_scale[2],
-            ]);
-        }
+        };
 
-        if let Some(light) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
-            let (new_pos, _, _) = drag_gizmo(
+        let (is_object, world_pos, p_scale) = world_info?;
+        let safe_div = |d: f32, sc: f32| if sc.abs() > 1e-4 { d / sc } else { d };
+
+        if is_object {
+            if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
+                let (new_world_pos, new_rot, new_scale) = drag_gizmo(
+                    axis,
+                    mode,
+                    prev_ray,
+                    curr_ray,
+                    world_pos,
+                    world_pos,
+                    obj.rotation_deg,
+                    obj.scale,
+                );
+                let new_pos = [
+                    obj.position[0] + safe_div(new_world_pos[0] - world_pos[0], p_scale[0]),
+                    obj.position[1] + safe_div(new_world_pos[1] - world_pos[1], p_scale[1]),
+                    obj.position[2] + safe_div(new_world_pos[2] - world_pos[2], p_scale[2]),
+                ];
+                let snap = self.params.snap_enabled;
+                let (final_pos, final_rot, final_scale) = if snap {
+                    (
+                        [
+                            (new_pos[0] * 4.0).round() / 4.0,
+                            (new_pos[1] * 4.0).round() / 4.0,
+                            (new_pos[2] * 4.0).round() / 4.0,
+                        ],
+                        [
+                            (new_rot[0] / 15.0).round() * 15.0,
+                            (new_rot[1] / 15.0).round() * 15.0,
+                            (new_rot[2] / 15.0).round() * 15.0,
+                        ],
+                        [
+                            ((new_scale[0] * 10.0).round() / 10.0).max(0.1),
+                            ((new_scale[1] * 10.0).round() / 10.0).max(0.1),
+                            ((new_scale[2] * 10.0).round() / 10.0).max(0.1),
+                        ],
+                    )
+                } else {
+                    (new_pos, new_rot, new_scale)
+                };
+                obj.position = final_pos;
+                obj.rotation_deg = final_rot;
+                obj.scale = final_scale;
+                if let Some(d) = self.drag.as_mut() {
+                    d.prev_ray = curr_ray;
+                }
+                return Some([
+                    final_pos[0],
+                    final_pos[1],
+                    final_pos[2],
+                    final_rot[0],
+                    final_rot[1],
+                    final_rot[2],
+                    final_scale[0],
+                    final_scale[1],
+                    final_scale[2],
+                ]);
+            }
+        } else if let Some(light) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
+            let (new_world_pos, _, _) = drag_gizmo(
                 axis,
                 GizmoMode::Translate,
                 prev_ray,
                 curr_ray,
-                light.position,
-                light.position,
+                world_pos,
+                world_pos,
                 [0.0, 0.0, 0.0],
                 [1.0, 1.0, 1.0],
             );
+            let new_pos = [
+                light.position[0] + safe_div(new_world_pos[0] - world_pos[0], p_scale[0]),
+                light.position[1] + safe_div(new_world_pos[1] - world_pos[1], p_scale[1]),
+                light.position[2] + safe_div(new_world_pos[2] - world_pos[2], p_scale[2]),
+            ];
             light.position = new_pos;
             if let Some(d) = self.drag.as_mut() {
                 d.prev_ray = curr_ray;
@@ -459,6 +574,7 @@ impl SharedEditorScene {
                     base_color: color,
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.04, 1.0),
+                    emissive: [0.0, 0.0, 0.0],
                 };
                 if let Some(existing) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
                     *existing = obj;
@@ -477,6 +593,8 @@ impl SharedEditorScene {
                     color,
                     intensity: intensity.max(0.0),
                     range: range.max(0.5),
+                    direction: [0.0, -1.0, 0.0],
+                    spot_angle_deg: if kind == 4 { 35.0 } else { 0.0 },
                 };
                 if let Some(existing) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
                     *existing = light;
@@ -3232,5 +3350,61 @@ on repeat(dt) {
         assert!(scene.nodes_2d.get(&55).unwrap().enabled);
         assert!(scene.drain_scene_loads().is_empty());
         assert!(scene.drain_visibility_updates().is_empty());
+    }
+
+    #[test]
+    fn parent_child_world_space_picking_and_gizmo_drag() {
+        let mut scene = SharedEditorScene::default();
+        scene.params.objects.clear();
+        scene.params.lights.clear();
+        scene.aspect = 16.0 / 9.0;
+        scene.params.camera_yaw = 0.0;
+        scene.params.camera_pitch = 0.0;
+        scene.params.camera_dist = 8.0;
+        scene.params.camera_target = [3.0, 2.0, 0.0];
+
+        scene.upsert_node(
+            10,
+            0,
+            [3.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.8, 0.8, 0.8],
+            0.0,
+            0.5,
+            1.0,
+            10.0,
+            true,
+        );
+        scene.upsert_node(
+            11,
+            0,
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.2, 0.7, 0.9],
+            0.0,
+            0.5,
+            1.0,
+            10.0,
+            true,
+        );
+        scene.set_node_parent(11, Some(10));
+
+        assert_eq!(scene.pick_node(0.5, 0.5), Some(11));
+        assert_eq!(scene.selected_world_origin(11), Some([3.0, 2.0, 0.0]));
+
+        scene.params.selected_node_id = Some(11);
+        scene.params.gizmo_mode = 0;
+        scene.drag = Some(super::ActiveDrag {
+            node_id: 11,
+            axis: super::GizmoAxis::X,
+            mode: super::GizmoMode::Translate,
+            prev_ray: scene.cast_ray(0.5, 0.5),
+        });
+        let trs = scene.move_drag(0.6, 0.5).expect("move_drag result");
+        assert!(trs[0] > 0.05 && trs[0] < 2.5, "expected small local X delta, got {}", trs[0]);
+        assert!((trs[1] - 2.0).abs() < 1e-4);
+        assert!(trs[2].abs() < 1e-4);
     }
 }

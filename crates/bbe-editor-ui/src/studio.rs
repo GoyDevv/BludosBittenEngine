@@ -446,6 +446,9 @@ impl BbeStudioUi {
         params.sun_angle_deg = env.sun_angle;
         params.gi_intensity = env.gi_intensity;
         params.exposure = env.exposure;
+        params.fog_enabled = env.fog_enabled;
+        params.fog_color = env.fog_color;
+        params.fog_density = env.fog_density.max(0.0);
 
         if let Some(sun) = self
             .scene
@@ -453,12 +456,19 @@ impl BbeStudioUi {
             .iter()
             .find(|n| n.kind == NodeKind::SunLight)
         {
-            params.sun_enabled = self.scene.is_effectively_visible(sun.id) && sun.light.enabled;
+            let sun_vis = self.scene.is_effectively_visible(sun.id) && sun.light.enabled;
+            params.sun_enabled = sun_vis;
             params.sun_intensity = sun.light.intensity;
+            params.sun_color = if sun_vis {
+                sun.light.color
+            } else {
+                [1.0, 0.96, 0.90]
+            };
             params.cast_shadows = sun.light.cast_shadows;
         } else {
             params.sun_enabled = true;
             params.sun_intensity = 1.0;
+            params.sun_color = [1.0, 0.96, 0.90];
             params.cast_shadows = true;
         }
 
@@ -540,25 +550,38 @@ impl BbeStudioUi {
                 continue;
             }
             if let Some(shape) = node.kind.primitive_shape() {
+                let em = node.material.emissive.max(0.0);
+                let c = node.material.base_color;
                 params.objects.push(LiveSceneObject {
                     id: node.id as u64,
                     shape,
                     position: node.transform.position,
                     rotation_deg: node.transform.rotation_deg,
                     scale: node.transform.scale,
-                    base_color: node.material.base_color,
+                    base_color: c,
                     metallic: node.material.metallic,
                     roughness: node.material.roughness,
+                    emissive: [c[0] * em, c[1] * em, c[2] * em],
                 });
             } else if matches!(node.kind, NodeKind::PointLight | NodeKind::SpotLight)
                 && node.light.enabled
             {
+                let (direction, spot_angle_deg) = if node.kind == NodeKind::SpotLight {
+                    (
+                        spot_direction_from_euler_deg(node.transform.rotation_deg),
+                        node.light.spot_angle_deg.clamp(5.0, 85.0),
+                    )
+                } else {
+                    ([0.0, -1.0, 0.0], 0.0)
+                };
                 params.lights.push(LiveLight {
                     id: node.id as u64,
                     position: node.transform.position,
                     color: node.light.color,
                     intensity: node.light.intensity,
                     range: node.light.range,
+                    direction,
+                    spot_angle_deg,
                 });
             }
         }
@@ -1322,6 +1345,21 @@ impl BbeStudioUi {
                 self.save_prefab_modal = false;
             }
         }
+    }
+}
+
+fn spot_direction_from_euler_deg(rotation_deg: [f32; 3]) -> [f32; 3] {
+    let (sx, cx) = rotation_deg[0].to_radians().sin_cos();
+    let (sy, cy) = rotation_deg[1].to_radians().sin_cos();
+    let (sz, cz) = rotation_deg[2].to_radians().sin_cos();
+    let x = sz * cy;
+    let y = -cz * cx + sz * sy * sx;
+    let z = -cz * sx - sz * sy * cx;
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 1e-6 {
+        [x / len, y / len, z / len]
+    } else {
+        [0.0, -1.0, 0.0]
     }
 }
 

@@ -9,7 +9,10 @@ struct SceneUniform {
     sh_irradiance: array<vec4<f32>, 9>,
     point_lights_pos_range: array<vec4<f32>, 4>,
     point_lights_color_int: array<vec4<f32>, 4>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 4>,
+    point_lights_spot_params: array<vec4<f32>, 4>,
     point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
     post_params_b: vec4<f32>,
     post_params_c: vec4<f32>,
@@ -44,7 +47,10 @@ struct SceneUniform {
     sh_irradiance: array<vec4<f32>, 9>,
     point_lights_pos_range: array<vec4<f32>, 4>,
     point_lights_color_int: array<vec4<f32>, 4>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 4>,
+    point_lights_spot_params: array<vec4<f32>, 4>,
     point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
     post_params_b: vec4<f32>,
     post_params_c: vec4<f32>,
@@ -166,7 +172,10 @@ struct SceneUniform {
     sh_irradiance: array<vec4<f32>, 9>,
     point_lights_pos_range: array<vec4<f32>, 4>,
     point_lights_color_int: array<vec4<f32>, 4>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 4>,
+    point_lights_spot_params: array<vec4<f32>, 4>,
     point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
     post_params_b: vec4<f32>,
     post_params_c: vec4<f32>,
@@ -198,6 +207,7 @@ struct VsOut {
     @location(2) base_color: vec3<f32>,
     @location(3) metallic: f32,
     @location(4) roughness: f32,
+    @location(5) emissive: vec3<f32>,
 };
 
 @vertex
@@ -207,6 +217,7 @@ fn vs_pbr(
     @location(2) base_color: vec3<f32>,
     @location(3) metallic: f32,
     @location(4) roughness: f32,
+    @location(5) emissive: vec3<f32>,
 ) -> VsOut {
     var out: VsOut;
     out.clip_pos = scene.view_proj * vec4<f32>(pos, 1.0);
@@ -215,6 +226,7 @@ fn vs_pbr(
     out.base_color = base_color;
     out.metallic = metallic;
     out.roughness = roughness;
+    out.emissive = emissive;
     return out;
 }
 
@@ -315,12 +327,13 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let h = normalize(v + l);
 
     let albedo = in.base_color;
+    let emissive = max(in.emissive, vec3<f32>(0.0));
     let rough = clamp(in.roughness, 0.045, 1.0);
     let metal = clamp(in.metallic, 0.0, 1.0);
 
     let shading_mode = scene.post_params_d.z;
     if (shading_mode > 1.5) {
-        return vec4<f32>(max(albedo, vec3<f32>(0.0)), 1.0);
+        return vec4<f32>(max(albedo + emissive, vec3<f32>(0.0)), 1.0);
     }
 
     let a = rough * rough;
@@ -356,6 +369,13 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
             let dist = length(to_light);
             if (lrange > 0.0 && dist < lrange && dist > 1e-4) {
                 let pl = to_light / dist;
+                let spot_dir = scene.point_lights_dir_cos_outer[li].xyz;
+                let cos_outer = scene.point_lights_dir_cos_outer[li].w;
+                let cos_inner = scene.point_lights_spot_params[li].x;
+                var spot_atten = 1.0;
+                if (cos_outer > -0.5) {
+                    spot_atten = smoothstep(cos_outer, cos_inner, dot(-pl, spot_dir));
+                }
                 let ph = normalize(v + pl);
                 let pn_dot_l = max(dot(n, pl), 0.0);
                 let pn_dot_h = max(dot(n, ph), 0.0);
@@ -363,7 +383,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
                 let ratio = dist / lrange;
                 let r2 = ratio * ratio;
                 let window = max(1.0 - r2 * r2, 0.0);
-                let atten = (window * window) / (dist * dist + 1.0);
+                let atten = ((window * window) / (dist * dist + 1.0)) * spot_atten;
                 let pd = d_ggx(pn_dot_h, a);
                 let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
                 let pf = f_schlick(pv_dot_h, f0);
@@ -391,7 +411,11 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let ao_factor = clamp(mix(1.0, base_ao, ao_strength), 0.10, 1.0);
     let ibl = (diff_ibl + spec_ibl) * ao_factor;
 
-    var color = direct * mix(1.0, ao_factor, 0.35) + ibl;
+    var color = (direct * mix(1.0, ao_factor, 0.35) + ibl) * 0.95 + emissive;
+    if (scene.fog_color_density.w > 0.00001) {
+        let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
+        color = mix(color, scene.fog_color_density.xyz, fog_t);
+    }
     if (shading_mode > 0.5) {
         let edge_x = abs(fract(in.world_pos.x * 2.0) - 0.5);
         let edge_y = abs(fract(in.world_pos.y * 2.0) - 0.5);
@@ -400,6 +424,6 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color * 0.35, vec3<f32>(0.35, 0.78, 1.0), wire);
     }
 
-    return vec4<f32>(max(color * 0.95, vec3<f32>(0.0)), 1.0);
+    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }
 "#;

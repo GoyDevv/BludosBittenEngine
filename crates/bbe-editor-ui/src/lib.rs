@@ -267,4 +267,90 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn sync_emissive_sun_color_fog_and_spotlight() {
+        let root = temp_storage_dir("sync_new_features");
+        let mut studio = BbeStudioUi::new(root.clone());
+
+        let legacy_env_json = r#"{"sky_mode":1,"time_of_day":10.5,"turbidity":2.0,"atmosphere":0.45,"sun_angle":38.0,"gi_intensity":1.0,"exposure":0.95}"#;
+        let legacy_env: EnvironmentSettings =
+            serde_json::from_str(legacy_env_json).expect("legacy env json must deserialize");
+        assert!(!legacy_env.fog_enabled);
+        assert_eq!(legacy_env.fog_color, [0.68, 0.76, 0.86]);
+        assert!((legacy_env.fog_density - 0.025).abs() < 1e-6);
+
+        studio.scene.environment.fog_enabled = true;
+        studio.scene.environment.fog_color = [0.4, 0.5, 0.6];
+        studio.scene.environment.fog_density = 0.08;
+
+        let cube_id = studio.add_node_and_select(NodeKind::Cube);
+        if let Some(cube) = studio.scene.node_by_id_mut(cube_id) {
+            cube.material.base_color = [0.5, 0.25, 1.0];
+            cube.material.emissive = 2.0;
+        }
+
+        let sun_id = studio
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::SunLight)
+            .map(|n| n.id)
+            .unwrap_or_else(|| studio.add_node_and_select(NodeKind::SunLight));
+        if let Some(sun) = studio.scene.node_by_id_mut(sun_id) {
+            sun.light.color = [1.0, 0.72, 0.45];
+        }
+
+        let spot_id = studio.add_node_and_select(NodeKind::SpotLight);
+        if let Some(spot) = studio.scene.node_by_id_mut(spot_id) {
+            spot.transform.rotation_deg = [90.0, 0.0, 0.0];
+            spot.light.spot_angle_deg = 42.0;
+        }
+
+        let point_id = studio.add_node_and_select(NodeKind::PointLight);
+
+        let mut live = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut live);
+
+        assert!(live.fog_enabled);
+        assert_eq!(live.fog_color, [0.4, 0.5, 0.6]);
+        assert!((live.fog_density - 0.08).abs() < 1e-6);
+        assert_eq!(live.sun_color, [1.0, 0.72, 0.45]);
+
+        let synced_cube = live
+            .objects
+            .iter()
+            .find(|o| o.id == cube_id as u64)
+            .expect("synced cube");
+        assert!((synced_cube.emissive[0] - 1.0).abs() < 1e-5);
+        assert!((synced_cube.emissive[1] - 0.5).abs() < 1e-5);
+        assert!((synced_cube.emissive[2] - 2.0).abs() < 1e-5);
+
+        let synced_spot = live
+            .lights
+            .iter()
+            .find(|l| l.id == spot_id as u64)
+            .expect("synced spotlight");
+        assert!((synced_spot.spot_angle_deg - 42.0).abs() < 1e-5);
+        assert!(synced_spot.direction[0].abs() < 1e-4);
+        assert!(synced_spot.direction[1].abs() < 1e-4);
+        assert!((synced_spot.direction[2] + 1.0).abs() < 1e-4);
+
+        let synced_point = live
+            .lights
+            .iter()
+            .find(|l| l.id == point_id as u64)
+            .expect("synced point light");
+        assert_eq!(synced_point.direction, [0.0, -1.0, 0.0]);
+        assert_eq!(synced_point.spot_angle_deg, 0.0);
+
+        if let Some(sun) = studio.scene.node_by_id_mut(sun_id) {
+            sun.visible = false;
+        }
+        studio.sync_to_live_params(&mut live);
+        assert!(!live.sun_enabled);
+        assert_eq!(live.sun_color, [1.0, 0.96, 0.90]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -594,6 +594,18 @@ impl SceneNode {
     }
 }
 
+fn default_fog_enabled() -> bool {
+    false
+}
+
+fn default_fog_color() -> [f32; 3] {
+    [0.68, 0.76, 0.86]
+}
+
+fn default_fog_density() -> f32 {
+    0.025
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EnvironmentSettings {
     pub sky_mode: u32,
@@ -603,6 +615,12 @@ pub struct EnvironmentSettings {
     pub sun_angle: f32,
     pub gi_intensity: f32,
     pub exposure: f32,
+    #[serde(default = "default_fog_enabled")]
+    pub fog_enabled: bool,
+    #[serde(default = "default_fog_color")]
+    pub fog_color: [f32; 3],
+    #[serde(default = "default_fog_density")]
+    pub fog_density: f32,
 }
 
 impl Default for EnvironmentSettings {
@@ -615,6 +633,9 @@ impl Default for EnvironmentSettings {
             sun_angle: 38.0,
             gi_intensity: 1.0,
             exposure: 0.95,
+            fog_enabled: default_fog_enabled(),
+            fog_color: default_fog_color(),
+            fog_density: default_fog_density(),
         }
     }
 }

@@ -41,6 +41,9 @@ object BbeNativeBridge {
     external fun studioOnKeyEvent(androidKeyCode: Int, pressed: Boolean)
     external fun studioRenderFrame(): Boolean
     external fun drainPlaytestAudioCues(): FloatArray
+    external fun studioIsPlaytestRunning(): Boolean
+    external fun studioShouldStopAudio(): Boolean
+    external fun studioOnMultiTouch(pointerId: Int, action: Int, x: Float, y: Float)
 }
 
 private class StudioSurfaceView(context: Context) : SurfaceView(context) {
@@ -177,8 +180,73 @@ private class StudioSurfaceView(context: Context) : SurfaceView(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        scaleDetector.onTouchEvent(event)
         val masked = event.actionMasked
+        val playtestActive = BbeNativeBridge.studioIsPlaytestRunning()
+        if (playtestActive) {
+            multiTouchActive = false
+            hasLastCentroid = false
+            when (masked) {
+                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                    val idx = event.actionIndex
+                    val pid = event.getPointerId(idx)
+                    val px = event.getX(idx)
+                    val py = event.getY(idx)
+                    BbeNativeBridge.studioOnMultiTouch(pid, 0, px, py)
+                    if (idx == 0) {
+                        BbeNativeBridge.studioOnPointerEvent(0, px, py, pid)
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                    val idx = event.actionIndex
+                    val pid = event.getPointerId(idx)
+                    val px = event.getX(idx)
+                    val py = event.getY(idx)
+                    BbeNativeBridge.studioOnMultiTouch(pid, 1, px, py)
+                    if (idx == 0) {
+                        BbeNativeBridge.studioOnPointerEvent(1, px, py, pid)
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    for (i in 0 until event.pointerCount) {
+                        BbeNativeBridge.studioOnMultiTouch(
+                            event.getPointerId(i),
+                            2,
+                            event.getX(i),
+                            event.getY(i)
+                        )
+                    }
+                    if (event.pointerCount > 0) {
+                        BbeNativeBridge.studioOnPointerEvent(
+                            2,
+                            event.getX(0),
+                            event.getY(0),
+                            event.getPointerId(0)
+                        )
+                    }
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    for (i in 0 until event.pointerCount) {
+                        BbeNativeBridge.studioOnMultiTouch(
+                            event.getPointerId(i),
+                            3,
+                            event.getX(i),
+                            event.getY(i)
+                        )
+                    }
+                    if (event.pointerCount > 0) {
+                        BbeNativeBridge.studioOnPointerEvent(
+                            3,
+                            event.getX(0),
+                            event.getY(0),
+                            event.getPointerId(0)
+                        )
+                    }
+                }
+            }
+            return true
+        }
+
+        scaleDetector.onTouchEvent(event)
         if (masked == MotionEvent.ACTION_DOWN) {
             multiTouchActive = false
             hasLastCentroid = false
@@ -338,6 +406,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         if (wantsKb != lastWantsKeyboard) {
             lastWantsKeyboard = wantsKb
             toggleSoftKeyboard(wantsKb)
+        }
+        if (BbeNativeBridge.studioShouldStopAudio()) {
+            BbeAudioPlayer.stopAll()
         }
         val cues = BbeNativeBridge.drainPlaytestAudioCues()
         var idx = 0

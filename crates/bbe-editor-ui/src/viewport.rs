@@ -467,17 +467,42 @@ pub fn render_2d_canvas(
         let center = world_to_screen(wx, wy);
         let sz = vec2(node.node_2d.size[0] * zoom, node.node_2d.size[1] * zoom);
         let rect = Rect::from_center_size(center, sz);
-        painter.rect_filled(rect, CornerRadius::same(3), rgba_to_color32(node.node_2d.color));
+        let fill_color = rgba_to_color32(node.node_2d.color);
         let is_sel = !playtest_live && studio.selected_node_id == Some(node.id);
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(3),
-            Stroke::new(if is_sel { 2.0_f32 } else { 1.0_f32 }, if is_sel { Palette::AMBER } else { Palette::BORDER }),
-            egui::StrokeKind::Outside,
+        let stroke = Stroke::new(
+            if is_sel { 2.0_f32 } else { 1.0_f32 },
+            if is_sel { Palette::AMBER } else { Palette::BORDER },
         );
+        let label_top = if node.node_2d.rotation_deg.abs() > 0.01 {
+            let (sin_a, cos_a) = node.node_2d.rotation_deg.to_radians().sin_cos();
+            let hw = sz.x * 0.5;
+            let hh = sz.y * 0.5;
+            let corners = [(-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh)];
+            let pts: Vec<Pos2> = corners
+                .iter()
+                .map(|&(lx, ly)| {
+                    pos2(
+                        center.x + lx * cos_a - ly * sin_a,
+                        center.y + lx * sin_a + ly * cos_a,
+                    )
+                })
+                .collect();
+            let min_y = pts.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+            painter.add(egui::Shape::convex_polygon(pts, fill_color, stroke));
+            min_y
+        } else {
+            painter.rect_filled(rect, CornerRadius::same(3), fill_color);
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(3),
+                stroke,
+                egui::StrokeKind::Outside,
+            );
+            rect.top()
+        };
         if !playtest_live {
             painter.text(
-                pos2(rect.center().x, rect.top() - 8.0),
+                pos2(center.x, label_top - 8.0),
                 Align2::CENTER_BOTTOM,
                 &node.name,
                 FontId::proportional(10.5),

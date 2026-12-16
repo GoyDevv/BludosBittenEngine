@@ -6,6 +6,7 @@ use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams};
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -19,6 +20,45 @@ struct SendBackend(super::LiveBackend);
 #[cfg(target_os = "android")]
 unsafe impl Send for SendBackend {}
 
+fn spot_direction_from_euler(rot_deg: [f32; 3]) -> [f32; 3] {
+    let (sp, cp) = rot_deg[0].to_radians().sin_cos();
+    let (sy, cy) = rot_deg[1].to_radians().sin_cos();
+    let (sr, cr) = rot_deg[2].to_radians().sin_cos();
+    let x1 = sr;
+    let y1 = -cr;
+    let y2 = y1 * cp;
+    let z2 = y1 * sp;
+    let x = x1 * cy + z2 * sy;
+    let y = y2;
+    let z = -x1 * sy + z2 * cy;
+    let len = (x * x + y * y + z * z).sqrt();
+    if len > 1e-6 {
+        [x / len, y / len, z / len]
+    } else {
+        [0.0, -1.0, 0.0]
+    }
+}
+
+fn ui_control_rect_logical(
+    vp_rect: egui::Rect,
+    width_pct: f32,
+    height_pct: f32,
+    offset_x_pct: f32,
+    offset_y_pct: f32,
+) -> egui::Rect {
+    let w_pct = width_pct.clamp(4.0, 100.0);
+    let h_pct = height_pct.clamp(3.0, 100.0);
+    let x_pct = offset_x_pct.clamp(0.0, (100.0 - w_pct).max(0.0));
+    let y_pct = offset_y_pct.clamp(0.0, (100.0 - h_pct).max(0.0));
+    let w = (vp_rect.width() * (w_pct / 100.0)).max(16.0);
+    let h = (vp_rect.height() * (h_pct / 100.0)).max(16.0);
+    let x = (vp_rect.left() + vp_rect.width() * (x_pct / 100.0))
+        .clamp(vp_rect.min.x, (vp_rect.max.x - w).max(vp_rect.min.x));
+    let y = (vp_rect.top() + vp_rect.height() * (y_pct / 100.0))
+        .clamp(vp_rect.min.y, (vp_rect.max.y - h).max(vp_rect.min.y));
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+}
+
 struct StudioHost {
     egui_ctx: egui::Context,
     ui: BbeStudioUi,
@@ -31,6 +71,9 @@ struct StudioHost {
     wants_keyboard: bool,
     gizmo_drag_tried: bool,
     saved_playtest_doc: Option<SceneDocument>,
+    stop_audio_requested: bool,
+    playtest_pointers: HashMap<i32, (f32, f32)>,
+    last_viewport_rect_logical: [f32; 4],
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -52,6 +95,9 @@ impl StudioHost {
             wants_keyboard: false,
             gizmo_drag_tried: false,
             saved_playtest_doc: None,
+            stop_audio_requested: false,
+            playtest_pointers: HashMap::new(),
+            last_viewport_rect_logical: [0.0, 0.0, 640.0, 360.0],
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -83,6 +129,9 @@ impl StudioHost {
         params.sun_angle_deg = env.sun_angle;
         params.gi_intensity = env.gi_intensity;
         params.exposure = env.exposure;
+        params.fog_enabled = env.fog_enabled;
+        params.fog_color = env.fog_color;
+        params.fog_density = env.fog_density;
 
         if let Some(sun) = self
             .ui
@@ -93,10 +142,12 @@ impl StudioHost {
         {
             params.sun_enabled = sun.visible && sun.light.enabled;
             params.sun_intensity = sun.light.intensity;
+            params.sun_color = sun.light.color;
             params.cast_shadows = sun.light.cast_shadows;
         } else {
             params.sun_enabled = true;
             params.sun_intensity = 1.0;
+            params.sun_color = [1.0, 0.96, 0.88];
             params.cast_shadows = true;
         }
 
@@ -148,12 +199,22 @@ impl StudioHost {
             if matches!(node.kind, NodeKind::PointLight | NodeKind::SpotLight)
                 && node.light.enabled
             {
+                let (direction, spot_angle_deg) = if node.kind == NodeKind::SpotLight {
+                    (
+                        spot_direction_from_euler(node.transform.rotation_deg),
+                        node.light.spot_angle_deg,
+                    )
+                } else {
+                    ([0.0, -1.0, 0.0], 0.0)
+                };
                 params.lights.push(LiveLight {
                     id: node.id as u64,
                     position: node.transform.position,
                     color: node.light.color,
                     intensity: node.light.intensity,
                     range: node.light.range,
+                    direction,
+                    spot_angle_deg,
                 });
             }
         }
@@ -397,6 +458,8 @@ impl StudioHost {
                         self.ui.log_error(msg);
                         self.ui.playtest_running = false;
                         self.ui.playtest_paused = false;
+                        self.stop_audio_requested = true;
+                        self.playtest_pointers.clear();
                         if let Some(doc) = self.saved_playtest_doc.take() {
                             self.ui.scene = doc;
                         }
@@ -408,6 +471,8 @@ impl StudioHost {
                 }
                 StudioAction::StopPlaytest => {
                     let _ = scene.set_playtest_mode(false, "");
+                    self.stop_audio_requested = true;
+                    self.playtest_pointers.clear();
                     if let Some(doc) = self.saved_playtest_doc.take() {
                         self.ui.scene = doc;
                     }
@@ -488,6 +553,7 @@ impl StudioHost {
             } else if !scene.params.objects.iter().any(|o| o.id == u64::from(nid)) {
                 if let Some(node) = self.ui.scene.node_by_id(nid) {
                     if let Some(shape) = node.kind.primitive_shape() {
+                        let emissive_scale = node.material.emissive.max(0.0);
                         scene.params.objects.push(LiveSceneObject {
                             id: u64::from(nid),
                             shape,
@@ -497,6 +563,11 @@ impl StudioHost {
                             base_color: node.material.base_color,
                             metallic: node.material.metallic,
                             roughness: node.material.roughness,
+                            emissive: [
+                                node.material.base_color[0] * emissive_scale,
+                                node.material.base_color[1] * emissive_scale,
+                                node.material.base_color[2] * emissive_scale,
+                            ],
                         });
                     }
                 }
@@ -538,6 +609,112 @@ impl StudioHost {
             }
         }
         self.ui.scene.environment.time_of_day = scene.params.time_of_day_hours;
+    }
+
+    fn consume_stop_audio_requested(&mut self) -> bool {
+        let requested = self.stop_audio_requested;
+        self.stop_audio_requested = false;
+        requested
+    }
+
+    fn evaluate_playtest_pointers(&mut self, scene: &mut super::SharedEditorScene) {
+        let [vx, vy, vw, vh] = self.last_viewport_rect_logical;
+        if vw <= 1.0 || vh <= 1.0 {
+            return;
+        }
+        let vp_rect = egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh));
+        let mut joy_axis = [0.0_f32, 0.0_f32];
+        let mut joy_active = false;
+        let mut new_pressed_mask = 0u64;
+        let mut new_pressed_buttons = HashSet::new();
+
+        for node in &self.ui.scene.nodes {
+            if !self.ui.scene.is_effectively_visible(node.id) {
+                continue;
+            }
+            if !matches!(node.kind, NodeKind::UiJoystick | NodeKind::UiButton) {
+                continue;
+            }
+            let rect = ui_control_rect_logical(
+                vp_rect,
+                node.ui.width_pct,
+                node.ui.height_pct,
+                node.ui.offset_x_pct,
+                node.ui.offset_y_pct,
+            );
+            match node.kind {
+                NodeKind::UiJoystick => {
+                    let radius = (rect.width().min(rect.height()) * 0.45).max(16.0);
+                    let padded = rect.expand(radius * 0.5);
+                    let center = rect.center();
+                    let mut best: Option<(f32, egui::Pos2)> = None;
+                    for &(px, py) in self.playtest_pointers.values() {
+                        let p = egui::pos2(px, py);
+                        if padded.contains(p) {
+                            let dist = (p - center).length_sq();
+                            if best.map_or(true, |(b, _)| dist < b) {
+                                best = Some((dist, p));
+                            }
+                        }
+                    }
+                    if let Some((_, p)) = best {
+                        let d = p - center;
+                        let len = d.length().max(1e-4);
+                        let clamped = if len > radius { d * (radius / len) } else { d };
+                        joy_axis = [
+                            (clamped.x / radius).clamp(-1.0, 1.0),
+                            (clamped.y / radius).clamp(-1.0, 1.0),
+                        ];
+                        joy_active = true;
+                    }
+                }
+                NodeKind::UiButton => {
+                    let hit = self
+                        .playtest_pointers
+                        .values()
+                        .any(|&(px, py)| rect.contains(egui::pos2(px, py)));
+                    if hit {
+                        let bit = 1u64 << node.id.min(63);
+                        new_pressed_mask |= bit;
+                        new_pressed_buttons.insert(node.id);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        scene.input_x = if joy_active { joy_axis[0] } else { 0.0 };
+        scene.input_y = if joy_active { joy_axis[1] } else { 0.0 };
+        self.ui.joystick_axis = [scene.input_x, scene.input_y];
+        scene.input_pressed_mask = new_pressed_mask;
+        self.ui.pressed_ui_buttons = new_pressed_buttons;
+    }
+
+    fn handle_multi_touch(
+        &mut self,
+        scene: &mut super::SharedEditorScene,
+        pointer_id: i32,
+        action: i32,
+        x_px: f32,
+        y_px: f32,
+    ) {
+        let ppp = self.pixels_per_point.clamp(1.0, 3.5);
+        match action {
+            0 | 2 => {
+                if x_px.is_finite() && y_px.is_finite() {
+                    self.playtest_pointers
+                        .insert(pointer_id, (x_px / ppp, y_px / ppp));
+                }
+            }
+            1 | 3 => {
+                self.playtest_pointers.remove(&pointer_id);
+            }
+            _ => return,
+        }
+        if !self.ui.playtest_running || self.ui.playtest_paused {
+            return;
+        }
+        self.evaluate_playtest_pointers(scene);
     }
 
     fn render_frame(&mut self) -> bool {
@@ -590,17 +767,23 @@ impl StudioHost {
         });
 
         let render_params: LiveSceneParams = if let Ok(mut scene) = super::scene_state().lock() {
-            if let Some([_, _, vw, vh]) = frame_out.viewport_rect_px {
+            if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
                 if vw > 1.0 && vh > 1.0 {
+                    self.last_viewport_rect_logical = [vx / ppp, vy / ppp, vw / ppp, vh / ppp];
                     scene.aspect = vw / vh;
                 }
             } else {
+                self.last_viewport_rect_logical =
+                    [0.0, 0.0, screen_w as f32 / ppp, screen_h as f32 / ppp];
                 scene.aspect = screen_w as f32 / screen_h as f32;
             }
 
             self.apply_studio_actions(&mut scene, frame_out.actions);
 
             if self.ui.playtest_running {
+                if !self.ui.playtest_paused && !self.playtest_pointers.is_empty() {
+                    self.evaluate_playtest_pointers(&mut scene);
+                }
                 if self.ui.dirty {
                     self.sync_playtest_live_edits(&mut scene);
                 }
@@ -611,6 +794,8 @@ impl StudioHost {
                 if scene.playtest.is_none() {
                     self.ui.playtest_running = false;
                     self.ui.playtest_paused = false;
+                    self.stop_audio_requested = true;
+                    self.playtest_pointers.clear();
                     if let Some(doc) = self.saved_playtest_doc.take() {
                         self.ui.scene = doc;
                     }
@@ -915,6 +1100,44 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnKeyEvent<'
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioIsPlaytestRunning<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    if let Ok(host) = studio_host().lock() {
+        return host.ui.playtest_running;
+    }
+    false
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioShouldStopAudio<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    if let Ok(mut host) = studio_host().lock() {
+        return host.consume_stop_audio_requested();
+    }
+    false
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnMultiTouch<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    pointer_id: jint,
+    action: jint,
+    x_px: jfloat,
+    y_px: jfloat,
+) {
+    if let Ok(mut host) = studio_host().lock() {
+        if let Ok(mut scene) = super::scene_state().lock() {
+            host.handle_multi_touch(&mut scene, pointer_id, action, x_px, y_px);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioRenderFrame<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -1021,5 +1244,66 @@ mod tests {
         host.apply_studio_actions(&mut scene, vec![StudioAction::TapPick3D(0.0, 0.0)]);
         assert_eq!(host.ui.selected_node_id, None);
         assert_eq!(scene.params.selected_node_id, None);
+    }
+
+    #[test]
+    fn simultaneous_multi_touch_joystick_and_button_in_playtest() {
+        let mut host = StudioHost::new();
+        let mut scene = SharedEditorScene::default();
+        host.pixels_per_point = 2.0;
+        host.last_viewport_rect_logical = [0.0, 0.0, 600.0, 400.0];
+        host.ui.playtest_running = true;
+        host.ui.playtest_paused = false;
+
+        let joy_id = host.ui.scene.add_node(NodeKind::UiJoystick, None);
+        if let Some(j) = host.ui.scene.node_by_id_mut(joy_id) {
+            j.ui.offset_x_pct = 5.0;
+            j.ui.offset_y_pct = 55.0;
+            j.ui.width_pct = 20.0;
+            j.ui.height_pct = 35.0;
+        }
+        let btn_id = host.ui.scene.add_node(NodeKind::UiButton, None);
+        if let Some(b) = host.ui.scene.node_by_id_mut(btn_id) {
+            b.ui.offset_x_pct = 75.0;
+            b.ui.offset_y_pct = 65.0;
+            b.ui.width_pct = 18.0;
+            b.ui.height_pct = 20.0;
+        }
+
+        let joy_center_x_px = (30.0 + 60.0) * 2.0;
+        let joy_center_y_px = (220.0 + 70.0) * 2.0;
+        let btn_center_x_px = (450.0 + 54.0) * 2.0;
+        let btn_center_y_px = (260.0 + 40.0) * 2.0;
+
+        host.handle_multi_touch(&mut scene, 0, 0, joy_center_x_px + 60.0, joy_center_y_px);
+        host.handle_multi_touch(&mut scene, 1, 0, btn_center_x_px, btn_center_y_px);
+
+        assert!(scene.input_x > 0.4, "expected positive joystick X, got {}", scene.input_x);
+        assert!(host.ui.joystick_axis[0] > 0.4);
+        assert_eq!(scene.input_pressed_mask, 1u64 << btn_id.min(63));
+        assert!(host.ui.pressed_ui_buttons.contains(&btn_id));
+
+        host.handle_multi_touch(&mut scene, 1, 1, btn_center_x_px, btn_center_y_px);
+        assert_eq!(scene.input_pressed_mask, 0);
+        assert!(host.ui.pressed_ui_buttons.is_empty());
+        assert!(scene.input_x > 0.4);
+
+        host.handle_multi_touch(&mut scene, 0, 1, joy_center_x_px + 60.0, joy_center_y_px);
+        assert_eq!(scene.input_x, 0.0);
+        assert_eq!(scene.input_y, 0.0);
+        assert_eq!(host.ui.joystick_axis, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn stop_audio_requested_set_on_stop_and_consumed_once() {
+        let mut host = StudioHost::new();
+        let mut scene = SharedEditorScene::default();
+        assert!(!host.consume_stop_audio_requested());
+
+        host.playtest_pointers.insert(0, (50.0, 50.0));
+        host.apply_studio_actions(&mut scene, vec![StudioAction::StopPlaytest]);
+        assert!(host.playtest_pointers.is_empty());
+        assert!(host.consume_stop_audio_requested());
+        assert!(!host.consume_stop_audio_requested());
     }
 }

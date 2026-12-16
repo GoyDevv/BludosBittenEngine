@@ -32,6 +32,23 @@ pub struct LiveSceneObject {
     pub base_color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
+    pub emissive: [f32; 3],
+}
+
+impl Default for LiveSceneObject {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            shape: PrimitiveShape::Cube,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            base_color: [0.8, 0.8, 0.8],
+            metallic: 0.0,
+            roughness: 0.5,
+            emissive: [0.0, 0.0, 0.0],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +58,22 @@ pub struct LiveLight {
     pub color: [f32; 3],
     pub intensity: f32,
     pub range: f32,
+    pub direction: [f32; 3],
+    pub spot_angle_deg: f32,
+}
+
+impl Default for LiveLight {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            position: [0.0, 2.0, 0.0],
+            color: [1.0, 1.0, 1.0],
+            intensity: 1.0,
+            range: 10.0,
+            direction: [0.0, -1.0, 0.0],
+            spot_angle_deg: 0.0,
+        }
+    }
 }
 
 #[repr(C)]
@@ -56,6 +89,7 @@ pub struct AttributeVertex {
     pub base_color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
+    pub emissive: [f32; 3],
 }
 
 pub struct SplitMesh {
@@ -121,6 +155,7 @@ impl SplitMesh {
                     base_color,
                     metallic,
                     roughness,
+                    emissive: [0.0, 0.0, 0.0],
                 });
             }
         }
@@ -222,6 +257,7 @@ impl SplitMesh {
                     base_color,
                     metallic,
                     roughness,
+                    emissive: [0.0, 0.0, 0.0],
                 });
             }
             self.indices
@@ -301,6 +337,7 @@ impl SplitMesh {
                     base_color: obj.base_color,
                     metallic: obj.metallic,
                     roughness: obj.roughness,
+                    emissive: obj.emissive,
                 });
             }
             self.indices
@@ -333,6 +370,7 @@ impl SplitMesh {
                     base_color: obj.base_color,
                     metallic: obj.metallic,
                     roughness: obj.roughness,
+                    emissive: obj.emissive,
                 });
             }
         }
@@ -374,12 +412,12 @@ impl SplitMesh {
                 base_color: obj.base_color,
                 metallic: obj.metallic,
                 roughness: obj.roughness,
+                emissive: obj.emissive,
             });
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-
 
     pub fn append_transformed_cylinder(&mut self, obj: &LiveSceneObject, sectors: u32) {
         let (model, normal_mat) = object_transform_matrices(obj);
@@ -401,6 +439,7 @@ impl SplitMesh {
                     base_color: obj.base_color,
                     metallic: obj.metallic,
                     roughness: obj.roughness,
+                    emissive: obj.emissive,
                 });
             }
         }
@@ -422,6 +461,7 @@ impl SplitMesh {
                 base_color: obj.base_color,
                 metallic: obj.metallic,
                 roughness: obj.roughness,
+                emissive: obj.emissive,
             });
             for s_idx in 0..=sectors {
                 let theta = (s_idx as f32 / sectors as f32) * core::f32::consts::TAU;
@@ -432,6 +472,7 @@ impl SplitMesh {
                     base_color: obj.base_color,
                     metallic: obj.metallic,
                     roughness: obj.roughness,
+                    emissive: obj.emissive,
                 });
             }
             for s_idx in 0..sectors {
@@ -476,6 +517,7 @@ impl SplitMesh {
                     base_color: obj.base_color,
                     metallic: obj.metallic,
                     roughness: obj.roughness,
+                    emissive: obj.emissive,
                 });
             }
         }
@@ -579,7 +621,7 @@ impl Default for SplitMesh {
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveSceneObject, PrimitiveShape, SplitMesh};
+    use super::{AttributeVertex, LiveLight, LiveSceneObject, PrimitiveShape, SplitMesh};
 
     #[test]
     fn build_from_objects_generates_transformed_cube_sphere_and_plane() {
@@ -593,6 +635,7 @@ mod tests {
                 base_color: [0.3, 0.3, 0.3],
                 metallic: 0.0,
                 roughness: 0.8,
+                emissive: [0.0, 0.0, 0.0],
             },
             LiveSceneObject {
                 id: 2,
@@ -603,6 +646,7 @@ mod tests {
                 base_color: [0.8, 0.2, 0.2],
                 metallic: 0.2,
                 roughness: 0.4,
+                emissive: [1.5, 0.3, 0.0],
             },
             LiveSceneObject {
                 id: 3,
@@ -613,6 +657,7 @@ mod tests {
                 base_color: [0.2, 0.6, 0.9],
                 metallic: 0.9,
                 roughness: 0.2,
+                emissive: [0.0, 0.0, 0.0],
             },
         ];
 
@@ -622,6 +667,8 @@ mod tests {
         assert_eq!(mesh.indices.len() % 3, 0);
         let max_idx = mesh.indices.iter().copied().max().unwrap() as usize;
         assert!(max_idx < mesh.positions.len());
+        assert_eq!(std::mem::size_of::<AttributeVertex>(), 44);
+        assert!(mesh.attributes.iter().any(|a| a.emissive == [1.5, 0.3, 0.0]));
     }
 
     #[test]
@@ -636,6 +683,7 @@ mod tests {
                 base_color: [0.7, 0.7, 0.75],
                 metallic: 0.85,
                 roughness: 0.25,
+                emissive: [0.0, 0.0, 0.0],
             },
             LiveSceneObject {
                 id: 11,
@@ -646,6 +694,7 @@ mod tests {
                 base_color: [0.3, 0.7, 0.5],
                 metallic: 0.0,
                 roughness: 0.5,
+                emissive: [0.0, 2.0, 1.0],
             },
         ];
 
@@ -655,5 +704,12 @@ mod tests {
         assert_eq!(mesh.indices.len() % 3, 0);
         let max_idx = mesh.indices.iter().copied().max().unwrap() as usize;
         assert!(max_idx < mesh.positions.len());
+        assert!(mesh.attributes.iter().any(|a| a.emissive == [0.0, 2.0, 1.0]));
+
+        let def_obj = LiveSceneObject::default();
+        assert_eq!(def_obj.emissive, [0.0, 0.0, 0.0]);
+        let def_light = LiveLight::default();
+        assert_eq!(def_light.direction, [0.0, -1.0, 0.0]);
+        assert_eq!(def_light.spot_angle_deg, 0.0);
     }
 }

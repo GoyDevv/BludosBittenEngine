@@ -977,6 +977,32 @@ fn render_environment_properties(studio: &mut BbeStudioUi, ui: &mut egui::Ui) ->
             ui.end_row();
         });
 
+    ui.add_space(6.0);
+    section_header(ui, "Fog");
+    Grid::new("prop_env_fog_grid")
+        .num_columns(2)
+        .spacing([8.0, 4.0])
+        .show(ui, |ui| {
+            prop_label(ui, "Enabled");
+            track.discrete(ui.checkbox(&mut env.fog_enabled, ""));
+            ui.end_row();
+
+            if env.fog_enabled {
+                prop_label(ui, "Fog Color");
+                track.discrete(ui.color_edit_button_rgb(&mut env.fog_color));
+                ui.end_row();
+
+                prop_label(ui, "Fog Density");
+                track.drag(
+                    ui.add(
+                        egui::Slider::new(&mut env.fog_density, 0.001..=0.20)
+                            .fixed_decimals(3),
+                    ),
+                );
+                ui.end_row();
+            }
+        });
+
     ui.add_space(8.0);
     let pp = &mut studio.scene.post_process;
     ui.horizontal(|ui| {
