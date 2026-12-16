@@ -9,7 +9,17 @@ struct SceneUniform {
     sh_irradiance: array<vec4<f32>, 9>,
     point_lights_pos_range: array<vec4<f32>, 4>,
     point_lights_color_int: array<vec4<f32>, 4>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 4>,
+    point_lights_spot_params: array<vec4<f32>, 4>,
     point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
+    screen_size: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -26,6 +36,131 @@ fn fs_shadow() -> @location(0) vec4<f32> {
 }
 "#;
 
+pub const GRID_WGSL: &str = r#"
+struct SceneUniform {
+    view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    point_lights_pos_range: array<vec4<f32>, 4>,
+    point_lights_color_int: array<vec4<f32>, 4>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 4>,
+    point_lights_spot_params: array<vec4<f32>, 4>,
+    point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
+    screen_size: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> scene: SceneUniform;
+
+struct GridVsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) ndc: vec2<f32>,
+};
+
+struct GridFsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+
+@vertex
+fn vs_grid(@builtin(vertex_index) vid: u32) -> GridVsOut {
+    var verts = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0)
+    );
+    var out: GridVsOut;
+    let p = verts[vid];
+    out.pos = vec4<f32>(p, 0.5, 1.0);
+    out.ndc = p;
+    return out;
+}
+
+@fragment
+fn fs_grid(in: GridVsOut) -> GridFsOut {
+    let near_w = scene.inv_view_proj * vec4<f32>(in.ndc, 0.0, 1.0);
+    let far_w = scene.inv_view_proj * vec4<f32>(in.ndc, 1.0, 1.0);
+    let near_p = near_w.xyz / near_w.w;
+    let far_p = far_w.xyz / far_w.w;
+
+    let denom = far_p.y - near_p.y;
+    let valid_denom = abs(denom) > 1e-6;
+    let safe_denom = select(1.0, denom, valid_denom);
+    let t = -near_p.y / safe_denom;
+    let t_clamped = clamp(t, 0.0, 1.0);
+    let world_pos = near_p + (far_p - near_p) * t_clamped;
+
+    let coord = world_pos.xz;
+    let deriv = max(fwidth(coord), vec2<f32>(1e-4));
+    let minor_grid = abs(fract(coord - 0.5) - 0.5) / deriv;
+    let minor_line = 1.0 - min(min(minor_grid.x, minor_grid.y), 1.0);
+
+    let coord5 = coord * 0.2;
+    let deriv5 = max(fwidth(coord5), vec2<f32>(1e-4));
+    let major_grid = abs(fract(coord5 - 0.5) - 0.5) / deriv5;
+    let major_line = 1.0 - min(min(major_grid.x, major_grid.y), 1.0);
+
+    let axis_x = 1.0 - clamp(abs(world_pos.z) / max(deriv.y * 1.65, 1e-4), 0.0, 1.0);
+    let axis_z = 1.0 - clamp(abs(world_pos.x) / max(deriv.x * 1.65, 1e-4), 0.0, 1.0);
+
+    if (!valid_denom || t <= 0.0 || t >= 1.0) {
+        discard;
+    }
+
+    let clip = scene.view_proj * vec4<f32>(world_pos, 1.0);
+    let frag_depth = clip.z / clip.w;
+    if (frag_depth <= 0.0 || frag_depth >= 1.0) {
+        discard;
+    }
+
+    let cam_vec = world_pos - scene.camera_pos.xyz;
+    let cam_dist = length(cam_vec);
+    let view_dir = cam_vec / max(cam_dist, 1e-4);
+    let dist_fade = exp(-cam_dist * 0.028) * (1.0 - smoothstep(10.0, 95.0, cam_dist));
+    let angle_fade = smoothstep(0.015, 0.14, abs(view_dir.y));
+    let fade = dist_fade * angle_fade;
+
+    var line_col = vec3<f32>(0.68, 0.72, 0.78);
+    var line_alpha = minor_line * 0.24;
+
+    if (major_line > 0.01) {
+        line_col = mix(line_col, vec3<f32>(0.84, 0.87, 0.92), major_line);
+        line_alpha = max(line_alpha, major_line * 0.44);
+    }
+
+    if (axis_x > 0.01) {
+        line_col = mix(line_col, vec3<f32>(0.90, 0.28, 0.30), axis_x);
+        line_alpha = max(line_alpha, axis_x * 0.82);
+    }
+
+    if (axis_z > 0.01) {
+        line_col = mix(line_col, vec3<f32>(0.28, 0.54, 0.96), axis_z);
+        line_alpha = max(line_alpha, axis_z * 0.82);
+    }
+
+    let final_alpha = line_alpha * fade;
+    if (final_alpha < 0.005) {
+        discard;
+    }
+
+    var out: GridFsOut;
+    out.color = vec4<f32>(line_col, final_alpha);
+    out.depth = frag_depth;
+    return out;
+}
+"#;
+
 pub const PBR_WGSL: &str = r#"
 struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -37,7 +172,17 @@ struct SceneUniform {
     sh_irradiance: array<vec4<f32>, 9>,
     point_lights_pos_range: array<vec4<f32>, 4>,
     point_lights_color_int: array<vec4<f32>, 4>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 4>,
+    point_lights_spot_params: array<vec4<f32>, 4>,
     point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
+    screen_size: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -62,6 +207,7 @@ struct VsOut {
     @location(2) base_color: vec3<f32>,
     @location(3) metallic: f32,
     @location(4) roughness: f32,
+    @location(5) emissive: vec3<f32>,
 };
 
 @vertex
@@ -71,6 +217,7 @@ fn vs_pbr(
     @location(2) base_color: vec3<f32>,
     @location(3) metallic: f32,
     @location(4) roughness: f32,
+    @location(5) emissive: vec3<f32>,
 ) -> VsOut {
     var out: VsOut;
     out.clip_pos = scene.view_proj * vec4<f32>(pos, 1.0);
@@ -79,6 +226,7 @@ fn vs_pbr(
     out.base_color = base_color;
     out.metallic = metallic;
     out.roughness = roughness;
+    out.emissive = emissive;
     return out;
 }
 
@@ -126,7 +274,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     let blur = roughness * roughness;
     let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.45, 1.1, blur)));
     let down_col = mix(horizon * 0.28, ground, pow(clamp(-y, 0.0, 1.0), 0.35));
-    let blend = smoothstep(-0.04 - blur * 0.35, 0.04 + blur * 0.35, y);
+    let blend = smoothstep(-0.08 - blur * 0.35, 0.08 + blur * 0.35, y);
     var env = mix(down_col, up_col, blend);
 
     let sun_dot = max(dot(dir, sun_dir), 0.0);
@@ -137,83 +285,55 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
 }
 
 fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
-    let normal_bias = 0.010 * (1.0 - max(dot(n, l), 0.0)) + 0.003;
+    let horizon_fade = smoothstep(0.03, 0.22, l.y);
+    if (horizon_fade <= 0.001) {
+        return 1.0;
+    }
+    let ndl = max(dot(n, l), 0.0);
+    let normal_bias = 0.012 * (1.0 - ndl) + 0.004;
     let biased = world_pos + n * normal_bias;
     let light_clip = scene.light_view_proj * vec4<f32>(biased, 1.0);
     let ndc = light_clip.xyz / light_clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z;
 
-    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || depth < 0.0 || depth > 1.0) {
+    if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || depth < 0.0 || depth > 1.0) {
         return 1.0;
     }
 
-    let texel = 1.0 / 2048.0;
+    let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
+    let bias = max(0.0012 * (1.0 - ndl), 0.0005);
     var vis = 0.0;
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let off = vec2<f32>(f32(dx), f32(dy)) * texel * 1.4;
-            let s_depth = textureSample(shadow_tex, shadow_sampler, uv + off);
-            if (depth - 0.0006 <= s_depth) {
+            let off = vec2<f32>(f32(dx), f32(dy)) * texel * 1.35;
+            let s_depth = textureSampleLevel(shadow_tex, shadow_sampler, uv + off, 0);
+            if (depth - bias <= s_depth) {
                 vis = vis + 1.0;
             }
         }
     }
-    return vis / 9.0;
-}
-
-fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - 0.00232;
-}
-
-fn agx_tonemap_srgb(color: vec3<f32>) -> vec3<f32> {
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.842479062253094, 0.0423282422610123, 0.0423756549057051),
-        vec3<f32>(0.0784335999999992, 0.878468636469772, 0.0784336),
-        vec3<f32>(0.0792237451477643, 0.0791661274605434, 0.879142973793104)
-    );
-    let agx_mat_inv = mat3x3<f32>(
-        vec3<f32>(1.19687900512017, -0.0528968517574562, -0.0529716355144438),
-        vec3<f32>(-0.0980208811401368, 1.15190312990417, -0.0980434501171241),
-        vec3<f32>(-0.0990297440797205, -0.0989611768448433, 1.15107367264116)
-    );
-    let min_ev = -12.47393;
-    let max_ev = 4.026069;
-    var val = agx_mat * max(color, vec3<f32>(1e-6));
-    val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
-    val = agx_default_contrast_approx(val);
-    val = agx_mat_inv * val;
-    return clamp(val, vec3<f32>(0.0), vec3<f32>(1.0));
+    let raw_vis = vis / 9.0;
+    return mix(1.0, raw_vis, horizon_fade);
 }
 
 @fragment
 fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let n = normalize(in.normal);
-    let v = normalize(scene.camera_pos.xyz - in.world_pos);
+    let to_cam = scene.camera_pos.xyz - in.world_pos;
+    let cam_dist = length(to_cam);
+    let v = to_cam / max(cam_dist, 1e-4);
     let l = normalize(scene.sun_dir.xyz);
     let h = normalize(v + l);
 
-    var albedo = in.base_color;
-    var rough = clamp(in.roughness, 0.045, 1.0);
+    let albedo = in.base_color;
+    let emissive = max(in.emissive, vec3<f32>(0.0));
+    let rough = clamp(in.roughness, 0.045, 1.0);
     let metal = clamp(in.metallic, 0.0, 1.0);
 
-    if (in.world_pos.y < 0.005 && abs(n.y) > 0.95) {
-        let gx = floor(in.world_pos.x * 1.0);
-        let gz = floor(in.world_pos.z * 1.0);
-        let checker = (i32(gx) + i32(gz)) & 1;
-        let tile = select(vec3<f32>(0.11, 0.12, 0.14), vec3<f32>(0.22, 0.24, 0.27), checker == 0);
-        let dist_fade = clamp(length(in.world_pos.xz) / 14.0, 0.0, 1.0);
-        albedo = mix(tile, vec3<f32>(0.16, 0.17, 0.19), dist_fade);
-        rough = select(0.62, 0.36, checker == 0);
+    let shading_mode = scene.post_params_d.z;
+    if (shading_mode > 1.5) {
+        return vec4<f32>(max(albedo + emissive, vec3<f32>(0.0)), 1.0);
     }
 
     let a = rough * rough;
@@ -249,6 +369,13 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
             let dist = length(to_light);
             if (lrange > 0.0 && dist < lrange && dist > 1e-4) {
                 let pl = to_light / dist;
+                let spot_dir = scene.point_lights_dir_cos_outer[li].xyz;
+                let cos_outer = scene.point_lights_dir_cos_outer[li].w;
+                let cos_inner = scene.point_lights_spot_params[li].x;
+                var spot_atten = 1.0;
+                if (cos_outer > -0.5) {
+                    spot_atten = smoothstep(cos_outer, cos_inner, dot(-pl, spot_dir));
+                }
                 let ph = normalize(v + pl);
                 let pn_dot_l = max(dot(n, pl), 0.0);
                 let pn_dot_h = max(dot(n, ph), 0.0);
@@ -256,7 +383,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
                 let ratio = dist / lrange;
                 let r2 = ratio * ratio;
                 let window = max(1.0 - r2 * r2, 0.0);
-                let atten = (window * window) / (dist * dist + 1.0);
+                let atten = ((window * window) / (dist * dist + 1.0)) * spot_atten;
                 let pd = d_ggx(pn_dot_h, a);
                 let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
                 let pf = f_schlick(pv_dot_h, f0);
@@ -277,10 +404,20 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
-    let height_ao = clamp(0.40 + 0.60 * clamp(in.world_pos.y * 0.9 + 0.25, 0.0, 1.0), 0.40, 1.0);
-    let ibl = (diff_ibl + spec_ibl) * height_ao;
+    let ibl = diff_ibl + spec_ibl;
+    var color = (direct + ibl) * 0.95 + emissive;
+    if (scene.fog_color_density.w > 0.00001) {
+        let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
+        color = mix(color, scene.fog_color_density.xyz, fog_t);
+    }
+    if (shading_mode > 0.5) {
+        let edge_x = abs(fract(in.world_pos.x * 2.0) - 0.5);
+        let edge_y = abs(fract(in.world_pos.y * 2.0) - 0.5);
+        let edge_z = abs(fract(in.world_pos.z * 2.0) - 0.5);
+        let wire = 1.0 - smoothstep(0.02, 0.05, min(edge_x, min(edge_y, edge_z)));
+        color = mix(color * 0.35, vec3<f32>(0.35, 0.78, 1.0), wire);
+    }
 
-    let color = direct + ibl;
-    return vec4<f32>(agx_tonemap_srgb(color * 0.95), 1.0);
+    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }
 "#;

@@ -8,6 +8,7 @@ pub enum TypeAnn {
     Str,
     Vec3,
     Void,
+    Inferred,
     List(Box<TypeAnn>),
     Named(String),
 }

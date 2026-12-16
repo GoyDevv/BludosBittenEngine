@@ -23,7 +23,7 @@ impl Ty {
             TypeAnn::Bool => Ty::Bool,
             TypeAnn::Str => Ty::Str,
             TypeAnn::Vec3 => Ty::Vec3,
-            TypeAnn::Void => Ty::Void,
+            TypeAnn::Void | TypeAnn::Inferred => Ty::Void,
             TypeAnn::List(inner) => Ty::List(Box::new(Ty::from_ann(inner))),
             TypeAnn::Named(n) => Ty::Struct(n.clone()),
         }
@@ -50,6 +50,8 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
         expr_types: HashMap::new(),
         diags: Vec::new(),
         current_ret: Ty::Void,
+        inferring_ret: false,
+        inferred_ret: None,
     };
 
     checker.fn_sigs.insert(
@@ -80,6 +82,31 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
             ret: Ty::I32,
         },
     );
+    checker.fn_sigs.insert("sin".into(), FnSig { params: vec![Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("cos".into(), FnSig { params: vec![Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("move".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_pos".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("rotate".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_rot".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_scale".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_pos_x".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_pos_y".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_pos_z".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_time".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("log".into(), FnSig { params: vec![Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("play_sound".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("input_x".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("input_y".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("is_pressed".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_ui_value".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_ui_progress".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("set_velocity".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("apply_impulse".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("emit_particles".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("load_scene".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_visible".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("elapsed".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("rand".into(), FnSig { params: vec![], ret: Ty::F64 });
 
     for item in &program.items {
         match item {
@@ -135,6 +162,8 @@ struct Checker {
     expr_types: HashMap<(u32, u32), Ty>,
     diags: Vec<Diagnostic>,
     current_ret: Ty,
+    inferring_ret: bool,
+    inferred_ret: Option<Ty>,
 }
 
 impl Checker {
@@ -162,15 +191,24 @@ impl Checker {
     }
 
     fn check_fn(&mut self, f: &FnDecl) {
+        self.inferring_ret = f.ret == TypeAnn::Inferred;
+        self.inferred_ret = None;
         self.current_ret = Ty::from_ann(&f.ret);
         self.push_scope();
         for p in &f.params {
-            self.define(p.name.clone(), Ty::from_ann(&p.ty), false);
+            self.define(p.name.clone(), Ty::from_ann(&p.ty), true);
         }
         for stmt in &f.body {
             self.check_stmt(stmt);
         }
         self.pop_scope();
+        if self.inferring_ret {
+            let resolved = self.inferred_ret.take().unwrap_or(Ty::Void);
+            if let Some(sig) = self.fn_sigs.get_mut(&f.name) {
+                sig.ret = resolved;
+            }
+        }
+        self.inferring_ret = false;
     }
 
     fn check_stmt(&mut self, stmt: &Stmt) {
@@ -205,9 +243,9 @@ impl Checker {
                                 self.diags.push(
                                     Diagnostic::error(
                                         target.span,
-                                        format!("cannot assign to immutable binding `{}`", name),
+                                        format!("cannot change locked constant `{}`", name),
                                     )
-                                    .with_help("declare the binding with `bite mut` instead of `bite`"),
+                                    .with_help("use `bite` instead of `lock` if this value should change"),
                                 );
                             } else if b.ty != val_ty {
                                 self.diags.push(Diagnostic::error(
@@ -330,7 +368,23 @@ impl Checker {
             }
             StmtKind::Return(opt) => {
                 let ret_ty = opt.as_ref().map_or(Ty::Void, |e| self.check_expr(e));
-                if ret_ty != self.current_ret {
+                if self.inferring_ret {
+                    match &self.inferred_ret {
+                        None => {
+                            self.inferred_ret = Some(ret_ty);
+                        }
+                        Some(expected) if *expected != ret_ty => {
+                            self.diags.push(Diagnostic::error(
+                                stmt.span,
+                                format!(
+                                    "return type mismatch: expected {:?}, found {:?}",
+                                    expected, ret_ty
+                                ),
+                            ));
+                        }
+                        Some(_) => {}
+                    }
+                } else if ret_ty != self.current_ret {
                     self.diags.push(Diagnostic::error(
                         stmt.span,
                         format!(

@@ -1,72 +1,118 @@
-# BludosBitten (`.bb`) Language Specification (v0.1)
+# BludosBitten (`.bb`) Language Specification (v1.0)
 
-BludosBitten (`.bb`) is designed to read like clean, playful English while compiling to a statically typed, zero-overhead 32-bit register VM that runs fast on Android without JIT.
+BludosBitten (`.bb`) is an original, beginner-friendly game scripting language designed to be **easier to read and write than Luau**—clean `{ }` blocks so scopes are always clear, with no `local`, no `then`, no `do`, no `end` spam, no `mut`, and no mandatory type annotations—while compiling to a zero-overhead 32-bit register bytecode VM that runs fast on Android without JIT.
 
-## 1. Execution Model & Android Compliance
-- **Register-Based 32-bit Bytecode VM**: Pure-Rust interpreter (`crates/bbe-bb`) using fixed-width 32-bit instructions (`ABC`, `ABx`, `AsBx`), avoiding runtime JIT/`execmem` to remain 100% compliant with Android 10–17 W^X and SELinux policies.
-- **Dual-Bank Register File**:
-  - Scalar bank: 64-bit NaN-boxed `Value(u64)` (`f64`, `i32`, `bool`, `nil`, `ObjHandle`).
-  - SIMD bank: 16-bite aligned `[f32; 4]` registers for zero-allocation `Vec3` math.
-- **Memory Management**: Generational arena (`Heap`) with string interning and time-budgeted incremental tri-color mark-sweep GC (`write_barrier` on container mutation).
+## 1. Why `.bb` Is Easier Than Luau
 
-## 2. Types, Bindings & Operators
-- **Primitives**: `i32`, `f64`, `bool`, `str`, `void`, `Vec3`, `List<T>`, user-defined `struct`.
-- **Canonical Bindings**:
-  - `bite name = value` — immutable binding with local type inference.
-  - `bite mut name = value` — mutable binding.
-  - Legacy aliases `let`, `let mut`, and `var` remain accepted by the parser for compatibility; the canonical formatter normalizes them to `bite` and `bite mut`.
-- **English-Like Logic**:
-  - `and` (`&&`), `or` (`||`), and `not` (`!`) operate on `bool` values with short-circuit evaluation for `and` and `or`.
-  - The canonical formatter emits `and`, `or`, and `not`.
-- **Functions**: `fn name(param: Type) -> RetType { ... }`.
-- **Control Flow**:
-  - `if` / `else`
-  - `while cond { ... }`
-  - `for i in start..end { ... }`
-  - `repeat count times { ... }` — lowers directly to the same zero-overhead `ForPrepI` / `ForStepI` integer loop bytecode as `for`.
-  - `return`
+| Task | Luau | **BludosBitten (`.bb`)** |
+| :--- | :--- | :--- |
+| Mutable variable | `local speed = 45` | `bite speed = 45` |
+| Constant | *(no built-in keyword)* | `lock MAX_HP = 100` |
+| Run on world launch | `function onStart() ... end` | `on once { ... }` |
+| Run every frame | `function onUpdate(dt) ... end` | `on repeat(dt) { ... }` |
+| Function | `local function jump(p) ... end` | `act jump(p) { ... }` |
+| Return value | `return boost` | `give boost` |
+| Branching | `if a then ... elseif b then ... end` | `if a { ... } elif b { ... }` |
+| Repeat N times | `for i = 1, 5 do ... end` | `repeat 5 times { ... }` |
+| While / For | `while hp > 0 do ... end` | `while hp > 0 { ... }` |
+| Equality / Not equal | `==` / `~=` | `is` / `isnt` (or `==` / `!=`) |
+| Comments | `-- comment` | `# comment` (or `//`) |
+
+## 2. Core Syntax
+
+### Variables & Constants
+- **`bite name = value`** — declares a variable (mutable by default—just reassign with `name = new_value` or `+=`, `-=`, `*=`, `/=`).
+- **`lock name = value`** — declares a read-only constant. Trying to modify it produces a friendly compile-time error.
+
+### Game Hooks & Actions (Functions)
+- **`on once { ... }`** — runs once automatically when the world launches.
+- **`on repeat(dt) { ... }`** (or `on repeat { ... }`) — runs every frame while the world is playing (receives `dt` in seconds).
+- **`on <custom>(params) { ... }`** — add any custom event hook (`on trigger()`, `on hit(dmg)`). Automatically binds to `on_<name>` in the engine.
+- **`act <name>(params) { ... }`** — reusable helper actions.
+- **Optional Types**: Unannotated parameters default to `num` (`f64`), and return types are automatically inferred from `give` statements. Add `: type` only when you want strict type checking (`int`, `num`, `bool`, `text`, `vec3`, `list<T>`, `none`).
+
+### Control Flow & Logic
+- **`if` / `elif` / `else` `{ ... }`** — clear curly-brace scopes with no `then` needed.
+- **`repeat count times { ... }`** — lowers directly to the same zero-overhead `ForPrepI` / `ForStepI` integer loop bytecode as `for`.
+- **`for i in start..end { ... }`** and **`while cond { ... }`** — no `do` keyword required.
+- **Readable Logic**: `and`, `or`, `not`, `is` (`==`), `isnt` (`!=`) with short-circuit evaluation for `and` and `or`.
+- **Compound Assignment**: `+=`, `-=`, `*=`, `/=`.
+- **Data Shapes**: `shape Player { ... }` defines structured data.
 
 ## 3. Examples
 
-### Bindings & Readable Logic
+### World Launch & Per-Frame Loop (`main.bb`)
 ```bb
-fn can_dash(stamina: i32, on_ground: bool, stunned: bool) -> bool {
-    bite min_stamina = 25
-    bite has_energy = stamina >= min_stamina
-    return has_energy and (on_ground or stamina >= 50) and not stunned
+# BludosBitten Script
+on once {
+    set_pos(0, 0.0, 1.0, 0.0)
+}
+
+on repeat(dt) {
+    bite speed = 45.0
+    rotate(0, 0.0, speed * dt, 0.0)
 }
 ```
 
-### Mutable State & `repeat N times`
+### Built-in Engine Functions
+| Function | Description |
+| :--- | :--- |
+| `move(id, dx, dy, dz)` | Move a node by a delta offset (`0` = all scene nodes) |
+| `set_pos(id, x, y, z)` | Set a node's local position (`0` = all scene nodes) |
+| `rotate(id, rx, ry, rz)` | Add rotation in degrees (`0` = all scene nodes) |
+| `set_rot(id, rx, ry, rz)` | Set a node's local rotation in degrees (`0` = all scene nodes) |
+| `set_scale(id, sx, sy, sz)` | Set a node's local scale (`0` = all scene nodes) |
+| `set_velocity(id, vx, vy, vz)` | Set linear velocity on a 3D or 2D physics body (`0` = owner node in per-node scripts, or all bodies) |
+| `apply_impulse(id, ix, iy, iz)` | Apply an instant linear impulse to a 3D or 2D physics body (`0` = owner node in per-node scripts, or all bodies) |
+| `get_pos_x(id)`, `get_pos_y(id)`, `get_pos_z(id)` | Read a node's current position |
+| `set_time(hours)` | Set the world's sky time of day (`0.0`–`24.0`) |
+| `log(value)` | Print a numeric value to the Playtest console |
+| `play_sound(id)` | Trigger a sound effect cue |
+| `emit_particles(id, count)` | Emit a particle burst (`count` clamped to `1`–`256`; `0` = owner node in per-node scripts) |
+| `load_scene(index)` | Switch to another scene by zero-based index during Playtest |
+| `set_visible(id, visible)` | Show (`visible != 0`) or hide (`0`) a node during Playtest (`0` = owner node in per-node scripts) |
+| `elapsed()` | Read elapsed Playtest time in seconds |
+| `rand()` | Generate a pseudo-random number in `[0.0, 1.0)` |
+| `input_x()`, `input_y()` | Read `-1.0`..`1.0` axes from any user-placed `Joystick` in UI Mode |
+| `is_pressed(action_id)` | Returns `1.0` while a user-placed `Button` with `action_id` is held |
+| `set_ui_value(node_id, val)` | Live-updates a `UiLabel` numeric display during Playtest |
+| `set_ui_progress(node_id, 0..1)` | Live-updates a `UiProgressBar` fill during Playtest |
+| `sin(rad)`, `cos(rad)` | Trigonometric helpers |
+
+### Readable Conditions & `elif`
 ```bb
-fn charge_combo(hits: i32, base_damage: i32) -> i32 {
-    bite mut total = 0
-    bite mut bonus = base_damage
-    repeat hits times {
-        total = total + bonus
-        bonus = bonus + 5
+act dash_power(stamina: int, on_ground: bool, stunned: bool) {
+    lock min_stamina = 25
+    if stunned or stamina < min_stamina {
+        give 0
+    } elif on_ground and stamina >= 50 {
+        give 100
+    } else {
+        give 50
     }
-    return total
 }
 ```
 
-### SIMD `Vec3` Motion Step
+### SIMD `vec3` Motion Step
 ```bb
-fn step_patrol(steps: i32) -> f64 {
-    bite mut pos = Vec3(0.0, 1.0, 0.0)
-    bite velocity = Vec3(0.5, 0.0, 0.25)
+act step_patrol(steps: int) {
+    bite pos = vec3(0.0, 1.0, 0.0)
+    lock velocity = vec3(0.5, 0.0, 0.25)
     repeat steps times {
-        pos = pos + velocity * 0.016
+        pos += velocity * 0.016
     }
-    return vec3_dot(pos, Vec3(1.0, 0.0, 0.0))
+    give vec3_dot(pos, vec3(1.0, 0.0, 0.0))
 }
 ```
 
 ## 4. Built-in Intrinsics
-- `sqrt(x: f64) -> f64`, `abs(x: f64) -> f64`
-- `Vec3(x: f64, y: f64, z: f64)`, `vec3_dot(a: Vec3, b: Vec3) -> f64`, `.x` / `.y` / `.z`
-- `list_len(list: List<T>) -> i32`
+- `sqrt(x)` — square root
+- `abs(x)` — absolute value
+- `vec3(x, y, z)`, `vec3_dot(a, b)`, `.x` / `.y` / `.z`
+- `list_len(items)` — list length
 
-## 5. Diagnostics & Hot Reload
-- Every token and AST node tracks bite `Span { start, end }`, resolved to `(line, col)` via binary search in `LineIndex` and rendered with `ariadne` in CLI/CI or serialized to the Jetpack Compose editor.
-- `Vm::hot_reload(new_module)` swaps bytecode atomically between frames without restarting the engine.
+## 5. Execution Model & Android Compliance
+- **Register-Based 32-bit Bytecode VM**: Pure-Rust interpreter (`crates/bbe-bb`) using fixed-width 32-bit instructions (`ABC`, `ABx`, `AsBx`), avoiding runtime JIT/`execmem` to stay 100% compliant with Android 10–17 W^X and SELinux policies.
+- **Dual-Bank Register File**: 64-bit NaN-boxed scalar registers (`num`, `int`, `bool`, `none`, `ObjHandle`) + 16-byte aligned `[f32; 4]` SIMD registers for zero-allocation `vec3` math.
+- **Memory Management**: Generational arena (`Heap`) with string interning and time-budgeted incremental tri-color mark-sweep GC.
+- **Hot Reload & Diagnostics**: Every token tracks exact byte spans resolved to `(line, col)` with `ariadne` hints, and `Vm::hot_reload(new_module)` swaps bytecode atomically between frames.

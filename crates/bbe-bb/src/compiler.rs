@@ -1,5 +1,5 @@
 use crate::ast::{BinOp, Expr, ExprKind, FnDecl, Item, Program, Stmt, StmtKind, UnaryOp};
-use crate::bytecode::{CompiledModule, FunctionProto, Op, encode_abc, encode_abx, encode_asbx};
+use crate::bytecode::{CompiledModule, FunctionProto, HostFn, Op, encode_abc, encode_abx, encode_asbx};
 use crate::lexer::lex;
 use crate::parser::parse;
 use crate::span::Diagnostic;
@@ -694,6 +694,52 @@ impl<'a> FnCompiler<'a> {
                     "list_len" => {
                         let a = self.compile_expr_temp(&args[0]);
                         self.code.push(encode_abc(Op::ListLen, dst, a, 0));
+                    }
+                    "sin" => {
+                        let a = self.compile_expr_temp(&args[0]);
+                        self.code.push(encode_abc(Op::BuiltinSin, dst, a, 0));
+                    }
+                    "cos" => {
+                        let a = self.compile_expr_temp(&args[0]);
+                        self.code.push(encode_abc(Op::BuiltinCos, dst, a, 0));
+                    }
+                    "move" | "set_pos" | "rotate" | "set_rot" | "set_scale"
+                    | "get_pos_x" | "get_pos_y" | "get_pos_z" | "set_time" | "log" | "play_sound"
+                    | "input_x" | "input_y" | "is_pressed" | "set_ui_value" | "set_ui_progress"
+                    | "set_velocity" | "apply_impulse" | "emit_particles"
+                    | "load_scene" | "set_visible" | "elapsed" | "rand" => {
+                        let host_fn = match name.as_str() {
+                            "move" => HostFn::MoveNode,
+                            "set_pos" => HostFn::SetPos,
+                            "rotate" => HostFn::RotateNode,
+                            "set_rot" => HostFn::SetRot,
+                            "set_scale" => HostFn::SetScale,
+                            "get_pos_x" => HostFn::GetPosX,
+                            "get_pos_y" => HostFn::GetPosY,
+                            "get_pos_z" => HostFn::GetPosZ,
+                            "set_time" => HostFn::SetTime,
+                            "log" => HostFn::LogValue,
+                            "play_sound" => HostFn::PlaySound,
+                            "input_x" => HostFn::InputX,
+                            "input_y" => HostFn::InputY,
+                            "is_pressed" => HostFn::IsPressed,
+                            "set_ui_value" => HostFn::SetUiValue,
+                            "set_ui_progress" => HostFn::SetUiProgress,
+                            "set_velocity" => HostFn::SetVelocity,
+                            "apply_impulse" => HostFn::ApplyImpulse,
+                            "emit_particles" => HostFn::EmitParticles,
+                            "load_scene" => HostFn::LoadScene,
+                            "set_visible" => HostFn::SetVisible,
+                            "elapsed" => HostFn::Elapsed,
+                            "rand" => HostFn::Rand,
+                            _ => unreachable!(),
+                        };
+                        let base = self.next_reg;
+                        for a in args {
+                            let r = self.alloc_reg();
+                            self.compile_expr_into(a, r);
+                        }
+                        self.code.push(encode_abc(Op::HostCall, dst, base, host_fn as u8));
                     }
                     _ => {
                         let fn_id = *self.fn_lookup.get(name).unwrap();

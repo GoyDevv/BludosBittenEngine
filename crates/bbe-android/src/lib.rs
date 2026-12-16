@@ -1,20 +1,31 @@
 #![deny(warnings)]
 
+mod studio_host;
+pub use studio_host::*;
+
+use bbe_bb::HostCommand;
+
 use bbe_bb::heap::ObjKind;
 use bbe_bb::{LineIndex, Value, Vm, compile_source};
 use bbe_core::Vec3;
 use bbe_engine::export::{ExportConfig, export_project_bbpak};
 use bbe_engine::gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,
-    pick_gizmo_axis, pick_scene_node,
+    pick_gizmo_axis, pick_node_obb,
 };
-use bbe_engine::playtest::{PlaytestSession, TransformSnapshot};
+use bbe_engine::playtest::{
+    NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerEvent,
+    TriggerZoneConfig,
+};
+use std::collections::{HashMap, HashSet};
 use bbe_engine::scene::SkyMode;
-use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams, PrimitiveShape};
+use bbe_renderer::{
+    LiveLight, LiveSceneObject, LiveSceneParams, PlaytestCameraOverride, PrimitiveShape,
+};
 use jni::EnvUnowned;
-use jni::objects::{JClass, JFloatArray, JObject, JString};
+use jni::objects::{JClass, JFloatArray, JIntArray, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint, jlong};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -25,6 +36,7 @@ const BACKEND_VULKAN: u8 = 1;
 const BACKEND_GLES3: u8 = 2;
 
 static ACTIVE_BACKEND: AtomicU8 = AtomicU8::new(BACKEND_NONE);
+static RENDER_FPS_X10: AtomicU32 = AtomicU32::new(0);
 
 enum RenderCmd {
     Create {
@@ -78,13 +90,148 @@ impl LiveBackend {
             }
         }
     }
+
+    fn render_frame_with_egui(
+        &mut self,
+        params: &LiveSceneParams,
+        pixels_per_point: f32,
+        textures_delta: &egui::TexturesDelta,
+        primitives: &[egui::ClippedPrimitive],
+    ) {
+        use bbe_renderer::RenderBackend;
+        match self {
+            Self::Vulkan(v) => {
+                let _ = v.render_frame_with_egui(params, pixels_per_point, textures_delta, primitives);
+            }
+            Self::Gles(g) => {
+                let _ = g.render_frame();
+            }
+        }
+    }
 }
 
 struct ActiveDrag {
     node_id: u64,
     axis: GizmoAxis,
     mode: GizmoMode,
-    prev_ray: CameraRay,
+    start_ray: CameraRay,
+    start_origin: [f32; 3],
+    start_pos: [f32; 3],
+    start_rot: [f32; 3],
+    start_scale: [f32; 3],
+}
+
+fn snap_active_component(
+    mode: GizmoMode,
+    axis: GizmoAxis,
+    pos: &mut [f32; 3],
+    rot: &mut [f32; 3],
+    scale: &mut [f32; 3],
+) {
+    let axis_idx = match axis {
+        GizmoAxis::X => Some(0),
+        GizmoAxis::Y => Some(1),
+        GizmoAxis::Z => Some(2),
+        GizmoAxis::None => None,
+    };
+    if let Some(i) = axis_idx {
+        match mode {
+            GizmoMode::Translate => {
+                pos[i] = (pos[i] * 4.0).round() / 4.0;
+            }
+            GizmoMode::Rotate => {
+                rot[i] = (rot[i] / 15.0).round() * 15.0;
+            }
+            GizmoMode::Scale => {
+                scale[i] = ((scale[i] * 10.0).round() / 10.0).max(0.1);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CameraNodeConfig {
+    node_id: u64,
+    position: [f32; 3],
+    rotation_deg: [f32; 3],
+    fov_deg: f32,
+    near_clip: f32,
+    far_clip: f32,
+    is_main: bool,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AudioSourceConfig {
+    volume: f32,
+    pitch: f32,
+    looping: bool,
+    play_on_start: bool,
+    enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AudioCueEvent {
+    sound_id: u32,
+    volume: f32,
+    pitch: f32,
+    looping: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UiUpdateEvent {
+    node_id: u64,
+    is_progress: bool,
+    value: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Node2DState {
+    pos_x: f32,
+    pos_y: f32,
+    rot_deg: f32,
+    half_w: f32,
+    half_h: f32,
+    enabled: bool,
+    body_enabled: bool,
+    is_static: bool,
+    gravity_scale: f32,
+    vx: f32,
+    vy: f32,
+    restitution: f32,
+    is_trigger: bool,
+    grounded: bool,
+}
+
+impl Node2DState {
+    fn new(pos_x: f32, pos_y: f32, rot_deg: f32, enabled: bool) -> Self {
+        Self {
+            pos_x,
+            pos_y,
+            rot_deg,
+            half_w: 48.0,
+            half_h: 48.0,
+            enabled,
+            body_enabled: false,
+            is_static: false,
+            gravity_scale: 1.0,
+            vx: 0.0,
+            vy: 0.0,
+            restitution: 0.0,
+            is_trigger: false,
+            grounded: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Tilemap2DCollider {
+    node_id: u32,
+    origin_x: f32,
+    origin_y: f32,
+    tile_size: f32,
+    cells: Vec<(i32, i32)>,
+    collision_enabled: bool,
 }
 
 struct SharedEditorScene {
@@ -92,6 +239,27 @@ struct SharedEditorScene {
     aspect: f32,
     drag: Option<ActiveDrag>,
     playtest: Option<PlaytestSession>,
+    physics_configs: HashMap<u64, PhysicsBodyConfig>,
+    parent_map: HashMap<u64, u64>,
+    camera_nodes: HashMap<u64, CameraNodeConfig>,
+    trigger_zones: HashMap<u64, TriggerZoneConfig>,
+    audio_sources: HashMap<u64, AudioSourceConfig>,
+    pending_audio_cues: Vec<AudioCueEvent>,
+    pending_console_logs: Vec<String>,
+    saved_time_of_day: Option<f32>,
+    input_x: f32,
+    input_y: f32,
+    input_pressed_mask: u64,
+    node_scripts: HashMap<u64, String>,
+    pending_ui_updates: Vec<UiUpdateEvent>,
+    pending_particle_bursts: Vec<(u32, u32)>,
+    pending_scene_loads: Vec<u32>,
+    pending_visibility_updates: Vec<(u32, bool)>,
+    nodes_2d: HashMap<u64, Node2DState>,
+    saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
+    tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
+    active_2d_overlaps: HashSet<(u64, u64)>,
+    light_transforms: HashMap<u64, ([f32; 3], [f32; 3])>,
 }
 
 impl Default for SharedEditorScene {
@@ -101,14 +269,40 @@ impl Default for SharedEditorScene {
             aspect: 16.0 / 9.0,
             drag: None,
             playtest: None,
+            physics_configs: HashMap::new(),
+            parent_map: HashMap::new(),
+            camera_nodes: HashMap::new(),
+            trigger_zones: HashMap::new(),
+            audio_sources: HashMap::new(),
+            pending_audio_cues: Vec::new(),
+            pending_console_logs: Vec::new(),
+            saved_time_of_day: None,
+            input_x: 0.0,
+            input_y: 0.0,
+            input_pressed_mask: 0,
+            node_scripts: HashMap::new(),
+            pending_ui_updates: Vec::new(),
+            pending_particle_bursts: Vec::new(),
+            pending_scene_loads: Vec::new(),
+            pending_visibility_updates: Vec::new(),
+            nodes_2d: HashMap::new(),
+            saved_nodes_2d: None,
+            tilemaps_2d: HashMap::new(),
+            active_2d_overlaps: HashSet::new(),
+            light_transforms: HashMap::new(),
         }
     }
 }
 
 impl SharedEditorScene {
     fn gizmo_scale_for(&self, origin: [f32; 3]) -> f32 {
-        let cam_pos = self.params.camera_position();
-        ((cam_pos - Vec3::from_array(origin)).length() * 0.22).clamp(0.55, 4.0)
+        let raw = if self.params.is_ortho {
+            self.params.camera_dist * 0.125
+        } else {
+            let cam_pos = self.params.camera_position();
+            (cam_pos - Vec3::from_array(origin)).length() * 0.125
+        };
+        raw.clamp(0.30, 2.0)
     }
 
     fn cast_ray(&self, norm_x: f32, norm_y: f32) -> CameraRay {
@@ -116,59 +310,148 @@ impl SharedEditorScene {
         camera_ray_from_norm(norm_x, norm_y, inv_vp)
     }
 
+    fn selected_world_origin(&self, node_id: u64) -> Option<[f32; 3]> {
+        let by_id: HashMap<u64, &LiveSceneObject> =
+            self.params.objects.iter().map(|o| (o.id, o)).collect();
+        if let Some(obj) = by_id.get(&node_id) {
+            let (wp, _, _) = if self.parent_map.is_empty() {
+                (obj.position, obj.rotation_deg, obj.scale)
+            } else {
+                self.compose_with_parents(obj.id, obj.position, obj.rotation_deg, obj.scale, &by_id)
+            };
+            return Some(wp);
+        }
+        if let Some(light) = self.params.lights.iter().find(|l| l.id == node_id) {
+            let (wp, _, _) = if self.parent_map.is_empty() {
+                (light.position, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+            } else {
+                self.compose_with_parents(
+                    light.id,
+                    light.position,
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    &by_id,
+                )
+            };
+            return Some(wp);
+        }
+        if self.params.selected_node_id == Some(node_id) {
+            return self.params.selected_origin;
+        }
+        None
+    }
+
+    fn parent_world_scale(
+        &self,
+        node_id: u64,
+        by_id: &HashMap<u64, &LiveSceneObject>,
+    ) -> [f32; 3] {
+        if let Some(&pid) = self.parent_map.get(&node_id) {
+            if let Some(parent) = by_id.get(&pid) {
+                let (_, _, p_ws) = self.compose_with_parents(
+                    pid,
+                    parent.position,
+                    parent.rotation_deg,
+                    parent.scale,
+                    by_id,
+                );
+                return p_ws;
+            }
+        }
+        [1.0, 1.0, 1.0]
+    }
+
     fn pick_node(&self, norm_x: f32, norm_y: f32) -> Option<u64> {
         let ray = self.cast_ray(norm_x, norm_y);
-        let mut pickables = Vec::with_capacity(self.params.objects.len() + self.params.lights.len());
+        let by_id: HashMap<u64, &LiveSceneObject> =
+            self.params.objects.iter().map(|o| (o.id, o)).collect();
+        let cap = self.params.objects.len() + self.params.lights.len();
+        let mut pickables = Vec::with_capacity(cap);
+        let mut rotations_deg = Vec::with_capacity(cap);
         for obj in &self.params.objects {
             if obj.id == 0 {
                 continue;
             }
+            let (wp, wr, ws) = if self.parent_map.is_empty() {
+                (obj.position, obj.rotation_deg, obj.scale)
+            } else {
+                self.compose_with_parents(obj.id, obj.position, obj.rotation_deg, obj.scale, &by_id)
+            };
             pickables.push(PickableNode {
                 id: obj.id,
-                position: obj.position,
+                position: wp,
                 half_extents: [
-                    (obj.scale[0].abs() * 0.5).max(0.25),
-                    (obj.scale[1].abs() * 0.5).max(0.25),
-                    (obj.scale[2].abs() * 0.5).max(0.25),
+                    (ws[0].abs() * 0.5).max(0.25),
+                    (ws[1].abs() * 0.5).max(0.25),
+                    (ws[2].abs() * 0.5).max(0.25),
                 ],
             });
+            rotations_deg.push(wr);
         }
         for light in &self.params.lights {
+            let (wp, wr, _) = if self.parent_map.is_empty() {
+                (light.position, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+            } else {
+                self.compose_with_parents(
+                    light.id,
+                    light.position,
+                    [0.0, 0.0, 0.0],
+                    [1.0, 1.0, 1.0],
+                    &by_id,
+                )
+            };
             pickables.push(PickableNode {
                 id: light.id,
-                position: light.position,
+                position: wp,
                 half_extents: [0.35, 0.35, 0.35],
             });
+            rotations_deg.push(wr);
         }
-        pick_scene_node(ray, &pickables)
+        pick_node_obb(ray, &pickables, &rotations_deg)
     }
 
     fn start_drag(&mut self, norm_x: f32, norm_y: f32) -> i32 {
         self.drag = None;
-        if self.params.gizmo_mode >= 3 {
+        let Some(mode) = GizmoMode::from_wire_u32(self.params.gizmo_mode) else {
             self.params.active_gizmo_axis = 0;
             return 0;
-        }
+        };
         let Some(node_id) = self.params.selected_node_id else {
             return 0;
         };
-        let Some(origin) = self.params.selected_origin() else {
+        let Some(origin) = self.selected_world_origin(node_id) else {
             return 0;
         };
         let ray = self.cast_ray(norm_x, norm_y);
-        let mode = GizmoMode::from_u32(self.params.gizmo_mode);
         let scale = self.gizmo_scale_for(origin);
         let axis = pick_gizmo_axis(ray, origin, scale, mode);
         if axis == GizmoAxis::None {
             self.params.active_gizmo_axis = 0;
             return 0;
         }
+        let (start_pos, start_rot, start_scale) =
+            if let Some(obj) = self.params.objects.iter().find(|o| o.id == node_id) {
+                (obj.position, obj.rotation_deg, obj.scale)
+            } else if let Some(light) = self.params.lights.iter().find(|l| l.id == node_id) {
+                let (rot, sc) = self
+                    .light_transforms
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or(([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]));
+                (light.position, rot, sc)
+            } else {
+                (origin, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+            };
         self.params.active_gizmo_axis = axis as u32;
         self.drag = Some(ActiveDrag {
             node_id,
             axis,
             mode,
-            prev_ray: ray,
+            start_ray: ray,
+            start_origin: origin,
+            start_pos,
+            start_rot,
+            start_scale,
         });
         axis as i32
     }
@@ -178,64 +461,84 @@ impl SharedEditorScene {
         let node_id = drag.node_id;
         let axis = drag.axis;
         let mode = drag.mode;
-        let prev_ray = drag.prev_ray;
+        let start_ray = drag.start_ray;
+        let start_origin = drag.start_origin;
+        let start_pos = drag.start_pos;
+        let start_rot = drag.start_rot;
+        let start_scale = drag.start_scale;
         let curr_ray = self.cast_ray(norm_x, norm_y);
 
+        let p_scale = {
+            let by_id: HashMap<u64, &LiveSceneObject> =
+                self.params.objects.iter().map(|o| (o.id, o)).collect();
+            self.parent_world_scale(node_id, &by_id)
+        };
+        let safe_div = |d: f32, sc: f32| if sc.abs() > 1e-4 { d / sc } else { d };
+
+        let (new_world_pos, mut final_rot, mut final_scale) = drag_gizmo(
+            axis,
+            mode,
+            start_ray,
+            curr_ray,
+            start_origin,
+            start_origin,
+            start_rot,
+            start_scale,
+        );
+        let mut final_pos = [
+            start_pos[0] + safe_div(new_world_pos[0] - start_origin[0], p_scale[0]),
+            start_pos[1] + safe_div(new_world_pos[1] - start_origin[1], p_scale[1]),
+            start_pos[2] + safe_div(new_world_pos[2] - start_origin[2], p_scale[2]),
+        ];
+        if self.params.snap_enabled {
+            snap_active_component(mode, axis, &mut final_pos, &mut final_rot, &mut final_scale);
+        }
+
         if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
-            let (new_pos, new_rot, new_scale) = drag_gizmo(
-                axis,
-                mode,
-                prev_ray,
-                curr_ray,
-                obj.position,
-                obj.position,
-                obj.rotation_deg,
-                obj.scale,
-            );
-            obj.position = new_pos;
-            obj.rotation_deg = new_rot;
-            obj.scale = new_scale;
-            if let Some(d) = self.drag.as_mut() {
-                d.prev_ray = curr_ray;
-            }
+            obj.position = final_pos;
+            obj.rotation_deg = final_rot;
+            obj.scale = final_scale;
             return Some([
-                new_pos[0],
-                new_pos[1],
-                new_pos[2],
-                new_rot[0],
-                new_rot[1],
-                new_rot[2],
-                new_scale[0],
-                new_scale[1],
-                new_scale[2],
+                final_pos[0],
+                final_pos[1],
+                final_pos[2],
+                final_rot[0],
+                final_rot[1],
+                final_rot[2],
+                final_scale[0],
+                final_scale[1],
+                final_scale[2],
             ]);
         }
 
         if let Some(light) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
-            let (new_pos, _, _) = drag_gizmo(
-                axis,
-                GizmoMode::Translate,
-                prev_ray,
-                curr_ray,
-                light.position,
-                light.position,
-                [0.0, 0.0, 0.0],
-                [1.0, 1.0, 1.0],
-            );
-            light.position = new_pos;
-            if let Some(d) = self.drag.as_mut() {
-                d.prev_ray = curr_ray;
-            }
+            light.position = final_pos;
+            self.light_transforms.insert(node_id, (final_rot, final_scale));
             return Some([
-                new_pos[0],
-                new_pos[1],
-                new_pos[2],
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-                1.0,
-                1.0,
+                final_pos[0],
+                final_pos[1],
+                final_pos[2],
+                final_rot[0],
+                final_rot[1],
+                final_rot[2],
+                final_scale[0],
+                final_scale[1],
+                final_scale[2],
+            ]);
+        }
+
+        if self.params.selected_node_id == Some(node_id) && self.params.selected_origin.is_some() {
+            self.params.selected_origin = Some(final_pos);
+            return Some([
+                final_pos[0],
+                final_pos[1],
+                final_pos[2],
+                final_rot[0],
+                final_rot[1],
+                final_rot[2],
+                final_scale[0],
+                final_scale[1],
+                final_scale[2],
             ]);
         }
 
@@ -262,8 +565,12 @@ impl SharedEditorScene {
         range: f32,
         enabled: bool,
     ) {
+        if node_id == 0 {
+            self.params.show_grid = enabled;
+            return;
+        }
         match kind {
-            0 | 1 | 2 => {
+            0 | 1 | 2 | 5 | 6 => {
                 if !enabled {
                     self.params.objects.retain(|o| o.id != node_id);
                     return;
@@ -278,6 +585,7 @@ impl SharedEditorScene {
                     base_color: color,
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.04, 1.0),
+                    emissive: [0.0, 0.0, 0.0],
                 };
                 if let Some(existing) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
                     *existing = obj;
@@ -288,14 +596,24 @@ impl SharedEditorScene {
             3 | 4 => {
                 if !enabled {
                     self.params.lights.retain(|l| l.id != node_id);
+                    self.light_transforms.remove(&node_id);
                     return;
                 }
+                self.light_transforms.insert(
+                    node_id,
+                    (
+                        rot,
+                        [scale[0].max(0.05), scale[1].max(0.05), scale[2].max(0.05)],
+                    ),
+                );
                 let light = LiveLight {
                     id: node_id,
                     position: pos,
                     color,
                     intensity: intensity.max(0.0),
                     range: range.max(0.5),
+                    direction: [0.0, -1.0, 0.0],
+                    spot_angle_deg: if kind == 4 { 35.0 } else { 0.0 },
                 };
                 if let Some(existing) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
                     *existing = light;
@@ -311,28 +629,369 @@ impl SharedEditorScene {
         if node_id != 0 {
             self.params.objects.retain(|o| o.id != node_id);
             self.params.lights.retain(|l| l.id != node_id);
+            self.light_transforms.remove(&node_id);
+            self.physics_configs.remove(&node_id);
+            self.parent_map.remove(&node_id);
+            self.camera_nodes.remove(&node_id);
+            self.trigger_zones.remove(&node_id);
+            self.audio_sources.remove(&node_id);
+            self.node_scripts.remove(&node_id);
+            self.nodes_2d.remove(&node_id);
+            self.tilemaps_2d.remove(&node_id);
         }
         if self.params.selected_node_id == Some(node_id) {
             self.params.selected_node_id = None;
         }
     }
 
+    fn set_node_physics(
+        &mut self,
+        node_id: u64,
+        enabled: bool,
+        is_static: bool,
+        mass: f32,
+        restitution: f32,
+        gravity_scale: f32,
+    ) {
+        if !enabled {
+            self.physics_configs.remove(&node_id);
+            return;
+        }
+        let shape_kind = self
+            .params
+            .objects
+            .iter()
+            .find(|o| o.id == node_id)
+            .map(|o| o.shape as u32)
+            .unwrap_or(0);
+        self.physics_configs.insert(
+            node_id,
+            PhysicsBodyConfig {
+                shape_kind,
+                enabled: true,
+                is_static,
+                mass: mass.max(0.05),
+                restitution: restitution.clamp(0.0, 1.0),
+                gravity_scale: gravity_scale.clamp(0.0, 5.0),
+            },
+        );
+    }
+
+    fn set_playtest_paused(&mut self, paused: bool) {
+        if let Some(session) = self.playtest.as_mut() {
+            session.set_paused(paused);
+        }
+    }
+
+    fn set_node_parent(&mut self, id: u64, parent_id: Option<u64>) {
+        match parent_id {
+            Some(pid) if pid != 0 && pid != id => {
+                self.parent_map.insert(id, pid);
+            }
+            _ => {
+                self.parent_map.remove(&id);
+            }
+        }
+    }
+
+    fn upsert_camera_node(&mut self, cfg: CameraNodeConfig) {
+        if cfg.node_id == 0 {
+            return;
+        }
+        self.camera_nodes.insert(cfg.node_id, cfg);
+    }
+
+    fn upsert_trigger_zone(&mut self, cfg: TriggerZoneConfig) {
+        if cfg.node_id == 0 {
+            return;
+        }
+        self.trigger_zones.insert(cfg.node_id, cfg);
+    }
+
+    fn upsert_audio_source(&mut self, node_id: u64, cfg: AudioSourceConfig) {
+        if node_id == 0 {
+            return;
+        }
+        self.audio_sources.insert(node_id, cfg);
+    }
+
+    fn drain_audio_cues(&mut self) -> Vec<AudioCueEvent> {
+        std::mem::take(&mut self.pending_audio_cues)
+    }
+
+    fn drain_console_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_console_logs)
+    }
+
+    fn drain_particle_bursts(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.pending_particle_bursts)
+    }
+
+    fn drain_scene_loads(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_scene_loads)
+    }
+
+    fn drain_visibility_updates(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.pending_visibility_updates)
+    }
+
+    fn upsert_node_2d(
+        &mut self,
+        node_id: u64,
+        pos_x: f32,
+        pos_y: f32,
+        rot_deg: f32,
+        enabled: bool,
+        half_w: f32,
+        half_h: f32,
+    ) {
+        let hw = if half_w.is_finite() && half_w > 0.0 {
+            half_w
+        } else {
+            48.0
+        };
+        let hh = if half_h.is_finite() && half_h > 0.0 {
+            half_h
+        } else {
+            48.0
+        };
+        if let Some(existing) = self.nodes_2d.get_mut(&node_id) {
+            existing.pos_x = pos_x;
+            existing.pos_y = pos_y;
+            existing.rot_deg = rot_deg;
+            existing.enabled = enabled;
+            existing.half_w = hw;
+            existing.half_h = hh;
+        } else {
+            let mut state = Node2DState::new(pos_x, pos_y, rot_deg, enabled);
+            state.half_w = hw;
+            state.half_h = hh;
+            self.nodes_2d.insert(node_id, state);
+        }
+    }
+
+    fn set_node_2d_physics(
+        &mut self,
+        node_id: u64,
+        body_enabled: bool,
+        is_static: bool,
+        gravity_scale: f32,
+        restitution: f32,
+        is_trigger: bool,
+    ) {
+        let entry = self
+            .nodes_2d
+            .entry(node_id)
+            .or_insert_with(|| Node2DState::new(0.0, 0.0, 0.0, true));
+        entry.body_enabled = body_enabled;
+        entry.is_static = is_static;
+        entry.gravity_scale = if gravity_scale.is_finite() {
+            gravity_scale.clamp(-5.0, 5.0)
+        } else {
+            1.0
+        };
+        entry.restitution = if restitution.is_finite() {
+            restitution.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        entry.is_trigger = is_trigger;
+    }
+
+    fn upsert_tilemap_2d(
+        &mut self,
+        node_id: u64,
+        origin_x: f32,
+        origin_y: f32,
+        tile_size: f32,
+        collision_enabled: bool,
+        flat_cells: &[i32],
+    ) {
+        let mut cells = Vec::with_capacity(flat_cells.len() / 2);
+        let mut i = 0usize;
+        while i + 1 < flat_cells.len() {
+            cells.push((flat_cells[i], flat_cells[i + 1]));
+            i += 2;
+        }
+        self.tilemaps_2d.insert(
+            node_id,
+            Tilemap2DCollider {
+                node_id: node_id.min(u32::MAX as u64) as u32,
+                origin_x,
+                origin_y,
+                tile_size: if tile_size.is_finite() { tile_size.max(1.0) } else { 32.0 },
+                cells,
+                collision_enabled,
+            },
+        );
+    }
+
+    fn remove_tilemap_2d(&mut self, node_id: u64) {
+        self.tilemaps_2d.remove(&node_id);
+    }
+
+    fn compose_with_parents(
+        &self,
+        node_id: u64,
+        mut pos: [f32; 3],
+        mut rot: [f32; 3],
+        mut scale: [f32; 3],
+        by_id: &HashMap<u64, &LiveSceneObject>,
+    ) -> ([f32; 3], [f32; 3], [f32; 3]) {
+        let mut cur = node_id;
+        let mut depth = 0usize;
+        while let Some(&pid) = self.parent_map.get(&cur) {
+            if depth >= 16 || pid == node_id {
+                break;
+            }
+            if let Some(parent) = by_id.get(&pid) {
+                pos[0] = parent.position[0] + pos[0] * parent.scale[0];
+                pos[1] = parent.position[1] + pos[1] * parent.scale[1];
+                pos[2] = parent.position[2] + pos[2] * parent.scale[2];
+                rot[0] = (parent.rotation_deg[0] + rot[0]).rem_euclid(360.0);
+                rot[1] = (parent.rotation_deg[1] + rot[1]).rem_euclid(360.0);
+                rot[2] = (parent.rotation_deg[2] + rot[2]).rem_euclid(360.0);
+                scale[0] *= parent.scale[0];
+                scale[1] *= parent.scale[1];
+                scale[2] *= parent.scale[2];
+                cur = pid;
+                depth += 1;
+            } else {
+                break;
+            }
+        }
+        (pos, rot, scale)
+    }
+
+    fn render_params(&self) -> LiveSceneParams {
+        let mut out = self.params.clone();
+        let by_id: HashMap<u64, &LiveSceneObject> =
+            self.params.objects.iter().map(|o| (o.id, o)).collect();
+        if !self.parent_map.is_empty() {
+            for obj in &mut out.objects {
+                if obj.id == 0 {
+                    continue;
+                }
+                let (wp, wr, ws) = self.compose_with_parents(
+                    obj.id,
+                    obj.position,
+                    obj.rotation_deg,
+                    obj.scale,
+                    &by_id,
+                );
+                obj.position = wp;
+                obj.rotation_deg = wr;
+                obj.scale = ws;
+            }
+        }
+        if self.playtest.is_some() {
+            out.selected_node_id = None;
+            let active_cam = self
+                .camera_nodes
+                .values()
+                .filter(|c| c.enabled && c.is_main)
+                .min_by_key(|c| c.node_id)
+                .or_else(|| {
+                    self.camera_nodes
+                        .values()
+                        .filter(|c| c.enabled)
+                        .min_by_key(|c| c.node_id)
+                });
+            if let Some(cam) = active_cam {
+                let (wp, wr, _) = self.compose_with_parents(
+                    cam.node_id,
+                    cam.position,
+                    cam.rotation_deg,
+                    [1.0, 1.0, 1.0],
+                    &by_id,
+                );
+                out.active_camera_override = Some(PlaytestCameraOverride {
+                    position: wp,
+                    rotation_deg: wr,
+                    fov_deg: cam.fov_deg,
+                    near_clip: cam.near_clip,
+                    far_clip: cam.far_clip,
+                });
+            } else {
+                out.active_camera_override = None;
+            }
+        } else {
+            out.active_camera_override = None;
+        }
+        out
+    }
+
     fn set_playtest_mode(&mut self, playing: bool, script_source: &str) -> String {
         if playing {
-            let snapshots: Vec<TransformSnapshot> = self
+            let mut snapshots: Vec<TransformSnapshot> = self
                 .params
                 .objects
                 .iter()
                 .filter(|o| o.id != 0)
-                .map(|o| TransformSnapshot {
-                    id: o.id,
-                    position: o.position,
-                    rotation_deg: o.rotation_deg,
-                    scale: o.scale,
+                .map(|o| {
+                    let mut phys = self.physics_configs.get(&o.id).copied().unwrap_or_default();
+                    phys.shape_kind = o.shape as u32;
+                    TransformSnapshot {
+                        id: o.id,
+                        position: o.position,
+                        rotation_deg: o.rotation_deg,
+                        scale: o.scale,
+                        physics: phys,
+                    }
                 })
                 .collect();
+            for (&nid, n2) in &self.nodes_2d {
+                if n2.enabled {
+                    snapshots.push(TransformSnapshot {
+                        id: nid,
+                        position: [n2.pos_x, n2.pos_y, 0.0],
+                        rotation_deg: [0.0, 0.0, n2.rot_deg],
+                        scale: [1.0, 1.0, 1.0],
+                        physics: PhysicsBodyConfig::default(),
+                    });
+                }
+            }
             match PlaytestSession::start(script_source, snapshots) {
-                Ok(session) => {
+                Ok(mut session) => {
+                    let triggers: Vec<TriggerZoneConfig> =
+                        self.trigger_zones.values().copied().collect();
+                    session.set_triggers(triggers);
+                    self.saved_time_of_day = Some(self.params.time_of_day_hours);
+                    let attachments: Vec<NodeScriptAttachment> = self
+                        .node_scripts
+                        .iter()
+                        .map(|(&nid, src)| NodeScriptAttachment {
+                            node_id: nid,
+                            source: src.clone(),
+                        })
+                        .collect();
+                    if let Err(err) = session.attach_node_scripts(attachments) {
+                        self.playtest = None;
+                        return format!("ERR: {err}");
+                    }
+                    for n2 in self.nodes_2d.values_mut() {
+                        n2.vx = 0.0;
+                        n2.vy = 0.0;
+                        n2.grounded = false;
+                    }
+                    self.saved_nodes_2d = Some(self.nodes_2d.clone());
+                    self.active_2d_overlaps.clear();
+                    self.pending_audio_cues.clear();
+                    self.pending_console_logs.clear();
+                    self.pending_ui_updates.clear();
+                    self.pending_particle_bursts.clear();
+                    self.pending_scene_loads.clear();
+                    self.pending_visibility_updates.clear();
+                    for (&nid, src) in &self.audio_sources {
+                        if src.enabled && src.play_on_start {
+                            self.pending_audio_cues.push(AudioCueEvent {
+                                sound_id: nid as u32,
+                                volume: src.volume,
+                                pitch: src.pitch,
+                                looping: src.looping,
+                            });
+                        }
+                    }
                     self.playtest = Some(session);
                     "OK: Playing".to_string()
                 }
@@ -352,23 +1011,354 @@ impl SharedEditorScene {
                     }
                 }
             }
+            if let Some(t) = self.saved_time_of_day.take() {
+                self.params.time_of_day_hours = t;
+            }
+            if let Some(saved2d) = self.saved_nodes_2d.take() {
+                self.nodes_2d = saved2d;
+            }
+            self.active_2d_overlaps.clear();
+            self.pending_audio_cues.clear();
+            self.pending_ui_updates.clear();
+            self.pending_particle_bursts.clear();
+            self.pending_scene_loads.clear();
+            self.pending_visibility_updates.clear();
+            self.input_x = 0.0;
+            self.input_y = 0.0;
+            self.input_pressed_mask = 0;
             "OK: Stopped".to_string()
         }
     }
 
-    fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
-        let session = self.playtest.as_mut()?;
-        match session.step(dt) {
-            Ok(tick) => {
-                for obj in &mut self.params.objects {
-                    if obj.id != 0 {
-                        obj.rotation_deg[1] =
-                            (obj.rotation_deg[1] + tick.rotation_delta_y_deg).rem_euclid(360.0);
+    #[cfg(test)]
+    fn step_playtest_frame_for_test(&mut self, dt: f32) -> Option<LiveSceneParams> {
+        self.step_playtest_if_active(dt)
+    }
+
+    fn apply_host_commands(&mut self, commands: &[HostCommand]) {
+        for cmd in commands {
+            match *cmd {
+                HostCommand::MoveNode { id, delta } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.position[0] += delta[0];
+                            obj.position[1] += delta[1];
+                            obj.position[2] += delta[2];
+                        }
+                    }
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (id == 0 || nid == id) {
+                            n2.pos_x += delta[0];
+                            n2.pos_y += delta[1];
+                        }
                     }
                 }
-                Some(self.params.clone())
+                HostCommand::SetPos { id, pos } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.position = pos;
+                        }
+                    }
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (id == 0 || nid == id) {
+                            n2.pos_x = pos[0];
+                            n2.pos_y = pos[1];
+                        }
+                    }
+                }
+                HostCommand::RotateNode { id, delta_deg } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.rotation_deg[0] = (obj.rotation_deg[0] + delta_deg[0]).rem_euclid(360.0);
+                            obj.rotation_deg[1] = (obj.rotation_deg[1] + delta_deg[1]).rem_euclid(360.0);
+                            obj.rotation_deg[2] = (obj.rotation_deg[2] + delta_deg[2]).rem_euclid(360.0);
+                        }
+                    }
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (id == 0 || nid == id) {
+                            let d = if delta_deg[2].abs() > 1e-5 { delta_deg[2] } else { delta_deg[1] };
+                            n2.rot_deg = (n2.rot_deg + d).rem_euclid(360.0);
+                        }
+                    }
+                }
+                HostCommand::SetRot { id, rot_deg } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.rotation_deg = rot_deg;
+                        }
+                    }
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (id == 0 || nid == id) {
+                            n2.rot_deg = rot_deg[2].rem_euclid(360.0);
+                        }
+                    }
+                }
+                HostCommand::SetScale { id, scale } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.scale = [
+                                scale[0].max(0.05),
+                                scale[1].max(0.05),
+                                scale[2].max(0.05),
+                            ];
+                        }
+                    }
+                }
+                HostCommand::SetTime { hours } => {
+                    self.params.time_of_day_hours = hours.rem_euclid(24.0);
+                }
+                HostCommand::LogValue { value } => {
+                    let msg = if (value - value.round()).abs() < 1e-6 {
+                        format!("[.bb] {}", value.round() as i64)
+                    } else {
+                        format!("[.bb] {:.3}", value)
+                    };
+                    self.pending_console_logs.push(msg);
+                }
+                HostCommand::PlaySound { id: sound_id } => {
+                    let src = self
+                        .audio_sources
+                        .get(&(sound_id as u64))
+                        .copied()
+                        .filter(|a| a.enabled);
+                    let (volume, pitch, looping) = match src {
+                        Some(a) => (a.volume, a.pitch, a.looping),
+                        None => (0.85, 1.0, false),
+                    };
+                    self.pending_audio_cues.push(AudioCueEvent {
+                        sound_id: sound_id as u32,
+                        volume,
+                        pitch,
+                        looping,
+                    });
+                }
+                HostCommand::SetUiValue { id, value } => {
+                    self.pending_ui_updates.push(UiUpdateEvent {
+                        node_id: id,
+                        is_progress: false,
+                        value: value as f32,
+                    });
+                }
+                HostCommand::SetUiProgress { id, progress } => {
+                    self.pending_ui_updates.push(UiUpdateEvent {
+                        node_id: id,
+                        is_progress: true,
+                        value: progress.clamp(0.0, 1.0),
+                    });
+                }
+                HostCommand::SetVelocity { node_id, vx, vy, .. } => {
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (node_id == 0 || nid == u64::from(node_id)) {
+                            n2.vx = vx;
+                            n2.vy = vy;
+                        }
+                    }
+                }
+                HostCommand::ApplyImpulse { node_id, ix, iy, .. } => {
+                    for (&nid, n2) in &mut self.nodes_2d {
+                        if n2.enabled && (node_id == 0 || nid == u64::from(node_id)) {
+                            n2.vx += ix;
+                            n2.vy += iy;
+                        }
+                    }
+                }
+                HostCommand::EmitParticles { node_id, count } => {
+                    self.pending_particle_bursts.push((node_id, count));
+                }
+                HostCommand::LoadScene { scene_index } => {
+                    self.pending_scene_loads.push(scene_index);
+                }
+                HostCommand::SetVisible { node_id, visible } => {
+                    if let Some(n2) = self.nodes_2d.get_mut(&u64::from(node_id)) {
+                        n2.enabled = visible;
+                    }
+                    self.pending_visibility_updates.push((node_id, visible));
+                }
             }
-            Err(_) => {
+        }
+    }
+
+    fn step_2d_physics(&mut self, dt: f32) -> Vec<TriggerEvent> {
+        if !dt.is_finite() || dt <= 0.0 || self.nodes_2d.is_empty() {
+            return Vec::new();
+        }
+
+        let mut static_boxes: Vec<(u64, f32, f32, f32, f32)> = Vec::new();
+        for (&nid, n2) in &self.nodes_2d {
+            if n2.enabled && n2.body_enabled && n2.is_static && !n2.is_trigger {
+                static_boxes.push((nid, n2.pos_x, n2.pos_y, n2.half_w, n2.half_h));
+            }
+        }
+        for tm in self.tilemaps_2d.values() {
+            if !tm.collision_enabled || tm.tile_size <= 0.0 {
+                continue;
+            }
+            let half = tm.tile_size * 0.5;
+            let owner = u64::from(tm.node_id);
+            for &(col, row) in &tm.cells {
+                let cx = tm.origin_x + (col as f32 + 0.5) * tm.tile_size;
+                let cy = tm.origin_y + (row as f32 + 0.5) * tm.tile_size;
+                static_boxes.push((owner, cx, cy, half, half));
+            }
+        }
+
+        let mut dynamic_ids: Vec<u64> = self
+            .nodes_2d
+            .iter()
+            .filter(|(_, n2)| n2.enabled && n2.body_enabled && !n2.is_static && !n2.is_trigger)
+            .map(|(&nid, _)| nid)
+            .collect();
+        dynamic_ids.sort_unstable();
+
+        for nid in dynamic_ids {
+            if let Some(n2) = self.nodes_2d.get_mut(&nid) {
+                n2.vy += 680.0 * n2.gravity_scale * dt;
+                n2.pos_x += n2.vx * dt;
+                n2.pos_y += n2.vy * dt;
+                n2.grounded = false;
+
+                for &(sid, sx, sy, shx, shy) in &static_boxes {
+                    if sid == nid {
+                        continue;
+                    }
+                    let dx = n2.pos_x - sx;
+                    let dy = n2.pos_y - sy;
+                    let overlap_x = (n2.half_w + shx) - dx.abs();
+                    let overlap_y = (n2.half_h + shy) - dy.abs();
+                    if overlap_x > 0.0 && overlap_y > 0.0 {
+                        if overlap_x < overlap_y {
+                            if dx < 0.0 {
+                                n2.pos_x -= overlap_x;
+                                if n2.vx > 0.0 {
+                                    n2.vx = -n2.vx * n2.restitution;
+                                }
+                            } else {
+                                n2.pos_x += overlap_x;
+                                if n2.vx < 0.0 {
+                                    n2.vx = -n2.vx * n2.restitution;
+                                }
+                            }
+                        } else if dy < 0.0 {
+                            n2.pos_y -= overlap_y;
+                            if n2.vy >= 0.0 {
+                                n2.grounded = true;
+                                let bounced = -n2.vy * n2.restitution;
+                                n2.vy = if bounced.abs() < 25.0 { 0.0 } else { bounced };
+                            }
+                        } else {
+                            n2.pos_y += overlap_y;
+                            if n2.vy < 0.0 {
+                                n2.vy = -n2.vy * n2.restitution;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut trigger_ids: Vec<u64> = self
+            .nodes_2d
+            .iter()
+            .filter(|(_, n2)| n2.enabled && n2.is_trigger)
+            .map(|(&nid, _)| nid)
+            .collect();
+        if trigger_ids.is_empty() {
+            self.active_2d_overlaps.clear();
+            return Vec::new();
+        }
+        trigger_ids.sort_unstable();
+
+        let mut other_ids: Vec<u64> = self
+            .nodes_2d
+            .iter()
+            .filter(|(_, n2)| n2.enabled && !n2.is_trigger)
+            .map(|(&nid, _)| nid)
+            .collect();
+        other_ids.sort_unstable();
+
+        let mut next_overlaps = HashSet::new();
+        let mut events = Vec::new();
+        for trig_id in trigger_ids {
+            let trig = self.nodes_2d[&trig_id];
+            for &other_id in &other_ids {
+                if other_id == trig_id {
+                    continue;
+                }
+                let other = self.nodes_2d[&other_id];
+                let overlaps = (other.pos_x - trig.pos_x).abs() < (other.half_w + trig.half_w)
+                    && (other.pos_y - trig.pos_y).abs() < (other.half_h + trig.half_h);
+                if overlaps {
+                    next_overlaps.insert((trig_id, other_id));
+                    if !self.active_2d_overlaps.contains(&(trig_id, other_id)) {
+                        events.push(TriggerEvent {
+                            zone_node_id: trig_id,
+                            entered_node_id: other_id,
+                        });
+                    }
+                }
+            }
+        }
+        self.active_2d_overlaps = next_overlaps;
+        events
+    }
+
+    fn step_playtest_if_active(&mut self, dt: f32) -> Option<LiveSceneParams> {
+        let input_x = self.input_x;
+        let input_y = self.input_y;
+        let input_pressed_mask = self.input_pressed_mask;
+        let session = self.playtest.as_mut()?;
+        if session.is_paused() {
+            return None;
+        }
+        session.set_input(input_x, input_y, input_pressed_mask);
+        match session.step(dt) {
+            Ok(tick) => {
+                for update in &tick.body_updates {
+                    if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == update.id) {
+                        obj.position = update.position;
+                        obj.rotation_deg = update.rotation_deg;
+                    }
+                }
+                self.apply_host_commands(&tick.host_commands);
+                let triggers_2d = self.step_2d_physics(dt);
+                if let Some(session) = self.playtest.as_mut() {
+                    for (&nid, n2) in &self.nodes_2d {
+                        if n2.enabled {
+                            session.sync_node_position(nid, [n2.pos_x, n2.pos_y, 0.0]);
+                        }
+                    }
+                    if !triggers_2d.is_empty() {
+                        if let Ok(extra_cmds) = session.fire_external_triggers(&triggers_2d) {
+                            self.apply_host_commands(&extra_cmds);
+                        }
+                    }
+                }
+                for ev in tick.trigger_events.iter().chain(triggers_2d.iter()) {
+                    self.pending_console_logs.push(format!(
+                        "[Trigger] Node #{} entered zone #{}",
+                        ev.entered_node_id, ev.zone_node_id
+                    ));
+                }
+                if tick.rotation_delta_y_deg.abs() > 1e-6 {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 {
+                            let has_phys = self
+                                .physics_configs
+                                .get(&obj.id)
+                                .map(|p| p.enabled)
+                                .unwrap_or(false);
+                            if !has_phys {
+                                obj.rotation_deg[1] =
+                                    (obj.rotation_deg[1] + tick.rotation_delta_y_deg).rem_euclid(360.0);
+                            }
+                        }
+                    }
+                }
+                Some(self.render_params())
+            }
+            Err(e) => {
+                self.pending_console_logs
+                    .push(format!("Playtest runtime error: {e}"));
                 self.playtest = None;
                 None
             }
@@ -589,8 +1579,11 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
     #[cfg(target_os = "android")]
     let mut active_window: *mut ndk_sys::ANativeWindow = std::ptr::null_mut();
     let mut last_tick = Instant::now();
+    let mut fps_window_start = Instant::now();
+    let mut fps_frame_count: u32 = 0;
 
     loop {
+        let mut pending_params: Option<LiveSceneParams> = None;
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
                 RenderCmd::Create {
@@ -662,14 +1655,7 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                     }
                 }
                 RenderCmd::SyncParams(params) => {
-                    #[cfg(target_os = "android")]
-                    if let Some(r) = renderer.as_mut() {
-                        r.set_params(*params);
-                    }
-                    #[cfg(not(target_os = "android"))]
-                    {
-                        let _ = params;
-                    }
+                    pending_params = Some(*params);
                 }
                 RenderCmd::Destroy => {
                     #[cfg(target_os = "android")]
@@ -682,6 +1668,17 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
                         }
                     }
                 }
+            }
+        }
+
+        if let Some(params) = pending_params {
+            #[cfg(target_os = "android")]
+            if let Some(r) = renderer.as_mut() {
+                r.set_params(params);
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                let _ = params;
             }
         }
 
@@ -704,7 +1701,19 @@ fn render_thread_main(rx: mpsc::Receiver<RenderCmd>) {
         #[cfg(target_os = "android")]
         if let Some(r) = renderer.as_mut() {
             r.render_frame();
+            fps_frame_count = fps_frame_count.saturating_add(1);
+            let elapsed = fps_window_start.elapsed().as_secs_f32();
+            if elapsed >= 0.5 {
+                let fps_x10 = ((fps_frame_count as f32 / elapsed) * 10.0).round().clamp(0.0, 2400.0) as u32;
+                RENDER_FPS_X10.store(fps_x10, Ordering::Relaxed);
+                fps_frame_count = 0;
+                fps_window_start = Instant::now();
+            }
             continue;
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (&mut fps_window_start, &mut fps_frame_count);
         }
 
         thread::sleep(std::time::Duration::from_millis(4));
@@ -800,6 +1809,34 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceDestroyed
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_measuredRenderFps<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jfloat {
+    RENDER_FPS_X10.load(Ordering::Relaxed) as f32 * 0.1
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getCameraOrientation<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JFloatArray<'local> {
+    let vals = if let Ok(scene) = scene_state().lock() {
+        [scene.params.camera_yaw, scene.params.camera_pitch]
+    } else {
+        [0.0, 0.14]
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_float_array(2)?;
+            arr.set_region(env, 0, &vals)?;
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -808,6 +1845,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
     turbidity: jfloat,
     gi_intensity: jfloat,
     exposure: jfloat,
+    sun_angle_deg: jfloat,
+    atmosphere_density: jfloat,
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.sky_mode = sky_mode_to_u32(sky_mode_from_jint(sky_mode));
@@ -815,7 +1854,88 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
         scene.params.turbidity = turbidity.clamp(1.0, 10.0);
         scene.params.gi_intensity = gi_intensity.clamp(0.0, 4.0);
         scene.params.exposure = exposure.clamp(0.05, 4.0);
-        let snapshot = scene.params.clone();
+        scene.params.sun_angle_deg = sun_angle_deg.rem_euclid(360.0);
+        scene.params.atmosphere_density = atmosphere_density.clamp(0.0, 1.0);
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcess<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    tonemap_mode: jint,
+    pp_exposure: jfloat,
+    contrast: jfloat,
+    saturation: jfloat,
+    vignette_intensity: jfloat,
+    vignette_smoothness: jfloat,
+    bloom_intensity: jfloat,
+    bloom_threshold: jfloat,
+    ao_intensity: jfloat,
+    grain_intensity: jfloat,
+    temperature: jfloat,
+    tint: jfloat,
+    chromatic_intensity: jfloat,
+    sharpen_strength: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.tonemap_mode = tonemap_mode.clamp(0, 3) as u32;
+        scene.params.pp_exposure = pp_exposure.clamp(0.1, 3.0);
+        scene.params.contrast = contrast.clamp(0.4, 2.0);
+        scene.params.saturation = saturation.clamp(0.0, 2.5);
+        scene.params.vignette_intensity = vignette_intensity.clamp(0.0, 1.0);
+        scene.params.vignette_smoothness = vignette_smoothness.clamp(0.05, 1.0);
+        scene.params.bloom_intensity = bloom_intensity.clamp(0.0, 2.5);
+        scene.params.bloom_threshold = bloom_threshold.clamp(0.1, 3.0);
+        scene.params.ao_intensity = ao_intensity.clamp(0.0, 2.0);
+        scene.params.grain_intensity = grain_intensity.clamp(0.0, 1.0);
+        scene.params.temperature = temperature.clamp(-1.0, 1.0);
+        scene.params.tint = tint.clamp(-1.0, 1.0);
+        scene.params.chromatic_intensity = chromatic_intensity.clamp(0.0, 1.0);
+        scene.params.sharpen_strength = sharpen_strength.clamp(0.0, 1.0);
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcessExtended<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    dof_focus_dist: jfloat,
+    dof_aperture: jfloat,
+    motion_blur_intensity: jfloat,
+    motion_blur_shutter: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.dof_focus_dist = dof_focus_dist.clamp(0.5, 200.0);
+        scene.params.dof_aperture = dof_aperture.clamp(0.0, 2.0);
+        scene.params.motion_blur_intensity = motion_blur_intensity.clamp(0.0, 1.0);
+        scene.params.motion_blur_shutter = motion_blur_shutter.clamp(0.05, 1.0);
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateViewportOptions<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    is_ortho: jboolean,
+    shading_mode: jint,
+    snap_enabled: jboolean,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.is_ortho = is_ortho;
+        scene.params.shading_mode = shading_mode.clamp(0, 2) as u32;
+        scene.params.snap_enabled = snap_enabled;
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -833,7 +1953,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateSunLight<'lo
         scene.params.sun_enabled = enabled;
         scene.params.sun_intensity = intensity.clamp(0.0, 4.0);
         scene.params.cast_shadows = cast_shadows;
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -849,7 +1969,42 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_orbitCamera<'local
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.orbit(delta_yaw, delta_pitch, delta_zoom);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodeParent<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jlong,
+    parent_id: jlong,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        let parent = if parent_id > 0 { Some(parent_id as u64) } else { None };
+        scene.set_node_parent(id.max(0) as u64, parent);
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_focusCameraOn<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    x: jfloat,
+    y: jfloat,
+    z: jfloat,
+    distance: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.params.camera_target = [x, y, z];
+        scene.params.camera_dist = distance.clamp(0.8, 120.0);
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -864,7 +2019,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_panCamera<'local>(
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.params.pan_camera(delta_right, delta_up);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -877,8 +2032,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setGizmoMode<'loca
     mode: jint,
 ) {
     if let Ok(mut scene) = scene_state().lock() {
-        scene.params.gizmo_mode = (mode.clamp(0, 2)) as u32;
-        let snapshot = scene.params.clone();
+        scene.params.gizmo_mode = (mode.clamp(0, 3)) as u32;
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -896,7 +2051,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setSelectedNode<'l
         } else {
             None
         };
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -912,7 +2067,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportTap<'loc
     if let Ok(mut scene) = scene_state().lock() {
         if let Some(hit_id) = scene.pick_node(norm_x, norm_y) {
             scene.params.selected_node_id = Some(hit_id);
-            let snapshot = scene.params.clone();
+            let snapshot = scene.render_params();
             drop(scene);
             send_params_snapshot(snapshot);
             return hit_id as jlong;
@@ -931,7 +2086,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragStar
     if let Ok(mut scene) = scene_state().lock() {
         let axis = scene.start_drag(norm_x, norm_y);
         if axis != 0 {
-            let snapshot = scene.params.clone();
+            let snapshot = scene.render_params();
             drop(scene);
             send_params_snapshot(snapshot);
         }
@@ -950,7 +2105,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragMove
     let updated = if let Ok(mut scene) = scene_state().lock() {
         let res = scene.move_drag(norm_x, norm_y);
         if res.is_some() {
-            let snapshot = scene.params.clone();
+            let snapshot = scene.render_params();
             drop(scene);
             send_params_snapshot(snapshot);
         }
@@ -978,7 +2133,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragEnd<
 ) {
     if let Ok(mut scene) = scene_state().lock() {
         scene.end_drag();
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1026,7 +2181,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertSceneNode<'l
             range,
             enabled,
         );
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1043,7 +2198,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_removeSceneNode<'l
     }
     if let Ok(mut scene) = scene_state().lock() {
         scene.remove_node(node_id as u64);
-        let snapshot = scene.params.clone();
+        let snapshot = scene.render_params();
         drop(scene);
         send_params_snapshot(snapshot);
     }
@@ -1076,7 +2231,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestMode<'l
             let src = script_source.try_to_string(env)?;
             let result = if let Ok(mut scene) = scene_state().lock() {
                 let msg = scene.set_playtest_mode(playing, &src);
-                let snapshot = scene.params.clone();
+                let snapshot = scene.render_params();
                 drop(scene);
                 send_params_snapshot(snapshot);
                 msg
@@ -1086,6 +2241,44 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestMode<'l
             env.new_string(result)
         })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodePhysics<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    enabled: jboolean,
+    is_static: jboolean,
+    mass: jfloat,
+    restitution: jfloat,
+    gravity_scale: jfloat,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.set_node_physics(
+            node_id as u64,
+            enabled,
+            is_static,
+            mass,
+            restitution,
+            gravity_scale,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestPaused<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    paused: jboolean,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.set_playtest_paused(paused);
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -1133,6 +2326,546 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getDynamicObjectCo
         return scene.dynamic_object_count();
     }
     0
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertCameraNode<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    px: jfloat,
+    py: jfloat,
+    pz: jfloat,
+    rx: jfloat,
+    ry: jfloat,
+    rz: jfloat,
+    fov_deg: jfloat,
+    near_clip: jfloat,
+    far_clip: jfloat,
+    is_main: jboolean,
+    enabled: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_camera_node(crate::CameraNodeConfig {
+            node_id: node_id as u64,
+            position: [px, py, pz],
+            rotation_deg: [rx, ry, rz],
+            fov_deg,
+            near_clip,
+            far_clip,
+            is_main,
+            enabled,
+        });
+        let snapshot = scene.render_params();
+        drop(scene);
+        send_params_snapshot(snapshot);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertTriggerZone<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    px: jfloat,
+    py: jfloat,
+    pz: jfloat,
+    sx: jfloat,
+    sy: jfloat,
+    sz: jfloat,
+    one_shot: jboolean,
+    enabled: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_trigger_zone(crate::TriggerZoneConfig {
+            node_id: node_id as u64,
+            position: [px, py, pz],
+            half_extents: [sx * 0.5, sy * 0.5, sz * 0.5],
+            one_shot,
+            enabled,
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertAudioSource<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    volume: jfloat,
+    pitch: jfloat,
+    looping: jboolean,
+    play_on_start: jboolean,
+    enabled: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_audio_source(
+            node_id as u64,
+            crate::AudioSourceConfig {
+                volume: volume.clamp(0.0, 1.0),
+                pitch: pitch.clamp(0.25, 3.0),
+                looping,
+                play_on_start,
+                enabled,
+            },
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestAudioCues<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JFloatArray<'local> {
+    let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
+        let cues = scene.drain_audio_cues();
+        let mut out = Vec::with_capacity(cues.len() * 4);
+        for c in cues {
+            out.push(c.sound_id as f32);
+            out.push(c.volume);
+            out.push(c.pitch);
+            out.push(if c.looping { 1.0 } else { 0.0 });
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_float_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestInput<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    move_x: jfloat,
+    move_y: jfloat,
+    pressed_mask: jlong,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.input_x = if move_x.is_finite() { move_x.clamp(-1.0, 1.0) } else { 0.0 };
+        scene.input_y = if move_y.is_finite() { move_y.clamp(-1.0, 1.0) } else { 0.0 };
+        scene.input_pressed_mask = pressed_mask as u64;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestLogs<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JString<'local> {
+    let joined = if let Ok(mut scene) = scene_state().lock() {
+        scene.drain_console_logs().join("\n")
+    } else {
+        String::new()
+    };
+    unowned_env
+        .with_env(|env| env.new_string(&joined))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodeScript<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    enabled: jboolean,
+    source: JString<'local>,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    let src_text = unowned_env
+        .with_env(|env| source.try_to_string(env))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    if let Ok(mut scene) = scene_state().lock() {
+        if enabled && !src_text.trim().is_empty() {
+            scene.node_scripts.insert(node_id as u64, src_text);
+        } else {
+            scene.node_scripts.remove(&(node_id as u64));
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertNode2D<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    pos_x: jfloat,
+    pos_y: jfloat,
+    rot_deg: jfloat,
+    enabled: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_node_2d(node_id as u64, pos_x, pos_y, rot_deg, enabled, 48.0, 48.0);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestUiUpdates<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JFloatArray<'local> {
+    let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
+        let updates = std::mem::take(&mut scene.pending_ui_updates);
+        let mut out = Vec::with_capacity(updates.len() * 3);
+        for u in updates {
+            out.push(u.node_id as f32);
+            out.push(if u.is_progress { 1.0 } else { 0.0 });
+            out.push(u.value);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_float_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytest2DTransforms<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JFloatArray<'local> {
+    let packed: Vec<f32> = if let Ok(scene) = scene_state().lock() {
+        let mut out = Vec::with_capacity(scene.nodes_2d.len() * 4);
+        for (&nid, n2) in &scene.nodes_2d {
+            if n2.enabled {
+                out.push(nid as f32);
+                out.push(n2.pos_x);
+                out.push(n2.pos_y);
+                out.push(n2.rot_deg);
+            }
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_float_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_stepPlaytest2D<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    dt: jfloat,
+) {
+    if let Ok(mut scene) = scene_state().lock() {
+        let _ = scene.step_playtest_if_active(dt.clamp(0.0, 0.05));
+    }
+}
+
+fn read_jint_array<'local>(
+    unowned_env: &mut EnvUnowned<'local>,
+    arr: &JIntArray<'local>,
+) -> Vec<i32> {
+    unowned_env
+        .with_env(|env| {
+            let len = arr.len(env)?;
+            let mut buf = vec![0i32; len];
+            if len > 0 {
+                arr.get_region(env, 0, &mut buf)?;
+            }
+            Ok::<_, jni::errors::Error>(buf)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_setNode2DPhysics<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jint,
+    body_enabled: jboolean,
+    is_static: jboolean,
+    gravity_scale: jfloat,
+    restitution: jfloat,
+    is_trigger: jboolean,
+) {
+    if id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.set_node_2d_physics(
+            id as u64,
+            body_enabled,
+            is_static,
+            gravity_scale,
+            restitution,
+            is_trigger,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_upsertTilemap2D<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jint,
+    origin_x: jfloat,
+    origin_y: jfloat,
+    tile_size: jfloat,
+    collision_enabled: jboolean,
+    flat_cells: JIntArray<'local>,
+) {
+    if id <= 0 {
+        return;
+    }
+    let cells = read_jint_array(&mut unowned_env, &flat_cells);
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_tilemap_2d(
+            id as u64,
+            origin_x,
+            origin_y,
+            tile_size,
+            collision_enabled,
+            &cells,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_removeTilemap2D<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    id: jint,
+) {
+    if id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.remove_tilemap_2d(id as u64);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNode2DPhysics<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    body_enabled: jboolean,
+    is_static: jboolean,
+    gravity_scale: jfloat,
+    restitution: jfloat,
+    is_trigger: jboolean,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.set_node_2d_physics(
+            node_id as u64,
+            body_enabled,
+            is_static,
+            gravity_scale,
+            restitution,
+            is_trigger,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertTilemap2D<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+    origin_x: jfloat,
+    origin_y: jfloat,
+    tile_size: jfloat,
+    collision_enabled: jboolean,
+    flat_cells: JIntArray<'local>,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    let cells = read_jint_array(&mut unowned_env, &flat_cells);
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.upsert_tilemap_2d(
+            node_id as u64,
+            origin_x,
+            origin_y,
+            tile_size,
+            collision_enabled,
+            &cells,
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_removeTilemap2D<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    node_id: jlong,
+) {
+    if node_id <= 0 {
+        return;
+    }
+    if let Ok(mut scene) = scene_state().lock() {
+        scene.remove_tilemap_2d(node_id as u64);
+    }
+}
+
+fn drain_playtest_particle_bursts_impl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+) -> JIntArray<'local> {
+    let packed: Vec<i32> = if let Ok(mut scene) = scene_state().lock() {
+        let bursts = scene.drain_particle_bursts();
+        let mut out = Vec::with_capacity(bursts.len() * 2);
+        for (node_id, count) in bursts {
+            out.push(node_id as i32);
+            out.push(count as i32);
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_int_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestParticleBursts<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_particle_bursts_impl(unowned_env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestParticleBursts<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_particle_bursts_impl(unowned_env)
+}
+
+fn drain_playtest_scene_loads_impl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+) -> JIntArray<'local> {
+    let packed: Vec<i32> = if let Ok(mut scene) = scene_state().lock() {
+        scene
+            .drain_scene_loads()
+            .into_iter()
+            .map(|idx| idx as i32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_int_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestSceneLoads<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_scene_loads_impl(unowned_env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestSceneLoads<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_scene_loads_impl(unowned_env)
+}
+
+fn drain_playtest_visibility_updates_impl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+) -> JIntArray<'local> {
+    let packed: Vec<i32> = if let Ok(mut scene) = scene_state().lock() {
+        let updates = scene.drain_visibility_updates();
+        let mut out = Vec::with_capacity(updates.len() * 2);
+        for (node_id, visible) in updates {
+            out.push(node_id as i32);
+            out.push(if visible { 1 } else { 0 });
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_int_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestVisibilityUpdates<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_visibility_updates_impl(unowned_env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestVisibilityUpdates<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_visibility_updates_impl(unowned_env)
 }
 
 #[cfg(test)]
@@ -1186,6 +2919,7 @@ mod tests {
         assert_eq!(picked, Some(3));
 
         scene.params.selected_node_id = picked;
+        scene.params.gizmo_mode = 1;
         let vp = bbe_core::Mat4::from_cols_array_2d(&scene.params.view_proj_matrix(scene.aspect));
         let clip = vp * bbe_core::Vec4::new(0.7, 0.5, 0.0, 1.0);
         let nx = (clip.x / clip.w) * 0.5 + 0.5;
@@ -1197,6 +2931,43 @@ mod tests {
         assert!(vals[0] > 0.1);
         scene.end_drag();
         assert_eq!(scene.params.active_gizmo_axis, 0);
+    }
+
+    #[test]
+    fn shared_scene_node_zero_toggles_grid_without_solid_plane() {
+        let mut scene = SharedEditorScene::default();
+        assert!(scene.params.show_grid);
+        assert!(scene.params.objects.is_empty());
+        scene.upsert_node(
+            0,
+            2,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [36.0, 1.0, 36.0],
+            [0.2, 0.2, 0.2],
+            0.0,
+            0.88,
+            0.0,
+            0.0,
+            false,
+        );
+        assert!(!scene.params.show_grid);
+        assert!(scene.params.objects.is_empty());
+        scene.upsert_node(
+            0,
+            2,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [36.0, 1.0, 36.0],
+            [0.2, 0.2, 0.2],
+            0.0,
+            0.88,
+            0.0,
+            0.0,
+            true,
+        );
+        assert!(scene.params.show_grid);
+        assert!(scene.params.objects.is_empty());
     }
 
     #[test]
@@ -1265,6 +3036,36 @@ mod tests {
     }
 
     #[test]
+    fn playtest_simulates_rigid_body_gravity_and_restores_on_stop() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(
+            5,
+            0,
+            [0.0, 4.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.7, 0.7, 0.7],
+            0.1,
+            0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        scene.set_node_physics(5, true, false, 1.0, 0.3, 1.0);
+        assert_eq!(scene.set_playtest_mode(true, "fn on_update(dt: f64) -> f64 { return 0.0 }
+"), "OK: Playing");
+        for _ in 0..60 {
+            let _ = scene.step_playtest_if_active(1.0 / 60.0);
+        }
+        let y_during = scene.params.objects.iter().find(|o| o.id == 5).unwrap().position[1];
+        assert!(y_during < 2.0, "expected rigid body to fall, got y={y_during}");
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        let y_after = scene.params.objects.iter().find(|o| o.id == 5).unwrap().position[1];
+        assert!((y_after - 4.0).abs() < 1e-4, "expected restored y=4.0, got {y_after}");
+    }
+
+    #[test]
     fn export_project_pak_writes_verified_16kb_archive() {
         let scene = SharedEditorScene::default();
         let tmp_path = std::env::temp_dir().join("bbe_android_test_export.bbpak");
@@ -1280,5 +3081,433 @@ mod tests {
         let meta = std::fs::metadata(&tmp_path).expect("exported file exists");
         assert!(meta.len() >= 16384);
         let _ = std::fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn parent_child_world_transform_and_on_once_on_repeat_commands_work() {
+        let mut scene = SharedEditorScene::default();
+        let initial_time = scene.params.time_of_day_hours;
+        scene.upsert_node(1, 0, [2.0, 1.0, 0.0], [0.0, 45.0, 0.0], [2.0, 2.0, 2.0], [1.0, 1.0, 1.0], 0.0, 0.5, 1.0, 10.0, true);
+        scene.upsert_node(2, 0, [1.0, 0.5, 0.0], [0.0, 15.0, 0.0], [0.5, 0.5, 0.5], [1.0, 0.0, 0.0], 0.0, 0.5, 1.0, 10.0, true);
+        scene.set_node_parent(2, Some(1));
+
+        let composed = scene.render_params();
+        let child = composed.objects.iter().find(|o| o.id == 2).unwrap();
+        assert!((child.position[0] - 4.0).abs() < 1e-4);
+        assert!((child.position[1] - 2.0).abs() < 1e-4);
+        assert!((child.rotation_deg[1] - 60.0).abs() < 1e-4);
+        assert!((child.scale[0] - 1.0).abs() < 1e-4);
+
+        let script = r#"
+on once {
+    set_time(18.0)
+}
+on repeat(dt) {
+    move(1, 4.0 * dt, 0.0, 0.0)
+}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+        let after = scene.step_playtest_frame_for_test(0.5).unwrap();
+        assert!((after.time_of_day_hours - 18.0).abs() < 1e-4);
+        let parent_after = after.objects.iter().find(|o| o.id == 1).unwrap();
+        let child_after = after.objects.iter().find(|o| o.id == 2).unwrap();
+        assert!((parent_after.position[0] - 4.0).abs() < 1e-4);
+        assert!((child_after.position[0] - 6.0).abs() < 1e-4);
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!((scene.params.time_of_day_hours - initial_time).abs() < 1e-4);
+    }
+
+    #[test]
+    fn playtest_camera_trigger_and_audio_cues_work_end_to_end() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(1, 0, [0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], 0.0, 0.5, 1.0, 10.0, true);
+        scene.upsert_camera_node(crate::CameraNodeConfig {
+            node_id: 10,
+            position: [0.0, 4.0, 8.0],
+            rotation_deg: [-20.0, 0.0, 0.0],
+            fov_deg: 65.0,
+            near_clip: 0.1,
+            far_clip: 200.0,
+            is_main: true,
+            enabled: true,
+        });
+        scene.upsert_trigger_zone(crate::TriggerZoneConfig {
+            node_id: 20,
+            position: [1.0, 1.0, 0.0],
+            half_extents: [0.5, 0.5, 0.5],
+            one_shot: true,
+            enabled: true,
+        });
+        scene.upsert_audio_source(
+            30,
+            crate::AudioSourceConfig {
+                volume: 0.75,
+                pitch: 1.2,
+                looping: false,
+                play_on_start: true,
+                enabled: true,
+            },
+        );
+
+        assert!(scene.render_params().active_camera_override.is_none());
+
+        let script = r#"
+on repeat(dt) {
+    move(1, 2.0 * dt, 0.0, 0.0)
+}
+on trigger(other) {
+    play_sound(30)
+    log(other)
+}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+        let start_cues = scene.drain_audio_cues();
+        assert_eq!(start_cues.len(), 1);
+        assert_eq!(start_cues[0].sound_id, 30);
+
+        let play_params = scene.step_playtest_frame_for_test(0.4).unwrap();
+        let cam = play_params.active_camera_override.expect("playtest camera active");
+        assert_eq!(cam.position, [0.0, 4.0, 8.0]);
+        assert_eq!(cam.fov_deg, 65.0);
+
+        let trigger_cues = scene.drain_audio_cues();
+        assert_eq!(trigger_cues.len(), 1);
+        assert_eq!(trigger_cues[0].sound_id, 30);
+        assert!((trigger_cues[0].pitch - 1.2).abs() < 1e-4);
+
+        let logs = scene.drain_console_logs();
+        assert!(logs.iter().any(|l| l.contains("[Trigger]")));
+        assert!(logs.iter().any(|l| l.contains("[.bb] 1")));
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!(scene.render_params().active_camera_override.is_none());
+    }
+
+    #[test]
+    fn playtest_ui_input_drives_bb_script() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(1, 0, [0.0, 1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0], 0.0, 0.5, 1.0, 10.0, true);
+        let script = r#"
+on repeat(dt) {
+    move(1, input_x() * 4.0 * dt, 0.0, input_y() * 4.0 * dt)
+    if is_pressed(1) > 0.0 {
+        play_sound(2)
+    }
+}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+        scene.input_x = 0.5;
+        scene.input_y = -1.0;
+        scene.input_pressed_mask = 1u64 << 1;
+
+        let after = scene.step_playtest_frame_for_test(0.5).unwrap();
+        let node = after.objects.iter().find(|o| o.id == 1).unwrap();
+        assert!((node.position[0] - 1.0).abs() < 1e-4);
+        assert!((node.position[2] + 2.0).abs() < 1e-4);
+        let cues = scene.drain_audio_cues();
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].sound_id, 2);
+    }
+
+    #[test]
+    fn playtest_2d_node_scripts_and_ui_updates_work_and_restore() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node_2d(7, 10.0, 20.0, 0.0, true, 48.0, 48.0);
+        scene.node_scripts.insert(
+            7,
+            r#"
+on repeat(dt) {
+    move(0, 100.0 * dt, 50.0 * dt, 0.0)
+    rotate(0, 0.0, 0.0, 90.0 * dt)
+    set_ui_value(11, 250.0)
+    set_ui_progress(12, 0.4)
+}
+"#.to_owned(),
+        );
+        assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
+        let _ = scene.step_playtest_frame_for_test(0.5).unwrap();
+        let n2 = scene.nodes_2d.get(&7).unwrap();
+        assert!((n2.pos_x - 60.0).abs() < 1e-3);
+        assert!((n2.pos_y - 45.0).abs() < 1e-3);
+        assert!((n2.rot_deg - 45.0).abs() < 1e-3);
+        assert_eq!(scene.pending_ui_updates.len(), 2);
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        let restored = scene.nodes_2d.get(&7).unwrap();
+        assert!((restored.pos_x - 10.0).abs() < 1e-3);
+        assert!((restored.pos_y - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn playtest_2d_gravity_tilemap_collision_impulse_trigger_and_restore() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node_2d(10, 16.0, 0.0, 0.0, true, 48.0, 48.0);
+        scene.set_node_2d_physics(10, true, false, 1.0, 0.0, false);
+
+        scene.upsert_tilemap_2d(20, 0.0, 128.0, 32.0, true, &[0, 0, 1, 0, -1, 0]);
+
+        scene.upsert_node_2d(30, 16.0, 80.0, 0.0, true, 48.0, 48.0);
+        scene.set_node_2d_physics(30, false, true, 0.0, 0.0, true);
+
+        let script = r#"
+on repeat(dt) {
+    if is_pressed(1) > 0.0 {
+        apply_impulse(10, 0.0, -400.0, 0.0)
+    }
+}
+on trigger(other) {
+    log(other)
+}
+"#;
+        assert_eq!(scene.set_playtest_mode(true, script), "OK: Playing");
+
+        for _ in 0..60 {
+            let _ = scene.step_playtest_frame_for_test(1.0 / 60.0).unwrap();
+        }
+        let landed = *scene.nodes_2d.get(&10).unwrap();
+        assert!(landed.grounded, "expected sprite grounded on tilemap floor");
+        assert!(
+            (landed.pos_y - 80.0).abs() < 1e-2,
+            "expected sprite resting at y=80.0 (floor top 128 - half_h 48), got {}",
+            landed.pos_y
+        );
+        let logs = scene.drain_console_logs();
+        assert!(logs.iter().any(|l| l.contains("[Trigger] Node #10 entered zone #30")));
+        assert!(logs.iter().any(|l| l.contains("[.bb] 10")));
+
+        scene.input_pressed_mask = 1u64 << 1;
+        let _ = scene.step_playtest_frame_for_test(1.0 / 60.0).unwrap();
+        scene.input_pressed_mask = 0;
+        let launched = *scene.nodes_2d.get(&10).unwrap();
+        assert!(
+            launched.vy < -300.0 && launched.pos_y < landed.pos_y,
+            "expected upward launch from apply_impulse, got y={} vy={}",
+            launched.pos_y,
+            launched.vy
+        );
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        let restored = *scene.nodes_2d.get(&10).unwrap();
+        assert!((restored.pos_x - 16.0).abs() < 1e-4);
+        assert!(restored.pos_y.abs() < 1e-4);
+        assert!(restored.vx.abs() < 1e-4);
+        assert!(restored.vy.abs() < 1e-4);
+        assert!(!restored.grounded);
+    }
+
+    #[test]
+    fn playtest_per_node_emit_particles_retargets_queues_and_drains() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node(
+            42,
+            0,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            0.0,
+            0.5,
+            1.0,
+            10.0,
+            true,
+        );
+        scene.node_scripts.insert(
+            42,
+            r#"
+on once {
+    emit_particles(0, 32)
+}
+"#
+            .to_owned(),
+        );
+        assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
+        let _ = scene.step_playtest_frame_for_test(1.0 / 60.0).unwrap();
+        let drained = scene.drain_particle_bursts();
+        assert_eq!(drained, vec![(42, 32)]);
+        assert!(scene.drain_particle_bursts().is_empty());
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!(scene.drain_particle_bursts().is_empty());
+    }
+
+    #[test]
+    fn playtest_per_node_set_visible_load_scene_and_elapsed_work() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node_2d(55, 0.0, 0.0, 0.0, true, 48.0, 48.0);
+        scene.node_scripts.insert(
+            55,
+            r#"
+on once {
+    set_visible(0, 0)
+    load_scene(1)
+}
+on repeat(dt) {
+    set_ui_value(90, elapsed())
+}
+"#
+            .to_owned(),
+        );
+        assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
+
+        let _ = scene.step_playtest_frame_for_test(0.25).unwrap();
+        assert_eq!(scene.drain_visibility_updates(), vec![(55, false)]);
+        assert!(scene.drain_visibility_updates().is_empty());
+        assert_eq!(scene.drain_scene_loads(), vec![1]);
+        assert!(scene.drain_scene_loads().is_empty());
+        assert!(!scene.nodes_2d.get(&55).unwrap().enabled);
+        assert_eq!(scene.pending_ui_updates.len(), 1);
+        let t1 = scene.pending_ui_updates[0].value;
+        assert!((t1 - 0.25).abs() < 1e-4, "expected elapsed ~0.25, got {t1}");
+        scene.pending_ui_updates.clear();
+
+        let _ = scene.step_playtest_frame_for_test(0.5).unwrap();
+        assert_eq!(scene.pending_ui_updates.len(), 1);
+        let t2 = scene.pending_ui_updates[0].value;
+        assert!((t2 - 0.75).abs() < 1e-4, "expected elapsed ~0.75, got {t2}");
+        assert!(t2 > t1);
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!(scene.nodes_2d.get(&55).unwrap().enabled);
+        assert!(scene.drain_scene_loads().is_empty());
+        assert!(scene.drain_visibility_updates().is_empty());
+    }
+
+    #[test]
+    fn parent_child_world_space_picking_and_gizmo_drag() {
+        let mut scene = SharedEditorScene::default();
+        scene.params.objects.clear();
+        scene.params.lights.clear();
+        scene.aspect = 16.0 / 9.0;
+        scene.params.camera_yaw = 0.0;
+        scene.params.camera_pitch = 0.0;
+        scene.params.camera_dist = 8.0;
+        scene.params.camera_target = [3.0, 2.0, 0.0];
+
+        scene.upsert_node(
+            10,
+            0,
+            [3.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.8, 0.8, 0.8],
+            0.0,
+            0.5,
+            1.0,
+            10.0,
+            true,
+        );
+        scene.upsert_node(
+            11,
+            0,
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.2, 0.7, 0.9],
+            0.0,
+            0.5,
+            1.0,
+            10.0,
+            true,
+        );
+        scene.set_node_parent(11, Some(10));
+
+        assert_eq!(scene.pick_node(0.5, 0.5), Some(11));
+        assert_eq!(scene.selected_world_origin(11), Some([3.0, 2.0, 0.0]));
+
+        scene.params.selected_node_id = Some(11);
+        scene.params.gizmo_mode = 1;
+        scene.drag = Some(super::ActiveDrag {
+            node_id: 11,
+            axis: super::GizmoAxis::X,
+            mode: super::GizmoMode::Translate,
+            start_ray: scene.cast_ray(0.5, 0.5),
+            start_origin: [3.0, 2.0, 0.0],
+            start_pos: [0.0, 2.0, 0.0],
+            start_rot: [0.0, 0.0, 0.0],
+            start_scale: [1.0, 1.0, 1.0],
+        });
+        let trs = scene.move_drag(0.6, 0.5).expect("move_drag result");
+        assert!(trs[0] > 0.05 && trs[0] < 2.5, "expected small local X delta, got {}", trs[0]);
+        assert!((trs[1] - 2.0).abs() < 1e-4);
+        assert!(trs[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn cumulative_snap_preserves_untouched_axes_and_spotlight_rotation() {
+        let mut scene = SharedEditorScene::default();
+        scene.params.objects.clear();
+        scene.params.lights.clear();
+        scene.params.camera_yaw = 0.0;
+        scene.params.camera_pitch = 0.0;
+        scene.params.camera_dist = 8.0;
+        scene.params.camera_target = [0.0, 0.0, 0.0];
+        scene.params.snap_enabled = true;
+        scene.params.gizmo_mode = 1;
+
+        scene.upsert_node(
+            20,
+            0,
+            [0.13, 0.37, -0.19],
+            [7.5, 11.2, 3.3],
+            [1.17, 1.33, 0.87],
+            [0.8, 0.8, 0.8],
+            0.0,
+            0.5,
+            0.0,
+            0.0,
+            true,
+        );
+        scene.params.selected_node_id = Some(20);
+        scene.drag = Some(super::ActiveDrag {
+            node_id: 20,
+            axis: super::GizmoAxis::X,
+            mode: super::GizmoMode::Translate,
+            start_ray: scene.cast_ray(0.5, 0.5),
+            start_origin: [0.13, 0.37, -0.19],
+            start_pos: [0.13, 0.37, -0.19],
+            start_rot: [7.5, 11.2, 3.3],
+            start_scale: [1.17, 1.33, 0.87],
+        });
+        let _ = scene.move_drag(0.52, 0.5).expect("step 1");
+        let trs = scene.move_drag(0.62, 0.5).expect("step 2");
+        assert!(trs[0] > 0.24);
+        assert!(((trs[0] * 4.0) - (trs[0] * 4.0).round()).abs() < 1e-5);
+        assert!((trs[1] - 0.37).abs() < 1e-5);
+        assert!((trs[2] + 0.19).abs() < 1e-5);
+        assert!((trs[3] - 7.5).abs() < 1e-5);
+        assert!((trs[4] - 11.2).abs() < 1e-5);
+        assert!((trs[5] - 3.3).abs() < 1e-5);
+        assert!((trs[6] - 1.17).abs() < 1e-5);
+
+        scene.upsert_node(
+            21,
+            4,
+            [0.0, 2.0, 0.0],
+            [-45.0, 30.0, 12.0],
+            [1.5, 1.5, 1.5],
+            [1.0, 0.9, 0.7],
+            0.0,
+            0.0,
+            5.0,
+            12.0,
+            true,
+        );
+        scene.params.selected_node_id = Some(21);
+        scene.drag = Some(super::ActiveDrag {
+            node_id: 21,
+            axis: super::GizmoAxis::X,
+            mode: super::GizmoMode::Translate,
+            start_ray: scene.cast_ray(0.5, 0.5),
+            start_origin: [0.0, 2.0, 0.0],
+            start_pos: [0.0, 2.0, 0.0],
+            start_rot: [-45.0, 30.0, 12.0],
+            start_scale: [1.5, 1.5, 1.5],
+        });
+        let light_trs = scene.move_drag(0.6, 0.5).expect("light drag");
+        assert!((light_trs[3] + 45.0).abs() < 1e-5);
+        assert!((light_trs[4] - 30.0).abs() < 1e-5);
+        assert!((light_trs[5] - 12.0).abs() < 1e-5);
+        assert!((light_trs[6] - 1.5).abs() < 1e-5);
     }
 }

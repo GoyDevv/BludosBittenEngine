@@ -2,7 +2,7 @@
 
 # BludosBittenEngine (BBE)
 
-**A mobile-first 3D game engine and on-device editor written in pure Rust for Android.**
+**A mobile-first 3D/2D/UI game engine and on-device editor written in pure Rust for Android.**
 
 [![Platform](https://img.shields.io/badge/Android-11%20to%2017%20(API%2030–37)-3DDC84?style=flat-square&logo=android&logoColor=white)](https://developer.android.com)
 [![Core](https://img.shields.io/badge/Core-Pure%20Rust-000000?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org)
@@ -14,25 +14,32 @@
 
 ---
 
-BludosBittenEngine (`com.bludosdev.bbe`) combines a custom pure-Rust Vulkan PBR renderer, a Godot-inspired scene hierarchy, a fast bytecode scripting language (**BludosBitten `.bb`**), and a Material 3 Expressive landscape editor designed to run smoothly on everyday Android GPUs—from entry-level Mali-G52 devices up to flagship tablets.
+BludosBittenEngine (`com.bludosdev.bbe`) combines a custom pure-Rust Vulkan PBR renderer, `3D | 2D | UI` workspace modes, a Godot-inspired scene hierarchy, an original beginner-friendly bytecode scripting language (**BludosBitten `.bb`**), and a Material 3 landscape editor designed to run smoothly on everyday Android GPUs—from entry-level Mali-G52 devices up to flagship tablets.
 
 ## Highlights
 
 - **Pure-Rust PBR & Dynamic Sky** — Vulkan 1.1+ primary renderer with automatic GLES 3.0 fallback, Cook-Torrance GGX shading, L2 Spherical Harmonics global illumination, 64×32 Rayleigh-Mie sky LUT, AgX tonemapping, and real-time shadows.
-- **Scene-Driven Lighting & Gizmos** — `Environment`, `SunLight`, `PointLight`, `SpotLight`, and mesh nodes live directly in the scene tree, with live 0–24h sun/moon cycles, 3D Translate/Rotate/Scale gizmos, ray-picked tap selection, and multi-touch orbit/pan/zoom.
-- **BludosBitten (`.bb`) Scripting** — Clean, English-friendly syntax (`bite`, `and`, `or`, `not`, `repeat N times`) running on a NaN-boxed bytecode VM with zero JIT/W^X issues and verified 1.57×–2.30× speedups over Lua 5.4 in host benchmarks.
-- **On-Device Playtest & 16 KB `.bbpak` Export** — Run `.bb` scripts live on the active scene with automatic transform restore on Stop, and package projects into 16 KB page-aligned, FNV-1a verified `.bbpak` bundles.
+- **Unified `3D | 2D | UI` Editor** — Switch seamlessly between 3D PBR scenes (`Environment`, `SunLight`, `PointLight`, `SpotLight`, `Camera`, `AudioSource`, `TriggerZone`, procedural meshes, 3D Translate/Rotate/Scale gizmos), 2D canvas (`Sprite2D`, `Camera2D`, interactive `Tilemap2D` paint/erase brush), and UI HUD layout (`Panel`, `Label`, `Button`, `ProgressBar`, `Joystick`).
+- **2D/3D Physics & `ParticleEmitter` System** — Rapier3D physics, 2D rigid-body simulation with `Tilemap2D` cell collisions, and a live 60 FPS `ParticleEmitter` node supporting continuous emission, start/end color gradients, gravity, and script-triggered bursts in both 2D and 3D viewports.
+- **BludosBitten (`.bb`) v1.0 Scripting** — Original, readable language (`on once`, `on repeat`, `on trigger`, per-node scripts, `act`, `bite`, `lock`, `give`, `elif`, `repeat N times`, clear `{ }` blocks) with live UI reactivity (`set_ui_value`, `set_ui_progress`), touch/joystick input, 2D/3D physics (`set_velocity`, `apply_impulse`), audio cues, and particle bursts (`emit_particles`) on a NaN-boxed bytecode VM (1.57×–2.30× faster than Lua 5.4 in host benchmarks).
+- **Multi-Scene, Undo/Redo, Live Profiler & 16 KB `.bbpak` Export** — Manage multiple scenes per project, full Undo/Redo history, toggleable live FPS sparkline & engine Profiler HUD, on-device Playtest with automatic restore on Stop, and 16 KB page-aligned, FNV-1a verified `.bbpak` export.
 
 ## BludosBitten (`.bb`) at a Glance
 
 ```bb
-fn on_update(dt: f64) -> f64 {
-    bite speed: f64 = 45.0
-    bite mut spin: f64 = 0.0
-    repeat 2 times {
-        spin = spin + speed * dt
-    }
-    return spin
+# BludosBitten Script
+on once {
+    set_pos(0, 0.0, 1.0, 0.0)
+}
+
+on repeat(dt) {
+    bite speed = 45.0
+    rotate(0, 0.0, speed * dt, 0.0)
+}
+
+on trigger(other) {
+    play_sound(1)
+    emit_particles(0, 24)
 }
 ```
 
@@ -45,8 +52,8 @@ See [`LANGUAGE.md`](LANGUAGE.md) for the full language specification and [`BENCH
 | **Core & ECS** | `bbe-core`, `bbe-ecs` | Frame arenas, job system, cache-friendly SoA archetype ECS |
 | **Scripting** | `bbe-bb`, `bbe-bb-bench` | Lexer, parser, typechecker, bytecode compiler, VM, benchmarks |
 | **Rendering** | `bbe-renderer` | Vulkan 1.1+ PBR/GI/SkyLUT/CSM/Gizmos (`ash` + `naga`) & GLES 3.0 fallback |
-| **Runtime** | `bbe-engine`, `bbe-physics`, `bbe-audio`, `bbe-anim`, `bbe-input`, `bbe-assets` | Scene tree, gizmo math, playtest, `.bbpak` exporter, Rapier3D, lock-free audio, skeletal animation |
-| **Android Editor** | `bbe-android`, `android/` | 22-method JNI bridge + Jetpack Compose Material 3 Expressive landscape editor |
+| **Runtime** | `bbe-engine`, `bbe-physics`, `bbe-audio`, `bbe-anim`, `bbe-input`, `bbe-assets` | Scene tree, gizmo math, 2D/3D playtest, `.bbpak` exporter, Rapier3D, lock-free audio, skeletal animation |
+| **Android Editor** | `bbe-android`, `android/` | Native JNI bridge + Jetpack Compose Material 3 `3D | 2D | UI` landscape editor & live particle overlay |
 
 ## Building from Source
 

@@ -23,7 +23,17 @@ struct SceneUniform {
     sh_irradiance: [[f32; 4]; 9],
     point_lights_pos_range: [[f32; 4]; 4],
     point_lights_color_int: [[f32; 4]; 4],
+    point_lights_dir_cos_outer: [[f32; 4]; 4],
+    point_lights_spot_params: [[f32; 4]; 4],
     point_light_count: [u32; 4],
+    fog_color_density: [f32; 4],
+    post_params_a: [f32; 4],
+    post_params_b: [f32; 4],
+    post_params_c: [f32; 4],
+    post_params_d: [f32; 4],
+    post_params_e: [f32; 4],
+    camera_velocity: [f32; 4],
+    screen_size: [f32; 4],
 }
 
 struct BufferAlloc {
@@ -202,6 +212,8 @@ impl VulkanPbrOffscreenRenderer {
         let atmo_uniform = atmo_params.to_uniform(inv_view_proj, camera_pos);
         let sky_sh = bake_sky_sh(sun_dir, atmo_params.turbidity, SKY_SH_SAMPLES).convolve_lambertian();
 
+        let w_f = width.max(1) as f32;
+        let h_f = height.max(1) as f32;
         let uniform = SceneUniform {
             view_proj: view_proj.to_cols_array_2d(),
             light_view_proj: light_view_proj.to_cols_array_2d(),
@@ -212,7 +224,17 @@ impl VulkanPbrOffscreenRenderer {
             sh_irradiance: sky_sh.to_gpu_vec4_array(),
             point_lights_pos_range: [[0.0; 4]; 4],
             point_lights_color_int: [[0.0; 4]; 4],
+            point_lights_dir_cos_outer: [[0.0, -1.0, 0.0, -2.0]; 4],
+            point_lights_spot_params: [[-1.0, 0.0, 0.0, 0.0]; 4],
             point_light_count: [0; 4],
+            fog_color_density: [0.68, 0.76, 0.86, 0.0],
+            post_params_a: [0.0, 1.0, 1.0, 1.0],
+            post_params_b: [0.0, 0.45, 0.0, 0.9],
+            post_params_c: [1.0, 0.0, 0.0, 0.0],
+            post_params_d: [0.0, 0.0, 0.0, 0.0],
+            post_params_e: [8.0, 0.0, 0.0, 0.5],
+            camera_velocity: [0.0; 4],
+            screen_size: [w_f, h_f, 1.0 / w_f, 1.0 / h_f],
         };
 
         let pos_buf = self.create_buffer_with_data(
@@ -1377,6 +1399,12 @@ impl VulkanPbrOffscreenRenderer {
                 format: vk::Format::R32_SFLOAT,
                 offset: 28,
             },
+            vk::VertexInputAttributeDescription {
+                location: 5,
+                binding: 1,
+                format: vk::Format::R32G32B32_SFLOAT,
+                offset: 32,
+            },
         ];
         let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
             .vertex_binding_descriptions(&bindings)
@@ -1450,7 +1478,7 @@ impl Drop for VulkanPbrOffscreenRenderer {
 mod tests {
     use super::VulkanPbrOffscreenRenderer;
     use crate::compile_wgsl;
-    use crate::pbr_shader::{PBR_WGSL, SHADOW_WGSL};
+    use crate::pbr_shader::{GRID_WGSL, PBR_WGSL, SHADOW_WGSL};
 
     #[test]
     fn naga_compiles_pbr_and_shadow_wgsl_with_sh_and_dfg_lut() {
@@ -1461,6 +1489,11 @@ mod tests {
 
         let shadow = compile_wgsl(SHADOW_WGSL, "vs_shadow", "fs_shadow").unwrap();
         assert_eq!(shadow.spirv.first().copied(), Some(0x0723_0203));
+
+        let grid = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid").unwrap();
+        assert_eq!(grid.spirv.first().copied(), Some(0x0723_0203));
+        assert!(grid.glsl_vs.contains("#version 300 es"));
+        assert!(grid.glsl_fs.contains("#version 300 es"));
     }
 
     #[test]

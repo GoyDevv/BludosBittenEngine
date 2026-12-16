@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+use crate::bytecode::HostFn;
 use crate::bytecode::{
     CompiledModule, Op, decode_a, decode_b, decode_bx, decode_c, decode_op, decode_sbx,
 };
@@ -53,6 +55,28 @@ const OP_LE_JMP_I: u8 = Op::LeJmpI as u8;
 const OP_EQ_JMP_I: u8 = Op::EqJmpI as u8;
 const OP_LT_IMM_JMP_I: u8 = Op::LtImmJmpI as u8;
 const OP_LE_IMM_JMP_I: u8 = Op::LeImmJmpI as u8;
+const OP_BUILTIN_SIN: u8 = Op::BuiltinSin as u8;
+const OP_BUILTIN_COS: u8 = Op::BuiltinCos as u8;
+const OP_HOST_CALL: u8 = Op::HostCall as u8;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum HostCommand {
+    MoveNode { id: u64, delta: [f32; 3] },
+    SetPos { id: u64, pos: [f32; 3] },
+    RotateNode { id: u64, delta_deg: [f32; 3] },
+    SetRot { id: u64, rot_deg: [f32; 3] },
+    SetScale { id: u64, scale: [f32; 3] },
+    SetTime { hours: f32 },
+    LogValue { value: f64 },
+    PlaySound { id: u64 },
+    SetUiValue { id: u64, value: f64 },
+    SetUiProgress { id: u64, progress: f32 },
+    SetVelocity { node_id: u32, vx: f32, vy: f32, vz: f32 },
+    ApplyImpulse { node_id: u32, ix: f32, iy: f32, iz: f32 },
+    EmitParticles { node_id: u32, count: u32 },
+    LoadScene { scene_index: u32 },
+    SetVisible { node_id: u32, visible: bool },
+}
 
 const REG_FRAME_GUARD: usize = 512;
 
@@ -87,6 +111,13 @@ pub struct Vm {
     simd_regs: Vec<[f32; 4]>,
     frames: Vec<CallFrame>,
     pub heap: Heap,
+    host_positions: HashMap<u64, [f32; 3]>,
+    host_commands: Vec<HostCommand>,
+    host_input_x: f32,
+    host_input_y: f32,
+    host_pressed_mask: u64,
+    elapsed_secs: f32,
+    rng_state: u64,
 }
 
 impl Vm {
@@ -97,6 +128,13 @@ impl Vm {
             simd_regs: vec![[0.0; 4]; 4096],
             frames: vec![CallFrame::EMPTY; 256],
             heap: Heap::new(),
+            host_positions: HashMap::new(),
+            host_commands: Vec::new(),
+            host_input_x: 0.0,
+            host_input_y: 0.0,
+            host_pressed_mask: 0,
+            elapsed_secs: 0.0,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
         }
     }
 
@@ -111,6 +149,53 @@ impl Vm {
 
     pub fn gc_step(&mut self, budget: Duration) {
         self.heap.gc_step(&[], budget);
+    }
+
+    pub fn set_host_position(&mut self, id: u64, pos: [f32; 3]) {
+        self.host_positions.insert(id, pos);
+    }
+
+    pub fn set_host_input(&mut self, input_x: f32, input_y: f32, pressed_mask: u64) {
+        self.host_input_x = input_x.clamp(-1.0, 1.0);
+        self.host_input_y = input_y.clamp(-1.0, 1.0);
+        self.host_pressed_mask = pressed_mask;
+    }
+
+    pub fn set_elapsed_secs(&mut self, secs: f32) {
+        self.elapsed_secs = if secs.is_finite() && secs >= 0.0 {
+            secs
+        } else {
+            0.0
+        };
+    }
+
+    fn next_rand_f32(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+
+    pub fn clear_host_positions(&mut self) {
+        self.host_positions.clear();
+    }
+
+    pub fn drain_host_commands(&mut self) -> Vec<HostCommand> {
+        std::mem::take(&mut self.host_commands)
+    }
+
+    pub fn has_function(&self, name: &str) -> bool {
+        self.module.fn_lookup.contains_key(name)
+    }
+
+    pub fn function_arity(&self, name: &str) -> Option<u8> {
+        let &id = self.module.fn_lookup.get(name)?;
+        Some(self.module.functions[id as usize].arity)
     }
 
     pub fn call(&mut self, fn_name: &str, args: &[Value]) -> Result<Value, VmError> {
@@ -491,6 +576,181 @@ impl Vm {
                     let v = (*regs.add(base + b)).as_f64_unchecked();
                     *regs.add(base + a) = Value::from_f64(v.abs());
                 },
+                OP_BUILTIN_SIN => unsafe {
+                    let v = (*regs.add(base + b)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(v.sin());
+                },
+                OP_BUILTIN_COS => unsafe {
+                    let v = (*regs.add(base + b)).as_f64_unchecked();
+                    *regs.add(base + a) = Value::from_f64(v.cos());
+                },
+                OP_HOST_CALL => unsafe {
+                    let arg0 = *regs.add(base + b);
+                    let id_u64 = if arg0.is_i32() {
+                        arg0.as_i32_unchecked().max(0) as u64
+                    } else if arg0.is_f64() {
+                        arg0.as_f64_unchecked().max(0.0) as u64
+                    } else {
+                        0
+                    };
+                    let f32_at = |offset: usize| -> f32 {
+                        let v = *regs.add(base + b + offset);
+                        if v.is_f64() {
+                            v.as_f64_unchecked() as f32
+                        } else if v.is_i32() {
+                            v.as_i32_unchecked() as f32
+                        } else {
+                            0.0
+                        }
+                    };
+                    match c as u8 {
+                        x if x == HostFn::MoveNode as u8 => {
+                            let delta = [f32_at(1), f32_at(2), f32_at(3)];
+                            let entry = self.host_positions.entry(id_u64).or_insert([0.0; 3]);
+                            entry[0] += delta[0];
+                            entry[1] += delta[1];
+                            entry[2] += delta[2];
+                            self.host_commands.push(HostCommand::MoveNode { id: id_u64, delta });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetPos as u8 => {
+                            let pos = [f32_at(1), f32_at(2), f32_at(3)];
+                            self.host_positions.insert(id_u64, pos);
+                            self.host_commands.push(HostCommand::SetPos { id: id_u64, pos });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::RotateNode as u8 => {
+                            let delta_deg = [f32_at(1), f32_at(2), f32_at(3)];
+                            self.host_commands.push(HostCommand::RotateNode { id: id_u64, delta_deg });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetRot as u8 => {
+                            let rot_deg = [f32_at(1), f32_at(2), f32_at(3)];
+                            self.host_commands.push(HostCommand::SetRot { id: id_u64, rot_deg });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetScale as u8 => {
+                            let scale = [f32_at(1), f32_at(2), f32_at(3)];
+                            self.host_commands.push(HostCommand::SetScale { id: id_u64, scale });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetPosX as u8 => {
+                            let p = self.host_positions.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(p[0] as f64);
+                        }
+                        x if x == HostFn::GetPosY as u8 => {
+                            let p = self.host_positions.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(p[1] as f64);
+                        }
+                        x if x == HostFn::GetPosZ as u8 => {
+                            let p = self.host_positions.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(p[2] as f64);
+                        }
+                        x if x == HostFn::SetTime as u8 => {
+                            let hours = f32_at(0);
+                            self.host_commands.push(HostCommand::SetTime { hours });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::LogValue as u8 => {
+                            let value = if arg0.is_f64() {
+                                arg0.as_f64_unchecked()
+                            } else if arg0.is_i32() {
+                                arg0.as_i32_unchecked() as f64
+                            } else {
+                                0.0
+                            };
+                            self.host_commands.push(HostCommand::LogValue { value });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::PlaySound as u8 => {
+                            self.host_commands.push(HostCommand::PlaySound { id: id_u64 });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::InputX as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_input_x));
+                        }
+                        x if x == HostFn::InputY as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.host_input_y));
+                        }
+                        x if x == HostFn::IsPressed as u8 => {
+                            let bit = id_u64.min(63);
+                            let pressed = ((self.host_pressed_mask >> bit) & 1) != 0;
+                            *regs.add(base + a) = Value::from_f64(if pressed { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::SetUiValue as u8 => {
+                            let val = f64::from(f32_at(1));
+                            self.host_commands.push(HostCommand::SetUiValue { id: id_u64, value: val });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetUiProgress as u8 => {
+                            let prog = f32_at(1).clamp(0.0, 1.0);
+                            self.host_commands.push(HostCommand::SetUiProgress { id: id_u64, progress: prog });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetVelocity as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::SetVelocity {
+                                node_id,
+                                vx: f32_at(1),
+                                vy: f32_at(2),
+                                vz: f32_at(3),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::ApplyImpulse as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::ApplyImpulse {
+                                node_id,
+                                ix: f32_at(1),
+                                iy: f32_at(2),
+                                iz: f32_at(3),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::EmitParticles as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let arg1 = *regs.add(base + b + 1);
+                            let raw_count = if arg1.is_i32() {
+                                arg1.as_i32_unchecked()
+                            } else if arg1.is_f64() {
+                                arg1.as_f64_unchecked() as i32
+                            } else {
+                                1
+                            };
+                            let count = raw_count.clamp(1, 256) as u32;
+                            self.host_commands.push(HostCommand::EmitParticles { node_id, count });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::LoadScene as u8 => {
+                            let scene_index = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::LoadScene { scene_index });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetVisible as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let arg1 = *regs.add(base + b + 1);
+                            let visible = if arg1.is_i32() {
+                                arg1.as_i32_unchecked() != 0
+                            } else if arg1.is_f64() {
+                                arg1.as_f64_unchecked() != 0.0
+                            } else if arg1.is_bool() {
+                                arg1.as_bool_unchecked()
+                            } else {
+                                false
+                            };
+                            self.host_commands.push(HostCommand::SetVisible { node_id, visible });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::Elapsed as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.elapsed_secs));
+                        }
+                        x if x == HostFn::Rand as u8 => {
+                            let r = self.next_rand_f32();
+                            *regs.add(base + a) = Value::from_f64(f64::from(r));
+                        }
+                        _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
+                    }
+                },
                 other => return Err(VmError::InvalidOpcode(other)),
             }
         }
@@ -618,16 +878,18 @@ fn nested_for(a: i32, b: i32) -> i32 {
 
     #[test]
     fn bb_hot_reload_and_formatter() {
-        let v1 = "fn tick()->i32{return 1}";
+        let v1 = "act tick(): int {\n    give 1\n}\n";
         let formatted = format_source(v1).unwrap();
-        assert!(formatted.contains("fn tick() -> i32"));
+        assert!(formatted.contains("act tick(): int {"));
+        assert!(formatted.contains("give 1"));
+        assert!(formatted.contains("}"));
         assert_eq!(format_source(&formatted).unwrap(), formatted);
 
         let m1 = compile_source(v1).unwrap();
         let mut vm = Vm::new(m1);
         assert_eq!(vm.call("tick", &[]).unwrap().as_i32_unchecked(), 1);
 
-        let v2 = "fn tick() -> i32 {\n    return 42\n}\n";
+        let v2 = "act tick()\n    give 42\nend\n";
         let m2 = compile_source(v2).unwrap();
         vm.hot_reload(m2);
         assert_eq!(vm.module_version(), 2);
@@ -635,33 +897,32 @@ fn nested_for(a: i32, b: i32) -> i32 {
     }
 
     #[test]
-    fn bb_bite_and_bite_mut_bindings() {
+    fn bb_bite_and_lock_bindings() {
         let src = r#"
-fn calc(start: i32) -> i32 {
-    bite step = 4
-    bite mut acc: i32 = start
-    let legacy_bonus = 2
-    var legacy_mut = 1
-    acc = acc + step + legacy_bonus + legacy_mut
-    legacy_mut = 3
-    return acc + legacy_mut
-}
+# BludosBitten variables: bite is mutable, lock is constant
+act calc(start: int)
+    lock step = 4
+    bite acc = start
+    acc += step
+    acc += 6
+    give acc
+end
 "#;
         let module = compile_source(src).unwrap();
         let mut vm = Vm::new(module);
         assert_eq!(vm.call("calc", &[Value::from_i32(10)]).unwrap().as_i32_unchecked(), 20);
 
         let bad = r#"
-fn immutable_err() -> i32 {
-    bite score = 10
-    score = 20
-    return score
-}
+act locked_err()
+    lock max_hp = 100
+    max_hp = 200
+    give max_hp
+end
 "#;
         let diags = compile_source(bad).unwrap_err();
         assert!(!diags.is_empty());
-        assert!(diags[0].message.contains("cannot assign to immutable binding"));
-        assert!(diags[0].help.as_deref().unwrap_or("").contains("bite mut"));
+        assert!(diags[0].message.contains("cannot change locked constant"));
+        assert!(diags[0].help.as_deref().unwrap_or("").contains("use `bite` instead of `lock`"));
     }
 
     #[test]
@@ -759,9 +1020,9 @@ fn bad_repeat() -> i32 {
     }
 
     #[test]
-    fn bb_canonical_formatter_emits_bite_logic_and_repeat() {
+    fn bb_canonical_formatter_emits_v1_syntax() {
         let raw = r#"
-fn play(a: bool, b: bool, n: i32) -> i32 {
+fn on_play(a: bool, b: bool, n: i32) -> i32 {
     let base = 10
     var total = 0
     if (a && !b) || b {
@@ -773,15 +1034,217 @@ fn play(a: bool, b: bool, n: i32) -> i32 {
 }
 "#;
         let formatted = format_source(raw).unwrap();
-        assert!(formatted.contains("    bite base = 10
+        assert!(formatted.contains("on play(a: bool, b: bool, n: int): int {
 "));
-        assert!(formatted.contains("    bite mut total = 0
+        assert!(formatted.contains("    lock base = 10
+"));
+        assert!(formatted.contains("    bite total = 0
 "));
         assert!(formatted.contains("((a and not b) or b)"));
         assert!(formatted.contains("        repeat n times {
 "));
+        assert!(formatted.contains("    give total
+"));
+        assert!(formatted.contains("}
+"));
+        assert!(!formatted.contains("fn "));
         assert!(!formatted.contains("let "));
         assert!(!formatted.contains("var "));
         assert_eq!(format_source(&formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn bb_v1_clean_syntax_on_act_elif_compound_and_inferred_return() {
+        let src = r#"
+# Clean BludosBitten v1.0 script (clear braces, no mut, no mandatory types)
+act grade(score: int) {
+    if score >= 90 {
+        give 3
+    } elif score >= 60 {
+        give 2
+    } else {
+        give 1
+    }
+}
+
+on update(dt) {
+    bite speed = 30.0
+    bite spin = 0.0
+    lock boost = 2.0
+    if boost is 2.0 and speed isnt 0.0 {
+        repeat 2 times {
+            spin += speed * dt
+        }
+        spin *= boost
+    }
+    give spin
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        assert_eq!(vm.call("grade", &[Value::from_i32(95)]).unwrap().as_i32_unchecked(), 3);
+        assert_eq!(vm.call("grade", &[Value::from_i32(72)]).unwrap().as_i32_unchecked(), 2);
+        assert_eq!(vm.call("grade", &[Value::from_i32(10)]).unwrap().as_i32_unchecked(), 1);
+        let spin = vm.call("on_update", &[Value::from_f64(0.5)]).unwrap().as_f64_unchecked();
+        assert!((spin - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bb_on_once_on_repeat_and_engine_host_calls() {
+        let src = r#"
+on once {
+    set_pos(1, 0.0, 2.0, 0.0)
+    set_time(14.5)
+    play_sound(3)
+}
+
+on repeat(dt) {
+    bite y = get_pos_y(1)
+    bite bob = sin(y) * dt
+    move(1, 0.0, bob, 0.0)
+    rotate(1, 0.0, 45.0 * dt, 0.0)
+    log(y)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        assert!(vm.has_function("on_once"));
+        assert!(vm.has_function("on_repeat"));
+        assert_eq!(vm.function_arity("on_once"), Some(0));
+        assert_eq!(vm.function_arity("on_repeat"), Some(1));
+
+        vm.call("on_once", &[]).unwrap();
+        let cmds_once = vm.drain_host_commands();
+        assert_eq!(cmds_once.len(), 3);
+        assert_eq!(cmds_once[0], super::HostCommand::SetPos { id: 1, pos: [0.0, 2.0, 0.0] });
+        assert_eq!(cmds_once[1], super::HostCommand::SetTime { hours: 14.5 });
+        assert_eq!(cmds_once[2], super::HostCommand::PlaySound { id: 3 });
+
+        vm.call("on_repeat", &[Value::from_f64(0.5)]).unwrap();
+        let cmds_rep = vm.drain_host_commands();
+        assert_eq!(cmds_rep.len(), 3);
+        assert!(matches!(cmds_rep[0], super::HostCommand::MoveNode { id: 1, .. }));
+        assert!(matches!(cmds_rep[1], super::HostCommand::RotateNode { id: 1, .. }));
+        assert_eq!(cmds_rep[2], super::HostCommand::LogValue { value: 2.0 });
+    }
+
+    #[test]
+    fn bb_physics_host_calls_emit_velocity_and_impulse_commands() {
+        let src = r#"
+on once {
+    set_velocity(4, 12.5, -3.0, 0.25)
+    apply_impulse(4, 0.0, -400.0, 1.5)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.call("on_once", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::SetVelocity {
+                node_id: 4,
+                vx: 12.5,
+                vy: -3.0,
+                vz: 0.25,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::ApplyImpulse {
+                node_id: 4,
+                ix: 0.0,
+                iy: -400.0,
+                iz: 1.5,
+            }
+        );
+    }
+
+    #[test]
+    fn bb_emit_particles_host_call_compiles_and_clamps() {
+        let src = r#"
+on once {
+    emit_particles(7, 24)
+    emit_particles(7, 0)
+    emit_particles(7, 999)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.call("on_once", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::EmitParticles {
+                node_id: 7,
+                count: 24,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::EmitParticles {
+                node_id: 7,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            cmds[2],
+            super::HostCommand::EmitParticles {
+                node_id: 7,
+                count: 256,
+            }
+        );
+    }
+
+    #[test]
+    fn bb_scene_visibility_elapsed_and_rand_host_calls() {
+        let src = r#"
+on once {
+    set_visible(5, 0)
+    set_visible(5, 1)
+    load_scene(2)
+}
+
+act sample_elapsed() {
+    give elapsed()
+}
+
+act sample_rand() {
+    give rand()
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.set_elapsed_secs(3.25);
+
+        vm.call("on_once", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::SetVisible {
+                node_id: 5,
+                visible: false,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::SetVisible {
+                node_id: 5,
+                visible: true,
+            }
+        );
+        assert_eq!(cmds[2], super::HostCommand::LoadScene { scene_index: 2 });
+
+        let t = vm.call("sample_elapsed", &[]).unwrap().as_f64_unchecked();
+        assert!((t - 3.25).abs() < 1e-6);
+
+        let r1 = vm.call("sample_rand", &[]).unwrap().as_f64_unchecked();
+        let r2 = vm.call("sample_rand", &[]).unwrap().as_f64_unchecked();
+        assert!((0.0..1.0).contains(&r1));
+        assert!((0.0..1.0).contains(&r2));
+        assert!((r1 - r2).abs() > 1e-9);
     }
 }

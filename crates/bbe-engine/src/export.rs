@@ -235,7 +235,7 @@ mod tests {
     }
 
     fn sample_script() -> &'static str {
-        "fn main() -> i32 {\n    bite score = 42\n    return score\n}\n"
+        "act main()\n    bite score = 42\n    give score\nend\n"
     }
 
     #[test]
@@ -323,12 +323,12 @@ mod tests {
             other => panic!("expected InvalidScript, got {other:?}"),
         }
 
-        let broken_type = "fn main() -> i32 {\n    bite x = 1\n    x = 2\n    return x\n}\n";
+        let broken_type = "act main()\n    lock x = 1\n    x = 2\n    give x\nend\n";
         let err2 = export_project_bbpak(&config, sample_scene_json(), broken_type).unwrap_err();
         match err2 {
             ExportError::InvalidScript(msg) => {
                 assert!(msg.starts_with("3:"));
-                assert!(msg.contains("cannot assign to immutable binding"));
+                assert!(msg.contains("cannot change locked constant"));
             }
             other => panic!("expected InvalidScript, got {other:?}"),
         }

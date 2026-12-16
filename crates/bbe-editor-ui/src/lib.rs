@@ -1,0 +1,688 @@
+#![deny(warnings)]
+
+mod bottom_dock;
+pub mod color_picker;
+mod explorer;
+pub mod icons;
+pub mod model;
+mod playtest;
+mod properties;
+pub mod studio;
+pub mod theme;
+mod viewport;
+
+pub use color_picker::{
+    ActiveColorPicker, ColorPickerOutcome, ColorTarget, ColorWheelPickerState, hsv_to_rgb,
+    rgb_to_hsv,
+};
+pub use explorer::CREATE_NODE_CATEGORIES;
+pub use model::*;
+pub use studio::{
+    BbeStudioUi, BottomTab, ConsoleEntry, ConsoleLevel, DockRects, DockSplitter, PanelLayoutState,
+    ScriptTab, SettingsTab, StudioAction, StudioFrameOutput, compute_dock_rects,
+};
+pub use theme::{DockMetrics, Palette, apply_studio_theme};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bbe_renderer::vulkan_live::LiveSceneParams;
+    use egui::{RawInput, Rect, pos2, vec2};
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_storage_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("bbe_editor_ui_test_{tag}_{nanos}"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn run_headless_frame(
+        studio: &mut BbeStudioUi,
+        ctx: &egui::Context,
+        screen_px: [u32; 2],
+        ppp: f32,
+    ) -> StudioFrameOutput {
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(screen_px[0] as f32 / ppp, screen_px[1] as f32 / ppp),
+        ));
+        let mut frame_out = StudioFrameOutput {
+            viewport_rect_px: None,
+            wants_keyboard: false,
+            actions: Vec::new(),
+        };
+        let _ = ctx.run(raw, |c| {
+            frame_out = studio.update_frame(c, screen_px, ppp, 60.0, "Vulkan", 0.4, 0.2);
+        });
+        frame_out
+    }
+
+    #[test]
+    fn hierarchy_flexible_ui_parenting_and_multiple_screen_guis() {
+        let mut doc = SceneDocument::from_template("Test", "empty_3d");
+        let env_id = doc.environment_id().expect("Environment root must exist");
+        assert_eq!(doc.node_by_id(env_id).unwrap().parent_id, None);
+        assert!(!doc.remove_node(env_id));
+
+        let btn_id = doc.add_node(NodeKind::UiButton, Some(env_id));
+        assert_eq!(doc.node_by_id(btn_id).unwrap().parent_id, Some(env_id));
+
+        let gui1 = doc.add_node(NodeKind::ScreenGui, None);
+        let gui2 = doc.add_node(NodeKind::ScreenGui, None);
+        assert_ne!(gui1, gui2);
+        assert_eq!(doc.node_by_id(gui1).unwrap().parent_id, Some(env_id));
+        assert_eq!(doc.node_by_id(gui2).unwrap().parent_id, Some(env_id));
+
+        let frame_id = doc.add_node(NodeKind::UiPanel, Some(gui1));
+        assert_eq!(doc.node_by_id(frame_id).unwrap().parent_id, Some(gui1));
+        let lbl_id = doc.add_node(NodeKind::UiLabel, Some(frame_id));
+        assert_eq!(doc.node_by_id(lbl_id).unwrap().parent_id, Some(frame_id));
+
+        let mut props = doc.node_by_id(btn_id).unwrap().ui.clone();
+        props.offset_x_pct = 999.0;
+        props.offset_y_pct = -50.0;
+        props.clamp_to_viewport();
+        assert!(props.offset_x_pct <= 100.0 - props.width_pct);
+        assert!(props.offset_y_pct >= 0.0);
+    }
+
+    #[test]
+    fn script_node_attachment_and_reparent_cycle_rejection() {
+        let mut doc = SceneDocument::from_template("ReparentTest", "empty_3d");
+        let env_id = doc.environment_id().expect("env");
+        let cube_a = doc.add_node(NodeKind::Cube, Some(env_id));
+        let cube_b = doc.add_node(NodeKind::Cube, Some(cube_a));
+        let script_id = doc.add_node(NodeKind::Script, Some(cube_b));
+
+        let script_node = doc.node_by_id(script_id).expect("script node");
+        assert_eq!(script_node.kind, NodeKind::Script);
+        assert!(script_node.kind.is_script());
+        assert_eq!(script_node.parent_id, Some(cube_b));
+        assert!(bbe_bb::compile_source(&script_node.script_source).is_ok());
+
+        assert!(!doc.can_reparent(env_id, cube_a));
+        assert!(!doc.can_reparent(cube_a, cube_a));
+        assert!(!doc.can_reparent(cube_a, cube_b));
+        assert!(!doc.can_reparent(cube_a, script_id));
+        assert!(!doc.reparent_node(cube_a, script_id));
+
+        assert!(doc.can_reparent(script_id, cube_a));
+        assert!(doc.reparent_node(script_id, cube_a));
+        assert_eq!(doc.node_by_id(script_id).unwrap().parent_id, Some(cube_a));
+    }
+
+    #[test]
+    fn create_node_categories_cover_all_addable_kinds() {
+        let mut all_listed = Vec::new();
+        for (_, kinds) in CREATE_NODE_CATEGORIES {
+            all_listed.extend_from_slice(kinds);
+        }
+        assert_eq!(CREATE_NODE_CATEGORIES.len(), 5);
+        for kind in [
+            NodeKind::Node3D,
+            NodeKind::Cube,
+            NodeKind::Sphere,
+            NodeKind::Cylinder,
+            NodeKind::Capsule,
+            NodeKind::Plane,
+            NodeKind::Camera,
+            NodeKind::AudioSource,
+            NodeKind::TriggerZone,
+            NodeKind::ParticleEmitter,
+            NodeKind::SunLight,
+            NodeKind::PointLight,
+            NodeKind::SpotLight,
+            NodeKind::Script,
+            NodeKind::Sprite2D,
+            NodeKind::Camera2D,
+            NodeKind::Tilemap2D,
+            NodeKind::ScreenGui,
+            NodeKind::UiPanel,
+            NodeKind::UiLabel,
+            NodeKind::UiButton,
+            NodeKind::UiProgressBar,
+            NodeKind::UiJoystick,
+        ] {
+            assert!(
+                all_listed.contains(&kind),
+                "Missing {:?} in CREATE_NODE_CATEGORIES",
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn dock_layout_clamping_prevents_overlap() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 300.0));
+        let layout = PanelLayoutState {
+            explorer_width: 360.0,
+            properties_width: 420.0,
+            bottom_dock_height: 280.0,
+            active_splitter: None,
+        };
+        let rects = compute_dock_rects(area, &layout, false, false, true);
+        assert!(rects.left_rect.right() <= rects.vp_rect.left());
+        assert!(rects.vp_rect.right() <= rects.right_rect.left());
+        assert!(rects.vp_rect.width() >= DockMetrics::VIEWPORT_MIN_W - 1.0);
+        assert!(rects.vp_rect.height() >= DockMetrics::VIEWPORT_MIN_H - 1.0);
+        let dr = rects.dock_rect.expect("dock rect");
+        assert!(rects.vp_rect.bottom() <= dr.top());
+    }
+
+    #[test]
+    fn modal_state_and_back_button_chain() {
+        let root = temp_storage_dir("back_chain");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let mut actions = Vec::new();
+
+        assert!(!studio.any_modal_open());
+        assert!(!studio.handle_back_pressed(&ctx, &mut actions));
+
+        studio
+            .storage
+            .create_project("BackTest", "empty_3d")
+            .expect("create");
+        studio.open_project("BackTest");
+        studio.bottom_expanded = true;
+        studio.playtest_running = true;
+        studio.settings_modal = true;
+        studio.open_create_node_modal();
+        assert!(studio.any_modal_open());
+
+        assert!(studio.handle_back_pressed(&ctx, &mut actions));
+        assert!(!studio.add_node_popup_open);
+        assert!(studio.settings_modal);
+
+        assert!(studio.handle_back_pressed(&ctx, &mut actions));
+        assert!(!studio.settings_modal);
+        assert!(!studio.any_modal_open());
+
+        assert!(studio.handle_back_pressed(&ctx, &mut actions));
+        assert!(!studio.playtest_running);
+
+        assert!(studio.handle_back_pressed(&ctx, &mut actions));
+        assert!(!studio.bottom_expanded);
+
+        assert!(studio.handle_back_pressed(&ctx, &mut actions));
+        assert!(studio.active_project.is_none());
+
+        assert!(!studio.handle_back_pressed(&ctx, &mut actions));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_roundtrip_projects_scenes_and_prefabs() {
+        let root = temp_storage_dir("storage");
+        let storage = StorageManager::new(root.clone());
+
+        let settings = storage
+            .create_project("AlphaGame", "3d_physics")
+            .expect("create project");
+        assert_eq!(settings.app_name, "AlphaGame");
+        assert!(storage.create_project("AlphaGame", "empty_3d").is_err());
+        assert!(storage.list_projects().contains(&"AlphaGame".to_string()));
+        assert!(storage.list_scenes("AlphaGame").contains(&"Main".to_string()));
+
+        let mut loaded = storage.load_scene("AlphaGame", "Main").expect("load scene");
+        loaded.post_process.bloom_enabled = true;
+        loaded.post_process.dof_enabled = true;
+        loaded.post_process.motion_blur_enabled = true;
+        let cube_id = loaded.add_node(NodeKind::Cube, None);
+        storage
+            .save_scene("AlphaGame", "Level2", &loaded)
+            .expect("save scene");
+        let reloaded = storage
+            .load_scene("AlphaGame", "Level2")
+            .expect("reload scene");
+        assert!(reloaded.post_process.bloom_enabled);
+        assert!(reloaded.post_process.dof_enabled);
+        assert!(reloaded.post_process.motion_blur_enabled);
+        assert!(reloaded.node_by_id(cube_id).is_some());
+
+        let prefab_node = reloaded.node_by_id(cube_id).unwrap().clone();
+        storage
+            .save_prefab("AlphaGame", "CratePrefab", &prefab_node)
+            .expect("save prefab");
+        assert!(
+            storage
+                .list_prefabs("AlphaGame")
+                .contains(&"CratePrefab".to_string())
+        );
+        let loaded_prefab = storage
+            .load_prefab("AlphaGame", "CratePrefab")
+            .expect("load prefab");
+        assert_eq!(loaded_prefab.kind, NodeKind::Cube);
+
+        storage
+            .delete_prefab("AlphaGame", "CratePrefab")
+            .expect("delete prefab");
+        assert!(
+            !storage
+                .list_prefabs("AlphaGame")
+                .contains(&"CratePrefab".to_string())
+        );
+
+        storage
+            .delete_scene("AlphaGame", "Level2")
+            .expect("delete scene");
+        assert!(
+            !storage
+                .list_scenes("AlphaGame")
+                .contains(&"Level2".to_string())
+        );
+
+        storage
+            .delete_project("AlphaGame")
+            .expect("delete project");
+        assert!(!storage.list_projects().contains(&"AlphaGame".to_string()));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn headless_egui_modes_docks_ui_overlay_and_playtest() {
+        let root = temp_storage_dir("headless");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let screen = [1920, 1080];
+        let ppp = 1.5;
+
+        let pm_out = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        assert_eq!(pm_out.viewport_rect_px, Some([0.0, 0.0, 0.0, 0.0]));
+
+        studio
+            .storage
+            .create_project("DemoProj", "day_night")
+            .expect("create project");
+        studio.open_project("DemoProj");
+        let _btn = studio.add_node_and_select(NodeKind::UiButton);
+        assert!(studio.ui_overlay_enabled);
+
+        let edit_3d_full = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        let r_full = edit_3d_full.viewport_rect_px.expect("3D viewport rect");
+        assert!(r_full[2] > 200.0 && r_full[3] > 200.0);
+
+        studio.explorer_minimized = true;
+        studio.properties_minimized = true;
+        let edit_3d_min = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        let r_min = edit_3d_min
+            .viewport_rect_px
+            .expect("minimized 3D viewport rect");
+        assert!(r_min[2] > r_full[2]);
+
+        studio.explorer_minimized = false;
+        studio.properties_minimized = false;
+        studio.workspace_mode = WorkspaceMode::Mode2D;
+        let edit_2d = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        assert_eq!(edit_2d.viewport_rect_px, Some([0.0, 0.0, 0.0, 0.0]));
+
+        studio.workspace_mode = WorkspaceMode::Mode3D;
+        studio.playtest_running = true;
+        studio.playtest_window_mode = PlaytestWindowMode::Fullscreen;
+        let pt_full = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        assert_eq!(pt_full.viewport_rect_px, Some([0.0, 0.0, 1920.0, 1080.0]));
+
+        studio.playtest_window_mode = PlaytestWindowMode::Windowed;
+        let pt_win = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        let r_win = pt_win.viewport_rect_px.expect("windowed playtest rect");
+        assert!(r_win[2] > 100.0 && r_win[3] > 80.0);
+
+        let mut live = LiveSceneParams::default();
+        studio.scene.post_process.tonemap_mode = 2;
+        studio.scene.post_process.dof_enabled = true;
+        studio.scene.post_process.dof_aperture = 0.6;
+        studio.scene.post_process.motion_blur_enabled = true;
+        studio.scene.post_process.motion_blur_intensity = 0.4;
+        studio.sync_to_live_params(&mut live);
+        assert_eq!(live.tonemap_mode, 2);
+        assert!((live.dof_aperture - 0.6).abs() < 1e-4);
+        assert!((live.motion_blur_intensity - 0.4).abs() < 1e-4);
+        assert!(!live.objects.is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn effectively_visible_respects_ancestors_and_cycles() {
+        let mut doc = SceneDocument::from_template("VisTest", "empty_3d");
+        let gui_id = doc.ensure_screen_gui_root();
+        let frame_id = doc.add_node(NodeKind::UiPanel, Some(gui_id));
+        let btn_id = doc.add_node(NodeKind::UiButton, Some(frame_id));
+        let cube_id = doc.add_node(NodeKind::Cube, None);
+
+        assert!(doc.is_effectively_visible(gui_id));
+        assert!(doc.is_effectively_visible(frame_id));
+        assert!(doc.is_effectively_visible(btn_id));
+        assert!(doc.is_effectively_visible(cube_id));
+
+        doc.node_by_id_mut(frame_id).unwrap().visible = false;
+        assert!(!doc.is_effectively_visible(frame_id));
+        assert!(!doc.is_effectively_visible(btn_id));
+        assert!(doc.is_effectively_visible(gui_id));
+
+        doc.node_by_id_mut(frame_id).unwrap().visible = true;
+        doc.node_by_id_mut(gui_id).unwrap().visible = false;
+        assert!(!doc.is_effectively_visible(btn_id));
+
+        doc.node_by_id_mut(gui_id).unwrap().visible = true;
+        doc.node_by_id_mut(frame_id).unwrap().parent_id = Some(btn_id);
+        assert!(!doc.is_effectively_visible(btn_id));
+        assert!(!doc.is_effectively_visible(999_999));
+    }
+
+    #[test]
+    fn start_playtest_resets_window_mode_to_fullscreen_and_stop_releases_inputs() {
+        let root = temp_storage_dir("playtest_reset");
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio.playtest_window_mode = PlaytestWindowMode::Windowed;
+
+        let mut actions = Vec::new();
+        studio.start_playtest(&mut actions);
+        assert!(studio.playtest_running);
+        assert!(!studio.playtest_paused);
+        assert_eq!(studio.playtest_window_mode, PlaytestWindowMode::Fullscreen);
+        assert!(actions.contains(&StudioAction::StartPlaytest));
+
+        studio.joystick_axis = [0.75, -0.5];
+        studio.pressed_ui_buttons.insert(42);
+        let mut stop_actions = Vec::new();
+        studio.stop_playtest(&mut stop_actions);
+        assert!(!studio.playtest_running);
+        assert!(studio.pressed_ui_buttons.is_empty());
+        assert_eq!(studio.joystick_axis, [0.0, 0.0]);
+        assert!(stop_actions.contains(&StudioAction::UiInputAxis(0.0, 0.0)));
+        assert!(stop_actions.contains(&StudioAction::UiButtonState(42, false)));
+        assert!(stop_actions.contains(&StudioAction::StopPlaytest));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ao_disabled_syncs_zero_intensity() {
+        let root = temp_storage_dir("ao_sync");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let mut live = LiveSceneParams::default();
+
+        studio.scene.post_process.ao_enabled = false;
+        studio.scene.post_process.ao_intensity = 1.4;
+        studio.sync_to_live_params(&mut live);
+        assert_eq!(live.ao_intensity, 0.0);
+
+        studio.scene.post_process.ao_enabled = true;
+        studio.scene.post_process.ao_intensity = 0.85;
+        studio.sync_to_live_params(&mut live);
+        assert!((live.ao_intensity - 0.85).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_emissive_sun_color_fog_and_spotlight() {
+        let root = temp_storage_dir("sync_new_features");
+        let mut studio = BbeStudioUi::new(root.clone());
+
+        let legacy_env_json = r#"{"sky_mode":1,"time_of_day":10.5,"turbidity":2.0,"atmosphere":0.45,"sun_angle":38.0,"gi_intensity":1.0,"exposure":0.95}"#;
+        let legacy_env: EnvironmentSettings =
+            serde_json::from_str(legacy_env_json).expect("legacy env json must deserialize");
+        assert!(!legacy_env.fog_enabled);
+        assert_eq!(legacy_env.fog_color, [0.68, 0.76, 0.86]);
+        assert!((legacy_env.fog_density - 0.025).abs() < 1e-6);
+
+        studio.scene.environment.fog_enabled = true;
+        studio.scene.environment.fog_color = [0.4, 0.5, 0.6];
+        studio.scene.environment.fog_density = 0.08;
+
+        let cube_id = studio.add_node_and_select(NodeKind::Cube);
+        if let Some(cube) = studio.scene.node_by_id_mut(cube_id) {
+            cube.material.base_color = [0.5, 0.25, 1.0];
+            cube.material.emissive = 2.0;
+        }
+
+        let sun_id = studio
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::SunLight)
+            .map(|n| n.id)
+            .unwrap_or_else(|| studio.add_node_and_select(NodeKind::SunLight));
+        if let Some(sun) = studio.scene.node_by_id_mut(sun_id) {
+            sun.light.color = [1.0, 0.72, 0.45];
+        }
+
+        let spot_id = studio.add_node_and_select(NodeKind::SpotLight);
+        if let Some(spot) = studio.scene.node_by_id_mut(spot_id) {
+            spot.transform.rotation_deg = [90.0, 0.0, 0.0];
+            spot.light.spot_angle_deg = 42.0;
+        }
+
+        let point_id = studio.add_node_and_select(NodeKind::PointLight);
+
+        let mut live = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut live);
+
+        assert!(live.fog_enabled);
+        assert_eq!(live.fog_color, [0.4, 0.5, 0.6]);
+        assert!((live.fog_density - 0.08).abs() < 1e-6);
+        assert_eq!(live.sun_color, [1.0, 0.72, 0.45]);
+
+        let synced_cube = live
+            .objects
+            .iter()
+            .find(|o| o.id == cube_id as u64)
+            .expect("synced cube");
+        assert!((synced_cube.emissive[0] - 1.0).abs() < 1e-5);
+        assert!((synced_cube.emissive[1] - 0.5).abs() < 1e-5);
+        assert!((synced_cube.emissive[2] - 2.0).abs() < 1e-5);
+
+        let synced_spot = live
+            .lights
+            .iter()
+            .find(|l| l.id == spot_id as u64)
+            .expect("synced spotlight");
+        assert!((synced_spot.spot_angle_deg - 42.0).abs() < 1e-5);
+        assert!(synced_spot.direction[0].abs() < 1e-4);
+        assert!(synced_spot.direction[1].abs() < 1e-4);
+        assert!((synced_spot.direction[2] + 1.0).abs() < 1e-4);
+
+        let synced_point = live
+            .lights
+            .iter()
+            .find(|l| l.id == point_id as u64)
+            .expect("synced point light");
+        assert_eq!(synced_point.direction, [0.0, -1.0, 0.0]);
+        assert_eq!(synced_point.spot_angle_deg, 0.0);
+
+        if let Some(sun) = studio.scene.node_by_id_mut(sun_id) {
+            sun.visible = false;
+        }
+        studio.sync_to_live_params(&mut live);
+        assert!(!live.sun_enabled);
+        assert_eq!(live.sun_color, [1.0, 0.96, 0.90]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_3d_scene_clean_grid_syntax_ok_and_icons_loaded() {
+        assert!(icons::ICON_COUNT >= 500);
+        assert_eq!(icons::ALL_ICONS.len(), icons::ICON_COUNT);
+
+        let doc = SceneDocument::default_3d();
+        assert_eq!(doc.nodes.len(), 3);
+        assert!(doc.nodes.iter().any(|n| n.kind == NodeKind::Environment));
+        assert!(doc.nodes.iter().any(|n| n.kind == NodeKind::SunLight));
+        assert!(doc
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Cube && n.name == "HeroCube"));
+        assert!(!doc.nodes.iter().any(|n| n.kind == NodeKind::Plane));
+        assert!(doc.post_process.bloom_enabled);
+        assert!(doc.post_process.ao_enabled);
+        assert!(doc.post_process.vignette_enabled);
+        assert!(doc.post_process.sharpen_enabled);
+
+        let compiled = bbe_bb::compile_source(&doc.main_script);
+        assert!(
+            compiled.is_ok(),
+            "default_3d main_script must compile with 0 errors: {:?}",
+            compiled.err()
+        );
+
+        let root = temp_storage_dir("icons_and_syntax");
+        let mut studio = BbeStudioUi::new(root.clone());
+        assert!(studio.syntax_diagnostics.is_empty());
+        studio
+            .storage
+            .create_project("IconTest", "empty_3d")
+            .expect("create project");
+        studio.open_project("IconTest");
+        studio.bottom_expanded = true;
+        studio.bottom_tab = BottomTab::Output;
+        let ctx = egui::Context::default();
+        let out = run_headless_frame(&mut studio, &ctx, [1920, 1080], 1.5);
+        assert!(out.viewport_rect_px.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn color_wheel_hsv_roundtrip_and_picker_modal() {
+        let samples = [
+            [1.0_f32, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.23, 0.51, 0.96],
+            [0.92, 0.92, 0.95],
+            [0.05, 0.05, 0.05],
+        ];
+        for rgb in samples {
+            let (h, s, v) = rgb_to_hsv(rgb);
+            let out = hsv_to_rgb(h, s, v);
+            for i in 0..3 {
+                assert!(
+                    (rgb[i] - out[i]).abs() < 1e-4,
+                    "mismatch for {:?} -> {:?}",
+                    rgb,
+                    out
+                );
+            }
+        }
+
+        let root = temp_storage_dir("color_picker_modal");
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio
+            .storage
+            .create_project("ColorTest", "empty_3d")
+            .expect("create project");
+        studio.open_project("ColorTest");
+        let cube_id = studio
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Cube)
+            .unwrap()
+            .id;
+        studio.open_color_picker(
+            "Albedo Color",
+            ColorTarget::NodeBaseColor(cube_id),
+            [0.23, 0.51, 0.96],
+        );
+        assert!(studio.color_picker.is_some());
+        let ctx = egui::Context::default();
+        let out = run_headless_frame(&mut studio, &ctx, [1600, 720], 2.0);
+        assert!(out.viewport_rect_px.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_rename_and_duplicate_project() {
+        let root = temp_storage_dir("rename_dup");
+        let storage = StorageManager::new(root.clone());
+        storage
+            .create_project("AlphaGame", "empty_3d")
+            .expect("create alpha");
+        assert!(!storage.project_is_2d("AlphaGame"));
+        let dup = storage.duplicate_project("AlphaGame").expect("duplicate");
+        assert_eq!(dup, "AlphaGame Copy");
+        assert!(storage.list_projects().contains(&"AlphaGame Copy".to_string()));
+        storage
+            .rename_project("AlphaGame Copy", "BetaGame")
+            .expect("rename");
+        let list = storage.list_projects();
+        assert!(list.contains(&"BetaGame".to_string()));
+        assert!(!list.contains(&"AlphaGame Copy".to_string()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_scene_json_without_new_fields_loads_and_migrates_old_script() {
+        let dir = std::env::temp_dir().join("bbe_test_legacy_scene_v2");
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = StorageManager::new(dir.clone());
+        let proj_scenes = dir.join("projects").join("LegacyProj").join("scenes");
+        std::fs::create_dir_all(&proj_scenes).unwrap();
+        let legacy_json = r#"{
+            "name": "Main",
+            "next_node_id": 4,
+            "main_script": "fn on_once() {\n    let ready = 1;\n}\nfn on_repeat(dt: f32) {\n    let step = dt * 1.0;\n}\n",
+            "environment": {
+                "sky_mode": 1,
+                "time_of_day": 10.5,
+                "turbidity": 2.0,
+                "atmosphere": 0.45,
+                "sun_angle": 38.0,
+                "gi_intensity": 1.0,
+                "exposure": 0.95
+            },
+            "nodes": [
+                {
+                    "id": 1,
+                    "parent_id": null,
+                    "name": "Environment",
+                    "kind": "Environment",
+                    "visible": true
+                },
+                {
+                    "id": 2,
+                    "parent_id": 1,
+                    "name": "MyCustomCube",
+                    "kind": "Cube",
+                    "visible": true,
+                    "material": {
+                        "base_color": [0.9, 0.2, 0.1],
+                        "metallic": 0.5,
+                        "roughness": 0.3
+                    }
+                }
+            ]
+        }"#;
+        std::fs::write(proj_scenes.join("Main.json"), legacy_json).unwrap();
+        let doc = storage
+            .load_scene("LegacyProj", "Main")
+            .expect("legacy scene must load");
+        assert!(doc.nodes.iter().any(|n| n.name == "MyCustomCube"));
+        assert!(doc.main_script.contains("on repeat(dt: num)"));
+        assert!(doc.main_script.contains("let ready = 1;"));
+        assert!(!doc.main_script.contains("dt: f32"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_errors_populate_diagnostics_without_spamming_console() {
+        let dir = std::env::temp_dir().join("bbe_test_output_errs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut studio = BbeStudioUi::new(dir.clone());
+        let initial_logs = studio.console_logs.len();
+        studio.scene.main_script = "fn bad(x: f32) { let y = x + 1.0 }".to_string();
+        studio.refresh_syntax_check();
+        assert!(!studio.syntax_diagnostics.is_empty());
+        assert_eq!(studio.console_logs.len(), initial_logs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -7,6 +7,7 @@ authors.workspace = true
 
 [dependencies]
 bbe-core = { workspace = true }
+egui = { workspace = true }
 ash = "0.38.0"
 gpu-allocator = "0.28.0"
 glow = "0.18.0"
