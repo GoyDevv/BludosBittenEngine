@@ -2,10 +2,11 @@ use crate::color_picker::{ColorTarget, rgb_to_color32};
 use crate::icons;
 use crate::model::{NodeKind, PostProcessSettings, UiAnchor};
 use crate::studio::{BbeStudioUi, BottomTab, ScriptTab};
-use crate::theme::Palette;
+use crate::theme::{Palette, apply_input_visuals};
 use egui::{
     Align, Align2, Button, Color32, ComboBox, CornerRadius, DragValue, FontId, Frame, Id, Label,
-    Layout, Margin, Rect, RichText, ScrollArea, Sense, Slider, Stroke, UiBuilder, pos2, vec2,
+    Layout, Margin, PopupCloseBehavior, Rect, RichText, ScrollArea, Sense, Slider, Stroke,
+    UiBuilder, pos2, vec2,
 };
 
 #[derive(Copy, Clone, Default)]
@@ -51,6 +52,116 @@ impl EditTrack {
     }
 }
 
+pub fn compute_inspector_split_x(ui: &egui::Ui) -> f32 {
+    let panel_left = ui.max_rect().left();
+    let panel_w = ui.available_width().max(120.0);
+    panel_left + (panel_w * 0.40).clamp(72.0, 118.0)
+}
+
+pub fn alloc_inspector_row(ui: &mut egui::Ui, split_x: f32, height: f32, key: &str) -> Rect {
+    let avail_w = ui.available_width().max(90.0);
+    let (row, _) = ui.allocate_exact_size(vec2(avail_w, height), Sense::hover());
+    let clamped_split = split_x
+        .min((row.right() - 44.0).max(row.left() + 28.0))
+        .max(row.left() + 28.0);
+    let label_right = (clamped_split - 6.0).max(row.left() + 20.0);
+    let label_rect = Rect::from_min_max(row.min, pos2(label_right, row.max.y));
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(label_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(label_rect);
+            ui.add(
+                Label::new(
+                    RichText::new(key)
+                        .size(10.0)
+                        .color(Palette::TEXT_SECONDARY),
+                )
+                .truncate()
+                .selectable(false),
+            );
+        },
+    );
+
+    ui.painter().line_segment(
+        [pos2(row.left(), row.bottom()), pos2(row.right(), row.bottom())],
+        Stroke::new(1.0_f32, Palette::ROW_SEP),
+    );
+
+    Rect::from_min_max(pos2(clamped_split, row.min.y), row.max)
+}
+
+pub fn inspector_kv_row(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    key: &str,
+    value_ui: impl FnOnce(&mut egui::Ui),
+) {
+    let right_rect = alloc_inspector_row(ui, split_x, 22.0, key);
+    let inner = right_rect.shrink2(vec2(0.0, 1.0));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(inner)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(inner);
+            apply_input_visuals(ui);
+            value_ui(ui);
+        },
+    );
+}
+
+pub fn inspector_checkbox_row(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    key: &str,
+    value: &mut bool,
+) -> bool {
+    let mut toggled = false;
+    inspector_kv_row(ui, split_x, key, |ui| {
+        let (hit_r, resp) = ui.allocate_exact_size(vec2(24.0, 20.0), Sense::click());
+        if resp.clicked() {
+            *value = !*value;
+            toggled = true;
+        }
+        let box_r =
+            Rect::from_min_size(pos2(hit_r.left(), hit_r.center().y - 6.5), vec2(13.0, 13.0));
+        if *value {
+            ui.painter().rect_filled(
+                box_r,
+                CornerRadius::same(3),
+                Color32::from_rgb(0xE8, 0xEA, 0xEE),
+            );
+            ui.painter().text(
+                box_r.center(),
+                Align2::CENTER_CENTER,
+                icons::CHECK,
+                FontId::proportional(9.0),
+                Palette::BG_DEEP,
+            );
+        } else {
+            ui.painter()
+                .rect_filled(box_r, CornerRadius::same(3), Palette::BG_INPUT);
+            ui.painter().rect_stroke(
+                box_r,
+                CornerRadius::same(3),
+                Stroke::new(
+                    1.0_f32,
+                    if resp.hovered() {
+                        Palette::TEXT_SECONDARY
+                    } else {
+                        Color32::from_rgb(0x60, 0x64, 0x70)
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+    });
+    toggled
+}
+
 pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ui.set_clip_rect(rect);
@@ -61,7 +172,10 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                 .corner_radius(CornerRadius::same(7))
                 .inner_margin(Margin::symmetric(4, 6))
                 .show(ui, |ui| {
-                    ui.set_min_size(vec2((rect.width() - 8.0).max(20.0), (rect.height() - 12.0).max(20.0)));
+                    ui.set_min_size(vec2(
+                        (rect.width() - 8.0).max(20.0),
+                        (rect.height() - 12.0).max(20.0),
+                    ));
                     ui.vertical_centered(|ui| {
                         if ui
                             .add_sized(
@@ -81,7 +195,6 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                             studio.properties_minimized = false;
                             ui.ctx().request_repaint();
                         }
-
                     });
                 });
             return;
@@ -93,7 +206,10 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::same(8))
             .show(ui, |ui| {
-                ui.set_min_size(vec2((rect.width() - 16.0).max(40.0), (rect.height() - 16.0).max(40.0)));
+                ui.set_min_size(vec2(
+                    (rect.width() - 16.0).max(40.0),
+                    (rect.height() - 16.0).max(40.0),
+                ));
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Properties")
@@ -118,7 +234,6 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                             studio.properties_minimized = true;
                             ui.ctx().request_repaint();
                         }
-
                     });
                 });
 
@@ -223,18 +338,21 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let split_x = compute_inspector_split_x(ui);
                         match kind {
                             NodeKind::Environment => {
                                 track.merge(render_environment_properties(
                                     studio,
                                     ui,
+                                    split_x,
                                     &filter,
                                     &mut pending_color_picker,
                                 ));
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
                                     track.merge(render_identity_section(
                                         ui,
+                                        split_x,
                                         node,
                                         &filter,
                                         &current_parent_label,
@@ -257,19 +375,25 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                             if matches_filter(&filter, "Target")
                                                 || matches_filter(&filter, "Parent")
                                             {
-                                                kv_row(ui, "Parent Target", |ui| {
+                                                kv_row(ui, split_x, "Parent Target", |ui| {
                                                     ui.add(
                                                         Label::new(
                                                             RichText::new(&current_parent_label)
                                                                 .size(10.0)
                                                                 .color(Palette::TEXT_PRIMARY),
                                                         )
-                                                        .truncate(),
+                                                        .truncate()
+                                                        .selectable(false),
                                                     );
                                                 });
                                             }
                                             if matches_filter(&filter, "Enabled") {
-                                                if kv_checkbox_row(ui, "Enabled", &mut node.visible) {
+                                                if kv_checkbox_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Enabled",
+                                                    &mut node.visible,
+                                                ) {
                                                     t.mark_discrete();
                                                 }
                                             }
@@ -285,7 +409,10 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         .color(Palette::TEXT_PRIMARY),
                                                     )
                                                     .fill(Palette::BG_SURFACE)
-                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        Palette::BORDER_BRIGHT,
+                                                    ))
                                                     .corner_radius(CornerRadius::same(4))
                                                     .min_size(vec2(ui.available_width(), 22.0)),
                                                 )
@@ -298,6 +425,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                     ));
                                     track.merge(render_identity_section(
                                         ui,
+                                        split_x,
                                         node,
                                         &filter,
                                         &current_parent_label,
@@ -312,6 +440,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
                                     track.merge(render_identity_section(
                                         ui,
+                                        split_x,
                                         node,
                                         &filter,
                                         &current_parent_label,
@@ -321,40 +450,49 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                         &mut open_save_prefab,
                                     ));
                                 }
-                                section_bar(ui, "prop_sec_screengui", "ScreenGUI Controls", true, |ui| {
-                                    ui.horizontal_wrapped(|ui| {
-                                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                                        for ui_kind in [
-                                            NodeKind::UiPanel,
-                                            NodeKind::UiLabel,
-                                            NodeKind::UiButton,
-                                            NodeKind::UiProgressBar,
-                                            NodeKind::UiJoystick,
-                                        ] {
-                                            if ui
-                                                .add(
-                                                    Button::new(
-                                                        RichText::new(format!(
-                                                            "{} {}",
-                                                            icons::PLUS,
-                                                            ui_kind.display_name()
+                                section_bar(
+                                    ui,
+                                    "prop_sec_screengui",
+                                    "ScreenGUI Controls",
+                                    true,
+                                    |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                            for ui_kind in [
+                                                NodeKind::UiPanel,
+                                                NodeKind::UiLabel,
+                                                NodeKind::UiButton,
+                                                NodeKind::UiProgressBar,
+                                                NodeKind::UiJoystick,
+                                            ] {
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new(format!(
+                                                                "{} {}",
+                                                                icons::PLUS,
+                                                                ui_kind.display_name()
+                                                            ))
+                                                            .size(9.5)
+                                                            .color(Palette::TEXT_PRIMARY),
+                                                        )
+                                                        .fill(Palette::BG_SURFACE)
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            Palette::BORDER,
                                                         ))
-                                                        .size(9.5)
-                                                        .color(Palette::TEXT_PRIMARY),
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .min_size(vec2(0.0, 20.0)),
                                                     )
-                                                    .fill(Palette::BG_SURFACE)
-                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                                    .corner_radius(CornerRadius::same(4))
-                                                    .min_size(vec2(0.0, 20.0)),
-                                                )
-                                                .clicked()
-                                            {
-                                                quick_add_ui = Some(ui_kind);
+                                                    .clicked()
+                                                {
+                                                    quick_add_ui = Some(ui_kind);
+                                                }
                                             }
-                                        }
-                                    });
-                                    EditTrack::default()
-                                });
+                                        });
+                                        EditTrack::default()
+                                    },
+                                );
                             }
                             k if k.is_ui() => {
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
@@ -371,7 +509,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     node.ui.color[1],
                                                     node.ui.color[2],
                                                 ];
-                                                if kv_color_row(ui, "Color", rgb) {
+                                                if kv_color_row(ui, split_x, "Color", rgb) {
                                                     pending_color_picker = Some((
                                                         "UI Color".to_string(),
                                                         ColorTarget::NodeUiColor(sel_id),
@@ -380,7 +518,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 }
                                             }
                                             if matches_filter(&filter, "Anchor") {
-                                                kv_row(ui, "Anchor", |ui| {
+                                                kv_row(ui, split_x, "Anchor", |ui| {
                                                     let mut chosen = node.ui.anchor;
                                                     ComboBox::from_id_salt("ui_anchor_combo")
                                                         .width(ui.available_width().max(48.0))
@@ -404,84 +542,108 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                             }
                                             if matches_filter(&filter, "Pos X") {
                                                 let max_x = (100.0 - node.ui.width_pct).max(0.0);
-                                                kv_row(ui, "Pos X %", |ui| {
-                                                    if t.drag(ui.add(
-                                                        DragValue::new(&mut node.ui.offset_x_pct)
-                                                            .range(0.0..=max_x)
-                                                            .speed(0.5)
-                                                            .suffix("%"),
-                                                    )) {
-                                                        node.ui.clamp_to_viewport();
-                                                    }
-                                                });
+                                                let res = kv_drag_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Pos X %",
+                                                    &mut node.ui.offset_x_pct,
+                                                    0.0..=max_x,
+                                                    0.5,
+                                                    1,
+                                                    "%",
+                                                );
+                                                if res.changed {
+                                                    node.ui.clamp_to_viewport();
+                                                }
+                                                t.merge(res);
                                             }
                                             if matches_filter(&filter, "Pos Y") {
                                                 let max_y = (100.0 - node.ui.height_pct).max(0.0);
-                                                kv_row(ui, "Pos Y %", |ui| {
-                                                    if t.drag(ui.add(
-                                                        DragValue::new(&mut node.ui.offset_y_pct)
-                                                            .range(0.0..=max_y)
-                                                            .speed(0.5)
-                                                            .suffix("%"),
-                                                    )) {
-                                                        node.ui.clamp_to_viewport();
-                                                    }
-                                                });
+                                                let res = kv_drag_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Pos Y %",
+                                                    &mut node.ui.offset_y_pct,
+                                                    0.0..=max_y,
+                                                    0.5,
+                                                    1,
+                                                    "%",
+                                                );
+                                                if res.changed {
+                                                    node.ui.clamp_to_viewport();
+                                                }
+                                                t.merge(res);
                                             }
                                             if matches_filter(&filter, "Width") {
-                                                kv_row(ui, "Width %", |ui| {
-                                                    if t.drag(ui.add(
-                                                        DragValue::new(&mut node.ui.width_pct)
-                                                            .range(4.0..=100.0)
-                                                            .speed(0.5)
-                                                            .suffix("%"),
-                                                    )) {
-                                                        node.ui.clamp_to_viewport();
-                                                    }
-                                                });
+                                                let res = kv_drag_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Width %",
+                                                    &mut node.ui.width_pct,
+                                                    4.0..=100.0,
+                                                    0.5,
+                                                    1,
+                                                    "%",
+                                                );
+                                                if res.changed {
+                                                    node.ui.clamp_to_viewport();
+                                                }
+                                                t.merge(res);
                                             }
                                             if matches_filter(&filter, "Height") {
-                                                kv_row(ui, "Height %", |ui| {
-                                                    if t.drag(ui.add(
-                                                        DragValue::new(&mut node.ui.height_pct)
-                                                            .range(3.0..=100.0)
-                                                            .speed(0.5)
-                                                            .suffix("%"),
-                                                    )) {
-                                                        node.ui.clamp_to_viewport();
-                                                    }
-                                                });
+                                                let res = kv_drag_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Height %",
+                                                    &mut node.ui.height_pct,
+                                                    3.0..=100.0,
+                                                    0.5,
+                                                    1,
+                                                    "%",
+                                                );
+                                                if res.changed {
+                                                    node.ui.clamp_to_viewport();
+                                                }
+                                                t.merge(res);
                                             }
                                             if matches_filter(&filter, "Text") {
-                                                kv_row(ui, "Text", |ui| {
+                                                kv_row(ui, split_x, "Text", |ui| {
                                                     t.discrete(ui.add(
-                                                        egui::TextEdit::singleline(&mut node.ui.text)
-                                                            .desired_width(ui.available_width().max(48.0))
-                                                            .font(FontId::proportional(10.0)),
+                                                        egui::TextEdit::singleline(
+                                                            &mut node.ui.text,
+                                                        )
+                                                        .desired_width(
+                                                            ui.available_width().max(48.0),
+                                                        )
+                                                        .font(FontId::proportional(10.0)),
                                                     ));
                                                 });
                                             }
                                             if k == NodeKind::UiProgressBar
                                                 && matches_filter(&filter, "Value")
                                             {
-                                                kv_row(ui, "Value", |ui| {
-                                                    t.drag(ui.add(
-                                                        DragValue::new(&mut node.ui.value)
-                                                            .range(0.0..=1.0)
-                                                            .speed(0.01)
-                                                            .fixed_decimals(2),
-                                                    ));
-                                                });
+                                                t.merge(kv_drag_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Value",
+                                                    &mut node.ui.value,
+                                                    0.0..=1.0,
+                                                    0.01,
+                                                    2,
+                                                    "",
+                                                ));
                                             }
                                             if matches!(k, NodeKind::UiButton | NodeKind::UiJoystick)
                                                 && matches_filter(&filter, "Action")
                                             {
-                                                kv_row(ui, "Action ID", |ui| {
+                                                kv_row(ui, split_x, "Action ID", |ui| {
                                                     t.discrete(ui.add(
                                                         egui::TextEdit::singleline(
                                                             &mut node.ui.action_id,
                                                         )
-                                                        .desired_width(ui.available_width().max(48.0))
+                                                        .desired_width(
+                                                            ui.available_width().max(48.0),
+                                                        )
                                                         .font(FontId::proportional(10.0)),
                                                     ));
                                                 });
@@ -491,6 +653,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                     ));
                                     track.merge(render_identity_section(
                                         ui,
+                                        split_x,
                                         node,
                                         &filter,
                                         &current_parent_label,
@@ -513,31 +676,37 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                             if matches_filter(&filter, "Position") {
                                                 t.merge(kv_vec2_row(
                                                     ui,
+                                                    split_x,
                                                     "Position",
                                                     &mut node.node_2d.position,
                                                     1.0,
                                                 ));
                                             }
                                             if matches_filter(&filter, "Rotation") {
-                                                kv_row(ui, "Rotation", |ui| {
-                                                    t.drag(ui.add(
-                                                        DragValue::new(&mut node.node_2d.rotation_deg)
-                                                            .range(-180.0..=180.0)
-                                                            .suffix("°")
-                                                            .fixed_decimals(1),
-                                                    ));
-                                                });
+                                                t.merge(kv_drag_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Rotation",
+                                                    &mut node.node_2d.rotation_deg,
+                                                    -180.0..=180.0,
+                                                    1.0,
+                                                    1,
+                                                    "°",
+                                                ));
                                             }
                                             if kind == NodeKind::Sprite2D {
                                                 if matches_filter(&filter, "Size") {
                                                     t.merge(kv_vec2_row(
                                                         ui,
+                                                        split_x,
                                                         "Size",
                                                         &mut node.node_2d.size,
                                                         1.0,
                                                     ));
-                                                    node.node_2d.size[0] = node.node_2d.size[0].clamp(4.0, 1024.0);
-                                                    node.node_2d.size[1] = node.node_2d.size[1].clamp(4.0, 1024.0);
+                                                    node.node_2d.size[0] =
+                                                        node.node_2d.size[0].clamp(4.0, 1024.0);
+                                                    node.node_2d.size[1] =
+                                                        node.node_2d.size[1].clamp(4.0, 1024.0);
                                                 }
                                                 if matches_filter(&filter, "Color") {
                                                     let rgb = [
@@ -545,7 +714,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         node.node_2d.color[1],
                                                         node.node_2d.color[2],
                                                     ];
-                                                    if kv_color_row(ui, "Color", rgb) {
+                                                    if kv_color_row(ui, split_x, "Color", rgb) {
                                                         pending_color_picker = Some((
                                                             "Sprite Color".to_string(),
                                                             ColorTarget::NodeSprite2DColor(sel_id),
@@ -554,21 +723,24 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     }
                                                 }
                                                 if matches_filter(&filter, "Z-Index") {
-                                                    kv_row(ui, "Z-Index", |ui| {
-                                                        t.drag(ui.add(DragValue::new(
-                                                            &mut node.node_2d.z_index,
-                                                        )));
-                                                    });
+                                                    t.merge(kv_drag_i32_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Z-Index",
+                                                        &mut node.node_2d.z_index,
+                                                    ));
                                                 }
                                             } else if matches_filter(&filter, "Zoom") {
-                                                kv_row(ui, "Zoom", |ui| {
-                                                    t.drag(ui.add(
-                                                        DragValue::new(&mut node.node_2d.camera_zoom)
-                                                            .range(0.25..=4.0)
-                                                            .speed(0.05)
-                                                            .fixed_decimals(2),
-                                                    ));
-                                                });
+                                                t.merge(kv_drag_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Zoom",
+                                                    &mut node.node_2d.camera_zoom,
+                                                    0.25..=4.0,
+                                                    0.05,
+                                                    2,
+                                                    "",
+                                                ));
                                             }
                                             t
                                         },
@@ -584,6 +756,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Physics") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Physics",
                                                         &mut node.node_2d.physics_enabled,
                                                     ) {
@@ -593,6 +766,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Static") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Static",
                                                         &mut node.node_2d.is_static,
                                                     ) {
@@ -600,14 +774,16 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     }
                                                 }
                                                 if matches_filter(&filter, "Mass") {
-                                                    kv_row(ui, "Mass", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(&mut node.node_2d.mass)
-                                                                .range(0.1..=100.0)
-                                                                .speed(0.1)
-                                                                .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Mass",
+                                                        &mut node.node_2d.mass,
+                                                        0.1..=100.0,
+                                                        0.1,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 t
                                             },
@@ -615,6 +791,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                     }
                                     track.merge(render_identity_section(
                                         ui,
+                                        split_x,
                                         node,
                                         &filter,
                                         &current_parent_label,
@@ -669,7 +846,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     node.tilemap_2d.color[1],
                                                     node.tilemap_2d.color[2],
                                                 ];
-                                                if kv_color_row(ui, "Color", rgb) {
+                                                if kv_color_row(ui, split_x, "Color", rgb) {
                                                     pending_color_picker = Some((
                                                         "Tilemap Color".to_string(),
                                                         ColorTarget::NodeTilemap2DColor(sel_id),
@@ -678,17 +855,21 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 }
                                             }
                                             if matches_filter(&filter, "Tile Size") {
-                                                kv_row(ui, "Tile Size", |ui| {
-                                                    t.drag(ui.add(
-                                                        DragValue::new(&mut node.tilemap_2d.tile_size)
-                                                            .range(8.0..=128.0)
-                                                            .speed(1.0),
-                                                    ));
-                                                });
+                                                t.merge(kv_drag_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Tile Size",
+                                                    &mut node.tilemap_2d.tile_size,
+                                                    8.0..=128.0,
+                                                    1.0,
+                                                    1,
+                                                    "",
+                                                ));
                                             }
                                             if matches_filter(&filter, "Collision") {
                                                 if kv_checkbox_row(
                                                     ui,
+                                                    split_x,
                                                     "Collision",
                                                     &mut node.tilemap_2d.collision_enabled,
                                                 ) {
@@ -707,7 +888,10 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         .color(Palette::DANGER),
                                                     )
                                                     .fill(Palette::BG_SURFACE)
-                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        Palette::BORDER_BRIGHT,
+                                                    ))
                                                     .corner_radius(CornerRadius::same(4))
                                                     .min_size(vec2(ui.available_width(), 22.0)),
                                                 )
@@ -723,6 +907,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
                                     track.merge(render_identity_section(
                                         ui,
+                                        split_x,
                                         node,
                                         &filter,
                                         &current_parent_label,
@@ -748,6 +933,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 {
                                                     if kv_color_row(
                                                         ui,
+                                                        split_x,
                                                         "Color",
                                                         node.material.base_color,
                                                     ) {
@@ -761,6 +947,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Visible") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Visible",
                                                         &mut node.visible,
                                                     ) {
@@ -768,49 +955,52 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     }
                                                 }
                                                 if matches_filter(&filter, "Material") {
-                                                    kv_row(ui, "Material", |ui| {
-                                                        ui.label(
-                                                            RichText::new("StandardPBR")
-                                                                .size(10.0)
-                                                                .color(Palette::TEXT_PRIMARY),
+                                                    kv_row(ui, split_x, "Material", |ui| {
+                                                        ui.add(
+                                                            Label::new(
+                                                                RichText::new("StandardPBR")
+                                                                    .size(10.0)
+                                                                    .color(Palette::TEXT_PRIMARY),
+                                                            )
+                                                            .selectable(false),
                                                         );
                                                     });
                                                 }
                                                 if matches_filter(&filter, "Roughness") {
-                                                    kv_row(ui, "Roughness", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.material.roughness,
-                                                            )
-                                                            .range(0.04..=1.0)
-                                                            .speed(0.01)
-                                                            .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Roughness",
+                                                        &mut node.material.roughness,
+                                                        0.04..=1.0,
+                                                        0.01,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Metallic") {
-                                                    kv_row(ui, "Metallic", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.material.metallic,
-                                                            )
-                                                            .range(0.0..=1.0)
-                                                            .speed(0.01)
-                                                            .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Metallic",
+                                                        &mut node.material.metallic,
+                                                        0.0..=1.0,
+                                                        0.01,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Emissive") {
-                                                    kv_row(ui, "Emissive", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.material.emissive,
-                                                            )
-                                                            .range(0.0..=10.0)
-                                                            .speed(0.05)
-                                                            .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Emissive",
+                                                        &mut node.material.emissive,
+                                                        0.0..=10.0,
+                                                        0.05,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 t
                                             },
@@ -827,6 +1017,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                             if matches_filter(&filter, "Position") {
                                                 t.merge(kv_vec3_row(
                                                     ui,
+                                                    split_x,
                                                     "Position",
                                                     &mut node.transform.position,
                                                     0.05,
@@ -835,6 +1026,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                             if matches_filter(&filter, "Rotation") {
                                                 t.merge(kv_vec3_row(
                                                     ui,
+                                                    split_x,
                                                     "Rotation",
                                                     &mut node.transform.rotation_deg,
                                                     1.0,
@@ -843,6 +1035,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                             if matches_filter(&filter, "Scale") {
                                                 t.merge(kv_vec3_row(
                                                     ui,
+                                                    split_x,
                                                     "Scale",
                                                     &mut node.transform.scale,
                                                     0.05,
@@ -863,6 +1056,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "RigidBody") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "RigidBody",
                                                         &mut node.physics.enabled,
                                                     ) {
@@ -874,6 +1068,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Anchored",
                                                         &mut node.physics.is_static,
                                                     ) {
@@ -881,26 +1076,28 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     }
                                                 }
                                                 if matches_filter(&filter, "Mass") {
-                                                    kv_row(ui, "Mass", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(&mut node.physics.mass)
-                                                                .range(0.05..=500.0)
-                                                                .speed(0.1)
-                                                                .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Mass",
+                                                        &mut node.physics.mass,
+                                                        0.05..=500.0,
+                                                        0.1,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Restitution") {
-                                                    kv_row(ui, "Restitution", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.physics.restitution,
-                                                            )
-                                                            .range(0.0..=1.0)
-                                                            .speed(0.01)
-                                                            .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Restitution",
+                                                        &mut node.physics.restitution,
+                                                        0.0..=1.0,
+                                                        0.01,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 t
                                             },
@@ -918,6 +1115,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Enabled") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Enabled",
                                                         &mut node.light.enabled,
                                                     ) {
@@ -930,7 +1128,12 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     } else {
                                                         "Light Color"
                                                     };
-                                                    if kv_color_row(ui, "Color", node.light.color) {
+                                                    if kv_color_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Color",
+                                                        node.light.color,
+                                                    ) {
                                                         pending_color_picker = Some((
                                                             title.to_string(),
                                                             ColorTarget::NodeLightColor(sel_id),
@@ -939,46 +1142,49 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     }
                                                 }
                                                 if matches_filter(&filter, "Intensity") {
-                                                    kv_row(ui, "Intensity", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.light.intensity,
-                                                            )
-                                                            .range(0.0..=32.0)
-                                                            .speed(0.05)
-                                                            .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Intensity",
+                                                        &mut node.light.intensity,
+                                                        0.0..=32.0,
+                                                        0.05,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 if kind != NodeKind::SunLight
                                                     && matches_filter(&filter, "Range")
                                                 {
-                                                    kv_row(ui, "Range", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(&mut node.light.range)
-                                                                .range(0.5..=200.0)
-                                                                .speed(0.2)
-                                                                .fixed_decimals(1),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Range",
+                                                        &mut node.light.range,
+                                                        0.5..=200.0,
+                                                        0.2,
+                                                        1,
+                                                        "",
+                                                    ));
                                                 }
                                                 if kind == NodeKind::SpotLight
                                                     && matches_filter(&filter, "Spot Angle")
                                                 {
-                                                    kv_row(ui, "Spot Angle", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.light.spot_angle_deg,
-                                                            )
-                                                            .range(5.0..=120.0)
-                                                            .suffix("°")
-                                                            .fixed_decimals(1),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Spot Angle",
+                                                        &mut node.light.spot_angle_deg,
+                                                        5.0..=120.0,
+                                                        0.5,
+                                                        1,
+                                                        "°",
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Shadows") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Shadows",
                                                         &mut node.light.cast_shadows,
                                                     ) {
@@ -1001,6 +1207,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Active") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Active",
                                                         &mut node.camera.is_active,
                                                     ) {
@@ -1008,38 +1215,40 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     }
                                                 }
                                                 if matches_filter(&filter, "FOV") {
-                                                    kv_row(ui, "FOV", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(&mut node.camera.fov_deg)
-                                                                .range(20.0..=120.0)
-                                                                .suffix("°")
-                                                                .fixed_decimals(1),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "FOV",
+                                                        &mut node.camera.fov_deg,
+                                                        20.0..=120.0,
+                                                        0.5,
+                                                        1,
+                                                        "°",
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Near") {
-                                                    kv_row(ui, "Near Clip", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.camera.near_clip,
-                                                            )
-                                                            .range(0.01..=10.0)
-                                                            .speed(0.01)
-                                                            .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Near Clip",
+                                                        &mut node.camera.near_clip,
+                                                        0.01..=10.0,
+                                                        0.01,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Far") {
-                                                    kv_row(ui, "Far Clip", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.camera.far_clip,
-                                                            )
-                                                            .range(10.0..=5000.0)
-                                                            .speed(5.0)
-                                                            .fixed_decimals(0),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Far Clip",
+                                                        &mut node.camera.far_clip,
+                                                        10.0..=5000.0,
+                                                        5.0,
+                                                        0,
+                                                        "",
+                                                    ));
                                                 }
                                                 t
                                             },
@@ -1057,6 +1266,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Extents") {
                                                     t.merge(kv_vec3_row(
                                                         ui,
+                                                        split_x,
                                                         "Extents",
                                                         &mut node.trigger.half_extents,
                                                         0.05,
@@ -1065,6 +1275,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Enabled") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Enabled",
                                                         &mut node.trigger.enabled,
                                                     ) {
@@ -1074,6 +1285,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "One-Shot") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "One-Shot",
                                                         &mut node.trigger.one_shot,
                                                     ) {
@@ -1094,29 +1306,34 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                             |ui| {
                                                 let mut t = EditTrack::default();
                                                 if matches_filter(&filter, "Clip") {
-                                                    kv_row(ui, "Clip", |ui| {
+                                                    kv_row(ui, split_x, "Clip", |ui| {
                                                         t.discrete(ui.add(
                                                             egui::TextEdit::singleline(
                                                                 &mut node.audio.clip_name,
                                                             )
-                                                            .desired_width(ui.available_width().max(48.0))
+                                                            .desired_width(
+                                                                ui.available_width().max(48.0),
+                                                            )
                                                             .font(FontId::proportional(10.0)),
                                                         ));
                                                     });
                                                 }
                                                 if matches_filter(&filter, "Volume") {
-                                                    kv_row(ui, "Volume", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(&mut node.audio.volume)
-                                                                .range(0.0..=2.0)
-                                                                .speed(0.02)
-                                                                .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Volume",
+                                                        &mut node.audio.volume,
+                                                        0.0..=2.0,
+                                                        0.02,
+                                                        2,
+                                                        "",
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Looping") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Looping",
                                                         &mut node.audio.looping,
                                                     ) {
@@ -1126,6 +1343,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Spatial") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Spatial",
                                                         &mut node.audio.spatial,
                                                     ) {
@@ -1148,6 +1366,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                 if matches_filter(&filter, "Playing") {
                                                     if kv_checkbox_row(
                                                         ui,
+                                                        split_x,
                                                         "Playing",
                                                         &mut node.particles.playing,
                                                     ) {
@@ -1160,7 +1379,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         node.particles.color[1],
                                                         node.particles.color[2],
                                                     ];
-                                                    if kv_color_row(ui, "Color", rgb) {
+                                                    if kv_color_row(ui, split_x, "Color", rgb) {
                                                         pending_color_picker = Some((
                                                             "Particle Color".to_string(),
                                                             ColorTarget::NodeParticleColor(sel_id),
@@ -1169,29 +1388,28 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                     }
                                                 }
                                                 if matches_filter(&filter, "Rate") {
-                                                    kv_row(ui, "Rate / s", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.particles.emission_rate,
-                                                            )
-                                                            .range(0.0..=500.0)
-                                                            .speed(1.0)
-                                                            .fixed_decimals(1),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Rate / s",
+                                                        &mut node.particles.emission_rate,
+                                                        0.0..=500.0,
+                                                        1.0,
+                                                        1,
+                                                        "",
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Lifetime") {
-                                                    kv_row(ui, "Lifetime", |ui| {
-                                                        t.drag(ui.add(
-                                                            DragValue::new(
-                                                                &mut node.particles.lifetime,
-                                                            )
-                                                            .range(0.1..=20.0)
-                                                            .speed(0.05)
-                                                            .suffix("s")
-                                                            .fixed_decimals(2),
-                                                        ));
-                                                    });
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Lifetime",
+                                                        &mut node.particles.lifetime,
+                                                        0.1..=20.0,
+                                                        0.05,
+                                                        2,
+                                                        "s",
+                                                    ));
                                                 }
                                                 ui.add_space(3.0);
                                                 if ui
@@ -1223,6 +1441,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
 
                                     track.merge(render_identity_section(
                                         ui,
+                                        split_x,
                                         node,
                                         &filter,
                                         &current_parent_label,
@@ -1245,12 +1464,14 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                 }
                 if track.changed {
                     studio.dirty = true;
+                    studio.bump_scene_revision();
                 }
                 if let Some(new_parent_id) = pending_reparent {
                     studio.push_undo();
                     if studio.scene.reparent_node(sel_id, new_parent_id) {
                         studio.expand_ancestors(sel_id);
                         studio.dirty = true;
+                        studio.bump_scene_revision();
                         studio.log_info(format!("Reparented node #{sel_id}"));
                     }
                 }
@@ -1283,6 +1504,7 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
 #[allow(clippy::too_many_arguments)]
 fn render_identity_section(
     ui: &mut egui::Ui,
+    split_x: f32,
     node: &mut crate::model::SceneNode,
     filter: &str,
     current_parent_label: &str,
@@ -1294,7 +1516,7 @@ fn render_identity_section(
     section_bar(ui, "prop_sec_identity", "Identity", false, |ui| {
         let mut t = EditTrack::default();
         if matches_filter(filter, "Name") {
-            kv_row(ui, "Name", |ui| {
+            kv_row(ui, split_x, "Name", |ui| {
                 t.discrete(ui.add(
                     egui::TextEdit::singleline(&mut node.name)
                         .desired_width(ui.available_width().max(48.0))
@@ -1303,19 +1525,20 @@ fn render_identity_section(
             });
         }
         if matches_filter(filter, "Type") {
-            kv_row(ui, "Type", |ui| {
+            kv_row(ui, split_x, "Type", |ui| {
                 ui.add(
                     Label::new(
                         RichText::new(node.kind.display_name())
                             .size(10.0)
                             .color(Palette::TEXT_SECONDARY),
                     )
-                    .truncate(),
+                    .truncate()
+                    .selectable(false),
                 );
             });
         }
         if node.kind != NodeKind::Environment && matches_filter(filter, "Parent") {
-            kv_row(ui, "Parent", |ui| {
+            kv_row(ui, split_x, "Parent", |ui| {
                 let cur_pid = node.parent_id.unwrap_or(0);
                 ComboBox::from_id_salt(("node_parent_combo", node.id))
                     .width(ui.available_width().max(48.0))
@@ -1377,6 +1600,7 @@ fn render_identity_section(
 fn render_environment_properties(
     studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
+    split_x: f32,
     filter: &str,
     pending_color_picker: &mut Option<(String, ColorTarget, [f32; 3])>,
 ) -> EditTrack {
@@ -1391,7 +1615,7 @@ fn render_environment_properties(
         |ui| {
             let mut t = EditTrack::default();
             if matches_filter(filter, "Sky Mode") {
-                kv_row(ui, "Sky Mode", |ui| {
+                kv_row(ui, split_x, "Sky Mode", |ui| {
                     let sky_label = match env.sky_mode {
                         0 => "Clear",
                         2 => "Studio",
@@ -1408,59 +1632,76 @@ fn render_environment_properties(
                 });
             }
             if matches_filter(filter, "Time") {
-                kv_row(ui, "Time of Day", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut env.time_of_day)
-                            .range(0.0..=24.0)
-                            .speed(0.05)
-                            .suffix("h")
-                            .fixed_decimals(2),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Time of Day",
+                    &mut env.time_of_day,
+                    0.0..=24.0,
+                    0.05,
+                    2,
+                    "h",
+                ));
             }
             if matches_filter(filter, "Sun Angle") {
-                kv_row(ui, "Sun Angle", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut env.sun_angle)
-                            .range(0.0..=360.0)
-                            .speed(0.5)
-                            .suffix("°")
-                            .fixed_decimals(1),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Sun Angle",
+                    &mut env.sun_angle,
+                    0.0..=360.0,
+                    0.5,
+                    1,
+                    "°",
+                ));
             }
             if matches_filter(filter, "Turbidity") {
-                kv_row(ui, "Turbidity", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut env.turbidity)
-                            .range(1.0..=10.0)
-                            .speed(0.05)
-                            .fixed_decimals(2),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Turbidity",
+                    &mut env.turbidity,
+                    1.0..=10.0,
+                    0.05,
+                    2,
+                    "",
+                ));
             }
             if matches_filter(filter, "Atmosphere") {
-                kv_row(ui, "Atmosphere", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut env.atmosphere)
-                            .range(0.0..=1.0)
-                            .speed(0.01)
-                            .fixed_decimals(2),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Atmosphere",
+                    &mut env.atmosphere,
+                    0.0..=1.0,
+                    0.01,
+                    2,
+                    "",
+                ));
             }
             if matches_filter(filter, "GI") {
-                kv_row(ui, "GI Intensity", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut env.gi_intensity)
-                            .range(0.0..=4.0)
-                            .speed(0.02)
-                            .fixed_decimals(2),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "GI Intensity",
+                    &mut env.gi_intensity,
+                    0.0..=4.0,
+                    0.02,
+                    2,
+                    "",
+                ));
             }
             if matches_filter(filter, "Sky Exposure") {
-                t.merge(kv_drag_row(ui, "Sky Exposure", &mut env.exposure, 0.1..=4.0, 0.02, 2, ""));
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Sky Exposure",
+                    &mut env.exposure,
+                    0.1..=4.0,
+                    0.02,
+                    2,
+                    "",
+                ));
             }
             t
         },
@@ -1469,13 +1710,13 @@ fn render_environment_properties(
     track.merge(section_bar(ui, "prop_sec_fog", "Fog", true, |ui| {
         let mut t = EditTrack::default();
         if matches_filter(filter, "Enabled") || matches_filter(filter, "Fog") {
-            if kv_checkbox_row(ui, "Fog Enabled", &mut env.fog_enabled) {
+            if kv_checkbox_row(ui, split_x, "Fog Enabled", &mut env.fog_enabled) {
                 t.mark_discrete();
             }
         }
         if env.fog_enabled {
             if matches_filter(filter, "Color") || matches_filter(filter, "Fog") {
-                if kv_color_row(ui, "Fog Color", env.fog_color) {
+                if kv_color_row(ui, split_x, "Fog Color", env.fog_color) {
                     *pending_color_picker = Some((
                         "Fog Color".to_string(),
                         ColorTarget::EnvFogColor,
@@ -1484,14 +1725,16 @@ fn render_environment_properties(
                 }
             }
             if matches_filter(filter, "Density") || matches_filter(filter, "Fog") {
-                kv_row(ui, "Fog Density", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut env.fog_density)
-                            .range(0.001..=0.20)
-                            .speed(0.001)
-                            .fixed_decimals(3),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Fog Density",
+                    &mut env.fog_density,
+                    0.001..=0.20,
+                    0.001,
+                    3,
+                    "",
+                ));
             }
         }
         t
@@ -1506,7 +1749,7 @@ fn render_environment_properties(
         |ui| {
             let mut t = EditTrack::default();
             if matches_filter(filter, "Tonemap") {
-                kv_row(ui, "Tonemap", |ui| {
+                kv_row(ui, split_x, "Tonemap", |ui| {
                     let tm_label = match pp.tonemap_mode {
                         1 => "ACES",
                         2 => "Reinhard",
@@ -1525,89 +1768,103 @@ fn render_environment_properties(
                 });
             }
             if matches_filter(filter, "Exposure") {
-                kv_row(ui, "Exposure", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut pp.exposure)
-                            .range(0.1..=3.0)
-                            .speed(0.02)
-                            .fixed_decimals(2),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Exposure",
+                    &mut pp.exposure,
+                    0.1..=3.0,
+                    0.02,
+                    2,
+                    "",
+                ));
             }
             if matches_filter(filter, "Contrast") {
-                kv_row(ui, "Contrast", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut pp.contrast)
-                            .range(0.4..=2.0)
-                            .speed(0.02)
-                            .fixed_decimals(2),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Contrast",
+                    &mut pp.contrast,
+                    0.4..=2.0,
+                    0.02,
+                    2,
+                    "",
+                ));
             }
             if matches_filter(filter, "Saturation") {
-                kv_row(ui, "Saturation", |ui| {
-                    t.drag(ui.add(
-                        DragValue::new(&mut pp.saturation)
-                            .range(0.0..=2.5)
-                            .speed(0.02)
-                            .fixed_decimals(2),
-                    ));
-                });
+                t.merge(kv_drag_row(
+                    ui,
+                    split_x,
+                    "Saturation",
+                    &mut pp.saturation,
+                    0.0..=2.5,
+                    0.02,
+                    2,
+                    "",
+                ));
             }
-            ui.add_space(3.0);
-            ui.menu_button(
-                RichText::new(format!("{} Add Post FX", icons::PLUS))
-                    .size(9.5)
-                    .color(Palette::TEXT_PRIMARY),
+            ui.add_space(4.0);
+            let popup_id = ui.make_persistent_id("bbe_add_post_fx_popup");
+            let btn_resp = ui.add_sized(
+                vec2(ui.available_width(), 22.0),
+                Button::new(
+                    RichText::new(format!("{}  Add Post FX", icons::PLUS))
+                        .size(10.0)
+                        .color(Palette::TEXT_PRIMARY),
+                )
+                .fill(Palette::BG_SURFACE)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                .corner_radius(CornerRadius::same(4)),
+            );
+            if btn_resp.clicked() {
+                ui.memory_mut(|m| m.toggle_popup(popup_id));
+            }
+            egui::popup_below_widget(
+                ui,
+                popup_id,
+                &btn_resp,
+                PopupCloseBehavior::CloseOnClick,
                 |ui| {
+                    ui.set_min_width(156.0);
                     if ui.button("Bloom").clicked() {
                         pp.bloom_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                     if ui.button("Vignette").clicked() {
                         pp.vignette_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                     if ui.button("Ambient Occlusion").clicked() {
                         pp.ao_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                     if ui.button("Chromatic Aberration").clicked() {
                         pp.chroma_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                     if ui.button("Film Grain").clicked() {
                         pp.grain_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                     if ui.button("Depth of Field").clicked() {
                         pp.dof_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                     if ui.button("Color Grading").clicked() {
                         pp.color_grading_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                     if ui.button("Motion Blur").clicked() {
                         pp.motion_blur_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                     if ui.button("Sharpen").clicked() {
                         pp.sharpen_enabled = true;
                         t.mark_discrete();
-                        ui.close_menu();
                     }
                 },
             );
-            t.merge(render_fx_cards(pp, ui, filter));
+            t.merge(render_fx_cards(pp, ui, split_x, filter));
             t
         },
     ));
@@ -1618,31 +1875,58 @@ fn render_environment_properties(
 fn render_fx_cards(
     pp: &mut PostProcessSettings,
     ui: &mut egui::Ui,
+    split_x: f32,
     filter: &str,
 ) -> EditTrack {
     let mut track = EditTrack::default();
     if pp.bloom_enabled && matches_filter(filter, "Bloom") {
         track.merge(fx_card(ui, "Bloom", &mut pp.bloom_enabled, |ui| {
             let mut t = EditTrack::default();
-            t.merge(fx_slider(ui, "Intensity", &mut pp.bloom_intensity, 0.0..=2.0));
-            t.merge(fx_slider(ui, "Threshold", &mut pp.bloom_threshold, 0.1..=4.0));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Intensity",
+                &mut pp.bloom_intensity,
+                0.0..=2.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Threshold",
+                &mut pp.bloom_threshold,
+                0.1..=4.0,
+            ));
             t
         }));
     }
     if pp.vignette_enabled && matches_filter(filter, "Vignette") {
         track.merge(fx_card(ui, "Vignette", &mut pp.vignette_enabled, |ui| {
             let mut t = EditTrack::default();
-            t.merge(fx_slider(ui, "Intensity", &mut pp.vignette_intensity, 0.0..=1.0));
-            t.merge(fx_slider(ui, "Smooth", &mut pp.vignette_smoothness, 0.05..=1.0));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Intensity",
+                &mut pp.vignette_intensity,
+                0.0..=1.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Smooth",
+                &mut pp.vignette_smoothness,
+                0.05..=1.0,
+            ));
             t
         }));
     }
-    if pp.ao_enabled && (matches_filter(filter, "Ambient Occlusion") || matches_filter(filter, "AO")) {
+    if pp.ao_enabled
+        && (matches_filter(filter, "Ambient Occlusion") || matches_filter(filter, "AO"))
+    {
         track.merge(fx_card(
             ui,
             "Ambient Occlusion",
             &mut pp.ao_enabled,
-            |ui| fx_slider(ui, "Intensity", &mut pp.ao_intensity, 0.0..=2.0),
+            |ui| fx_slider(ui, split_x, "Intensity", &mut pp.ao_intensity, 0.0..=2.0),
         ));
     }
     if pp.chroma_enabled && matches_filter(filter, "Chromatic Aberration") {
@@ -1650,19 +1934,33 @@ fn render_fx_cards(
             ui,
             "Chromatic Aberration",
             &mut pp.chroma_enabled,
-            |ui| fx_slider(ui, "Intensity", &mut pp.chroma_intensity, 0.0..=1.0),
+            |ui| fx_slider(ui, split_x, "Intensity", &mut pp.chroma_intensity, 0.0..=1.0),
         ));
     }
     if pp.grain_enabled && matches_filter(filter, "Film Grain") {
         track.merge(fx_card(ui, "Film Grain", &mut pp.grain_enabled, |ui| {
-            fx_slider(ui, "Intensity", &mut pp.grain_intensity, 0.0..=1.0)
+            fx_slider(ui, split_x, "Intensity", &mut pp.grain_intensity, 0.0..=1.0)
         }));
     }
-    if pp.dof_enabled && (matches_filter(filter, "Depth of Field") || matches_filter(filter, "DoF")) {
+    if pp.dof_enabled
+        && (matches_filter(filter, "Depth of Field") || matches_filter(filter, "DoF"))
+    {
         track.merge(fx_card(ui, "Depth of Field", &mut pp.dof_enabled, |ui| {
             let mut t = EditTrack::default();
-            t.merge(fx_slider(ui, "Focus", &mut pp.dof_focus_dist, 0.2..=100.0));
-            t.merge(fx_slider(ui, "Aperture", &mut pp.dof_aperture, 0.0..=2.0));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Focus",
+                &mut pp.dof_focus_dist,
+                0.2..=100.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Aperture",
+                &mut pp.dof_aperture,
+                0.0..=2.0,
+            ));
             t
         }));
     }
@@ -1673,8 +1971,8 @@ fn render_fx_cards(
             &mut pp.color_grading_enabled,
             |ui| {
                 let mut t = EditTrack::default();
-                t.merge(fx_slider(ui, "Temp", &mut pp.temperature, -1.0..=1.0));
-                t.merge(fx_slider(ui, "Tint", &mut pp.tint, -1.0..=1.0));
+                t.merge(fx_slider(ui, split_x, "Temp", &mut pp.temperature, -1.0..=1.0));
+                t.merge(fx_slider(ui, split_x, "Tint", &mut pp.tint, -1.0..=1.0));
                 t
             },
         ));
@@ -1686,15 +1984,33 @@ fn render_fx_cards(
             &mut pp.motion_blur_enabled,
             |ui| {
                 let mut t = EditTrack::default();
-                t.merge(fx_slider(ui, "Intensity", &mut pp.motion_blur_intensity, 0.0..=1.0));
-                t.merge(fx_slider(ui, "Shutter", &mut pp.motion_blur_shutter, 0.05..=1.0));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Intensity",
+                    &mut pp.motion_blur_intensity,
+                    0.0..=1.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Shutter",
+                    &mut pp.motion_blur_shutter,
+                    0.05..=1.0,
+                ));
                 t
             },
         ));
     }
     if pp.sharpen_enabled && matches_filter(filter, "Sharpen") {
         track.merge(fx_card(ui, "Sharpen", &mut pp.sharpen_enabled, |ui| {
-            fx_slider(ui, "Strength", &mut pp.sharpen_strength, 0.0..=1.0)
+            fx_slider(
+                ui,
+                split_x,
+                "Strength",
+                &mut pp.sharpen_strength,
+                0.0..=1.0,
+            )
         }));
     }
     track
@@ -1757,44 +2073,14 @@ fn section_bar(
     track
 }
 
-fn kv_row(ui: &mut egui::Ui, key: &str, value_ui: impl FnOnce(&mut egui::Ui)) {
-    let avail = ui.available_width().max(90.0);
-    let key_w = (avail * 0.38).clamp(58.0, 110.0);
-    let val_w = (avail - key_w - 6.0).max(48.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.allocate_ui_with_layout(
-            vec2(key_w, 18.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.add(
-                    Label::new(
-                        RichText::new(key)
-                            .size(10.0)
-                            .color(Palette::TEXT_SECONDARY),
-                    )
-                    .truncate(),
-                );
-            },
-        );
-        ui.allocate_ui_with_layout(
-            vec2(val_w, 18.0),
-            Layout::left_to_right(Align::Center),
-            |ui| {
-                ui.set_max_width(val_w);
-                value_ui(ui);
-            },
-        );
-    });
-    let sep = ui.available_rect_before_wrap();
-    ui.painter().line_segment(
-        [pos2(sep.left(), sep.top()), pos2(sep.right(), sep.top())],
-        Stroke::new(1.0_f32, Palette::ROW_SEP),
-    );
+fn kv_row(ui: &mut egui::Ui, split_x: f32, key: &str, value_ui: impl FnOnce(&mut egui::Ui)) {
+    inspector_kv_row(ui, split_x, key, value_ui);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn kv_drag_row(
     ui: &mut egui::Ui,
+    split_x: f32,
     key: &str,
     val: &mut f32,
     range: std::ops::RangeInclusive<f32>,
@@ -1803,7 +2089,7 @@ fn kv_drag_row(
     suffix: &str,
 ) -> EditTrack {
     let mut track = EditTrack::default();
-    kv_row(ui, key, |ui| {
+    kv_row(ui, split_x, key, |ui| {
         let mut dv = DragValue::new(val)
             .range(range)
             .speed(speed)
@@ -1811,70 +2097,54 @@ fn kv_drag_row(
         if !suffix.is_empty() {
             dv = dv.suffix(suffix);
         }
-        track.drag(ui.add_sized(vec2(ui.available_width().max(48.0), 18.0), dv));
+        track.drag(ui.add_sized(vec2(ui.available_width().max(44.0), 19.0), dv));
     });
     track
 }
 
-fn kv_checkbox_row(ui: &mut egui::Ui, key: &str, value: &mut bool) -> bool {
-    let mut toggled = false;
-    kv_row(ui, key, |ui| {
-        let (hit_r, resp) = ui.allocate_exact_size(vec2(24.0, 18.0), Sense::click());
-        if resp.clicked() {
-            *value = !*value;
-            toggled = true;
-        }
-        let box_r = Rect::from_min_size(pos2(hit_r.left(), hit_r.center().y - 6.5), vec2(13.0, 13.0));
-        if *value {
-            ui.painter()
-                .rect_filled(box_r, CornerRadius::same(3), Color32::from_rgb(0xE8, 0xEA, 0xEE));
-            ui.painter().text(
-                box_r.center(),
-                Align2::CENTER_CENTER,
-                icons::CHECK,
-                FontId::proportional(9.0),
-                Palette::BG_DEEP,
-            );
-        } else {
-            ui.painter().rect_stroke(
-                box_r,
-                CornerRadius::same(3),
-                Stroke::new(
-                    1.0_f32,
-                    if resp.hovered() {
-                        Palette::TEXT_SECONDARY
-                    } else {
-                        Color32::from_rgb(0x60, 0x64, 0x70)
-                    },
-                ),
-                egui::StrokeKind::Inside,
-            );
-        }
+fn kv_drag_i32_row(ui: &mut egui::Ui, split_x: f32, key: &str, val: &mut i32) -> EditTrack {
+    let mut track = EditTrack::default();
+    kv_row(ui, split_x, key, |ui| {
+        track.drag(ui.add_sized(
+            vec2(ui.available_width().max(44.0), 19.0),
+            DragValue::new(val),
+        ));
     });
-    toggled
+    track
 }
 
-fn kv_color_row(ui: &mut egui::Ui, key: &str, rgb: [f32; 3]) -> bool {
+fn kv_checkbox_row(ui: &mut egui::Ui, split_x: f32, key: &str, value: &mut bool) -> bool {
+    inspector_checkbox_row(ui, split_x, key, value)
+}
+
+fn kv_color_row(ui: &mut egui::Ui, split_x: f32, key: &str, rgb: [f32; 3]) -> bool {
     let mut clicked = false;
     let col = rgb_to_color32(rgb);
     let label = format!("{}, {}, {}", col.r(), col.g(), col.b());
-    kv_row(ui, key, |ui| {
-        let w = ui.available_width().max(48.0);
-        let (r, resp) = ui.allocate_exact_size(vec2(w, 18.0), Sense::click());
+    kv_row(ui, split_x, key, |ui| {
+        let w = ui.available_width().max(44.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(w, 19.0), Sense::click());
         let painter = ui.painter().with_clip_rect(r);
-        let sw = Rect::from_min_size(pos2(r.left(), r.center().y - 5.5), vec2(11.0, 11.0));
+        painter.rect_filled(r, CornerRadius::same(4), Palette::BG_INPUT);
+        painter.rect_stroke(
+            r,
+            CornerRadius::same(4),
+            Stroke::new(
+                1.0_f32,
+                if resp.hovered() {
+                    Palette::BORDER_BRIGHT
+                } else {
+                    Palette::BORDER
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+        let sw = Rect::from_min_size(pos2(r.left() + 4.0, r.center().y - 5.5), vec2(11.0, 11.0));
         painter.rect_filled(sw, CornerRadius::same(2), col);
         painter.rect_stroke(
             sw,
             CornerRadius::same(2),
-            Stroke::new(
-                1.0_f32,
-                if resp.hovered() {
-                    Palette::ACCENT
-                } else {
-                    Palette::BORDER_BRIGHT
-                },
-            ),
+            Stroke::new(1.0_f32, Palette::BORDER_BRIGHT),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -1891,26 +2161,56 @@ fn kv_color_row(ui: &mut egui::Ui, key: &str, rgb: [f32; 3]) -> bool {
     clicked
 }
 
-fn axis_drag_cell(ui: &mut egui::Ui, val: &mut f32, speed: f32, accent: Color32, width: f32) -> EditTrack {
+fn axis_drag_cell(
+    ui: &mut egui::Ui,
+    cell_rect: Rect,
+    val: &mut f32,
+    speed: f32,
+    accent: Color32,
+) -> EditTrack {
     let mut track = EditTrack::default();
-    let cell_w = width.max(28.0);
-    let (bar_r, _) = ui.allocate_exact_size(vec2(2.5, 16.0), Sense::hover());
-    ui.painter()
-        .rect_filled(bar_r, CornerRadius::same(1), accent);
-    let dv_w = (cell_w - 4.5).max(22.0);
-    track.drag(ui.add_sized(
-        vec2(dv_w, 18.0),
-        DragValue::new(val).speed(speed).fixed_decimals(1),
-    ));
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(cell_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(cell_rect);
+            apply_input_visuals(ui);
+            track.drag(ui.add_sized(
+                cell_rect.size(),
+                DragValue::new(val).speed(speed).fixed_decimals(1),
+            ));
+        },
+    );
+    let bar_r = Rect::from_min_size(
+        pos2(cell_rect.left(), cell_rect.top() + 1.0),
+        vec2(3.0, (cell_rect.height() - 2.0).max(4.0)),
+    );
+    ui.painter().rect_filled(
+        bar_r,
+        CornerRadius {
+            nw: 3,
+            sw: 3,
+            ne: 0,
+            se: 0,
+        },
+        accent,
+    );
     track
 }
 
-fn kv_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -> EditTrack {
+fn kv_vec3_row(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    label: &str,
+    v: &mut [f32; 3],
+    speed: f32,
+) -> EditTrack {
     let mut track = EditTrack::default();
     let avail = ui.available_width().max(90.0);
-    let key_w = (avail * 0.38).clamp(58.0, 110.0);
-    let val_w = (avail - key_w - 6.0).max(48.0);
-    if val_w < 96.0 {
+    let row_left = ui.max_rect().left();
+    let est_right_w = (row_left + avail - split_x).max(0.0);
+    if est_right_w < 102.0 {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add(
@@ -1919,15 +2219,21 @@ fn kv_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -> 
                         .size(10.0)
                         .color(Palette::TEXT_SECONDARY),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
-            let cell_w = ((ui.available_width() - 8.0) / 3.0).max(28.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                track.merge(axis_drag_cell(ui, &mut v[0], speed, Palette::AXIS_X, cell_w));
-                track.merge(axis_drag_cell(ui, &mut v[1], speed, Palette::AXIS_Y, cell_w));
-                track.merge(axis_drag_cell(ui, &mut v[2], speed, Palette::AXIS_Z, cell_w));
-            });
+            let (full_r, _) =
+                ui.allocate_exact_size(vec2(ui.available_width().max(90.0), 19.0), Sense::hover());
+            let gap = 3.0_f32;
+            let col_w = ((full_r.width() - gap * 2.0) / 3.0).max(26.0);
+            for (idx, accent) in [Palette::AXIS_X, Palette::AXIS_Y, Palette::AXIS_Z]
+                .into_iter()
+                .enumerate()
+            {
+                let x = full_r.left() + idx as f32 * (col_w + gap);
+                let cr = Rect::from_min_size(pos2(x, full_r.top()), vec2(col_w, full_r.height()));
+                track.merge(axis_drag_cell(ui, cr, &mut v[idx], speed, accent));
+            }
         });
         let sep = ui.available_rect_before_wrap();
         ui.painter().line_segment(
@@ -1935,23 +2241,34 @@ fn kv_vec3_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], speed: f32) -> 
             Stroke::new(1.0_f32, Palette::ROW_SEP),
         );
     } else {
-        kv_row(ui, label, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let cell_w = ((ui.available_width() - 8.0) / 3.0).max(28.0);
-            track.merge(axis_drag_cell(ui, &mut v[0], speed, Palette::AXIS_X, cell_w));
-            track.merge(axis_drag_cell(ui, &mut v[1], speed, Palette::AXIS_Y, cell_w));
-            track.merge(axis_drag_cell(ui, &mut v[2], speed, Palette::AXIS_Z, cell_w));
-        });
+        let right_rect = alloc_inspector_row(ui, split_x, 22.0, label);
+        let inner = right_rect.shrink2(vec2(0.0, 1.5));
+        let gap = 3.0_f32;
+        let col_w = ((inner.width() - gap * 2.0) / 3.0).max(26.0);
+        for (idx, accent) in [Palette::AXIS_X, Palette::AXIS_Y, Palette::AXIS_Z]
+            .into_iter()
+            .enumerate()
+        {
+            let x = inner.left() + idx as f32 * (col_w + gap);
+            let cr = Rect::from_min_size(pos2(x, inner.top()), vec2(col_w, inner.height()));
+            track.merge(axis_drag_cell(ui, cr, &mut v[idx], speed, accent));
+        }
     }
     track
 }
 
-fn kv_vec2_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 2], speed: f32) -> EditTrack {
+fn kv_vec2_row(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    label: &str,
+    v: &mut [f32; 2],
+    speed: f32,
+) -> EditTrack {
     let mut track = EditTrack::default();
     let avail = ui.available_width().max(90.0);
-    let key_w = (avail * 0.38).clamp(58.0, 110.0);
-    let val_w = (avail - key_w - 6.0).max(48.0);
-    if val_w < 72.0 {
+    let row_left = ui.max_rect().left();
+    let est_right_w = (row_left + avail - split_x).max(0.0);
+    if est_right_w < 72.0 {
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
             ui.add(
@@ -1960,14 +2277,18 @@ fn kv_vec2_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 2], speed: f32) -> 
                         .size(10.0)
                         .color(Palette::TEXT_SECONDARY),
                 )
-                .truncate(),
+                .truncate()
+                .selectable(false),
             );
-            let cell_w = ((ui.available_width() - 6.0) / 2.0).max(30.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                track.merge(axis_drag_cell(ui, &mut v[0], speed, Palette::AXIS_X, cell_w));
-                track.merge(axis_drag_cell(ui, &mut v[1], speed, Palette::AXIS_Y, cell_w));
-            });
+            let (full_r, _) =
+                ui.allocate_exact_size(vec2(ui.available_width().max(64.0), 19.0), Sense::hover());
+            let gap = 3.0_f32;
+            let col_w = ((full_r.width() - gap) / 2.0).max(28.0);
+            for (idx, accent) in [Palette::AXIS_X, Palette::AXIS_Y].into_iter().enumerate() {
+                let x = full_r.left() + idx as f32 * (col_w + gap);
+                let cr = Rect::from_min_size(pos2(x, full_r.top()), vec2(col_w, full_r.height()));
+                track.merge(axis_drag_cell(ui, cr, &mut v[idx], speed, accent));
+            }
         });
         let sep = ui.available_rect_before_wrap();
         ui.painter().line_segment(
@@ -1975,12 +2296,15 @@ fn kv_vec2_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 2], speed: f32) -> 
             Stroke::new(1.0_f32, Palette::ROW_SEP),
         );
     } else {
-        kv_row(ui, label, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let cell_w = ((ui.available_width() - 6.0) / 2.0).max(30.0);
-            track.merge(axis_drag_cell(ui, &mut v[0], speed, Palette::AXIS_X, cell_w));
-            track.merge(axis_drag_cell(ui, &mut v[1], speed, Palette::AXIS_Y, cell_w));
-        });
+        let right_rect = alloc_inspector_row(ui, split_x, 22.0, label);
+        let inner = right_rect.shrink2(vec2(0.0, 1.5));
+        let gap = 3.0_f32;
+        let col_w = ((inner.width() - gap) / 2.0).max(28.0);
+        for (idx, accent) in [Palette::AXIS_X, Palette::AXIS_Y].into_iter().enumerate() {
+            let x = inner.left() + idx as f32 * (col_w + gap);
+            let cr = Rect::from_min_size(pos2(x, inner.top()), vec2(col_w, inner.height()));
+            track.merge(axis_drag_cell(ui, cr, &mut v[idx], speed, accent));
+        }
     }
     track
 }
@@ -1994,31 +2318,37 @@ fn fx_card(
     let mut track = EditTrack::default();
     ui.add_space(3.0);
     Frame::new()
-        .fill(Palette::BG_INPUT)
+        .fill(Palette::BG_SURFACE)
         .stroke(Stroke::new(1.0_f32, Palette::BORDER))
         .corner_radius(CornerRadius::same(5))
-        .inner_margin(Margin::same(5))
+        .inner_margin(Margin::symmetric(6, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_max_width(ui.available_width());
             ui.horizontal(|ui| {
                 let title_w = (ui.available_width() - 20.0).max(40.0);
-                ui.add_sized(
+                ui.allocate_ui_with_layout(
                     vec2(title_w, 16.0),
-                    Label::new(
-                        RichText::new(title)
-                            .size(10.0)
-                            .strong()
-                            .color(Palette::TEXT_PRIMARY),
-                    )
-                    .truncate(),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            Label::new(
+                                RichText::new(title)
+                                    .size(10.0)
+                                    .strong()
+                                    .color(Palette::TEXT_PRIMARY),
+                            )
+                            .truncate()
+                            .selectable(false),
+                        );
+                    },
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui
                         .add(
                             Button::new(
                                 RichText::new(icons::X)
-                                    .size(10.5)
+                                    .size(10.0)
                                     .color(Palette::TEXT_MUTED),
                             )
                             .frame(false),
@@ -2031,6 +2361,7 @@ fn fx_card(
                     }
                 });
             });
+            ui.add_space(2.0);
             track.merge(body(ui));
         });
     track
@@ -2038,48 +2369,47 @@ fn fx_card(
 
 fn fx_slider(
     ui: &mut egui::Ui,
+    split_x: f32,
     label: &str,
     val: &mut f32,
     range: std::ops::RangeInclusive<f32>,
 ) -> EditTrack {
     let mut track = EditTrack::default();
-    let avail = ui.available_width();
-    if avail < 155.0 {
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add(
-                Label::new(
-                    RichText::new(label)
-                        .size(9.5)
-                        .color(Palette::TEXT_SECONDARY),
-                )
-                .truncate(),
-            );
-            ui.spacing_mut().slider_width = (avail - 46.0).max(40.0);
-            track.drag(ui.add(Slider::new(val, range).fixed_decimals(2)));
-        });
-    } else {
-        let label_w = (avail * 0.34).clamp(44.0, 68.0);
-        let slider_w = (avail - label_w - 52.0).max(40.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.allocate_ui_with_layout(
-                vec2(label_w, 18.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    ui.add(
-                        Label::new(
-                            RichText::new(label)
-                                .size(9.5)
-                                .color(Palette::TEXT_SECONDARY),
-                        )
-                        .truncate(),
-                    );
-                },
-            );
+    let right_rect = alloc_inspector_row(ui, split_x, 22.0, label);
+    let inner = right_rect.shrink2(vec2(0.0, 1.5));
+    let val_w = 46.0_f32.min((inner.width() * 0.42).max(34.0));
+    let gap = 4.0_f32;
+    let slider_w = (inner.width() - val_w - gap).max(20.0);
+
+    let slider_rect = Rect::from_min_size(inner.min, vec2(slider_w, inner.height()));
+    let dv_rect = Rect::from_min_size(
+        pos2(inner.right() - val_w, inner.top()),
+        vec2(val_w, inner.height()),
+    );
+
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(slider_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(slider_rect);
+            apply_input_visuals(ui);
             ui.spacing_mut().slider_width = slider_w;
-            track.drag(ui.add(Slider::new(val, range).fixed_decimals(2)));
-        });
-    }
+            track.drag(ui.add(Slider::new(val, range.clone()).show_value(false)));
+        },
+    );
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(dv_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            ui.set_clip_rect(dv_rect);
+            apply_input_visuals(ui);
+            track.drag(ui.add_sized(
+                dv_rect.size(),
+                DragValue::new(val).range(range).speed(0.01).fixed_decimals(2),
+            ));
+        },
+    );
     track
 }

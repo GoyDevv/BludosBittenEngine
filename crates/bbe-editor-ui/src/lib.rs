@@ -4,6 +4,7 @@ mod bottom_dock;
 pub mod color_picker;
 mod explorer;
 pub mod icons;
+pub mod modal;
 pub mod model;
 mod playtest;
 mod properties;
@@ -16,6 +17,10 @@ pub use color_picker::{
     rgb_to_hsv,
 };
 pub use explorer::CREATE_NODE_CATEGORIES;
+pub use modal::{
+    MODAL_FOOTER_H, MODAL_TITLEBAR_H, ModalOutcome, modal_pos_id, modal_rect_id,
+    show_draggable_modal,
+};
 pub use model::*;
 pub use studio::{
     BbeStudioUi, BottomTab, ConsoleEntry, ConsoleLevel, DockRects, DockSplitter, PanelLayoutState,
@@ -515,14 +520,17 @@ mod tests {
         assert_eq!(icons::ALL_ICONS.len(), icons::ICON_COUNT);
 
         let doc = SceneDocument::default_3d();
-        assert_eq!(doc.nodes.len(), 3);
+        assert_eq!(doc.nodes.len(), 4);
         assert!(doc.nodes.iter().any(|n| n.kind == NodeKind::Environment));
         assert!(doc.nodes.iter().any(|n| n.kind == NodeKind::SunLight));
         assert!(doc
             .nodes
             .iter()
+            .any(|n| n.kind == NodeKind::Plane && n.name == "Floor"));
+        assert!(doc
+            .nodes
+            .iter()
             .any(|n| n.kind == NodeKind::Cube && n.name == "HeroCube"));
-        assert!(!doc.nodes.iter().any(|n| n.kind == NodeKind::Plane));
         assert!(doc.post_process.bloom_enabled);
         assert!(doc.post_process.ao_enabled);
         assert!(doc.post_process.vignette_enabled);
@@ -684,5 +692,480 @@ mod tests {
         assert!(!studio.syntax_diagnostics.is_empty());
         assert_eq!(studio.console_logs.len(), initial_logs);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_headless_frame_with_events(
+        studio: &mut BbeStudioUi,
+        ctx: &egui::Context,
+        screen_px: [u32; 2],
+        ppp: f32,
+        events: Vec<egui::Event>,
+    ) -> (StudioFrameOutput, egui::FullOutput) {
+        let mut raw = RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(screen_px[0] as f32 / ppp, screen_px[1] as f32 / ppp),
+        ));
+        raw.events = events;
+        let mut frame_out = StudioFrameOutput {
+            viewport_rect_px: None,
+            wants_keyboard: false,
+            actions: Vec::new(),
+        };
+        let full_output = ctx.run(raw, |c| {
+            frame_out = studio.update_frame(c, screen_px, ppp, 60.0, "Vulkan", 0.4, 0.2);
+        });
+        (frame_out, full_output)
+    }
+
+    fn click_point(
+        studio: &mut BbeStudioUi,
+        ctx: &egui::Context,
+        screen_px: [u32; 2],
+        ppp: f32,
+        pt: egui::Pos2,
+    ) -> StudioFrameOutput {
+        let _ = run_headless_frame_with_events(
+            studio,
+            ctx,
+            screen_px,
+            ppp,
+            vec![egui::Event::PointerMoved(pt)],
+        );
+        let _ = run_headless_frame_with_events(
+            studio,
+            ctx,
+            screen_px,
+            ppp,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (out, _) = run_headless_frame_with_events(
+            studio,
+            ctx,
+            screen_px,
+            ppp,
+            vec![
+                egui::Event::PointerMoved(pt),
+                egui::Event::PointerButton {
+                    pos: pt,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        out
+    }
+
+    fn collect_shape_texts(shapes: &[egui::epaint::ClippedShape], out: &mut Vec<String>) {
+        for clipped in shapes {
+            collect_shape_text_inner(&clipped.shape, out);
+        }
+    }
+
+    fn collect_shape_text_inner(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    collect_shape_text_inner(s, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn find_text_rect_in_shape(
+        shape: &egui::Shape,
+        needle: &str,
+        container: Option<Rect>,
+    ) -> Option<Rect> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text == needle => {
+                let r = Rect::from_min_size(t.pos, t.galley.size());
+                if container.map_or(true, |c| c.contains(r.center())) {
+                    Some(r)
+                } else {
+                    None
+                }
+            }
+            egui::Shape::Vec(v) => {
+                for s in v {
+                    if let Some(r) = find_text_rect_in_shape(s, needle, container) {
+                        return Some(r);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn find_text_rect_in_shapes(
+        shapes: &[egui::epaint::ClippedShape],
+        needle: &str,
+        container: Option<Rect>,
+    ) -> Option<Rect> {
+        for clipped in shapes {
+            if let Some(r) = find_text_rect_in_shape(&clipped.shape, needle, container) {
+                return Some(r);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn viewport_gizmo_and_toolbar_buttons_are_clickable() {
+        let root = temp_storage_dir("vp_buttons");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let settings = studio
+            .storage
+            .create_project("VpBtnTest", "empty_3d")
+            .expect("create");
+        studio.open_created_project(settings, "empty_3d");
+        let ctx = egui::Context::default();
+        let screen = [1280, 720];
+        let ppp = 1.0;
+
+        let (init, full) =
+            run_headless_frame_with_events(&mut studio, &ctx, screen, ppp, Vec::new());
+        let vp_px = init.viewport_rect_px.expect("vp rect");
+        let vp_rect = Rect::from_min_size(pos2(vp_px[0], vp_px[1]), vec2(vp_px[2], vp_px[3]));
+        let tool_rect = viewport::gizmo_toolbar_rect(vp_rect);
+        let bar_rect = viewport::view_mode_bar_rect(vp_rect);
+
+        assert_eq!(studio.gizmo_mode, GizmoMode::Select);
+        let move_btn_pt = find_text_rect_in_shapes(&full.shapes, icons::MOVE, Some(tool_rect))
+            .expect("Move gizmo icon must be rendered inside gizmo toolbar")
+            .center();
+        let move_out = click_point(&mut studio, &ctx, screen, ppp, move_btn_pt);
+        assert_eq!(studio.gizmo_mode, GizmoMode::Move);
+        assert!(
+            !move_out.actions.iter().any(|a| matches!(
+                a,
+                StudioAction::TapPick3D(_, _)
+                    | StudioAction::OrbitCamera(_, _)
+                    | StudioAction::DragGizmo3D { .. }
+            )),
+            "clicking gizmo button must not trigger viewport pick/orbit: {:?}",
+            move_out.actions
+        );
+
+        assert!(!studio.wireframe);
+        let wire_btn_pt = find_text_rect_in_shapes(&full.shapes, icons::BOX, Some(bar_rect))
+            .expect("Wireframe button must be rendered inside view mode bar")
+            .center();
+        let wire_out = click_point(&mut studio, &ctx, screen, ppp, wire_btn_pt);
+        assert!(studio.wireframe);
+        assert!(
+            !wire_out.actions.iter().any(|a| matches!(
+                a,
+                StudioAction::TapPick3D(_, _)
+                    | StudioAction::OrbitCamera(_, _)
+                    | StudioAction::DragGizmo3D { .. }
+            )),
+            "clicking view-mode bar must not trigger viewport pick/orbit: {:?}",
+            wire_out.actions
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explorer_row_is_clickable_across_full_width() {
+        let root = temp_storage_dir("explorer_row_hit");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let settings = studio
+            .storage
+            .create_project("ExplorerHit", "empty_3d")
+            .expect("create");
+        studio.open_created_project(settings, "empty_3d");
+        let sun_id = studio
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::SunLight)
+            .expect("SunLight")
+            .id;
+        assert_ne!(studio.selected_node_id, Some(sun_id));
+
+        let ctx = egui::Context::default();
+        let screen = [1280, 720];
+        let ppp = 1.0;
+
+        let (_, full) = run_headless_frame_with_events(&mut studio, &ctx, screen, ppp, Vec::new());
+        let mut sun_row_rect: Option<Rect> = None;
+        for clipped in &full.shapes {
+            if let egui::Shape::Text(t) = &clipped.shape {
+                if t.galley.job.text == "SunLight" {
+                    sun_row_rect = Some(Rect::from_min_size(t.pos, t.galley.size()));
+                    break;
+                }
+            }
+        }
+        let text_rect = sun_row_rect.expect("SunLight label must be rendered in Explorer");
+        let area = Rect::from_min_size(pos2(6.0, 40.0), vec2(1268.0, 652.0));
+        let docks = compute_dock_rects(area, &studio.panel_layout, false, false, false);
+        let right_side_pt = pos2(
+            docks.left_rect.left() + docks.left_rect.width() * 0.72,
+            text_rect.center().y,
+        );
+        assert!(right_side_pt.x > text_rect.left() + 10.0);
+
+        let _ = click_point(&mut studio, &ctx, screen, ppp, right_side_pt);
+        assert_eq!(studio.selected_node_id, Some(sun_id));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn modal_drags_only_from_titlebar_not_body() {
+        let root = temp_storage_dir("modal_drag_titlebar");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let settings = studio
+            .storage
+            .create_project("ModalDrag", "empty_3d")
+            .expect("create");
+        studio.open_created_project(settings, "empty_3d");
+        studio.settings_modal = true;
+
+        let ctx = egui::Context::default();
+        let screen = [960, 540];
+        let ppp = 1.0;
+
+        let _ = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        let initial_rect = ctx
+            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+            .expect("settings modal rect");
+
+        let body_start = pos2(initial_rect.center().x + 40.0, initial_rect.center().y + 30.0);
+        let body_end = body_start + vec2(45.0, 25.0);
+        let _ = run_headless_frame_with_events(
+            &mut studio,
+            &ctx,
+            screen,
+            ppp,
+            vec![
+                egui::Event::PointerMoved(body_start),
+                egui::Event::PointerButton {
+                    pos: body_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_headless_frame_with_events(
+            &mut studio,
+            &ctx,
+            screen,
+            ppp,
+            vec![egui::Event::PointerMoved(body_end)],
+        );
+        let _ = run_headless_frame_with_events(
+            &mut studio,
+            &ctx,
+            screen,
+            ppp,
+            vec![egui::Event::PointerButton {
+                pos: body_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let after_body_drag = ctx
+            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+            .expect("after body drag rect");
+        assert!(
+            (after_body_drag.min - initial_rect.min).length() < 0.5,
+            "dragging modal body must not move modal: before={:?}, after={:?}",
+            initial_rect.min,
+            after_body_drag.min
+        );
+
+        let title_start = pos2(initial_rect.left() + 60.0, initial_rect.top() + 14.0);
+        let title_end = title_start + vec2(48.0, 22.0);
+        let _ = run_headless_frame_with_events(
+            &mut studio,
+            &ctx,
+            screen,
+            ppp,
+            vec![egui::Event::PointerMoved(title_start)],
+        );
+        let _ = run_headless_frame_with_events(
+            &mut studio,
+            &ctx,
+            screen,
+            ppp,
+            vec![
+                egui::Event::PointerMoved(title_start),
+                egui::Event::PointerButton {
+                    pos: title_start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_headless_frame_with_events(
+            &mut studio,
+            &ctx,
+            screen,
+            ppp,
+            vec![egui::Event::PointerMoved(title_end)],
+        );
+        let _ = run_headless_frame_with_events(
+            &mut studio,
+            &ctx,
+            screen,
+            ppp,
+            vec![egui::Event::PointerButton {
+                pos: title_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let after_title_drag = ctx
+            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+            .expect("after title drag rect");
+        assert!(
+            (after_title_drag.min.x - initial_rect.min.x) > 20.0
+                && (after_title_drag.min.y - initial_rect.min.y) > 10.0,
+            "dragging titlebar must move modal: before={:?}, after={:?}",
+            initial_rect.min,
+            after_title_drag.min
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn settings_modal_fits_landscape_mobile_and_has_no_post_fx() {
+        let root = temp_storage_dir("settings_mobile");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let settings = studio
+            .storage
+            .create_project("SettingsMobile", "empty_3d")
+            .expect("create");
+        studio.open_created_project(settings, "empty_3d");
+        studio.settings_modal = true;
+
+        let ctx = egui::Context::default();
+        let screen = [800, 380];
+        let ppp = 1.0;
+        let screen_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 380.0));
+        let _ = run_headless_frame(&mut studio, &ctx, screen, ppp);
+
+        let forbidden = [
+            "Bloom",
+            "Ambient Occlusion",
+            "SSAO",
+            "Vignette",
+            "Sharpen",
+            "Color Grading",
+            "Depth of Field",
+            "Chromatic Aberration",
+            "Film Grain",
+            "Motion Blur",
+            "Tone Mapper",
+            "Reset Filament Defaults",
+            "Renderer",
+        ];
+
+        for tab in [
+            SettingsTab::General,
+            SettingsTab::Viewport,
+            SettingsTab::Project,
+            SettingsTab::Export,
+        ] {
+            studio.settings_tab = tab;
+            let (_, full) =
+                run_headless_frame_with_events(&mut studio, &ctx, screen, ppp, Vec::new());
+            let modal_rect = ctx
+                .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+                .expect("settings modal rect");
+            assert!(
+                screen_rect.contains_rect(modal_rect),
+                "settings modal must fit inside 800x380 screen: {:?}",
+                modal_rect
+            );
+
+            let mut texts = Vec::new();
+            collect_shape_texts(&full.shapes, &mut texts);
+            let any_close = find_text_rect_in_shapes(&full.shapes, "Close", None);
+            let cr = find_text_rect_in_shapes(&full.shapes, "Close", Some(modal_rect))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "Close button must be visible inside settings footer; modal_rect={:?}, any_close={:?}, texts={:?}",
+                        modal_rect, any_close, texts
+                    )
+                });
+            assert!(screen_rect.contains_rect(cr));
+
+            for bad in forbidden {
+                assert!(
+                    !texts.iter().any(|t| t.contains(bad)),
+                    "Settings tab {:?} must not contain '{}', got {:?}",
+                    tab,
+                    bad,
+                    texts
+                );
+            }
+        }
+
+        let (_, full) = run_headless_frame_with_events(&mut studio, &ctx, screen, ppp, Vec::new());
+        let modal_rect = ctx
+            .data(|d| d.get_temp::<Rect>(modal_rect_id("bbe_settings_modal")))
+            .expect("settings modal rect");
+        let close_pt = find_text_rect_in_shapes(&full.shapes, "Close", Some(modal_rect))
+            .expect("close button center")
+            .center();
+        let _ = click_point(&mut studio, &ctx, screen, ppp, close_pt);
+        assert!(!studio.settings_modal);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn new_empty_3d_project_contains_floor_plane() {
+        let root = temp_storage_dir("empty_3d_floor");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let settings = studio
+            .storage
+            .create_project("FloorCheck", "empty_3d")
+            .expect("create");
+        studio.open_created_project(settings, "empty_3d");
+
+        let floor = studio
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.name == "Floor" && n.kind == NodeKind::Plane)
+            .expect("new empty_3d project must contain Floor Plane");
+        assert_eq!(floor.transform.scale, [10.0, 1.0, 10.0]);
+        assert!(floor.physics.is_static);
+
+        let reloaded = studio
+            .storage
+            .load_scene("FloorCheck", "Main")
+            .expect("reload scene");
+        assert!(
+            reloaded
+                .nodes
+                .iter()
+                .any(|n| n.name == "Floor" && n.kind == NodeKind::Plane)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

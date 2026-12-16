@@ -22,6 +22,32 @@ pub fn ui_control_rect(viewport: Rect, props: &UiControlProps) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(w, h))
 }
 
+pub fn gizmo_toolbar_rect(vp_rect: Rect) -> Rect {
+    if vp_rect.height() < 200.0 {
+        Rect::from_min_size(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0), vec2(178.0, 32.0))
+    } else {
+        Rect::from_min_size(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0), vec2(32.0, 178.0))
+    }
+}
+
+pub fn view_mode_bar_rect(vp_rect: Rect) -> Rect {
+    let bar_w = 178.0_f32.min((vp_rect.width() - 118.0).max(110.0));
+    let bar_h = 26.0;
+    let bar_x = (vp_rect.right() - 74.0 - bar_w).max(vp_rect.left() + 46.0);
+    Rect::from_min_size(pos2(bar_x, vp_rect.top() + 8.0), vec2(bar_w, bar_h))
+}
+
+pub fn orientation_cube_rect(vp_rect: Rect) -> Rect {
+    let cube_size = 60.0;
+    Rect::from_min_size(
+        pos2(
+            (vp_rect.right() - cube_size - 8.0).max(vp_rect.left() + 4.0),
+            (vp_rect.top() + 8.0).min((vp_rect.bottom() - cube_size - 4.0).max(vp_rect.top())),
+        ),
+        vec2(cube_size, cube_size),
+    )
+}
+
 pub fn render_3d_viewport_overlay(
     studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
@@ -32,6 +58,7 @@ pub fn render_3d_viewport_overlay(
     camera_pitch: f32,
     actions: &mut Vec<StudioAction>,
 ) {
+    let bg_resp = ui.interact(vp_rect, Id::new("bbe_3d_vp_interact"), Sense::click_and_drag());
     let mut overlay_consumed = false;
 
     if studio.ui_overlay_enabled {
@@ -47,11 +74,7 @@ pub fn render_3d_viewport_overlay(
     );
 
     let short_vp = vp_rect.height() < 200.0;
-    let tool_rect = if short_vp {
-        Rect::from_min_size(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0), vec2(178.0, 32.0))
-    } else {
-        Rect::from_min_size(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0), vec2(32.0, 178.0))
-    };
+    let tool_rect = gizmo_toolbar_rect(vp_rect);
     let tool_block = ui.interact(
         tool_rect.intersect(vp_rect),
         Id::new("bbe_gizmo_strip_block"),
@@ -106,6 +129,7 @@ pub fn render_3d_viewport_overlay(
                         );
                         if resp.on_hover_text(tip).clicked() {
                             studio.gizmo_mode = mode;
+                            studio.bump_scene_revision();
                             overlay_consumed = true;
                         }
                     }
@@ -169,6 +193,7 @@ pub fn render_3d_viewport_overlay(
                     );
                     if sresp.on_hover_text("Toggle Grid Snap").clicked() {
                         studio.snap_enabled = !studio.snap_enabled;
+                        studio.bump_scene_revision();
                         overlay_consumed = true;
                     }
                 };
@@ -180,20 +205,39 @@ pub fn render_3d_viewport_overlay(
             });
     });
 
-    if vp_rect.width() >= 220.0 && vp_rect.height() >= 52.0 {
-        if render_view_mode_bar(studio, ui, vp_rect, actions) {
+    let show_bar = vp_rect.width() >= 220.0 && vp_rect.height() >= 52.0;
+    let bar_rect = if show_bar {
+        let r = view_mode_bar_rect(vp_rect);
+        if render_view_mode_bar(studio, ui, vp_rect, r, actions) {
             overlay_consumed = true;
         }
-    }
+        Some(r)
+    } else {
+        None
+    };
 
-    if vp_rect.height() >= 76.0 && vp_rect.width() >= 76.0 {
-        if render_orientation_cube(ui, vp_rect, camera_yaw, camera_pitch, actions) {
+    let show_cube = vp_rect.height() >= 76.0 && vp_rect.width() >= 76.0;
+    let cube_rect = if show_cube {
+        let r = orientation_cube_rect(vp_rect);
+        if render_orientation_cube(ui, vp_rect, r, camera_yaw, camera_pitch, actions) {
             overlay_consumed = true;
         }
-    }
+        Some(r)
+    } else {
+        None
+    };
 
-    let bg_resp = ui.interact(vp_rect, Id::new("bbe_3d_vp_interact"), Sense::click_and_drag());
+    let pointer_on_overlay = ui.rect_contains_pointer(tool_rect)
+        || bar_rect.is_some_and(|r| ui.rect_contains_pointer(r))
+        || cube_rect.is_some_and(|r| ui.rect_contains_pointer(r))
+        || bg_resp.interact_pointer_pos().is_some_and(|p| {
+            tool_rect.contains(p)
+                || bar_rect.is_some_and(|r| r.contains(p))
+                || cube_rect.is_some_and(|r| r.contains(p))
+        });
+
     let allow_vp_input = !overlay_consumed
+        && !pointer_on_overlay
         && !studio.any_modal_open()
         && studio.panel_layout.active_splitter.is_none()
         && studio.ui_drag_state.is_none();
@@ -265,13 +309,10 @@ fn render_view_mode_bar(
     studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
     vp_rect: Rect,
+    bar_rect: Rect,
     actions: &mut Vec<StudioAction>,
 ) -> bool {
     let mut consumed = false;
-    let bar_w = 178.0_f32.min((vp_rect.width() - 118.0).max(110.0));
-    let bar_h = 26.0;
-    let bar_x = (vp_rect.right() - 74.0 - bar_w).max(vp_rect.left() + 46.0);
-    let bar_rect = Rect::from_min_size(pos2(bar_x, vp_rect.top() + 8.0), vec2(bar_w, bar_h));
 
     let block = ui.interact(
         bar_rect.intersect(vp_rect),
@@ -300,14 +341,17 @@ fn render_view_mode_bar(
                         "Toggle Orthographic / Perspective",
                     ) {
                         studio.is_ortho = !studio.is_ortho;
+                        studio.bump_scene_revision();
                         consumed = true;
                     }
                     if view_mode_chip(ui, icons::BOX, studio.wireframe, "Toggle Wireframe") {
                         studio.wireframe = !studio.wireframe;
+                        studio.bump_scene_revision();
                         consumed = true;
                     }
                     if view_mode_chip(ui, icons::GRID_3X3, studio.show_grid, "Toggle Grid") {
                         studio.show_grid = !studio.show_grid;
+                        studio.bump_scene_revision();
                         consumed = true;
                     }
                     if view_mode_chip(ui, icons::ACTIVITY, studio.show_stats, "Toggle Stats") {
@@ -377,18 +421,11 @@ fn point_in_convex_quad(p: Pos2, quad: &[Pos2; 4]) -> bool {
 fn render_orientation_cube(
     ui: &mut egui::Ui,
     vp_rect: Rect,
+    cube_rect: Rect,
     camera_yaw: f32,
     camera_pitch: f32,
     actions: &mut Vec<StudioAction>,
 ) -> bool {
-    let cube_size = 60.0;
-    let cube_rect = Rect::from_min_size(
-        pos2(
-            (vp_rect.right() - cube_size - 8.0).max(vp_rect.left() + 4.0),
-            (vp_rect.top() + 8.0).min((vp_rect.bottom() - cube_size - 4.0).max(vp_rect.top())),
-        ),
-        vec2(cube_size, cube_size),
-    );
     let resp = ui.interact(
         cube_rect,
         Id::new("bbe_orientation_cube_hit"),
@@ -560,15 +597,24 @@ fn render_orientation_cube(
             },
         );
         painter.add(egui::Shape::convex_polygon(vf.quad.to_vec(), fill, stroke));
-        if vf.facing > 0.25 {
-            let alpha = (((vf.facing - 0.25) / 0.55).clamp(0.0, 1.0) * 245.0) as u8;
-            painter.text(
-                vf.center,
-                Align2::CENTER_CENTER,
-                vf.label,
+        if vf.facing > 0.42 {
+            let alpha = (((vf.facing - 0.42) / 0.45).clamp(0.0, 1.0) * 245.0) as u8;
+            let text_col = Color32::from_rgba_unmultiplied(0xEC, 0xEE, 0xF2, alpha);
+            let galley = painter.layout_no_wrap(
+                vf.label.to_owned(),
                 FontId::proportional(7.5),
-                Color32::from_rgba_unmultiplied(0xEC, 0xEE, 0xF2, alpha),
+                text_col,
             );
+            let half = galley.size() * 0.5;
+            let corners = [
+                pos2(vf.center.x - half.x, vf.center.y - half.y),
+                pos2(vf.center.x + half.x, vf.center.y - half.y),
+                pos2(vf.center.x + half.x, vf.center.y + half.y),
+                pos2(vf.center.x - half.x, vf.center.y + half.y),
+            ];
+            if corners.iter().all(|&c| point_in_convex_quad(c, &vf.quad)) {
+                painter.galley(pos2(vf.center.x - half.x, vf.center.y - half.y), galley, text_col);
+            }
         }
     }
 

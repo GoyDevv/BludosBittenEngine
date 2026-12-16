@@ -350,7 +350,7 @@ var<uniform> atmo: AtmosphereUniform;
 
 struct SkyboxOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) ndc: vec2<f32>,
+    @location(0) ray_dir: vec3<f32>,
 };
 
 @vertex
@@ -363,7 +363,9 @@ fn vs_skybox(@builtin(vertex_index) vid: u32) -> SkyboxOut {
     var out: SkyboxOut;
     let p = verts[vid];
     out.pos = vec4<f32>(p, 0.9999, 1.0);
-    out.ndc = p;
+    let near_w = atmo.inv_view_proj * vec4<f32>(p, 0.0, 1.0);
+    let far_w = atmo.inv_view_proj * vec4<f32>(p, 1.0, 1.0);
+    out.ray_dir = (far_w.xyz / far_w.w) - (near_w.xyz / near_w.w);
     return out;
 }
 
@@ -419,16 +421,6 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
     return max(radiance, vec3<f32>(0.0));
 }
 
-fn dir_from_ndc(ndc: vec2<f32>) -> vec3<f32> {
-    let near_clip = vec4<f32>(ndc, 0.0, 1.0);
-    let far_clip = vec4<f32>(ndc, 1.0, 1.0);
-    let near_w = atmo.inv_view_proj * near_clip;
-    let far_w = atmo.inv_view_proj * far_clip;
-    let near_p = near_w.xyz / near_w.w;
-    let far_p = far_w.xyz / far_w.w;
-    return normalize(far_p - near_p);
-}
-
 @fragment
 fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
     let sun_dir = normalize(atmo.sun_dir_intensity.xyz);
@@ -437,7 +429,7 @@ fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
     let mie_g = clamp(atmo.atmosphere_params.y, 0.0, 0.92);
     let exposure = max(atmo.atmosphere_params.z, 0.01);
 
-    let dir = dir_from_ndc(in.ndc);
+    let dir = normalize(in.ray_dir);
     let radiance = eval_procedural_sky(dir, sun_dir, sun_intensity, turbidity, mie_g);
     let hdr = max(radiance * exposure, vec3<f32>(0.0));
     return vec4<f32>(hdr, 1.0);
@@ -465,7 +457,7 @@ var<uniform> atmo: AtmosphereUniform;
 
 struct SkyboxOut {
     @builtin(position) pos: vec4<f32>,
-    @location(0) ndc: vec2<f32>,
+    @location(0) ray_dir: vec3<f32>,
 };
 
 @vertex
@@ -478,7 +470,9 @@ fn vs_skybox(@builtin(vertex_index) vid: u32) -> SkyboxOut {
     var out: SkyboxOut;
     let p = verts[vid];
     out.pos = vec4<f32>(p, 0.9999, 1.0);
-    out.ndc = p;
+    let near_w = atmo.inv_view_proj * vec4<f32>(p, 0.0, 1.0);
+    let far_w = atmo.inv_view_proj * vec4<f32>(p, 1.0, 1.0);
+    out.ray_dir = (far_w.xyz / far_w.w) - (near_w.xyz / near_w.w);
     return out;
 }
 
@@ -607,13 +601,7 @@ fn integrate_atmosphere(view_dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: 
 
 @fragment
 fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
-    let near_clip = vec4<f32>(in.ndc, 0.0, 1.0);
-    let far_clip = vec4<f32>(in.ndc, 1.0, 1.0);
-    let near_w = atmo.inv_view_proj * near_clip;
-    let far_w = atmo.inv_view_proj * far_clip;
-    let near_p = near_w.xyz / near_w.w;
-    let far_p = far_w.xyz / far_w.w;
-    let dir = normalize(far_p - near_p);
+    let dir = normalize(in.ray_dir);
     let sun_dir = normalize(atmo.sun_dir_intensity.xyz);
     let sun_intensity = atmo.sun_dir_intensity.w;
     let turbidity = clamp(atmo.atmosphere_params.x, 1.0, 10.0);

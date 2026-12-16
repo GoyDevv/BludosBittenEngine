@@ -6,7 +6,7 @@ use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams};
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -77,6 +77,8 @@ struct StudioHost {
     stop_audio_requested: bool,
     playtest_pointers: HashMap<i32, (f32, f32)>,
     last_viewport_rect_logical: [f32; 4],
+    last_synced_revision: u64,
+    last_synced_playtest: bool,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -104,6 +106,8 @@ impl StudioHost {
             stop_audio_requested: false,
             playtest_pointers: HashMap::new(),
             last_viewport_rect_logical: [0.0, 0.0, 640.0, 360.0],
+            last_synced_revision: 0,
+            last_synced_playtest: false,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -186,7 +190,7 @@ impl StudioHost {
             0.0
         };
         params.vignette_smoothness = pp.vignette_smoothness;
-        params.ao_intensity = if pp.ao_enabled { pp.ao_intensity } else { 1.0 };
+        params.ao_intensity = if pp.ao_enabled { pp.ao_intensity } else { 0.0 };
         params.chromatic_intensity = if pp.chroma_enabled {
             pp.chroma_intensity
         } else {
@@ -460,7 +464,11 @@ impl StudioHost {
                 }
                 StudioAction::TapPick3D(nx, ny) => {
                     let hit = scene.pick_node(nx, ny);
-                    self.ui.selected_node_id = hit.map(|id| id as u32);
+                    let new_sel = hit.map(|id| id as u32);
+                    if self.ui.selected_node_id != new_sel {
+                        self.ui.selected_node_id = new_sel;
+                        self.ui.bump_scene_revision();
+                    }
                     scene.params.selected_node_id = hit;
                 }
                 StudioAction::DragGizmo3D {
@@ -491,6 +499,7 @@ impl StudioHost {
                                 node.transform.rotation_deg = [trs[3], trs[4], trs[5]];
                                 node.transform.scale = [trs[6], trs[7], trs[8]];
                                 self.ui.dirty = true;
+                                self.ui.bump_scene_revision();
                             }
                         }
                     } else {
@@ -711,7 +720,7 @@ impl StudioHost {
         let mut joy_axis = [0.0_f32, 0.0_f32];
         let mut joy_active = false;
         let mut new_pressed_mask = 0u64;
-        let mut new_pressed_buttons = HashSet::new();
+        self.ui.pressed_ui_buttons.clear();
 
         for node in &self.ui.scene.nodes {
             if !self.ui.scene.is_effectively_visible(node.id) {
@@ -761,7 +770,7 @@ impl StudioHost {
                     if hit {
                         let bit = 1u64 << node.id.min(63);
                         new_pressed_mask |= bit;
-                        new_pressed_buttons.insert(node.id);
+                        self.ui.pressed_ui_buttons.insert(node.id);
                     }
                 }
                 _ => {}
@@ -772,7 +781,6 @@ impl StudioHost {
         scene.input_y = if joy_active { joy_axis[1] } else { 0.0 };
         self.ui.joystick_axis = [scene.input_x, scene.input_y];
         scene.input_pressed_mask = new_pressed_mask;
-        self.ui.pressed_ui_buttons = new_pressed_buttons;
     }
 
     fn handle_multi_touch(
@@ -895,6 +903,7 @@ impl StudioHost {
             self.apply_pending_storage_root_if_idle();
 
             if self.ui.playtest_running {
+                self.last_synced_playtest = true;
                 if !self.ui.playtest_paused && !self.playtest_pointers.is_empty() {
                     self.evaluate_playtest_pointers(&mut scene);
                 }
@@ -919,19 +928,26 @@ impl StudioHost {
                     self.ui.dirty = self.saved_playtest_dirty;
                     self.saved_playtest_dirty = false;
                     self.revalidate_selected_node();
+                    self.ui.bump_scene_revision();
                     self.ui.sync_to_live_params(&mut scene.params);
+                    self.last_synced_revision = self.ui.scene_revision;
+                    self.last_synced_playtest = false;
                 }
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                 let mut rp = scene.render_params();
                 rp.viewport_rect_px = frame_out.viewport_rect_px;
                 rp
             } else {
-                self.ui.sync_to_live_params(&mut scene.params);
-                scene.parent_map.clear();
-                for node in &self.ui.scene.nodes {
-                    if let Some(pid) = node.parent_id {
-                        scene.set_node_parent(node.id as u64, Some(pid as u64));
+                if self.last_synced_revision != self.ui.scene_revision || self.last_synced_playtest {
+                    self.ui.sync_to_live_params(&mut scene.params);
+                    scene.parent_map.clear();
+                    for node in &self.ui.scene.nodes {
+                        if let Some(pid) = node.parent_id {
+                            scene.set_node_parent(node.id as u64, Some(pid as u64));
+                        }
                     }
+                    self.last_synced_revision = self.ui.scene_revision;
+                    self.last_synced_playtest = false;
                 }
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                 let mut rp = scene.render_params();

@@ -985,6 +985,16 @@ impl SceneDocument {
                 if let Some(n) = doc.node_by_id_mut(sun) {
                     n.name = "SunLight".to_string();
                 }
+                let floor = doc.add_node(NodeKind::Plane, Some(1));
+                if let Some(n) = doc.node_by_id_mut(floor) {
+                    n.name = "Floor".to_string();
+                    n.transform.position = [0.0, 0.0, 0.0];
+                    n.transform.scale = [10.0, 1.0, 10.0];
+                    n.material.base_color = [0.32, 0.34, 0.38];
+                    n.material.metallic = 0.05;
+                    n.material.roughness = 0.78;
+                    n.physics.is_static = true;
+                }
                 let cube = doc.add_node(NodeKind::Cube, Some(1));
                 if let Some(n) = doc.node_by_id_mut(cube) {
                     n.name = "HeroCube".to_string();

@@ -1,10 +1,11 @@
 use crate::icons;
+use crate::modal::show_draggable_modal;
 use crate::model::NodeKind;
 use crate::studio::{BbeStudioUi, BottomTab, ScriptTab};
 use crate::theme::Palette;
 use egui::{
-    Align, Align2, Area, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Label, Layout,
-    Margin, Order, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, UiBuilder, Window, vec2,
+    Align, Button, Color32, CornerRadius, FontId, Frame, Id, Key, Label, Layout, Margin, Rect,
+    RichText, ScrollArea, Sense, Stroke, TextEdit, UiBuilder, vec2,
 };
 
 pub const CREATE_NODE_CATEGORIES: &[(&str, &[NodeKind])] = &[
@@ -109,62 +110,26 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
         return;
     }
 
-    if ctx.input(|i| i.key_pressed(Key::Escape)) {
-        studio.add_node_popup_open = false;
-        return;
-    }
-
-    let screen = ctx.screen_rect();
-    Area::new(Id::new("bbe_create_node_scrim"))
-        .order(Order::Middle)
-        .fixed_pos(screen.min)
-        .show(ctx, |ui| {
-            let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
-            ui.painter()
-                .rect_filled(r, CornerRadius::ZERO, Color32::from_black_alpha(135));
-            if resp.clicked() {
-                studio.add_node_popup_open = false;
-            }
-        });
-
     let parent_banner = studio
         .selected_node_id
         .and_then(|id| studio.scene.node_by_id(id))
         .map(|n| format!("Parent: {} ({})", n.name, n.kind.display_name()))
         .unwrap_or_else(|| "Parent: Environment".to_string());
 
-    let modal_w = 340.0_f32.min((screen.width() - 28.0).max(220.0));
-    let list_max_h = (screen.height() - 210.0).clamp(110.0, 320.0);
-    let mut open = true;
     let mut create_kind: Option<NodeKind> = None;
+    let mut footer_create = false;
     let mut close_now = false;
+    let selected_label = studio.create_node_selected.display_name();
+    let title = format!("{}  Create New Node", icons::PLUS);
 
-    Window::new(format!("{}  Create New Node", icons::PLUS))
-        .id(Id::new("bbe_create_node_modal"))
-        .order(Order::Foreground)
-        .open(&mut open)
-        .pivot(Align2::CENTER_CENTER)
-        .default_pos(screen.center())
-        .movable(true)
-        .collapsible(false)
-        .resizable(false)
-        .constrain(true)
-        .frame(
-            Frame::new()
-                .fill(Palette::BG_PANEL)
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
-                .corner_radius(CornerRadius::same(10))
-                .shadow(egui::Shadow {
-                    offset: [0, 12],
-                    blur: 28,
-                    spread: 0,
-                    color: Color32::from_black_alpha(195),
-                })
-                .inner_margin(Margin::same(12)),
-        )
-        .show(ctx, |ui| {
-            ui.set_width(modal_w);
-
+    let modal = show_draggable_modal(
+        ctx,
+        "bbe_create_node_modal",
+        &title,
+        vec2(356.0, 420.0),
+        false,
+        |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
             Frame::new()
                 .fill(Palette::BG_SURFACE)
                 .stroke(Stroke::new(1.0_f32, Palette::BORDER))
@@ -178,7 +143,8 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
                                 .size(10.0)
                                 .color(Palette::TEXT_SECONDARY),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
 
@@ -233,11 +199,12 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
             let query = studio.create_node_search.trim().to_ascii_lowercase();
             let mut first_match: Option<NodeKind> = None;
             let mut selected_visible = false;
+            let list_h = (ui.available_height() - 34.0).max(64.0);
 
             ScrollArea::vertical()
                 .id_salt("bbe_create_node_list_scroll")
                 .auto_shrink([false, false])
-                .max_height(list_max_h)
+                .max_height(list_h)
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 2.0;
@@ -282,17 +249,23 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("{arrow}  {category}"))
-                                            .size(10.0)
-                                            .strong()
-                                            .color(Palette::TEXT_SECONDARY),
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(format!("{arrow}  {category}"))
+                                                .size(10.0)
+                                                .strong()
+                                                .color(Palette::TEXT_SECONDARY),
+                                        )
+                                        .selectable(false),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{}", matching.len()))
-                                                .size(9.5)
-                                                .color(Palette::TEXT_MUTED),
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(format!("{}", matching.len()))
+                                                    .size(9.5)
+                                                    .color(Palette::TEXT_MUTED),
+                                            )
+                                            .selectable(false),
                                         );
                                     });
                                 });
@@ -332,23 +305,32 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
-                                            ui.label(RichText::new(ic).size(12.0).color(ic_col));
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(ic).size(12.0).color(ic_col),
+                                                )
+                                                .selectable(false),
+                                            );
                                             ui.add(
                                                 Label::new(
                                                     RichText::new(kind.display_name())
                                                         .size(10.5)
                                                         .color(Palette::TEXT_PRIMARY),
                                                 )
-                                                .truncate(),
+                                                .truncate()
+                                                .selectable(false),
                                             );
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
-                                                    ui.label(
-                                                        RichText::new(kind.badge())
-                                                            .monospace()
-                                                            .size(9.0)
-                                                            .color(Palette::TEXT_MUTED),
+                                                    ui.add(
+                                                        Label::new(
+                                                            RichText::new(kind.badge())
+                                                                .monospace()
+                                                                .size(9.0)
+                                                                .color(Palette::TEXT_MUTED),
+                                                        )
+                                                        .selectable(false),
                                                     );
                                                 },
                                             );
@@ -382,12 +364,12 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
                 create_kind = Some(studio.create_node_selected);
             }
 
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             Frame::new()
                 .fill(Palette::BG_INPUT)
                 .stroke(Stroke::new(1.0_f32, Palette::BORDER))
                 .corner_radius(CornerRadius::same(5))
-                .inner_margin(Margin::symmetric(8, 5))
+                .inner_margin(Margin::symmetric(8, 4))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.add(
@@ -396,57 +378,55 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
                                 .size(9.5)
                                 .color(Palette::TEXT_MUTED),
                         )
-                        .truncate(),
+                        .truncate()
+                        .selectable(false),
                     );
                 });
+        },
+        |ui| {
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(format!("Create {selected_label}"))
+                            .size(10.5)
+                            .strong()
+                            .color(Palette::BG_DEEP),
+                    )
+                    .fill(Palette::ACCENT)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(92.0, 26.0)),
+                )
+                .clicked()
+            {
+                footer_create = true;
+            }
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new("Cancel")
+                            .size(10.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(vec2(64.0, 26.0)),
+                )
+                .clicked()
+            {
+                close_now = true;
+            }
+        },
+    );
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new(format!(
-                                    "Create {}",
-                                    studio.create_node_selected.display_name()
-                                ))
-                                .size(10.5)
-                                .strong()
-                                .color(Palette::BG_DEEP),
-                            )
-                            .fill(Palette::ACCENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(92.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        create_kind = Some(studio.create_node_selected);
-                    }
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Cancel")
-                                    .size(10.5)
-                                    .color(Palette::TEXT_SECONDARY),
-                            )
-                            .fill(Palette::BG_SURFACE)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(vec2(64.0, 26.0)),
-                        )
-                        .clicked()
-                    {
-                        close_now = true;
-                    }
-                });
-            });
-        });
-
+    if footer_create && create_kind.is_none() {
+        create_kind = Some(studio.create_node_selected);
+    }
     if let Some(kind) = create_kind {
         studio.add_node_and_select(kind);
         studio.add_node_popup_open = false;
-    } else if close_now || !open {
+    } else if close_now || modal.closed {
         studio.add_node_popup_open = false;
     }
 }
@@ -454,6 +434,7 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
 pub fn render_explorer_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
         ui.set_clip_rect(rect);
+        ui.style_mut().interaction.selectable_labels = false;
         if studio.explorer_minimized {
             Frame::new()
                 .fill(Palette::BG_PANEL)
@@ -667,6 +648,7 @@ pub fn render_explorer_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: R
                     if studio.scene.reparent_node(child_id, new_parent_id) {
                         studio.expand_ancestors(child_id);
                         studio.dirty = true;
+                        studio.bump_scene_revision();
                         studio.log_info(format!("Reparented node #{child_id}"));
                     }
                     studio.explorer_drag_node_id = None;
@@ -681,7 +663,10 @@ pub fn render_explorer_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: R
                     }
                 }
                 if let Some(id) = actions.select {
-                    studio.selected_node_id = Some(id);
+                    if studio.selected_node_id != Some(id) {
+                        studio.selected_node_id = Some(id);
+                        studio.bump_scene_revision();
+                    }
                 }
                 if let Some(id) = actions.open_script {
                     studio.selected_node_id = Some(id);
@@ -710,6 +695,7 @@ pub fn render_explorer_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: R
                             if let Some(node) = studio.scene.node_by_id_mut(id) {
                                 node.name = trimmed;
                                 studio.dirty = true;
+                                studio.bump_scene_revision();
                             }
                         }
                     }
@@ -723,6 +709,7 @@ pub fn render_explorer_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: R
                     if let Some(node) = studio.scene.node_by_id_mut(id) {
                         node.visible = !node.visible;
                         studio.dirty = true;
+                        studio.bump_scene_revision();
                     }
                 }
                 if let Some(id) = actions.dup {
@@ -868,7 +855,7 @@ fn render_tree_node(
             } else {
                 base_icon_col
             };
-            ui.label(RichText::new(icon_glyph).size(11.5).color(icon_col));
+            ui.add(Label::new(RichText::new(icon_glyph).size(11.5).color(icon_col)).selectable(false));
 
             let trailing_w = if is_selected {
                 let mut w = 20.0;
@@ -917,9 +904,16 @@ fn render_tree_node(
                 } else {
                     Color32::from_rgb(0xD4, 0xD7, 0xDF)
                 };
-                ui.add_sized(
+                ui.allocate_ui_with_layout(
                     vec2(name_w, 18.0),
-                    Label::new(RichText::new(&node.name).size(10.5).color(name_col)).truncate(),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            Label::new(RichText::new(&node.name).size(10.5).color(name_col))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    },
                 );
             }
 

@@ -155,3 +155,23 @@ pub fn apply_studio_theme(ctx: &egui::Context) {
 
     ctx.set_style(style);
 }
+
+pub fn apply_input_visuals(ui: &mut egui::Ui) {
+    let w = &mut ui.style_mut().visuals.widgets;
+    w.inactive.bg_fill = Palette::BG_INPUT;
+    w.inactive.weak_bg_fill = Palette::BG_INPUT;
+    w.inactive.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER);
+    w.inactive.corner_radius = CornerRadius::same(4);
+    w.hovered.bg_fill = Palette::BG_SURFACE;
+    w.hovered.weak_bg_fill = Palette::BG_SURFACE;
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER_BRIGHT);
+    w.hovered.corner_radius = CornerRadius::same(4);
+    w.active.bg_fill = Palette::BG_SURFACE;
+    w.active.weak_bg_fill = Palette::BG_SURFACE;
+    w.active.bg_stroke = Stroke::new(1.0_f32, Palette::ACCENT);
+    w.active.corner_radius = CornerRadius::same(4);
+    w.open.bg_fill = Palette::BG_SURFACE;
+    w.open.weak_bg_fill = Palette::BG_SURFACE;
+    w.open.bg_stroke = Stroke::new(1.0_f32, Palette::BORDER_BRIGHT);
+    w.open.corner_radius = CornerRadius::same(4);
+}

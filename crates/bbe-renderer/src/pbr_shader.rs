@@ -208,6 +208,7 @@ struct VsOut {
     @location(3) metallic: f32,
     @location(4) roughness: f32,
     @location(5) emissive: vec3<f32>,
+    @location(6) light_clip: vec4<f32>,
 };
 
 @vertex
@@ -220,13 +221,18 @@ fn vs_pbr(
     @location(5) emissive: vec3<f32>,
 ) -> VsOut {
     var out: VsOut;
+    let n_vs = normalize(normal);
+    let l_vs = normalize(scene.sun_dir.xyz);
+    let ndl_vs = max(dot(n_vs, l_vs), 0.0);
+    let normal_bias = 0.012 * (1.0 - ndl_vs) + 0.004;
     out.clip_pos = scene.view_proj * vec4<f32>(pos, 1.0);
     out.world_pos = pos;
-    out.normal = normalize(normal);
+    out.normal = n_vs;
     out.base_color = base_color;
     out.metallic = metallic;
     out.roughness = roughness;
     out.emissive = emissive;
+    out.light_clip = scene.light_view_proj * vec4<f32>(pos + n_vs * normal_bias, 1.0);
     return out;
 }
 
@@ -237,14 +243,15 @@ fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
 }
 
 fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, a: f32) -> f32 {
-    let a2 = a * a;
-    let ggx_v = n_dot_l * sqrt(n_dot_v * n_dot_v * (1.0 - a2) + a2);
-    let ggx_l = n_dot_v * sqrt(n_dot_l * n_dot_l * (1.0 - a2) + a2);
-    return 0.5 / (ggx_v + ggx_l + 1e-6);
+    let ggx_v = n_dot_l * (n_dot_v * (1.0 - a) + a);
+    let ggx_l = n_dot_v * (n_dot_l * (1.0 - a) + a);
+    return 0.5 / (ggx_v + ggx_l + 1e-5);
 }
 
 fn f_schlick(v_dot_h: f32, f0: vec3<f32>) -> vec3<f32> {
-    let f = pow(1.0 - v_dot_h, 5.0);
+    let x = clamp(1.0 - v_dot_h, 0.0, 1.0);
+    let x2 = x * x;
+    let f = x2 * x2 * x;
     return f0 + (vec3<f32>(1.0) - f0) * f;
 }
 
@@ -284,15 +291,12 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     return env;
 }
 
-fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
         return 1.0;
     }
     let ndl = max(dot(n, l), 0.0);
-    let normal_bias = 0.012 * (1.0 - ndl) + 0.004;
-    let biased = world_pos + n * normal_bias;
-    let light_clip = scene.light_view_proj * vec4<f32>(biased, 1.0);
     let ndc = light_clip.xyz / light_clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z;
@@ -354,7 +358,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metal);
     let diff_direct = kd * albedo / 3.14159265;
 
-    let shadow = sample_shadow(in.world_pos, n, l);
+    let shadow = sample_shadow(in.light_clip, n, l);
     let sun_radiance = scene.sun_color.xyz * 4.2;
     var direct = (diff_direct + spec_direct) * sun_radiance * n_dot_l * shadow;
 
