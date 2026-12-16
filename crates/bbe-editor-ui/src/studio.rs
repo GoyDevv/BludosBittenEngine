@@ -62,7 +62,6 @@ pub enum BottomTab {
     Output,
     Assets,
     Script,
-    Icons,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -133,7 +132,6 @@ pub struct BbeStudioUi {
     pub explorer_search: String,
     pub explorer_search_visible: bool,
     pub properties_filter: String,
-    pub icon_search: String,
     pub project_search: String,
     pub project_menu_open: Option<String>,
     pub create_project_modal: bool,
@@ -200,7 +198,6 @@ impl BbeStudioUi {
             explorer_search: String::new(),
             explorer_search_visible: true,
             properties_filter: String::new(),
-            icon_search: String::new(),
             project_search: String::new(),
             project_menu_open: None,
             create_project_modal: false,
@@ -276,13 +273,21 @@ impl BbeStudioUi {
             .first()
             .cloned()
             .unwrap_or_else(|| "Main".to_string());
+        let scene_path = self.storage.scene_path(project, &first_scene);
         match self.storage.load_scene(project, &first_scene) {
             Ok(doc) => {
                 self.scene = doc;
             }
-            Err(_) => {
-                self.scene = SceneDocument::from_template(&first_scene, "empty_3d");
-                let _ = self.storage.save_scene(project, &first_scene, &self.scene);
+            Err(err) => {
+                if !scene_path.exists() {
+                    self.scene = SceneDocument::from_template(&first_scene, "empty_3d");
+                    let _ = self.storage.save_scene(project, &first_scene, &self.scene);
+                } else {
+                    self.scene = SceneDocument::from_template(&first_scene, "empty_3d");
+                    self.log_error(format!(
+                        "Could not load '{first_scene}.json': {err} (original file kept untouched)"
+                    ));
+                }
             }
         }
         self.active_project = Some(project.to_string());
@@ -465,10 +470,19 @@ impl BbeStudioUi {
         }
         if let Err(diags) = compile_source(&src) {
             let lines = LineIndex::new(&src);
+            let script_name = match self.active_script_tab {
+                ScriptTab::Main => "main.bb".to_string(),
+                ScriptTab::Node(id) => self
+                    .scene
+                    .node_by_id(id)
+                    .map(|n| format!("{}.bb", n.name))
+                    .unwrap_or_else(|| "script.bb".to_string()),
+            };
             for d in diags {
                 let (line, col) = lines.line_col(d.span.start);
-                self.syntax_diagnostics
-                    .push(format!("L{line}:{col} {}", d.message));
+                let msg = format!("L{line}:{col} {}", d.message);
+                self.syntax_diagnostics.push(msg.clone());
+                self.log_error(format!("[{script_name}] {msg}"));
             }
         }
     }
@@ -1272,6 +1286,9 @@ impl BbeStudioUi {
                         if self.playtest_running {
                             self.stop_playtest(actions);
                         }
+                        if self.dirty {
+                            self.save_active_scene();
+                        }
                         self.active_project = None;
                         return;
                     }
@@ -1566,30 +1583,6 @@ impl BbeStudioUi {
                         } else {
                             self.bottom_expanded = true;
                             self.bottom_tab = BottomTab::Output;
-                        }
-                    }
-
-                    ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
-                    if ui
-                        .add(
-                            Button::new(
-                                RichText::new("Icons (620+)").size(9.5).color(
-                                    if self.bottom_expanded && self.bottom_tab == BottomTab::Icons {
-                                        Palette::TEXT_PRIMARY
-                                    } else {
-                                        Palette::TEXT_MUTED
-                                    },
-                                ),
-                            )
-                            .frame(false),
-                        )
-                        .clicked()
-                    {
-                        if self.bottom_expanded && self.bottom_tab == BottomTab::Icons {
-                            self.bottom_expanded = false;
-                        } else {
-                            self.bottom_expanded = true;
-                            self.bottom_tab = BottomTab::Icons;
                         }
                     }
 

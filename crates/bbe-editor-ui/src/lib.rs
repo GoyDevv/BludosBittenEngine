@@ -381,7 +381,7 @@ mod tests {
         studio.storage.create_project("IconTest", "empty_3d").expect("create project");
         studio.open_project("IconTest");
         studio.bottom_expanded = true;
-        studio.bottom_tab = BottomTab::Icons;
+        studio.bottom_tab = BottomTab::Output;
         let ctx = egui::Context::default();
         let out = run_headless_frame(&mut studio, &ctx, [1920, 1080], 1.5);
         assert!(out.viewport_rect_px.is_some());
@@ -432,5 +432,70 @@ mod tests {
         assert!(list.contains(&"BetaGame".to_string()));
         assert!(!list.contains(&"AlphaGame Copy".to_string()));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_scene_json_without_new_fields_loads_and_migrates_old_script() {
+        let dir = std::env::temp_dir().join("bbe_test_legacy_scene_v2");
+        let _ = std::fs::remove_dir_all(&dir);
+        let storage = StorageManager::new(dir.clone());
+        let proj_scenes = dir.join("projects").join("LegacyProj").join("scenes");
+        std::fs::create_dir_all(&proj_scenes).unwrap();
+        let legacy_json = r#"{
+            "name": "Main",
+            "next_node_id": 4,
+            "main_script": "fn on_once() {\n    let ready = 1;\n}\nfn on_repeat(dt: f32) {\n    let step = dt * 1.0;\n}\n",
+            "environment": {
+                "sky_mode": 1,
+                "time_of_day": 10.5,
+                "turbidity": 2.0,
+                "atmosphere": 0.45,
+                "sun_angle": 38.0,
+                "gi_intensity": 1.0,
+                "exposure": 0.95
+            },
+            "nodes": [
+                {
+                    "id": 1,
+                    "parent_id": null,
+                    "name": "Environment",
+                    "kind": "Environment",
+                    "visible": true
+                },
+                {
+                    "id": 2,
+                    "parent_id": 1,
+                    "name": "MyCustomCube",
+                    "kind": "Cube",
+                    "visible": true,
+                    "material": {
+                        "base_color": [0.9, 0.2, 0.1],
+                        "metallic": 0.5,
+                        "roughness": 0.3
+                    }
+                }
+            ]
+        }"#;
+        std::fs::write(proj_scenes.join("Main.json"), legacy_json).unwrap();
+        let doc = storage.load_scene("LegacyProj", "Main").expect("legacy scene must load");
+        assert!(doc.nodes.iter().any(|n| n.name == "MyCustomCube"));
+        assert!(doc.main_script.contains("on repeat(dt: num)"));
+        assert!(!doc.main_script.contains("dt: f32"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn script_errors_log_into_output_console() {
+        let dir = std::env::temp_dir().join("bbe_test_output_errs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut studio = BbeStudioUi::new(dir.clone());
+        studio.scene.main_script = "fn bad(x: f32) { let y = x + 1.0 }".to_string();
+        studio.refresh_syntax_check();
+        assert!(!studio.syntax_diagnostics.is_empty());
+        assert!(studio
+            .console_logs
+            .iter()
+            .any(|e| e.level == ConsoleLevel::Error && e.message.contains("[main.bb]")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

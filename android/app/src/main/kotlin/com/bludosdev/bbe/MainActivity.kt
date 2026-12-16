@@ -44,6 +44,7 @@ object BbeNativeBridge {
     external fun drainPlaytestAudioCues(): FloatArray
     external fun studioIsPlaytestRunning(): Boolean
     external fun studioShouldStopAudio(): Boolean
+    external fun studioAutoSave()
     external fun studioOnMultiTouch(pointerId: Int, action: Int, x: Float, y: Float)
 }
 
@@ -360,6 +361,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         toggleSoftKeyboard(false)
         lastWantsKeyboard = false
         lastKbToggleMs = SystemClock.uptimeMillis()
+        BbeNativeBridge.studioAutoSave()
         BbeAudioPlayer.stopAll()
         super.onPause()
     }

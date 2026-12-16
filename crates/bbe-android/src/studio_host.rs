@@ -1124,6 +1124,18 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnKeyEvent<'
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioAutoSave<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    if let Ok(mut host) = studio_host().lock() {
+        if host.ui.dirty && !host.ui.playtest_running {
+            host.ui.save_active_scene();
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioIsPlaytestRunning<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,

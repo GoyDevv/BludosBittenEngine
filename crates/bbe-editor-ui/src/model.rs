@@ -137,6 +137,7 @@ impl NodeKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Transform3DProps {
     pub position: [f32; 3],
     pub rotation_deg: [f32; 3],
@@ -154,6 +155,7 @@ impl Default for Transform3DProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MaterialProps {
     pub base_color: [f32; 3],
     pub metallic: f32,
@@ -173,6 +175,7 @@ impl Default for MaterialProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Physics3DProps {
     pub enabled: bool,
     pub is_static: bool,
@@ -194,6 +197,7 @@ impl Default for Physics3DProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LightProps {
     pub color: [f32; 3],
     pub intensity: f32,
@@ -217,6 +221,7 @@ impl Default for LightProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CameraProps {
     pub fov_deg: f32,
     pub near_clip: f32,
@@ -236,6 +241,7 @@ impl Default for CameraProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TriggerZoneProps {
     pub half_extents: [f32; 3],
     pub one_shot: bool,
@@ -253,6 +259,7 @@ impl Default for TriggerZoneProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AudioSourceProps {
     pub clip_name: String,
     pub volume: f32,
@@ -276,6 +283,7 @@ impl Default for AudioSourceProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Node2DProps {
     pub position: [f32; 2],
     pub rotation_deg: f32,
@@ -309,6 +317,7 @@ impl Default for Node2DProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tilemap2DProps {
     pub origin: [f32; 2],
     pub tile_size: f32,
@@ -330,6 +339,7 @@ impl Default for Tilemap2DProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ParticleEmitterProps {
     pub emission_rate: f32,
     pub lifetime: f32,
@@ -414,6 +424,7 @@ impl UiAnchor {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiControlProps {
     pub anchor: UiAnchor,
     pub offset_x_pct: f32,
@@ -479,6 +490,7 @@ impl Default for UiControlProps {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SceneNode {
     pub id: u32,
     pub parent_id: Option<u32>,
@@ -497,6 +509,12 @@ pub struct SceneNode {
     pub tilemap_2d: Tilemap2DProps,
     pub particles: ParticleEmitterProps,
     pub ui: UiControlProps,
+}
+
+impl Default for SceneNode {
+    fn default() -> Self {
+        Self::new(0, None, NodeKind::Node3D, "Node3D")
+    }
 }
 
 impl SceneNode {
@@ -607,6 +625,7 @@ fn default_fog_density() -> f32 {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EnvironmentSettings {
     pub sky_mode: u32,
     pub time_of_day: f32,
@@ -641,6 +660,7 @@ impl Default for EnvironmentSettings {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PostProcessSettings {
     pub tonemap_mode: u32,
     pub exposure: f32,
@@ -706,6 +726,7 @@ impl Default for PostProcessSettings {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectSettings {
     pub app_name: String,
     pub package_id: String,
@@ -758,6 +779,7 @@ pub enum PlaytestWindowMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SceneDocument {
     pub name: String,
     pub next_node_id: u32,
@@ -1516,11 +1538,20 @@ impl StorageManager {
         fs::write(dir.join(format!("{safe}.json")), json).map_err(|e| e.to_string())
     }
 
-    pub fn load_scene(&self, project: &str, scene_name: &str) -> Result<SceneDocument, String> {
+    pub fn scene_path(&self, project: &str, scene_name: &str) -> PathBuf {
         let safe = Self::sanitize_name(scene_name);
-        let path = self.scenes_dir(project).join(format!("{safe}.json"));
+        self.scenes_dir(project).join(format!("{safe}.json"))
+    }
+
+    pub fn load_scene(&self, project: &str, scene_name: &str) -> Result<SceneDocument, String> {
+        let path = self.scene_path(project, scene_name);
         let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut doc: SceneDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if doc.main_script.contains("fn on_once()")
+            && doc.main_script.contains("fn on_repeat(dt: f32)")
+        {
+            doc.main_script = SceneDocument::default_main_script();
+        }
         doc.ensure_hierarchy_roots();
         Ok(doc)
     }

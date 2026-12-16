@@ -20,6 +20,9 @@ use bbe_core::{Mat4, Quat, Vec3};
 use std::f32::consts::{PI, TAU};
 use std::ffi::CStr;
 
+#[cfg(target_os = "android")]
+const SHADOW_SIZE: u32 = 1024;
+#[cfg(not(target_os = "android"))]
 const SHADOW_SIZE: u32 = 2048;
 const SKY_SH_SAMPLES: u32 = 256;
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -1350,7 +1353,7 @@ impl VulkanLiveRenderer {
             self.mesh_dirty = false;
         }
 
-        let (img_idx, suboptimal) = match unsafe {
+        let (img_idx, _suboptimal) = match unsafe {
             self.swapchain_loader.acquire_next_image(
                 self.swapchain,
                 u64::MAX,
@@ -1756,15 +1759,15 @@ impl VulkanLiveRenderer {
                 .wait_semaphores(&sig_sems)
                 .swapchains(&swapchains)
                 .image_indices(&indices);
-            let present_suboptimal = match self
+            let needs_recreate = match self
                 .swapchain_loader
                 .queue_present(self.graphics_queue, &present)
             {
-                Ok(is_suboptimal) => is_suboptimal,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::SUBOPTIMAL_KHR) => true,
+                Ok(_) | Err(vk::Result::SUBOPTIMAL_KHR) => false,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => true,
                 Err(e) => return Err(RenderError::Vulkan(e)),
             };
-            if suboptimal || present_suboptimal {
+            if needs_recreate {
                 self.recreate_swapchain(self.extent.width, self.extent.height)?;
             }
         }

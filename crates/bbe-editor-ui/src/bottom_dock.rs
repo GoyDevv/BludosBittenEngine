@@ -51,7 +51,6 @@ pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect
                         (BottomTab::Script, icons::FILE_CODE_2, active_script_label.as_str()),
                         (BottomTab::Output, icons::TERMINAL, "Output"),
                         (BottomTab::Assets, icons::PACKAGE, "Assets"),
-                        (BottomTab::Icons, icons::SHAPES, "Icons (620+)"),
                     ] {
                         let active = studio.bottom_tab == tab;
                         if ui
@@ -114,7 +113,6 @@ pub fn render_bottom_dock_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect
                     BottomTab::Output => render_output_tab(studio, ui),
                     BottomTab::Assets => render_assets_tab(studio, ui),
                     BottomTab::Script => render_script_tab(studio, ui),
-                    BottomTab::Icons => render_icons_tab(studio, ui),
                 }
             });
     });
@@ -159,7 +157,14 @@ fn render_output_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                 .auto_shrink([false, false])
                 .stick_to_bottom(true)
                 .show(ui, |ui| {
-                    if studio.console_logs.is_empty() {
+                    for diag in &studio.syntax_diagnostics {
+                        ui.label(
+                            RichText::new(format!("[SCRIPT ERR] {diag}"))
+                                .font(FontId::monospace(10.0))
+                                .color(Palette::DANGER),
+                        );
+                    }
+                    if studio.console_logs.is_empty() && studio.syntax_diagnostics.is_empty() {
                         ui.label(
                             RichText::new("No console messages yet.")
                                 .size(10.0)
@@ -504,98 +509,5 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
                     .color(Palette::DANGER),
             );
         }
-    }
-}
-
-fn render_icons_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
-    let query = studio.icon_search.trim().to_ascii_lowercase();
-    let matched: Vec<(&'static str, &'static str)> = icons::ALL_ICONS
-        .iter()
-        .copied()
-        .filter(|(name, _)| query.is_empty() || name.contains(&query))
-        .collect();
-
-    ui.horizontal(|ui| {
-        Frame::new()
-            .fill(Palette::BG_INPUT)
-            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-            .corner_radius(CornerRadius::same(5))
-            .inner_margin(Margin::symmetric(6, 2))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(icons::SEARCH)
-                            .size(10.5)
-                            .color(Palette::TEXT_MUTED),
-                    );
-                    ui.add(
-                        TextEdit::singleline(&mut studio.icon_search)
-                            .frame(false)
-                            .font(FontId::proportional(10.0))
-                            .hint_text("Search 620+ icons...")
-                            .desired_width(150.0),
-                    );
-                    if !studio.icon_search.is_empty()
-                        && ui
-                            .add(
-                                Button::new(
-                                    RichText::new(icons::X)
-                                        .size(10.0)
-                                        .color(Palette::TEXT_MUTED),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                    {
-                        studio.icon_search.clear();
-                    }
-                });
-            });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(
-                RichText::new(format!("{} / {} icons", matched.len(), icons::ICON_COUNT))
-                    .size(9.5)
-                    .color(Palette::TEXT_MUTED),
-            );
-        });
-    });
-
-    ui.add_space(4.0);
-    let mut clicked_icon: Option<&'static str> = None;
-    ScrollArea::vertical()
-        .id_salt("bbe_icons_grid_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            let cell_w = 78.0;
-            let cols = ((ui.available_width() / cell_w).floor() as usize).max(3);
-            for chunk in matched.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for &(name, glyph) in chunk {
-                        let btn = ui
-                            .add_sized(
-                                vec2(cell_w - 4.0, 38.0),
-                                Button::new(
-                                    RichText::new(format!("{glyph}\n{name}"))
-                                        .size(9.5)
-                                        .color(Palette::TEXT_PRIMARY),
-                                )
-                                .fill(Palette::BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                .corner_radius(CornerRadius::same(5)),
-                            )
-                            .on_hover_text(format!(
-                                "icons::{}",
-                                name.to_ascii_uppercase().replace('-', "_")
-                            ));
-                        if btn.clicked() {
-                            clicked_icon = Some(name);
-                        }
-                    }
-                });
-            }
-        });
-    if let Some(name) = clicked_icon {
-        studio.log_info(format!("Selected icon '{name}'"));
     }
 }
