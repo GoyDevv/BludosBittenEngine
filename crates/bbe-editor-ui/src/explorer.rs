@@ -288,61 +288,107 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
                                     selected_visible = true;
                                 }
                                 let (ic, ic_col) = node_icon_and_color(kind);
-                                let row_resp = Frame::new()
-                                    .fill(if is_sel {
-                                        Palette::BG_ACTIVE
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(if is_sel {
-                                        Stroke::new(1.0_f32, Palette::BORDER_BRIGHT)
-                                    } else {
-                                        Stroke::NONE
-                                    })
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(10, 3))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.spacing_mut().item_spacing.x = 6.0;
-                                            ui.add(
-                                                Label::new(
-                                                    RichText::new(ic).size(12.0).color(ic_col),
-                                                )
-                                                .selectable(false),
-                                            );
-                                            ui.add(
-                                                Label::new(
-                                                    RichText::new(kind.display_name())
-                                                        .size(10.5)
-                                                        .color(Palette::TEXT_PRIMARY),
-                                                )
-                                                .truncate()
-                                                .selectable(false),
-                                            );
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        Label::new(
-                                                            RichText::new(kind.badge())
-                                                                .monospace()
-                                                                .size(9.0)
-                                                                .color(Palette::TEXT_MUTED),
-                                                        )
-                                                        .selectable(false),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                    })
-                                    .response;
-                                let click_resp = ui.interact(
-                                    row_resp.rect,
-                                    Id::new(("bbe_create_kind_row", kind)),
+                                let (row_rect, click_resp) = ui.allocate_exact_size(
+                                    vec2(ui.available_width().max(80.0), 26.0),
                                     Sense::click(),
                                 );
-                                if click_resp.double_clicked() {
+                                let row_fill = if is_sel {
+                                    Palette::BG_ACTIVE
+                                } else if click_resp.hovered() {
+                                    Palette::BG_SURFACE
+                                } else {
+                                    Color32::TRANSPARENT
+                                };
+                                if row_fill != Color32::TRANSPARENT {
+                                    ui.painter().rect_filled(
+                                        row_rect,
+                                        CornerRadius::same(4),
+                                        row_fill,
+                                    );
+                                }
+                                if is_sel {
+                                    ui.painter().rect_stroke(
+                                        row_rect,
+                                        CornerRadius::same(4),
+                                        Stroke::new(1.0_f32, Palette::BORDER_BRIGHT),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                let mut quick_add_clicked = false;
+                                let inner_row = row_rect.shrink2(vec2(8.0, 2.0));
+                                ui.scope_builder(UiBuilder::new().max_rect(inner_row), |ui| {
+                                    ui.shrink_clip_rect(inner_row);
+                                    ui.horizontal_centered(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(ic).size(12.0).color(ic_col),
+                                            )
+                                            .selectable(false),
+                                        );
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(kind.display_name())
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new(icons::PLUS)
+                                                                .size(10.0)
+                                                                .strong()
+                                                                .color(if is_sel {
+                                                                    Palette::BG_DEEP
+                                                                } else {
+                                                                    Palette::TEXT_PRIMARY
+                                                                }),
+                                                        )
+                                                        .fill(if is_sel {
+                                                            Palette::ACCENT
+                                                        } else {
+                                                            Palette::BG_SURFACE
+                                                        })
+                                                        .stroke(if is_sel {
+                                                            Stroke::NONE
+                                                        } else {
+                                                            Stroke::new(1.0_f32, Palette::BORDER)
+                                                        })
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .min_size(vec2(22.0, 18.0)),
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "Add {}",
+                                                        kind.display_name()
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    quick_add_clicked = true;
+                                                }
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(kind.badge())
+                                                            .monospace()
+                                                            .size(9.0)
+                                                            .color(Palette::TEXT_MUTED),
+                                                    )
+                                                    .selectable(false),
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                                if quick_add_clicked {
+                                    studio.create_node_selected = kind;
+                                    create_kind = Some(kind);
+                                } else if click_resp.double_clicked() {
                                     studio.create_node_selected = kind;
                                     create_kind = Some(kind);
                                 } else if click_resp.clicked() {
@@ -433,7 +479,7 @@ pub fn render_create_node_modal(studio: &mut BbeStudioUi, ctx: &egui::Context) {
 
 pub fn render_explorer_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-        ui.set_clip_rect(rect);
+        ui.shrink_clip_rect(rect);
         ui.style_mut().interaction.selectable_labels = false;
         if studio.explorer_minimized {
             Frame::new()
@@ -822,7 +868,7 @@ fn render_tree_node(
     let mut action_clicked = false;
     let inner_rect = row_rect.shrink2(vec2(4.0, 1.0));
     ui.scope_builder(UiBuilder::new().max_rect(inner_rect), |ui| {
-        ui.set_clip_rect(inner_rect);
+        ui.shrink_clip_rect(inner_rect);
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if depth > 0 {

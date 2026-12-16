@@ -20,6 +20,14 @@ pub struct PhysicsBodyConfig {
     pub mass: f32,
     pub restitution: f32,
     pub gravity_scale: f32,
+    pub friction: f32,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub ccd_enabled: bool,
+    pub lock_rotation: bool,
+    pub collider_enabled: bool,
+    pub collider_shape: u8,
+    pub is_sensor: bool,
 }
 
 impl Default for PhysicsBodyConfig {
@@ -31,6 +39,14 @@ impl Default for PhysicsBodyConfig {
             mass: 1.0,
             restitution: 0.35,
             gravity_scale: 1.0,
+            friction: 0.55,
+            linear_damping: 0.05,
+            angular_damping: 0.08,
+            ccd_enabled: false,
+            lock_rotation: false,
+            collider_enabled: true,
+            collider_shape: 0,
+            is_sensor: false,
         }
     }
 }
@@ -157,13 +173,22 @@ impl PlaytestSession {
         let pending_commands = vm.drain_host_commands();
 
         let mut physics = PhysicsWorld::default();
-        let mut ground_col = ColliderDesc::cuboid(Vec3::new(500.0, 0.5, 500.0));
-        ground_col.friction = 0.65;
-        ground_col.restitution = 0.25;
-        physics.add_body_with_collider(
-            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
-            ground_col,
-        );
+        let has_static_plane = snapshots.iter().any(|snap| {
+            snap.physics.enabled
+                && snap.physics.is_static
+                && snap.physics.collider_enabled
+                && !snap.physics.is_sensor
+                && snap.physics.shape_kind == 2
+        });
+        if !has_static_plane {
+            let mut ground_col = ColliderDesc::cuboid(Vec3::new(500.0, 0.5, 500.0));
+            ground_col.friction = 0.65;
+            ground_col.restitution = 0.25;
+            physics.add_body_with_collider(
+                RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+                ground_col,
+            );
+        }
 
         let mut physics_bodies = Vec::new();
         for snap in &snapshots {
@@ -177,27 +202,40 @@ impl PlaytestSession {
             } else {
                 let mut d = RigidBodyDesc::dynamic(pos);
                 d.gravity_scale = snap.physics.gravity_scale.clamp(0.0, 5.0);
-                d.linear_damping = 0.05;
-                d.angular_damping = 0.08;
+                d.linear_damping = snap.physics.linear_damping.clamp(0.0, 100.0);
+                d.angular_damping = snap.physics.angular_damping.clamp(0.0, 100.0);
+                d.ccd_enabled = snap.physics.ccd_enabled;
+                d.lock_rotations = snap.physics.lock_rotation;
                 d
             };
             body_desc.rotation = rot;
 
-            let sx = snap.scale[0].abs().max(0.05);
-            let sy = snap.scale[1].abs().max(0.05);
-            let sz = snap.scale[2].abs().max(0.05);
-            let mut collider = match snap.physics.shape_kind {
-                1 => ColliderDesc::sphere((sx.max(sy).max(sz) * 0.5).max(0.05)),
-                2 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, (sy * 0.05).max(0.05), sz * 0.5)),
-                6 => ColliderDesc::capsule_y((sy * 0.35).max(0.05), (sx.max(sz) * 0.35).max(0.05)),
-                _ => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
+            let handle = if snap.physics.collider_enabled {
+                let sx = snap.scale[0].abs().max(0.05);
+                let sy = snap.scale[1].abs().max(0.05);
+                let sz = snap.scale[2].abs().max(0.05);
+                let mut collider = match snap.physics.collider_shape {
+                    1 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
+                    2 => ColliderDesc::sphere((sx.max(sy).max(sz) * 0.5).max(0.05)),
+                    3 => ColliderDesc::capsule_y((sy * 0.35).max(0.05), (sx.max(sz) * 0.35).max(0.05)),
+                    4 => ColliderDesc::cylinder((sy * 0.5).max(0.05), (sx.max(sz) * 0.5).max(0.05)),
+                    _ => match snap.physics.shape_kind {
+                        1 => ColliderDesc::sphere((sx.max(sy).max(sz) * 0.5).max(0.05)),
+                        2 => ColliderDesc::cuboid(Vec3::new(sx * 0.5, (sy * 0.05).max(0.05), sz * 0.5)),
+                        5 => ColliderDesc::cylinder((sy * 0.5).max(0.05), (sx.max(sz) * 0.5).max(0.05)),
+                        6 => ColliderDesc::capsule_y((sy * 0.35).max(0.05), (sx.max(sz) * 0.35).max(0.05)),
+                        _ => ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5)),
+                    },
+                };
+                let volume = (sx * sy * sz).max(0.01);
+                collider.density = (snap.physics.mass.max(0.05) / volume).clamp(0.05, 500.0);
+                collider.restitution = snap.physics.restitution.clamp(0.0, 1.0);
+                collider.friction = snap.physics.friction.clamp(0.0, 10.0);
+                collider.is_sensor = snap.physics.is_sensor;
+                physics.add_body_with_collider(body_desc, collider).0
+            } else {
+                physics.add_body(body_desc)
             };
-            let volume = (sx * sy * sz).max(0.01);
-            collider.density = (snap.physics.mass.max(0.05) / volume).clamp(0.05, 500.0);
-            collider.restitution = snap.physics.restitution.clamp(0.0, 1.0);
-            collider.friction = 0.55;
-
-            let (handle, _) = physics.add_body_with_collider(body_desc, collider);
             if !snap.physics.is_static {
                 physics_bodies.push((snap.id, handle));
             }
@@ -910,6 +948,7 @@ end
                 mass: 1.0,
                 restitution: 0.2,
                 gravity_scale: 1.0,
+                ..PhysicsBodyConfig::default()
             },
         }];
         let mut session = PlaytestSession::start(script, snaps.clone()).unwrap();
@@ -1102,6 +1141,7 @@ on repeat(dt) {
                 mass: 1.0,
                 restitution: 0.2,
                 gravity_scale: 1.0,
+                ..PhysicsBodyConfig::default()
             },
         }];
         let mut session = PlaytestSession::start("on once { }", snaps).expect("start");
@@ -1129,5 +1169,61 @@ on once {
         let u = tick1.body_updates.iter().find(|b| b.id == 8).expect("body update");
         assert!(u.position[1] > 1.05, "expected upward launch, got y={}", u.position[1]);
         assert!(u.position[0] > 0.01, "expected +x impulse, got x={}", u.position[0]);
+    }
+
+    #[test]
+    fn cylinder_shape_uses_cylinder_collider_and_static_plane_skips_fallback_ground() {
+        let snaps = vec![
+            TransformSnapshot {
+                id: 1,
+                position: [0.0, -4.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [20.0, 1.0, 20.0],
+                physics: PhysicsBodyConfig {
+                    shape_kind: 2,
+                    enabled: true,
+                    is_static: true,
+                    friction: 0.8,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+            TransformSnapshot {
+                id: 2,
+                position: [0.0, 1.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 2.0, 1.0],
+                physics: PhysicsBodyConfig {
+                    shape_kind: 5,
+                    enabled: true,
+                    is_static: false,
+                    mass: 2.0,
+                    restitution: 0.05,
+                    friction: 0.7,
+                    linear_damping: 0.02,
+                    angular_damping: 0.1,
+                    ccd_enabled: true,
+                    lock_rotation: true,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+        ];
+        let mut session = PlaytestSession::start("on once { }", snaps).expect("start");
+        let mut last_y = 1.0f32;
+        let mut last_rot = [0.0f32; 3];
+        for _ in 0..180 {
+            let tick = session.step(1.0 / 60.0).expect("step");
+            if let Some(u) = tick.body_updates.iter().find(|b| b.id == 2) {
+                last_y = u.position[1];
+                last_rot = u.rotation_deg;
+            }
+        }
+        assert!(
+            last_y < -2.5 && last_y > -3.5,
+            "expected cylinder to fall past y=0 and rest on static plane near y=-2.95, got y={last_y}"
+        );
+        assert!(
+            last_rot[0].abs() < 1e-3 && last_rot[1].abs() < 1e-3 && last_rot[2].abs() < 1e-3,
+            "expected locked rotation, got {last_rot:?}"
+        );
     }
 }

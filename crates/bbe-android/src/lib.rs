@@ -673,8 +673,31 @@ impl SharedEditorScene {
                 mass: mass.max(0.05),
                 restitution: restitution.clamp(0.0, 1.0),
                 gravity_scale: gravity_scale.clamp(0.0, 5.0),
+                ..PhysicsBodyConfig::default()
             },
         );
+    }
+
+    fn set_node_physics_config(&mut self, node_id: u64, mut cfg: PhysicsBodyConfig) {
+        if !cfg.enabled {
+            self.physics_configs.remove(&node_id);
+            return;
+        }
+        let shape_kind = self
+            .params
+            .objects
+            .iter()
+            .find(|o| o.id == node_id)
+            .map(|o| o.shape as u32)
+            .unwrap_or(0);
+        cfg.shape_kind = shape_kind;
+        cfg.mass = cfg.mass.max(0.05);
+        cfg.restitution = cfg.restitution.clamp(0.0, 1.0);
+        cfg.gravity_scale = cfg.gravity_scale.clamp(0.0, 5.0);
+        cfg.friction = cfg.friction.clamp(0.0, 5.0);
+        cfg.linear_damping = cfg.linear_damping.clamp(0.0, 100.0);
+        cfg.angular_damping = cfg.angular_damping.clamp(0.0, 100.0);
+        self.physics_configs.insert(node_id, cfg);
     }
 
     fn set_playtest_paused(&mut self, paused: bool) {

@@ -291,7 +291,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     return env;
 }
 
-fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
+fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
         return 1.0;
@@ -307,17 +307,26 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
 
     let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
     let bias = max(0.0012 * (1.0 - ndl), 0.0005);
+    let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    let s = sin(angle);
+    let c = cos(angle);
+    let radius = texel * 1.45;
+    var offsets = array<vec2<f32>, 4>(
+        vec2<f32>(-0.326212, -0.405810),
+        vec2<f32>(-0.840144, 0.073580),
+        vec2<f32>(0.695914, 0.457137),
+        vec2<f32>(0.203345, -0.620716)
+    );
     var vis = 0.0;
-    for (var dy = -1; dy <= 1; dy = dy + 1) {
-        for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let off = vec2<f32>(f32(dx), f32(dy)) * texel * 1.35;
-            let s_depth = textureSampleLevel(shadow_tex, shadow_sampler, uv + off, 0);
-            if (depth - bias <= s_depth) {
-                vis = vis + 1.0;
-            }
+    for (var i = 0; i < 4; i = i + 1) {
+        let p = offsets[i];
+        let rot = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) * radius;
+        let s_depth = textureSampleLevel(shadow_tex, shadow_sampler, uv + rot, 0);
+        if (depth - bias <= s_depth) {
+            vis = vis + 1.0;
         }
     }
-    let raw_vis = vis / 9.0;
+    let raw_vis = vis * 0.25;
     return mix(1.0, raw_vis, horizon_fade);
 }
 
@@ -358,7 +367,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metal);
     let diff_direct = kd * albedo / 3.14159265;
 
-    let shadow = sample_shadow(in.light_clip, n, l);
+    let shadow = sample_shadow(in.light_clip, n, l, in.clip_pos.xy);
     let sun_radiance = scene.sun_color.xyz * 4.2;
     var direct = (diff_direct + spec_direct) * sun_radiance * n_dot_l * shadow;
 

@@ -183,12 +183,134 @@ impl Default for MaterialProps {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct MeshProps {
+    pub cast_shadow: bool,
+    pub receive_shadows: bool,
+    pub double_sided: bool,
+}
+
+impl Default for MeshProps {
+    fn default() -> Self {
+        Self {
+            cast_shadow: true,
+            receive_shadows: true,
+            double_sided: false,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColliderShapeKind {
+    None,
+    Box,
+    Sphere,
+    Capsule,
+    Cylinder,
+    Plane,
+}
+
+impl Default for ColliderShapeKind {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl ColliderShapeKind {
+    pub const ALL: [ColliderShapeKind; 6] = [
+        ColliderShapeKind::None,
+        ColliderShapeKind::Box,
+        ColliderShapeKind::Sphere,
+        ColliderShapeKind::Capsule,
+        ColliderShapeKind::Cylinder,
+        ColliderShapeKind::Plane,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Box => "Box",
+            Self::Sphere => "Sphere",
+            Self::Capsule => "Capsule",
+            Self::Cylinder => "Cylinder",
+            Self::Plane => "Plane",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColliderProps {
+    pub enabled: bool,
+    pub shape: ColliderShapeKind,
+    pub size: [f32; 3],
+    pub radius: f32,
+    pub height: f32,
+    pub offset: [f32; 3],
+    pub is_trigger: bool,
+    pub friction: f32,
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+}
+
+impl Default for ColliderProps {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            shape: ColliderShapeKind::None,
+            size: [1.0, 1.0, 1.0],
+            radius: 0.5,
+            height: 2.0,
+            offset: [0.0, 0.0, 0.0],
+            is_trigger: false,
+            friction: 0.5,
+            collision_layer: 1,
+            collision_mask: 1,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyType3D {
+    Static,
+    Dynamic,
+    Kinematic,
+}
+
+impl Default for BodyType3D {
+    fn default() -> Self {
+        Self::Dynamic
+    }
+}
+
+impl BodyType3D {
+    pub const ALL: [BodyType3D; 3] = [
+        BodyType3D::Static,
+        BodyType3D::Dynamic,
+        BodyType3D::Kinematic,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Static => "Static",
+            Self::Dynamic => "Dynamic",
+            Self::Kinematic => "Kinematic",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Physics3DProps {
     pub enabled: bool,
     pub is_static: bool,
+    pub body_type: BodyType3D,
     pub mass: f32,
     pub restitution: f32,
     pub gravity_scale: f32,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub ccd_enabled: bool,
+    pub lock_rotation: bool,
 }
 
 impl Default for Physics3DProps {
@@ -196,9 +318,14 @@ impl Default for Physics3DProps {
         Self {
             enabled: false,
             is_static: false,
+            body_type: BodyType3D::Dynamic,
             mass: 1.0,
             restitution: 0.35,
             gravity_scale: 1.0,
+            linear_damping: 0.05,
+            angular_damping: 0.05,
+            ccd_enabled: false,
+            lock_rotation: false,
         }
     }
 }
@@ -506,7 +633,11 @@ pub struct SceneNode {
     pub visible: bool,
     pub script_source: String,
     pub transform: Transform3DProps,
+    #[serde(default)]
+    pub mesh: MeshProps,
     pub material: MaterialProps,
+    #[serde(default)]
+    pub collider: ColliderProps,
     pub physics: Physics3DProps,
     pub light: LightProps,
     pub camera: CameraProps,
@@ -534,7 +665,9 @@ impl SceneNode {
             visible: true,
             script_source: String::new(),
             transform: Transform3DProps::default(),
+            mesh: MeshProps::default(),
             material: MaterialProps::default(),
+            collider: ColliderProps::default(),
             physics: Physics3DProps::default(),
             light: LightProps::default(),
             camera: CameraProps::default(),
@@ -546,12 +679,31 @@ impl SceneNode {
             ui: UiControlProps::default(),
         };
         match kind {
+            NodeKind::Cube => {
+                node.collider.enabled = true;
+                node.collider.shape = ColliderShapeKind::Box;
+            }
+            NodeKind::Sphere => {
+                node.collider.enabled = true;
+                node.collider.shape = ColliderShapeKind::Sphere;
+            }
+            NodeKind::Capsule => {
+                node.collider.enabled = true;
+                node.collider.shape = ColliderShapeKind::Capsule;
+            }
+            NodeKind::Cylinder => {
+                node.collider.enabled = true;
+                node.collider.shape = ColliderShapeKind::Cylinder;
+            }
             NodeKind::Plane => {
                 node.transform.position = [0.0, 0.0, 0.0];
                 node.transform.scale = [8.0, 1.0, 8.0];
                 node.material.base_color = [0.35, 0.38, 0.43];
                 node.material.roughness = 0.8;
                 node.physics.is_static = true;
+                node.physics.body_type = BodyType3D::Static;
+                node.collider.enabled = true;
+                node.collider.shape = ColliderShapeKind::Plane;
             }
             NodeKind::SunLight => {
                 node.transform.position = [0.0, 10.0, 0.0];
@@ -844,6 +996,7 @@ impl SceneDocument {
                     n.transform.scale = [12.0, 1.0, 12.0];
                     n.physics.enabled = true;
                     n.physics.is_static = true;
+                    n.physics.body_type = BodyType3D::Static;
                 }
                 let cube = doc.add_node(NodeKind::Cube, Some(1));
                 if let Some(n) = doc.node_by_id_mut(cube) {
@@ -993,7 +1146,11 @@ impl SceneDocument {
                     n.material.base_color = [0.32, 0.34, 0.38];
                     n.material.metallic = 0.05;
                     n.material.roughness = 0.78;
+                    n.physics.enabled = true;
                     n.physics.is_static = true;
+                    n.physics.body_type = BodyType3D::Static;
+                    n.collider.enabled = true;
+                    n.collider.shape = ColliderShapeKind::Plane;
                 }
                 let cube = doc.add_node(NodeKind::Cube, Some(1));
                 if let Some(n) = doc.node_by_id_mut(cube) {
@@ -1002,6 +1159,8 @@ impl SceneDocument {
                     n.material.base_color = [0.23, 0.51, 0.96];
                     n.material.metallic = 0.2;
                     n.material.roughness = 0.35;
+                    n.collider.enabled = true;
+                    n.collider.shape = ColliderShapeKind::Box;
                 }
             }
         }

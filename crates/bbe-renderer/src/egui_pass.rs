@@ -98,6 +98,7 @@ struct HostBuffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
     capacity_bytes: u64,
+    mapped: *mut u8,
 }
 
 struct FrameBuffers {
@@ -123,6 +124,7 @@ pub struct EguiVulkanPass {
     textures: HashMap<egui::TextureId, EguiTexture>,
     pending_frees: [Vec<egui::TextureId>; EGUI_FRAMES_IN_FLIGHT],
     frames: [FrameBuffers; EGUI_FRAMES_IN_FLIGHT],
+    draw_batches: Vec<DrawBatch>,
     destroyed: bool,
 }
 
@@ -323,6 +325,7 @@ impl EguiVulkanPass {
                 FrameBuffers { vb: None, ib: None },
                 FrameBuffers { vb: None, ib: None },
             ],
+            draw_batches: Vec::new(),
             destroyed: false,
         })
     }
@@ -354,7 +357,7 @@ impl EguiVulkanPass {
                 byte_len,
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?;
-            if let Err(e) = write_host_bytes(device, &staging, &pixels) {
+            if let Err(e) = write_host_bytes(&staging, &pixels) {
                 destroy_host_buffer(device, &staging);
                 return Err(e);
             }
@@ -502,18 +505,10 @@ impl EguiVulkanPass {
         let vb = self.frames[slot].vb.as_ref().unwrap();
         let ib = self.frames[slot].ib.as_ref().unwrap();
 
-        let mut batches = Vec::with_capacity(primitives.len());
+        self.draw_batches.clear();
         unsafe {
-            let vptr = device
-                .map_memory(vb.memory, 0, vb_bytes, vk::MemoryMapFlags::empty())
-                .map_err(|e| format!("map_memory vb failed: {:?}", e))?
-                as *mut egui::epaint::Vertex;
-            let iptr = device
-                .map_memory(ib.memory, 0, ib_bytes, vk::MemoryMapFlags::empty())
-                .map_err(|e| {
-                    device.unmap_memory(vb.memory);
-                    format!("map_memory ib failed: {:?}", e)
-                })? as *mut u32;
+            let vptr = vb.mapped as *mut egui::epaint::Vertex;
+            let iptr = ib.mapped as *mut u32;
 
             let mut v_cursor = 0usize;
             let mut i_cursor = 0usize;
@@ -535,7 +530,7 @@ impl EguiVulkanPass {
                         iptr.add(i_cursor),
                         mesh.indices.len(),
                     );
-                    batches.push(DrawBatch {
+                    self.draw_batches.push(DrawBatch {
                         texture_id: mesh.texture_id,
                         clip_rect: clipped.clip_rect,
                         index_count: mesh.indices.len() as u32,
@@ -546,9 +541,6 @@ impl EguiVulkanPass {
                     i_cursor += mesh.indices.len();
                 }
             }
-
-            device.unmap_memory(ib.memory);
-            device.unmap_memory(vb.memory);
         }
 
         let ppp = pixels_per_point.max(0.01);
@@ -582,7 +574,7 @@ impl EguiVulkanPass {
             device.cmd_bind_index_buffer(cmd, ib.buffer, 0, vk::IndexType::UINT32);
 
             let mut bound_tex: Option<egui::TextureId> = None;
-            for batch in &batches {
+            for batch in &self.draw_batches {
                 let min_x = (batch.clip_rect.min.x * ppp)
                     .round()
                     .clamp(0.0, extent.width as f32) as i32;
@@ -729,10 +721,21 @@ fn allocate_host_buffer(
         .map_err(|e| format!("allocate_memory failed: {:?}", e))?;
     unsafe { device.bind_buffer_memory(buffer, memory, 0) }
         .map_err(|e| format!("bind_buffer_memory failed: {:?}", e))?;
+    let mapped = unsafe {
+        device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+    }
+    .map_err(|e| {
+        unsafe {
+            device.destroy_buffer(buffer, None);
+            device.free_memory(memory, None);
+        }
+        format!("map_memory failed: {:?}", e)
+    })? as *mut u8;
     Ok(HostBuffer {
         buffer,
         memory,
         capacity_bytes: alloc_size,
+        mapped,
     })
 }
 
@@ -757,26 +760,24 @@ fn ensure_host_buffer(
     Ok(())
 }
 
-fn write_host_bytes(
-    device: &ash::Device,
-    buf: &HostBuffer,
-    data: &[u8],
-) -> Result<(), String> {
+fn write_host_bytes(buf: &HostBuffer, data: &[u8]) -> Result<(), String> {
     if data.is_empty() {
         return Ok(());
     }
+    if (data.len() as u64) > buf.capacity_bytes || buf.mapped.is_null() {
+        return Err("host buffer capacity exceeded or unmapped".to_string());
+    }
     unsafe {
-        let ptr = device
-            .map_memory(buf.memory, 0, data.len() as u64, vk::MemoryMapFlags::empty())
-            .map_err(|e| format!("map_memory failed: {:?}", e))?;
-        std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
-        device.unmap_memory(buf.memory);
+        std::ptr::copy_nonoverlapping(data.as_ptr(), buf.mapped, data.len());
     }
     Ok(())
 }
 
 fn destroy_host_buffer(device: &ash::Device, buf: &HostBuffer) {
     unsafe {
+        if !buf.mapped.is_null() {
+            device.unmap_memory(buf.memory);
+        }
         device.destroy_buffer(buf.buffer, None);
         device.free_memory(buf.memory, None);
     }

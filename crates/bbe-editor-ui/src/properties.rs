@@ -1,6 +1,6 @@
 use crate::color_picker::{ColorTarget, rgb_to_color32};
 use crate::icons;
-use crate::model::{NodeKind, PostProcessSettings, UiAnchor};
+use crate::model::{BodyType3D, ColliderShapeKind, NodeKind, PostProcessSettings, UiAnchor};
 use crate::studio::{BbeStudioUi, BottomTab, ScriptTab};
 use crate::theme::{Palette, apply_input_visuals};
 use egui::{
@@ -72,7 +72,7 @@ pub fn alloc_inspector_row(ui: &mut egui::Ui, split_x: f32, height: f32, key: &s
             .max_rect(label_rect)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.set_clip_rect(label_rect);
+            ui.shrink_clip_rect(label_rect);
             ui.add(
                 Label::new(
                     RichText::new(key)
@@ -106,7 +106,7 @@ pub fn inspector_kv_row(
             .max_rect(inner)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.set_clip_rect(inner);
+            ui.shrink_clip_rect(inner);
             apply_input_visuals(ui);
             value_ui(ui);
         },
@@ -164,7 +164,7 @@ pub fn inspector_checkbox_row(
 
 pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-        ui.set_clip_rect(rect);
+        ui.shrink_clip_rect(rect);
         if studio.properties_minimized {
             Frame::new()
                 .fill(Palette::BG_PANEL)
@@ -1048,8 +1048,91 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                     if kind.is_3d_mesh() {
                                         track.merge(section_bar(
                                             ui,
+                                            "prop_sec_mesh",
+                                            "Mesh",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                if matches_filter(&filter, "Primitive")
+                                                    || matches_filter(&filter, "Shape")
+                                                    || matches_filter(&filter, "Mesh")
+                                                {
+                                                    kv_row(ui, split_x, "Primitive", |ui| {
+                                                        ComboBox::from_id_salt((
+                                                            "mesh_prim_kind",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(node.kind.display_name())
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for prim in [
+                                                                NodeKind::Cube,
+                                                                NodeKind::Sphere,
+                                                                NodeKind::Cylinder,
+                                                                NodeKind::Capsule,
+                                                                NodeKind::Plane,
+                                                            ] {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node.kind,
+                                                                        prim,
+                                                                        prim.display_name(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    node.collider.shape =
+                                                                        match prim {
+                                                                            NodeKind::Cube => ColliderShapeKind::Box,
+                                                                            NodeKind::Sphere => ColliderShapeKind::Sphere,
+                                                                            NodeKind::Cylinder => ColliderShapeKind::Cylinder,
+                                                                            NodeKind::Capsule => ColliderShapeKind::Capsule,
+                                                                            NodeKind::Plane => ColliderShapeKind::Plane,
+                                                                            _ => node.collider.shape,
+                                                                        };
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Cast Shadows") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Cast Shadows",
+                                                        &mut node.mesh.cast_shadow,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Receive Shadows") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Receive Shadows",
+                                                        &mut node.mesh.receive_shadows,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Double Sided") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Double Sided",
+                                                        &mut node.mesh.double_sided,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                t
+                                            },
+                                        ));
+
+                                        track.merge(section_bar(
+                                            ui,
                                             "prop_sec_behavior",
-                                            "Behavior",
+                                            "Physics / RigidBody",
                                             true,
                                             |ui| {
                                                 let mut t = EditTrack::default();
@@ -1063,6 +1146,34 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         t.mark_discrete();
                                                     }
                                                 }
+                                                if matches_filter(&filter, "Body Type") {
+                                                    kv_row(ui, split_x, "Body Type", |ui| {
+                                                        ComboBox::from_id_salt((
+                                                            "phys_body_type",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(
+                                                            node.physics.body_type.label(),
+                                                        )
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for bt in BodyType3D::ALL {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node.physics.body_type,
+                                                                        bt,
+                                                                        bt.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    node.physics.is_static =
+                                                                        bt == BodyType3D::Static;
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
                                                 if matches_filter(&filter, "Static")
                                                     || matches_filter(&filter, "Anchored")
                                                 {
@@ -1072,6 +1183,16 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         "Anchored",
                                                         &mut node.physics.is_static,
                                                     ) {
+                                                        node.physics.body_type =
+                                                            if node.physics.is_static {
+                                                                BodyType3D::Static
+                                                            } else if node.physics.body_type
+                                                                == BodyType3D::Static
+                                                            {
+                                                                BodyType3D::Dynamic
+                                                            } else {
+                                                                node.physics.body_type
+                                                            };
                                                         t.mark_discrete();
                                                     }
                                                 }
@@ -1087,6 +1208,18 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         "",
                                                     ));
                                                 }
+                                                if matches_filter(&filter, "Gravity Scale") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Gravity Scale",
+                                                        &mut node.physics.gravity_scale,
+                                                        -5.0..=5.0,
+                                                        0.05,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
                                                 if matches_filter(&filter, "Restitution") {
                                                     t.merge(kv_drag_row(
                                                         ui,
@@ -1098,6 +1231,202 @@ pub fn render_properties_card(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect:
                                                         2,
                                                         "",
                                                     ));
+                                                }
+                                                if matches_filter(&filter, "Friction") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Friction",
+                                                        &mut node.collider.friction,
+                                                        0.0..=2.0,
+                                                        0.02,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Linear Damping") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Linear Damping",
+                                                        &mut node.physics.linear_damping,
+                                                        0.0..=10.0,
+                                                        0.02,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Angular Damping") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Angular Damping",
+                                                        &mut node.physics.angular_damping,
+                                                        0.0..=10.0,
+                                                        0.02,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "CCD") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "CCD",
+                                                        &mut node.physics.ccd_enabled,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Lock Rotation") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Lock Rotation",
+                                                        &mut node.physics.lock_rotation,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                t
+                                            },
+                                        ));
+
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_collider",
+                                            "Collider",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                if matches_filter(&filter, "Collider Enabled")
+                                                    || matches_filter(&filter, "Enabled")
+                                                {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Collider Enabled",
+                                                        &mut node.collider.enabled,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Shape") {
+                                                    kv_row(ui, split_x, "Shape", |ui| {
+                                                        ComboBox::from_id_salt((
+                                                            "collider_shape",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(node.collider.shape.label())
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for sh in ColliderShapeKind::ALL {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node.collider.shape,
+                                                                        sh,
+                                                                        sh.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                match node.collider.shape {
+                                                    ColliderShapeKind::Box
+                                                    | ColliderShapeKind::Plane => {
+                                                        if matches_filter(&filter, "Size") {
+                                                            t.merge(kv_vec3_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Size",
+                                                                &mut node.collider.size,
+                                                                0.05,
+                                                            ));
+                                                        }
+                                                    }
+                                                    ColliderShapeKind::Sphere => {
+                                                        if matches_filter(&filter, "Radius") {
+                                                            t.merge(kv_drag_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Radius",
+                                                                &mut node.collider.radius,
+                                                                0.05..=50.0,
+                                                                0.05,
+                                                                2,
+                                                                "",
+                                                            ));
+                                                        }
+                                                    }
+                                                    ColliderShapeKind::Capsule
+                                                    | ColliderShapeKind::Cylinder => {
+                                                        if matches_filter(&filter, "Radius") {
+                                                            t.merge(kv_drag_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Radius",
+                                                                &mut node.collider.radius,
+                                                                0.05..=50.0,
+                                                                0.05,
+                                                                2,
+                                                                "",
+                                                            ));
+                                                        }
+                                                        if matches_filter(&filter, "Height") {
+                                                            t.merge(kv_drag_row(
+                                                                ui,
+                                                                split_x,
+                                                                "Height",
+                                                                &mut node.collider.height,
+                                                                0.1..=100.0,
+                                                                0.05,
+                                                                2,
+                                                                "",
+                                                            ));
+                                                        }
+                                                    }
+                                                    ColliderShapeKind::None => {}
+                                                }
+                                                if matches_filter(&filter, "Offset") {
+                                                    t.merge(kv_vec3_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Offset",
+                                                        &mut node.collider.offset,
+                                                        0.05,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Trigger")
+                                                    || matches_filter(&filter, "Sensor")
+                                                {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Trigger / Sensor",
+                                                        &mut node.collider.is_trigger,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Collision Layer")
+                                                    || matches_filter(&filter, "Layer")
+                                                {
+                                                    kv_row(ui, split_x, "Collision Layer", |ui| {
+                                                        t.drag(ui.add_sized(
+                                                            vec2(
+                                                                ui.available_width().max(44.0),
+                                                                19.0,
+                                                            ),
+                                                            DragValue::new(
+                                                                &mut node.collider.collision_layer,
+                                                            )
+                                                            .range(1..=32),
+                                                        ));
+                                                    });
                                                 }
                                                 t
                                             },
@@ -2048,7 +2377,7 @@ fn section_bar(
     ui.painter()
         .rect_filled(hdr_rect, CornerRadius::same(4), hdr_fill);
     ui.painter()
-        .with_clip_rect(hdr_rect.shrink2(vec2(6.0, 0.0)))
+        .with_clip_rect(ui.clip_rect().intersect(hdr_rect.shrink2(vec2(6.0, 0.0))))
         .text(
             pos2(hdr_rect.left() + 6.0, hdr_rect.center().y),
             Align2::LEFT_CENTER,
@@ -2124,7 +2453,7 @@ fn kv_color_row(ui: &mut egui::Ui, split_x: f32, key: &str, rgb: [f32; 3]) -> bo
     kv_row(ui, split_x, key, |ui| {
         let w = ui.available_width().max(44.0);
         let (r, resp) = ui.allocate_exact_size(vec2(w, 19.0), Sense::click());
-        let painter = ui.painter().with_clip_rect(r);
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(r));
         painter.rect_filled(r, CornerRadius::same(4), Palette::BG_INPUT);
         painter.rect_stroke(
             r,
@@ -2174,7 +2503,7 @@ fn axis_drag_cell(
             .max_rect(cell_rect)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.set_clip_rect(cell_rect);
+            ui.shrink_clip_rect(cell_rect);
             apply_input_visuals(ui);
             track.drag(ui.add_sized(
                 cell_rect.size(),
@@ -2392,7 +2721,7 @@ fn fx_slider(
             .max_rect(slider_rect)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.set_clip_rect(slider_rect);
+            ui.shrink_clip_rect(slider_rect);
             apply_input_visuals(ui);
             ui.spacing_mut().slider_width = slider_w;
             track.drag(ui.add(Slider::new(val, range.clone()).show_value(false)));
@@ -2403,7 +2732,7 @@ fn fx_slider(
             .max_rect(dv_rect)
             .layout(Layout::left_to_right(Align::Center)),
         |ui| {
-            ui.set_clip_rect(dv_rect);
+            ui.shrink_clip_rect(dv_rect);
             apply_input_visuals(ui);
             track.drag(ui.add_sized(
                 dv_rect.size(),

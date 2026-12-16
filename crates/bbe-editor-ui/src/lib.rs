@@ -216,8 +216,15 @@ mod tests {
         assert!(!studio.bottom_expanded);
 
         assert!(studio.handle_back_pressed(&ctx, &mut actions));
-        assert!(studio.active_project.is_none());
+        assert!(studio.confirm_quit_open);
+        assert!(studio.any_modal_open());
+        assert!(studio.active_project.is_some());
 
+        assert!(studio.handle_back_pressed(&ctx, &mut actions));
+        assert!(!studio.confirm_quit_open);
+        assert!(!studio.any_modal_open());
+
+        studio.active_project = None;
         assert!(!studio.handle_back_pressed(&ctx, &mut actions));
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -1165,6 +1172,157 @@ mod tests {
                 .iter()
                 .any(|n| n.name == "Floor" && n.kind == NodeKind::Plane)
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_3d_primitives_have_colliders_and_floor_static_physics() {
+        for (kind, expected_shape) in [
+            (NodeKind::Cube, ColliderShapeKind::Box),
+            (NodeKind::Sphere, ColliderShapeKind::Sphere),
+            (NodeKind::Capsule, ColliderShapeKind::Capsule),
+            (NodeKind::Cylinder, ColliderShapeKind::Cylinder),
+            (NodeKind::Plane, ColliderShapeKind::Plane),
+        ] {
+            let node = SceneNode::new(10, Some(1), kind, kind.display_name());
+            assert!(node.collider.enabled, "{:?} must have collider enabled", kind);
+            assert_eq!(node.collider.shape, expected_shape);
+            assert!(node.mesh.cast_shadow);
+            assert!(node.mesh.receive_shadows);
+            assert!(!node.mesh.double_sided);
+        }
+
+        let doc = SceneDocument::from_template("Main", "empty_3d");
+        let floor = doc
+            .nodes
+            .iter()
+            .find(|n| n.name == "Floor" && n.kind == NodeKind::Plane)
+            .expect("Floor");
+        assert!(floor.physics.enabled);
+        assert!(floor.physics.is_static);
+        assert_eq!(floor.physics.body_type, BodyType3D::Static);
+        assert!(floor.collider.enabled);
+        assert_eq!(floor.collider.shape, ColliderShapeKind::Plane);
+
+        let hero = doc
+            .nodes
+            .iter()
+            .find(|n| n.name == "HeroCube" && n.kind == NodeKind::Cube)
+            .expect("HeroCube");
+        assert!(hero.collider.enabled);
+        assert_eq!(hero.collider.shape, ColliderShapeKind::Box);
+    }
+
+    #[test]
+    fn scrolled_properties_rows_stay_clipped_inside_panel() {
+        let root = temp_storage_dir("props_clip");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let settings = studio
+            .storage
+            .create_project("PropsClip", "empty_3d")
+            .expect("create");
+        studio.open_created_project(settings, "empty_3d");
+        let hero_id = studio
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Cube)
+            .expect("HeroCube")
+            .id;
+        studio.selected_node_id = Some(hero_id);
+
+        let ctx = egui::Context::default();
+        let screen = [1000, 360];
+        let ppp = 1.0;
+
+        let _ = run_headless_frame(&mut studio, &ctx, screen, ppp);
+        let area = Rect::from_min_size(pos2(6.0, 40.0), vec2(988.0, 292.0));
+        let docks = compute_dock_rects(area, &studio.panel_layout, false, false, false);
+        let props_rect = docks.right_rect;
+        let scroll_pt = pos2(props_rect.center().x, props_rect.center().y + 30.0);
+
+        let (_, full) = run_headless_frame_with_events(
+            &mut studio,
+            &ctx,
+            screen,
+            ppp,
+            vec![
+                egui::Event::PointerMoved(scroll_pt),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, -180.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        let header_bottom = props_rect.top() + 50.0;
+        let mut checked_any = false;
+        for clipped in &full.shapes {
+            let mut texts = Vec::new();
+            collect_shape_text_inner(&clipped.shape, &mut texts);
+            for label in ["Position", "Rotation", "Scale", "Roughness", "Metallic", "RigidBody", "Collider Enabled"] {
+                if texts.iter().any(|t| t == label) {
+                    checked_any = true;
+                    assert!(
+                        clipped.clip_rect.top() >= header_bottom - 2.0,
+                        "Property row '{}' clip_rect leaked above header: clip_rect={:?}, header_bottom={}",
+                        label,
+                        clipped.clip_rect,
+                        header_bottom
+                    );
+                    assert!(
+                        clipped.clip_rect.bottom() <= props_rect.bottom() + 2.0,
+                        "Property row '{}' clip_rect leaked below panel: clip_rect={:?}, panel_bottom={}",
+                        label,
+                        clipped.clip_rect,
+                        props_rect.bottom()
+                    );
+                }
+            }
+        }
+        assert!(checked_any, "Expected at least one property row shape to be inspected");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn view_mode_bar_flush_top_right_and_cube_stacked_below() {
+        let vp = Rect::from_min_size(pos2(200.0, 40.0), vec2(640.0, 400.0));
+        let bar = viewport::view_mode_bar_rect(vp);
+        let cube = viewport::orientation_cube_rect(vp);
+        assert!((bar.right() - (vp.right() - 8.0)).abs() < 0.5);
+        assert!((bar.top() - (vp.top() + 8.0)).abs() < 0.5);
+        assert!((cube.right() - (vp.right() - 8.0)).abs() < 0.5);
+        assert!(cube.top() >= bar.bottom() + 4.0);
+    }
+
+    #[test]
+    fn create_node_modal_does_not_autofocus_search_and_confirm_quit_works() {
+        let root = temp_storage_dir("create_and_quit");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let settings = studio
+            .storage
+            .create_project("QuitCheck", "empty_3d")
+            .expect("create");
+        studio.open_created_project(settings, "empty_3d");
+        studio.open_create_node_modal();
+        assert!(!studio.create_node_focus_search);
+        let ctx = egui::Context::default();
+        let out = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);
+        assert!(!out.wants_keyboard);
+
+        studio.add_node_popup_open = false;
+        studio.confirm_quit_open = true;
+        let _ = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);
+        let (_, full) = run_headless_frame_with_events(&mut studio, &ctx, [1280, 720], 1.0, Vec::new());
+        let leave_pt = find_text_rect_in_shapes(&full.shapes, "Save & Leave", None)
+            .expect("Save & Leave button must be rendered")
+            .center();
+        let _ = click_point(&mut studio, &ctx, [1280, 720], 1.0, leave_pt);
+        assert!(studio.active_project.is_none());
+        assert!(!studio.confirm_quit_open);
 
         let _ = std::fs::remove_dir_all(&root);
     }

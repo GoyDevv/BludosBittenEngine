@@ -35,7 +35,7 @@ pub fn show_draggable_modal(
     footer: impl FnOnce(&mut egui::Ui),
 ) -> ModalOutcome {
     let screen = ctx.screen_rect();
-    let mut closed = ctx.input(|i| i.key_pressed(Key::Escape));
+    let mut closed = !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(Key::Escape));
 
     Area::new(Id::new((id_salt, "scrim")))
         .order(Order::Middle)

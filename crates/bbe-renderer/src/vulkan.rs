@@ -67,6 +67,14 @@ pub fn pick_pre_transform(caps: &vk::SurfaceCapabilitiesKHR) -> vk::SurfaceTrans
     }
 }
 
+pub fn select_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+    if modes.contains(&vk::PresentModeKHR::MAILBOX) {
+        vk::PresentModeKHR::MAILBOX
+    } else {
+        vk::PresentModeKHR::FIFO
+    }
+}
+
 pub struct VulkanTriangleRenderer {
     _entry: ash::Entry,
     instance: ash::Instance,
@@ -218,6 +226,12 @@ impl VulkanTriangleRenderer {
         let image_count = (caps.min_image_count + 1)
             .min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
 
+        let present_modes = unsafe {
+            surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
+        }
+        .unwrap_or_default();
+        let present_mode = select_present_mode(&present_modes);
+
         let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
             .min_image_count(image_count)
@@ -229,7 +243,7 @@ impl VulkanTriangleRenderer {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(pick_pre_transform(&caps))
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(vk::PresentModeKHR::FIFO)
+            .present_mode(present_mode)
             .clipped(true);
 
         let swapchain = unsafe { swapchain_loader.create_swapchain(&swapchain_ci, None) }
@@ -561,5 +575,24 @@ impl Drop for VulkanTriangleRenderer {
             self.surface_loader.destroy_surface(self.surface, None);
             self.instance.destroy_instance(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_present_mode;
+    use ash::vk;
+
+    #[test]
+    fn select_present_mode_prefers_mailbox_over_fifo() {
+        assert_eq!(
+            select_present_mode(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::MAILBOX]),
+            vk::PresentModeKHR::MAILBOX
+        );
+        assert_eq!(
+            select_present_mode(&[vk::PresentModeKHR::FIFO, vk::PresentModeKHR::IMMEDIATE]),
+            vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(select_present_mode(&[]), vk::PresentModeKHR::FIFO);
     }
 }

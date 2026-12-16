@@ -291,6 +291,7 @@ pub struct BbeStudioUi {
     pub new_scene_modal: bool,
     pub settings_modal: bool,
     pub save_prefab_modal: bool,
+    pub confirm_quit_open: bool,
     pub prefab_name_buf: String,
     pub tilemap_erase_mode: bool,
     pub console_logs: Vec<ConsoleEntry>,
@@ -387,6 +388,7 @@ impl BbeStudioUi {
             new_scene_modal: false,
             settings_modal: false,
             save_prefab_modal: false,
+            confirm_quit_open: false,
             prefab_name_buf: String::new(),
             tilemap_erase_mode: false,
             console_logs: vec![ConsoleEntry {
@@ -413,7 +415,7 @@ impl BbeStudioUi {
             fps_text_cache: "60 fps".to_string(),
             fps_last_update_time: -1.0,
             cached_top_proj_key: None,
-            cached_top_proj_label: format!("{}  Project", icons::BOXES),
+            cached_top_proj_label: format!("{}  Project", icons::ARROW_LEFT),
             cached_status_left_key: (GizmoMode::Select, false, usize::MAX),
             cached_status_left: String::new(),
             cached_status_script_key: (ScriptTab::Main, String::new(), usize::MAX),
@@ -433,7 +435,7 @@ impl BbeStudioUi {
     pub fn open_create_node_modal(&mut self) {
         self.add_node_popup_open = true;
         self.create_node_search.clear();
-        self.create_node_focus_search = true;
+        self.create_node_focus_search = false;
     }
 
     pub fn any_modal_open(&self) -> bool {
@@ -444,6 +446,7 @@ impl BbeStudioUi {
             || self.rename_project_modal.is_some()
             || self.new_scene_modal
             || self.save_prefab_modal
+            || self.confirm_quit_open
     }
 
     pub fn handle_back_pressed(
@@ -453,6 +456,10 @@ impl BbeStudioUi {
     ) -> bool {
         if let Some(focused_id) = ctx.memory(|m| m.focused()) {
             ctx.memory_mut(|m| m.surrender_focus(focused_id));
+            return true;
+        }
+        if self.confirm_quit_open {
+            self.confirm_quit_open = false;
             return true;
         }
         if self.color_picker.is_some() {
@@ -500,11 +507,7 @@ impl BbeStudioUi {
             return true;
         }
         if self.active_project.is_some() {
-            if self.dirty {
-                self.save_active_scene();
-            }
-            self.active_project = None;
-            self.refresh_projects_cache();
+            self.confirm_quit_open = true;
             return true;
         }
         false
@@ -2025,7 +2028,7 @@ impl BbeStudioUi {
             self.cached_top_proj_label.clear();
             let _ = std::fmt::Write::write_fmt(
                 &mut self.cached_top_proj_label,
-                format_args!("{}  {proj_name}", icons::BOXES),
+                format_args!("{}  {proj_name}", icons::ARROW_LEFT),
             );
         }
         TopBottomPanel::top("bbe_top_menu_bar")
@@ -2038,7 +2041,7 @@ impl BbeStudioUi {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     let hub_btn = ui
                         .add(
                             Button::new(
@@ -2054,44 +2057,65 @@ impl BbeStudioUi {
                         )
                         .on_hover_text("Return to Project Hub");
                     if hub_btn.clicked() {
-                        if self.playtest_running {
-                            self.stop_playtest(actions);
-                        }
-                        if self.dirty {
-                            self.save_active_scene();
-                        }
-                        self.active_project = None;
-                        self.refresh_projects_cache();
+                        self.confirm_quit_open = true;
                         return;
                     }
 
-                    ui.add_space(4.0);
-                    let undo_col = if self.undo_stack.can_undo() {
-                        Palette::TEXT_PRIMARY
-                    } else {
-                        Palette::TEXT_MUTED
-                    };
+                    ui.add_space(2.0);
+                    let can_undo = self.undo_stack.can_undo();
                     if ui
                         .add_enabled(
-                            self.undo_stack.can_undo(),
-                            Button::new(RichText::new(icons::UNDO_2).size(12.0).color(undo_col))
-                                .frame(false),
+                            can_undo,
+                            Button::new(RichText::new(icons::UNDO_2).size(12.0).color(if can_undo {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::TEXT_MUTED
+                            }))
+                            .fill(if can_undo {
+                                Palette::BG_SURFACE
+                            } else {
+                                Palette::BG_BAR
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if can_undo {
+                                    Palette::BORDER
+                                } else {
+                                    Palette::ROW_SEP
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(vec2(26.0, 24.0)),
                         )
                         .on_hover_text("Undo (Ctrl+Z)")
                         .clicked()
                     {
                         self.undo();
                     }
-                    let redo_col = if self.undo_stack.can_redo() {
-                        Palette::TEXT_PRIMARY
-                    } else {
-                        Palette::TEXT_MUTED
-                    };
+                    let can_redo = self.undo_stack.can_redo();
                     if ui
                         .add_enabled(
-                            self.undo_stack.can_redo(),
-                            Button::new(RichText::new(icons::REDO_2).size(12.0).color(redo_col))
-                                .frame(false),
+                            can_redo,
+                            Button::new(RichText::new(icons::REDO_2).size(12.0).color(if can_redo {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::TEXT_MUTED
+                            }))
+                            .fill(if can_redo {
+                                Palette::BG_SURFACE
+                            } else {
+                                Palette::BG_BAR
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if can_redo {
+                                    Palette::BORDER
+                                } else {
+                                    Palette::ROW_SEP
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(vec2(26.0, 24.0)),
                         )
                         .on_hover_text("Redo (Ctrl+Shift+Z)")
                         .clicked()
@@ -2107,7 +2131,21 @@ impl BbeStudioUi {
                                     Palette::TEXT_PRIMARY
                                 }),
                             )
-                            .frame(false),
+                            .fill(if self.dirty {
+                                Color32::from_rgba_unmultiplied(0xF5, 0x9E, 0x0B, 34)
+                            } else {
+                                Palette::BG_SURFACE
+                            })
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if self.dirty {
+                                    Palette::WARNING
+                                } else {
+                                    Palette::BORDER
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(5))
+                            .min_size(vec2(26.0, 24.0)),
                         )
                         .on_hover_text(if self.dirty {
                             "Save Scene (Unsaved, Ctrl+S)"
@@ -3245,6 +3283,114 @@ impl BbeStudioUi {
                 self.save_prefab_modal = false;
             } else if close {
                 self.save_prefab_modal = false;
+            }
+        }
+
+        if self.confirm_quit_open {
+            let proj_name = self
+                .active_project
+                .as_deref()
+                .unwrap_or("current project")
+                .to_string();
+            let is_dirty = self.dirty;
+            let mut save_and_leave = false;
+            let mut leave_unsaved = false;
+            let mut cancel = false;
+            let title = format!("{}  Leave Project?", icons::ARROW_LEFT);
+            let outcome = show_draggable_modal(
+                ctx,
+                "bbe_confirm_quit_modal",
+                &title,
+                vec2(356.0, 152.0),
+                false,
+                |ui| {
+                    ui.style_mut().interaction.selectable_labels = false;
+                    let msg = if is_dirty {
+                        format!(
+                            "You have unsaved changes in '{proj_name}'. Save before returning to the Project Hub?"
+                        )
+                    } else {
+                        format!("Return to the Project Hub and close '{proj_name}'?")
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(msg).size(11.0).color(Palette::TEXT_PRIMARY))
+                            .wrap()
+                            .selectable(false),
+                    );
+                },
+                |ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Save & Leave")
+                                    .size(10.5)
+                                    .strong()
+                                    .color(Palette::BG_DEEP),
+                            )
+                            .fill(Palette::ACCENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(96.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        save_and_leave = true;
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Leave Without Saving")
+                                    .size(10.5)
+                                    .color(Palette::WARNING),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(126.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        leave_unsaved = true;
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Cancel")
+                                    .size(10.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(vec2(62.0, 26.0)),
+                        )
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                },
+            );
+            if outcome.closed {
+                cancel = true;
+            }
+            if save_and_leave {
+                if self.playtest_running {
+                    self.stop_playtest(actions);
+                }
+                self.save_active_scene();
+                self.active_project = None;
+                self.confirm_quit_open = false;
+                self.refresh_projects_cache();
+            } else if leave_unsaved {
+                if self.playtest_running {
+                    self.stop_playtest(actions);
+                }
+                self.dirty = false;
+                self.active_project = None;
+                self.confirm_quit_open = false;
+                self.refresh_projects_cache();
+            } else if cancel {
+                self.confirm_quit_open = false;
             }
         }
     }

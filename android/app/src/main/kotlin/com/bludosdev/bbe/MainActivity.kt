@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
@@ -26,6 +28,8 @@ import android.view.inputmethod.InputMethodManager
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 object BbeNativeBridge {
     init {
@@ -402,20 +406,58 @@ private class StudioSurfaceView(
     }
 }
 
-class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCallback {
+class MainActivity : Activity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: StudioSurfaceView
-    private var surfaceReady = false
-    private var resumed = false
-    private var frameScheduled = false
+    private lateinit var renderThread: HandlerThread
+    private lateinit var renderHandler: Handler
+    private var renderSurfaceReady = false
+    private var renderResumed = false
+    private var renderFrameScheduled = false
+    @Volatile
     private var lastWantsKeyboard = false
     private var imeWasVisible = false
+    @Volatile
     private var lastKbToggleMs = 0L
     private var backInvokedCallback: OnBackInvokedCallback? = null
+
+    private val renderFrameCallback = Choreographer.FrameCallback {
+        renderFrameScheduled = false
+        if (!renderResumed || !renderSurfaceReady) {
+            return@FrameCallback
+        }
+        val wantsKb = BbeNativeBridge.studioRenderFrame()
+        val nowMs = SystemClock.uptimeMillis()
+        if (wantsKb != lastWantsKeyboard && nowMs - lastKbToggleMs >= 180L) {
+            lastWantsKeyboard = wantsKb
+            lastKbToggleMs = nowMs
+            runOnUiThread {
+                toggleSoftKeyboard(wantsKb)
+            }
+        }
+        if (BbeNativeBridge.studioShouldStopAudio()) {
+            BbeAudioPlayer.stopAll()
+        }
+        val cues = BbeNativeBridge.drainPlaytestAudioCues()
+        var idx = 0
+        while (idx + 3 < cues.size) {
+            BbeAudioPlayer.playCue(
+                soundId = cues[idx].toInt(),
+                volume = cues[idx + 1],
+                pitch = cues[idx + 2],
+                looping = cues[idx + 3] > 0.5f
+            )
+            idx += 4
+        }
+        scheduleRenderFrameOnThread()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         applyStorageRoot()
         requestAllFilesAccessIfNeeded()
+
+        renderThread = HandlerThread("BbeRenderThread").apply { start() }
+        renderHandler = Handler(renderThread.looper)
 
         surfaceView = StudioSurfaceView(this) { handleImeDone() }
         surfaceView.holder.addCallback(this)
@@ -424,8 +466,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
             if (imeWasVisible && !imeVisible) {
                 lastWantsKeyboard = false
                 lastKbToggleMs = SystemClock.uptimeMillis()
-                BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, true)
-                BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, false)
             }
             imeWasVisible = imeVisible
             view.onApplyWindowInsets(insets)
@@ -447,28 +487,42 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
 
     override fun onResume() {
         super.onResume()
-        resumed = true
         applyStorageRoot()
         enableImmersiveMode()
-        scheduleFrameLoop()
+        renderHandler.post {
+            renderResumed = true
+            scheduleRenderFrameOnThread()
+        }
     }
 
     override fun onPause() {
-        resumed = false
-        stopFrameLoop()
-        dispatchEscapeKey()
+        runOnRenderThreadSync(1500L) {
+            renderResumed = false
+            stopRenderFrameOnThread()
+            BbeNativeBridge.studioAutoSave()
+        }
         toggleSoftKeyboard(false)
         lastWantsKeyboard = false
         imeWasVisible = false
         lastKbToggleMs = SystemClock.uptimeMillis()
-        BbeNativeBridge.studioAutoSave()
         BbeAudioPlayer.stopAll()
         super.onPause()
     }
 
     override fun onDestroy() {
-        stopFrameLoop()
         surfaceView.holder.removeCallback(this)
+        runOnRenderThreadSync(1500L) {
+            renderResumed = false
+            renderSurfaceReady = false
+            stopRenderFrameOnThread()
+            BbeNativeBridge.studioOnSurfaceDestroyed()
+        }
+        renderThread.quitSafely()
+        try {
+            renderThread.join(1500L)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         BbeAudioPlayer.stopAll()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backInvokedCallback?.let { callback ->
@@ -498,64 +552,54 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        val surface = holder.surface
         val frame = holder.surfaceFrame
         val w = frame.width().coerceAtLeast(1)
         val h = frame.height().coerceAtLeast(1)
         val density = resources.displayMetrics.density
-        BbeNativeBridge.studioOnSurfaceCreated(holder.surface, w, h, density)
-        surfaceReady = true
-        scheduleFrameLoop()
+        renderHandler.post {
+            if (surface.isValid) {
+                BbeNativeBridge.studioOnSurfaceCreated(surface, w, h, density)
+                renderSurfaceReady = true
+                scheduleRenderFrameOnThread()
+            }
+        }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        val w = width.coerceAtLeast(1)
+        val h = height.coerceAtLeast(1)
         val density = resources.displayMetrics.density
-        BbeNativeBridge.studioOnSurfaceChanged(width.coerceAtLeast(1), height.coerceAtLeast(1), density)
+        renderHandler.post {
+            if (renderSurfaceReady) {
+                BbeNativeBridge.studioOnSurfaceChanged(w, h, density)
+            }
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        surfaceReady = false
-        stopFrameLoop()
-        BbeNativeBridge.studioOnSurfaceDestroyed()
+        runOnRenderThreadSync(3000L) {
+            renderSurfaceReady = false
+            stopRenderFrameOnThread()
+            BbeNativeBridge.studioOnSurfaceDestroyed()
+        }
     }
 
-    override fun doFrame(frameTimeNanos: Long) {
-        frameScheduled = false
-        if (!resumed || !surfaceReady) {
-            return
-        }
-        val wantsKb = BbeNativeBridge.studioRenderFrame()
-        if (wantsKb != lastWantsKeyboard) {
-            val nowMs = SystemClock.uptimeMillis()
-            if (nowMs - lastKbToggleMs >= 180L) {
-                lastWantsKeyboard = wantsKb
-                lastKbToggleMs = nowMs
-                toggleSoftKeyboard(wantsKb)
+    private fun runOnRenderThreadSync(timeoutMs: Long, action: () -> Unit) {
+        val latch = CountDownLatch(1)
+        val posted = renderHandler.post {
+            try {
+                action()
+            } finally {
+                latch.countDown()
             }
         }
-        if (BbeNativeBridge.studioShouldStopAudio()) {
-            BbeAudioPlayer.stopAll()
-        }
-        val cues = BbeNativeBridge.drainPlaytestAudioCues()
-        var idx = 0
-        while (idx + 3 < cues.size) {
-            BbeAudioPlayer.playCue(
-                soundId = cues[idx].toInt(),
-                volume = cues[idx + 1],
-                pitch = cues[idx + 2],
-                looping = cues[idx + 3] > 0.5f
-            )
-            idx += 4
-        }
-        scheduleFrameLoop()
-    }
-
-    private fun dispatchEscapeKey() {
-        BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, true)
-        BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, false)
-        if (lastWantsKeyboard) {
-            lastWantsKeyboard = false
-            lastKbToggleMs = SystemClock.uptimeMillis()
-            toggleSoftKeyboard(false)
+        if (posted) {
+            try {
+                latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
         }
     }
 
@@ -569,17 +613,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         }
     }
 
-    private fun scheduleFrameLoop() {
-        if (!frameScheduled && resumed && surfaceReady) {
-            frameScheduled = true
-            Choreographer.getInstance().postFrameCallback(this)
+    private fun scheduleRenderFrameOnThread() {
+        if (!renderFrameScheduled && renderResumed && renderSurfaceReady) {
+            renderFrameScheduled = true
+            Choreographer.getInstance().postFrameCallback(renderFrameCallback)
         }
     }
 
-    private fun stopFrameLoop() {
-        if (frameScheduled) {
-            frameScheduled = false
-            Choreographer.getInstance().removeFrameCallback(this)
+    private fun stopRenderFrameOnThread() {
+        if (renderFrameScheduled) {
+            renderFrameScheduled = false
+            Choreographer.getInstance().removeFrameCallback(renderFrameCallback)
         }
     }
 

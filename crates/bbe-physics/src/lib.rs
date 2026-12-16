@@ -104,6 +104,7 @@ pub enum ColliderShape {
     CapsuleY { half_height: f32, radius: f32 },
     CapsuleX { half_height: f32, radius: f32 },
     CapsuleZ { half_height: f32, radius: f32 },
+    Cylinder { half_height: f32, radius: f32 },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -138,6 +139,13 @@ impl ColliderDesc {
 
     pub fn capsule_y(half_height: f32, radius: f32) -> Self {
         Self::new(ColliderShape::CapsuleY {
+            half_height,
+            radius,
+        })
+    }
+
+    pub fn cylinder(half_height: f32, radius: f32) -> Self {
+        Self::new(ColliderShape::Cylinder {
             half_height,
             radius,
         })
@@ -181,6 +189,7 @@ impl PhysicsWorld {
         let mut inner = RapierWorld::new();
         inner.gravity = to_rapier_vec(gravity);
         inner.integration_parameters.dt = fixed_dt;
+        inner.integration_parameters.num_solver_iterations = 8;
         Self {
             inner,
             fixed_dt,
@@ -209,6 +218,14 @@ impl PhysicsWorld {
     pub fn set_max_substeps(&mut self, max_substeps: u32) {
         assert!(max_substeps > 0);
         self.max_substeps = max_substeps;
+    }
+
+    pub fn set_solver_iterations(&mut self, iters: usize) {
+        self.inner.integration_parameters.num_solver_iterations = iters.max(1);
+    }
+
+    pub fn solver_iterations(&self) -> usize {
+        self.inner.integration_parameters.num_solver_iterations
     }
 
     pub fn body_count(&self) -> usize {
@@ -277,6 +294,13 @@ impl PhysicsWorld {
                 assert!(half_height >= 0.0 && radius > 0.0);
                 ColliderBuilder::capsule_z(half_height, radius)
             }
+            ColliderShape::Cylinder {
+                half_height,
+                radius,
+            } => {
+                assert!(half_height > 0.0 && radius > 0.0);
+                ColliderBuilder::cylinder(half_height, radius)
+            }
         };
         builder = builder
             .density(desc.density)
@@ -336,9 +360,54 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn set_angular_velocity(&mut self, body: BodyHandle, velocity: Vec3) -> bool {
+        if let Some(rb) = self.inner.bodies.get_mut(body.0) {
+            rb.set_angvel(to_rapier_vec(velocity), true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply_force(&mut self, body: BodyHandle, force: Vec3) -> bool {
+        if let Some(rb) = self.inner.bodies.get_mut(body.0) {
+            rb.add_force(to_rapier_vec(force), true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply_torque(&mut self, body: BodyHandle, torque: Vec3) -> bool {
+        if let Some(rb) = self.inner.bodies.get_mut(body.0) {
+            rb.add_torque(to_rapier_vec(torque), true);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn apply_impulse(&mut self, body: BodyHandle, impulse: Vec3) -> bool {
         if let Some(rb) = self.inner.bodies.get_mut(body.0) {
             rb.apply_impulse(to_rapier_vec(impulse), true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply_impulse_at_point(&mut self, body: BodyHandle, impulse: Vec3, point: Vec3) -> bool {
+        if let Some(rb) = self.inner.bodies.get_mut(body.0) {
+            rb.apply_impulse_at_point(to_rapier_vec(impulse), to_rapier_vec(point), true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn wake_body(&mut self, body: BodyHandle) -> bool {
+        if let Some(rb) = self.inner.bodies.get_mut(body.0) {
+            rb.wake_up(true);
             true
         } else {
             false
@@ -522,5 +591,153 @@ mod tests {
 
         let transform = world.body_transform(kin).unwrap();
         assert!((transform.position.x - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn cylinder_collider_falls_and_rests_on_ground() {
+        let mut world = PhysicsWorld::default();
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(20.0, 0.5, 20.0)),
+        );
+        let (cyl, cyl_col) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 3.0, 0.0)),
+            ColliderDesc::cylinder(0.6, 0.4),
+        );
+
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+
+        let tr = world.body_transform(cyl).unwrap();
+        assert!(
+            (tr.position.y - 0.6).abs() < 0.06,
+            "expected cylinder resting near y=0.6, got {}",
+            tr.position.y
+        );
+        assert!(tr.linear_velocity.y.abs() < 0.1);
+
+        world.sync_queries();
+        let hit = world
+            .raycast(Vec3::new(0.0, 0.6, 4.0), Vec3::new(0.0, 0.0, -1.0), 10.0, true)
+            .expect("expected raycast hit on cylinder");
+        assert_eq!(hit.body, Some(cyl));
+        assert_eq!(hit.collider, cyl_col);
+        assert!((hit.distance - 3.6).abs() < 0.05);
+    }
+
+    #[test]
+    fn angular_torque_force_and_impulse_at_point_drive_body() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO, 1.0 / 60.0);
+        let (body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::ZERO),
+            ColliderDesc::cuboid(Vec3::new(0.5, 0.5, 0.5)),
+        );
+
+        assert!(world.wake_body(body));
+        assert!(world.apply_torque(body, Vec3::new(0.0, 8.0, 0.0)));
+        for _ in 0..10 {
+            world.step(1.0 / 60.0);
+        }
+        let after_torque = world.body_transform(body).unwrap();
+        assert!(
+            after_torque.angular_velocity.y > 0.5,
+            "expected positive Y spin from torque, got {:?}",
+            after_torque.angular_velocity
+        );
+
+        assert!(world.set_angular_velocity(body, Vec3::new(0.0, 0.0, 3.0)));
+        world.step(1.0 / 60.0);
+        let after_angvel = world.body_transform(body).unwrap();
+        assert!((after_angvel.angular_velocity.z - 3.0).abs() < 0.1);
+
+        assert!(world.apply_force(body, Vec3::new(20.0, 0.0, 0.0)));
+        world.step(1.0 / 60.0);
+        let after_force = world.body_transform(body).unwrap();
+        assert!(after_force.linear_velocity.x > 0.1);
+
+        assert!(world.apply_impulse_at_point(
+            body,
+            Vec3::new(0.0, 0.0, 4.0),
+            after_force.position + Vec3::new(0.5, 0.0, 0.0),
+        ));
+        world.step(1.0 / 60.0);
+        let after_imp = world.body_transform(body).unwrap();
+        assert!(after_imp.linear_velocity.z > 1.0);
+        assert!(after_imp.angular_velocity.y.abs() > 0.5);
+    }
+
+    #[test]
+    fn five_cube_tower_stacks_stably_under_gravity() {
+        let mut world = PhysicsWorld::default();
+        assert!(world.solver_iterations() >= 8);
+        world.set_solver_iterations(10);
+        assert_eq!(world.solver_iterations(), 10);
+
+        let mut floor_col = ColliderDesc::cuboid(Vec3::new(25.0, 0.5, 25.0));
+        floor_col.friction = 0.8;
+        world.add_body_with_collider(RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)), floor_col);
+
+        let mut cubes = Vec::new();
+        for i in 0..5 {
+            let mut body = RigidBodyDesc::dynamic(Vec3::new(0.0, 0.5 + i as f32, 0.0));
+            body.linear_damping = 0.05;
+            body.angular_damping = 0.1;
+            let mut col = ColliderDesc::cuboid(Vec3::new(0.5, 0.5, 0.5));
+            col.friction = 0.75;
+            col.restitution = 0.05;
+            let (handle, _) = world.add_body_with_collider(body, col);
+            cubes.push(handle);
+        }
+
+        for _ in 0..240 {
+            world.step(1.0 / 60.0);
+        }
+
+        for (i, &handle) in cubes.iter().enumerate() {
+            let tr = world.body_transform(handle).unwrap();
+            let expected_y = 0.5 + i as f32;
+            assert!(
+                (tr.position.y - expected_y).abs() < 0.12,
+                "cube {i} drifted vertically: expected ~{expected_y}, got {}",
+                tr.position.y
+            );
+            assert!(
+                tr.position.x.abs() < 0.15 && tr.position.z.abs() < 0.15,
+                "cube {i} toppled horizontally: pos={:?}",
+                tr.position
+            );
+        }
+    }
+
+    #[test]
+    fn ccd_fast_projectile_impacts_thin_wall_without_tunneling() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO, 1.0 / 60.0);
+        let mut wall_col = ColliderDesc::cuboid(Vec3::new(0.05, 5.0, 5.0));
+        wall_col.restitution = 0.4;
+        world.add_body_with_collider(RigidBodyDesc::fixed(Vec3::new(5.0, 0.0, 0.0)), wall_col);
+
+        let mut bullet_desc = RigidBodyDesc::dynamic(Vec3::new(0.0, 0.0, 0.0));
+        bullet_desc.linear_velocity = Vec3::new(150.0, 0.0, 0.0);
+        bullet_desc.ccd_enabled = true;
+        let mut bullet_col = ColliderDesc::sphere(0.15);
+        bullet_col.restitution = 0.4;
+        let (bullet, _) = world.add_body_with_collider(bullet_desc, bullet_col);
+
+        for _ in 0..10 {
+            world.step(1.0 / 60.0);
+        }
+
+        let tr = world.body_transform(bullet).unwrap();
+        assert!(
+            tr.position.x < 5.0,
+            "CCD projectile tunneled through thin wall: x={}",
+            tr.position.x
+        );
+        assert!(
+            tr.linear_velocity.x <= 0.0,
+            "expected projectile to bounce or stop at wall, got vx={}",
+            tr.linear_velocity.x
+        );
     }
 }

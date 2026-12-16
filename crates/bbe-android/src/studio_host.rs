@@ -342,14 +342,37 @@ impl StudioHost {
                     scene.node_scripts.insert(nid, node.script_source.clone());
                 }
             }
-            if node.kind.is_3d_mesh() && node.physics.enabled {
-                scene.set_node_physics(
+            if node.kind.is_3d_mesh() && (node.physics.enabled || node.collider.enabled) {
+                let is_static = if node.physics.enabled {
+                    node.physics.is_static || node.physics.body_type == bbe_editor_ui::BodyType3D::Static
+                } else {
+                    true
+                };
+                let collider_shape = match node.collider.shape {
+                    bbe_editor_ui::ColliderShapeKind::Box => 1,
+                    bbe_editor_ui::ColliderShapeKind::Sphere => 2,
+                    bbe_editor_ui::ColliderShapeKind::Capsule => 3,
+                    bbe_editor_ui::ColliderShapeKind::Cylinder => 4,
+                    _ => 0,
+                };
+                scene.set_node_physics_config(
                     nid,
-                    true,
-                    node.physics.is_static,
-                    node.physics.mass,
-                    node.physics.restitution,
-                    node.physics.gravity_scale,
+                    bbe_engine::playtest::PhysicsBodyConfig {
+                        shape_kind: 0,
+                        enabled: true,
+                        is_static,
+                        mass: node.physics.mass,
+                        restitution: node.physics.restitution,
+                        gravity_scale: node.physics.gravity_scale,
+                        friction: node.collider.friction,
+                        linear_damping: node.physics.linear_damping,
+                        angular_damping: node.physics.angular_damping,
+                        ccd_enabled: node.physics.ccd_enabled,
+                        lock_rotation: node.physics.lock_rotation,
+                        collider_enabled: node.collider.enabled,
+                        collider_shape,
+                        is_sensor: node.collider.is_trigger,
+                    },
                 );
             }
             match node.kind {

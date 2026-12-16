@@ -15,7 +15,7 @@ use crate::quirks::{DeviceQuirks, DeviceTier};
 use crate::skybox::{
     AtmosphereParams, AtmosphereUniform, SKYBOX_LUT_WGSL, bake_atmosphere_sh,
 };
-use crate::vulkan::{pick_pre_transform, select_depth_format};
+use crate::vulkan::{pick_pre_transform, select_depth_format, select_present_mode};
 use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
 use bbe_core::{Mat4, Quat, Vec3};
@@ -359,6 +359,14 @@ struct ShadowCacheKey {
     index_count: u32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GizmoCacheKey {
+    mode: u32,
+    active_axis: u32,
+    origin: [u32; 3],
+    scale: u32,
+}
+
 struct ImageAlloc {
     image: vk::Image,
     memory: vk::DeviceMemory,
@@ -475,6 +483,10 @@ pub struct VulkanLiveRenderer {
     mesh_dirty: bool,
     shadow_dirty: bool,
     last_shadow_key: Option<ShadowCacheKey>,
+    cached_gizmo_key: Option<GizmoCacheKey>,
+    cached_gizmo_verts: Vec<GizmoVertex>,
+    cached_gizmo_indices: Vec<u32>,
+    gizmo_slot_keys: [Option<GizmoCacheKey>; FRAMES_IN_FLIGHT],
     pub quirks: DeviceQuirks,
 }
 
@@ -1601,6 +1613,10 @@ impl VulkanLiveRenderer {
             mesh_dirty: false,
             shadow_dirty: true,
             last_shadow_key: None,
+            cached_gizmo_key: None,
+            cached_gizmo_verts: Vec::new(),
+            cached_gizmo_indices: Vec::new(),
+            gizmo_slot_keys: [None; FRAMES_IN_FLIGHT],
             quirks,
         })
     }
@@ -1997,15 +2013,36 @@ impl VulkanLiveRenderer {
                     (cam_pos - Vec3::from_array(origin)).length() * 0.125
                 };
                 let gizmo_scale = raw_scale.clamp(0.30, 2.0);
-                let (verts, indices) = match self.params.gizmo_mode {
-                    1 => build_translate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
-                    2 => build_rotate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
-                    3 => build_scale_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
-                    _ => (Vec::new(), Vec::new()),
+                let gizmo_key = GizmoCacheKey {
+                    mode: self.params.gizmo_mode,
+                    active_axis: self.params.active_gizmo_axis,
+                    origin: [
+                        origin[0].to_bits(),
+                        origin[1].to_bits(),
+                        origin[2].to_bits(),
+                    ],
+                    scale: gizmo_scale.to_bits(),
                 };
-                if verts.len() <= GIZMO_MAX_VERTICES
-                    && indices.len() <= GIZMO_MAX_INDICES
-                    && !indices.is_empty()
+                if self.cached_gizmo_key != Some(gizmo_key) {
+                    let (verts, indices) = match self.params.gizmo_mode {
+                        1 => build_translate_gizmo(
+                            origin,
+                            gizmo_scale,
+                            self.params.active_gizmo_axis,
+                        ),
+                        2 => {
+                            build_rotate_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis)
+                        }
+                        3 => build_scale_gizmo(origin, gizmo_scale, self.params.active_gizmo_axis),
+                        _ => (Vec::new(), Vec::new()),
+                    };
+                    self.cached_gizmo_verts = verts;
+                    self.cached_gizmo_indices = indices;
+                    self.cached_gizmo_key = Some(gizmo_key);
+                }
+                if self.cached_gizmo_verts.len() <= GIZMO_MAX_VERTICES
+                    && self.cached_gizmo_indices.len() <= GIZMO_MAX_INDICES
+                    && !self.cached_gizmo_indices.is_empty()
                 {
                     let gizmo_u = GizmoUniform {
                         view_proj: scene_u.view_proj,
@@ -2015,9 +2052,20 @@ impl VulkanLiveRenderer {
                         &self.gizmo_ubos[fi],
                         std::slice::from_ref(&gizmo_u),
                     )?;
-                    write_buffer_data(&self.device, &self.gizmo_vbs[fi], &verts)?;
-                    write_buffer_data(&self.device, &self.gizmo_ibs[fi], &indices)?;
-                    gizmo_index_count = indices.len() as u32;
+                    if self.gizmo_slot_keys[fi] != Some(gizmo_key) {
+                        write_buffer_data(
+                            &self.device,
+                            &self.gizmo_vbs[fi],
+                            &self.cached_gizmo_verts,
+                        )?;
+                        write_buffer_data(
+                            &self.device,
+                            &self.gizmo_ibs[fi],
+                            &self.cached_gizmo_indices,
+                        )?;
+                        self.gizmo_slot_keys[fi] = Some(gizmo_key);
+                    }
+                    gizmo_index_count = self.cached_gizmo_indices.len() as u32;
                 }
             }
         }
@@ -2145,21 +2193,6 @@ impl VulkanLiveRenderer {
                 self.device.cmd_set_viewport(cmd, 0, &viewport);
                 self.device.cmd_set_scissor(cmd, 0, &scissor);
 
-                self.device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.sky_pipeline,
-                );
-                self.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.sky_pipeline_layout,
-                    0,
-                    &[self.sky_sets[fi]],
-                    &[],
-                );
-                self.device.cmd_draw(cmd, 3, 1, 0, 0);
-
                 if self.index_count > 0 {
                     self.device.cmd_bind_pipeline(
                         cmd,
@@ -2189,6 +2222,21 @@ impl VulkanLiveRenderer {
                     self.device
                         .cmd_draw_indexed(cmd, self.index_count, 1, 0, 0, 0);
                 }
+
+                self.device.cmd_bind_pipeline(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.sky_pipeline,
+                );
+                self.device.cmd_bind_descriptor_sets(
+                    cmd,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    self.sky_pipeline_layout,
+                    0,
+                    &[self.sky_sets[fi]],
+                    &[],
+                );
+                self.device.cmd_draw(cmd, 3, 1, 0, 0);
 
                 if self.params.show_grid {
                     self.device.cmd_bind_pipeline(
@@ -2696,14 +2744,11 @@ fn compute_hdr_extent(
         Some((_, sc)) => (sc.extent.width.min(max_w), sc.extent.height.min(max_h)),
         None => (max_w, max_h),
     };
-    let scale = match tier {
-        DeviceTier::Low => 0.75_f32,
-        DeviceTier::Mid | DeviceTier::Flagship => 1.0_f32,
-    };
+    let _ = tier;
     let min_w = HDR_MIN_EXTENT.min(max_w);
     let min_h = HDR_MIN_EXTENT.min(max_h);
-    let width = ((base_w as f32 * scale).round() as u32).clamp(min_w, max_w);
-    let height = ((base_h as f32 * scale).round() as u32).clamp(min_h, max_h);
+    let width = base_w.clamp(min_w, max_w);
+    let height = base_h.clamp(min_h, max_h);
     vk::Extent2D { width, height }
 }
 
@@ -3582,6 +3627,12 @@ fn create_swapchain_bundle(
         vk::CompositeAlphaFlagsKHR::INHERIT
     };
 
+    let present_modes = unsafe {
+        surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
+    }
+    .unwrap_or_default();
+    let present_mode = select_present_mode(&present_modes);
+
     let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
         .min_image_count(image_count)
@@ -3593,7 +3644,7 @@ fn create_swapchain_bundle(
         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
         .pre_transform(pick_pre_transform(&caps))
         .composite_alpha(composite_alpha)
-        .present_mode(vk::PresentModeKHR::FIFO)
+        .present_mode(present_mode)
         .clipped(true)
         .old_swapchain(old_swapchain);
 
@@ -4288,8 +4339,9 @@ fn create_sky_pipeline(
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(false)
-        .depth_write_enable(false);
+        .depth_test_enable(true)
+        .depth_write_enable(false)
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
     let blend_att = [vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::RGBA)];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
@@ -4956,8 +5008,8 @@ mod tests {
         };
         let sub_vp = super::resolve_viewport_3d(Some([200.0, 48.0, 1600.0, 900.0]), swapchain);
         let low = super::compute_hdr_extent(sub_vp, swapchain, crate::quirks::DeviceTier::Low);
-        assert_eq!(low.width, 1200);
-        assert_eq!(low.height, 675);
+        assert_eq!(low.width, 1600);
+        assert_eq!(low.height, 900);
 
         let mid = super::compute_hdr_extent(sub_vp, swapchain, crate::quirks::DeviceTier::Mid);
         assert_eq!(mid.width, 1600);

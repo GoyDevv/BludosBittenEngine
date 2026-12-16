@@ -31,18 +31,24 @@ pub fn gizmo_toolbar_rect(vp_rect: Rect) -> Rect {
 }
 
 pub fn view_mode_bar_rect(vp_rect: Rect) -> Rect {
-    let bar_w = 178.0_f32.min((vp_rect.width() - 118.0).max(110.0));
+    let bar_w = 160.0_f32.min((vp_rect.width() - 54.0).max(110.0));
     let bar_h = 26.0;
-    let bar_x = (vp_rect.right() - 74.0 - bar_w).max(vp_rect.left() + 46.0);
+    let bar_x = (vp_rect.right() - bar_w - 8.0).max(vp_rect.left() + 46.0);
     Rect::from_min_size(pos2(bar_x, vp_rect.top() + 8.0), vec2(bar_w, bar_h))
 }
 
 pub fn orientation_cube_rect(vp_rect: Rect) -> Rect {
     let cube_size = 60.0;
+    let show_bar = vp_rect.width() >= 220.0 && vp_rect.height() >= 52.0;
+    let cube_y = if show_bar {
+        vp_rect.top() + 40.0
+    } else {
+        vp_rect.top() + 8.0
+    };
     Rect::from_min_size(
         pos2(
             (vp_rect.right() - cube_size - 8.0).max(vp_rect.left() + 4.0),
-            (vp_rect.top() + 8.0).min((vp_rect.bottom() - cube_size - 4.0).max(vp_rect.top())),
+            cube_y.min((vp_rect.bottom() - cube_size - 4.0).max(vp_rect.top())),
         ),
         vec2(cube_size, cube_size),
     )
@@ -323,9 +329,13 @@ fn render_view_mode_bar(
         consumed = true;
     }
 
-    ui.scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
-        ui.set_clip_rect(vp_rect);
-        Frame::new()
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(bar_rect)
+            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            ui.shrink_clip_rect(vp_rect);
+            Frame::new()
             .fill(Color32::from_rgba_unmultiplied(0x14, 0x15, 0x1A, 228))
             .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
             .corner_radius(CornerRadius::same(6))
@@ -371,7 +381,8 @@ fn render_view_mode_bar(
                     }
                 });
             });
-    });
+        },
+    );
 
     consumed
 }
@@ -395,6 +406,116 @@ fn view_mode_chip(ui: &mut egui::Ui, label: &str, active: bool, tip: &str) -> bo
         )
         .on_hover_text(tip);
     resp.clicked()
+}
+
+fn cube_glyph_strokes(ch: u8) -> &'static [&'static [(f32, f32)]] {
+    match ch {
+        b'A' => &[
+            &[(0.0, 0.0), (0.5, 1.0), (1.0, 0.0)],
+            &[(0.18, 0.36), (0.82, 0.36)],
+        ],
+        b'B' => &[
+            &[
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (0.72, 1.0),
+                (0.95, 0.85),
+                (0.95, 0.62),
+                (0.72, 0.50),
+                (0.0, 0.50),
+            ],
+            &[
+                (0.72, 0.50),
+                (1.0, 0.38),
+                (1.0, 0.14),
+                (0.72, 0.0),
+                (0.0, 0.0),
+            ],
+        ],
+        b'C' => &[&[
+            (1.0, 0.82),
+            (0.72, 1.0),
+            (0.28, 1.0),
+            (0.0, 0.78),
+            (0.0, 0.22),
+            (0.28, 0.0),
+            (0.72, 0.0),
+            (1.0, 0.18),
+        ]],
+        b'E' => &[
+            &[(1.0, 1.0), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0)],
+            &[(0.0, 0.52), (0.80, 0.52)],
+        ],
+        b'F' => &[
+            &[(1.0, 1.0), (0.0, 1.0), (0.0, 0.0)],
+            &[(0.0, 0.52), (0.78, 0.52)],
+        ],
+        b'G' => &[&[
+            (1.0, 0.82),
+            (0.72, 1.0),
+            (0.28, 1.0),
+            (0.0, 0.78),
+            (0.0, 0.22),
+            (0.28, 0.0),
+            (0.78, 0.0),
+            (1.0, 0.22),
+            (1.0, 0.48),
+            (0.54, 0.48),
+        ]],
+        b'H' => &[
+            &[(0.0, 0.0), (0.0, 1.0)],
+            &[(1.0, 0.0), (1.0, 1.0)],
+            &[(0.0, 0.52), (1.0, 0.52)],
+        ],
+        b'I' => &[
+            &[(0.15, 1.0), (0.85, 1.0)],
+            &[(0.5, 1.0), (0.5, 0.0)],
+            &[(0.15, 0.0), (0.85, 0.0)],
+        ],
+        b'K' => &[
+            &[(0.0, 0.0), (0.0, 1.0)],
+            &[(1.0, 1.0), (0.0, 0.46), (1.0, 0.0)],
+        ],
+        b'L' => &[&[(0.0, 1.0), (0.0, 0.0), (1.0, 0.0)]],
+        b'N' => &[&[(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]],
+        b'O' => &[&[
+            (0.26, 1.0),
+            (0.74, 1.0),
+            (1.0, 0.76),
+            (1.0, 0.24),
+            (0.74, 0.0),
+            (0.26, 0.0),
+            (0.0, 0.24),
+            (0.0, 0.76),
+            (0.26, 1.0),
+        ]],
+        b'P' => &[&[
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (0.74, 1.0),
+            (1.0, 0.84),
+            (1.0, 0.60),
+            (0.74, 0.46),
+            (0.0, 0.46),
+        ]],
+        b'R' => &[
+            &[
+                (0.0, 0.0),
+                (0.0, 1.0),
+                (0.74, 1.0),
+                (1.0, 0.84),
+                (1.0, 0.60),
+                (0.74, 0.46),
+                (0.0, 0.46),
+            ],
+            &[(0.55, 0.46), (1.0, 0.0)],
+        ],
+        b'T' => &[
+            &[(0.0, 1.0), (1.0, 1.0)],
+            &[(0.5, 1.0), (0.5, 0.0)],
+        ],
+        _ => &[],
+    }
 }
 
 fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -464,6 +585,8 @@ fn render_orientation_cube(
     struct CubeFace {
         indices: [usize; 4],
         normal: [f32; 3],
+        right_3d: [f32; 3],
+        up_3d: [f32; 3],
         label: &'static str,
         snap: (f32, f32),
     }
@@ -472,36 +595,48 @@ fn render_orientation_cube(
         CubeFace {
             indices: [3, 2, 6, 7],
             normal: [0.0, 1.0, 0.0],
+            right_3d: [1.0, 0.0, 0.0],
+            up_3d: [0.0, 0.0, -1.0],
             label: "TOP",
             snap: (0.0, 1.48),
         },
         CubeFace {
             indices: [0, 4, 5, 1],
             normal: [0.0, -1.0, 0.0],
+            right_3d: [1.0, 0.0, 0.0],
+            up_3d: [0.0, 0.0, 1.0],
             label: "BOT",
             snap: (0.0, -1.48),
         },
         CubeFace {
             indices: [4, 7, 6, 5],
             normal: [0.0, 0.0, 1.0],
+            right_3d: [1.0, 0.0, 0.0],
+            up_3d: [0.0, 1.0, 0.0],
             label: "FRONT",
             snap: (0.0, 0.0),
         },
         CubeFace {
             indices: [0, 1, 2, 3],
             normal: [0.0, 0.0, -1.0],
+            right_3d: [-1.0, 0.0, 0.0],
+            up_3d: [0.0, 1.0, 0.0],
             label: "BACK",
             snap: (PI, 0.0),
         },
         CubeFace {
             indices: [1, 5, 6, 2],
             normal: [1.0, 0.0, 0.0],
+            right_3d: [0.0, 0.0, -1.0],
+            up_3d: [0.0, 1.0, 0.0],
             label: "RIGHT",
             snap: (FRAC_PI_2, 0.0),
         },
         CubeFace {
             indices: [0, 3, 7, 4],
             normal: [-1.0, 0.0, 0.0],
+            right_3d: [0.0, 0.0, 1.0],
+            up_3d: [0.0, 1.0, 0.0],
             label: "LEFT",
             snap: (-FRAC_PI_2, 0.0),
         },
@@ -509,7 +644,9 @@ fn render_orientation_cube(
 
     struct VisibleFace {
         quad: [Pos2; 4],
-        center: Pos2,
+        normal: [f32; 3],
+        right_3d: [f32; 3],
+        up_3d: [f32; 3],
         avg_z: f32,
         facing: f32,
         label: &'static str,
@@ -533,13 +670,11 @@ fn render_orientation_cube(
             + projected[f.indices[2]].1
             + projected[f.indices[3]].1)
             * 0.25;
-        let fc = pos2(
-            (quad[0].x + quad[1].x + quad[2].x + quad[3].x) * 0.25,
-            (quad[0].y + quad[1].y + quad[2].y + quad[3].y) * 0.25,
-        );
         visible.push(VisibleFace {
             quad,
-            center: fc,
+            normal: f.normal,
+            right_3d: f.right_3d,
+            up_3d: f.up_3d,
             avg_z,
             facing,
             label: f.label,
@@ -597,23 +732,40 @@ fn render_orientation_cube(
             },
         );
         painter.add(egui::Shape::convex_polygon(vf.quad.to_vec(), fill, stroke));
-        if vf.facing > 0.42 {
-            let alpha = (((vf.facing - 0.42) / 0.45).clamp(0.0, 1.0) * 245.0) as u8;
+        if vf.facing > 0.14 {
+            let alpha = (((vf.facing - 0.14) / 0.52).clamp(0.0, 1.0) * 242.0) as u8;
             let text_col = Color32::from_rgba_unmultiplied(0xEC, 0xEE, 0xF2, alpha);
-            let galley = painter.layout_no_wrap(
-                vf.label.to_owned(),
-                FontId::proportional(7.5),
-                text_col,
-            );
-            let half = galley.size() * 0.5;
-            let corners = [
-                pos2(vf.center.x - half.x, vf.center.y - half.y),
-                pos2(vf.center.x + half.x, vf.center.y - half.y),
-                pos2(vf.center.x + half.x, vf.center.y + half.y),
-                pos2(vf.center.x - half.x, vf.center.y + half.y),
-            ];
-            if corners.iter().all(|&c| point_in_convex_quad(c, &vf.quad)) {
-                painter.galley(pos2(vf.center.x - half.x, vf.center.y - half.y), galley, text_col);
+            let glyph_stroke = Stroke::new(1.15_f32, text_col);
+            let chars = vf.label.as_bytes();
+            let count = chars.len() as f32;
+            if count > 0.0 {
+                let max_span = 1.40_f32;
+                let gap_ratio = 0.28_f32;
+                let unit_w = (max_span / (count + (count - 1.0) * gap_ratio)).min(0.28_f32);
+                let gap = unit_w * gap_ratio;
+                let total_w = count * unit_w + (count - 1.0) * gap;
+                let start_u = -total_w * 0.5;
+                for (ci, &ch) in chars.iter().enumerate() {
+                    let cell_u0 = start_u + (ci as f32) * (unit_w + gap);
+                    for poly in cube_glyph_strokes(ch) {
+                        let pts: Vec<Pos2> = poly
+                            .iter()
+                            .map(|&(gx, gy)| {
+                                let u = cell_u0 + gx * unit_w;
+                                let v = -0.24_f32 + gy * 0.48_f32;
+                                let p3 = [
+                                    vf.normal[0] * 1.002 + vf.right_3d[0] * u + vf.up_3d[0] * v,
+                                    vf.normal[1] * 1.002 + vf.right_3d[1] * u + vf.up_3d[1] * v,
+                                    vf.normal[2] * 1.002 + vf.right_3d[2] * u + vf.up_3d[2] * v,
+                                ];
+                                project(p3).0
+                            })
+                            .collect();
+                        if pts.len() >= 2 {
+                            painter.add(egui::Shape::line(pts, glyph_stroke));
+                        }
+                    }
+                }
             }
         }
     }
