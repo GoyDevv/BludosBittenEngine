@@ -74,6 +74,8 @@ pub enum HostCommand {
     SetVelocity { node_id: u32, vx: f32, vy: f32, vz: f32 },
     ApplyImpulse { node_id: u32, ix: f32, iy: f32, iz: f32 },
     EmitParticles { node_id: u32, count: u32 },
+    LoadScene { scene_index: u32 },
+    SetVisible { node_id: u32, visible: bool },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -114,6 +116,8 @@ pub struct Vm {
     host_input_x: f32,
     host_input_y: f32,
     host_pressed_mask: u64,
+    elapsed_secs: f32,
+    rng_state: u64,
 }
 
 impl Vm {
@@ -129,6 +133,8 @@ impl Vm {
             host_input_x: 0.0,
             host_input_y: 0.0,
             host_pressed_mask: 0,
+            elapsed_secs: 0.0,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
         }
     }
 
@@ -153,6 +159,26 @@ impl Vm {
         self.host_input_x = input_x.clamp(-1.0, 1.0);
         self.host_input_y = input_y.clamp(-1.0, 1.0);
         self.host_pressed_mask = pressed_mask;
+    }
+
+    pub fn set_elapsed_secs(&mut self, secs: f32) {
+        self.elapsed_secs = if secs.is_finite() && secs >= 0.0 {
+            secs
+        } else {
+            0.0
+        };
+    }
+
+    fn next_rand_f32(&mut self) -> f32 {
+        let mut x = self.rng_state;
+        if x == 0 {
+            x = 0x9E37_79B9_7F4A_7C15;
+        }
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        ((x >> 40) as f32) / ((1u32 << 24) as f32)
     }
 
     pub fn clear_host_positions(&mut self) {
@@ -695,6 +721,33 @@ impl Vm {
                             self.host_commands.push(HostCommand::EmitParticles { node_id, count });
                             *regs.add(base + a) = Value::NIL;
                         }
+                        x if x == HostFn::LoadScene as u8 => {
+                            let scene_index = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::LoadScene { scene_index });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetVisible as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let arg1 = *regs.add(base + b + 1);
+                            let visible = if arg1.is_i32() {
+                                arg1.as_i32_unchecked() != 0
+                            } else if arg1.is_f64() {
+                                arg1.as_f64_unchecked() != 0.0
+                            } else if arg1.is_bool() {
+                                arg1.as_bool_unchecked()
+                            } else {
+                                false
+                            };
+                            self.host_commands.push(HostCommand::SetVisible { node_id, visible });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::Elapsed as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(self.elapsed_secs));
+                        }
+                        x if x == HostFn::Rand as u8 => {
+                            let r = self.next_rand_f32();
+                            *regs.add(base + a) = Value::from_f64(f64::from(r));
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
                 },
@@ -1143,5 +1196,55 @@ on once {
                 count: 256,
             }
         );
+    }
+
+    #[test]
+    fn bb_scene_visibility_elapsed_and_rand_host_calls() {
+        let src = r#"
+on once {
+    set_visible(5, 0)
+    set_visible(5, 1)
+    load_scene(2)
+}
+
+act sample_elapsed() {
+    give elapsed()
+}
+
+act sample_rand() {
+    give rand()
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.set_elapsed_secs(3.25);
+
+        vm.call("on_once", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::SetVisible {
+                node_id: 5,
+                visible: false,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::SetVisible {
+                node_id: 5,
+                visible: true,
+            }
+        );
+        assert_eq!(cmds[2], super::HostCommand::LoadScene { scene_index: 2 });
+
+        let t = vm.call("sample_elapsed", &[]).unwrap().as_f64_unchecked();
+        assert!((t - 3.25).abs() < 1e-6);
+
+        let r1 = vm.call("sample_rand", &[]).unwrap().as_f64_unchecked();
+        let r2 = vm.call("sample_rand", &[]).unwrap().as_f64_unchecked();
+        assert!((0.0..1.0).contains(&r1));
+        assert!((0.0..1.0).contains(&r2));
+        assert!((r1 - r2).abs() > 1e-9);
     }
 }

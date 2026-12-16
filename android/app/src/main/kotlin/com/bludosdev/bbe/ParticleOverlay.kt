@@ -56,7 +56,7 @@ fun ParticleSimulationOverlay(
         if (pt != null) {
             return if (is2DMode) {
                 val activeCam = if (state.isPlaying) {
-                    state.nodes.firstOrNull { it.kind == NodeKind.Camera2D && it.visible }?.node2d
+                    state.nodes.firstOrNull { it.kind == NodeKind.Camera2D && state.effectiveNodeVisible(it) }?.node2d
                 } else null
                 val camZoom = (activeCam?.zoom ?: 1.0f).coerceIn(0.25f, 4.0f)
                 val camX = activeCam?.posX ?: 0f
@@ -75,7 +75,7 @@ fun ParticleSimulationOverlay(
             val px = live?.first ?: n2.posX
             val py = live?.second ?: n2.posY
             val activeCam = if (state.isPlaying) {
-                state.nodes.firstOrNull { it.kind == NodeKind.Camera2D && it.visible }?.node2d
+                state.nodes.firstOrNull { it.kind == NodeKind.Camera2D && state.effectiveNodeVisible(it) }?.node2d
             } else null
             val camZoom = (activeCam?.zoom ?: 1.0f).coerceIn(0.25f, 4.0f)
             val camX = activeCam?.posX ?: 0f
@@ -150,7 +150,7 @@ fun ParticleSimulationOverlay(
                             val targetNode = if (nodeId > 0) {
                                 state.nodes.firstOrNull { it.id == nodeId }
                             } else {
-                                state.nodes.firstOrNull { it.kind == NodeKind.ParticleEmitter && it.visible }
+                                state.nodes.firstOrNull { it.kind == NodeKind.ParticleEmitter && state.effectiveNodeVisible(it) }
                             }
                             val props = targetNode?.particles ?: ParticleEmitterProps()
                             val origin = emitterScreenOrigin(targetNode, w, h)
@@ -158,7 +158,7 @@ fun ParticleSimulationOverlay(
                         }
                     }
 
-                    val emitters = state.nodes.filter { it.kind == NodeKind.ParticleEmitter && it.visible }
+                    val emitters = state.nodes.filter { it.kind == NodeKind.ParticleEmitter && state.effectiveNodeVisible(it) }
                     for (emitter in emitters) {
                         val props = emitter.particles ?: ParticleEmitterProps()
                         if (!props.emitting || props.rate <= 0.01f) continue

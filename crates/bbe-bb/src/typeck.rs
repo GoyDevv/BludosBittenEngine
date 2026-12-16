@@ -103,6 +103,10 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("set_velocity".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("apply_impulse".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("emit_particles".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("load_scene".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_visible".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("elapsed".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("rand".into(), FnSig { params: vec![], ret: Ty::F64 });
 
     for item in &program.items {
         match item {

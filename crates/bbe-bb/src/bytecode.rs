@@ -79,6 +79,10 @@ pub enum HostFn {
     SetVelocity = 16,
     ApplyImpulse = 17,
     EmitParticles = 18,
+    LoadScene = 19,
+    SetVisible = 20,
+    Elapsed = 21,
+    Rand = 22,
 }
 
 #[inline]

@@ -706,7 +706,8 @@ impl<'a> FnCompiler<'a> {
                     "move" | "set_pos" | "rotate" | "set_rot" | "set_scale"
                     | "get_pos_x" | "get_pos_y" | "get_pos_z" | "set_time" | "log" | "play_sound"
                     | "input_x" | "input_y" | "is_pressed" | "set_ui_value" | "set_ui_progress"
-                    | "set_velocity" | "apply_impulse" | "emit_particles" => {
+                    | "set_velocity" | "apply_impulse" | "emit_particles"
+                    | "load_scene" | "set_visible" | "elapsed" | "rand" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -727,6 +728,10 @@ impl<'a> FnCompiler<'a> {
                             "set_velocity" => HostFn::SetVelocity,
                             "apply_impulse" => HostFn::ApplyImpulse,
                             "emit_particles" => HostFn::EmitParticles,
+                            "load_scene" => HostFn::LoadScene,
+                            "set_visible" => HostFn::SetVisible,
+                            "elapsed" => HostFn::Elapsed,
+                            "rand" => HostFn::Rand,
                             _ => unreachable!(),
                         };
                         let base = self.next_reg;

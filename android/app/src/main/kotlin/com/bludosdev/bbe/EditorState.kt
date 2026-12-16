@@ -477,6 +477,9 @@ class EditorStateHolder {
     val liveUiProgress = mutableStateMapOf<Int, Float>()
     val live2DTransforms = mutableStateMapOf<Int, Triple<Float, Float, Float>>()
     var particleBurstEvents by mutableStateOf<List<Pair<Int, Int>>>(emptyList())
+    var liveNodeVisibility by mutableStateOf<Map<Int, Boolean>>(emptyMap())
+    var playtestOriginSceneName by mutableStateOf<String?>(null)
+    val availablePrefabs = mutableStateListOf<String>()
     var saveBannerText by mutableStateOf("")
     var tilemapEraseMode by mutableStateOf(false)
 
@@ -504,6 +507,9 @@ class EditorStateHolder {
             }
             return worldSun
         }
+
+    fun effectiveNodeVisible(node: SceneNode): Boolean =
+        if (isPlaying) (liveNodeVisibility[node.id] ?: node.visible) else node.visible
 
     fun recordFpsSample(sample: Float) {
         val clamped = sample.coerceIn(1f, 240f)
@@ -595,8 +601,10 @@ class EditorStateHolder {
         activeSceneName = "main"
         sceneName = "main.scene"
         availableScenes.clear()
+        availablePrefabs.clear()
         if (project != null) {
             availableScenes.addAll(ProjectStorage.listScenes(project))
+            availablePrefabs.addAll(ProjectStorage.listPrefabs(project))
         } else {
             availableScenes.add("main")
         }
@@ -626,12 +634,14 @@ class EditorStateHolder {
     fun loadProjectData(project: BbeProject, data: SavedSceneData) {
         activeProject = project
         projectSettings = project.toProjectSettings()
+        availablePrefabs.clear()
+        availablePrefabs.addAll(ProjectStorage.listPrefabs(project))
         val cleanName = ProjectStorage.sanitizeSceneName(data.sceneName)
         applyLoadedScene(cleanName, data, ProjectStorage.listScenes(project))
         log("Loaded project '${project.name}' (${data.nodes.size} nodes)")
     }
 
-    fun applyLoadedScene(sceneBaseName: String, data: SavedSceneData, scenes: List<String>) {
+    fun applyLoadedScene(sceneBaseName: String, data: SavedSceneData, scenes: List<String>, preservePlaytest: Boolean = false) {
         val clean = ProjectStorage.sanitizeSceneName(sceneBaseName)
         activeSceneName = clean
         sceneName = "$clean.scene"
@@ -655,9 +665,11 @@ class EditorStateHolder {
         scriptSource = data.scriptSource.ifBlank { DefaultBbScript }
         scriptRevision++
         scriptStatusOk = true
-        isPlaying = false
-        isPaused = false
-        playtestStatus = "Stopped"
+        if (!preservePlaytest) {
+            isPlaying = false
+            isPaused = false
+            playtestStatus = "Stopped"
+        }
         isDirty = false
         saveBannerText = "Loaded"
         surfaceGeneration++
@@ -1020,6 +1032,25 @@ class EditorStateHolder {
         return clone
     }
 
+    fun spawnPrefabNode(templateNode: SceneNode): SceneNode {
+        pushUndoSnapshot()
+        val newId = nextNodeId++
+        val spawned = templateNode.copy(
+            id = newId,
+            parentId = null
+        )
+        nodes.add(spawned)
+        selectedNodeId = newId
+        rightPanelTab = if (spawned.kind == NodeKind.Environment) {
+            RightPanelTab.Environment
+        } else {
+            RightPanelTab.Inspector
+        }
+        markDirty()
+        log("Spawned prefab ${templateNode.name}")
+        return spawned
+    }
+
     fun moveNodeUp(id: Int) {
         val idx = nodes.indexOfFirst { it.id == id }
         if (idx <= 0) return
@@ -1332,6 +1363,7 @@ class EditorStateHolder {
         liveUiProgress.clear()
         live2DTransforms.clear()
         particleBurstEvents = emptyList()
+        liveNodeVisibility = emptyMap()
     }
 
     fun applyStarterTemplate(templateId: String) {

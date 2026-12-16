@@ -65,6 +65,7 @@ private val NodeTags = listOf("Untagged", "Player", "Enemy", "Ground", "Prop", "
 @Composable
 fun InspectorPanel(
     state: EditorStateHolder,
+    onSavePrefab: (SceneNode) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -98,7 +99,7 @@ fun InspectorPanel(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 1.dp)
 
         when (state.rightPanelTab) {
-            RightPanelTab.Inspector -> NodeInspectorContent(state = state)
+            RightPanelTab.Inspector -> NodeInspectorContent(state = state, onSavePrefab = onSavePrefab)
             RightPanelTab.Environment -> EnvironmentTabContent(state = state)
         }
     }
@@ -154,7 +155,7 @@ private fun InspectorTabButton(
 }
 
 @Composable
-private fun NodeInspectorContent(state: EditorStateHolder) {
+private fun NodeInspectorContent(state: EditorStateHolder, onSavePrefab: (SceneNode) -> Unit) {
     val node = state.selectedNode
     var renameOpen by remember { mutableStateOf(false) }
 
@@ -254,6 +255,44 @@ private fun NodeInspectorContent(state: EditorStateHolder) {
                     style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+
+        if (node.kind != NodeKind.Environment) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(5.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(5.dp))
+                        .clickable { onSavePrefab(node) }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = BbeIcons.get("save_as"),
+                            contentDescription = "Save Prefab",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = "Save Prefab",
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold
+                            ),
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
             }
         }
 

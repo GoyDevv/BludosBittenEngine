@@ -74,7 +74,8 @@ private fun nativeKindForNode(kind: NodeKind): Int? = when (kind) {
     else -> null
 }
 
-private fun upsertNodeToNative(node: SceneNode, nativeKind: Int) {
+private fun upsertNodeToNative(node: SceneNode, nativeKind: Int, visibleOverride: Boolean? = null) {
+    val effectiveVisible = visibleOverride ?: node.visible
     when (node.kind) {
         NodeKind.Cube, NodeKind.Sphere, NodeKind.Plane, NodeKind.Cylinder, NodeKind.Capsule -> {
             val mesh = node.mesh ?: MeshProps()
@@ -98,11 +99,11 @@ private fun upsertNodeToNative(node: SceneNode, nativeKind: Int) {
                     roughness = mesh.roughness,
                     intensity = 0f,
                     range = 0f,
-                    enabled = node.visible
+                    enabled = effectiveVisible
                 )
                 BbeNativeBridge.setNodePhysics(
                     nodeId = node.id.toLong(),
-                    enabled = node.visible && mesh.physics.bodyEnabled,
+                    enabled = effectiveVisible && mesh.physics.bodyEnabled,
                     isStatic = mesh.physics.isStatic,
                     mass = mesh.physics.mass,
                     restitution = mesh.physics.restitution,
@@ -132,7 +133,7 @@ private fun upsertNodeToNative(node: SceneNode, nativeKind: Int) {
                     roughness = 0f,
                     intensity = light.intensity,
                     range = light.range,
-                    enabled = node.visible && light.enabled
+                    enabled = effectiveVisible && light.enabled
                 )
             }
         }
@@ -158,7 +159,7 @@ private fun upsertNodeToNative(node: SceneNode, nativeKind: Int) {
                     roughness = 0f,
                     intensity = light.intensity,
                     range = light.range,
-                    enabled = node.visible && light.enabled
+                    enabled = effectiveVisible && light.enabled
                 )
             }
         }
@@ -201,6 +202,7 @@ fun BbeEditorApp() {
                     if (state.isPlaying) {
                         safeJni { BbeNativeBridge.setPlaytestMode(false, state.scriptSource) }
                         state.updatePlayState(false, false, "Stopped")
+                        state.playtestOriginSceneName = null
                     }
                     currentProject = null
                 }
@@ -492,6 +494,15 @@ private fun EditorWorkspaceScreen(
     LaunchedEffect(state.isPlaying, state.isPaused) {
         if (!state.isPlaying) {
             BbeAudioPlayer.stopAll()
+            if (state.liveNodeVisibility.isNotEmpty()) {
+                for ((nid, _) in state.liveNodeVisibility) {
+                    val node = state.nodes.firstOrNull { it.id == nid }
+                    val nk = node?.let { nativeKindForNode(it.kind) }
+                    if (node != null && nk != null) {
+                        upsertNodeToNative(node, nk)
+                    }
+                }
+            }
             state.clearPlaytestLiveOverrides()
             return@LaunchedEffect
         }
@@ -541,6 +552,36 @@ private fun EditorWorkspaceScreen(
                     }
                     if (parsed.isNotEmpty()) {
                         state.queueParticleBursts(parsed)
+                    }
+                }
+                val visUps = runCatching { BbeNativeBridge.drainPlaytestVisibilityUpdates() }.getOrNull()
+                if (visUps != null && visUps.size >= 2) {
+                    val nextMap = state.liveNodeVisibility.toMutableMap()
+                    var v = 0
+                    while (v + 1 < visUps.size) {
+                        val targetId = visUps[v]
+                        val isVis = visUps[v + 1] != 0
+                        nextMap[targetId] = isVis
+                        val targetNode = state.nodes.firstOrNull { it.id == targetId }
+                        if (targetNode != null) {
+                            val nk = nativeKindForNode(targetNode.kind)
+                            if (nk != null) {
+                                upsertNodeToNative(targetNode, nk, visibleOverride = isVis)
+                            }
+                        }
+                        v += 2
+                    }
+                    state.liveNodeVisibility = nextMap
+                }
+                val sceneLoads = runCatching { BbeNativeBridge.drainPlaytestSceneLoads() }.getOrNull()
+                if (sceneLoads != null && sceneLoads.isNotEmpty()) {
+                    val sceneIndex = sceneLoads.last()
+                    val targetScene = state.availableScenes.getOrNull(sceneIndex)
+                    val proj = state.activeProject
+                    if (proj != null && targetScene != null && targetScene != state.activeSceneName) {
+                        if (ProjectStorage.loadNamedScene(proj, targetScene, state, preservePlaytest = true)) {
+                            state.log("Playtest loaded scene: $targetScene")
+                        }
                     }
                 }
             }
@@ -609,6 +650,15 @@ private fun EditorWorkspaceScreen(
 
                     InspectorPanel(
                         state = state,
+                        onSavePrefab = { node ->
+                            val proj = state.activeProject
+                            if (proj != null) {
+                                val savedName = ProjectStorage.savePrefab(proj, node.name, node)
+                                state.availablePrefabs.clear()
+                                state.availablePrefabs.addAll(ProjectStorage.listPrefabs(proj))
+                                state.log("Saved prefab '$savedName'")
+                            }
+                        },
                         modifier = Modifier.width(rightWidth)
                     )
                 }
@@ -919,10 +969,16 @@ private fun EditorTopHeaderBar(
                     active = state.isPlaying && !state.isPaused,
                     activeColor = BbeColors.AccentGreen,
                     onClick = {
+                        if (!state.isPlaying) {
+                            state.playtestOriginSceneName = state.activeSceneName
+                        }
                         val res = runCatching {
                             BbeNativeBridge.setPlaytestMode(true, state.scriptSource)
                         }.getOrDefault("OK: Playing")
                         val ok = !res.startsWith("ERR:")
+                        if (!ok) {
+                            state.playtestOriginSceneName = null
+                        }
                         state.updatePlayState(ok, false, res)
                     }
                 )
@@ -947,6 +1003,12 @@ private fun EditorTopHeaderBar(
                             BbeNativeBridge.setPlaytestMode(false, state.scriptSource)
                         }.getOrDefault("OK: Stopped")
                         state.updatePlayState(false, false, res)
+                        val origin = state.playtestOriginSceneName
+                        val proj = state.activeProject
+                        if (origin != null && origin != state.activeSceneName && proj != null) {
+                            ProjectStorage.loadNamedScene(proj, origin, state)
+                        }
+                        state.playtestOriginSceneName = null
                     }
                 )
             }
@@ -1406,7 +1468,14 @@ private fun ConsoleStrip(state: EditorStateHolder) {
 @Composable
 private fun AssetsStrip(state: EditorStateHolder) {
     var activeTab by remember { mutableStateOf(0) }
-    val files = remember(state.activeProject, state.saveBannerText, state.exportStatus) {
+    LaunchedEffect(state.activeProject) {
+        val proj = state.activeProject
+        state.availablePrefabs.clear()
+        if (proj != null) {
+            state.availablePrefabs.addAll(ProjectStorage.listPrefabs(proj))
+        }
+    }
+    val files = remember(state.activeProject, state.saveBannerText, state.exportStatus, state.availablePrefabs.size) {
         ProjectStorage.listProjectFiles(state.activeProject)
     }
     val materialLibrary = remember {
@@ -1443,7 +1512,7 @@ private fun AssetsStrip(state: EditorStateHolder) {
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                listOf("Materials", "Templates", "Files (${files.size})").forEachIndexed { idx, label ->
+                listOf("Materials", "Templates", "Prefabs (${state.availablePrefabs.size})", "Files (${files.size})").forEachIndexed { idx, label ->
                     Text(
                         text = label,
                         style = MaterialTheme.typography.labelSmall.copy(
@@ -1528,8 +1597,74 @@ private fun AssetsStrip(state: EditorStateHolder) {
                     }
                 }
             }
-        } else
-        if (files.isEmpty()) {
+        } else if (activeTab == 2) {
+            if (state.availablePrefabs.isEmpty()) {
+                Text(
+                    text = "Select any node -> Save Prefab",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    state.availablePrefabs.toList().forEach { prefabName ->
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.clickable {
+                                val proj = state.activeProject
+                                if (proj != null) {
+                                    val template = ProjectStorage.loadPrefab(proj, prefabName)
+                                    if (template != null) {
+                                        state.spawnPrefabNode(template)
+                                    }
+                                }
+                            }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = BbeIcons.get("widgets"),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = prefabName,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1
+                                )
+                                Icon(
+                                    imageVector = BbeIcons.get("delete"),
+                                    contentDescription = "Delete Prefab",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier
+                                        .size(13.dp)
+                                        .clickable {
+                                            val proj = state.activeProject
+                                            if (proj != null && ProjectStorage.deletePrefab(proj, prefabName)) {
+                                                state.availablePrefabs.clear()
+                                                state.availablePrefabs.addAll(ProjectStorage.listPrefabs(proj))
+                                                state.log("Deleted prefab '$prefabName'")
+                                            }
+                                        }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (files.isEmpty()) {
             Text(
                 text = "Save project to write scene and script files to ${ProjectStorage.displayRootPath()}.",
                 style = MaterialTheme.typography.labelSmall,

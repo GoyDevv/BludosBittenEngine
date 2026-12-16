@@ -118,6 +118,8 @@ object BbeNativeBridge {
     external fun drainPlaytestUiUpdates(): FloatArray
     external fun drainPlaytest2DTransforms(): FloatArray
     external fun drainPlaytestParticleBursts(): IntArray
+    external fun drainPlaytestSceneLoads(): IntArray
+    external fun drainPlaytestVisibilityUpdates(): IntArray
     external fun stepPlaytest2D(dt: Float)
     external fun focusCameraOn(x: Float, y: Float, z: Float, distance: Float)
     external fun setGizmoMode(mode: Int)

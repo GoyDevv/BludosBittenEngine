@@ -254,7 +254,12 @@ object ProjectStorage {
         updated
     }
 
-    fun loadNamedScene(project: BbeProject, sceneName: String, state: EditorStateHolder): Boolean {
+    fun loadNamedScene(
+        project: BbeProject,
+        sceneName: String,
+        state: EditorStateHolder,
+        preservePlaytest: Boolean = false
+    ): Boolean {
         val dir = File(project.folderPath)
         val cleanName = sanitizeSceneName(sceneName)
         val primaryFile = File(dir, "scenes/$cleanName.scene.json")
@@ -268,7 +273,7 @@ object ProjectStorage {
         val script = if (scriptFile.exists()) scriptFile.readText(Charsets.UTF_8) else DefaultBbScript
         return runCatching {
             val data = deserializeScene(JSONObject(sceneFile.readText(Charsets.UTF_8)), script)
-            state.applyLoadedScene(cleanName, data, listScenes(project))
+            state.applyLoadedScene(cleanName, data, listScenes(project), preservePlaytest)
             true
         }.getOrDefault(false)
     }
@@ -277,6 +282,49 @@ object ProjectStorage {
         val cleanName = sanitizeSceneName(sceneName)
         if (cleanName == "main") return false
         val target = File(File(project.folderPath, "scenes"), "$cleanName.scene.json")
+        return target.exists() && target.delete()
+    }
+
+    fun sanitizePrefabName(rawName: String): String {
+        val stripped = rawName.trim().removeSuffix(".prefab.json").removeSuffix(".prefab")
+        val cleaned = stripped.replace(Regex("[^A-Za-z0-9_-]"), "_").trim('_')
+        return cleaned.ifBlank { "prefab" }
+    }
+
+    fun listPrefabs(project: BbeProject): List<String> {
+        val prefabsDir = File(project.folderPath, "prefabs")
+        if (!prefabsDir.exists() || !prefabsDir.isDirectory) return emptyList()
+        return prefabsDir.listFiles()
+            ?.filter { it.isFile && it.name.endsWith(".prefab.json") }
+            ?.map { it.name.removeSuffix(".prefab.json") }
+            ?.filter { it.isNotBlank() }
+            ?.sorted()
+            .orEmpty()
+    }
+
+    fun savePrefab(project: BbeProject, prefabName: String, node: SceneNode): String {
+        val prefabsDir = File(project.folderPath, "prefabs")
+        if (!prefabsDir.exists()) {
+            prefabsDir.mkdirs()
+        }
+        val cleanName = sanitizePrefabName(prefabName)
+        val payload = serializeNode(node.copy(parentId = null)).toString(2)
+        File(prefabsDir, "$cleanName.prefab.json").writeText(payload, Charsets.UTF_8)
+        return cleanName
+    }
+
+    fun loadPrefab(project: BbeProject, prefabName: String): SceneNode? {
+        val cleanName = sanitizePrefabName(prefabName)
+        val file = File(File(project.folderPath, "prefabs"), "$cleanName.prefab.json")
+        if (!file.exists()) return null
+        return runCatching {
+            deserializeNode(JSONObject(file.readText(Charsets.UTF_8)), 1)
+        }.getOrNull()
+    }
+
+    fun deletePrefab(project: BbeProject, prefabName: String): Boolean {
+        val cleanName = sanitizePrefabName(prefabName)
+        val target = File(File(project.folderPath, "prefabs"), "$cleanName.prefab.json")
         return target.exists() && target.delete()
     }
 
@@ -487,192 +535,193 @@ object ProjectStorage {
 
         val nodesArr = JSONArray()
         for (node in nodes) {
-            val nObj = JSONObject().apply {
-                put("id", node.id)
-                if (node.parentId != null) put("parentId", node.parentId)
-                put("name", node.name)
-                put("kind", node.kind.name)
-                put("visible", node.visible)
-                put("locked", node.locked)
-                put("tag", node.tag)
-                put("layer", node.layer)
-                put("scriptEnabled", node.scriptEnabled)
-                put("scriptHookName", node.scriptHookName)
-                put("scriptSource", node.scriptSource)
-                put("iconKey", node.iconKey)
-                node.environment?.let { put("environment", serializeEnvironment(it)) }
-                node.sunLight?.let { put("sunLight", serializeSun(it)) }
-                node.pointLight?.let { pl ->
-                    put("pointLight", JSONObject().apply {
-                        put("posX", pl.posX.toDouble())
-                        put("posY", pl.posY.toDouble())
-                        put("posZ", pl.posZ.toDouble())
-                        put("colorR", pl.colorR.toDouble())
-                        put("colorG", pl.colorG.toDouble())
-                        put("colorB", pl.colorB.toDouble())
-                        put("enabled", pl.enabled)
-                        put("castShadows", pl.castShadows)
-                        put("intensity", pl.intensity.toDouble())
-                        put("range", pl.range.toDouble())
-                    })
-                }
-                node.spotLight?.let { sl ->
-                    put("spotLight", JSONObject().apply {
-                        put("posX", sl.posX.toDouble())
-                        put("posY", sl.posY.toDouble())
-                        put("posZ", sl.posZ.toDouble())
-                        put("rotX", sl.rotX.toDouble())
-                        put("rotY", sl.rotY.toDouble())
-                        put("rotZ", sl.rotZ.toDouble())
-                        put("colorR", sl.colorR.toDouble())
-                        put("colorG", sl.colorG.toDouble())
-                        put("colorB", sl.colorB.toDouble())
-                        put("enabled", sl.enabled)
-                        put("castShadows", sl.castShadows)
-                        put("intensity", sl.intensity.toDouble())
-                        put("range", sl.range.toDouble())
-                        put("coneAngleDeg", sl.coneAngleDeg.toDouble())
-                    })
-                }
-                node.mesh?.let { m ->
-                    put("mesh", JSONObject().apply {
-                        put("posX", m.posX.toDouble())
-                        put("posY", m.posY.toDouble())
-                        put("posZ", m.posZ.toDouble())
-                        put("rotX", m.rotX.toDouble())
-                        put("rotY", m.rotY.toDouble())
-                        put("rotZ", m.rotZ.toDouble())
-                        put("scaleX", m.scaleX.toDouble())
-                        put("scaleY", m.scaleY.toDouble())
-                        put("scaleZ", m.scaleZ.toDouble())
-                        put("colorR", m.colorR.toDouble())
-                        put("colorG", m.colorG.toDouble())
-                        put("colorB", m.colorB.toDouble())
-                        put("metallic", m.metallic.toDouble())
-                        put("roughness", m.roughness.toDouble())
-                        put("bodyEnabled", m.physics.bodyEnabled)
-                        put("isStatic", m.physics.isStatic)
-                        put("mass", m.physics.mass.toDouble())
-                        put("restitution", m.physics.restitution.toDouble())
-                        put("gravityScale", m.physics.gravityScale.toDouble())
-                    })
-                }
-                node.camera?.let { c ->
-                    put("camera", JSONObject().apply {
-                        put("posX", c.posX.toDouble())
-                        put("posY", c.posY.toDouble())
-                        put("posZ", c.posZ.toDouble())
-                        put("rotX", c.rotX.toDouble())
-                        put("rotY", c.rotY.toDouble())
-                        put("rotZ", c.rotZ.toDouble())
-                        put("fovDeg", c.fovDeg.toDouble())
-                        put("nearClip", c.nearClip.toDouble())
-                        put("farClip", c.farClip.toDouble())
-                        put("isMainCamera", c.isMainCamera)
-                    })
-                }
-                node.audioSource?.let { a ->
-                    put("audioSource", JSONObject().apply {
-                        put("posX", a.posX.toDouble())
-                        put("posY", a.posY.toDouble())
-                        put("posZ", a.posZ.toDouble())
-                        put("clipName", a.clipName)
-                        put("volume", a.volume.toDouble())
-                        put("pitch", a.pitch.toDouble())
-                        put("spatialRange", a.spatialRange.toDouble())
-                        put("loop", a.loop)
-                        put("playOnStart", a.playOnStart)
-                    })
-                }
-                node.triggerZone?.let { t ->
-                    put("triggerZone", JSONObject().apply {
-                        put("posX", t.posX.toDouble())
-                        put("posY", t.posY.toDouble())
-                        put("posZ", t.posZ.toDouble())
-                        put("sizeX", t.sizeX.toDouble())
-                        put("sizeY", t.sizeY.toDouble())
-                        put("sizeZ", t.sizeZ.toDouble())
-                        put("triggerTag", t.triggerTag)
-                        put("oneShot", t.oneShot)
-                    })
-                }
-                node.node2d?.let { n2 ->
-                    put("node2d", JSONObject().apply {
-                        put("posX", n2.posX.toDouble())
-                        put("posY", n2.posY.toDouble())
-                        put("rotDeg", n2.rotDeg.toDouble())
-                        put("width", n2.width.toDouble())
-                        put("height", n2.height.toDouble())
-                        put("colorR", n2.colorR.toDouble())
-                        put("colorG", n2.colorG.toDouble())
-                        put("colorB", n2.colorB.toDouble())
-                        put("opacity", n2.opacity.toDouble())
-                        put("shape", n2.shape.name)
-                        put("zoom", n2.zoom.toDouble())
-                        put("bodyEnabled", n2.bodyEnabled)
-                        put("isStatic", n2.isStatic)
-                        put("gravityScale", n2.gravityScale.toDouble())
-                        put("restitution", n2.restitution.toDouble())
-                        put("isTrigger", n2.isTrigger)
-                    })
-                }
-                node.tilemap2D?.let { tm ->
-                    put("tilemap2D", JSONObject().apply {
-                        put("originX", tm.originX.toDouble())
-                        put("originY", tm.originY.toDouble())
-                        put("tileSize", tm.tileSize.toDouble())
-                        put("collisionEnabled", tm.collisionEnabled)
-                        put("colorHex", tm.colorHex)
-                        val cellsArr = JSONArray()
-                        for ((col, row) in tm.cells) {
-                            cellsArr.put(JSONArray().apply {
-                                put(col)
-                                put(row)
-                            })
-                        }
-                        put("cells", cellsArr)
-                    })
-                }
-                node.uiControl?.let { u ->
-                    put("uiControl", JSONObject().apply {
-                        put("anchor", u.anchor.name)
-                        put("offsetX", u.offsetX.toDouble())
-                        put("offsetY", u.offsetY.toDouble())
-                        put("width", u.width.toDouble())
-                        put("height", u.height.toDouble())
-                        put("text", u.text)
-                        put("fontSizeSp", u.fontSizeSp.toDouble())
-                        put("colorR", u.colorR.toDouble())
-                        put("colorG", u.colorG.toDouble())
-                        put("colorB", u.colorB.toDouble())
-                        put("opacity", u.opacity.toDouble())
-                        put("cornerRadius", u.cornerRadius.toDouble())
-                        put("progress", u.progress.toDouble())
-                        put("actionId", u.actionId)
-                    })
-                }
-                node.particles?.let { pt ->
-                    put("particles", JSONObject().apply {
-                        put("posX", pt.posX.toDouble())
-                        put("posY", pt.posY.toDouble())
-                        put("posZ", pt.posZ.toDouble())
-                        put("rate", pt.rate.toDouble())
-                        put("lifetime", pt.lifetime.toDouble())
-                        put("speed", pt.speed.toDouble())
-                        put("spreadDeg", pt.spreadDeg.toDouble())
-                        put("size", pt.size.toDouble())
-                        put("gravity", pt.gravity.toDouble())
-                        put("startColorHex", pt.startColorHex)
-                        put("endColorHex", pt.endColorHex)
-                        put("emitting", pt.emitting)
-                    })
-                }
-            }
-            nodesArr.put(nObj)
+            nodesArr.put(serializeNode(node))
         }
         root.put("nodes", nodesArr)
         return root
     }
+
+    private fun serializeNode(node: SceneNode): JSONObject = JSONObject().apply {
+            put("id", node.id)
+            if (node.parentId != null) put("parentId", node.parentId)
+            put("name", node.name)
+            put("kind", node.kind.name)
+            put("visible", node.visible)
+            put("locked", node.locked)
+            put("tag", node.tag)
+            put("layer", node.layer)
+            put("scriptEnabled", node.scriptEnabled)
+            put("scriptHookName", node.scriptHookName)
+            put("scriptSource", node.scriptSource)
+            put("iconKey", node.iconKey)
+            node.environment?.let { put("environment", serializeEnvironment(it)) }
+            node.sunLight?.let { put("sunLight", serializeSun(it)) }
+            node.pointLight?.let { pl ->
+                put("pointLight", JSONObject().apply {
+                    put("posX", pl.posX.toDouble())
+                    put("posY", pl.posY.toDouble())
+                    put("posZ", pl.posZ.toDouble())
+                    put("colorR", pl.colorR.toDouble())
+                    put("colorG", pl.colorG.toDouble())
+                    put("colorB", pl.colorB.toDouble())
+                    put("enabled", pl.enabled)
+                    put("castShadows", pl.castShadows)
+                    put("intensity", pl.intensity.toDouble())
+                    put("range", pl.range.toDouble())
+                })
+            }
+            node.spotLight?.let { sl ->
+                put("spotLight", JSONObject().apply {
+                    put("posX", sl.posX.toDouble())
+                    put("posY", sl.posY.toDouble())
+                    put("posZ", sl.posZ.toDouble())
+                    put("rotX", sl.rotX.toDouble())
+                    put("rotY", sl.rotY.toDouble())
+                    put("rotZ", sl.rotZ.toDouble())
+                    put("colorR", sl.colorR.toDouble())
+                    put("colorG", sl.colorG.toDouble())
+                    put("colorB", sl.colorB.toDouble())
+                    put("enabled", sl.enabled)
+                    put("castShadows", sl.castShadows)
+                    put("intensity", sl.intensity.toDouble())
+                    put("range", sl.range.toDouble())
+                    put("coneAngleDeg", sl.coneAngleDeg.toDouble())
+                })
+            }
+            node.mesh?.let { m ->
+                put("mesh", JSONObject().apply {
+                    put("posX", m.posX.toDouble())
+                    put("posY", m.posY.toDouble())
+                    put("posZ", m.posZ.toDouble())
+                    put("rotX", m.rotX.toDouble())
+                    put("rotY", m.rotY.toDouble())
+                    put("rotZ", m.rotZ.toDouble())
+                    put("scaleX", m.scaleX.toDouble())
+                    put("scaleY", m.scaleY.toDouble())
+                    put("scaleZ", m.scaleZ.toDouble())
+                    put("colorR", m.colorR.toDouble())
+                    put("colorG", m.colorG.toDouble())
+                    put("colorB", m.colorB.toDouble())
+                    put("metallic", m.metallic.toDouble())
+                    put("roughness", m.roughness.toDouble())
+                    put("bodyEnabled", m.physics.bodyEnabled)
+                    put("isStatic", m.physics.isStatic)
+                    put("mass", m.physics.mass.toDouble())
+                    put("restitution", m.physics.restitution.toDouble())
+                    put("gravityScale", m.physics.gravityScale.toDouble())
+                })
+            }
+            node.camera?.let { c ->
+                put("camera", JSONObject().apply {
+                    put("posX", c.posX.toDouble())
+                    put("posY", c.posY.toDouble())
+                    put("posZ", c.posZ.toDouble())
+                    put("rotX", c.rotX.toDouble())
+                    put("rotY", c.rotY.toDouble())
+                    put("rotZ", c.rotZ.toDouble())
+                    put("fovDeg", c.fovDeg.toDouble())
+                    put("nearClip", c.nearClip.toDouble())
+                    put("farClip", c.farClip.toDouble())
+                    put("isMainCamera", c.isMainCamera)
+                })
+            }
+            node.audioSource?.let { a ->
+                put("audioSource", JSONObject().apply {
+                    put("posX", a.posX.toDouble())
+                    put("posY", a.posY.toDouble())
+                    put("posZ", a.posZ.toDouble())
+                    put("clipName", a.clipName)
+                    put("volume", a.volume.toDouble())
+                    put("pitch", a.pitch.toDouble())
+                    put("spatialRange", a.spatialRange.toDouble())
+                    put("loop", a.loop)
+                    put("playOnStart", a.playOnStart)
+                })
+            }
+            node.triggerZone?.let { t ->
+                put("triggerZone", JSONObject().apply {
+                    put("posX", t.posX.toDouble())
+                    put("posY", t.posY.toDouble())
+                    put("posZ", t.posZ.toDouble())
+                    put("sizeX", t.sizeX.toDouble())
+                    put("sizeY", t.sizeY.toDouble())
+                    put("sizeZ", t.sizeZ.toDouble())
+                    put("triggerTag", t.triggerTag)
+                    put("oneShot", t.oneShot)
+                })
+            }
+            node.node2d?.let { n2 ->
+                put("node2d", JSONObject().apply {
+                    put("posX", n2.posX.toDouble())
+                    put("posY", n2.posY.toDouble())
+                    put("rotDeg", n2.rotDeg.toDouble())
+                    put("width", n2.width.toDouble())
+                    put("height", n2.height.toDouble())
+                    put("colorR", n2.colorR.toDouble())
+                    put("colorG", n2.colorG.toDouble())
+                    put("colorB", n2.colorB.toDouble())
+                    put("opacity", n2.opacity.toDouble())
+                    put("shape", n2.shape.name)
+                    put("zoom", n2.zoom.toDouble())
+                    put("bodyEnabled", n2.bodyEnabled)
+                    put("isStatic", n2.isStatic)
+                    put("gravityScale", n2.gravityScale.toDouble())
+                    put("restitution", n2.restitution.toDouble())
+                    put("isTrigger", n2.isTrigger)
+                })
+            }
+            node.tilemap2D?.let { tm ->
+                put("tilemap2D", JSONObject().apply {
+                    put("originX", tm.originX.toDouble())
+                    put("originY", tm.originY.toDouble())
+                    put("tileSize", tm.tileSize.toDouble())
+                    put("collisionEnabled", tm.collisionEnabled)
+                    put("colorHex", tm.colorHex)
+                    val cellsArr = JSONArray()
+                    for ((col, row) in tm.cells) {
+                        cellsArr.put(JSONArray().apply {
+                            put(col)
+                            put(row)
+                        })
+                    }
+                    put("cells", cellsArr)
+                })
+            }
+            node.uiControl?.let { u ->
+                put("uiControl", JSONObject().apply {
+                    put("anchor", u.anchor.name)
+                    put("offsetX", u.offsetX.toDouble())
+                    put("offsetY", u.offsetY.toDouble())
+                    put("width", u.width.toDouble())
+                    put("height", u.height.toDouble())
+                    put("text", u.text)
+                    put("fontSizeSp", u.fontSizeSp.toDouble())
+                    put("colorR", u.colorR.toDouble())
+                    put("colorG", u.colorG.toDouble())
+                    put("colorB", u.colorB.toDouble())
+                    put("opacity", u.opacity.toDouble())
+                    put("cornerRadius", u.cornerRadius.toDouble())
+                    put("progress", u.progress.toDouble())
+                    put("actionId", u.actionId)
+                })
+            }
+            node.particles?.let { pt ->
+                put("particles", JSONObject().apply {
+                    put("posX", pt.posX.toDouble())
+                    put("posY", pt.posY.toDouble())
+                    put("posZ", pt.posZ.toDouble())
+                    put("rate", pt.rate.toDouble())
+                    put("lifetime", pt.lifetime.toDouble())
+                    put("speed", pt.speed.toDouble())
+                    put("spreadDeg", pt.spreadDeg.toDouble())
+                    put("size", pt.size.toDouble())
+                    put("gravity", pt.gravity.toDouble())
+                    put("startColorHex", pt.startColorHex)
+                    put("endColorHex", pt.endColorHex)
+                    put("emitting", pt.emitting)
+                })
+            }
+        }
 
     private fun deserializeScene(root: JSONObject, script: String): SavedSceneData {
         val sceneName = root.optString("sceneName", "main.scene")
@@ -716,209 +765,211 @@ object ProjectStorage {
         if (nodesArr != null) {
             for (i in 0 until nodesArr.length()) {
                 val nObj = nodesArr.optJSONObject(i) ?: continue
-                val kind = runCatching { NodeKind.valueOf(nObj.optString("kind")) }.getOrNull() ?: continue
-                val envObj = nObj.optJSONObject("environment")
-                val sunObj = nObj.optJSONObject("sunLight")
-                val plObj = nObj.optJSONObject("pointLight")
-                val slObj = nObj.optJSONObject("spotLight")
-                val mObj = nObj.optJSONObject("mesh")
-                val cObj = nObj.optJSONObject("camera")
-                val aObj = nObj.optJSONObject("audioSource")
-                val tObj = nObj.optJSONObject("triggerZone")
-                val n2Obj = nObj.optJSONObject("node2d")
-                val tmObj = nObj.optJSONObject("tilemap2D")
-                val uiObj = nObj.optJSONObject("uiControl")
-                val ptObj = nObj.optJSONObject("particles")
-                nodes.add(
-                    SceneNode(
-                        id = nObj.optInt("id", i + 1),
-                        parentId = if (nObj.has("parentId")) nObj.optInt("parentId") else null,
-                        name = nObj.optString("name", kind.displayLabel),
-                        kind = kind,
-                        visible = nObj.optBoolean("visible", true),
-                        locked = nObj.optBoolean("locked", false),
-                        tag = nObj.optString("tag", "Untagged"),
-                        layer = nObj.optInt("layer", 0),
-                        scriptEnabled = nObj.optBoolean("scriptEnabled", false),
-                        scriptHookName = nObj.optString("scriptHookName", "on_repeat"),
-                        scriptSource = nObj.optString("scriptSource", ""),
-                        iconKey = nObj.optString("iconKey", ""),
-                        environment = envObj?.let { deserializeEnvironment(it) },
-                        sunLight = sunObj?.let { deserializeSun(it) },
-                        pointLight = plObj?.let {
-                            PointLightProps(
-                                posX = it.optDouble("posX", 0.0).toFloat(),
-                                posY = it.optDouble("posY", 2.5).toFloat(),
-                                posZ = it.optDouble("posZ", 0.0).toFloat(),
-                                colorR = it.optDouble("colorR", 1.0).toFloat(),
-                                colorG = it.optDouble("colorG", 0.92).toFloat(),
-                                colorB = it.optDouble("colorB", 0.80).toFloat(),
-                                enabled = it.optBoolean("enabled", true),
-                                castShadows = it.optBoolean("castShadows", false),
-                                intensity = it.optDouble("intensity", 2.5).toFloat(),
-                                range = it.optDouble("range", 12.0).toFloat()
-                            )
-                        },
-                        spotLight = slObj?.let {
-                            SpotLightProps(
-                                posX = it.optDouble("posX", 0.0).toFloat(),
-                                posY = it.optDouble("posY", 3.5).toFloat(),
-                                posZ = it.optDouble("posZ", 2.0).toFloat(),
-                                rotX = it.optDouble("rotX", -35.0).toFloat(),
-                                rotY = it.optDouble("rotY", 0.0).toFloat(),
-                                rotZ = it.optDouble("rotZ", 0.0).toFloat(),
-                                colorR = it.optDouble("colorR", 1.0).toFloat(),
-                                colorG = it.optDouble("colorG", 0.96).toFloat(),
-                                colorB = it.optDouble("colorB", 0.88).toFloat(),
-                                enabled = it.optBoolean("enabled", true),
-                                castShadows = it.optBoolean("castShadows", true),
-                                intensity = it.optDouble("intensity", 4.0).toFloat(),
-                                range = it.optDouble("range", 18.0).toFloat(),
-                                coneAngleDeg = it.optDouble("coneAngleDeg", 45.0).toFloat()
-                            )
-                        },
-                        mesh = mObj?.let {
-                            MeshProps(
-                                posX = it.optDouble("posX", 0.0).toFloat(),
-                                posY = it.optDouble("posY", 0.5).toFloat(),
-                                posZ = it.optDouble("posZ", 0.0).toFloat(),
-                                rotX = it.optDouble("rotX", 0.0).toFloat(),
-                                rotY = it.optDouble("rotY", 0.0).toFloat(),
-                                rotZ = it.optDouble("rotZ", 0.0).toFloat(),
-                                scaleX = it.optDouble("scaleX", 1.0).toFloat(),
-                                scaleY = it.optDouble("scaleY", 1.0).toFloat(),
-                                scaleZ = it.optDouble("scaleZ", 1.0).toFloat(),
-                                colorR = it.optDouble("colorR", 0.78).toFloat(),
-                                colorG = it.optDouble("colorG", 0.80).toFloat(),
-                                colorB = it.optDouble("colorB", 0.84).toFloat(),
-                                metallic = it.optDouble("metallic", 0.15).toFloat(),
-                                roughness = it.optDouble("roughness", 0.45).toFloat(),
-                                physics = PhysicsProps(
-                                    bodyEnabled = it.optBoolean("bodyEnabled", false),
-                                    isStatic = it.optBoolean("isStatic", false),
-                                    mass = it.optDouble("mass", 1.0).toFloat(),
-                                    restitution = it.optDouble("restitution", 0.35).toFloat(),
-                                    gravityScale = it.optDouble("gravityScale", 1.0).toFloat()
-                                )
-                            )
-                        },
-                        camera = cObj?.let {
-                            CameraProps(
-                                posX = it.optDouble("posX", 0.0).toFloat(),
-                                posY = it.optDouble("posY", 2.0).toFloat(),
-                                posZ = it.optDouble("posZ", 6.0).toFloat(),
-                                rotX = it.optDouble("rotX", -12.0).toFloat(),
-                                rotY = it.optDouble("rotY", 0.0).toFloat(),
-                                rotZ = it.optDouble("rotZ", 0.0).toFloat(),
-                                fovDeg = it.optDouble("fovDeg", 60.0).toFloat(),
-                                nearClip = it.optDouble("nearClip", 0.1).toFloat(),
-                                farClip = it.optDouble("farClip", 250.0).toFloat(),
-                                isMainCamera = it.optBoolean("isMainCamera", true)
-                            )
-                        },
-                        audioSource = aObj?.let {
-                            AudioSourceProps(
-                                posX = it.optDouble("posX", 0.0).toFloat(),
-                                posY = it.optDouble("posY", 1.0).toFloat(),
-                                posZ = it.optDouble("posZ", 0.0).toFloat(),
-                                clipName = it.optString("clipName", "ambient_wind.ogg"),
-                                volume = it.optDouble("volume", 0.85).toFloat(),
-                                pitch = it.optDouble("pitch", 1.0).toFloat(),
-                                spatialRange = it.optDouble("spatialRange", 16.0).toFloat(),
-                                loop = it.optBoolean("loop", true),
-                                playOnStart = it.optBoolean("playOnStart", true)
-                            )
-                        },
-                        triggerZone = tObj?.let {
-                            TriggerZoneProps(
-                                posX = it.optDouble("posX", 0.0).toFloat(),
-                                posY = it.optDouble("posY", 1.0).toFloat(),
-                                posZ = it.optDouble("posZ", 0.0).toFloat(),
-                                sizeX = it.optDouble("sizeX", 2.0).toFloat(),
-                                sizeY = it.optDouble("sizeY", 2.0).toFloat(),
-                                sizeZ = it.optDouble("sizeZ", 2.0).toFloat(),
-                                triggerTag = it.optString("triggerTag", "Player"),
-                                oneShot = it.optBoolean("oneShot", false)
-                            )
-                        },
-                        node2d = n2Obj?.let {
-                            Node2DProps(
-                                posX = it.optDouble("posX", 0.0).toFloat(),
-                                posY = it.optDouble("posY", 0.0).toFloat(),
-                                rotDeg = it.optDouble("rotDeg", 0.0).toFloat(),
-                                width = it.optDouble("width", 96.0).toFloat(),
-                                height = it.optDouble("height", 96.0).toFloat(),
-                                colorR = it.optDouble("colorR", 0.35).toFloat(),
-                                colorG = it.optDouble("colorG", 0.68).toFloat(),
-                                colorB = it.optDouble("colorB", 0.98).toFloat(),
-                                opacity = it.optDouble("opacity", 1.0).toFloat(),
-                                shape = runCatching { Shape2DStyle.valueOf(it.optString("shape", "Rect")) }.getOrDefault(Shape2DStyle.Rect),
-                                zoom = it.optDouble("zoom", 1.0).toFloat(),
-                                bodyEnabled = it.optBoolean("bodyEnabled", false),
-                                isStatic = it.optBoolean("isStatic", false),
-                                gravityScale = it.optDouble("gravityScale", 1.0).toFloat(),
-                                restitution = it.optDouble("restitution", 0.2).toFloat(),
-                                isTrigger = it.optBoolean("isTrigger", false)
-                            )
-                        },
-                        tilemap2D = tmObj?.let {
-                            val cellsArr = it.optJSONArray("cells")
-                            val parsedCells = mutableListOf<Pair<Int, Int>>()
-                            if (cellsArr != null) {
-                                for (cIdx in 0 until cellsArr.length()) {
-                                    val pairArr = cellsArr.optJSONArray(cIdx)
-                                    if (pairArr != null && pairArr.length() >= 2) {
-                                        parsedCells.add(pairArr.optInt(0) to pairArr.optInt(1))
-                                    }
-                                }
-                            }
-                            Tilemap2DProps(
-                                originX = it.optDouble("originX", 0.0).toFloat(),
-                                originY = it.optDouble("originY", 0.0).toFloat(),
-                                tileSize = it.optDouble("tileSize", 48.0).toFloat(),
-                                collisionEnabled = it.optBoolean("collisionEnabled", true),
-                                colorHex = it.optLong("colorHex", 0xFF3E7B58L),
-                                cells = parsedCells
-                            )
-                        },
-                        uiControl = uiObj?.let {
-                            UiControlProps(
-                                anchor = runCatching { UiAnchorPreset.valueOf(it.optString("anchor", "TopLeft")) }.getOrDefault(UiAnchorPreset.TopLeft),
-                                offsetX = it.optDouble("offsetX", 16.0).toFloat(),
-                                offsetY = it.optDouble("offsetY", 16.0).toFloat(),
-                                width = it.optDouble("width", 120.0).toFloat(),
-                                height = it.optDouble("height", 40.0).toFloat(),
-                                text = it.optString("text", "Label"),
-                                fontSizeSp = it.optDouble("fontSizeSp", 14.0).toFloat(),
-                                colorR = it.optDouble("colorR", 0.28).toFloat(),
-                                colorG = it.optDouble("colorG", 0.45).toFloat(),
-                                colorB = it.optDouble("colorB", 0.92).toFloat(),
-                                opacity = it.optDouble("opacity", 0.88).toFloat(),
-                                cornerRadius = it.optDouble("cornerRadius", 8.0).toFloat(),
-                                progress = it.optDouble("progress", 0.75).toFloat(),
-                                actionId = it.optInt("actionId", 1)
-                            )
-                        },
-                        particles = ptObj?.let {
-                            ParticleEmitterProps(
-                                posX = it.optDouble("posX", 0.0).toFloat(),
-                                posY = it.optDouble("posY", 0.0).toFloat(),
-                                posZ = it.optDouble("posZ", 0.0).toFloat(),
-                                rate = it.optDouble("rate", 18.0).toFloat(),
-                                lifetime = it.optDouble("lifetime", 1.2).toFloat(),
-                                speed = it.optDouble("speed", 120.0).toFloat(),
-                                spreadDeg = it.optDouble("spreadDeg", 360.0).toFloat(),
-                                size = it.optDouble("size", 8.0).toFloat(),
-                                gravity = it.optDouble("gravity", 140.0).toFloat(),
-                                startColorHex = it.optLong("startColorHex", 0xFFFFB74DL),
-                                endColorHex = it.optLong("endColorHex", 0xFFE53935L),
-                                emitting = it.optBoolean("emitting", true)
-                            )
-                        }
-                    )
-                )
+                deserializeNode(nObj, i + 1)?.let { nodes.add(it) }
             }
         }
         return SavedSceneData(sceneName, showGrid, nodes, worldEnv, worldSun, postProcess, script)
+    }
+
+    private fun deserializeNode(nObj: JSONObject, fallbackId: Int = 1): SceneNode? {
+val kind = runCatching { NodeKind.valueOf(nObj.optString("kind")) }.getOrNull() ?: return null
+        val envObj = nObj.optJSONObject("environment")
+        val sunObj = nObj.optJSONObject("sunLight")
+        val plObj = nObj.optJSONObject("pointLight")
+        val slObj = nObj.optJSONObject("spotLight")
+        val mObj = nObj.optJSONObject("mesh")
+        val cObj = nObj.optJSONObject("camera")
+        val aObj = nObj.optJSONObject("audioSource")
+        val tObj = nObj.optJSONObject("triggerZone")
+        val n2Obj = nObj.optJSONObject("node2d")
+        val tmObj = nObj.optJSONObject("tilemap2D")
+        val uiObj = nObj.optJSONObject("uiControl")
+        val ptObj = nObj.optJSONObject("particles")
+        return SceneNode(
+                id = nObj.optInt("id", fallbackId),
+                parentId = if (nObj.has("parentId")) nObj.optInt("parentId") else null,
+                name = nObj.optString("name", kind.displayLabel),
+                kind = kind,
+                visible = nObj.optBoolean("visible", true),
+                locked = nObj.optBoolean("locked", false),
+                tag = nObj.optString("tag", "Untagged"),
+                layer = nObj.optInt("layer", 0),
+                scriptEnabled = nObj.optBoolean("scriptEnabled", false),
+                scriptHookName = nObj.optString("scriptHookName", "on_repeat"),
+                scriptSource = nObj.optString("scriptSource", ""),
+                iconKey = nObj.optString("iconKey", ""),
+                environment = envObj?.let { deserializeEnvironment(it) },
+                sunLight = sunObj?.let { deserializeSun(it) },
+                pointLight = plObj?.let {
+                    PointLightProps(
+                        posX = it.optDouble("posX", 0.0).toFloat(),
+                        posY = it.optDouble("posY", 2.5).toFloat(),
+                        posZ = it.optDouble("posZ", 0.0).toFloat(),
+                        colorR = it.optDouble("colorR", 1.0).toFloat(),
+                        colorG = it.optDouble("colorG", 0.92).toFloat(),
+                        colorB = it.optDouble("colorB", 0.80).toFloat(),
+                        enabled = it.optBoolean("enabled", true),
+                        castShadows = it.optBoolean("castShadows", false),
+                        intensity = it.optDouble("intensity", 2.5).toFloat(),
+                        range = it.optDouble("range", 12.0).toFloat()
+                    )
+                },
+                spotLight = slObj?.let {
+                    SpotLightProps(
+                        posX = it.optDouble("posX", 0.0).toFloat(),
+                        posY = it.optDouble("posY", 3.5).toFloat(),
+                        posZ = it.optDouble("posZ", 2.0).toFloat(),
+                        rotX = it.optDouble("rotX", -35.0).toFloat(),
+                        rotY = it.optDouble("rotY", 0.0).toFloat(),
+                        rotZ = it.optDouble("rotZ", 0.0).toFloat(),
+                        colorR = it.optDouble("colorR", 1.0).toFloat(),
+                        colorG = it.optDouble("colorG", 0.96).toFloat(),
+                        colorB = it.optDouble("colorB", 0.88).toFloat(),
+                        enabled = it.optBoolean("enabled", true),
+                        castShadows = it.optBoolean("castShadows", true),
+                        intensity = it.optDouble("intensity", 4.0).toFloat(),
+                        range = it.optDouble("range", 18.0).toFloat(),
+                        coneAngleDeg = it.optDouble("coneAngleDeg", 45.0).toFloat()
+                    )
+                },
+                mesh = mObj?.let {
+                    MeshProps(
+                        posX = it.optDouble("posX", 0.0).toFloat(),
+                        posY = it.optDouble("posY", 0.5).toFloat(),
+                        posZ = it.optDouble("posZ", 0.0).toFloat(),
+                        rotX = it.optDouble("rotX", 0.0).toFloat(),
+                        rotY = it.optDouble("rotY", 0.0).toFloat(),
+                        rotZ = it.optDouble("rotZ", 0.0).toFloat(),
+                        scaleX = it.optDouble("scaleX", 1.0).toFloat(),
+                        scaleY = it.optDouble("scaleY", 1.0).toFloat(),
+                        scaleZ = it.optDouble("scaleZ", 1.0).toFloat(),
+                        colorR = it.optDouble("colorR", 0.78).toFloat(),
+                        colorG = it.optDouble("colorG", 0.80).toFloat(),
+                        colorB = it.optDouble("colorB", 0.84).toFloat(),
+                        metallic = it.optDouble("metallic", 0.15).toFloat(),
+                        roughness = it.optDouble("roughness", 0.45).toFloat(),
+                        physics = PhysicsProps(
+                            bodyEnabled = it.optBoolean("bodyEnabled", false),
+                            isStatic = it.optBoolean("isStatic", false),
+                            mass = it.optDouble("mass", 1.0).toFloat(),
+                            restitution = it.optDouble("restitution", 0.35).toFloat(),
+                            gravityScale = it.optDouble("gravityScale", 1.0).toFloat()
+                        )
+                    )
+                },
+                camera = cObj?.let {
+                    CameraProps(
+                        posX = it.optDouble("posX", 0.0).toFloat(),
+                        posY = it.optDouble("posY", 2.0).toFloat(),
+                        posZ = it.optDouble("posZ", 6.0).toFloat(),
+                        rotX = it.optDouble("rotX", -12.0).toFloat(),
+                        rotY = it.optDouble("rotY", 0.0).toFloat(),
+                        rotZ = it.optDouble("rotZ", 0.0).toFloat(),
+                        fovDeg = it.optDouble("fovDeg", 60.0).toFloat(),
+                        nearClip = it.optDouble("nearClip", 0.1).toFloat(),
+                        farClip = it.optDouble("farClip", 250.0).toFloat(),
+                        isMainCamera = it.optBoolean("isMainCamera", true)
+                    )
+                },
+                audioSource = aObj?.let {
+                    AudioSourceProps(
+                        posX = it.optDouble("posX", 0.0).toFloat(),
+                        posY = it.optDouble("posY", 1.0).toFloat(),
+                        posZ = it.optDouble("posZ", 0.0).toFloat(),
+                        clipName = it.optString("clipName", "ambient_wind.ogg"),
+                        volume = it.optDouble("volume", 0.85).toFloat(),
+                        pitch = it.optDouble("pitch", 1.0).toFloat(),
+                        spatialRange = it.optDouble("spatialRange", 16.0).toFloat(),
+                        loop = it.optBoolean("loop", true),
+                        playOnStart = it.optBoolean("playOnStart", true)
+                    )
+                },
+                triggerZone = tObj?.let {
+                    TriggerZoneProps(
+                        posX = it.optDouble("posX", 0.0).toFloat(),
+                        posY = it.optDouble("posY", 1.0).toFloat(),
+                        posZ = it.optDouble("posZ", 0.0).toFloat(),
+                        sizeX = it.optDouble("sizeX", 2.0).toFloat(),
+                        sizeY = it.optDouble("sizeY", 2.0).toFloat(),
+                        sizeZ = it.optDouble("sizeZ", 2.0).toFloat(),
+                        triggerTag = it.optString("triggerTag", "Player"),
+                        oneShot = it.optBoolean("oneShot", false)
+                    )
+                },
+                node2d = n2Obj?.let {
+                    Node2DProps(
+                        posX = it.optDouble("posX", 0.0).toFloat(),
+                        posY = it.optDouble("posY", 0.0).toFloat(),
+                        rotDeg = it.optDouble("rotDeg", 0.0).toFloat(),
+                        width = it.optDouble("width", 96.0).toFloat(),
+                        height = it.optDouble("height", 96.0).toFloat(),
+                        colorR = it.optDouble("colorR", 0.35).toFloat(),
+                        colorG = it.optDouble("colorG", 0.68).toFloat(),
+                        colorB = it.optDouble("colorB", 0.98).toFloat(),
+                        opacity = it.optDouble("opacity", 1.0).toFloat(),
+                        shape = runCatching { Shape2DStyle.valueOf(it.optString("shape", "Rect")) }.getOrDefault(Shape2DStyle.Rect),
+                        zoom = it.optDouble("zoom", 1.0).toFloat(),
+                        bodyEnabled = it.optBoolean("bodyEnabled", false),
+                        isStatic = it.optBoolean("isStatic", false),
+                        gravityScale = it.optDouble("gravityScale", 1.0).toFloat(),
+                        restitution = it.optDouble("restitution", 0.2).toFloat(),
+                        isTrigger = it.optBoolean("isTrigger", false)
+                    )
+                },
+                tilemap2D = tmObj?.let {
+                    val cellsArr = it.optJSONArray("cells")
+                    val parsedCells = mutableListOf<Pair<Int, Int>>()
+                    if (cellsArr != null) {
+                        for (cIdx in 0 until cellsArr.length()) {
+                            val pairArr = cellsArr.optJSONArray(cIdx)
+                            if (pairArr != null && pairArr.length() >= 2) {
+                                parsedCells.add(pairArr.optInt(0) to pairArr.optInt(1))
+                            }
+                        }
+                    }
+                    Tilemap2DProps(
+                        originX = it.optDouble("originX", 0.0).toFloat(),
+                        originY = it.optDouble("originY", 0.0).toFloat(),
+                        tileSize = it.optDouble("tileSize", 48.0).toFloat(),
+                        collisionEnabled = it.optBoolean("collisionEnabled", true),
+                        colorHex = it.optLong("colorHex", 0xFF3E7B58L),
+                        cells = parsedCells
+                    )
+                },
+                uiControl = uiObj?.let {
+                    UiControlProps(
+                        anchor = runCatching { UiAnchorPreset.valueOf(it.optString("anchor", "TopLeft")) }.getOrDefault(UiAnchorPreset.TopLeft),
+                        offsetX = it.optDouble("offsetX", 16.0).toFloat(),
+                        offsetY = it.optDouble("offsetY", 16.0).toFloat(),
+                        width = it.optDouble("width", 120.0).toFloat(),
+                        height = it.optDouble("height", 40.0).toFloat(),
+                        text = it.optString("text", "Label"),
+                        fontSizeSp = it.optDouble("fontSizeSp", 14.0).toFloat(),
+                        colorR = it.optDouble("colorR", 0.28).toFloat(),
+                        colorG = it.optDouble("colorG", 0.45).toFloat(),
+                        colorB = it.optDouble("colorB", 0.92).toFloat(),
+                        opacity = it.optDouble("opacity", 0.88).toFloat(),
+                        cornerRadius = it.optDouble("cornerRadius", 8.0).toFloat(),
+                        progress = it.optDouble("progress", 0.75).toFloat(),
+                        actionId = it.optInt("actionId", 1)
+                    )
+                },
+                particles = ptObj?.let {
+                    ParticleEmitterProps(
+                        posX = it.optDouble("posX", 0.0).toFloat(),
+                        posY = it.optDouble("posY", 0.0).toFloat(),
+                        posZ = it.optDouble("posZ", 0.0).toFloat(),
+                        rate = it.optDouble("rate", 18.0).toFloat(),
+                        lifetime = it.optDouble("lifetime", 1.2).toFloat(),
+                        speed = it.optDouble("speed", 120.0).toFloat(),
+                        spreadDeg = it.optDouble("spreadDeg", 360.0).toFloat(),
+                        size = it.optDouble("size", 8.0).toFloat(),
+                        gravity = it.optDouble("gravity", 140.0).toFloat(),
+                        startColorHex = it.optLong("startColorHex", 0xFFFFB74DL),
+                        endColorHex = it.optLong("endColorHex", 0xFFE53935L),
+                        emitting = it.optBoolean("emitting", true)
+                    )
+                }
+            )
     }
 }

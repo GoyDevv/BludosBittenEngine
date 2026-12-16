@@ -142,6 +142,7 @@ impl PlaytestSession {
             .map(|&id| module.functions[id as usize].arity);
 
         let mut vm = Vm::new(module.clone());
+        vm.set_elapsed_secs(0.0);
         let mut node_positions = HashMap::with_capacity(snapshots.len());
         for snap in &snapshots {
             vm.set_host_position(snap.id, snap.position);
@@ -249,6 +250,7 @@ impl PlaytestSession {
             let on_update_arity = module.fn_lookup.get("on_update").map(|&id| module.functions[id as usize].arity);
             let on_trigger_arity = module.fn_lookup.get("on_trigger").map(|&id| module.functions[id as usize].arity);
             let mut vm = Vm::new(module);
+            vm.set_elapsed_secs(self.elapsed_secs);
             for (&nid, &pos) in &self.node_positions {
                 vm.set_host_position(nid, pos);
                 if nid == att.node_id {
@@ -428,6 +430,10 @@ impl PlaytestSession {
 
         let clamped_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         self.elapsed_secs += clamped_dt;
+        self.vm.set_elapsed_secs(self.elapsed_secs);
+        for ns in &mut self.node_scripts {
+            ns.vm.set_elapsed_secs(self.elapsed_secs);
+        }
 
         let mut host_commands = std::mem::take(&mut self.pending_commands);
         self.apply_physics_commands(&host_commands);
@@ -777,6 +783,10 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::EmitParticles { node_id: 0, count } => HostCommand::EmitParticles {
             node_id: owner_id.min(u32::MAX as u64) as u32,
             count,
+        },
+        HostCommand::SetVisible { node_id: 0, visible } => HostCommand::SetVisible {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            visible,
         },
         other => other,
     }

@@ -521,7 +521,7 @@ fun PlaytestUiHudOverlay(
     state: EditorStateHolder,
     modifier: Modifier = Modifier
 ) {
-    val uiNodes = state.nodes.filter { it.kind.isUiKind() && it.visible }
+    val uiNodes = state.nodes.filter { it.kind.isUiKind() && state.effectiveNodeVisible(it) }
     if (uiNodes.isEmpty()) return
 
     var moveX by remember { mutableFloatStateOf(0f) }
@@ -807,9 +807,9 @@ fun Playtest2DViewport(
         }
     }
 
-    val tilemaps2D = state.nodes.filter { it.kind == NodeKind.Tilemap2D && it.visible }
-    val nodes2D = state.nodes.filter { it.kind == NodeKind.Sprite2D && it.visible }
-    val activeCam2D = state.nodes.firstOrNull { it.kind == NodeKind.Camera2D && it.visible }?.node2d
+    val tilemaps2D = state.nodes.filter { it.kind == NodeKind.Tilemap2D && state.effectiveNodeVisible(it) }
+    val nodes2D = state.nodes.filter { it.kind == NodeKind.Sprite2D && state.effectiveNodeVisible(it) }
+    val activeCam2D = state.nodes.firstOrNull { it.kind == NodeKind.Camera2D && state.effectiveNodeVisible(it) }?.node2d
     val camZoom = (activeCam2D?.zoom ?: 1.0f).coerceIn(0.25f, 4.0f)
     val camX = activeCam2D?.posX ?: 0f
     val camY = activeCam2D?.posY ?: 0f

@@ -200,6 +200,8 @@ struct SharedEditorScene {
     node_scripts: HashMap<u64, String>,
     pending_ui_updates: Vec<UiUpdateEvent>,
     pending_particle_bursts: Vec<(u32, u32)>,
+    pending_scene_loads: Vec<u32>,
+    pending_visibility_updates: Vec<(u32, bool)>,
     nodes_2d: HashMap<u64, Node2DState>,
     saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
     tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
@@ -227,6 +229,8 @@ impl Default for SharedEditorScene {
             node_scripts: HashMap::new(),
             pending_ui_updates: Vec::new(),
             pending_particle_bursts: Vec::new(),
+            pending_scene_loads: Vec::new(),
+            pending_visibility_updates: Vec::new(),
             nodes_2d: HashMap::new(),
             saved_nodes_2d: None,
             tilemaps_2d: HashMap::new(),
@@ -560,6 +564,14 @@ impl SharedEditorScene {
         std::mem::take(&mut self.pending_particle_bursts)
     }
 
+    fn drain_scene_loads(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.pending_scene_loads)
+    }
+
+    fn drain_visibility_updates(&mut self) -> Vec<(u32, bool)> {
+        std::mem::take(&mut self.pending_visibility_updates)
+    }
+
     fn upsert_node_2d(&mut self, node_id: u64, pos_x: f32, pos_y: f32, rot_deg: f32, enabled: bool) {
         if let Some(existing) = self.nodes_2d.get_mut(&node_id) {
             existing.pos_x = pos_x;
@@ -782,6 +794,8 @@ impl SharedEditorScene {
                     self.pending_console_logs.clear();
                     self.pending_ui_updates.clear();
                     self.pending_particle_bursts.clear();
+                    self.pending_scene_loads.clear();
+                    self.pending_visibility_updates.clear();
                     for (&nid, src) in &self.audio_sources {
                         if src.enabled && src.play_on_start {
                             self.pending_audio_cues.push(AudioCueEvent {
@@ -821,6 +835,8 @@ impl SharedEditorScene {
             self.pending_audio_cues.clear();
             self.pending_ui_updates.clear();
             self.pending_particle_bursts.clear();
+            self.pending_scene_loads.clear();
+            self.pending_visibility_updates.clear();
             self.input_x = 0.0;
             self.input_y = 0.0;
             self.input_pressed_mask = 0;
@@ -962,6 +978,15 @@ impl SharedEditorScene {
                 }
                 HostCommand::EmitParticles { node_id, count } => {
                     self.pending_particle_bursts.push((node_id, count));
+                }
+                HostCommand::LoadScene { scene_index } => {
+                    self.pending_scene_loads.push(scene_index);
+                }
+                HostCommand::SetVisible { node_id, visible } => {
+                    if let Some(n2) = self.nodes_2d.get_mut(&u64::from(node_id)) {
+                        n2.enabled = visible;
+                    }
+                    self.pending_visibility_updates.push((node_id, visible));
                 }
             }
         }
@@ -2559,6 +2584,86 @@ pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestParticle
     drain_playtest_particle_bursts_impl(unowned_env)
 }
 
+fn drain_playtest_scene_loads_impl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+) -> JIntArray<'local> {
+    let packed: Vec<i32> = if let Ok(mut scene) = scene_state().lock() {
+        scene
+            .drain_scene_loads()
+            .into_iter()
+            .map(|idx| idx as i32)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_int_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestSceneLoads<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_scene_loads_impl(unowned_env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestSceneLoads<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_scene_loads_impl(unowned_env)
+}
+
+fn drain_playtest_visibility_updates_impl<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+) -> JIntArray<'local> {
+    let packed: Vec<i32> = if let Ok(mut scene) = scene_state().lock() {
+        let updates = scene.drain_visibility_updates();
+        let mut out = Vec::with_capacity(updates.len() * 2);
+        for (node_id, visible) in updates {
+            out.push(node_id as i32);
+            out.push(if visible { 1 } else { 0 });
+        }
+        out
+    } else {
+        Vec::new()
+    };
+    unowned_env
+        .with_env(|env| {
+            let arr = env.new_int_array(packed.len())?;
+            if !packed.is_empty() {
+                arr.set_region(env, 0, &packed)?;
+            }
+            Ok::<_, jni::errors::Error>(arr)
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestVisibilityUpdates<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_visibility_updates_impl(unowned_env)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestVisibilityUpdates<'local>(
+    unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> JIntArray<'local> {
+    drain_playtest_visibility_updates_impl(unowned_env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{SharedEditorScene, active_backend_label, execute_bb_script};
@@ -2982,5 +3087,47 @@ on once {
 
         assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
         assert!(scene.drain_particle_bursts().is_empty());
+    }
+
+    #[test]
+    fn playtest_per_node_set_visible_load_scene_and_elapsed_work() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_node_2d(55, 0.0, 0.0, 0.0, true);
+        scene.node_scripts.insert(
+            55,
+            r#"
+on once {
+    set_visible(0, 0)
+    load_scene(1)
+}
+on repeat(dt) {
+    set_ui_value(90, elapsed())
+}
+"#
+            .to_owned(),
+        );
+        assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
+
+        let _ = scene.step_playtest_frame_for_test(0.25).unwrap();
+        assert_eq!(scene.drain_visibility_updates(), vec![(55, false)]);
+        assert!(scene.drain_visibility_updates().is_empty());
+        assert_eq!(scene.drain_scene_loads(), vec![1]);
+        assert!(scene.drain_scene_loads().is_empty());
+        assert!(!scene.nodes_2d.get(&55).unwrap().enabled);
+        assert_eq!(scene.pending_ui_updates.len(), 1);
+        let t1 = scene.pending_ui_updates[0].value;
+        assert!((t1 - 0.25).abs() < 1e-4, "expected elapsed ~0.25, got {t1}");
+        scene.pending_ui_updates.clear();
+
+        let _ = scene.step_playtest_frame_for_test(0.5).unwrap();
+        assert_eq!(scene.pending_ui_updates.len(), 1);
+        let t2 = scene.pending_ui_updates[0].value;
+        assert!((t2 - 0.75).abs() < 1e-4, "expected elapsed ~0.75, got {t2}");
+        assert!(t2 > t1);
+
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
+        assert!(scene.nodes_2d.get(&55).unwrap().enabled);
+        assert!(scene.drain_scene_loads().is_empty());
+        assert!(scene.drain_visibility_updates().is_empty());
     }
 }
