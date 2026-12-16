@@ -83,7 +83,7 @@ struct StudioHost {
 impl StudioHost {
     fn new() -> Self {
         let now = Instant::now();
-        Self {
+        let mut host = Self {
             egui_ctx: egui::Context::default(),
             ui: BbeStudioUi::new(std::env::temp_dir().join("BBE")),
             pending_events: Vec::with_capacity(32),
@@ -102,13 +102,20 @@ impl StudioHost {
             renderer: None,
             #[cfg(target_os = "android")]
             active_window: 0,
-        }
+        };
+        host.reset_egui_context();
+        host
     }
 
     fn update_density(&mut self, density: f32) {
         if density.is_finite() && density > 0.0 {
             self.pixels_per_point = (density * 0.85).clamp(1.25, 3.0);
         }
+    }
+
+    fn reset_egui_context(&mut self) {
+        self.egui_ctx = egui::Context::default();
+        bbe_editor_ui::apply_studio_theme(&self.egui_ctx);
     }
 
     fn revalidate_selected_node(&mut self) {
@@ -733,6 +740,7 @@ impl StudioHost {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, logical_size)),
             time: Some((now - self.start_time).as_secs_f64()),
             predicted_dt: dt,
+            max_texture_side: Some(2048),
             events: std::mem::take(&mut self.pending_events),
             ..Default::default()
         };
@@ -830,12 +838,26 @@ impl StudioHost {
         #[cfg(target_os = "android")]
         {
             if let Some(backend) = self.renderer.as_mut() {
-                backend.0.render_frame_with_egui(
-                    &render_params,
-                    full_output.pixels_per_point,
-                    &full_output.textures_delta,
-                    &primitives,
-                );
+                match &mut backend.0 {
+                    super::LiveBackend::Vulkan(v) => {
+                        if let Err(err) = v.render_frame_with_egui(
+                            &render_params,
+                            full_output.pixels_per_point,
+                            &full_output.textures_delta,
+                            &primitives,
+                        ) {
+                            self.ui.log_error(format!("Vulkan render error: {err}"));
+                        }
+                    }
+                    super::LiveBackend::Gles(_) => {
+                        backend.0.render_frame_with_egui(
+                            &render_params,
+                            full_output.pixels_per_point,
+                            &full_output.textures_delta,
+                            &primitives,
+                        );
+                    }
+                }
             }
             let fps_x10 = (self.smoothed_fps * 10.0).round().clamp(0.0, 2400.0) as u32;
             super::RENDER_FPS_X10.store(fps_x10, Ordering::Relaxed);
@@ -845,7 +867,7 @@ impl StudioHost {
             let _ = (render_params, primitives, full_output.textures_delta);
         }
 
-        self.wants_keyboard = frame_out.wants_keyboard;
+        self.wants_keyboard = full_output.platform_output.ime.is_some();
         self.wants_keyboard
     }
 }
@@ -932,6 +954,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
                     Ok(vk_r) => {
                         super::ACTIVE_BACKEND.store(super::BACKEND_VULKAN, Ordering::Relaxed);
                         host.renderer = Some(SendBackend(super::LiveBackend::Vulkan(Box::new(vk_r))));
+                        host.reset_egui_context();
                     }
                     Err(vk_err) => {
                         host.ui
@@ -955,6 +978,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
                                     .store(super::BACKEND_GLES3, Ordering::Relaxed);
                                 host.renderer =
                                     Some(SendBackend(super::LiveBackend::Gles(Box::new(gl_r))));
+                                host.reset_egui_context();
                             }
                         }
                     }
@@ -1305,5 +1329,94 @@ mod tests {
         assert!(host.playtest_pointers.is_empty());
         assert!(host.consume_stop_audio_requested());
         assert!(!host.consume_stop_audio_requested());
+    }
+
+    #[test]
+    fn reset_egui_context_reemits_font_atlas_on_next_frame() {
+        let mut host = StudioHost::new();
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 360.0),
+            )),
+            max_texture_side: Some(2048),
+            ..Default::default()
+        };
+        let first = host.egui_ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("first");
+            });
+        });
+        assert!(
+            first
+                .textures_delta
+                .set
+                .iter()
+                .any(|(id, delta)| *id == egui::TextureId::Managed(0) && delta.pos.is_none())
+        );
+
+        let second = host.egui_ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("first");
+            });
+        });
+        assert!(
+            !second
+                .textures_delta
+                .set
+                .iter()
+                .any(|(id, delta)| *id == egui::TextureId::Managed(0) && delta.pos.is_none())
+        );
+
+        host.reset_egui_context();
+        raw.time = Some(1.0);
+        let after_reset = host.egui_ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.label("after reset");
+            });
+        });
+        assert!(
+            after_reset
+                .textures_delta
+                .set
+                .iter()
+                .any(|(id, delta)| *id == egui::TextureId::Managed(0) && delta.pos.is_none())
+        );
+    }
+
+    #[test]
+    fn wants_keyboard_only_true_for_focused_text_edit() {
+        let mut host = StudioHost::new();
+        host.screen_px = [1280, 720];
+        host.update_density(2.0);
+        assert!(!host.render_frame());
+
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 360.0),
+            )),
+            max_texture_side: Some(2048),
+            ..Default::default()
+        };
+
+        let mut slider_val = 0.5_f32;
+        let btn_output = host.egui_ctx.run(raw.clone(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let btn = ui.button("Click");
+                btn.request_focus();
+                ui.add(egui::Slider::new(&mut slider_val, 0.0..=1.0));
+            });
+        });
+        assert!(btn_output.platform_output.ime.is_none());
+
+        let mut text = String::from("hello");
+        let text_output = host.egui_ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let resp = ui.text_edit_singleline(&mut text);
+                resp.request_focus();
+            });
+        });
+        assert!(text_output.platform_output.ime.is_some());
     }
 }

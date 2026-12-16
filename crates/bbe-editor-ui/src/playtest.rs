@@ -1,3 +1,4 @@
+use crate::icons;
 use crate::model::{PlaytestWindowMode, WorkspaceMode};
 use crate::studio::{BbeStudioUi, StudioAction};
 use crate::theme::Palette;
@@ -43,30 +44,48 @@ pub fn render_fullscreen_playtest(
         .anchor(Align2::CENTER_TOP, vec2(0.0, 10.0))
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(0x11, 0x13, 0x18, 224))
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER_STRONG))
+                .fill(Color32::from_rgba_unmultiplied(0x0C, 0x0E, 0x13, 232))
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
                 .corner_radius(CornerRadius::same(16))
-                .inner_margin(Margin::symmetric(8, 4))
+                .inner_margin(Margin::symmetric(10, 5))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui
                             .add(
-                                Button::new(RichText::new("■ Stop").size(11.0).strong().color(Palette::DANGER))
-                                    .min_size(vec2(56.0, 24.0)),
+                                Button::new(
+                                    RichText::new(format!("{} Stop", icons::SQUARE))
+                                        .size(11.0)
+                                        .strong()
+                                        .color(Palette::DANGER),
+                                )
+                                .min_size(vec2(62.0, 25.0)),
                             )
                             .clicked()
                         {
                             studio.stop_playtest(actions);
                         }
-                        let pause_lbl = if studio.playtest_paused { "▶ Resume" } else { "❚❚ Pause" };
+                        let pause_lbl = if studio.playtest_paused {
+                            format!("{} Resume", icons::PLAY)
+                        } else {
+                            format!("{} Pause", icons::PAUSE)
+                        };
                         if ui
-                            .add(Button::new(RichText::new(pause_lbl).size(11.0)).min_size(vec2(68.0, 24.0)))
+                            .add(
+                                Button::new(RichText::new(pause_lbl).size(11.0))
+                                    .min_size(vec2(72.0, 25.0)),
+                            )
                             .clicked()
                         {
                             studio.toggle_pause_playtest(actions);
                         }
                         if ui
-                            .add(Button::new(RichText::new("Windowed").size(11.0)).min_size(vec2(68.0, 24.0)))
+                            .add(
+                                Button::new(
+                                    RichText::new(format!("{} Windowed", icons::MINIMIZE_2))
+                                        .size(11.0),
+                                )
+                                .min_size(vec2(82.0, 25.0)),
+                            )
                             .clicked()
                         {
                             studio.playtest_window_mode = PlaytestWindowMode::Windowed;
@@ -112,31 +131,51 @@ pub fn render_windowed_playtest(
             Frame::new()
                 .fill(Color32::TRANSPARENT)
                 .stroke(Stroke::new(1.5_f32, Palette::ACCENT))
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(4)),
         )
         .show(ctx, |ui| {
             Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(0x11, 0x13, 0x18, 236))
-                .corner_radius(CornerRadius::same(3))
-                .inner_margin(Margin::symmetric(6, 3))
+                .fill(Color32::from_rgba_unmultiplied(0x0C, 0x0E, 0x13, 238))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(Margin::symmetric(6, 4))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui
-                            .add(Button::new(RichText::new("■ Stop").size(10.5).color(Palette::DANGER)).min_size(vec2(50.0, 22.0)))
+                            .add(
+                                Button::new(
+                                    RichText::new(format!("{} Stop", icons::SQUARE))
+                                        .size(10.5)
+                                        .color(Palette::DANGER),
+                                )
+                                .min_size(vec2(56.0, 22.0)),
+                            )
                             .clicked()
                         {
                             studio.stop_playtest(actions);
                         }
-                        let pause_lbl = if studio.playtest_paused { "▶ Resume" } else { "❚❚ Pause" };
+                        let pause_lbl = if studio.playtest_paused {
+                            format!("{} Resume", icons::PLAY)
+                        } else {
+                            format!("{} Pause", icons::PAUSE)
+                        };
                         if ui
-                            .add(Button::new(RichText::new(pause_lbl).size(10.5)).min_size(vec2(62.0, 22.0)))
+                            .add(
+                                Button::new(RichText::new(pause_lbl).size(10.5))
+                                    .min_size(vec2(68.0, 22.0)),
+                            )
                             .clicked()
                         {
                             studio.toggle_pause_playtest(actions);
                         }
                         if ui
-                            .add(Button::new(RichText::new("Fullscreen").size(10.5)).min_size(vec2(68.0, 22.0)))
+                            .add(
+                                Button::new(
+                                    RichText::new(format!("{} Fullscreen", icons::MAXIMIZE_2))
+                                        .size(10.5),
+                                )
+                                .min_size(vec2(82.0, 22.0)),
+                            )
                             .clicked()
                         {
                             studio.playtest_window_mode = PlaytestWindowMode::Fullscreen;
@@ -145,7 +184,10 @@ pub fn render_windowed_playtest(
                 });
 
             let avail = ui.available_rect_before_wrap();
-            let vp = Rect::from_min_size(avail.min, vec2(avail.width().max(120.0), avail.height().max(90.0)));
+            let vp = Rect::from_min_size(
+                avail.min,
+                vec2(avail.width().max(120.0), avail.height().max(90.0)),
+            );
             let _ = ui.allocate_rect(vp, egui::Sense::hover());
             studio.playtest_window_rect = vp;
             inner_vp_rect = Some(vp);

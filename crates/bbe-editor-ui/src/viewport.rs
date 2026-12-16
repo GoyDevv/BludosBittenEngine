@@ -1,8 +1,9 @@
+use crate::icons;
 use crate::model::{GizmoMode, NodeKind, UiControlProps};
 use crate::studio::{BbeStudioUi, StudioAction, UiDragMode, UiDragState, UiResizeCorner};
 use crate::theme::Palette;
 use egui::{
-    Align2, Area, Button, Color32, CornerRadius, FontId, Frame, Id, Margin, Order, Pos2, Rect,
+    Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Margin, Order, Pos2, Rect,
     RichText, Sense, Stroke, Vec2, pos2, vec2,
 };
 use std::f32::consts::FRAC_PI_2;
@@ -95,142 +96,140 @@ pub fn render_3d_viewport_overlay(
         render_screen_gui_overlay(studio, ui, vp_rect, false, actions);
     }
 
-    Area::new(Id::new("bbe_gizmo_rail"))
-        .order(Order::Foreground)
-        .fixed_pos(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0))
-        .show(ui.ctx(), |ui| {
-            Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(0x17, 0x1A, 0x22, 224))
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(4))
-                .show(ui, |ui| {
-                    ui.vertical(|ui| {
-                        for (mode, label) in [
-                            (GizmoMode::Select, "Sel"),
-                            (GizmoMode::Move, "Mov"),
-                            (GizmoMode::Rotate, "Rot"),
-                            (GizmoMode::Scale, "Scl"),
-                        ] {
-                            let active = studio.gizmo_mode == mode;
-                            if ui
-                                .add_sized(
-                                    vec2(38.0, 26.0),
-                                    Button::new(RichText::new(label).size(10.5).strong().color(
-                                        if active {
-                                            Palette::TEXT_PRIMARY
-                                        } else {
-                                            Palette::TEXT_MUTED
-                                        },
-                                    ))
-                                    .fill(if active {
-                                        Palette::ACCENT_SOFT
-                                    } else {
-                                        Palette::BG_SURFACE
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if active {
-                                            Palette::ACCENT
-                                        } else {
-                                            Palette::BORDER
-                                        },
-                                    )),
-                                )
-                                .clicked()
-                            {
-                                studio.gizmo_mode = mode;
-                            }
-                        }
-                        let snap_active = studio.snap_enabled;
-                        if ui
-                            .add_sized(
-                                vec2(38.0, 26.0),
-                                Button::new(RichText::new("Snp").size(10.5).strong().color(
-                                    if snap_active {
-                                        Palette::AMBER
-                                    } else {
-                                        Palette::TEXT_MUTED
-                                    },
-                                ))
-                                .fill(Palette::BG_SURFACE)
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if snap_active {
-                                        Palette::AMBER
-                                    } else {
-                                        Palette::BORDER
-                                    },
-                                )),
-                            )
-                            .clicked()
-                        {
-                            studio.snap_enabled = !studio.snap_enabled;
-                        }
-                    });
-                });
-        });
+    let vp_border = Color32::from_rgb(0x28, 0x2B, 0x34);
+    ui.painter().rect_stroke(
+        vp_rect,
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, vp_border),
+        egui::StrokeKind::Inside,
+    );
 
-    Area::new(Id::new("bbe_vp_top_right"))
-        .order(Order::Foreground)
-        .fixed_pos(pos2((vp_rect.right() - 252.0).max(vp_rect.left() + 60.0), vp_rect.top() + 8.0))
-        .show(ui.ctx(), |ui| {
-            Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(0x17, 0x1A, 0x22, 224))
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::symmetric(5, 3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let proj_txt = if studio.is_ortho { "Ortho" } else { "Persp" };
-                        if ui
-                            .add(Button::new(RichText::new(proj_txt).size(10.5)).min_size(vec2(46.0, 24.0)))
-                            .clicked()
-                        {
-                            studio.is_ortho = !studio.is_ortho;
+    let short_vp = vp_rect.height() < 200.0;
+    let tool_rect = if short_vp {
+        Rect::from_min_size(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0), vec2(178.0, 32.0))
+    } else {
+        Rect::from_min_size(pos2(vp_rect.left() + 8.0, vp_rect.top() + 8.0), vec2(32.0, 178.0))
+    };
+    ui.scope_builder(egui::UiBuilder::new().max_rect(tool_rect), |ui| {
+        ui.set_clip_rect(vp_rect);
+        Frame::new()
+            .fill(Color32::from_rgba_unmultiplied(0x14, 0x15, 0x1A, 232))
+            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(3))
+            .show(ui, |ui| {
+                let btn_sz = vec2(24.0, 24.0);
+                let render_tools = |ui: &mut egui::Ui| {
+                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                    for (mode, icon, tip) in [
+                        (GizmoMode::Select, icons::MOUSE_POINTER_2, "Select (Q)"),
+                        (GizmoMode::Move, icons::MOVE, "Move (W)"),
+                        (GizmoMode::Scale, icons::MAXIMIZE_2, "Scale (R)"),
+                        (GizmoMode::Rotate, icons::ROTATE_CW, "Rotate (E)"),
+                    ] {
+                        let active = studio.gizmo_mode == mode;
+                        let (r, resp) = ui.allocate_exact_size(btn_sz, Sense::click());
+                        if active {
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::same(5),
+                                Color32::from_rgb(0x36, 0x3A, 0x46),
+                            );
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::same(5),
+                                Color32::from_rgb(0x22, 0x25, 0x2E),
+                            );
                         }
-                        let shade_txt = if studio.wireframe { "Wire" } else { "Shaded" };
-                        if ui
-                            .add(Button::new(RichText::new(shade_txt).size(10.5)).min_size(vec2(52.0, 24.0)))
-                            .clicked()
-                        {
-                            studio.wireframe = !studio.wireframe;
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            icon,
+                            FontId::proportional(13.0),
+                            if active {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(0xC2, 0xC6, 0xD0)
+                            },
+                        );
+                        if resp.on_hover_text(tip).clicked() {
+                            studio.gizmo_mode = mode;
                         }
-                        if ui
-                            .add(
-                                Button::new(RichText::new("# Grid").size(10.5).color(
-                                    if studio.show_grid {
-                                        Palette::ACCENT
-                                    } else {
-                                        Palette::TEXT_MUTED
-                                    },
-                                ))
-                                .min_size(vec2(48.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            studio.show_grid = !studio.show_grid;
-                        }
-                        if ui
-                            .add(
-                                Button::new(RichText::new("Stats").size(10.5).color(
-                                    if studio.show_stats {
-                                        Palette::AMBER
-                                    } else {
-                                        Palette::TEXT_MUTED
-                                    },
-                                ))
-                                .min_size(vec2(44.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            studio.show_stats = !studio.show_stats;
-                        }
-                    });
-                });
-        });
+                    }
 
-    render_orientation_gizmo(ui, vp_rect, camera_yaw, camera_pitch, actions);
+                    let add_active = studio.add_node_popup_open;
+                    let (ar, aresp) = ui.allocate_exact_size(btn_sz, Sense::click());
+                    if add_active {
+                        ui.painter().rect_filled(
+                            ar,
+                            CornerRadius::same(5),
+                            Color32::from_rgb(0x36, 0x3A, 0x46),
+                        );
+                    } else if aresp.hovered() {
+                        ui.painter().rect_filled(
+                            ar,
+                            CornerRadius::same(5),
+                            Color32::from_rgb(0x22, 0x25, 0x2E),
+                        );
+                    }
+                    ui.painter().text(
+                        ar.center(),
+                        Align2::CENTER_CENTER,
+                        icons::BOX,
+                        FontId::proportional(13.0),
+                        if add_active {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(0xC2, 0xC6, 0xD0)
+                        },
+                    );
+                    if aresp.on_hover_text("Add Node").clicked() {
+                        studio.explorer_minimized = false;
+                        studio.add_node_popup_open = !studio.add_node_popup_open;
+                    }
+
+                    let snap_active = studio.snap_enabled;
+                    let (sr, sresp) = ui.allocate_exact_size(btn_sz, Sense::click());
+                    if snap_active {
+                        ui.painter().rect_filled(
+                            sr,
+                            CornerRadius::same(5),
+                            Color32::from_rgb(0x36, 0x3A, 0x46),
+                        );
+                    } else if sresp.hovered() {
+                        ui.painter().rect_filled(
+                            sr,
+                            CornerRadius::same(5),
+                            Color32::from_rgb(0x22, 0x25, 0x2E),
+                        );
+                    }
+                    ui.painter().text(
+                        sr.center(),
+                        Align2::CENTER_CENTER,
+                        icons::MAGNET,
+                        FontId::proportional(13.0),
+                        if snap_active {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(0xC2, 0xC6, 0xD0)
+                        },
+                    );
+                    if sresp.on_hover_text("Toggle Grid Snap").clicked() {
+                        studio.snap_enabled = !studio.snap_enabled;
+                    }
+                };
+                if short_vp {
+                    ui.horizontal(render_tools);
+                } else {
+                    ui.vertical_centered(render_tools);
+                }
+            });
+    });
+
+    if vp_rect.height() >= 84.0 {
+        render_orientation_gizmo(ui, vp_rect, camera_yaw, camera_pitch, actions);
+    }
 
     if studio.show_stats {
         render_profiler_card(studio, ui, vp_rect, fps, backend_label);
@@ -240,72 +239,86 @@ pub fn render_3d_viewport_overlay(
 fn render_orientation_gizmo(
     ui: &mut egui::Ui,
     vp_rect: Rect,
-    camera_yaw: f32,
-    camera_pitch: f32,
+    _camera_yaw: f32,
+    _camera_pitch: f32,
     actions: &mut Vec<StudioAction>,
 ) {
-    let gizmo_size = 72.0;
     let center = pos2(
-        (vp_rect.right() - 46.0).max(vp_rect.left() + 46.0),
-        (vp_rect.top() + 82.0).min(vp_rect.bottom() - 46.0),
+        (vp_rect.right() - 26.0).max(vp_rect.left() + 26.0),
+        (vp_rect.top() + 26.0).min(vp_rect.bottom() - 26.0),
     );
-    let gizmo_rect = Rect::from_center_size(center, vec2(gizmo_size, gizmo_size));
     let painter = ui.painter().with_clip_rect(vp_rect);
-    painter.circle(
-        center,
-        32.0,
-        Color32::from_rgba_unmultiplied(0x11, 0x13, 0x18, 200),
-        Stroke::new(1.0_f32, Palette::BORDER),
+    let pts = [
+        center + vec2(0.0, -16.0),
+        center + vec2(14.0, -8.0),
+        center + vec2(14.0, 8.0),
+        center + vec2(0.0, 16.0),
+        center + vec2(-14.0, 8.0),
+        center + vec2(-14.0, -8.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        pts.to_vec(),
+        Color32::from_rgba_unmultiplied(0xC8, 0xCC, 0xD4, 215),
+        Stroke::new(1.0_f32, Color32::from_rgb(0xF0, 0xF2, 0xF5)),
+    ));
+    painter.line_segment(
+        [pts[5], center],
+        Stroke::new(1.0_f32, Color32::from_rgb(0x68, 0x6C, 0x76)),
+    );
+    painter.line_segment(
+        [pts[1], center],
+        Stroke::new(1.0_f32, Color32::from_rgb(0x68, 0x6C, 0x76)),
+    );
+    painter.line_segment(
+        [pts[3], center],
+        Stroke::new(1.0_f32, Color32::from_rgb(0x68, 0x6C, 0x76)),
+    );
+    painter.text(
+        center + vec2(0.0, -9.0),
+        Align2::CENTER_CENTER,
+        "TOP",
+        FontId::proportional(6.5),
+        Color32::from_rgb(0x18, 0x1A, 0x20),
+    );
+    painter.text(
+        center + vec2(-7.0, 4.0),
+        Align2::CENTER_CENTER,
+        "L",
+        FontId::proportional(6.5),
+        Color32::from_rgb(0x18, 0x1A, 0x20),
+    );
+    painter.text(
+        center + vec2(7.0, 4.0),
+        Align2::CENTER_CENTER,
+        "R",
+        FontId::proportional(6.5),
+        Color32::from_rgb(0x18, 0x1A, 0x20),
     );
 
-    let cy = camera_yaw.cos();
-    let sy = camera_yaw.sin();
-    let cp = camera_pitch.cos();
-    let sp = camera_pitch.sin();
-
-    let project = |v: [f32; 3]| -> (Pos2, f32) {
-        let rx = v[0] * cy - v[2] * sy;
-        let rz_yaw = v[0] * sy + v[2] * cy;
-        let ry = v[1] * cp - rz_yaw * sp;
-        let rz = v[1] * sp + rz_yaw * cp;
-        let screen = pos2(center.x + rx * 22.0, center.y - ry * 22.0);
-        (screen, rz)
-    };
-
-    let mut axes = [
-        ("X", [1.0, 0.0, 0.0], Palette::AXIS_X, FRAC_PI_2, 0.0),
-        ("Y", [0.0, 1.0, 0.0], Palette::AXIS_Y, 0.0, 1.48),
-        ("Z", [0.0, 0.0, 1.0], Palette::AXIS_Z, 0.0, 0.0),
-    ];
-    axes.sort_by(|a, b| {
-        let za = project(a.1).1;
-        let zb = project(b.1).1;
-        za.total_cmp(&zb)
-    });
-
-    for (label, vec, color, snap_yaw, snap_pitch) in axes {
-        let (pt, _z) = project(vec);
-        painter.line_segment([center, pt], Stroke::new(2.0_f32, color));
-        painter.circle_filled(pt, 8.0, color);
-        painter.text(
-            pt,
-            Align2::CENTER_CENTER,
-            label,
-            FontId::monospace(9.5),
-            Color32::WHITE,
-        );
-        let hit_rect = Rect::from_center_size(pt, vec2(28.0, 28.0));
-        let hit = ui.interact(
-            hit_rect,
-            Id::new(("bbe_orient_axis", label)),
-            Sense::click(),
-        );
-        if hit.clicked() {
-            actions.push(StudioAction::SnapCameraView(snap_yaw, snap_pitch));
-        }
+    let hit_top = ui.interact(
+        Rect::from_center_size(center + vec2(0.0, -9.0), vec2(22.0, 14.0)),
+        Id::new("bbe_orient_top"),
+        Sense::click(),
+    );
+    if hit_top.on_hover_text("Top View").clicked() {
+        actions.push(StudioAction::SnapCameraView(0.0, 1.48));
     }
-
-    let _ = gizmo_rect;
+    let hit_left = ui.interact(
+        Rect::from_center_size(center + vec2(-7.0, 5.0), vec2(14.0, 16.0)),
+        Id::new("bbe_orient_left"),
+        Sense::click(),
+    );
+    if hit_left.on_hover_text("Left View").clicked() {
+        actions.push(StudioAction::SnapCameraView(-FRAC_PI_2, 0.0));
+    }
+    let hit_right = ui.interact(
+        Rect::from_center_size(center + vec2(7.0, 5.0), vec2(14.0, 16.0)),
+        Id::new("bbe_orient_right"),
+        Sense::click(),
+    );
+    if hit_right.on_hover_text("Right View").clicked() {
+        actions.push(StudioAction::SnapCameraView(FRAC_PI_2, 0.0));
+    }
 }
 
 fn render_profiler_card(

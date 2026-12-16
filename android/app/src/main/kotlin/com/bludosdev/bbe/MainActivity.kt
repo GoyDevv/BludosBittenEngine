@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.view.Choreographer
@@ -46,7 +47,10 @@ object BbeNativeBridge {
     external fun studioOnMultiTouch(pointerId: Int, action: Int, x: Float, y: Float)
 }
 
-private class StudioSurfaceView(context: Context) : SurfaceView(context) {
+private class StudioSurfaceView(
+    context: Context,
+    private val onImeActionDone: () -> Unit = {}
+) : SurfaceView(context) {
     private var multiTouchActive = false
     private var hasLastCentroid = false
     private var lastCx = 0f
@@ -77,7 +81,9 @@ private class StudioSurfaceView(context: Context) : SurfaceView(context) {
         outAttrs.inputType = InputType.TYPE_CLASS_TEXT or
             InputType.TYPE_TEXT_FLAG_MULTI_LINE or
             InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_FULLSCREEN or EditorInfo.IME_ACTION_NONE
+        outAttrs.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or
+            EditorInfo.IME_FLAG_NO_FULLSCREEN or
+            EditorInfo.IME_ACTION_DONE
         return object : BaseInputConnection(this, false) {
             private var composingLength = 0
 
@@ -125,8 +131,7 @@ private class StudioSurfaceView(context: Context) : SurfaceView(context) {
 
             override fun performEditorAction(editorAction: Int): Boolean {
                 clearComposing()
-                BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ENTER, true)
-                BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ENTER, false)
+                onImeActionDone()
                 return true
             }
 
@@ -304,6 +309,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     private var resumed = false
     private var frameScheduled = false
     private var lastWantsKeyboard = false
+    private var lastKbToggleMs = 0L
     private var backInvokedCallback: OnBackInvokedCallback? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -311,11 +317,17 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         applyStorageRoot()
         requestAllFilesAccessIfNeeded()
 
-        surfaceView = StudioSurfaceView(this)
+        surfaceView = StudioSurfaceView(this) { handleImeDone() }
         surfaceView.holder.addCallback(this)
         surfaceView.setOnApplyWindowInsetsListener { view, insets ->
-            if (!insets.isVisible(WindowInsets.Type.ime())) {
+            if (lastWantsKeyboard &&
+                !insets.isVisible(WindowInsets.Type.ime()) &&
+                SystemClock.uptimeMillis() - lastKbToggleMs >= 300L
+            ) {
                 lastWantsKeyboard = false
+                lastKbToggleMs = SystemClock.uptimeMillis()
+                BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, true)
+                BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, false)
             }
             view.onApplyWindowInsets(insets)
         }
@@ -347,6 +359,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         stopFrameLoop()
         toggleSoftKeyboard(false)
         lastWantsKeyboard = false
+        lastKbToggleMs = SystemClock.uptimeMillis()
         BbeAudioPlayer.stopAll()
         super.onPause()
     }
@@ -404,8 +417,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
         }
         val wantsKb = BbeNativeBridge.studioRenderFrame()
         if (wantsKb != lastWantsKeyboard) {
-            lastWantsKeyboard = wantsKb
-            toggleSoftKeyboard(wantsKb)
+            val nowMs = SystemClock.uptimeMillis()
+            if (nowMs - lastKbToggleMs >= 180L) {
+                lastWantsKeyboard = wantsKb
+                lastKbToggleMs = nowMs
+                toggleSoftKeyboard(wantsKb)
+            }
         }
         if (BbeNativeBridge.studioShouldStopAudio()) {
             BbeAudioPlayer.stopAll()
@@ -427,6 +444,21 @@ class MainActivity : Activity(), SurfaceHolder.Callback, Choreographer.FrameCall
     private fun dispatchEscapeKey() {
         BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, true)
         BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ESCAPE, false)
+        if (lastWantsKeyboard) {
+            lastWantsKeyboard = false
+            lastKbToggleMs = SystemClock.uptimeMillis()
+            toggleSoftKeyboard(false)
+        }
+    }
+
+    private fun handleImeDone() {
+        BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ENTER, true)
+        BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ENTER, false)
+        if (lastWantsKeyboard) {
+            lastWantsKeyboard = false
+            lastKbToggleMs = SystemClock.uptimeMillis()
+            toggleSoftKeyboard(false)
+        }
     }
 
     private fun scheduleFrameLoop() {

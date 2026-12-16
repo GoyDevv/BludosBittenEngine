@@ -1,11 +1,16 @@
-use crate::bottom_dock::render_bottom_dock;
-use crate::explorer::render_explorer_panel;
+use crate::bottom_dock::render_bottom_dock_card;
+use crate::color_picker::{
+    ActiveColorPicker, ColorPickerOutcome, ColorTarget, ColorWheelPickerState,
+    render_color_wheel_modal,
+};
+use crate::explorer::render_explorer_card;
+use crate::icons;
 use crate::model::{
     GizmoMode, NodeKind, PlaytestWindowMode, ProjectSettings, SceneDocument, StorageManager,
     UndoStack, WorkspaceMode,
 };
 use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_windowed_playtest};
-use crate::properties::render_properties_panel;
+use crate::properties::render_properties_card;
 use crate::theme::{Palette, apply_studio_theme};
 use crate::viewport::{render_2d_canvas, render_3d_viewport_overlay};
 use bbe_bb::{LineIndex, compile_source};
@@ -13,8 +18,9 @@ use bbe_engine::PlaytestState;
 use bbe_renderer::mesh::{LiveLight, LiveSceneObject};
 use bbe_renderer::vulkan_live::{LiveSceneParams, PlaytestCameraOverride};
 use egui::{
-    Align, Align2, Button, CentralPanel, Color32, ComboBox, CornerRadius, Frame, Grid, Layout,
-    Margin, Pos2, Rect, RichText, ScrollArea, Stroke, TopBottomPanel, Vec2, Window, pos2, vec2,
+    Align, Align2, Area, Button, CentralPanel, Color32, ComboBox, CornerRadius, FontId, Frame,
+    Grid, Id, Layout, Margin, Order, Pos2, Rect, RichText, ScrollArea, Sense, Stroke,
+    TopBottomPanel, Vec2, Window, pos2, vec2,
 };
 use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
@@ -56,6 +62,7 @@ pub enum BottomTab {
     Output,
     Assets,
     Script,
+    Icons,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -124,6 +131,17 @@ pub struct BbeStudioUi {
     pub bottom_tab: BottomTab,
     pub active_script_tab: ScriptTab,
     pub explorer_search: String,
+    pub explorer_search_visible: bool,
+    pub properties_filter: String,
+    pub icon_search: String,
+    pub project_search: String,
+    pub project_menu_open: Option<String>,
+    pub create_project_modal: bool,
+    pub rename_project_modal: Option<String>,
+    pub rename_project_buf: String,
+    pub collapsed_nodes: HashSet<u32>,
+    pub top_ribbon_tab: u8,
+    pub color_picker: Option<ActiveColorPicker>,
     pub add_node_popup_open: bool,
     pub new_project_name: String,
     pub new_project_template: String,
@@ -167,7 +185,7 @@ impl BbeStudioUi {
             selected_node_id: Some(env_id),
             workspace_mode: WorkspaceMode::Mode3D,
             ui_overlay_enabled,
-            gizmo_mode: GizmoMode::Move,
+            gizmo_mode: GizmoMode::Select,
             snap_enabled: false,
             show_grid: true,
             wireframe: false,
@@ -177,9 +195,20 @@ impl BbeStudioUi {
             explorer_minimized: false,
             properties_minimized: false,
             bottom_expanded: false,
-            bottom_tab: BottomTab::Output,
+            bottom_tab: BottomTab::Script,
             active_script_tab: ScriptTab::Main,
             explorer_search: String::new(),
+            explorer_search_visible: true,
+            properties_filter: String::new(),
+            icon_search: String::new(),
+            project_search: String::new(),
+            project_menu_open: None,
+            create_project_modal: false,
+            rename_project_modal: None,
+            rename_project_buf: String::new(),
+            collapsed_nodes: HashSet::new(),
+            top_ribbon_tab: 0,
+            color_picker: None,
             add_node_popup_open: false,
             new_project_name: "MyGame".to_string(),
             new_project_template: "empty_3d".to_string(),
@@ -211,6 +240,19 @@ impl BbeStudioUi {
         };
         studio.refresh_syntax_check();
         studio
+    }
+
+    pub fn open_color_picker(
+        &mut self,
+        title: impl Into<String>,
+        target: ColorTarget,
+        rgb: [f32; 3],
+    ) {
+        self.color_picker = Some(ActiveColorPicker {
+            title: title.into(),
+            target,
+            state: ColorWheelPickerState::from_rgb(rgb),
+        });
     }
 
     pub fn playtest_state(&self) -> PlaytestState {
@@ -245,7 +287,17 @@ impl BbeStudioUi {
         }
         self.active_project = Some(project.to_string());
         self.active_scene_name = first_scene;
-        self.selected_node_id = self.scene.environment_id();
+        self.selected_node_id = self
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind.is_3d_mesh())
+            .map(|n| n.id)
+            .or_else(|| self.scene.environment_id());
+        self.project_menu_open = None;
+        self.create_project_modal = false;
+        self.rename_project_modal = None;
+        self.color_picker = None;
         self.playtest_running = false;
         self.playtest_paused = false;
         self.undo_stack.clear();
@@ -477,7 +529,11 @@ impl BbeStudioUi {
         params.pp_exposure = pp.exposure;
         params.contrast = pp.contrast;
         params.saturation = pp.saturation;
-        params.bloom_intensity = if pp.bloom_enabled { pp.bloom_intensity } else { 0.0 };
+        params.bloom_intensity = if pp.bloom_enabled {
+            pp.bloom_intensity
+        } else {
+            0.0
+        };
         params.bloom_threshold = pp.bloom_threshold;
         params.vignette_intensity = if pp.vignette_enabled {
             pp.vignette_intensity
@@ -491,7 +547,11 @@ impl BbeStudioUi {
         } else {
             0.0
         };
-        params.grain_intensity = if pp.grain_enabled { pp.grain_intensity } else { 0.0 };
+        params.grain_intensity = if pp.grain_enabled {
+            pp.grain_intensity
+        } else {
+            0.0
+        };
         params.dof_focus_dist = pp.dof_focus_dist;
         params.dof_aperture = if pp.dof_enabled { pp.dof_aperture } else { 0.0 };
         params.temperature = if pp.color_grading_enabled {
@@ -499,7 +559,11 @@ impl BbeStudioUi {
         } else {
             0.0
         };
-        params.tint = if pp.color_grading_enabled { pp.tint } else { 0.0 };
+        params.tint = if pp.color_grading_enabled {
+            pp.tint
+        } else {
+            0.0
+        };
         params.motion_blur_intensity = if pp.motion_blur_enabled {
             pp.motion_blur_intensity
         } else {
@@ -531,7 +595,11 @@ impl BbeStudioUi {
             self.scene
                 .nodes
                 .iter()
-                .find(|n| self.scene.is_effectively_visible(n.id) && n.kind == NodeKind::Camera && n.camera.is_active)
+                .find(|n| {
+                    self.scene.is_effectively_visible(n.id)
+                        && n.kind == NodeKind::Camera
+                        && n.camera.is_active
+                })
                 .map(|cam| PlaytestCameraOverride {
                     position: cam.transform.position,
                     rotation_deg: cam.transform.rotation_deg,
@@ -617,7 +685,8 @@ impl BbeStudioUi {
         let mut actions = Vec::new();
 
         if self.active_project.is_none() {
-            self.render_project_manager(ctx);
+            self.render_project_manager(ctx, &mut actions);
+            self.render_modals(ctx);
             return StudioFrameOutput {
                 viewport_rect_px: Some([0.0, 0.0, 0.0, 0.0]),
                 wants_keyboard: ctx.wants_keyboard_input(),
@@ -634,25 +703,88 @@ impl BbeStudioUi {
             };
         }
 
-        self.render_top_bar(ctx, &mut actions);
-        render_bottom_dock(self, ctx);
-        render_explorer_panel(self, ctx);
-        render_properties_panel(self, ctx);
+        self.render_top_bar(ctx, fps, &mut actions);
+        self.render_status_bar(ctx, fps, backend_label);
 
         let mut center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
         let central_frame = match self.workspace_mode {
-            WorkspaceMode::Mode3D => Frame::new()
-                .fill(Color32::TRANSPARENT)
-                .inner_margin(Margin::ZERO),
+            WorkspaceMode::Mode3D => Frame::NONE.inner_margin(Margin::same(6)),
             WorkspaceMode::Mode2D => Frame::new()
                 .fill(Palette::BG_DEEP)
-                .inner_margin(Margin::ZERO),
+                .inner_margin(Margin::same(6)),
         };
 
         CentralPanel::default()
             .frame(central_frame)
             .show(ctx, |ui| {
-                let vp_rect = ui.available_rect_before_wrap();
+                let outer = ui.clip_rect();
+                let area = ui.max_rect();
+                let gap = 6.0;
+                let left_w = if self.explorer_minimized { 34.0 } else { 176.0 };
+                let right_w = if self.properties_minimized { 34.0 } else { 208.0 };
+
+                let left_rect = Rect::from_min_size(area.min, vec2(left_w, area.height()));
+                let right_rect = Rect::from_min_size(
+                    pos2(area.right() - right_w, area.top()),
+                    vec2(right_w, area.height()),
+                );
+                let mid_x = left_rect.right() + gap;
+                let mid_w = (right_rect.left() - gap - mid_x).max(80.0);
+
+                let (vp_rect, dock_rect) = if self.bottom_expanded {
+                    let dock_h = (area.height() * 0.40).clamp(112.0, 210.0);
+                    let vp_h = (area.height() - dock_h - gap).max(80.0);
+                    (
+                        Rect::from_min_size(pos2(mid_x, area.top()), vec2(mid_w, vp_h)),
+                        Some(Rect::from_min_size(
+                            pos2(mid_x, area.top() + vp_h + gap),
+                            vec2(mid_w, dock_h),
+                        )),
+                    )
+                } else {
+                    (
+                        Rect::from_min_size(pos2(mid_x, area.top()), vec2(mid_w, area.height())),
+                        None,
+                    )
+                };
+
+                if self.workspace_mode == WorkspaceMode::Mode3D {
+                    let p = ui.painter();
+                    p.rect_filled(
+                        Rect::from_min_max(outer.min, pos2(outer.max.x, vp_rect.top())),
+                        CornerRadius::ZERO,
+                        Palette::BG_DEEP,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(outer.min.x, vp_rect.bottom()), outer.max),
+                        CornerRadius::ZERO,
+                        Palette::BG_DEEP,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(outer.min.x, vp_rect.top()),
+                            pos2(vp_rect.left(), vp_rect.bottom()),
+                        ),
+                        CornerRadius::ZERO,
+                        Palette::BG_DEEP,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(vp_rect.right(), vp_rect.top()),
+                            pos2(outer.max.x, vp_rect.bottom()),
+                        ),
+                        CornerRadius::ZERO,
+                        Palette::BG_DEEP,
+                    );
+                }
+
+                render_explorer_card(self, ui, left_rect);
+                render_properties_card(self, ui, right_rect);
+
+                if let Some(dr) = dock_rect {
+                    render_bottom_dock_card(self, ui, dr);
+                }
+
                 match self.workspace_mode {
                     WorkspaceMode::Mode3D => {
                         center_vp_px = Some(rect_to_px(vp_rect, screen_px, pixels_per_point));
@@ -695,198 +827,448 @@ impl BbeStudioUi {
         }
     }
 
-    fn render_project_manager(&mut self, ctx: &egui::Context) {
+    fn render_project_manager(&mut self, ctx: &egui::Context, actions: &mut Vec<StudioAction>) {
         CentralPanel::default()
-            .frame(Frame::new().fill(Palette::BG_DEEP).inner_margin(Margin::same(16)))
+            .frame(
+                Frame::new()
+                    .fill(Palette::BG_DEEP)
+                    .inner_margin(Margin::symmetric(20, 14)),
+            )
             .show(ctx, |ui| {
+                let screen = ui.max_rect();
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("BludosBittenEngine Studio")
-                            .size(18.0)
+                        RichText::new(icons::BOXES)
+                            .size(16.0)
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("BludosBitten")
+                            .size(15.0)
                             .strong()
                             .color(Palette::TEXT_PRIMARY),
                     );
+                    ui.label(
+                        RichText::new("Projects")
+                            .size(15.0)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(icons::SETTINGS)
+                                        .size(13.5)
+                                        .color(Palette::TEXT_MUTED),
+                                )
+                                .fill(Palette::BG_PANEL)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text("Studio Settings")
+                            .clicked()
+                        {
+                            self.settings_modal = true;
+                        }
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(icons::FOLDER_OPEN)
+                                        .size(13.5)
+                                        .color(Palette::TEXT_MUTED),
+                                )
+                                .fill(Palette::BG_PANEL)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(7))
+                                .min_size(vec2(28.0, 28.0)),
+                            )
+                            .on_hover_text(format!("Projects: {}", self.storage.root().display()))
+                            .clicked()
+                        {
+                            self.log_info(format!(
+                                "Projects folder: {}",
+                                self.storage.root().display()
+                            ));
+                        }
+                        Frame::new()
+                            .fill(Palette::BG_PANEL)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(9, 4))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(icons::SEARCH)
+                                            .size(11.5)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.project_search)
+                                            .frame(false)
+                                            .font(FontId::proportional(11.0))
+                                            .hint_text("Search projects...")
+                                            .desired_width(132.0),
+                                    );
+                                    if !self.project_search.is_empty()
+                                        && ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(icons::X)
+                                                        .size(10.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.project_search.clear();
+                                    }
+                                });
+                            });
+                    });
+                });
+
+                ui.add_space(12.0);
+                let query = self.project_search.trim().to_ascii_lowercase();
+                let all_projects = self.storage.list_projects();
+                let projects: Vec<String> = all_projects
+                    .into_iter()
+                    .filter(|p| query.is_empty() || p.to_ascii_lowercase().contains(&query))
+                    .collect();
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{} PROJECTS  •  TAP TO OPEN, HOLD OR MENU FOR OPTIONS",
+                            projects.len()
+                        ))
+                        .size(9.5)
+                        .color(Palette::TEXT_MUTED),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
-                            RichText::new(format!("Storage: {}", self.storage.root().display()))
-                                .size(11.0)
+                            RichText::new("Modified ↓")
+                                .size(10.0)
                                 .color(Palette::TEXT_MUTED),
                         );
                     });
                 });
-                ui.add_space(10.0);
+                ui.add_space(6.0);
 
-                ui.columns(2, |cols| {
-                    Frame::new()
-                        .fill(Palette::BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::same(10))
-                        .show(&mut cols[0], |ui| {
-                            ui.label(
-                                RichText::new("Projects")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Palette::AMBER),
-                            );
-                            ui.add_space(6.0);
-                            let projects = self.storage.list_projects();
-                            let mut to_open: Option<String> = None;
-                            let mut to_delete: Option<String> = None;
-                            ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-                                if projects.is_empty() {
-                                    ui.label(
-                                        RichText::new("No projects yet. Create one on the right.")
-                                            .size(11.5)
+                let mut to_open: Option<String> = None;
+                let mut to_toggle_menu: Option<String> = None;
+                let mut menu_anchor_y: f32 = 96.0;
+
+                ScrollArea::vertical()
+                    .id_salt("bbe_hub_projects_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if projects.is_empty() {
+                            Frame::new()
+                                .fill(Palette::BG_PANEL)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(24))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new(icons::BOXES)
+                                                .size(22.0)
+                                                .color(Palette::TEXT_MUTED),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(
+                                                "No projects found. Click + Create to start a new game.",
+                                            )
+                                            .size(11.0)
                                             .color(Palette::TEXT_MUTED),
-                                    );
-                                }
-                                for proj in &projects {
-                                    Frame::new()
-                                        .fill(Palette::BG_SURFACE)
-                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                        .corner_radius(CornerRadius::same(3))
-                                        .inner_margin(Margin::symmetric(8, 5))
-                                        .show(ui, |ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(proj)
-                                                        .size(12.5)
-                                                        .strong()
-                                                        .color(Palette::TEXT_PRIMARY),
+                                        );
+                                    });
+                                });
+                        }
+
+                        for proj in &projects {
+                            let is_menu_target = self.project_menu_open.as_deref() == Some(proj);
+                            let is_2d = self.storage.project_is_2d(proj);
+                            let scenes = self.storage.list_scenes(proj);
+                            let scene_count = scenes.len().max(1);
+                            let first_scene = scenes
+                                .first()
+                                .map(|s| format!("{}.scene", s.to_ascii_lowercase()))
+                                .unwrap_or_else(|| "main.scene".to_string());
+                            let meta = if scene_count == 1 {
+                                format!("{} • {}", if is_2d { "2D" } else { "3D" }, first_scene)
+                            } else {
+                                format!(
+                                    "{} • {} scenes • {}",
+                                    if is_2d { "2D" } else { "3D" },
+                                    scene_count,
+                                    first_scene
+                                )
+                            };
+
+                            let row_frame = Frame::new()
+                                .fill(if is_menu_target {
+                                    Palette::BG_ELEVATED
+                                } else {
+                                    Palette::BG_PANEL
+                                })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if is_menu_target {
+                                        Palette::BORDER_BRIGHT
+                                    } else {
+                                        Palette::BORDER
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        Frame::new()
+                                            .fill(Palette::BG_INPUT)
+                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::ZERO)
+                                            .show(ui, |ui| {
+                                                let (badge_r, _) = ui.allocate_exact_size(
+                                                    vec2(42.0, 30.0),
+                                                    Sense::hover(),
                                                 );
-                                                ui.with_layout(
-                                                    Layout::right_to_left(Align::Center),
-                                                    |ui| {
-                                                        if ui
-                                                            .add(
-                                                                Button::new(
-                                                                    RichText::new("Delete")
-                                                                        .size(11.0)
-                                                                        .color(Palette::DANGER),
-                                                                )
-                                                                .min_size(vec2(54.0, 24.0)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            to_delete = Some(proj.clone());
-                                                        }
-                                                        if ui
-                                                            .add(
-                                                                Button::new(
-                                                                    RichText::new("Open")
-                                                                        .size(11.0)
-                                                                        .strong(),
-                                                                )
-                                                                .fill(Palette::ACCENT_SOFT)
-                                                                .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
-                                                                .min_size(vec2(54.0, 24.0)),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            to_open = Some(proj.clone());
-                                                        }
-                                                    },
+                                                ui.painter().text(
+                                                    badge_r.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    if is_2d { icons::LAYERS } else { icons::BOX },
+                                                    FontId::proportional(15.0),
+                                                    Palette::TEXT_PRIMARY,
                                                 );
                                             });
-                                        });
-                                    ui.add_space(4.0);
-                                }
-                            });
-                            if let Some(p) = to_delete {
-                                let _ = self.storage.delete_project(&p);
-                            }
-                            if let Some(p) = to_open {
-                                self.open_project(&p);
-                            }
-                        });
-
-                    Frame::new()
-                        .fill(Palette::BG_PANEL)
-                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(Margin::same(10))
-                        .show(&mut cols[1], |ui| {
-                            ui.label(
-                                RichText::new("New Project")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Palette::ACCENT),
-                            );
-                            ui.add_space(6.0);
-                            Grid::new("new_proj_grid")
-                                .num_columns(2)
-                                .spacing([8.0, 6.0])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("Name").color(Palette::TEXT_MUTED));
-                                    ui.text_edit_singleline(&mut self.new_project_name);
-                                    ui.end_row();
-
-                                    ui.label(RichText::new("Template").color(Palette::TEXT_MUTED));
-                                    ComboBox::from_id_salt("new_proj_tpl")
-                                        .selected_text(template_display(&self.new_project_template))
-                                        .show_ui(ui, |ui| {
-                                            for (k, lbl) in [
-                                                ("empty_3d", "Empty 3D"),
-                                                ("3d_physics", "3D Physics"),
-                                                ("2d_platformer", "2D Platformer"),
-                                                ("day_night", "Day / Night"),
-                                            ] {
-                                                ui.selectable_value(
-                                                    &mut self.new_project_template,
-                                                    k.to_string(),
-                                                    lbl,
+                                        ui.add_space(6.0);
+                                        let body_resp = ui
+                                            .vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                let title_btn = ui.add(
+                                                    Button::new(
+                                                        RichText::new(proj)
+                                                            .size(12.5)
+                                                            .strong()
+                                                            .color(Palette::TEXT_PRIMARY),
+                                                    )
+                                                    .frame(false),
                                                 );
+                                                if title_btn.clicked() {
+                                                    to_open = Some(proj.clone());
+                                                }
+                                                if title_btn.secondary_clicked() {
+                                                    to_toggle_menu = Some(proj.clone());
+                                                }
+                                                ui.label(
+                                                    RichText::new(&meta)
+                                                        .size(10.0)
+                                                        .color(Palette::TEXT_MUTED),
+                                                );
+                                            })
+                                            .response;
+                                        if body_resp.secondary_clicked() {
+                                            to_toggle_menu = Some(proj.clone());
+                                        }
+
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui
+                                                .add_sized(
+                                                    vec2(28.0, 26.0),
+                                                    Button::new(
+                                                        RichText::new(icons::SLIDERS_HORIZONTAL)
+                                                            .size(13.0)
+                                                            .color(if is_menu_target {
+                                                                Palette::TEXT_PRIMARY
+                                                            } else {
+                                                                Palette::TEXT_MUTED
+                                                            }),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .on_hover_text("Project Options")
+                                                .clicked()
+                                            {
+                                                to_toggle_menu = Some(proj.clone());
                                             }
                                         });
-                                    ui.end_row();
+                                    });
                                 });
-                            ui.add_space(8.0);
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("Create & Open").strong())
-                                        .fill(Palette::ACCENT_SOFT)
-                                        .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
-                                        .min_size(vec2(120.0, 28.0)),
-                                )
-                                .clicked()
-                            {
-                                let name = self.new_project_name.clone();
-                                let tpl = self.new_project_template.clone();
-                                if let Ok(settings) = self.storage.create_project(&name, &tpl) {
-                                    let proj_name = settings.app_name;
-                                    self.open_project(&proj_name);
-                                    if tpl == "2d_platformer" {
-                                        self.workspace_mode = WorkspaceMode::Mode2D;
-                                    } else {
-                                        self.workspace_mode = WorkspaceMode::Mode3D;
-                                    }
-                                }
+
+                            if is_menu_target {
+                                menu_anchor_y = row_frame.response.rect.top().clamp(56.0, (screen.bottom() - 190.0).max(56.0));
                             }
+                            let row_interact = ui.interact(
+                                row_frame.response.rect.shrink2(vec2(36.0, 0.0)),
+                                Id::new(("bbe_proj_row", proj)),
+                                Sense::click(),
+                            );
+                            if row_interact.secondary_clicked() {
+                                to_toggle_menu = Some(proj.clone());
+                            } else if row_interact.clicked() && self.project_menu_open.is_none() {
+                                to_open = Some(proj.clone());
+                            }
+                            ui.add_space(5.0);
+                        }
+                        ui.add_space(48.0);
+                    });
+
+                if let Some(p) = to_toggle_menu {
+                    if self.project_menu_open.as_deref() == Some(p.as_str()) {
+                        self.project_menu_open = None;
+                    } else {
+                        self.project_menu_open = Some(p);
+                    }
+                }
+
+                if let Some(menu_proj) = self.project_menu_open.clone() {
+                    let menu_pos = pos2((screen.right() - 196.0).max(20.0), menu_anchor_y);
+                    Area::new(Id::new("bbe_hub_context_menu"))
+                        .order(Order::Foreground)
+                        .fixed_pos(menu_pos)
+                        .show(ctx, |ui| {
+                            Frame::new()
+                                .fill(Palette::BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                                .corner_radius(CornerRadius::same(9))
+                                .shadow(egui::Shadow {
+                                    offset: [0, 8],
+                                    blur: 20,
+                                    spread: 0,
+                                    color: Color32::from_black_alpha(180),
+                                })
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_width(148.0);
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        if hub_menu_item(
+                                            ui,
+                                            icons::PLAY,
+                                            "Open Studio",
+                                            Palette::TEXT_PRIMARY,
+                                        ) {
+                                            to_open = Some(menu_proj.clone());
+                                            self.project_menu_open = None;
+                                        }
+                                        if hub_menu_item(
+                                            ui,
+                                            icons::PEN_TOOL,
+                                            "Rename",
+                                            Palette::TEXT_PRIMARY,
+                                        ) {
+                                            self.rename_project_modal = Some(menu_proj.clone());
+                                            self.rename_project_buf = menu_proj.clone();
+                                            self.project_menu_open = None;
+                                        }
+                                        if hub_menu_item(
+                                            ui,
+                                            icons::COPY,
+                                            "Duplicate",
+                                            Palette::TEXT_PRIMARY,
+                                        ) {
+                                            let _ = self.storage.duplicate_project(&menu_proj);
+                                            self.project_menu_open = None;
+                                        }
+                                        if hub_menu_item(
+                                            ui,
+                                            icons::PACKAGE,
+                                            "Export .bbpak",
+                                            Palette::TEXT_PRIMARY,
+                                        ) {
+                                            let settings =
+                                                self.storage.load_project_settings(&menu_proj);
+                                            let out_path = self
+                                                .storage
+                                                .project_dir(&menu_proj)
+                                                .join(format!("{}.bbpak", settings.app_name));
+                                            actions.push(StudioAction::ExportBbpak {
+                                                app_name: settings.app_name,
+                                                package_id: settings.package_id,
+                                                out_path,
+                                            });
+                                            self.project_menu_open = None;
+                                        }
+                                        if hub_menu_item(
+                                            ui,
+                                            icons::TRASH_2,
+                                            "Delete",
+                                            Palette::DANGER,
+                                        ) {
+                                            let _ = self.storage.delete_project(&menu_proj);
+                                            self.project_menu_open = None;
+                                        }
+                                    });
+                                });
                         });
-                });
+                }
+
+                let fab_pos = pos2(screen.right() - 122.0, screen.bottom() - 44.0);
+                Area::new(Id::new("bbe_hub_create_fab"))
+                    .order(Order::Foreground)
+                    .fixed_pos(fab_pos)
+                    .show(ctx, |ui| {
+                        let (rect, resp) = ui.allocate_exact_size(vec2(106.0, 34.0), Sense::click());
+                        let fill = if resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Color32::from_rgb(0xF3, 0xF4, 0xF7)
+                        };
+                        ui.painter().rect_filled(rect, CornerRadius::same(17), fill);
+                        ui.painter().text(
+                            rect.center(),
+                            Align2::CENTER_CENTER,
+                            format!("{}  Create", icons::PLUS),
+                            FontId::proportional(12.0),
+                            Palette::BG_DEEP,
+                        );
+                        if resp.clicked() {
+                            self.project_menu_open = None;
+                            self.create_project_modal = true;
+                        }
+                    });
+
+                if let Some(p) = to_open {
+                    self.open_project(&p);
+                }
             });
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context, actions: &mut Vec<StudioAction>) {
+    fn render_top_bar(&mut self, ctx: &egui::Context, fps: f32, actions: &mut Vec<StudioAction>) {
         TopBottomPanel::top("bbe_top_menu_bar")
             .exact_height(34.0)
             .frame(
                 Frame::new()
-                    .fill(Palette::BG_DEEP)
+                    .fill(Palette::BG_BAR)
                     .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                    .inner_margin(Margin::symmetric(6, 4)),
+                    .inner_margin(Margin::symmetric(10, 4)),
             )
             .show(ctx, |ui| {
-                ScrollArea::horizontal()
-                    .id_salt("bbe_top_bar_scroll")
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(Button::new(RichText::new("Home").size(11.0)).min_size(vec2(46.0, 24.0)))
-                        .clicked()
-                    {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let proj_label = self
+                        .active_project
+                        .clone()
+                        .unwrap_or_else(|| "Project".to_string());
+                    let hub_btn = ui
+                        .add(
+                            Button::new(
+                                RichText::new(format!("{}  {proj_label}", icons::BOXES))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Palette::TEXT_PRIMARY),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Return to Project Hub");
+                    if hub_btn.clicked() {
                         if self.playtest_running {
                             self.stop_playtest(actions);
                         }
@@ -894,297 +1276,631 @@ impl BbeStudioUi {
                         return;
                     }
 
-                    let proj_label = self
-                        .active_project
-                        .clone()
-                        .unwrap_or_else(|| "Project".to_string());
-                    let scene_menu_title = format!("{proj_label} / {}", self.active_scene_name);
-                    ui.menu_button(
-                        RichText::new(scene_menu_title)
-                            .size(11.5)
-                            .strong()
-                            .color(Palette::TEXT_PRIMARY),
-                        |ui| {
-                            let scenes = self
-                                .active_project
-                                .as_deref()
-                                .map(|p| self.storage.list_scenes(p))
-                                .unwrap_or_default();
-                            let mut switch_to: Option<String> = None;
-                            let mut delete_scene: Option<String> = None;
-                            for sc in &scenes {
-                                ui.horizontal(|ui| {
-                                    if ui
-                                        .selectable_label(sc == &self.active_scene_name, sc)
-                                        .clicked()
-                                    {
-                                        switch_to = Some(sc.clone());
-                                        ui.close_menu();
-                                    }
-                                    if scenes.len() > 1
-                                        && ui
-                                            .small_button(RichText::new("×").color(Palette::DANGER))
-                                            .clicked()
-                                    {
-                                        delete_scene = Some(sc.clone());
-                                        ui.close_menu();
-                                    }
-                                });
-                            }
-                            ui.separator();
-                            if ui.button("+ New Scene").clicked() {
-                                self.new_scene_modal = true;
-                                ui.close_menu();
-                            }
-                            if let Some(sc) = switch_to {
-                                if let Some(proj) = self.active_project.clone() {
-                                    if let Ok(doc) = self.storage.load_scene(&proj, &sc) {
-                                        self.scene = doc;
-                                        self.active_scene_name = sc;
-                                        self.selected_node_id = self.scene.environment_id();
-                                        self.undo_stack.clear();
-                                        self.dirty = false;
-                                        self.sync_ui_overlay_default();
-                                        self.active_script_tab = ScriptTab::Main;
-                                        self.refresh_syntax_check();
-                                    }
-                                }
-                            }
-                            if let Some(sc) = delete_scene {
-                                if let Some(proj) = self.active_project.clone() {
-                                    let _ = self.storage.delete_scene(&proj, &sc);
-                                    if sc == self.active_scene_name {
-                                        let remaining = self.storage.list_scenes(&proj);
-                                        if let Some(first) = remaining.first() {
-                                            if let Ok(doc) = self.storage.load_scene(&proj, first) {
-                                                self.scene = doc;
-                                                self.active_scene_name = first.clone();
-                                                self.selected_node_id = self.scene.environment_id();
-                                                self.dirty = false;
-                                                self.sync_ui_overlay_default();
-                                                self.active_script_tab = ScriptTab::Main;
-                                                self.refresh_syntax_check();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        },
-                    );
-
-                    let save_lbl = if self.dirty { "Save*" } else { "Save" };
-                    if ui
-                        .add(
-                            Button::new(RichText::new(save_lbl).size(11.0).color(if self.dirty {
-                                Palette::AMBER
-                            } else {
-                                Palette::TEXT_PRIMARY
-                            }))
-                            .min_size(vec2(46.0, 24.0)),
-                        )
-                        .clicked()
-                    {
-                        self.save_active_scene();
-                    }
-
+                    ui.add_space(4.0);
+                    let undo_col = if self.undo_stack.can_undo() {
+                        Palette::TEXT_PRIMARY
+                    } else {
+                        Palette::TEXT_MUTED
+                    };
                     if ui
                         .add_enabled(
                             self.undo_stack.can_undo(),
-                            Button::new(RichText::new("↶").size(12.0)).min_size(vec2(26.0, 24.0)),
+                            Button::new(RichText::new(icons::UNDO_2).size(12.0).color(undo_col))
+                                .frame(false),
                         )
                         .on_hover_text("Undo")
                         .clicked()
                     {
                         self.undo();
                     }
+                    let redo_col = if self.undo_stack.can_redo() {
+                        Palette::TEXT_PRIMARY
+                    } else {
+                        Palette::TEXT_MUTED
+                    };
                     if ui
                         .add_enabled(
                             self.undo_stack.can_redo(),
-                            Button::new(RichText::new("↷").size(12.0)).min_size(vec2(26.0, 24.0)),
+                            Button::new(RichText::new(icons::REDO_2).size(12.0).color(redo_col))
+                                .frame(false),
                         )
                         .on_hover_text("Redo")
                         .clicked()
                     {
                         self.redo();
                     }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(icons::SAVE).size(12.0).color(if self.dirty {
+                                    Palette::WARNING
+                                } else {
+                                    Palette::TEXT_PRIMARY
+                                }),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text(if self.dirty {
+                            "Save Scene (Unsaved)"
+                        } else {
+                            "Save Scene"
+                        })
+                        .clicked()
+                    {
+                        self.save_active_scene();
+                    }
+
+                    let center_pad = ((ui.available_width() - 330.0) * 0.42).max(10.0);
+                    ui.add_space(center_pad);
+
+                    Frame::new()
+                        .fill(Palette::BG_SURFACE)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(3, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                let script_active = self.bottom_expanded
+                                    && self.bottom_tab == BottomTab::Script;
+                                let ui_active = self.workspace_mode == WorkspaceMode::Mode2D
+                                    || (self.top_ribbon_tab == 2 && !script_active);
+                                let model_active =
+                                    self.top_ribbon_tab == 1 && !ui_active && !script_active;
+                                let home_active = !model_active && !ui_active && !script_active;
+
+                                for (idx, lbl, active) in [
+                                    (0u8, "Home", home_active),
+                                    (1, "Model", model_active),
+                                    (2, "UI", ui_active),
+                                    (3, "Script", script_active),
+                                ] {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(lbl).size(10.5).color(if active {
+                                                    Palette::TEXT_PRIMARY
+                                                } else {
+                                                    Palette::TEXT_MUTED
+                                                }),
+                                            )
+                                            .fill(if active {
+                                                Palette::BG_ACTIVE
+                                            } else {
+                                                Color32::TRANSPARENT
+                                            })
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(vec2(42.0, 20.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        match idx {
+                                            0 | 1 => {
+                                                self.top_ribbon_tab = idx;
+                                                self.workspace_mode = WorkspaceMode::Mode3D;
+                                            }
+                                            2 => {
+                                                self.top_ribbon_tab = 2;
+                                                self.ui_overlay_enabled = !self.ui_overlay_enabled;
+                                            }
+                                            3 => {
+                                                if self.bottom_expanded
+                                                    && self.bottom_tab == BottomTab::Script
+                                                {
+                                                    self.bottom_expanded = false;
+                                                } else {
+                                                    self.bottom_expanded = true;
+                                                    self.bottom_tab = BottomTab::Script;
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            });
+                        });
 
                     ui.separator();
 
-                    if !self.playtest_running {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("▶ Play")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(Palette::SUCCESS),
-                                )
-                                .min_size(vec2(56.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            self.start_playtest(actions);
-                        }
+                    let play_col = if self.playtest_running && !self.playtest_paused {
+                        Palette::SUCCESS
                     } else {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(if self.playtest_paused {
-                                        "▶ Resume"
-                                    } else {
-                                        "❚❚ Pause"
-                                    })
-                                    .size(11.0),
-                                )
-                                .min_size(vec2(62.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            self.toggle_pause_playtest(actions);
-                        }
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("■ Stop")
-                                        .size(11.0)
-                                        .strong()
-                                        .color(Palette::DANGER),
-                                )
-                                .min_size(vec2(52.0, 24.0)),
-                            )
-                            .clicked()
-                        {
-                            self.stop_playtest(actions);
-                        }
-                    }
-
-                    let pt_mode_lbl = match self.playtest_window_mode {
-                        PlaytestWindowMode::Fullscreen => "Full",
-                        PlaytestWindowMode::Windowed => "Win",
+                        Palette::TEXT_PRIMARY
                     };
                     if ui
                         .add(
-                            Button::new(RichText::new(pt_mode_lbl).size(10.5))
-                                .min_size(vec2(38.0, 24.0)),
+                            Button::new(RichText::new(icons::PLAY).size(13.0).color(play_col))
+                                .frame(false),
                         )
-                        .on_hover_text("Toggle Fullscreen / Windowed Playtest")
+                        .on_hover_text("Play")
                         .clicked()
                     {
-                        self.playtest_window_mode = match self.playtest_window_mode {
-                            PlaytestWindowMode::Fullscreen => PlaytestWindowMode::Windowed,
-                            PlaytestWindowMode::Windowed => PlaytestWindowMode::Fullscreen,
-                        };
+                        if !self.playtest_running {
+                            self.start_playtest(actions);
+                        } else if self.playtest_paused {
+                            self.toggle_pause_playtest(actions);
+                        }
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(icons::SQUARE).size(11.5).color(
+                                    if self.playtest_running {
+                                        Palette::DANGER
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    },
+                                ),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Stop")
+                        .clicked()
+                    {
+                        if self.playtest_running {
+                            self.stop_playtest(actions);
+                        }
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(icons::PAUSE).size(12.0).color(
+                                    if self.playtest_paused {
+                                        Palette::WARNING
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    },
+                                ),
+                            )
+                            .frame(false),
+                        )
+                        .on_hover_text("Pause")
+                        .clicked()
+                    {
+                        self.toggle_pause_playtest(actions);
                     }
 
-                    ui.separator();
-
-                    for (mode, label) in [
-                        (WorkspaceMode::Mode3D, "3D"),
-                        (WorkspaceMode::Mode2D, "2D"),
-                    ] {
-                        let active = self.workspace_mode == mode;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         if ui
                             .add(
-                                Button::new(RichText::new(label).size(11.0).strong().color(
-                                    if active {
+                                Button::new(
+                                    RichText::new(icons::SETTINGS)
+                                        .size(12.5)
+                                        .color(Palette::TEXT_MUTED),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Project Settings")
+                            .clicked()
+                        {
+                            self.settings_modal = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{fps:.0} fps"))
+                                .size(10.0)
+                                .color(Palette::TEXT_MUTED),
+                        );
+                    });
+                });
+            });
+    }
+
+    fn render_status_bar(&mut self, ctx: &egui::Context, fps: f32, backend_label: &str) {
+        let tool_name = match self.gizmo_mode {
+            GizmoMode::Select => "Select tool",
+            GizmoMode::Move => "Move tool",
+            GizmoMode::Rotate => "Rotate tool",
+            GizmoMode::Scale => "Scale tool",
+        };
+        let sel_count = usize::from(self.selected_node_id.is_some());
+        let node_count = self.scene.nodes.len();
+        let syntax_ok = self.syntax_diagnostics.is_empty();
+
+        TopBottomPanel::bottom("bbe_status_bar")
+            .exact_height(22.0)
+            .frame(
+                Frame::new()
+                    .fill(Palette::BG_BAR)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .inner_margin(Margin::symmetric(10, 2)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        RichText::new(format!(
+                            "{tool_name}  |  {sel_count} selected  |  {node_count} nodes  |"
+                        ))
+                        .size(9.5)
+                        .color(Palette::TEXT_MUTED),
+                    );
+
+                    let script_txt = if syntax_ok {
+                        "main.bb OK".to_string()
+                    } else {
+                        format!("main.bb ({} err)", self.syntax_diagnostics.len())
+                    };
+                    let script_col = if !syntax_ok {
+                        Palette::DANGER
+                    } else if self.bottom_expanded && self.bottom_tab == BottomTab::Script {
+                        Palette::TEXT_PRIMARY
+                    } else {
+                        Palette::TEXT_MUTED
+                    };
+                    if ui
+                        .add(
+                            Button::new(RichText::new(script_txt).size(9.5).color(script_col))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        if self.bottom_expanded && self.bottom_tab == BottomTab::Script {
+                            self.bottom_expanded = false;
+                        } else {
+                            self.bottom_expanded = true;
+                            self.bottom_tab = BottomTab::Script;
+                        }
+                    }
+
+                    ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new("Output").size(9.5).color(
+                                    if self.bottom_expanded && self.bottom_tab == BottomTab::Output
+                                    {
                                         Palette::TEXT_PRIMARY
                                     } else {
                                         Palette::TEXT_MUTED
                                     },
-                                ))
-                                .fill(if active {
-                                    Palette::ACCENT_SOFT
-                                } else {
-                                    Palette::BG_SURFACE
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if active {
-                                        Palette::ACCENT
-                                    } else {
-                                        Palette::BORDER
-                                    },
-                                ))
-                                .min_size(vec2(32.0, 24.0)),
+                                ),
                             )
-                            .clicked()
-                        {
-                            self.workspace_mode = mode;
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        if self.bottom_expanded && self.bottom_tab == BottomTab::Output {
+                            self.bottom_expanded = false;
+                        } else {
+                            self.bottom_expanded = true;
+                            self.bottom_tab = BottomTab::Output;
                         }
                     }
 
-                    let ui_ov_active = self.ui_overlay_enabled;
-                    if ui
-                        .add(
-                            Button::new(RichText::new("UI Overlay").size(11.0).strong().color(
-                                if ui_ov_active {
-                                    Palette::TEXT_PRIMARY
-                                } else {
-                                    Palette::TEXT_MUTED
-                                },
-                            ))
-                            .fill(if ui_ov_active {
-                                Palette::ACCENT_SOFT
-                            } else {
-                                Palette::BG_SURFACE
-                            })
-                            .stroke(Stroke::new(
-                                1.0_f32,
-                                if ui_ov_active {
-                                    Palette::ACCENT
-                                } else {
-                                    Palette::BORDER
-                                },
-                            ))
-                            .min_size(vec2(72.0, 24.0)),
-                        )
-                        .clicked()
-                    {
-                        self.ui_overlay_enabled = !self.ui_overlay_enabled;
-                    }
-
-                    ui.separator();
-
+                    ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
                     if ui
                         .add(
                             Button::new(
-                                RichText::new("Export .bbpak")
-                                    .size(11.0)
-                                    .strong()
-                                    .color(Palette::AMBER),
+                                RichText::new("Icons (620+)").size(9.5).color(
+                                    if self.bottom_expanded && self.bottom_tab == BottomTab::Icons {
+                                        Palette::TEXT_PRIMARY
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    },
+                                ),
                             )
-                            .min_size(vec2(86.0, 24.0)),
+                            .frame(false),
                         )
                         .clicked()
                     {
-                        let proj = self
-                            .active_project
-                            .clone()
-                            .unwrap_or_else(|| self.project_settings.app_name.clone());
-                        let out_path = self
-                            .storage
-                            .project_dir(&proj)
-                            .join(format!("{}.bbpak", self.project_settings.app_name));
-                        actions.push(StudioAction::ExportBbpak {
-                            app_name: self.project_settings.app_name.clone(),
-                            package_id: self.project_settings.package_id.clone(),
-                            out_path,
-                        });
-                        self.log_info("Queued .bbpak export.");
+                        if self.bottom_expanded && self.bottom_tab == BottomTab::Icons {
+                            self.bottom_expanded = false;
+                        } else {
+                            self.bottom_expanded = true;
+                            self.bottom_tab = BottomTab::Icons;
+                        }
                     }
 
-                    if ui
-                        .add(Button::new(RichText::new("Settings").size(11.0)).min_size(vec2(60.0, 24.0)))
-                        .clicked()
-                    {
-                        self.settings_modal = true;
-                    }
-                });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{backend_label}  |  {fps:.0} fps"))
+                                .size(9.5)
+                                .color(Palette::TEXT_MUTED),
+                        );
                     });
+                });
             });
     }
 
+    fn apply_color_target(&mut self, target: &ColorTarget, rgb: [f32; 3]) {
+        self.push_undo();
+        match *target {
+            ColorTarget::NodeBaseColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.material.base_color = rgb;
+                }
+            }
+            ColorTarget::NodeLightColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.light.color = rgb;
+                }
+            }
+            ColorTarget::EnvFogColor => {
+                self.scene.environment.fog_color = rgb;
+            }
+            ColorTarget::NodeUiColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.ui.color[0] = rgb[0];
+                    node.ui.color[1] = rgb[1];
+                    node.ui.color[2] = rgb[2];
+                }
+            }
+            ColorTarget::NodeSprite2DColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.node_2d.color[0] = rgb[0];
+                    node.node_2d.color[1] = rgb[1];
+                    node.node_2d.color[2] = rgb[2];
+                }
+            }
+            ColorTarget::NodeTilemap2DColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.tilemap_2d.color[0] = rgb[0];
+                    node.tilemap_2d.color[1] = rgb[1];
+                    node.tilemap_2d.color[2] = rgb[2];
+                }
+            }
+            ColorTarget::NodeParticleColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.particles.color[0] = rgb[0];
+                    node.particles.color[1] = rgb[1];
+                    node.particles.color[2] = rgb[2];
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
     fn render_modals(&mut self, ctx: &egui::Context) {
+        if let Some(mut picker) = self.color_picker.take() {
+            match render_color_wheel_modal(ctx, &mut picker) {
+                ColorPickerOutcome::Open => {
+                    self.color_picker = Some(picker);
+                }
+                ColorPickerOutcome::Applied(rgb) => {
+                    self.apply_color_target(&picker.target, rgb);
+                }
+                ColorPickerOutcome::Cancelled => {}
+            }
+        }
+
+        if self.create_project_modal {
+            let mut close = false;
+            let mut create_now = false;
+            Area::new(Id::new("bbe_create_project_modal"))
+                .order(Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(Palette::BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                        .corner_radius(CornerRadius::same(10))
+                        .shadow(egui::Shadow {
+                            offset: [0, 10],
+                            blur: 24,
+                            spread: 0,
+                            color: Color32::from_black_alpha(190),
+                        })
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(280.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("New Project")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(Palette::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(icons::X)
+                                                    .size(12.0)
+                                                    .color(Palette::TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+                            });
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("Project Name")
+                                    .size(10.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                            ui.add_space(3.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.new_project_name)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Enter project name..."),
+                            );
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new("Dimension")
+                                    .size(10.5)
+                                    .color(Palette::TEXT_SECONDARY),
+                            );
+                            ui.add_space(4.0);
+                            let is_2d = self.new_project_template == "2d_platformer";
+                            ui.horizontal(|ui| {
+                                for (tpl, icon, label, active) in [
+                                    ("empty_3d", icons::BOX, "3D", !is_2d),
+                                    ("2d_platformer", icons::LAYERS, "2D", is_2d),
+                                ] {
+                                    if ui
+                                        .add_sized(
+                                            vec2(134.0, 30.0),
+                                            Button::new(
+                                                RichText::new(format!("{icon}  {label}"))
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(if active {
+                                                        Palette::TEXT_PRIMARY
+                                                    } else {
+                                                        Palette::TEXT_MUTED
+                                                    }),
+                                            )
+                                            .fill(if active {
+                                                Palette::BG_ACTIVE
+                                            } else {
+                                                Palette::BG_SURFACE
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if active {
+                                                    Palette::BORDER_BRIGHT
+                                                } else {
+                                                    Palette::BORDER
+                                                },
+                                            ))
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.new_project_template = tpl.to_string();
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("Create & Open")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(Palette::BG_DEEP),
+                                            )
+                                            .fill(Palette::ACCENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(vec2(104.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        create_now = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("Cancel")
+                                                    .size(11.0)
+                                                    .color(Palette::TEXT_SECONDARY),
+                                            )
+                                            .fill(Palette::BG_SURFACE)
+                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(vec2(68.0, 28.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if create_now {
+                let name = self.new_project_name.clone();
+                let tpl = self.new_project_template.clone();
+                if let Ok(settings) = self.storage.create_project(&name, &tpl) {
+                    let proj_name = settings.app_name;
+                    self.open_project(&proj_name);
+                    if tpl == "2d_platformer" {
+                        self.workspace_mode = WorkspaceMode::Mode2D;
+                    } else {
+                        self.workspace_mode = WorkspaceMode::Mode3D;
+                    }
+                }
+                self.create_project_modal = false;
+            } else if close {
+                self.create_project_modal = false;
+            }
+        }
+
+        if let Some(old_name) = self.rename_project_modal.clone() {
+            let mut close = false;
+            let mut apply_rename = false;
+            Area::new(Id::new("bbe_rename_project_modal"))
+                .order(Order::Foreground)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    Frame::new()
+                        .fill(Palette::BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(260.0);
+                            ui.label(
+                                RichText::new("Rename Project")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(Palette::TEXT_PRIMARY),
+                            );
+                            ui.add_space(8.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.rename_project_buf)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("Rename")
+                                                    .size(11.0)
+                                                    .strong()
+                                                    .color(Palette::BG_DEEP),
+                                            )
+                                            .fill(Palette::ACCENT)
+                                            .stroke(Stroke::NONE)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(vec2(72.0, 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        apply_rename = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("Cancel")
+                                                    .size(11.0)
+                                                    .color(Palette::TEXT_SECONDARY),
+                                            )
+                                            .fill(Palette::BG_SURFACE)
+                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                            .corner_radius(CornerRadius::same(6))
+                                            .min_size(vec2(64.0, 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        close = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if apply_rename {
+                let new_name = self.rename_project_buf.trim().to_string();
+                if !new_name.is_empty() {
+                    let _ = self.storage.rename_project(&old_name, &new_name);
+                }
+                self.rename_project_modal = None;
+            } else if close {
+                self.rename_project_modal = None;
+            }
+        }
+
         if self.new_scene_modal {
             let mut open = true;
             Window::new("New Scene")
@@ -1247,7 +1963,10 @@ impl BbeStudioUi {
                             ui.text_edit_singleline(&mut self.project_settings.package_id);
                             ui.end_row();
                             ui.label("Target FPS");
-                            ui.add(egui::DragValue::new(&mut self.project_settings.target_fps).range(30..=144));
+                            ui.add(
+                                egui::DragValue::new(&mut self.project_settings.target_fps)
+                                    .range(30..=144),
+                            );
                             ui.end_row();
                             ui.label("Orientation");
                             ComboBox::from_id_salt("settings_orient")
@@ -1348,6 +2067,21 @@ impl BbeStudioUi {
     }
 }
 
+fn hub_menu_item(ui: &mut egui::Ui, icon: &str, label: &str, color: Color32) -> bool {
+    ui.add(
+        Button::new(
+            RichText::new(format!("{icon}  {label}"))
+                .size(11.0)
+                .color(color),
+        )
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(5))
+        .min_size(vec2(142.0, 24.0)),
+    )
+    .clicked()
+}
+
 fn spot_direction_from_euler_deg(rotation_deg: [f32; 3]) -> [f32; 3] {
     let (sx, cx) = rotation_deg[0].to_radians().sin_cos();
     let (sy, cy) = rotation_deg[1].to_radians().sin_cos();
@@ -1360,14 +2094,5 @@ fn spot_direction_from_euler_deg(rotation_deg: [f32; 3]) -> [f32; 3] {
         [x / len, y / len, z / len]
     } else {
         [0.0, -1.0, 0.0]
-    }
-}
-
-fn template_display(key: &str) -> &'static str {
-    match key {
-        "3d_physics" => "3D Physics",
-        "2d_platformer" => "2D Platformer",
-        "day_night" => "Day / Night",
-        _ => "Empty 3D",
     }
 }

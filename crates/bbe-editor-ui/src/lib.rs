@@ -1,7 +1,9 @@
 #![deny(warnings)]
 
 mod bottom_dock;
+pub mod color_picker;
 mod explorer;
+pub mod icons;
 pub mod model;
 mod playtest;
 mod properties;
@@ -9,6 +11,10 @@ pub mod studio;
 pub mod theme;
 mod viewport;
 
+pub use color_picker::{
+    ActiveColorPicker, ColorPickerOutcome, ColorTarget, ColorWheelPickerState, hsv_to_rgb,
+    rgb_to_hsv,
+};
 pub use model::*;
 pub use studio::{BbeStudioUi, BottomTab, ConsoleEntry, ConsoleLevel, ScriptTab, StudioAction, StudioFrameOutput};
 pub use theme::{Palette, apply_studio_theme};
@@ -351,6 +357,80 @@ mod tests {
         assert!(!live.sun_enabled);
         assert_eq!(live.sun_color, [1.0, 0.96, 0.90]);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_3d_scene_clean_grid_syntax_ok_and_icons_loaded() {
+        assert!(icons::ICON_COUNT >= 500);
+        assert_eq!(icons::ALL_ICONS.len(), icons::ICON_COUNT);
+
+        let doc = SceneDocument::default_3d();
+        assert_eq!(doc.nodes.len(), 3);
+        assert!(doc.nodes.iter().any(|n| n.kind == NodeKind::Environment));
+        assert!(doc.nodes.iter().any(|n| n.kind == NodeKind::SunLight));
+        assert!(doc.nodes.iter().any(|n| n.kind == NodeKind::Cube && n.name == "HeroCube"));
+        assert!(!doc.nodes.iter().any(|n| n.kind == NodeKind::Plane));
+
+        let compiled = bbe_bb::compile_source(&doc.main_script);
+        assert!(compiled.is_ok(), "default_3d main_script must compile with 0 errors: {:?}", compiled.err());
+
+        let root = temp_storage_dir("icons_and_syntax");
+        let mut studio = BbeStudioUi::new(root.clone());
+        assert!(studio.syntax_diagnostics.is_empty());
+        studio.storage.create_project("IconTest", "empty_3d").expect("create project");
+        studio.open_project("IconTest");
+        studio.bottom_expanded = true;
+        studio.bottom_tab = BottomTab::Icons;
+        let ctx = egui::Context::default();
+        let out = run_headless_frame(&mut studio, &ctx, [1920, 1080], 1.5);
+        assert!(out.viewport_rect_px.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn color_wheel_hsv_roundtrip_and_picker_modal() {
+        let samples = [
+            [1.0_f32, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.23, 0.51, 0.96],
+            [0.92, 0.92, 0.95],
+            [0.05, 0.05, 0.05],
+        ];
+        for rgb in samples {
+            let (h, s, v) = rgb_to_hsv(rgb);
+            let out = hsv_to_rgb(h, s, v);
+            for i in 0..3 {
+                assert!((rgb[i] - out[i]).abs() < 1e-4, "mismatch for {:?} -> {:?}", rgb, out);
+            }
+        }
+
+        let root = temp_storage_dir("color_picker_modal");
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio.storage.create_project("ColorTest", "empty_3d").expect("create project");
+        studio.open_project("ColorTest");
+        let cube_id = studio.scene.nodes.iter().find(|n| n.kind == NodeKind::Cube).unwrap().id;
+        studio.open_color_picker("Albedo Color", ColorTarget::NodeBaseColor(cube_id), [0.23, 0.51, 0.96]);
+        assert!(studio.color_picker.is_some());
+        let ctx = egui::Context::default();
+        let out = run_headless_frame(&mut studio, &ctx, [1600, 720], 2.0);
+        assert!(out.viewport_rect_px.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn storage_rename_and_duplicate_project() {
+        let root = temp_storage_dir("rename_dup");
+        let storage = StorageManager::new(root.clone());
+        storage.create_project("AlphaGame", "empty_3d").expect("create alpha");
+        assert!(!storage.project_is_2d("AlphaGame"));
+        let dup = storage.duplicate_project("AlphaGame").expect("duplicate");
+        assert_eq!(dup, "AlphaGame Copy");
+        assert!(storage.list_projects().contains(&"AlphaGame Copy".to_string()));
+        storage.rename_project("AlphaGame Copy", "BetaGame").expect("rename");
+        let list = storage.list_projects();
+        assert!(list.contains(&"BetaGame".to_string()));
+        assert!(!list.contains(&"AlphaGame Copy".to_string()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

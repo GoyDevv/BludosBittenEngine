@@ -354,7 +354,10 @@ impl EguiVulkanPass {
                 byte_len,
                 vk::BufferUsageFlags::TRANSFER_SRC,
             )?;
-            write_host_bytes(device, &staging, &pixels)?;
+            if let Err(e) = write_host_bytes(device, &staging, &pixels) {
+                destroy_host_buffer(device, &staging);
+                return Err(e);
+            }
 
             let upload_res = if let Some([px, py]) = image_delta.pos {
                 if let Some(existing) = self.textures.get(id) {
@@ -385,10 +388,7 @@ impl EguiVulkanPass {
                     Err(format!("partial update for unknown egui texture {:?}", id))
                 }
             } else {
-                if let Some(old) = self.textures.remove(id) {
-                    destroy_texture(device, self.descriptor_pool, &old);
-                }
-                let tex = create_texture(
+                match create_texture(
                     device,
                     &self.mem_props,
                     self.descriptor_pool,
@@ -396,25 +396,31 @@ impl EguiVulkanPass {
                     self.sampler,
                     width,
                     height,
-                )?;
-                let res = upload_image_region(
-                    device,
-                    command_pool,
-                    queue,
-                    staging.buffer,
-                    tex.image,
-                    vk::ImageLayout::UNDEFINED,
-                    0,
-                    0,
-                    width,
-                    height,
-                );
-                if res.is_ok() {
-                    self.textures.insert(*id, tex);
-                } else {
-                    destroy_texture(device, self.descriptor_pool, &tex);
+                ) {
+                    Ok(tex) => {
+                        let res = upload_image_region(
+                            device,
+                            command_pool,
+                            queue,
+                            staging.buffer,
+                            tex.image,
+                            vk::ImageLayout::UNDEFINED,
+                            0,
+                            0,
+                            width,
+                            height,
+                        );
+                        if res.is_ok() {
+                            if let Some(old) = self.textures.insert(*id, tex) {
+                                destroy_texture(device, self.descriptor_pool, &old);
+                            }
+                        } else {
+                            destroy_texture(device, self.descriptor_pool, &tex);
+                        }
+                        res
+                    }
+                    Err(e) => Err(e),
                 }
-                res
             };
 
             destroy_host_buffer(device, &staging);

@@ -769,13 +769,17 @@ pub struct SceneDocument {
 
 impl Default for SceneDocument {
     fn default() -> Self {
-        Self::from_template("Main", "empty_3d")
+        Self::default_3d()
     }
 }
 
 impl SceneDocument {
+    pub fn default_3d() -> Self {
+        Self::from_template("Main", "empty_3d")
+    }
+
     pub fn default_main_script() -> String {
-        "fn on_once() {\n    let ready = 1;\n}\n\nfn on_repeat(dt: f32) {\n    let step = dt * 1.0;\n}\n"
+        "on once {\n    let ready = 1\n}\n\non repeat(dt: num) {\n    let step = dt * 1.0\n}\n"
             .to_string()
     }
 
@@ -892,14 +896,55 @@ impl SceneDocument {
                     n.light.range = 14.0;
                 }
             }
-            _ => {
+            "3d_action" => {
                 let sun = doc.add_node(NodeKind::SunLight, Some(1));
                 if let Some(n) = doc.node_by_id_mut(sun) {
                     n.name = "SunLight".to_string();
                 }
-                let floor = doc.add_node(NodeKind::Plane, Some(1));
-                if let Some(n) = doc.node_by_id_mut(floor) {
-                    n.name = "Floor".to_string();
+                let cam = doc.add_node(NodeKind::Camera, Some(1));
+                if let Some(n) = doc.node_by_id_mut(cam) {
+                    n.name = "MainCamera".to_string();
+                    n.transform.position = [0.0, 3.0, 8.0];
+                    n.transform.rotation_deg = [-16.0, 0.0, 0.0];
+                }
+                let player = doc.add_node(NodeKind::Cube, Some(1));
+                if let Some(n) = doc.node_by_id_mut(player) {
+                    n.name = "PlayerHero".to_string();
+                    n.transform.position = [0.0, 0.5, 0.0];
+                    n.material.base_color = [0.23, 0.51, 0.96];
+                    n.material.metallic = 0.25;
+                    n.material.roughness = 0.3;
+                    n.physics.enabled = true;
+                }
+                let target = doc.add_node(NodeKind::Sphere, Some(1));
+                if let Some(n) = doc.node_by_id_mut(target) {
+                    n.name = "TargetOrb".to_string();
+                    n.transform.position = [3.0, 0.8, -2.0];
+                    n.material.base_color = [0.95, 0.45, 0.18];
+                    n.material.metallic = 0.4;
+                    n.material.roughness = 0.22;
+                }
+                let _joy = doc.add_node(NodeKind::UiJoystick, None);
+                let _btn = doc.add_node(NodeKind::UiButton, None);
+            }
+            "ui_dashboard" => {
+                let sun = doc.add_node(NodeKind::SunLight, Some(1));
+                if let Some(n) = doc.node_by_id_mut(sun) {
+                    n.name = "SunLight".to_string();
+                }
+                let panel = doc.add_node(NodeKind::UiPanel, None);
+                if let Some(n) = doc.node_by_id_mut(panel) {
+                    n.name = "HudPanel".to_string();
+                    n.ui.text = "HUD".to_string();
+                }
+                let _lbl = doc.add_node(NodeKind::UiLabel, None);
+                let _bar = doc.add_node(NodeKind::UiProgressBar, None);
+                let _btn = doc.add_node(NodeKind::UiButton, None);
+            }
+            _ => {
+                let sun = doc.add_node(NodeKind::SunLight, Some(1));
+                if let Some(n) = doc.node_by_id_mut(sun) {
+                    n.name = "SunLight".to_string();
                 }
                 let cube = doc.add_node(NodeKind::Cube, Some(1));
                 if let Some(n) = doc.node_by_id_mut(cube) {
@@ -1360,6 +1405,74 @@ impl StorageManager {
         let dir = self.project_dir(name);
         if dir.exists() {
             fs::remove_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn rename_project(&self, old_name: &str, new_name: &str) -> Result<String, String> {
+        let safe_new = Self::sanitize_name(new_name);
+        let old_dir = self.project_dir(old_name);
+        let new_dir = self.project_dir(&safe_new);
+        if !old_dir.exists() {
+            return Err(format!("Project '{old_name}' not found"));
+        }
+        if old_dir == new_dir {
+            return Ok(safe_new);
+        }
+        if new_dir.exists() {
+            return Err(format!("Project '{safe_new}' already exists"));
+        }
+        fs::rename(&old_dir, &new_dir).map_err(|e| e.to_string())?;
+        let mut settings = self.load_project_settings(&safe_new);
+        settings.app_name = safe_new.clone();
+        self.save_project_settings(&safe_new, &settings)?;
+        Ok(safe_new)
+    }
+
+    pub fn duplicate_project(&self, name: &str) -> Result<String, String> {
+        let src_dir = self.project_dir(name);
+        if !src_dir.exists() {
+            return Err(format!("Project '{name}' not found"));
+        }
+        let existing = self.list_projects();
+        let mut candidate = format!("{name} Copy");
+        let mut idx = 2u32;
+        while existing.contains(&candidate) {
+            candidate = format!("{name} Copy {idx}");
+            idx += 1;
+        }
+        let dst_dir = self.project_dir(&candidate);
+        Self::copy_dir_recursive(&src_dir, &dst_dir)?;
+        let mut settings = self.load_project_settings(&candidate);
+        settings.app_name = candidate.clone();
+        self.save_project_settings(&candidate, &settings)?;
+        Ok(candidate)
+    }
+
+    pub fn project_is_2d(&self, project: &str) -> bool {
+        let scenes = self.list_scenes(project);
+        let Some(first) = scenes.first() else {
+            return false;
+        };
+        let Ok(doc) = self.load_scene(project, first) else {
+            return false;
+        };
+        let has_2d = doc.nodes.iter().any(|n| n.kind.is_2d());
+        let has_3d = doc.nodes.iter().any(|n| n.kind.is_3d_mesh());
+        has_2d && !has_3d
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+        fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for entry in fs::read_dir(src).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let src_path = entry.path();
+            let dst_path = dst.join(entry.file_name());
+            if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+                Self::copy_dir_recursive(&src_path, &dst_path)?;
+            } else {
+                fs::copy(&src_path, &dst_path).map_err(|e| e.to_string())?;
+            }
         }
         Ok(())
     }
