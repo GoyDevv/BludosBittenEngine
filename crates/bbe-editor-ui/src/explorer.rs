@@ -1201,21 +1201,6 @@ pub fn render_explorer_card_with_state(
                         if ui
                             .add(
                                 Button::new(
-                                    RichText::new(icons::X)
-                                        .size(11.5)
-                                        .color(Palette::TEXT_MUTED),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Collapse Explorer")
-                            .clicked()
-                        {
-                            studio.explorer_minimized = true;
-                            ui.ctx().request_repaint();
-                        }
-                        if ui
-                            .add(
-                                Button::new(
                                     RichText::new(icons::SEARCH)
                                         .size(11.0)
                                         .color(if studio.explorer_search_visible {

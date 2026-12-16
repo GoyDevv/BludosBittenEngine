@@ -1,4 +1,5 @@
 use bbe_core::{Mat3, Mat4, Quat, Vec3};
+use std::collections::HashMap;
 
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
@@ -22,6 +23,13 @@ impl PrimitiveShape {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct CpuMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveSceneObject {
     pub id: u64,
@@ -33,6 +41,7 @@ pub struct LiveSceneObject {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: [f32; 3],
+    pub mesh_path: Option<String>,
 }
 
 impl Default for LiveSceneObject {
@@ -47,6 +56,7 @@ impl Default for LiveSceneObject {
             metallic: 0.0,
             roughness: 0.5,
             emissive: [0.0, 0.0, 0.0],
+            mesh_path: None,
         }
     }
 }
@@ -448,7 +458,7 @@ impl SplitMesh {
             let i1 = i0 + 1;
             let i2 = i0 + 2;
             let i3 = i0 + 3;
-            self.indices.extend_from_slice(&[i0, i2, i1, i1, i2, i3]);
+            self.indices.extend_from_slice(&[i0, i1, i2, i1, i3, i2]);
         }
 
         for &(y, ny) in &[(half_h, 1.0f32), (-half_h, -1.0f32)] {
@@ -534,18 +544,106 @@ impl SplitMesh {
         }
     }
 
-    pub fn build_from_objects(objects: &[LiveSceneObject]) -> Self {
-        let mut mesh = Self::new();
-        for obj in objects {
-            match obj.shape {
-                PrimitiveShape::Cube => mesh.append_transformed_cube(obj),
-                PrimitiveShape::Sphere => mesh.append_transformed_sphere(obj, 24, 36),
-                PrimitiveShape::Plane => mesh.append_transformed_plane(obj),
-                PrimitiveShape::Cylinder => mesh.append_transformed_cylinder(obj, 28),
-                PrimitiveShape::Capsule => mesh.append_transformed_capsule(obj, 10, 28),
+    pub fn append_transformed_custom(&mut self, obj: &LiveSceneObject, custom: &CpuMesh) {
+        if custom.positions.is_empty() || custom.indices.len() < 3 {
+            return;
+        }
+        let (model, normal_mat) = object_transform_matrices(obj);
+        let vert_count = custom.positions.len();
+        let has_normals = custom.normals.len() == vert_count;
+        let mut computed_normals = if has_normals {
+            Vec::new()
+        } else {
+            vec![Vec3::ZERO; vert_count]
+        };
+        if !has_normals {
+            for tri in custom.indices.chunks_exact(3) {
+                let i0 = tri[0] as usize;
+                let i1 = tri[1] as usize;
+                let i2 = tri[2] as usize;
+                if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
+                    continue;
+                }
+                let p0 = Vec3::from_array(custom.positions[i0]);
+                let p1 = Vec3::from_array(custom.positions[i1]);
+                let p2 = Vec3::from_array(custom.positions[i2]);
+                let fn_vec = (p1 - p0).cross(p2 - p0);
+                computed_normals[i0] += fn_vec;
+                computed_normals[i1] += fn_vec;
+                computed_normals[i2] += fn_vec;
             }
         }
+        let base_vertex = self.positions.len() as u32;
+        for i in 0..vert_count {
+            let wp = model.transform_point3(Vec3::from_array(custom.positions[i]));
+            let local_n = if has_normals {
+                Vec3::from_array(custom.normals[i])
+            } else {
+                computed_normals[i]
+            };
+            let wn = (normal_mat * local_n).normalize_or_zero();
+            let final_n = if wn.length_squared() > 1e-8 {
+                wn
+            } else {
+                Vec3::Y
+            };
+            self.positions.push(PositionVertex { pos: wp.to_array() });
+            self.attributes.push(AttributeVertex {
+                normal: final_n.to_array(),
+                base_color: obj.base_color,
+                metallic: obj.metallic,
+                roughness: obj.roughness,
+                emissive: obj.emissive,
+            });
+        }
+        for tri in custom.indices.chunks_exact(3) {
+            let i0 = tri[0] as usize;
+            let i1 = tri[1] as usize;
+            let i2 = tri[2] as usize;
+            if i0 < vert_count && i1 < vert_count && i2 < vert_count {
+                self.indices.push(base_vertex + tri[0]);
+                self.indices.push(base_vertex + tri[1]);
+                self.indices.push(base_vertex + tri[2]);
+            }
+        }
+    }
+
+    pub fn append_object_with_meshes(
+        &mut self,
+        obj: &LiveSceneObject,
+        custom_meshes: &HashMap<String, CpuMesh>,
+    ) {
+        if let Some(ref path) = obj.mesh_path {
+            if let Some(custom) = custom_meshes.get(path) {
+                if !custom.positions.is_empty() && custom.indices.len() >= 3 {
+                    self.append_transformed_custom(obj, custom);
+                    return;
+                }
+            }
+        }
+        match obj.shape {
+            PrimitiveShape::Cube => self.append_transformed_cube(obj),
+            PrimitiveShape::Sphere => self.append_transformed_sphere(obj, 24, 36),
+            PrimitiveShape::Plane => self.append_transformed_plane(obj),
+            PrimitiveShape::Cylinder => self.append_transformed_cylinder(obj, 28),
+            PrimitiveShape::Capsule => self.append_transformed_capsule(obj, 10, 28),
+        }
+    }
+
+    pub fn build_from_objects_with_meshes(
+        objects: &[LiveSceneObject],
+        custom_meshes: &HashMap<String, CpuMesh>,
+    ) -> Self {
+        let mut mesh = Self::new();
+        for obj in objects {
+            mesh.append_object_with_meshes(obj, custom_meshes);
+        }
         mesh
+    }
+
+    pub fn build_from_objects(objects: &[LiveSceneObject]) -> Self {
+        let empty = HashMap::new();
+        Self::build_from_objects_with_meshes(objects, &empty)
     }
 
     pub fn build_pbr_showcase() -> Self {
@@ -621,7 +719,9 @@ impl Default for SplitMesh {
 
 #[cfg(test)]
 mod tests {
-    use super::{AttributeVertex, LiveLight, LiveSceneObject, PrimitiveShape, SplitMesh};
+    use super::{AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PrimitiveShape, SplitMesh};
+    use bbe_core::Vec3;
+    use std::collections::HashMap;
 
     #[test]
     fn build_from_objects_generates_transformed_cube_sphere_and_plane() {
@@ -636,6 +736,7 @@ mod tests {
                 metallic: 0.0,
                 roughness: 0.8,
                 emissive: [0.0, 0.0, 0.0],
+                mesh_path: None,
             },
             LiveSceneObject {
                 id: 2,
@@ -647,6 +748,7 @@ mod tests {
                 metallic: 0.2,
                 roughness: 0.4,
                 emissive: [1.5, 0.3, 0.0],
+                mesh_path: None,
             },
             LiveSceneObject {
                 id: 3,
@@ -658,6 +760,7 @@ mod tests {
                 metallic: 0.9,
                 roughness: 0.2,
                 emissive: [0.0, 0.0, 0.0],
+                mesh_path: None,
             },
         ];
 
@@ -684,6 +787,7 @@ mod tests {
                 metallic: 0.85,
                 roughness: 0.25,
                 emissive: [0.0, 0.0, 0.0],
+                mesh_path: None,
             },
             LiveSceneObject {
                 id: 11,
@@ -695,6 +799,7 @@ mod tests {
                 metallic: 0.0,
                 roughness: 0.5,
                 emissive: [0.0, 2.0, 1.0],
+                mesh_path: None,
             },
         ];
 
@@ -708,8 +813,76 @@ mod tests {
 
         let def_obj = LiveSceneObject::default();
         assert_eq!(def_obj.emissive, [0.0, 0.0, 0.0]);
+        assert_eq!(def_obj.mesh_path, None);
         let def_light = LiveLight::default();
         assert_eq!(def_light.direction, [0.0, -1.0, 0.0]);
         assert_eq!(def_light.spot_angle_deg, 0.0);
+    }
+
+    #[test]
+    fn cylinder_sphere_and_capsule_triangle_winding_points_outward() {
+        for shape in [
+            PrimitiveShape::Cylinder,
+            PrimitiveShape::Sphere,
+            PrimitiveShape::Capsule,
+            PrimitiveShape::Cube,
+        ] {
+            let obj = LiveSceneObject {
+                id: 1,
+                shape,
+                ..LiveSceneObject::default()
+            };
+            let mesh = SplitMesh::build_from_objects(&[obj]);
+            assert!(!mesh.indices.is_empty());
+            for tri in mesh.indices.chunks_exact(3) {
+                let v0 = Vec3::from_array(mesh.positions[tri[0] as usize].pos);
+                let v1 = Vec3::from_array(mesh.positions[tri[1] as usize].pos);
+                let v2 = Vec3::from_array(mesh.positions[tri[2] as usize].pos);
+                let cross = (v1 - v0).cross(v2 - v0);
+                if cross.length_squared() < 1e-10 {
+                    continue;
+                }
+                let n0 = Vec3::from_array(mesh.attributes[tri[0] as usize].normal);
+                let n1 = Vec3::from_array(mesh.attributes[tri[1] as usize].normal);
+                let n2 = Vec3::from_array(mesh.attributes[tri[2] as usize].normal);
+                let avg_normal = (n0 + n1 + n2).normalize_or_zero();
+                assert!(
+                    cross.dot(avg_normal) > 0.0,
+                    "shape {:?} has inverted triangle winding: dot={}",
+                    shape,
+                    cross.dot(avg_normal)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_mesh_path_renders_imported_geometry_instead_of_cube() {
+        let mut custom_meshes = HashMap::new();
+        custom_meshes.insert(
+            "models/pyramid.obj".to_string(),
+            CpuMesh {
+                positions: vec![
+                    [0.0, 1.0, 0.0],
+                    [-1.0, 0.0, 1.0],
+                    [1.0, 0.0, 1.0],
+                ],
+                normals: Vec::new(),
+                indices: vec![0, 1, 2],
+            },
+        );
+        let obj = LiveSceneObject {
+            id: 42,
+            shape: PrimitiveShape::Cube,
+            position: [5.0, 0.0, 0.0],
+            mesh_path: Some("models/pyramid.obj".to_string()),
+            ..LiveSceneObject::default()
+        };
+        let mesh = SplitMesh::build_from_objects_with_meshes(&[obj], &custom_meshes);
+        assert_eq!(mesh.positions.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert!((mesh.positions[0].pos[0] - 5.0).abs() < 1e-5);
+        assert!((mesh.positions[0].pos[1] - 1.0).abs() < 1e-5);
+        assert!(Vec3::from_array(mesh.attributes[0].normal).length() > 0.99);
     }
 }

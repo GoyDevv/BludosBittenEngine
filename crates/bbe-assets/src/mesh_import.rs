@@ -1,0 +1,4991 @@
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::FRAC_PI_2;
+use std::io::Read;
+use std::path::Path;
+
+use bbe_core::{Mat3, Mat4, Quat, Vec3};
+use flate2::read::{GzDecoder, ZlibDecoder};
+
+const GLB_MAGIC: u32 = 0x4654_6C67;
+const GLB_VERSION: u32 = 2;
+const GLB_CHUNK_JSON: u32 = 0x4E4F_534A;
+const GLB_CHUNK_BIN: u32 = 0x004E_4942;
+
+const COMPONENT_UNSIGNED_BYTE: u32 = 5121;
+const COMPONENT_UNSIGNED_SHORT: u32 = 5123;
+const COMPONENT_UNSIGNED_INT: u32 = 5125;
+const COMPONENT_FLOAT: u32 = 5126;
+
+const FBX_BINARY_MAGIC: &[u8; 21] = b"Kaydara FBX Binary  \0";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedMesh {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub indices: Vec<u32>,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
+impl ImportedMesh {
+    pub fn normalize_for_editor(&mut self) {
+        if self.positions.is_empty() {
+            self.bounds_min = [0.0; 3];
+            self.bounds_max = [0.0; 3];
+            return;
+        }
+        let (min_b, max_b) = compute_bounds(&self.positions);
+        let extent_x = max_b[0] - min_b[0];
+        let extent_y = max_b[1] - min_b[1];
+        let extent_z = max_b[2] - min_b[2];
+        let max_extent = extent_x.max(extent_y).max(extent_z);
+        let scale = if max_extent > 10.0 {
+            2.0 / max_extent
+        } else {
+            1.0
+        };
+        let center_x = (min_b[0] + max_b[0]) * 0.5;
+        let center_z = (min_b[2] + max_b[2]) * 0.5;
+        let base_y = min_b[1];
+        for pos in &mut self.positions {
+            pos[0] = (pos[0] - center_x) * scale;
+            pos[1] = (pos[1] - base_y) * scale;
+            pos[2] = (pos[2] - center_z) * scale;
+        }
+        let (new_min, new_max) = compute_bounds(&self.positions);
+        self.bounds_min = new_min;
+        self.bounds_max = new_max;
+    }
+}
+
+pub fn is_supported_model_extension(ext: &str) -> bool {
+    let trimmed = ext.trim().trim_start_matches('.');
+    matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "obj" | "glb" | "gltf" | "fbx" | "stl" | "ply" | "dae" | "off" | "blend"
+    )
+}
+
+pub fn load_obj_str(src: &str) -> Result<ImportedMesh, String> {
+    let mut raw_positions: Vec<[f32; 3]> = Vec::new();
+    let mut raw_normals: Vec<[f32; 3]> = Vec::new();
+    let mut raw_uvs: Vec<[f32; 2]> = Vec::new();
+
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut explicit_normal: Vec<bool> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut dedup: HashMap<(usize, Option<usize>, Option<usize>), u32> = HashMap::new();
+
+    for (line_idx, raw_line) in src.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(tag) = parts.next() else {
+            continue;
+        };
+        match tag {
+            "v" => {
+                let x = parse_f32_token(parts.next(), line_idx + 1, "v.x")?;
+                let y = parse_f32_token(parts.next(), line_idx + 1, "v.y")?;
+                let z = parse_f32_token(parts.next(), line_idx + 1, "v.z")?;
+                raw_positions.push([x, y, z]);
+            }
+            "vn" => {
+                let x = parse_f32_token(parts.next(), line_idx + 1, "vn.x")?;
+                let y = parse_f32_token(parts.next(), line_idx + 1, "vn.y")?;
+                let z = parse_f32_token(parts.next(), line_idx + 1, "vn.z")?;
+                raw_normals.push(normalize3([x, y, z]));
+            }
+            "vt" => {
+                let u = parse_f32_token(parts.next(), line_idx + 1, "vt.u")?;
+                let v = parse_f32_token(parts.next(), line_idx + 1, "vt.v")?;
+                raw_uvs.push([u, v]);
+            }
+            "f" => {
+                let mut face_verts: Vec<u32> = Vec::new();
+                for token in parts {
+                    let (v_opt, vt_opt, vn_opt) = parse_obj_face_vertex(token, line_idx + 1)?;
+                    let v_raw = v_opt.ok_or_else(|| {
+                        format!("line {}: face vertex missing position index", line_idx + 1)
+                    })?;
+                    let v_idx = resolve_obj_index(v_raw, raw_positions.len(), line_idx + 1, "v")?;
+                    let vt_idx = match vt_opt {
+                        Some(raw) => {
+                            Some(resolve_obj_index(raw, raw_uvs.len(), line_idx + 1, "vt")?)
+                        }
+                        None => None,
+                    };
+                    let vn_idx = match vn_opt {
+                        Some(raw) => Some(resolve_obj_index(
+                            raw,
+                            raw_normals.len(),
+                            line_idx + 1,
+                            "vn",
+                        )?),
+                        None => None,
+                    };
+                    let key = (v_idx, vt_idx, vn_idx);
+                    let out_idx = if let Some(&existing) = dedup.get(&key) {
+                        existing
+                    } else {
+                        let next_idx = u32::try_from(positions.len())
+                            .map_err(|_| "mesh exceeds u32 vertex limit".to_string())?;
+                        positions.push(raw_positions[v_idx]);
+                        uvs.push(vt_idx.map(|i| raw_uvs[i]).unwrap_or([0.0, 0.0]));
+                        if let Some(ni) = vn_idx {
+                            normals.push(raw_normals[ni]);
+                            explicit_normal.push(true);
+                        } else {
+                            normals.push([0.0, 0.0, 0.0]);
+                            explicit_normal.push(false);
+                        }
+                        dedup.insert(key, next_idx);
+                        next_idx
+                    };
+                    face_verts.push(out_idx);
+                }
+                if face_verts.len() < 3 {
+                    return Err(format!(
+                        "line {}: face requires at least 3 vertices",
+                        line_idx + 1
+                    ));
+                }
+                for k in 1..face_verts.len() - 1 {
+                    indices.push(face_verts[0]);
+                    indices.push(face_verts[k]);
+                    indices.push(face_verts[k + 1]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if positions.is_empty() || indices.is_empty() {
+        return Err("OBJ contains no geometry".to_string());
+    }
+
+    if explicit_normal.iter().any(|&has| !has) {
+        let computed = compute_smooth_normals(&positions, &indices);
+        for (i, has) in explicit_normal.iter().enumerate() {
+            if !*has {
+                normals[i] = computed[i];
+            }
+        }
+    }
+
+    let (bounds_min, bounds_max) = compute_bounds(&positions);
+    Ok(ImportedMesh {
+        positions,
+        normals,
+        uvs,
+        indices,
+        bounds_min,
+        bounds_max,
+    })
+}
+
+pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
+    if bytes.len() < 12 {
+        return Err("GLB buffer too short for header".to_string());
+    }
+    let magic = read_u32_le(bytes, 0)?;
+    if magic != GLB_MAGIC {
+        return Err(format!("invalid GLB magic: 0x{magic:08x}"));
+    }
+    let version = read_u32_le(bytes, 4)?;
+    if version != GLB_VERSION {
+        return Err(format!("unsupported GLB version: {version}"));
+    }
+    let declared_len = read_u32_le(bytes, 8)? as usize;
+    if declared_len < 12 || declared_len > bytes.len() {
+        return Err("GLB declared length out of bounds".to_string());
+    }
+
+    let mut json_chunk: Option<&[u8]> = None;
+    let mut bin_chunk: Option<&[u8]> = None;
+    let mut cursor = 12usize;
+
+    while cursor + 8 <= declared_len {
+        let chunk_len = read_u32_le(bytes, cursor)? as usize;
+        let chunk_type = read_u32_le(bytes, cursor + 4)?;
+        let data_start = cursor + 8;
+        let data_end = data_start
+            .checked_add(chunk_len)
+            .ok_or_else(|| "GLB chunk length overflow".to_string())?;
+        if data_end > declared_len {
+            return Err("GLB chunk exceeds declared file length".to_string());
+        }
+        match chunk_type {
+            GLB_CHUNK_JSON => {
+                if json_chunk.is_none() {
+                    json_chunk = Some(&bytes[data_start..data_end]);
+                }
+            }
+            GLB_CHUNK_BIN => {
+                if bin_chunk.is_none() {
+                    bin_chunk = Some(&bytes[data_start..data_end]);
+                }
+            }
+            _ => {}
+        }
+        cursor = data_end;
+    }
+
+    let json_bytes = json_chunk.ok_or_else(|| "GLB missing JSON chunk".to_string())?;
+    let json_str = std::str::from_utf8(json_bytes)
+        .map_err(|_| "GLB JSON chunk is not valid UTF-8".to_string())?;
+    let root = parse_json(json_str)?;
+
+    let mut buffers = Vec::new();
+    if let Some(bin) = bin_chunk {
+        buffers.push(bin.to_vec());
+    } else {
+        buffers.push(Vec::new());
+    }
+    if let Some(buf_defs) = root.get_array("buffers") {
+        for (idx, buf_def) in buf_defs.iter().enumerate() {
+            if idx == 0 {
+                if buffers[0].is_empty() {
+                    if let Some(uri) = buf_def.get_str("uri") {
+                        if uri.starts_with("data:") {
+                            buffers[0] = decode_data_uri(uri)?;
+                        }
+                    }
+                }
+            } else if let Some(uri) = buf_def.get_str("uri") {
+                if uri.starts_with("data:") {
+                    buffers.push(decode_data_uri(uri)?);
+                } else {
+                    buffers.push(Vec::new());
+                }
+            } else {
+                buffers.push(Vec::new());
+            }
+        }
+    }
+
+    load_gltf_document(&root, &buffers)
+}
+
+pub fn load_gltf_str(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
+    let root = parse_json(src)?;
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    if let Some(buf_defs) = root.get_array("buffers") {
+        for buf_def in buf_defs {
+            if let Some(uri) = buf_def.get_str("uri") {
+                if uri.starts_with("data:") {
+                    buffers.push(decode_data_uri(uri)?);
+                } else {
+                    let dir = base_dir.ok_or_else(|| {
+                        format!("glTF external buffer '{uri}' requires base_dir")
+                    })?;
+                    let decoded_rel = percent_decode(uri);
+                    let bin_path = dir.join(decoded_rel);
+                    let data = std::fs::read(&bin_path)
+                        .map_err(|e| format!("failed to read glTF buffer '{uri}': {e}"))?;
+                    buffers.push(data);
+                }
+            } else {
+                buffers.push(Vec::new());
+            }
+        }
+    }
+    load_gltf_document(&root, &buffers)
+}
+
+pub fn load_gltf_file(path: &Path) -> Result<ImportedMesh, String> {
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read glTF file: {e}"))?;
+    load_gltf_str(&src, path.parent())
+}
+
+pub fn load_fbx_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
+    let nodes = if bytes.starts_with(FBX_BINARY_MAGIC) {
+        parse_fbx_binary(bytes)?
+    } else {
+        let src = std::str::from_utf8(bytes)
+            .map_err(|_| "FBX file is neither binary FBX nor valid UTF-8 ASCII FBX".to_string())?;
+        parse_fbx_ascii(src)?
+    };
+    build_mesh_from_fbx_nodes(&nodes)
+}
+
+pub fn load_model_file(path: &Path) -> Result<ImportedMesh, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| "model file path has no extension".to_string())?;
+
+    let mut mesh = match ext.as_str() {
+        "obj" => {
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read OBJ file: {e}"))?;
+            load_obj_str(&src)?
+        }
+        "glb" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read GLB file: {e}"))?;
+            load_glb_bytes(&bytes)?
+        }
+        "gltf" => load_gltf_file(path)?,
+        "fbx" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read FBX file: {e}"))?;
+            load_fbx_bytes(&bytes)?
+        }
+        "stl" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read STL file: {e}"))?;
+            load_stl_bytes(&bytes)?
+        }
+        "ply" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read PLY file: {e}"))?;
+            load_ply_bytes(&bytes)?
+        }
+        "dae" => {
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read DAE file: {e}"))?;
+            load_dae_str(&src)?
+        }
+        "off" => {
+            let src = std::fs::read_to_string(path)
+                .map_err(|e| format!("failed to read OFF file: {e}"))?;
+            load_off_str(&src)?
+        }
+        "blend" => {
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("failed to read BLEND file: {e}"))?;
+            load_blend_bytes(&bytes)?
+        }
+        other => {
+            return Err(format!("unsupported 3D model extension: .{other}"));
+        }
+    };
+
+    mesh.normalize_for_editor();
+    Ok(mesh)
+}
+
+struct MeshBuilder {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+
+impl MeshBuilder {
+    fn new() -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+        }
+    }
+
+    fn append_transformed(
+        &mut self,
+        prim_positions: &[[f32; 3]],
+        prim_normals: Option<&[[f32; 3]]>,
+        prim_uvs: &[[f32; 2]],
+        prim_indices: &[u32],
+        world: Mat4,
+    ) -> Result<(), String> {
+        if prim_positions.is_empty() || prim_indices.is_empty() {
+            return Ok(());
+        }
+        let upper3 = Mat3::from_mat4(world);
+        let det = upper3.determinant();
+        let flip_winding = det < 0.0;
+        let normal_mat = if det.abs() > 1e-12 {
+            upper3.inverse().transpose()
+        } else {
+            Mat3::IDENTITY
+        };
+
+        let mut world_positions = Vec::with_capacity(prim_positions.len());
+        for &p in prim_positions {
+            world_positions.push(world.transform_point3(Vec3::from(p)).to_array());
+        }
+
+        let mut tri_indices = Vec::with_capacity(prim_indices.len());
+        for tri in prim_indices.chunks_exact(3) {
+            if flip_winding {
+                tri_indices.push(tri[0]);
+                tri_indices.push(tri[2]);
+                tri_indices.push(tri[1]);
+            } else {
+                tri_indices.push(tri[0]);
+                tri_indices.push(tri[1]);
+                tri_indices.push(tri[2]);
+            }
+        }
+
+        let world_normals: Vec<[f32; 3]> = if let Some(raw_norms) = prim_normals {
+            raw_norms
+                .iter()
+                .map(|&n| normalize3((normal_mat * Vec3::from(n)).to_array()))
+                .collect()
+        } else {
+            compute_smooth_normals(&world_positions, &tri_indices)
+        };
+
+        let base_vertex = u32::try_from(self.positions.len())
+            .map_err(|_| "combined mesh exceeds u32 vertex limit".to_string())?;
+        self.positions.extend_from_slice(&world_positions);
+        self.normals.extend_from_slice(&world_normals);
+        self.uvs.extend_from_slice(prim_uvs);
+        for idx in tri_indices {
+            let shifted = base_vertex
+                .checked_add(idx)
+                .ok_or_else(|| "combined mesh index overflow".to_string())?;
+            self.indices.push(shifted);
+        }
+        Ok(())
+    }
+
+    fn finish(self, empty_err: &str) -> Result<ImportedMesh, String> {
+        if self.positions.is_empty() || self.indices.is_empty() {
+            return Err(empty_err.to_string());
+        }
+        let (bounds_min, bounds_max) = compute_bounds(&self.positions);
+        Ok(ImportedMesh {
+            positions: self.positions,
+            normals: self.normals,
+            uvs: self.uvs,
+            indices: self.indices,
+            bounds_min,
+            bounds_max,
+        })
+    }
+}
+
+fn load_gltf_document(root: &JsonValue, buffers: &[Vec<u8>]) -> Result<ImportedMesh, String> {
+    let buffer_views = parse_buffer_views(root)?;
+    let accessors = parse_accessors(root)?;
+    let meshes = root
+        .get_array("meshes")
+        .ok_or_else(|| "glTF JSON missing meshes array".to_string())?;
+
+    let mut builder = MeshBuilder::new();
+    let nodes = root.get_array("nodes");
+
+    if let Some(nodes_arr) = nodes.filter(|n| !n.is_empty()) {
+        let root_indices = collect_gltf_root_nodes(root, nodes_arr);
+        for root_idx in root_indices {
+            traverse_gltf_node(
+                root_idx,
+                Mat4::IDENTITY,
+                nodes_arr,
+                meshes,
+                &accessors,
+                &buffer_views,
+                buffers,
+                &mut builder,
+                0,
+            )?;
+        }
+    }
+
+    if builder.positions.is_empty() {
+        for mesh_val in meshes {
+            emit_gltf_mesh(
+                mesh_val,
+                Mat4::IDENTITY,
+                &accessors,
+                &buffer_views,
+                buffers,
+                &mut builder,
+            )?;
+        }
+    }
+
+    builder.finish("glTF contains no triangle geometry")
+}
+
+fn collect_gltf_root_nodes(root: &JsonValue, nodes_arr: &[JsonValue]) -> Vec<usize> {
+    if let Some(scenes) = root.get_array("scenes").filter(|s| !s.is_empty()) {
+        let default_scene = root.get_usize("scene").unwrap_or(0);
+        let scene = scenes.get(default_scene).unwrap_or(&scenes[0]);
+        if let Some(scene_nodes) = scene.get_array("nodes") {
+            let roots: Vec<usize> = scene_nodes.iter().filter_map(JsonValue::as_usize).collect();
+            if !roots.is_empty() {
+                return roots;
+            }
+        }
+    }
+    let mut is_child = vec![false; nodes_arr.len()];
+    for node in nodes_arr {
+        if let Some(children) = node.get_array("children") {
+            for c in children {
+                if let Some(idx) = c.as_usize() {
+                    if idx < is_child.len() {
+                        is_child[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+    let roots: Vec<usize> = (0..nodes_arr.len()).filter(|&i| !is_child[i]).collect();
+    if roots.is_empty() {
+        (0..nodes_arr.len()).collect()
+    } else {
+        roots
+    }
+}
+
+fn gltf_node_local_matrix(node: &JsonValue) -> Mat4 {
+    if let Some(mat_arr) = node.get_array("matrix") {
+        if mat_arr.len() == 16 {
+            let mut cols = [0.0f32; 16];
+            let mut ok = true;
+            for (i, val) in mat_arr.iter().enumerate() {
+                if let Some(f) = val.as_f32() {
+                    cols[i] = f;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Mat4::from_cols_array(&cols);
+            }
+        }
+    }
+    let translation = node
+        .get_array("translation")
+        .and_then(parse_json_vec3)
+        .unwrap_or(Vec3::ZERO);
+    let rotation = node
+        .get_array("rotation")
+        .and_then(parse_json_quat)
+        .unwrap_or(Quat::IDENTITY);
+    let scale = node
+        .get_array("scale")
+        .and_then(parse_json_vec3)
+        .unwrap_or(Vec3::ONE);
+    Mat4::from_scale_rotation_translation(scale, rotation, translation)
+}
+
+fn parse_json_vec3(arr: &[JsonValue]) -> Option<Vec3> {
+    if arr.len() < 3 {
+        return None;
+    }
+    Some(Vec3::new(arr[0].as_f32()?, arr[1].as_f32()?, arr[2].as_f32()?))
+}
+
+fn parse_json_quat(arr: &[JsonValue]) -> Option<Quat> {
+    if arr.len() < 4 {
+        return None;
+    }
+    let q = Quat::from_xyzw(
+        arr[0].as_f32()?,
+        arr[1].as_f32()?,
+        arr[2].as_f32()?,
+        arr[3].as_f32()?,
+    );
+    if q.length_squared() > 1e-12 {
+        Some(q.normalize())
+    } else {
+        Some(Quat::IDENTITY)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traverse_gltf_node(
+    node_idx: usize,
+    parent_world: Mat4,
+    nodes_arr: &[JsonValue],
+    meshes: &[JsonValue],
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+    builder: &mut MeshBuilder,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 128 {
+        return Ok(());
+    }
+    let Some(node) = nodes_arr.get(node_idx) else {
+        return Ok(());
+    };
+    let world = parent_world * gltf_node_local_matrix(node);
+    if let Some(mesh_idx) = node.get_usize("mesh") {
+        if let Some(mesh_val) = meshes.get(mesh_idx) {
+            emit_gltf_mesh(mesh_val, world, accessors, buffer_views, buffers, builder)?;
+        }
+    }
+    if let Some(children) = node.get_array("children") {
+        for child_val in children {
+            if let Some(child_idx) = child_val.as_usize() {
+                traverse_gltf_node(
+                    child_idx,
+                    world,
+                    nodes_arr,
+                    meshes,
+                    accessors,
+                    buffer_views,
+                    buffers,
+                    builder,
+                    depth + 1,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_gltf_mesh(
+    mesh_val: &JsonValue,
+    world: Mat4,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+    builder: &mut MeshBuilder,
+) -> Result<(), String> {
+    let Some(primitives) = mesh_val.get_array("primitives") else {
+        return Ok(());
+    };
+    for prim in primitives {
+        let mode = prim.get_u32("mode").unwrap_or(4);
+        if !matches!(mode, 4 | 5 | 6) {
+            continue;
+        }
+        let attributes = prim
+            .get_object("attributes")
+            .ok_or_else(|| "glTF primitive missing attributes".to_string())?;
+        let pos_acc_idx = attributes
+            .get_usize("POSITION")
+            .ok_or_else(|| "glTF primitive missing POSITION attribute".to_string())?;
+
+        let prim_positions = read_vec3_accessor(pos_acc_idx, accessors, buffer_views, buffers)?;
+        if prim_positions.is_empty() {
+            continue;
+        }
+        let vert_count = prim_positions.len();
+
+        let prim_uvs = if let Some(uv_acc_idx) = attributes.get_usize("TEXCOORD_0") {
+            let loaded = read_vec2_accessor(uv_acc_idx, accessors, buffer_views, buffers)?;
+            if loaded.len() != vert_count {
+                return Err("glTF TEXCOORD_0 count does not match POSITION count".to_string());
+            }
+            loaded
+        } else {
+            vec![[0.0, 0.0]; vert_count]
+        };
+
+        let raw_indices = if let Some(idx_acc_idx) = prim.get_usize("indices") {
+            let loaded = read_index_accessor(idx_acc_idx, accessors, buffer_views, buffers)?;
+            for &idx in &loaded {
+                if (idx as usize) >= vert_count {
+                    return Err("glTF primitive index out of bounds".to_string());
+                }
+            }
+            loaded
+        } else {
+            (0..vert_count)
+                .map(|i| {
+                    u32::try_from(i)
+                        .map_err(|_| "glTF primitive exceeds u32 vertex limit".to_string())
+                })
+                .collect::<Result<Vec<u32>, String>>()?
+        };
+
+        let tri_indices = expand_gltf_primitive_indices(mode, &raw_indices);
+        if tri_indices.is_empty() {
+            continue;
+        }
+
+        let prim_normals = if let Some(norm_acc_idx) = attributes.get_usize("NORMAL") {
+            let loaded = read_vec3_accessor(norm_acc_idx, accessors, buffer_views, buffers)?;
+            if loaded.len() != vert_count {
+                return Err("glTF NORMAL count does not match POSITION count".to_string());
+            }
+            Some(loaded)
+        } else {
+            None
+        };
+
+        builder.append_transformed(
+            &prim_positions,
+            prim_normals.as_deref(),
+            &prim_uvs,
+            &tri_indices,
+            world,
+        )?;
+    }
+    Ok(())
+}
+
+fn expand_gltf_primitive_indices(mode: u32, raw: &[u32]) -> Vec<u32> {
+    match mode {
+        4 => {
+            let count = (raw.len() / 3) * 3;
+            raw[..count].to_vec()
+        }
+        5 => {
+            if raw.len() < 3 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity((raw.len() - 2) * 3);
+            for i in 0..(raw.len() - 2) {
+                if i % 2 == 0 {
+                    out.push(raw[i]);
+                    out.push(raw[i + 1]);
+                    out.push(raw[i + 2]);
+                } else {
+                    out.push(raw[i]);
+                    out.push(raw[i + 2]);
+                    out.push(raw[i + 1]);
+                }
+            }
+            out
+        }
+        6 => {
+            if raw.len() < 3 {
+                return Vec::new();
+            }
+            let mut out = Vec::with_capacity((raw.len() - 2) * 3);
+            for i in 1..(raw.len() - 1) {
+                out.push(raw[0]);
+                out.push(raw[i]);
+                out.push(raw[i + 1]);
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct BufferViewDef {
+    buffer: usize,
+    byte_offset: usize,
+    byte_length: usize,
+    byte_stride: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct AccessorDef {
+    buffer_view: usize,
+    byte_offset: usize,
+    component_type: u32,
+    count: usize,
+    accessor_type: String,
+}
+
+fn parse_buffer_views(root: &JsonValue) -> Result<Vec<BufferViewDef>, String> {
+    let Some(arr) = root.get_array("bufferViews") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let buffer = item.get_usize("buffer").unwrap_or(0);
+        let byte_offset = item.get_usize("byteOffset").unwrap_or(0);
+        let byte_length = item
+            .get_usize("byteLength")
+            .ok_or_else(|| "glTF bufferView missing byteLength".to_string())?;
+        let byte_stride = item.get_usize("byteStride");
+        out.push(BufferViewDef {
+            buffer,
+            byte_offset,
+            byte_length,
+            byte_stride,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_accessors(root: &JsonValue) -> Result<Vec<AccessorDef>, String> {
+    let Some(arr) = root.get_array("accessors") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let buffer_view = item
+            .get_usize("bufferView")
+            .ok_or_else(|| "glTF accessor missing bufferView".to_string())?;
+        let byte_offset = item.get_usize("byteOffset").unwrap_or(0);
+        let component_type = item
+            .get_u32("componentType")
+            .ok_or_else(|| "glTF accessor missing componentType".to_string())?;
+        let count = item
+            .get_usize("count")
+            .ok_or_else(|| "glTF accessor missing count".to_string())?;
+        let accessor_type = item
+            .get_str("type")
+            .ok_or_else(|| "glTF accessor missing type".to_string())?
+            .to_string();
+        out.push(AccessorDef {
+            buffer_view,
+            byte_offset,
+            component_type,
+            count,
+            accessor_type,
+        });
+    }
+    Ok(out)
+}
+
+fn accessor_slice_params<'a>(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &'a [Vec<u8>],
+    elem_size: usize,
+) -> Result<(&'a [u8], usize, usize, usize), String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    let bv = buffer_views
+        .get(acc.buffer_view)
+        .ok_or_else(|| format!("glTF bufferView index {} out of bounds", acc.buffer_view))?;
+    let bin_data = buffers
+        .get(bv.buffer)
+        .ok_or_else(|| format!("glTF buffer index {} out of bounds", bv.buffer))?
+        .as_slice();
+    let stride = bv.byte_stride.unwrap_or(elem_size);
+    if stride < elem_size {
+        return Err("glTF bufferView byteStride smaller than element size".to_string());
+    }
+    let start = bv
+        .byte_offset
+        .checked_add(acc.byte_offset)
+        .ok_or_else(|| "glTF accessor byte offset overflow".to_string())?;
+    let bv_end = bv
+        .byte_offset
+        .checked_add(bv.byte_length)
+        .ok_or_else(|| "glTF bufferView range overflow".to_string())?;
+    if bv_end > bin_data.len() {
+        return Err("glTF bufferView exceeds buffer length".to_string());
+    }
+    if acc.count > 0 {
+        let last_start = start
+            .checked_add(
+                (acc.count - 1)
+                    .checked_mul(stride)
+                    .ok_or_else(|| "glTF accessor span overflow".to_string())?,
+            )
+            .ok_or_else(|| "glTF accessor span overflow".to_string())?;
+        let last_end = last_start
+            .checked_add(elem_size)
+            .ok_or_else(|| "glTF accessor end overflow".to_string())?;
+        if last_end > bv_end {
+            return Err("glTF accessor range exceeds bufferView length".to_string());
+        }
+    }
+    Ok((bin_data, start, stride, acc.count))
+}
+
+fn read_vec3_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<[f32; 3]>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    if acc.component_type != COMPONENT_FLOAT || acc.accessor_type != "VEC3" {
+        return Err("glTF VEC3 accessor must use FLOAT componentType".to_string());
+    }
+    let (bin_data, start, stride, count) =
+        accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 12)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = start + i * stride;
+        let x = read_f32_le(bin_data, off)?;
+        let y = read_f32_le(bin_data, off + 4)?;
+        let z = read_f32_le(bin_data, off + 8)?;
+        out.push([x, y, z]);
+    }
+    Ok(out)
+}
+
+fn read_vec2_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<[f32; 2]>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    if acc.component_type != COMPONENT_FLOAT || acc.accessor_type != "VEC2" {
+        return Err("glTF VEC2 accessor must use FLOAT componentType".to_string());
+    }
+    let (bin_data, start, stride, count) =
+        accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 8)?;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = start + i * stride;
+        let u = read_f32_le(bin_data, off)?;
+        let v = read_f32_le(bin_data, off + 4)?;
+        out.push([u, v]);
+    }
+    Ok(out)
+}
+
+fn read_index_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<u32>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    if acc.accessor_type != "SCALAR" {
+        return Err("glTF index accessor must have SCALAR type".to_string());
+    }
+    match acc.component_type {
+        COMPONENT_UNSIGNED_BYTE => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 1)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                out.push(u32::from(bin_data[start + i * stride]));
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_SHORT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 2)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let v = u16::from_le_bytes([bin_data[off], bin_data[off + 1]]);
+                out.push(u32::from(v));
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_INT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 4)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                out.push(read_u32_le(bin_data, start + i * stride)?);
+            }
+            Ok(out)
+        }
+        other => Err(format!("unsupported glTF index componentType: {other}")),
+    }
+}
+
+fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
+    let comma = uri
+        .find(',')
+        .ok_or_else(|| "invalid glTF data URI: missing comma".to_string())?;
+    let meta = &uri[..comma];
+    let payload = &uri[comma + 1..];
+    if meta.contains(";base64") {
+        decode_base64(payload)
+    } else {
+        Ok(percent_decode(payload).into_bytes())
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut vals: Vec<u8> = Vec::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            continue;
+        }
+        vals.push(b);
+    }
+    if vals.len() % 4 != 0 {
+        return Err("invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((vals.len() / 4) * 3);
+    for chunk in vals.chunks_exact(4) {
+        let a = b64_val(chunk[0])?;
+        let b = b64_val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = b64_val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = b64_val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn b64_val(b: u8) -> Result<u8, String> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(format!("invalid base64 byte: 0x{b:02x}")),
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[derive(Clone, Debug)]
+enum FbxProp {
+    Bool(bool),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    String(String),
+    Bytes,
+    F32Array(Vec<f32>),
+    F64Array(Vec<f64>),
+    I32Array(Vec<i32>),
+    I64Array(Vec<i64>),
+    BoolArray,
+}
+
+impl FbxProp {
+    fn as_i64(&self) -> Option<i64> {
+        match *self {
+            FbxProp::I64(v) => Some(v),
+            FbxProp::I32(v) => Some(i64::from(v)),
+            FbxProp::I16(v) => Some(i64::from(v)),
+            FbxProp::F64(v) => Some(v as i64),
+            FbxProp::F32(v) => Some(v as i64),
+            FbxProp::Bool(v) => Some(i64::from(v)),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match *self {
+            FbxProp::F64(v) => Some(v),
+            FbxProp::F32(v) => Some(f64::from(v)),
+            FbxProp::I64(v) => Some(v as f64),
+            FbxProp::I32(v) => Some(f64::from(v)),
+            FbxProp::I16(v) => Some(f64::from(v)),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            FbxProp::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn to_f64_vec(&self) -> Option<Vec<f64>> {
+        match self {
+            FbxProp::F64Array(v) => Some(v.clone()),
+            FbxProp::F32Array(v) => Some(v.iter().map(|&x| f64::from(x)).collect()),
+            FbxProp::I32Array(v) => Some(v.iter().map(|&x| f64::from(x)).collect()),
+            FbxProp::I64Array(v) => Some(v.iter().map(|&x| x as f64).collect()),
+            _ => None,
+        }
+    }
+
+    fn to_i32_vec(&self) -> Option<Vec<i32>> {
+        match self {
+            FbxProp::I32Array(v) => Some(v.clone()),
+            FbxProp::I64Array(v) => Some(v.iter().map(|&x| x as i32).collect()),
+            FbxProp::F64Array(v) => Some(v.iter().map(|&x| x as i32).collect()),
+            FbxProp::F32Array(v) => Some(v.iter().map(|&x| x as i32).collect()),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FbxNode {
+    name: String,
+    props: Vec<FbxProp>,
+    children: Vec<FbxNode>,
+}
+
+impl FbxNode {
+    fn child(&self, name: &str) -> Option<&FbxNode> {
+        self.children.iter().find(|c| c.name == name)
+    }
+
+    fn extract_f64_array(&self) -> Option<Vec<f64>> {
+        for prop in &self.props {
+            if let Some(arr) = prop.to_f64_vec() {
+                return Some(arr);
+            }
+        }
+        if let Some(a_node) = self.child("a") {
+            if let Some(prop) = a_node.props.first() {
+                if let Some(arr) = prop.to_f64_vec() {
+                    return Some(arr);
+                }
+            }
+            let vals: Vec<f64> = a_node.props.iter().filter_map(FbxProp::as_f64).collect();
+            if !vals.is_empty() {
+                return Some(vals);
+            }
+        }
+        let vals: Vec<f64> = self.props.iter().filter_map(FbxProp::as_f64).collect();
+        if !vals.is_empty() {
+            Some(vals)
+        } else {
+            None
+        }
+    }
+
+    fn extract_i32_array(&self) -> Option<Vec<i32>> {
+        for prop in &self.props {
+            if let Some(arr) = prop.to_i32_vec() {
+                return Some(arr);
+            }
+        }
+        if let Some(a_node) = self.child("a") {
+            if let Some(prop) = a_node.props.first() {
+                if let Some(arr) = prop.to_i32_vec() {
+                    return Some(arr);
+                }
+            }
+            let vals: Vec<i32> = a_node
+                .props
+                .iter()
+                .filter_map(FbxProp::as_i64)
+                .map(|v| v as i32)
+                .collect();
+            if !vals.is_empty() {
+                return Some(vals);
+            }
+        }
+        let vals: Vec<i32> = self
+            .props
+            .iter()
+            .filter_map(FbxProp::as_i64)
+            .map(|v| v as i32)
+            .collect();
+        if !vals.is_empty() {
+            Some(vals)
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_fbx_binary(bytes: &[u8]) -> Result<Vec<FbxNode>, String> {
+    if bytes.len() < 27 {
+        return Err("FBX binary too short for header".to_string());
+    }
+    let version = read_u32_le(bytes, 23)?;
+    let is_64 = version >= 7500;
+    let mut cursor = 27usize;
+    let mut roots = Vec::new();
+    while cursor < bytes.len() {
+        let Some(node) = parse_fbx_binary_node(bytes, &mut cursor, is_64, 0)? else {
+            break;
+        };
+        roots.push(node);
+    }
+    Ok(roots)
+}
+
+fn parse_fbx_binary_node(
+    bytes: &[u8],
+    cursor: &mut usize,
+    is_64: bool,
+    depth: usize,
+) -> Result<Option<FbxNode>, String> {
+    if depth > 128 {
+        return Err("FBX binary nesting depth exceeded".to_string());
+    }
+    let header_len = if is_64 { 25 } else { 13 };
+    if *cursor + header_len > bytes.len() {
+        return Ok(None);
+    }
+    let (end_offset, num_properties, property_list_len) = if is_64 {
+        let eo = read_u64_le(bytes, *cursor)? as usize;
+        let np = read_u64_le(bytes, *cursor + 8)? as usize;
+        let pl = read_u64_le(bytes, *cursor + 16)? as usize;
+        *cursor += 24;
+        (eo, np, pl)
+    } else {
+        let eo = read_u32_le(bytes, *cursor)? as usize;
+        let np = read_u32_le(bytes, *cursor + 4)? as usize;
+        let pl = read_u32_le(bytes, *cursor + 8)? as usize;
+        *cursor += 12;
+        (eo, np, pl)
+    };
+    let name_len = bytes[*cursor] as usize;
+    *cursor += 1;
+
+    if end_offset == 0 && num_properties == 0 && property_list_len == 0 && name_len == 0 {
+        return Ok(None);
+    }
+    if end_offset > bytes.len() || end_offset < *cursor {
+        return Err("FBX binary node end_offset out of bounds".to_string());
+    }
+    let name_end = cursor
+        .checked_add(name_len)
+        .ok_or_else(|| "FBX node name length overflow".to_string())?;
+    if name_end > end_offset {
+        return Err("FBX node name exceeds end_offset".to_string());
+    }
+    let name = std::str::from_utf8(&bytes[*cursor..name_end])
+        .map_err(|_| "FBX node name is not valid UTF-8".to_string())?
+        .to_string();
+    *cursor = name_end;
+
+    let prop_end = cursor
+        .checked_add(property_list_len)
+        .ok_or_else(|| "FBX property list length overflow".to_string())?;
+    if prop_end > end_offset {
+        return Err("FBX property list exceeds node end_offset".to_string());
+    }
+
+    let mut props = Vec::with_capacity(num_properties.min(64));
+    for _ in 0..num_properties {
+        props.push(parse_fbx_binary_prop(bytes, cursor, prop_end)?);
+    }
+    *cursor = prop_end;
+
+    let mut children = Vec::new();
+    while *cursor < end_offset {
+        let Some(child) = parse_fbx_binary_node(bytes, cursor, is_64, depth + 1)? else {
+            break;
+        };
+        children.push(child);
+    }
+    *cursor = end_offset;
+
+    Ok(Some(FbxNode {
+        name,
+        props,
+        children,
+    }))
+}
+
+fn parse_fbx_binary_prop(
+    bytes: &[u8],
+    cursor: &mut usize,
+    limit: usize,
+) -> Result<FbxProp, String> {
+    if *cursor >= limit {
+        return Err("FBX property truncated".to_string());
+    }
+    let tag = bytes[*cursor];
+    *cursor += 1;
+    match tag {
+        b'C' => {
+            if *cursor + 1 > limit {
+                return Err("FBX bool property truncated".to_string());
+            }
+            let v = (bytes[*cursor] & 1) != 0;
+            *cursor += 1;
+            Ok(FbxProp::Bool(v))
+        }
+        b'Y' => {
+            if *cursor + 2 > limit {
+                return Err("FBX i16 property truncated".to_string());
+            }
+            let v = i16::from_le_bytes([bytes[*cursor], bytes[*cursor + 1]]);
+            *cursor += 2;
+            Ok(FbxProp::I16(v))
+        }
+        b'I' => {
+            if *cursor + 4 > limit {
+                return Err("FBX i32 property truncated".to_string());
+            }
+            let v = read_u32_le(bytes, *cursor)? as i32;
+            *cursor += 4;
+            Ok(FbxProp::I32(v))
+        }
+        b'L' => {
+            if *cursor + 8 > limit {
+                return Err("FBX i64 property truncated".to_string());
+            }
+            let v = read_u64_le(bytes, *cursor)? as i64;
+            *cursor += 8;
+            Ok(FbxProp::I64(v))
+        }
+        b'F' => {
+            if *cursor + 4 > limit {
+                return Err("FBX f32 property truncated".to_string());
+            }
+            let v = read_f32_le(bytes, *cursor)?;
+            *cursor += 4;
+            Ok(FbxProp::F32(v))
+        }
+        b'D' => {
+            if *cursor + 8 > limit {
+                return Err("FBX f64 property truncated".to_string());
+            }
+            let v = f64::from_bits(read_u64_le(bytes, *cursor)?);
+            *cursor += 8;
+            Ok(FbxProp::F64(v))
+        }
+        b'S' => {
+            if *cursor + 4 > limit {
+                return Err("FBX string length truncated".to_string());
+            }
+            let len = read_u32_le(bytes, *cursor)? as usize;
+            *cursor += 4;
+            let end = cursor
+                .checked_add(len)
+                .ok_or_else(|| "FBX string length overflow".to_string())?;
+            if end > limit {
+                return Err("FBX string payload truncated".to_string());
+            }
+            let s = String::from_utf8_lossy(&bytes[*cursor..end]).into_owned();
+            *cursor = end;
+            Ok(FbxProp::String(s))
+        }
+        b'R' => {
+            if *cursor + 4 > limit {
+                return Err("FBX raw length truncated".to_string());
+            }
+            let len = read_u32_le(bytes, *cursor)? as usize;
+            *cursor += 4;
+            let end = cursor
+                .checked_add(len)
+                .ok_or_else(|| "FBX raw length overflow".to_string())?;
+            if end > limit {
+                return Err("FBX raw payload truncated".to_string());
+            }
+            *cursor = end;
+            Ok(FbxProp::Bytes)
+        }
+        b'f' | b'd' | b'l' | b'i' | b'b' | b'c' => {
+            if *cursor + 12 > limit {
+                return Err("FBX array header truncated".to_string());
+            }
+            let array_len = read_u32_le(bytes, *cursor)? as usize;
+            let encoding = read_u32_le(bytes, *cursor + 4)?;
+            let compressed_len = read_u32_le(bytes, *cursor + 8)? as usize;
+            *cursor += 12;
+            let end = cursor
+                .checked_add(compressed_len)
+                .ok_or_else(|| "FBX array payload length overflow".to_string())?;
+            if end > limit {
+                return Err("FBX array payload truncated".to_string());
+            }
+            let raw_slice = &bytes[*cursor..end];
+            *cursor = end;
+
+            let elem_size = match tag {
+                b'b' | b'c' => 1usize,
+                b'f' | b'i' => 4usize,
+                b'd' | b'l' => 8usize,
+                _ => unreachable!(),
+            };
+            let expected_bytes = array_len
+                .checked_mul(elem_size)
+                .ok_or_else(|| "FBX array byte size overflow".to_string())?;
+
+            let decoded: Vec<u8> = match encoding {
+                0 => raw_slice.to_vec(),
+                1 => {
+                    let mut decoder = ZlibDecoder::new(raw_slice);
+                    let mut out = Vec::with_capacity(expected_bytes.min(16 * 1024 * 1024));
+                    decoder
+                        .read_to_end(&mut out)
+                        .map_err(|e| format!("FBX zlib decompression failed: {e}"))?;
+                    out
+                }
+                other => return Err(format!("unsupported FBX array encoding: {other}")),
+            };
+
+            if decoded.len() < expected_bytes {
+                return Err("FBX decoded array shorter than declared length".to_string());
+            }
+
+            match tag {
+                b'f' => {
+                    let mut out = Vec::with_capacity(array_len);
+                    for i in 0..array_len {
+                        out.push(read_f32_le(&decoded, i * 4)?);
+                    }
+                    Ok(FbxProp::F32Array(out))
+                }
+                b'd' => {
+                    let mut out = Vec::with_capacity(array_len);
+                    for i in 0..array_len {
+                        out.push(f64::from_bits(read_u64_le(&decoded, i * 8)?));
+                    }
+                    Ok(FbxProp::F64Array(out))
+                }
+                b'i' => {
+                    let mut out = Vec::with_capacity(array_len);
+                    for i in 0..array_len {
+                        out.push(read_u32_le(&decoded, i * 4)? as i32);
+                    }
+                    Ok(FbxProp::I32Array(out))
+                }
+                b'l' => {
+                    let mut out = Vec::with_capacity(array_len);
+                    for i in 0..array_len {
+                        out.push(read_u64_le(&decoded, i * 8)? as i64);
+                    }
+                    Ok(FbxProp::I64Array(out))
+                }
+                b'b' | b'c' => Ok(FbxProp::BoolArray),
+                _ => unreachable!(),
+            }
+        }
+        other => Err(format!("unsupported FBX property type byte: 0x{other:02x}")),
+    }
+}
+
+struct FbxAsciiParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> FbxAsciiParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.bytes.get(self.pos) == Some(&b';') {
+                while let Some(&b) = self.bytes.get(self.pos) {
+                    self.pos += 1;
+                    if b == b'\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_horizontal_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_nodes(&mut self, stop_at_brace: bool, depth: usize) -> Result<Vec<FbxNode>, String> {
+        if depth > 128 {
+            return Err("ASCII FBX nesting depth exceeded".to_string());
+        }
+        let mut nodes = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            match self.peek() {
+                None => break,
+                Some(b'}') => {
+                    if stop_at_brace {
+                        self.pos += 1;
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            let name = self.parse_identifier()?;
+            self.skip_horizontal_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("ASCII FBX expected ':' after '{name}'"));
+            }
+            self.pos += 1;
+
+            if name == "a" {
+                let arr = self.parse_ascii_number_array()?;
+                nodes.push(FbxNode {
+                    name,
+                    props: vec![FbxProp::F64Array(arr)],
+                    children: Vec::new(),
+                });
+                continue;
+            }
+
+            let mut props = Vec::new();
+            let mut children = Vec::new();
+            loop {
+                self.skip_horizontal_ws();
+                match self.peek() {
+                    None | Some(b'\n') | Some(b'\r') | Some(b';') | Some(b'}') => break,
+                    Some(b'{') => {
+                        self.pos += 1;
+                        children = self.parse_nodes(true, depth + 1)?;
+                        break;
+                    }
+                    Some(b',') => {
+                        self.pos += 1;
+                        self.skip_ws_and_comments();
+                    }
+                    Some(b'"') => {
+                        props.push(FbxProp::String(self.parse_string()?));
+                    }
+                    Some(b'*') => {
+                        self.pos += 1;
+                        let _ = self.parse_token_until_delim();
+                    }
+                    Some(_) => {
+                        let tok = self.parse_token_until_delim();
+                        if !tok.is_empty() {
+                            if let Ok(iv) = tok.parse::<i64>() {
+                                props.push(FbxProp::I64(iv));
+                            } else if let Ok(fv) = tok.parse::<f64>() {
+                                props.push(FbxProp::F64(fv));
+                            } else {
+                                props.push(FbxProp::String(tok));
+                            }
+                        }
+                    }
+                }
+            }
+
+            nodes.push(FbxNode {
+                name,
+                props,
+                children,
+            });
+        }
+        Ok(nodes)
+    }
+
+    fn parse_identifier(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(format!("ASCII FBX expected identifier at byte {}", self.pos));
+        }
+        Ok(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                let s = String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned();
+                self.pos += 1;
+                return Ok(s);
+            }
+            self.pos += 1;
+        }
+        Err("ASCII FBX unterminated string".to_string())
+    }
+
+    fn parse_token_until_delim(&mut self) -> String {
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b',' | b'{' | b'}' | b'\n' | b'\r' | b';' | b' ' | b'\t') {
+                break;
+            }
+            self.pos += 1;
+        }
+        String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned()
+    }
+
+    fn parse_ascii_number_array(&mut self) -> Result<Vec<f64>, String> {
+        let mut out = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            match self.peek() {
+                None | Some(b'}') => break,
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b) if b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.') => {
+                    let tok = self.parse_token_until_delim();
+                    let v = tok
+                        .parse::<f64>()
+                        .map_err(|_| format!("ASCII FBX invalid array number '{tok}'"))?;
+                    out.push(v);
+                }
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn parse_fbx_ascii(src: &str) -> Result<Vec<FbxNode>, String> {
+    let mut parser = FbxAsciiParser::new(src);
+    parser.parse_nodes(false, 0)
+}
+
+#[derive(Clone, Debug)]
+struct FbxGeometry {
+    id: i64,
+    positions: Vec<[f32; 3]>,
+    polygon_vertex_indices: Vec<i32>,
+    normals: Option<FbxLayerVec3>,
+    uvs: Option<FbxLayerVec2>,
+}
+
+#[derive(Clone, Debug)]
+struct FbxLayerVec3 {
+    by_polygon_vertex: bool,
+    values: Vec<[f32; 3]>,
+    indices: Option<Vec<i32>>,
+}
+
+#[derive(Clone, Debug)]
+struct FbxLayerVec2 {
+    by_polygon_vertex: bool,
+    values: Vec<[f32; 2]>,
+    indices: Option<Vec<i32>>,
+}
+
+#[derive(Clone, Debug)]
+struct FbxModel {
+    id: i64,
+    lcl_translation: Vec3,
+    lcl_rotation_deg: Vec3,
+    lcl_scaling: Vec3,
+    pre_rotation_deg: Vec3,
+    geom_translation: Vec3,
+    geom_rotation_deg: Vec3,
+    geom_scaling: Vec3,
+}
+
+impl FbxModel {
+    fn new(id: i64) -> Self {
+        Self {
+            id,
+            lcl_translation: Vec3::ZERO,
+            lcl_rotation_deg: Vec3::ZERO,
+            lcl_scaling: Vec3::ONE,
+            pre_rotation_deg: Vec3::ZERO,
+            geom_translation: Vec3::ZERO,
+            geom_rotation_deg: Vec3::ZERO,
+            geom_scaling: Vec3::ONE,
+        }
+    }
+
+    fn local_matrix(&self) -> Mat4 {
+        let t = Mat4::from_translation(self.lcl_translation);
+        let pre_r = fbx_euler_xyz_matrix(self.pre_rotation_deg);
+        let lcl_r = fbx_euler_xyz_matrix(self.lcl_rotation_deg);
+        let s = Mat4::from_scale(self.lcl_scaling);
+        t * pre_r * lcl_r * s
+    }
+
+    fn geometric_matrix(&self) -> Mat4 {
+        let t = Mat4::from_translation(self.geom_translation);
+        let r = fbx_euler_xyz_matrix(self.geom_rotation_deg);
+        let s = Mat4::from_scale(self.geom_scaling);
+        t * r * s
+    }
+}
+
+fn fbx_euler_xyz_matrix(deg: Vec3) -> Mat4 {
+    let rx = Mat4::from_rotation_x(deg.x.to_radians());
+    let ry = Mat4::from_rotation_y(deg.y.to_radians());
+    let rz = Mat4::from_rotation_z(deg.z.to_radians());
+    rz * ry * rx
+}
+
+fn parse_fbx_up_axis_matrix(nodes: &[FbxNode]) -> Mat4 {
+    let mut up_axis = 1i64;
+    let mut up_sign = 1i64;
+    if let Some(gs) = nodes.iter().find(|n| n.name == "GlobalSettings") {
+        if let Some(p70) = gs.child("Properties70") {
+            for p in &p70.children {
+                if p.name != "P" || p.props.len() < 5 {
+                    continue;
+                }
+                match p.props[0].as_str() {
+                    Some("UpAxis") => {
+                        if let Some(v) = p.props[4].as_i64() {
+                            up_axis = v;
+                        }
+                    }
+                    Some("UpAxisSign") => {
+                        if let Some(v) = p.props[4].as_i64() {
+                            up_sign = v;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    match up_axis {
+        2 => {
+            if up_sign >= 0 {
+                Mat4::from_rotation_x(-FRAC_PI_2)
+            } else {
+                Mat4::from_rotation_x(FRAC_PI_2)
+            }
+        }
+        0 => {
+            if up_sign >= 0 {
+                Mat4::from_rotation_z(FRAC_PI_2)
+            } else {
+                Mat4::from_rotation_z(-FRAC_PI_2)
+            }
+        }
+        _ => Mat4::IDENTITY,
+    }
+}
+
+fn parse_fbx_geometry_node(node: &FbxNode, fallback_id: i64) -> Option<FbxGeometry> {
+    let id = node
+        .props
+        .first()
+        .and_then(FbxProp::as_i64)
+        .unwrap_or(fallback_id);
+    let verts_flat = node.child("Vertices")?.extract_f64_array()?;
+    let poly_indices = node.child("PolygonVertexIndex")?.extract_i32_array()?;
+    if verts_flat.len() < 9 || poly_indices.len() < 3 {
+        return None;
+    }
+    let mut positions = Vec::with_capacity(verts_flat.len() / 3);
+    for tri in verts_flat.chunks_exact(3) {
+        positions.push([tri[0] as f32, tri[1] as f32, tri[2] as f32]);
+    }
+
+    let normals = node.child("LayerElementNormal").and_then(|ln| {
+        let mapping = ln
+            .child("MappingInformationType")
+            .and_then(|n| n.props.first())
+            .and_then(FbxProp::as_str)
+            .unwrap_or("ByPolygonVertex");
+        let reference = ln
+            .child("ReferenceInformationType")
+            .and_then(|n| n.props.first())
+            .and_then(FbxProp::as_str)
+            .unwrap_or("Direct");
+        let raw = ln.child("Normals")?.extract_f64_array()?;
+        let values: Vec<[f32; 3]> = raw
+            .chunks_exact(3)
+            .map(|c| normalize3([c[0] as f32, c[1] as f32, c[2] as f32]))
+            .collect();
+        if values.is_empty() {
+            return None;
+        }
+        let indices = if reference == "IndexToDirect" {
+            ln.child("NormalsIndex").and_then(FbxNode::extract_i32_array)
+        } else {
+            None
+        };
+        Some(FbxLayerVec3 {
+            by_polygon_vertex: mapping != "ByVertice" && mapping != "ByVertex",
+            values,
+            indices,
+        })
+    });
+
+    let uvs = node.child("LayerElementUV").and_then(|lu| {
+        let mapping = lu
+            .child("MappingInformationType")
+            .and_then(|n| n.props.first())
+            .and_then(FbxProp::as_str)
+            .unwrap_or("ByPolygonVertex");
+        let reference = lu
+            .child("ReferenceInformationType")
+            .and_then(|n| n.props.first())
+            .and_then(FbxProp::as_str)
+            .unwrap_or("Direct");
+        let raw = lu.child("UV")?.extract_f64_array()?;
+        let values: Vec<[f32; 2]> = raw
+            .chunks_exact(2)
+            .map(|c| [c[0] as f32, 1.0 - (c[1] as f32)])
+            .collect();
+        if values.is_empty() {
+            return None;
+        }
+        let indices = if reference == "IndexToDirect" {
+            lu.child("UVIndex").and_then(FbxNode::extract_i32_array)
+        } else {
+            None
+        };
+        Some(FbxLayerVec2 {
+            by_polygon_vertex: mapping != "ByVertice" && mapping != "ByVertex",
+            values,
+            indices,
+        })
+    });
+
+    Some(FbxGeometry {
+        id,
+        positions,
+        polygon_vertex_indices: poly_indices,
+        normals,
+        uvs,
+    })
+}
+
+fn parse_fbx_model_node(node: &FbxNode, fallback_id: i64) -> FbxModel {
+    let id = node
+        .props
+        .first()
+        .and_then(FbxProp::as_i64)
+        .unwrap_or(fallback_id);
+    let mut model = FbxModel::new(id);
+    if let Some(p70) = node.child("Properties70") {
+        for p in &p70.children {
+            if p.name != "P" || p.props.len() < 7 {
+                continue;
+            }
+            let Some(prop_name) = p.props[0].as_str() else {
+                continue;
+            };
+            let (Some(x), Some(y), Some(z)) = (
+                p.props[4].as_f64(),
+                p.props[5].as_f64(),
+                p.props[6].as_f64(),
+            ) else {
+                continue;
+            };
+            let v = Vec3::new(x as f32, y as f32, z as f32);
+            match prop_name {
+                "Lcl Translation" => model.lcl_translation = v,
+                "Lcl Rotation" => model.lcl_rotation_deg = v,
+                "Lcl Scaling" => model.lcl_scaling = v,
+                "PreRotation" => model.pre_rotation_deg = v,
+                "GeometricTranslation" => model.geom_translation = v,
+                "GeometricRotation" => model.geom_rotation_deg = v,
+                "GeometricScaling" => model.geom_scaling = v,
+                _ => {}
+            }
+        }
+    }
+    model
+}
+
+fn compute_fbx_model_world(
+    model_id: i64,
+    models: &HashMap<i64, FbxModel>,
+    model_parents: &HashMap<i64, i64>,
+    axis_mat: Mat4,
+) -> Mat4 {
+    let mut chain = Vec::new();
+    let mut visited = HashSet::new();
+    let mut curr = Some(model_id);
+    while let Some(id) = curr {
+        if !visited.insert(id) {
+            break;
+        }
+        if let Some(m) = models.get(&id) {
+            chain.push(m);
+        }
+        curr = model_parents.get(&id).copied();
+    }
+    let mut world = axis_mat;
+    for m in chain.iter().rev() {
+        world *= m.local_matrix();
+    }
+    if let Some(leaf) = models.get(&model_id) {
+        world *= leaf.geometric_matrix();
+    }
+    world
+}
+
+fn build_mesh_from_fbx_nodes(nodes: &[FbxNode]) -> Result<ImportedMesh, String> {
+    let axis_mat = parse_fbx_up_axis_matrix(nodes);
+
+    let mut geometries: Vec<FbxGeometry> = Vec::new();
+    let mut geom_ids: HashSet<i64> = HashSet::new();
+    let mut models: HashMap<i64, FbxModel> = HashMap::new();
+
+    if let Some(objects) = nodes.iter().find(|n| n.name == "Objects") {
+        let mut synthetic_id = -1i64;
+        for child in &objects.children {
+            match child.name.as_str() {
+                "Geometry" => {
+                    if let Some(g) = parse_fbx_geometry_node(child, synthetic_id) {
+                        geom_ids.insert(g.id);
+                        geometries.push(g);
+                    }
+                    synthetic_id -= 1;
+                }
+                "Model" => {
+                    let m = parse_fbx_model_node(child, synthetic_id);
+                    models.insert(m.id, m);
+                    synthetic_id -= 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if geometries.is_empty() {
+        let mut synthetic_id = -1i64;
+        for node in nodes {
+            if node.name == "Geometry" {
+                if let Some(g) = parse_fbx_geometry_node(node, synthetic_id) {
+                    geom_ids.insert(g.id);
+                    geometries.push(g);
+                }
+                synthetic_id -= 1;
+            }
+        }
+    }
+
+    if geometries.is_empty() {
+        return Err("FBX contains no Geometry nodes".to_string());
+    }
+
+    let mut geom_to_models: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut model_parents: HashMap<i64, i64> = HashMap::new();
+
+    if let Some(conns) = nodes.iter().find(|n| n.name == "Connections") {
+        for c in &conns.children {
+            if c.name != "C" && c.name != "Connect" {
+                continue;
+            }
+            if c.props.len() < 3 {
+                continue;
+            }
+            let conn_type = c.props[0].as_str().unwrap_or("");
+            if conn_type != "OO" {
+                continue;
+            }
+            let (Some(child_id), Some(parent_id)) = (c.props[1].as_i64(), c.props[2].as_i64())
+            else {
+                continue;
+            };
+            if geom_ids.contains(&child_id) && models.contains_key(&parent_id) {
+                geom_to_models.entry(child_id).or_default().push(parent_id);
+            } else if models.contains_key(&child_id) && models.contains_key(&parent_id) {
+                model_parents.insert(child_id, parent_id);
+            }
+        }
+    }
+
+    let mut builder = MeshBuilder::new();
+    for geom in &geometries {
+        let linked = geom_to_models.get(&geom.id);
+        let transforms: Vec<Mat4> = match linked {
+            Some(model_ids) if !model_ids.is_empty() => model_ids
+                .iter()
+                .map(|&mid| compute_fbx_model_world(mid, &models, &model_parents, axis_mat))
+                .collect(),
+            _ => vec![axis_mat],
+        };
+
+        let (prim_pos, prim_norms, prim_uvs, prim_indices) = triangulate_fbx_geometry(geom)?;
+        for world in transforms {
+            builder.append_transformed(
+                &prim_pos,
+                prim_norms.as_deref(),
+                &prim_uvs,
+                &prim_indices,
+                world,
+            )?;
+        }
+    }
+
+    builder.finish("FBX contains no triangle geometry")
+}
+
+#[allow(clippy::type_complexity)]
+fn triangulate_fbx_geometry(
+    geom: &FbxGeometry,
+) -> Result<(Vec<[f32; 3]>, Option<Vec<[f32; 3]>>, Vec<[f32; 2]>, Vec<u32>), String> {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    let has_normals = geom.normals.is_some();
+    let mut poly: Vec<(usize, usize)> = Vec::new();
+
+    for (pv_idx, &raw) in geom.polygon_vertex_indices.iter().enumerate() {
+        let end_of_poly = raw < 0;
+        let v_idx = if end_of_poly {
+            (!raw) as usize
+        } else {
+            raw as usize
+        };
+        if v_idx >= geom.positions.len() {
+            return Err("FBX PolygonVertexIndex out of bounds".to_string());
+        }
+        poly.push((v_idx, pv_idx));
+
+        if end_of_poly {
+            if poly.len() >= 3 {
+                let mut poly_out_indices = Vec::with_capacity(poly.len());
+                for &(vi, pvi) in &poly {
+                    let out_idx = u32::try_from(positions.len())
+                        .map_err(|_| "FBX geometry exceeds u32 vertex limit".to_string())?;
+                    positions.push(geom.positions[vi]);
+                    if let Some(layer_n) = &geom.normals {
+                        normals.push(sample_fbx_vec3(layer_n, vi, pvi));
+                    }
+                    if let Some(layer_uv) = &geom.uvs {
+                        uvs.push(sample_fbx_vec2(layer_uv, vi, pvi));
+                    } else {
+                        uvs.push([0.0, 0.0]);
+                    }
+                    poly_out_indices.push(out_idx);
+                }
+                for k in 1..(poly_out_indices.len() - 1) {
+                    indices.push(poly_out_indices[0]);
+                    indices.push(poly_out_indices[k]);
+                    indices.push(poly_out_indices[k + 1]);
+                }
+            }
+            poly.clear();
+        }
+    }
+
+    let opt_normals = if has_normals { Some(normals) } else { None };
+    Ok((positions, opt_normals, uvs, indices))
+}
+
+fn sample_fbx_vec3(layer: &FbxLayerVec3, v_idx: usize, pv_idx: usize) -> [f32; 3] {
+    let lookup = if layer.by_polygon_vertex { pv_idx } else { v_idx };
+    let direct_idx = if let Some(idx_arr) = &layer.indices {
+        idx_arr.get(lookup).copied().unwrap_or(0).max(0) as usize
+    } else {
+        lookup
+    };
+    layer
+        .values
+        .get(direct_idx)
+        .copied()
+        .unwrap_or([0.0, 1.0, 0.0])
+}
+
+fn sample_fbx_vec2(layer: &FbxLayerVec2, v_idx: usize, pv_idx: usize) -> [f32; 2] {
+    let lookup = if layer.by_polygon_vertex { pv_idx } else { v_idx };
+    let direct_idx = if let Some(idx_arr) = &layer.indices {
+        idx_arr.get(lookup).copied().unwrap_or(0).max(0) as usize
+    } else {
+        lookup
+    };
+    layer.values.get(direct_idx).copied().unwrap_or([0.0, 0.0])
+}
+
+fn parse_f32_token(token: Option<&str>, line_no: usize, label: &str) -> Result<f32, String> {
+    let raw = token.ok_or_else(|| format!("line {line_no}: missing {label}"))?;
+    let val = raw
+        .parse::<f32>()
+        .map_err(|_| format!("line {line_no}: invalid float for {label}: '{raw}'"))?;
+    if !val.is_finite() {
+        return Err(format!("line {line_no}: non-finite float for {label}"));
+    }
+    Ok(val)
+}
+
+fn parse_obj_face_vertex(
+    token: &str,
+    line_no: usize,
+) -> Result<(Option<isize>, Option<isize>, Option<isize>), String> {
+    let mut segs = token.split('/');
+    let v = match segs.next() {
+        Some("") | None => None,
+        Some(s) => Some(
+            s.parse::<isize>()
+                .map_err(|_| format!("line {line_no}: invalid face position index '{s}'"))?,
+        ),
+    };
+    let vt = match segs.next() {
+        Some("") | None => None,
+        Some(s) => Some(
+            s.parse::<isize>()
+                .map_err(|_| format!("line {line_no}: invalid face uv index '{s}'"))?,
+        ),
+    };
+    let vn = match segs.next() {
+        Some("") | None => None,
+        Some(s) => Some(
+            s.parse::<isize>()
+                .map_err(|_| format!("line {line_no}: invalid face normal index '{s}'"))?,
+        ),
+    };
+    if segs.next().is_some() {
+        return Err(format!("line {line_no}: malformed face vertex '{token}'"));
+    }
+    Ok((v, vt, vn))
+}
+
+fn resolve_obj_index(
+    raw: isize,
+    len: usize,
+    line_no: usize,
+    kind: &str,
+) -> Result<usize, String> {
+    let resolved = if raw > 0 {
+        (raw - 1) as isize
+    } else if raw < 0 {
+        (len as isize) + raw
+    } else {
+        return Err(format!("line {line_no}: zero {kind} index is invalid"));
+    };
+    if resolved < 0 || (resolved as usize) >= len {
+        return Err(format!(
+            "line {line_no}: {kind} index {raw} out of range (len {len})"
+        ));
+    }
+    Ok(resolved as usize)
+}
+
+fn compute_bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+    if positions.is_empty() {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let mut min_b = [f32::INFINITY; 3];
+    let mut max_b = [f32::NEG_INFINITY; 3];
+    for p in positions {
+        for axis in 0..3 {
+            if p[axis] < min_b[axis] {
+                min_b[axis] = p[axis];
+            }
+            if p[axis] > max_b[axis] {
+                max_b[axis] = p[axis];
+            }
+        }
+    }
+    (min_b, max_b)
+}
+
+fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut accum = vec![[0.0f32; 3]; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let i0 = tri[0] as usize;
+        let i1 = tri[1] as usize;
+        let i2 = tri[2] as usize;
+        if i0 >= positions.len() || i1 >= positions.len() || i2 >= positions.len() {
+            continue;
+        }
+        let p0 = positions[i0];
+        let p1 = positions[i1];
+        let p2 = positions[i2];
+        let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+        let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+        let face_n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        for idx in [i0, i1, i2] {
+            accum[idx][0] += face_n[0];
+            accum[idx][1] += face_n[1];
+            accum[idx][2] += face_n[2];
+        }
+    }
+    accum.into_iter().map(normalize3).collect()
+}
+
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len_sq = v[0] * v[0] + v[1] * v[1] + v[2] * v[2];
+    if len_sq > 1e-12 {
+        let inv = len_sq.sqrt().recip();
+        [v[0] * inv, v[1] * inv, v[2] * inv]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| "u32 read offset overflow".to_string())?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| "unexpected EOF reading u32".to_string())?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_u64_le(bytes: &[u8], offset: usize) -> Result<u64, String> {
+    let end = offset
+        .checked_add(8)
+        .ok_or_else(|| "u64 read offset overflow".to_string())?;
+    let slice = bytes
+        .get(offset..end)
+        .ok_or_else(|| "unexpected EOF reading u64".to_string())?;
+    Ok(u64::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+    ]))
+}
+
+fn read_f32_le(bytes: &[u8], offset: usize) -> Result<f32, String> {
+    Ok(f32::from_bits(read_u32_le(bytes, offset)?))
+}
+
+#[derive(Clone, Debug)]
+enum JsonValue {
+    Null,
+    Bool,
+    Number(f64),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(HashMap<String, JsonValue>),
+}
+
+impl JsonValue {
+    fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(map) => map.get(key),
+            _ => None,
+        }
+    }
+
+    fn get_object(&self, key: &str) -> Option<&JsonValue> {
+        match self.get(key) {
+            Some(v @ JsonValue::Object(_)) => Some(v),
+            _ => None,
+        }
+    }
+
+    fn get_array(&self, key: &str) -> Option<&[JsonValue]> {
+        match self.get(key) {
+            Some(JsonValue::Array(arr)) => Some(arr.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn get_str(&self, key: &str) -> Option<&str> {
+        match self.get(key) {
+            Some(JsonValue::String(s)) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn as_f32(&self) -> Option<f32> {
+        match self {
+            JsonValue::Number(n) if n.is_finite() => Some(*n as f32),
+            _ => None,
+        }
+    }
+
+    fn as_usize(&self) -> Option<usize> {
+        match self {
+            JsonValue::Number(n) if *n >= 0.0 && *n <= (usize::MAX as f64) => Some(*n as usize),
+            _ => None,
+        }
+    }
+
+    fn get_u32(&self, key: &str) -> Option<u32> {
+        match self.get(key) {
+            Some(JsonValue::Number(n)) if *n >= 0.0 && *n <= (u32::MAX as f64) => Some(*n as u32),
+            _ => None,
+        }
+    }
+
+    fn get_usize(&self, key: &str) -> Option<usize> {
+        self.get(key).and_then(JsonValue::as_usize)
+    }
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, String> {
+        self.skip_ws();
+        let b = self
+            .peek()
+            .ok_or_else(|| "unexpected end of JSON".to_string())?;
+        match b {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self.expect_literal(b"true", JsonValue::Bool),
+            b'f' => self.expect_literal(b"false", JsonValue::Bool),
+            b'n' => self.expect_literal(b"null", JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(format!("unexpected JSON token at byte {}", self.pos)),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+        let end = self.pos + lit.len();
+        if self.bytes.get(self.pos..end) == Some(lit) {
+            self.pos = end;
+            Ok(val)
+        } else {
+            Err(format!("invalid JSON literal at byte {}", self.pos))
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1;
+        let mut map = HashMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected JSON object key at byte {}", self.pos));
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            let value = self.parse_value()?;
+            map.insert(key, value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("expected ',' or '}}' at byte {}", self.pos)),
+            }
+        }
+        Ok(JsonValue::Object(map))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1;
+        let mut arr = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(arr));
+        }
+        loop {
+            let value = self.parse_value()?;
+            arr.push(value);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(format!("expected ',' or ']' at byte {}", self.pos)),
+            }
+        }
+        Ok(JsonValue::Array(arr))
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or_else(|| "unterminated JSON escape".to_string())?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let hex_slice = self
+                            .bytes
+                            .get(self.pos..self.pos + 4)
+                            .ok_or_else(|| "truncated JSON unicode escape".to_string())?;
+                        let hex_str = std::str::from_utf8(hex_slice)
+                            .map_err(|_| "invalid unicode escape".to_string())?;
+                        let code = u32::from_str_radix(hex_str, 16)
+                            .map_err(|_| "invalid hex in unicode escape".to_string())?;
+                        self.pos += 4;
+                        let ch = char::from_u32(code).unwrap_or('\u{FFFD}');
+                        out.push(ch);
+                    }
+                    _ => return Err("invalid JSON escape sequence".to_string()),
+                }
+            } else {
+                let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                let ch = rest
+                    .chars()
+                    .next()
+                    .ok_or_else(|| "unterminated JSON string".to_string())?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let num_str = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+        let val = num_str
+            .parse::<f64>()
+            .map_err(|_| format!("invalid JSON number '{num_str}'"))?;
+        Ok(JsonValue::Number(val))
+    }
+}
+
+fn parse_json(src: &str) -> Result<JsonValue, String> {
+    let mut parser = JsonParser::new(src);
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("trailing characters after JSON root".to_string());
+    }
+    Ok(value)
+}
+
+
+pub fn load_stl_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
+    if bytes.len() >= 84 {
+        let tri_count = read_u32_le(bytes, 80)? as usize;
+        if let Some(expected) = tri_count.checked_mul(50).and_then(|n| n.checked_add(84)) {
+            if tri_count > 0 && expected == bytes.len() {
+                return parse_stl_binary(bytes, tri_count);
+            }
+        }
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim_start();
+        if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("solid") {
+            if let Ok(mesh) = parse_stl_ascii(text) {
+                return Ok(mesh);
+            }
+        }
+    }
+    if bytes.len() >= 84 {
+        let tri_count = read_u32_le(bytes, 80)? as usize;
+        if let Some(expected) = tri_count.checked_mul(50).and_then(|n| n.checked_add(84)) {
+            if tri_count > 0 && expected <= bytes.len() {
+                return parse_stl_binary(bytes, tri_count);
+            }
+        }
+    }
+    Err("invalid STL file: neither valid binary STL nor ASCII STL".to_string())
+}
+
+fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, String> {
+    let mut positions = Vec::with_capacity(tri_count * 3);
+    let mut normals = Vec::with_capacity(tri_count * 3);
+    let mut uvs = Vec::with_capacity(tri_count * 3);
+    let mut indices = Vec::with_capacity(tri_count * 3);
+
+    for i in 0..tri_count {
+        let off = 84 + i * 50;
+        let nx = read_f32_le(bytes, off)?;
+        let ny = read_f32_le(bytes, off + 4)?;
+        let nz = read_f32_le(bytes, off + 8)?;
+        let v0 = [
+            read_f32_le(bytes, off + 12)?,
+            read_f32_le(bytes, off + 16)?,
+            read_f32_le(bytes, off + 20)?,
+        ];
+        let v1 = [
+            read_f32_le(bytes, off + 24)?,
+            read_f32_le(bytes, off + 28)?,
+            read_f32_le(bytes, off + 32)?,
+        ];
+        let v2 = [
+            read_f32_le(bytes, off + 36)?,
+            read_f32_le(bytes, off + 40)?,
+            read_f32_le(bytes, off + 44)?,
+        ];
+        let n_len_sq = nx * nx + ny * ny + nz * nz;
+        let n = if n_len_sq > 1e-12 && nx.is_finite() && ny.is_finite() && nz.is_finite() {
+            normalize3([nx, ny, nz])
+        } else {
+            face_normal(v0, v1, v2)
+        };
+        let base = u32::try_from(positions.len())
+            .map_err(|_| "STL exceeds u32 vertex limit".to_string())?;
+        positions.push(v0);
+        positions.push(v1);
+        positions.push(v2);
+        normals.push(n);
+        normals.push(n);
+        normals.push(n);
+        uvs.push([0.0, 0.0]);
+        uvs.push([0.0, 0.0]);
+        uvs.push([0.0, 0.0]);
+        indices.push(base);
+        indices.push(base + 1);
+        indices.push(base + 2);
+    }
+
+    if positions.is_empty() {
+        return Err("binary STL contains no triangles".to_string());
+    }
+    let (bounds_min, bounds_max) = compute_bounds(&positions);
+    Ok(ImportedMesh {
+        positions,
+        normals,
+        uvs,
+        indices,
+        bounds_min,
+        bounds_max,
+    })
+}
+
+fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
+    let mut positions = Vec::new();
+    let mut normals = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+
+    let mut cur_normal: Option<[f32; 3]> = None;
+    let mut cur_verts: Vec<[f32; 3]> = Vec::new();
+
+    for (line_idx, raw_line) in src.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if first.eq_ignore_ascii_case("facet") {
+            cur_verts.clear();
+            cur_normal = None;
+            if let Some(second) = parts.next() {
+                if second.eq_ignore_ascii_case("normal") {
+                    if let (Ok(nx), Ok(ny), Ok(nz)) = (
+                        parse_f32_token(parts.next(), line_idx + 1, "nx"),
+                        parse_f32_token(parts.next(), line_idx + 1, "ny"),
+                        parse_f32_token(parts.next(), line_idx + 1, "nz"),
+                    ) {
+                        let len_sq = nx * nx + ny * ny + nz * nz;
+                        if len_sq > 1e-12 {
+                            cur_normal = Some(normalize3([nx, ny, nz]));
+                        }
+                    }
+                }
+            }
+        } else if first.eq_ignore_ascii_case("vertex") {
+            let x = parse_f32_token(parts.next(), line_idx + 1, "vertex.x")?;
+            let y = parse_f32_token(parts.next(), line_idx + 1, "vertex.y")?;
+            let z = parse_f32_token(parts.next(), line_idx + 1, "vertex.z")?;
+            cur_verts.push([x, y, z]);
+        } else if first.eq_ignore_ascii_case("endfacet") {
+            if cur_verts.len() >= 3 {
+                let n = cur_normal
+                    .unwrap_or_else(|| face_normal(cur_verts[0], cur_verts[1], cur_verts[2]));
+                let base = u32::try_from(positions.len())
+                    .map_err(|_| "STL exceeds u32 vertex limit".to_string())?;
+                for &v in &cur_verts {
+                    positions.push(v);
+                    normals.push(n);
+                    uvs.push([0.0, 0.0]);
+                }
+                for k in 1..(cur_verts.len() - 1) {
+                    indices.push(base);
+                    indices.push(base + k as u32);
+                    indices.push(base + (k + 1) as u32);
+                }
+            }
+            cur_verts.clear();
+            cur_normal = None;
+        }
+    }
+
+    if positions.is_empty() || indices.is_empty() {
+        return Err("ASCII STL contains no triangles".to_string());
+    }
+    let (bounds_min, bounds_max) = compute_bounds(&positions);
+    Ok(ImportedMesh {
+        positions,
+        normals,
+        uvs,
+        indices,
+        bounds_min,
+        bounds_max,
+    })
+}
+
+fn face_normal(v0: [f32; 3], v1: [f32; 3], v2: [f32; 3]) -> [f32; 3] {
+    let e1 = [v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2]];
+    let e2 = [v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2]];
+    normalize3([
+        e1[1] * e2[2] - e1[2] * e2[1],
+        e1[2] * e2[0] - e1[0] * e2[2],
+        e1[0] * e2[1] - e1[1] * e2[0],
+    ])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlyFormat {
+    Ascii,
+    BinaryLe,
+    BinaryBe,
+}
+
+#[derive(Clone, Copy)]
+enum PlyScalarType {
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    F32,
+    F64,
+}
+
+impl PlyScalarType {
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "char" | "int8" => Some(Self::I8),
+            "uchar" | "uint8" => Some(Self::U8),
+            "short" | "int16" => Some(Self::I16),
+            "ushort" | "uint16" => Some(Self::U16),
+            "int" | "int32" => Some(Self::I32),
+            "uint" | "uint32" => Some(Self::U32),
+            "float" | "float32" => Some(Self::F32),
+            "double" | "float64" => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    fn read_bin(self, bytes: &[u8], cursor: &mut usize, le: bool) -> Result<f64, String> {
+        match self {
+            Self::I8 => {
+                let b = *bytes
+                    .get(*cursor)
+                    .ok_or_else(|| "unexpected EOF in PLY i8".to_string())?;
+                *cursor += 1;
+                Ok(f64::from(b as i8))
+            }
+            Self::U8 => {
+                let b = *bytes
+                    .get(*cursor)
+                    .ok_or_else(|| "unexpected EOF in PLY u8".to_string())?;
+                *cursor += 1;
+                Ok(f64::from(b))
+            }
+            Self::I16 => {
+                let s = bytes
+                    .get(*cursor..*cursor + 2)
+                    .ok_or_else(|| "unexpected EOF in PLY i16".to_string())?;
+                *cursor += 2;
+                let v = if le {
+                    i16::from_le_bytes([s[0], s[1]])
+                } else {
+                    i16::from_be_bytes([s[0], s[1]])
+                };
+                Ok(f64::from(v))
+            }
+            Self::U16 => {
+                let s = bytes
+                    .get(*cursor..*cursor + 2)
+                    .ok_or_else(|| "unexpected EOF in PLY u16".to_string())?;
+                *cursor += 2;
+                let v = if le {
+                    u16::from_le_bytes([s[0], s[1]])
+                } else {
+                    u16::from_be_bytes([s[0], s[1]])
+                };
+                Ok(f64::from(v))
+            }
+            Self::I32 => {
+                let s = bytes
+                    .get(*cursor..*cursor + 4)
+                    .ok_or_else(|| "unexpected EOF in PLY i32".to_string())?;
+                *cursor += 4;
+                let v = if le {
+                    i32::from_le_bytes([s[0], s[1], s[2], s[3]])
+                } else {
+                    i32::from_be_bytes([s[0], s[1], s[2], s[3]])
+                };
+                Ok(f64::from(v))
+            }
+            Self::U32 => {
+                let s = bytes
+                    .get(*cursor..*cursor + 4)
+                    .ok_or_else(|| "unexpected EOF in PLY u32".to_string())?;
+                *cursor += 4;
+                let v = if le {
+                    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+                } else {
+                    u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+                };
+                Ok(f64::from(v))
+            }
+            Self::F32 => {
+                let s = bytes
+                    .get(*cursor..*cursor + 4)
+                    .ok_or_else(|| "unexpected EOF in PLY f32".to_string())?;
+                *cursor += 4;
+                let v = if le {
+                    f32::from_le_bytes([s[0], s[1], s[2], s[3]])
+                } else {
+                    f32::from_be_bytes([s[0], s[1], s[2], s[3]])
+                };
+                Ok(f64::from(v))
+            }
+            Self::F64 => {
+                let s = bytes
+                    .get(*cursor..*cursor + 8)
+                    .ok_or_else(|| "unexpected EOF in PLY f64".to_string())?;
+                *cursor += 8;
+                let v = if le {
+                    f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+                } else {
+                    f64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+                };
+                Ok(v)
+            }
+        }
+    }
+}
+
+enum PlyProp {
+    Scalar {
+        name: String,
+        ty: PlyScalarType,
+    },
+    List {
+        name: String,
+        count_ty: PlyScalarType,
+        item_ty: PlyScalarType,
+    },
+}
+
+struct PlyElement {
+    name: String,
+    count: usize,
+    props: Vec<PlyProp>,
+}
+
+pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
+    let mut header_end = None;
+    let mut line_start = 0usize;
+    let mut header_lines = Vec::new();
+    while line_start < bytes.len() {
+        let mut line_end = line_start;
+        while line_end < bytes.len() && bytes[line_end] != b'\n' {
+            line_end += 1;
+        }
+        let slice = if line_end > line_start && bytes[line_end - 1] == b'\r' {
+            &bytes[line_start..line_end - 1]
+        } else {
+            &bytes[line_start..line_end]
+        };
+        let line = std::str::from_utf8(slice)
+            .map_err(|_| "PLY header is not valid UTF-8".to_string())?
+            .trim();
+        let next_start = if line_end < bytes.len() {
+            line_end + 1
+        } else {
+            bytes.len()
+        };
+        if line == "end_header" {
+            header_end = Some(next_start);
+            break;
+        }
+        header_lines.push(line.to_string());
+        line_start = next_start;
+    }
+
+    let body_offset = header_end.ok_or_else(|| "PLY missing end_header".to_string())?;
+    if header_lines.first().map(String::as_str) != Some("ply") {
+        return Err("PLY header must start with 'ply'".to_string());
+    }
+
+    let mut format = None;
+    let mut elements: Vec<PlyElement> = Vec::new();
+    for line in header_lines.iter().skip(1) {
+        if line.is_empty() || line.starts_with("comment") || line.starts_with("obj_info") {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        match tokens.first().copied() {
+            Some("format") if tokens.len() >= 2 => {
+                format = match tokens[1] {
+                    "ascii" => Some(PlyFormat::Ascii),
+                    "binary_little_endian" => Some(PlyFormat::BinaryLe),
+                    "binary_big_endian" => Some(PlyFormat::BinaryBe),
+                    other => return Err(format!("unsupported PLY format: {other}")),
+                };
+            }
+            Some("element") if tokens.len() >= 3 => {
+                let count = tokens[2]
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid PLY element count '{}'", tokens[2]))?;
+                elements.push(PlyElement {
+                    name: tokens[1].to_string(),
+                    count,
+                    props: Vec::new(),
+                });
+            }
+            Some("property") if tokens.len() >= 3 => {
+                let elem = elements
+                    .last_mut()
+                    .ok_or_else(|| "PLY property before element".to_string())?;
+                if tokens[1] == "list" && tokens.len() >= 5 {
+                    let count_ty = PlyScalarType::from_str(tokens[2])
+                        .ok_or_else(|| format!("unsupported PLY list count type '{}'", tokens[2]))?;
+                    let item_ty = PlyScalarType::from_str(tokens[3])
+                        .ok_or_else(|| format!("unsupported PLY list item type '{}'", tokens[3]))?;
+                    elem.props.push(PlyProp::List {
+                        name: tokens[4].to_string(),
+                        count_ty,
+                        item_ty,
+                    });
+                } else {
+                    let ty = PlyScalarType::from_str(tokens[1])
+                        .ok_or_else(|| format!("unsupported PLY scalar type '{}'", tokens[1]))?;
+                    elem.props.push(PlyProp::Scalar {
+                        name: tokens[2].to_string(),
+                        ty,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let format = format.ok_or_else(|| "PLY missing format declaration".to_string())?;
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut has_normals = false;
+
+    match format {
+        PlyFormat::Ascii => {
+            let body = std::str::from_utf8(&bytes[body_offset..])
+                .map_err(|_| "ASCII PLY body is not valid UTF-8".to_string())?;
+            let mut lines = body
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty());
+
+            for elem in &elements {
+                for _ in 0..elem.count {
+                    let line = lines
+                        .next()
+                        .ok_or_else(|| "unexpected EOF in ASCII PLY body".to_string())?;
+                    let toks: Vec<&str> = line.split_whitespace().collect();
+                    let mut t_idx = 0usize;
+
+                    if elem.name == "vertex" {
+                        let mut p = [0.0f32; 3];
+                        let mut n = [0.0f32; 3];
+                        let mut uv = [0.0f32; 2];
+                        let mut got_n = 0u8;
+                        for prop in &elem.props {
+                            match prop {
+                                PlyProp::Scalar { name, .. } => {
+                                    let val = toks
+                                        .get(t_idx)
+                                        .ok_or_else(|| "truncated ASCII PLY vertex".to_string())?
+                                        .parse::<f32>()
+                                        .map_err(|_| "invalid float in ASCII PLY vertex".to_string())?;
+                                    t_idx += 1;
+                                    match name.as_str() {
+                                        "x" => p[0] = val,
+                                        "y" => p[1] = val,
+                                        "z" => p[2] = val,
+                                        "nx" => {
+                                            n[0] = val;
+                                            got_n |= 1;
+                                        }
+                                        "ny" => {
+                                            n[1] = val;
+                                            got_n |= 2;
+                                        }
+                                        "nz" => {
+                                            n[2] = val;
+                                            got_n |= 4;
+                                        }
+                                        "s" | "u" | "texture_u" => uv[0] = val,
+                                        "t" | "v" | "texture_v" => uv[1] = val,
+                                        _ => {}
+                                    }
+                                }
+                                PlyProp::List { .. } => {
+                                    let cnt = toks
+                                        .get(t_idx)
+                                        .and_then(|s| s.parse::<usize>().ok())
+                                        .unwrap_or(0);
+                                    t_idx += 1 + cnt;
+                                }
+                            }
+                        }
+                        if got_n == 7 {
+                            has_normals = true;
+                            normals.push(normalize3(n));
+                        } else {
+                            normals.push([0.0, 1.0, 0.0]);
+                        }
+                        positions.push(p);
+                        uvs.push(uv);
+                    } else if elem.name == "face" {
+                        let mut picked = false;
+                        for prop in &elem.props {
+                            match prop {
+                                PlyProp::Scalar { .. } => {
+                                    t_idx += 1;
+                                }
+                                PlyProp::List { name, .. } => {
+                                    let cnt = toks
+                                        .get(t_idx)
+                                        .ok_or_else(|| "truncated ASCII PLY face".to_string())?
+                                        .parse::<usize>()
+                                        .map_err(|_| "invalid ASCII PLY face count".to_string())?;
+                                    t_idx += 1;
+                                    let is_vert_list = !picked
+                                        || name == "vertex_indices"
+                                        || name == "vertex_index";
+                                    if is_vert_list && cnt >= 3 {
+                                        let mut poly = Vec::with_capacity(cnt);
+                                        for k in 0..cnt {
+                                            let vi = toks
+                                                .get(t_idx + k)
+                                                .ok_or_else(|| {
+                                                    "truncated ASCII PLY face indices".to_string()
+                                                })?
+                                                .parse::<u32>()
+                                                .map_err(|_| {
+                                                    "invalid ASCII PLY face index".to_string()
+                                                })?;
+                                            poly.push(vi);
+                                        }
+                                        for k in 1..(poly.len() - 1) {
+                                            indices.push(poly[0]);
+                                            indices.push(poly[k]);
+                                            indices.push(poly[k + 1]);
+                                        }
+                                        picked = true;
+                                    }
+                                    t_idx += cnt;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        PlyFormat::BinaryLe | PlyFormat::BinaryBe => {
+            let le = format == PlyFormat::BinaryLe;
+            let mut cursor = body_offset;
+            for elem in &elements {
+                for _ in 0..elem.count {
+                    if elem.name == "vertex" {
+                        let mut p = [0.0f32; 3];
+                        let mut n = [0.0f32; 3];
+                        let mut uv = [0.0f32; 2];
+                        let mut got_n = 0u8;
+                        for prop in &elem.props {
+                            match prop {
+                                PlyProp::Scalar { name, ty } => {
+                                    let val = ty.read_bin(bytes, &mut cursor, le)? as f32;
+                                    match name.as_str() {
+                                        "x" => p[0] = val,
+                                        "y" => p[1] = val,
+                                        "z" => p[2] = val,
+                                        "nx" => {
+                                            n[0] = val;
+                                            got_n |= 1;
+                                        }
+                                        "ny" => {
+                                            n[1] = val;
+                                            got_n |= 2;
+                                        }
+                                        "nz" => {
+                                            n[2] = val;
+                                            got_n |= 4;
+                                        }
+                                        "s" | "u" | "texture_u" => uv[0] = val,
+                                        "t" | "v" | "texture_v" => uv[1] = val,
+                                        _ => {}
+                                    }
+                                }
+                                PlyProp::List {
+                                    count_ty, item_ty, ..
+                                } => {
+                                    let cnt = count_ty.read_bin(bytes, &mut cursor, le)? as usize;
+                                    for _ in 0..cnt {
+                                        let _ = item_ty.read_bin(bytes, &mut cursor, le)?;
+                                    }
+                                }
+                            }
+                        }
+                        if got_n == 7 {
+                            has_normals = true;
+                            normals.push(normalize3(n));
+                        } else {
+                            normals.push([0.0, 1.0, 0.0]);
+                        }
+                        positions.push(p);
+                        uvs.push(uv);
+                    } else if elem.name == "face" {
+                        let mut picked = false;
+                        for prop in &elem.props {
+                            match prop {
+                                PlyProp::Scalar { ty, .. } => {
+                                    let _ = ty.read_bin(bytes, &mut cursor, le)?;
+                                }
+                                PlyProp::List {
+                                    name,
+                                    count_ty,
+                                    item_ty,
+                                } => {
+                                    let cnt = count_ty.read_bin(bytes, &mut cursor, le)? as usize;
+                                    let is_vert_list = !picked
+                                        || name == "vertex_indices"
+                                        || name == "vertex_index";
+                                    let mut poly = Vec::with_capacity(if is_vert_list { cnt } else { 0 });
+                                    for _ in 0..cnt {
+                                        let val = item_ty.read_bin(bytes, &mut cursor, le)? as u32;
+                                        if is_vert_list {
+                                            poly.push(val);
+                                        }
+                                    }
+                                    if is_vert_list && poly.len() >= 3 {
+                                        for k in 1..(poly.len() - 1) {
+                                            indices.push(poly[0]);
+                                            indices.push(poly[k]);
+                                            indices.push(poly[k + 1]);
+                                        }
+                                        picked = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for prop in &elem.props {
+                            match prop {
+                                PlyProp::Scalar { ty, .. } => {
+                                    let _ = ty.read_bin(bytes, &mut cursor, le)?;
+                                }
+                                PlyProp::List {
+                                    count_ty, item_ty, ..
+                                } => {
+                                    let cnt = count_ty.read_bin(bytes, &mut cursor, le)? as usize;
+                                    for _ in 0..cnt {
+                                        let _ = item_ty.read_bin(bytes, &mut cursor, le)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if positions.is_empty() || indices.is_empty() {
+        return Err("PLY contains no geometry".to_string());
+    }
+    for &idx in &indices {
+        if (idx as usize) >= positions.len() {
+            return Err("PLY face index out of bounds".to_string());
+        }
+    }
+    if !has_normals {
+        normals = compute_smooth_normals(&positions, &indices);
+    }
+    let (bounds_min, bounds_max) = compute_bounds(&positions);
+    Ok(ImportedMesh {
+        positions,
+        normals,
+        uvs,
+        indices,
+        bounds_min,
+        bounds_max,
+    })
+}
+
+pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
+    let mut lines = src
+        .lines()
+        .map(|l| match l.find('#') {
+            Some(pos) => &l[..pos],
+            None => l,
+        })
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+
+    let header_line = lines
+        .next()
+        .ok_or_else(|| "empty OFF file".to_string())?;
+    let mut header_toks = header_line.split_whitespace();
+    let magic = header_toks.next().unwrap_or("");
+    if !magic.ends_with("OFF") {
+        return Err(format!("invalid OFF header: '{magic}'"));
+    }
+    let has_normals = magic.contains('N');
+    let has_colors = magic.contains('C');
+
+    let counts_tokens: Vec<&str> = {
+        let rest: Vec<&str> = header_toks.collect();
+        if rest.len() >= 2 {
+            rest
+        } else {
+            let next_line = lines
+                .next()
+                .ok_or_else(|| "OFF missing vertex/face counts".to_string())?;
+            next_line.split_whitespace().collect()
+        }
+    };
+    if counts_tokens.len() < 2 {
+        return Err("OFF counts line requires vertex and face count".to_string());
+    }
+    let vert_count = counts_tokens[0]
+        .parse::<usize>()
+        .map_err(|_| "invalid OFF vertex count".to_string())?;
+    let face_count = counts_tokens[1]
+        .parse::<usize>()
+        .map_err(|_| "invalid OFF face count".to_string())?;
+
+    let mut positions = Vec::with_capacity(vert_count);
+    let mut normals = Vec::with_capacity(vert_count);
+    let mut uvs = Vec::with_capacity(vert_count);
+    let mut parsed_normals = false;
+
+    for i in 0..vert_count {
+        let line = lines
+            .next()
+            .ok_or_else(|| format!("OFF truncated at vertex {i}"))?;
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() < 3 {
+            return Err(format!("OFF vertex {i} has fewer than 3 coordinates"));
+        }
+        let x = toks[0]
+            .parse::<f32>()
+            .map_err(|_| "invalid OFF vertex x".to_string())?;
+        let y = toks[1]
+            .parse::<f32>()
+            .map_err(|_| "invalid OFF vertex y".to_string())?;
+        let z = toks[2]
+            .parse::<f32>()
+            .map_err(|_| "invalid OFF vertex z".to_string())?;
+        positions.push([x, y, z]);
+
+        if has_normals {
+            let n_start = if has_colors && toks.len() >= 9 { 6 } else { 3 };
+            if toks.len() >= n_start + 3 {
+                if let (Ok(nx), Ok(ny), Ok(nz)) = (
+                    toks[n_start].parse::<f32>(),
+                    toks[n_start + 1].parse::<f32>(),
+                    toks[n_start + 2].parse::<f32>(),
+                ) {
+                    normals.push(normalize3([nx, ny, nz]));
+                    parsed_normals = true;
+                } else {
+                    normals.push([0.0, 1.0, 0.0]);
+                }
+            } else {
+                normals.push([0.0, 1.0, 0.0]);
+            }
+        } else {
+            normals.push([0.0, 1.0, 0.0]);
+        }
+        uvs.push([0.0, 0.0]);
+    }
+
+    let mut indices = Vec::new();
+    for i in 0..face_count {
+        let line = lines
+            .next()
+            .ok_or_else(|| format!("OFF truncated at face {i}"))?;
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let n = toks
+            .first()
+            .ok_or_else(|| "empty OFF face".to_string())?
+            .parse::<usize>()
+            .map_err(|_| "invalid OFF face vertex count".to_string())?;
+        if n < 3 || toks.len() < 1 + n {
+            continue;
+        }
+        let mut poly = Vec::with_capacity(n);
+        for k in 0..n {
+            let vi = toks[1 + k]
+                .parse::<u32>()
+                .map_err(|_| "invalid OFF face index".to_string())?;
+            if (vi as usize) >= positions.len() {
+                return Err("OFF face index out of bounds".to_string());
+            }
+            poly.push(vi);
+        }
+        for k in 1..(poly.len() - 1) {
+            indices.push(poly[0]);
+            indices.push(poly[k]);
+            indices.push(poly[k + 1]);
+        }
+    }
+
+    if positions.is_empty() || indices.is_empty() {
+        return Err("OFF contains no geometry".to_string());
+    }
+    if !parsed_normals {
+        normals = compute_smooth_normals(&positions, &indices);
+    }
+    let (bounds_min, bounds_max) = compute_bounds(&positions);
+    Ok(ImportedMesh {
+        positions,
+        normals,
+        uvs,
+        indices,
+        bounds_min,
+        bounds_max,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct XmlNode {
+    tag: String,
+    attrs: HashMap<String, String>,
+    text: String,
+    children: Vec<XmlNode>,
+}
+
+impl XmlNode {
+    fn attr(&self, key: &str) -> Option<&str> {
+        self.attrs.get(key).map(String::as_str)
+    }
+
+    fn child(&self, tag: &str) -> Option<&XmlNode> {
+        self.children.iter().find(|c| c.tag == tag)
+    }
+
+    fn children_by_tag<'a>(&'a self, tag: &'a str) -> impl Iterator<Item = &'a XmlNode> {
+        self.children.iter().filter(move |c| c.tag == tag)
+    }
+}
+
+struct XmlParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> XmlParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn starts_with(&self, pat: &[u8]) -> bool {
+        self.bytes.get(self.pos..self.pos + pat.len()) == Some(pat)
+    }
+
+    fn skip_prolog_and_comments(&mut self) {
+        loop {
+            self.skip_ws();
+            if self.starts_with(b"<?") {
+                if let Some(end) = self.find_bytes(b"?>") {
+                    self.pos = end + 2;
+                    continue;
+                }
+            }
+            if self.starts_with(b"<!--") {
+                if let Some(end) = self.find_bytes(b"-->") {
+                    self.pos = end + 3;
+                    continue;
+                }
+            }
+            if self.starts_with(b"<!") {
+                if let Some(end) = self.find_bytes(b">") {
+                    self.pos = end + 1;
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    fn find_bytes(&self, needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() {
+            return Some(self.pos);
+        }
+        let mut i = self.pos;
+        while i + needle.len() <= self.bytes.len() {
+            if &self.bytes[i..i + needle.len()] == needle {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn parse_node(&mut self, depth: usize) -> Result<Option<XmlNode>, String> {
+        if depth > 128 {
+            return Err("COLLADA XML nesting depth exceeded".to_string());
+        }
+        self.skip_prolog_and_comments();
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'<' {
+            return Ok(None);
+        }
+        if self.starts_with(b"</") {
+            return Ok(None);
+        }
+        self.pos += 1;
+        let tag = self.parse_name()?;
+        let mut attrs = HashMap::new();
+        loop {
+            self.skip_ws();
+            if self.starts_with(b"/>") {
+                self.pos += 2;
+                return Ok(Some(XmlNode {
+                    tag,
+                    attrs,
+                    text: String::new(),
+                    children: Vec::new(),
+                }));
+            }
+            if self.bytes.get(self.pos) == Some(&b'>') {
+                self.pos += 1;
+                break;
+            }
+            if self.pos >= self.bytes.len() {
+                return Err("unterminated XML open tag".to_string());
+            }
+            let k = self.parse_name()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) == Some(&b'=') {
+                self.pos += 1;
+                self.skip_ws();
+                let v = self.parse_attr_value()?;
+                attrs.insert(k, v);
+            }
+        }
+
+        let mut text = String::new();
+        let mut children = Vec::new();
+        while self.pos < self.bytes.len() {
+            if self.starts_with(b"</") {
+                self.pos += 2;
+                let _ = self.parse_name();
+                if let Some(gt) = self.find_bytes(b">") {
+                    self.pos = gt + 1;
+                }
+                break;
+            }
+            if self.starts_with(b"<!--") {
+                if let Some(end) = self.find_bytes(b"-->") {
+                    self.pos = end + 3;
+                    continue;
+                }
+            }
+            if self.bytes[self.pos] == b'<' {
+                if let Some(child) = self.parse_node(depth + 1)? {
+                    children.push(child);
+                } else {
+                    break;
+                }
+            } else {
+                let start = self.pos;
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'<' {
+                    self.pos += 1;
+                }
+                text.push_str(&String::from_utf8_lossy(&self.bytes[start..self.pos]));
+            }
+        }
+
+        Ok(Some(XmlNode {
+            tag,
+            attrs,
+            text,
+            children,
+        }))
+    }
+
+    fn parse_name(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(format!("expected XML name at byte {}", self.pos));
+        }
+        Ok(String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned())
+    }
+
+    fn parse_attr_value(&mut self) -> Result<String, String> {
+        let quote = *self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "expected XML attribute value".to_string())?;
+        if quote != b'"' && quote != b'\'' {
+            return Err("expected quoted XML attribute value".to_string());
+        }
+        self.pos += 1;
+        let start = self.pos;
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b == quote {
+                let val = String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned();
+                self.pos += 1;
+                return Ok(val);
+            }
+            self.pos += 1;
+        }
+        Err("unterminated XML attribute string".to_string())
+    }
+}
+
+pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
+    let mut parser = XmlParser::new(src);
+    let root = parser
+        .parse_node(0)?
+        .ok_or_else(|| "empty COLLADA XML document".to_string())?;
+
+    let up_mat = root
+        .child("asset")
+        .and_then(|a| a.child("up_axis"))
+        .map(|u| match u.text.trim() {
+            "Z_UP" => Mat4::from_rotation_x(-FRAC_PI_2),
+            "X_UP" => Mat4::from_rotation_z(FRAC_PI_2),
+            _ => Mat4::IDENTITY,
+        })
+        .unwrap_or(Mat4::IDENTITY);
+
+    let lib_geoms = root
+        .child("library_geometries")
+        .ok_or_else(|| "COLLADA missing library_geometries".to_string())?;
+
+    let mut builder = MeshBuilder::new();
+    for geom in lib_geoms.children_by_tag("geometry") {
+        let Some(mesh_node) = geom.child("mesh") else {
+            continue;
+        };
+        let mut sources: HashMap<String, (Vec<f32>, usize)> = HashMap::new();
+        for src_node in mesh_node.children_by_tag("source") {
+            let Some(id) = src_node.attr("id") else {
+                continue;
+            };
+            let Some(float_arr) = src_node.child("float_array") else {
+                continue;
+            };
+            let vals: Vec<f32> = float_arr
+                .text
+                .split_whitespace()
+                .filter_map(|t| t.parse::<f32>().ok())
+                .collect();
+            let stride = src_node
+                .child("technique_common")
+                .and_then(|tc| tc.child("accessor"))
+                .and_then(|acc| acc.attr("stride"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(3)
+                .max(1);
+            sources.insert(id.to_string(), (vals, stride));
+        }
+
+        let mut vertices_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for v_node in mesh_node.children_by_tag("vertices") {
+            let Some(id) = v_node.attr("id") else {
+                continue;
+            };
+            let mut entries = Vec::new();
+            for inp in v_node.children_by_tag("input") {
+                if let (Some(sem), Some(src_ref)) = (inp.attr("semantic"), inp.attr("source")) {
+                    entries.push((sem.to_string(), src_ref.trim_start_matches('#').to_string()));
+                }
+            }
+            vertices_map.insert(id.to_string(), entries);
+        }
+
+        for prim in &mesh_node.children {
+            if !matches!(prim.tag.as_str(), "triangles" | "polylist" | "polygons") {
+                continue;
+            }
+            let mut pos_src: Option<(String, usize)> = None;
+            let mut norm_src: Option<(String, usize)> = None;
+            let mut uv_src: Option<(String, usize)> = None;
+            let mut max_offset = 0usize;
+
+            for inp in prim.children_by_tag("input") {
+                let offset = inp
+                    .attr("offset")
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                max_offset = max_offset.max(offset);
+                let sem = inp.attr("semantic").unwrap_or("");
+                let src_id = inp.attr("source").unwrap_or("").trim_start_matches('#');
+                match sem {
+                    "VERTEX" => {
+                        if let Some(v_entries) = vertices_map.get(src_id) {
+                            for (v_sem, v_src) in v_entries {
+                                match v_sem.as_str() {
+                                    "POSITION" => pos_src = Some((v_src.clone(), offset)),
+                                    "NORMAL" if norm_src.is_none() => {
+                                        norm_src = Some((v_src.clone(), offset))
+                                    }
+                                    "TEXCOORD" if uv_src.is_none() => {
+                                        uv_src = Some((v_src.clone(), offset))
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                    "POSITION" => pos_src = Some((src_id.to_string(), offset)),
+                    "NORMAL" => norm_src = Some((src_id.to_string(), offset)),
+                    "TEXCOORD" if uv_src.is_none() => uv_src = Some((src_id.to_string(), offset)),
+                    _ => {}
+                }
+            }
+
+            let Some((pos_id, pos_off)) = pos_src else {
+                continue;
+            };
+            let Some((pos_data, pos_stride)) = sources.get(&pos_id) else {
+                continue;
+            };
+            let norm_lookup = norm_src
+                .as_ref()
+                .and_then(|(id, off)| sources.get(id).map(|s| (s, *off)));
+            let uv_lookup = uv_src
+                .as_ref()
+                .and_then(|(id, off)| sources.get(id).map(|s| (s, *off)));
+
+            let input_stride = max_offset + 1;
+            let mut prim_positions = Vec::new();
+            let mut prim_normals = Vec::new();
+            let mut prim_uvs = Vec::new();
+            let mut prim_indices = Vec::new();
+
+            let mut polygons_idx_lists: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+            if prim.tag == "polygons" {
+                for p_node in prim.children_by_tag("p") {
+                    let p_vals: Vec<usize> = p_node
+                        .text
+                        .split_whitespace()
+                        .filter_map(|t| t.parse::<usize>().ok())
+                        .collect();
+                    let vcnt = p_vals.len() / input_stride;
+                    if vcnt >= 3 {
+                        polygons_idx_lists.push((vec![vcnt], p_vals));
+                    }
+                }
+            } else if let Some(p_node) = prim.child("p") {
+                let p_vals: Vec<usize> = p_node
+                    .text
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<usize>().ok())
+                    .collect();
+                let vcounts = if prim.tag == "polylist" {
+                    prim.child("vcount")
+                        .map(|vc| {
+                            vc.text
+                                .split_whitespace()
+                                .filter_map(|t| t.parse::<usize>().ok())
+                                .collect::<Vec<usize>>()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    let tri_count = p_vals.len() / (input_stride * 3);
+                    vec![3; tri_count]
+                };
+                polygons_idx_lists.push((vcounts, p_vals));
+            }
+
+            for (vcounts, p_vals) in polygons_idx_lists {
+                let mut cursor = 0usize;
+                for vc in vcounts {
+                    let needed = vc * input_stride;
+                    if cursor + needed > p_vals.len() || vc < 3 {
+                        cursor += needed;
+                        continue;
+                    }
+                    let base = prim_positions.len() as u32;
+                    for v_i in 0..vc {
+                        let base_tok = cursor + v_i * input_stride;
+                        let pi = p_vals[base_tok + pos_off];
+                        let p_start = pi * pos_stride;
+                        if p_start + 3 > pos_data.len() {
+                            continue;
+                        }
+                        prim_positions.push([
+                            pos_data[p_start],
+                            pos_data[p_start + 1],
+                            pos_data[p_start + 2],
+                        ]);
+                        if let Some(((ndata, nstride), noff)) = norm_lookup {
+                            let ni = p_vals[base_tok + noff];
+                            let ns = ni * nstride;
+                            if ns + 3 <= ndata.len() {
+                                prim_normals.push(normalize3([ndata[ns], ndata[ns + 1], ndata[ns + 2]]));
+                            } else {
+                                prim_normals.push([0.0, 1.0, 0.0]);
+                            }
+                        }
+                        if let Some(((udata, ustride), uoff)) = uv_lookup {
+                            let ui = p_vals[base_tok + uoff];
+                            let us = ui * ustride;
+                            if us + 2 <= udata.len() {
+                                prim_uvs.push([udata[us], 1.0 - udata[us + 1]]);
+                            } else {
+                                prim_uvs.push([0.0, 0.0]);
+                            }
+                        } else {
+                            prim_uvs.push([0.0, 0.0]);
+                        }
+                    }
+                    let added = (prim_positions.len() as u32) - base;
+                    if added >= 3 {
+                        for k in 1..(added - 1) {
+                            prim_indices.push(base);
+                            prim_indices.push(base + k);
+                            prim_indices.push(base + k + 1);
+                        }
+                    }
+                    cursor += needed;
+                }
+            }
+
+            let opt_norms = if norm_lookup.is_some() && prim_normals.len() == prim_positions.len() {
+                Some(prim_normals)
+            } else {
+                None
+            };
+            builder.append_transformed(
+                &prim_positions,
+                opt_norms.as_deref(),
+                &prim_uvs,
+                &prim_indices,
+                up_mat,
+            )?;
+        }
+    }
+
+    builder.finish("COLLADA contains no triangle geometry")
+}
+
+struct BlendBlock<'a> {
+    code: [u8; 4],
+    count: u32,
+    data: &'a [u8],
+}
+
+struct SdnaField {
+    offset: usize,
+}
+
+struct SdnaStruct {
+    size: usize,
+    fields: HashMap<String, SdnaField>,
+}
+
+struct SdnaTable {
+    structs: HashMap<String, SdnaStruct>,
+}
+
+impl SdnaTable {
+    fn field_offset(&self, struct_name: &str, field_name: &str) -> Option<usize> {
+        self.structs
+            .get(struct_name)
+            .and_then(|s| s.fields.get(field_name))
+            .map(|f| f.offset)
+    }
+
+    fn struct_size(&self, struct_name: &str) -> Option<usize> {
+        self.structs.get(struct_name).map(|s| s.size)
+    }
+}
+
+pub fn load_blend_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
+    if bytes.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        return Err(
+            "Blend file uses zstd compression; re-save uncompressed in Blender or export as .glb or .fbx"
+                .to_string(),
+        );
+    }
+
+    let owned_decompressed;
+    let raw: &[u8] = if bytes.starts_with(&[0x1F, 0x8B]) {
+        let mut decoder = GzDecoder::new(bytes);
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .map_err(|e| format!("failed to decompress gzip .blend file: {e}"))?;
+        owned_decompressed = out;
+        &owned_decompressed
+    } else {
+        bytes
+    };
+
+    if raw.len() < 12 || &raw[0..7] != b"BLENDER" {
+        return Err("invalid .blend header: missing BLENDER magic".to_string());
+    }
+    let ptr_size: usize = match raw[7] {
+        b'_' => 4,
+        b'-' => 8,
+        _ => return Err("invalid .blend pointer size flag".to_string()),
+    };
+    let le = match raw[8] {
+        b'v' => true,
+        b'V' => false,
+        _ => return Err("invalid .blend endianness flag".to_string()),
+    };
+
+    let mut blocks: Vec<BlendBlock<'_>> = Vec::new();
+    let mut ptr_map: HashMap<u64, usize> = HashMap::new();
+    let mut cursor = 12usize;
+    let header_len = 16 + ptr_size;
+
+    while cursor + header_len <= raw.len() {
+        let code = [
+            raw[cursor],
+            raw[cursor + 1],
+            raw[cursor + 2],
+            raw[cursor + 3],
+        ];
+        let size = blend_read_u32(raw, cursor + 4, le)? as usize;
+        let old_ptr = blend_read_ptr(raw, cursor + 8, ptr_size, le)?;
+        let count = blend_read_u32(raw, cursor + 12 + ptr_size, le)?;
+        cursor += header_len;
+        if &code == b"ENDB" {
+            break;
+        }
+        let data_end = cursor
+            .checked_add(size)
+            .ok_or_else(|| ".blend block size overflow".to_string())?;
+        if data_end > raw.len() {
+            return Err(".blend block exceeds file size".to_string());
+        }
+        let idx = blocks.len();
+        if old_ptr != 0 {
+            ptr_map.insert(old_ptr, idx);
+        }
+        blocks.push(BlendBlock {
+            code,
+            count,
+            data: &raw[cursor..data_end],
+        });
+        cursor = data_end;
+    }
+
+    let dna_block = blocks
+        .iter()
+        .find(|b| &b.code == b"DNA1")
+        .ok_or_else(|| ".blend file missing DNA1 schema block".to_string())?;
+    let sdna = parse_blend_sdna(dna_block.data, ptr_size, le)?;
+
+    let mut builder = MeshBuilder::new();
+    let z_up_to_y_up = Mat4::from_rotation_x(-FRAC_PI_2);
+
+    for block in &blocks {
+        if &block.code != b"ME\0\0" {
+            continue;
+        }
+        let me_data = block.data;
+        let mut verts = extract_blend_mesh_verts(me_data, &sdna, &blocks, &ptr_map, ptr_size, le);
+        let indices = extract_blend_mesh_indices(me_data, &sdna, &blocks, &ptr_map, ptr_size, le, verts.len());
+        if verts.is_empty() || indices.is_empty() {
+            verts.clear();
+            continue;
+        }
+        let uvs = vec![[0.0, 0.0]; verts.len()];
+        builder.append_transformed(&verts, None, &uvs, &indices, z_up_to_y_up)?;
+    }
+
+    builder.finish(
+        "Blend file has no applied static mesh data (may use unevaluated modifiers or Geometry Nodes); export as .glb or .fbx from Blender",
+    )
+}
+
+fn parse_blend_sdna(data: &[u8], ptr_size: usize, le: bool) -> Result<SdnaTable, String> {
+    if data.len() < 8 || &data[0..4] != b"SDNA" {
+        return Err("invalid DNA1 block: missing SDNA header".to_string());
+    }
+    let mut pos = 4usize;
+    if data.get(pos..pos + 4) != Some(b"NAME") {
+        return Err("DNA1 missing NAME section".to_string());
+    }
+    pos += 4;
+    let name_count = blend_read_u32(data, pos, le)? as usize;
+    pos += 4;
+    let mut names = Vec::with_capacity(name_count);
+    for _ in 0..name_count {
+        let s = read_cstr(data, &mut pos)?;
+        names.push(s);
+    }
+    pos = (pos + 3) & !3;
+
+    if data.get(pos..pos + 4) != Some(b"TYPE") {
+        return Err("DNA1 missing TYPE section".to_string());
+    }
+    pos += 4;
+    let type_count = blend_read_u32(data, pos, le)? as usize;
+    pos += 4;
+    let mut types = Vec::with_capacity(type_count);
+    for _ in 0..type_count {
+        let s = read_cstr(data, &mut pos)?;
+        types.push(s);
+    }
+    pos = (pos + 3) & !3;
+
+    if data.get(pos..pos + 4) != Some(b"TLEN") {
+        return Err("DNA1 missing TLEN section".to_string());
+    }
+    pos += 4;
+    let mut type_lens = Vec::with_capacity(type_count);
+    for _ in 0..type_count {
+        let len = blend_read_u16(data, pos, le)? as usize;
+        pos += 2;
+        type_lens.push(len);
+    }
+    pos = (pos + 3) & !3;
+
+    if data.get(pos..pos + 4) != Some(b"STRC") {
+        return Err("DNA1 missing STRC section".to_string());
+    }
+    pos += 4;
+    let struct_count = blend_read_u32(data, pos, le)? as usize;
+    pos += 4;
+
+    let mut structs = HashMap::new();
+    for _ in 0..struct_count {
+        let type_idx = blend_read_u16(data, pos, le)? as usize;
+        let field_count = blend_read_u16(data, pos + 2, le)? as usize;
+        pos += 4;
+        let struct_name = types.get(type_idx).cloned().unwrap_or_default();
+        let struct_size = type_lens.get(type_idx).copied().unwrap_or(0);
+        let mut fields = HashMap::new();
+        let mut field_offset = 0usize;
+        for _ in 0..field_count {
+            let f_type_idx = blend_read_u16(data, pos, le)? as usize;
+            let f_name_idx = blend_read_u16(data, pos + 2, le)? as usize;
+            pos += 4;
+            let raw_name = names.get(f_name_idx).map(String::as_str).unwrap_or("");
+            let base_type_size = type_lens.get(f_type_idx).copied().unwrap_or(0);
+            let field_size = sdna_field_size(raw_name, base_type_size, ptr_size);
+            let clean_name = sdna_clean_field_name(raw_name);
+            fields.insert(
+                clean_name,
+                SdnaField {
+                    offset: field_offset,
+                },
+            );
+            field_offset += field_size;
+        }
+        structs.insert(
+            struct_name,
+            SdnaStruct {
+                size: struct_size.max(field_offset),
+                fields,
+            },
+        );
+    }
+
+    Ok(SdnaTable { structs })
+}
+
+fn sdna_clean_field_name(raw: &str) -> String {
+    let trimmed = raw.trim_start_matches('*');
+    let without_fn = trimmed.trim_start_matches('(').trim_start_matches('*');
+    let end = without_fn
+        .find(|c: char| matches!(c, '[' | ')'))
+        .unwrap_or(without_fn.len());
+    without_fn[..end].to_string()
+}
+
+fn sdna_field_size(raw_name: &str, base_type_size: usize, ptr_size: usize) -> usize {
+    let is_ptr = raw_name.starts_with('*') || raw_name.starts_with("(*");
+    let elem = if is_ptr { ptr_size } else { base_type_size };
+    let mut mult = 1usize;
+    let mut rest = raw_name;
+    while let Some(open) = rest.find('[') {
+        if let Some(close) = rest[open + 1..].find(']') {
+            let num_str = &rest[open + 1..open + 1 + close];
+            if let Ok(n) = num_str.parse::<usize>() {
+                mult = mult.saturating_mul(n);
+            }
+            rest = &rest[open + 1 + close + 1..];
+        } else {
+            break;
+        }
+    }
+    elem.saturating_mul(mult)
+}
+
+fn extract_blend_mesh_verts(
+    me_data: &[u8],
+    sdna: &SdnaTable,
+    blocks: &[BlendBlock<'_>],
+    ptr_map: &HashMap<u64, usize>,
+    ptr_size: usize,
+    le: bool,
+) -> Vec<[f32; 3]> {
+    if let Some(mvert_off) = sdna.field_offset("Mesh", "mvert") {
+        if let Ok(ptr) = blend_read_ptr(me_data, mvert_off, ptr_size, le) {
+            if let Some(&b_idx) = ptr_map.get(&ptr) {
+                let blk = &blocks[b_idx];
+                let mvert_size = sdna.struct_size("MVert").unwrap_or(20);
+                let co_off = sdna.field_offset("MVert", "co").unwrap_or(0);
+                if mvert_size >= 12 {
+                    let count = (blk.data.len() / mvert_size).min(blk.count as usize);
+                    let mut out = Vec::with_capacity(count);
+                    for i in 0..count {
+                        let off = i * mvert_size + co_off;
+                        if off + 12 <= blk.data.len() {
+                            if let (Ok(x), Ok(y), Ok(z)) = (
+                                blend_read_f32(blk.data, off, le),
+                                blend_read_f32(blk.data, off + 4, le),
+                                blend_read_f32(blk.data, off + 8, le),
+                            ) {
+                                out.push([x, y, z]);
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(vdata_off) = sdna.field_offset("Mesh", "vdata") {
+        if let Some(pos_blk) = find_blend_customdata_layer(
+            me_data,
+            vdata_off,
+            "position",
+            sdna,
+            blocks,
+            ptr_map,
+            ptr_size,
+            le,
+        ) {
+            let count = pos_blk.data.len() / 12;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = i * 12;
+                if let (Ok(x), Ok(y), Ok(z)) = (
+                    blend_read_f32(pos_blk.data, off, le),
+                    blend_read_f32(pos_blk.data, off + 4, le),
+                    blend_read_f32(pos_blk.data, off + 8, le),
+                ) {
+                    out.push([x, y, z]);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+fn extract_blend_mesh_indices(
+    me_data: &[u8],
+    sdna: &SdnaTable,
+    blocks: &[BlendBlock<'_>],
+    ptr_map: &HashMap<u64, usize>,
+    ptr_size: usize,
+    le: bool,
+    vert_count: usize,
+) -> Vec<u32> {
+    if let (Some(mpoly_off), Some(mloop_off)) = (
+        sdna.field_offset("Mesh", "mpoly"),
+        sdna.field_offset("Mesh", "mloop"),
+    ) {
+        if let (Ok(mp_ptr), Ok(ml_ptr)) = (
+            blend_read_ptr(me_data, mpoly_off, ptr_size, le),
+            blend_read_ptr(me_data, mloop_off, ptr_size, le),
+        ) {
+            if let (Some(&mp_idx), Some(&ml_idx)) = (ptr_map.get(&mp_ptr), ptr_map.get(&ml_ptr)) {
+                let mp_blk = &blocks[mp_idx];
+                let ml_blk = &blocks[ml_idx];
+                let mpoly_size = sdna.struct_size("MPoly").unwrap_or(12);
+                let ls_off = sdna.field_offset("MPoly", "loopstart").unwrap_or(0);
+                let tl_off = sdna.field_offset("MPoly", "totloop").unwrap_or(4);
+                let mloop_size = sdna.struct_size("MLoop").unwrap_or(8);
+                let lv_off = sdna.field_offset("MLoop", "v").unwrap_or(0);
+
+                let loop_count = ml_blk.data.len() / mloop_size.max(4);
+                let mut loop_verts = Vec::with_capacity(loop_count);
+                for i in 0..loop_count {
+                    let off = i * mloop_size + lv_off;
+                    if off + 4 <= ml_blk.data.len() {
+                        if let Ok(v) = blend_read_u32(ml_blk.data, off, le) {
+                            loop_verts.push(v);
+                        }
+                    }
+                }
+
+                let poly_count = (mp_blk.data.len() / mpoly_size.max(8)).min(mp_blk.count as usize);
+                let mut indices = Vec::new();
+                for i in 0..poly_count {
+                    let off = i * mpoly_size;
+                    if off + tl_off + 4 <= mp_blk.data.len() {
+                        let start = blend_read_u32(mp_blk.data, off + ls_off, le).unwrap_or(0) as usize;
+                        let count = blend_read_u32(mp_blk.data, off + tl_off, le).unwrap_or(0) as usize;
+                        if count >= 3 && start + count <= loop_verts.len() {
+                            let v0 = loop_verts[start];
+                            for k in 1..(count - 1) {
+                                let v1 = loop_verts[start + k];
+                                let v2 = loop_verts[start + k + 1];
+                                if (v0 as usize) < vert_count
+                                    && (v1 as usize) < vert_count
+                                    && (v2 as usize) < vert_count
+                                {
+                                    indices.push(v0);
+                                    indices.push(v1);
+                                    indices.push(v2);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !indices.is_empty() {
+                    return indices;
+                }
+            }
+        }
+    }
+
+    if let (Some(poly_offs_field), Some(ldata_off)) = (
+        sdna.field_offset("Mesh", "face_offset_indices")
+            .or_else(|| sdna.field_offset("Mesh", "poly_offset_indices")),
+        sdna.field_offset("Mesh", "ldata"),
+    ) {
+        if let Ok(po_ptr) = blend_read_ptr(me_data, poly_offs_field, ptr_size, le) {
+            if let (Some(&po_idx), Some(cv_blk)) = (
+                ptr_map.get(&po_ptr),
+                find_blend_customdata_layer(
+                    me_data,
+                    ldata_off,
+                    ".corner_vert",
+                    sdna,
+                    blocks,
+                    ptr_map,
+                    ptr_size,
+                    le,
+                ),
+            ) {
+                let po_blk = &blocks[po_idx];
+                let po_count = po_blk.data.len() / 4;
+                let mut offsets = Vec::with_capacity(po_count);
+                for i in 0..po_count {
+                    if let Ok(v) = blend_read_u32(po_blk.data, i * 4, le) {
+                        offsets.push(v as usize);
+                    }
+                }
+                let cv_count = cv_blk.data.len() / 4;
+                let mut corners = Vec::with_capacity(cv_count);
+                for i in 0..cv_count {
+                    if let Ok(v) = blend_read_u32(cv_blk.data, i * 4, le) {
+                        corners.push(v);
+                    }
+                }
+                let mut indices = Vec::new();
+                for w in offsets.windows(2) {
+                    let start = w[0];
+                    let end = w[1];
+                    if end > start + 2 && end <= corners.len() {
+                        let v0 = corners[start];
+                        for k in (start + 1)..(end - 1) {
+                            let v1 = corners[k];
+                            let v2 = corners[k + 1];
+                            if (v0 as usize) < vert_count
+                                && (v1 as usize) < vert_count
+                                && (v2 as usize) < vert_count
+                            {
+                                indices.push(v0);
+                                indices.push(v1);
+                                indices.push(v2);
+                            }
+                        }
+                    }
+                }
+                if !indices.is_empty() {
+                    return indices;
+                }
+            }
+        }
+    }
+
+    if let Some(mface_off) = sdna.field_offset("Mesh", "mface") {
+        if let Ok(mf_ptr) = blend_read_ptr(me_data, mface_off, ptr_size, le) {
+            if let Some(&mf_idx) = ptr_map.get(&mf_ptr) {
+                let mf_blk = &blocks[mf_idx];
+                let mface_size = sdna.struct_size("MFace").unwrap_or(20);
+                let v1_off = sdna.field_offset("MFace", "v1").unwrap_or(0);
+                let v2_off = sdna.field_offset("MFace", "v2").unwrap_or(4);
+                let v3_off = sdna.field_offset("MFace", "v3").unwrap_or(8);
+                let v4_off = sdna.field_offset("MFace", "v4").unwrap_or(12);
+                let count = (mf_blk.data.len() / mface_size.max(16)).min(mf_blk.count as usize);
+                let mut indices = Vec::new();
+                for i in 0..count {
+                    let off = i * mface_size;
+                    if off + v4_off + 4 <= mf_blk.data.len() {
+                        let v1 = blend_read_u32(mf_blk.data, off + v1_off, le).unwrap_or(0);
+                        let v2 = blend_read_u32(mf_blk.data, off + v2_off, le).unwrap_or(0);
+                        let v3 = blend_read_u32(mf_blk.data, off + v3_off, le).unwrap_or(0);
+                        let v4 = blend_read_u32(mf_blk.data, off + v4_off, le).unwrap_or(0);
+                        if (v1 as usize) < vert_count
+                            && (v2 as usize) < vert_count
+                            && (v3 as usize) < vert_count
+                        {
+                            indices.push(v1);
+                            indices.push(v2);
+                            indices.push(v3);
+                            if v4 != 0 && (v4 as usize) < vert_count {
+                                indices.push(v1);
+                                indices.push(v3);
+                                indices.push(v4);
+                            }
+                        }
+                    }
+                }
+                return indices;
+            }
+        }
+    }
+
+    Vec::new()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_blend_customdata_layer<'a>(
+    me_data: &[u8],
+    cdata_offset: usize,
+    layer_name: &str,
+    sdna: &SdnaTable,
+    blocks: &'a [BlendBlock<'a>],
+    ptr_map: &HashMap<u64, usize>,
+    ptr_size: usize,
+    le: bool,
+) -> Option<&'a BlendBlock<'a>> {
+    let layers_off = sdna.field_offset("CustomData", "layers")?;
+    let totlayer_off = sdna.field_offset("CustomData", "totlayer")?;
+    let layers_ptr = blend_read_ptr(me_data, cdata_offset + layers_off, ptr_size, le).ok()?;
+    let totlayer = blend_read_u32(me_data, cdata_offset + totlayer_off, le).ok()? as usize;
+    let &layers_blk_idx = ptr_map.get(&layers_ptr)?;
+    let layers_blk = &blocks[layers_blk_idx];
+
+    let layer_size = sdna.struct_size("CustomDataLayer")?;
+    let name_off = sdna.field_offset("CustomDataLayer", "name")?;
+    let data_off = sdna.field_offset("CustomDataLayer", "data")?;
+
+    let count = totlayer.min(layers_blk.data.len() / layer_size.max(1));
+    for i in 0..count {
+        let base = i * layer_size;
+        let name_slice = layers_blk.data.get(base + name_off..base + layer_size)?;
+        let nul_pos = name_slice.iter().position(|&b| b == 0).unwrap_or(name_slice.len());
+        let name_str = std::str::from_utf8(&name_slice[..nul_pos]).unwrap_or("");
+        if name_str == layer_name {
+            let data_ptr = blend_read_ptr(layers_blk.data, base + data_off, ptr_size, le).ok()?;
+            let &data_blk_idx = ptr_map.get(&data_ptr)?;
+            return Some(&blocks[data_blk_idx]);
+        }
+    }
+    None
+}
+
+fn read_cstr(data: &[u8], pos: &mut usize) -> Result<String, String> {
+    let start = *pos;
+    while *pos < data.len() && data[*pos] != 0 {
+        *pos += 1;
+    }
+    if *pos >= data.len() {
+        return Err("unterminated string in DNA1".to_string());
+    }
+    let s = String::from_utf8_lossy(&data[start..*pos]).into_owned();
+    *pos += 1;
+    Ok(s)
+}
+
+fn blend_read_u16(bytes: &[u8], offset: usize, le: bool) -> Result<u16, String> {
+    let s = bytes
+        .get(offset..offset + 2)
+        .ok_or_else(|| "unexpected EOF reading blend u16".to_string())?;
+    Ok(if le {
+        u16::from_le_bytes([s[0], s[1]])
+    } else {
+        u16::from_be_bytes([s[0], s[1]])
+    })
+}
+
+fn blend_read_u32(bytes: &[u8], offset: usize, le: bool) -> Result<u32, String> {
+    let s = bytes
+        .get(offset..offset + 4)
+        .ok_or_else(|| "unexpected EOF reading blend u32".to_string())?;
+    Ok(if le {
+        u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+    } else {
+        u32::from_be_bytes([s[0], s[1], s[2], s[3]])
+    })
+}
+
+fn blend_read_f32(bytes: &[u8], offset: usize, le: bool) -> Result<f32, String> {
+    Ok(f32::from_bits(blend_read_u32(bytes, offset, le)?))
+}
+
+fn blend_read_ptr(bytes: &[u8], offset: usize, ptr_size: usize, le: bool) -> Result<u64, String> {
+    if ptr_size == 4 {
+        Ok(u64::from(blend_read_u32(bytes, offset, le)?))
+    } else {
+        let s = bytes
+            .get(offset..offset + 8)
+            .ok_or_else(|| "unexpected EOF reading blend ptr64".to_string())?;
+        Ok(if le {
+            u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        } else {
+            u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+
+    #[test]
+    fn supported_model_extensions_cover_all_four_formats() {
+        assert!(is_supported_model_extension("obj"));
+        assert!(is_supported_model_extension(".OBJ"));
+        assert!(is_supported_model_extension("glb"));
+        assert!(is_supported_model_extension("GLTF"));
+        assert!(is_supported_model_extension(".fbx"));
+        assert!(is_supported_model_extension("stl"));
+        assert!(is_supported_model_extension("PLY"));
+        assert!(is_supported_model_extension(".dae"));
+        assert!(is_supported_model_extension("off"));
+        assert!(is_supported_model_extension(".BLEND"));
+        assert!(!is_supported_model_extension("png"));
+        assert!(!is_supported_model_extension("bb"));
+    }
+
+    #[test]
+    fn obj_triangle_and_quad_fan_triangulation_with_auto_normals() {
+        let obj = "\
+v 0.0 0.0 0.0
+v 2.0 0.0 0.0
+v 2.0 2.0 0.0
+v 0.0 2.0 0.0
+vt 0.0 0.0
+vt 1.0 0.0
+vt 1.0 1.0
+vt 0.0 1.0
+f 1/1 2/2 3/3 4/4
+";
+        let mesh = load_obj_str(obj).unwrap();
+        assert_eq!(mesh.positions.len(), 4);
+        assert_eq!(mesh.uvs.len(), 4);
+        assert_eq!(mesh.normals.len(), 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(mesh.bounds_min, [0.0, 0.0, 0.0]);
+        assert_eq!(mesh.bounds_max, [2.0, 2.0, 0.0]);
+        for n in &mesh.normals {
+            assert!((n[2] - 1.0).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn obj_negative_indices_and_explicit_normals() {
+        let obj = [
+            "v 0 0 0",
+            "v 1 0 0",
+            "v 0 1 0",
+            "vn 0 0 1",
+            "f -3\x2f\x2f-1 -2\x2f\x2f-1 -1\x2f\x2f-1",
+        ]
+        .join("\n");
+        let mesh = load_obj_str(&obj).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert_eq!(mesh.normals[0], [0.0, 0.0, 1.0]);
+        assert_eq!(mesh.uvs[0], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn obj_v_vt_vn_format_and_normalize_for_editor() {
+        let obj = "\
+v 100.0 10.0 50.0
+v 120.0 10.0 50.0
+v 100.0 30.0 50.0
+vt 0.25 0.5
+vt 0.75 0.5
+vt 0.25 1.0
+vn 0.0 0.0 1.0
+f 1/1/1 2/2/1 3/3/1
+";
+        let mut mesh = load_obj_str(obj).unwrap();
+        assert_eq!(mesh.bounds_min, [100.0, 10.0, 50.0]);
+        assert_eq!(mesh.bounds_max, [120.0, 30.0, 50.0]);
+        mesh.normalize_for_editor();
+        assert!((mesh.bounds_min[1]).abs() < 1e-5);
+        assert!(((mesh.bounds_max[0] - mesh.bounds_min[0]) - 2.0).abs() < 1e-5);
+        assert!(((mesh.bounds_min[0] + mesh.bounds_max[0]) * 0.5).abs() < 1e-5);
+        assert!(((mesh.bounds_min[2] + mesh.bounds_max[2]) * 0.5).abs() < 1e-5);
+    }
+
+    fn encode_base64(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3F) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn wrap_glb(json_str: String, mut bin: Vec<u8>) -> Vec<u8> {
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let mut json_bytes = json_str.into_bytes();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&GLB_VERSION.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    fn build_triangle_bin() -> Vec<u8> {
+        let mut bin = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        bin
+    }
+
+    #[test]
+    fn glb_parent_child_trs_hierarchy_transforms_positions() {
+        let bin = build_triangle_bin();
+        let json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"translation":[10.0,0.0,0.0],"scale":[2.0,2.0,2.0],"children":[1]}},{{"translation":[1.0,3.0,0.0],"mesh":0}}],"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}]}}"#,
+            bin.len()
+        );
+        let glb = wrap_glb(json, bin);
+        let mesh = load_glb_bytes(&glb).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert!((mesh.positions[0][0] - 12.0).abs() < 1e-4);
+        assert!((mesh.positions[0][1] - 6.0).abs() < 1e-4);
+        assert!((mesh.positions[1][0] - 14.0).abs() < 1e-4);
+        assert!((mesh.positions[2][1] - 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gltf_embedded_base64_and_external_bin_files() {
+        let bin = build_triangle_bin();
+        let b64 = encode_base64(&bin);
+        let embedded_json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"uri":"data:application/octet-stream;base64,{b64}","byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}]}}"#,
+            bin.len()
+        );
+        let embedded = load_gltf_str(&embedded_json, None).unwrap();
+        assert_eq!(embedded.positions.len(), 3);
+        assert_eq!(embedded.indices, vec![0, 1, 2]);
+
+        let dir = std::env::temp_dir().join("bbe_gltf_ext_test");
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("mesh.bin"), &bin).unwrap();
+        let external_json = format!(
+            r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"uri":"mesh.bin","byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}]}}"#,
+            bin.len()
+        );
+        let gltf_path = dir.join("scene.gltf");
+        std::fs::write(&gltf_path, &external_json).unwrap();
+        let ext_mesh = load_model_file(&gltf_path).unwrap();
+        assert_eq!(ext_mesh.positions.len(), 3);
+        assert!((ext_mesh.bounds_min[1]).abs() < 1e-5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn encode_fbx_prop(prop: &FbxProp, compress_arrays: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        match prop {
+            FbxProp::I64(v) => {
+                out.push(b'L');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            FbxProp::I32(v) => {
+                out.push(b'I');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            FbxProp::F64(v) => {
+                out.push(b'D');
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            FbxProp::String(s) => {
+                out.push(b'S');
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            FbxProp::F64Array(arr) => {
+                let mut raw = Vec::with_capacity(arr.len() * 8);
+                for v in arr {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                let (enc, payload) = if compress_arrays {
+                    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+                    z.write_all(&raw).unwrap();
+                    (1u32, z.finish().unwrap())
+                } else {
+                    (0u32, raw)
+                };
+                out.push(b'd');
+                out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+                out.extend_from_slice(&enc.to_le_bytes());
+                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(&payload);
+            }
+            FbxProp::I32Array(arr) => {
+                let mut raw = Vec::with_capacity(arr.len() * 4);
+                for v in arr {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                let (enc, payload) = if compress_arrays {
+                    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
+                    z.write_all(&raw).unwrap();
+                    (1u32, z.finish().unwrap())
+                } else {
+                    (0u32, raw)
+                };
+                out.push(b'i');
+                out.extend_from_slice(&(arr.len() as u32).to_le_bytes());
+                out.extend_from_slice(&enc.to_le_bytes());
+                out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                out.extend_from_slice(&payload);
+            }
+            _ => unreachable!(),
+        }
+        out
+    }
+
+    fn write_fbx_node(
+        buf: &mut Vec<u8>,
+        name: &str,
+        props: &[FbxProp],
+        children: &[FbxNode],
+        is_64: bool,
+        compress_arrays: bool,
+    ) {
+        let mut prop_bytes = Vec::new();
+        for p in props {
+            prop_bytes.extend_from_slice(&encode_fbx_prop(p, compress_arrays));
+        }
+        let header_pos = buf.len();
+        let header_size = if is_64 { 25 } else { 13 };
+        buf.resize(header_pos + header_size, 0);
+        buf.extend_from_slice(name.as_bytes());
+        buf.extend_from_slice(&prop_bytes);
+        if !children.is_empty() {
+            for c in children {
+                write_fbx_node(buf, &c.name, &c.props, &c.children, is_64, compress_arrays);
+            }
+            buf.resize(buf.len() + header_size, 0);
+        }
+        let end_offset = buf.len();
+        if is_64 {
+            buf[header_pos..header_pos + 8].copy_from_slice(&(end_offset as u64).to_le_bytes());
+            buf[header_pos + 8..header_pos + 16]
+                .copy_from_slice(&(props.len() as u64).to_le_bytes());
+            buf[header_pos + 16..header_pos + 24]
+                .copy_from_slice(&(prop_bytes.len() as u64).to_le_bytes());
+            buf[header_pos + 24] = name.len() as u8;
+        } else {
+            buf[header_pos..header_pos + 4].copy_from_slice(&(end_offset as u32).to_le_bytes());
+            buf[header_pos + 4..header_pos + 8]
+                .copy_from_slice(&(props.len() as u32).to_le_bytes());
+            buf[header_pos + 8..header_pos + 12]
+                .copy_from_slice(&(prop_bytes.len() as u32).to_le_bytes());
+            buf[header_pos + 12] = name.len() as u8;
+        }
+    }
+
+    fn build_synthetic_binary_fbx(version: u32, compress_arrays: bool) -> Vec<u8> {
+        let is_64 = version >= 7500;
+        let geom_node = FbxNode {
+            name: "Geometry".to_string(),
+            props: vec![
+                FbxProp::I64(100),
+                FbxProp::String("Mesh".to_string()),
+                FbxProp::String("Mesh".to_string()),
+            ],
+            children: vec![
+                FbxNode {
+                    name: "Vertices".to_string(),
+                    props: vec![FbxProp::F64Array(vec![
+                        0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 2.0, 0.0, 0.0, 2.0, 0.0,
+                    ])],
+                    children: Vec::new(),
+                },
+                FbxNode {
+                    name: "PolygonVertexIndex".to_string(),
+                    props: vec![FbxProp::I32Array(vec![0, 1, 2, -4])],
+                    children: Vec::new(),
+                },
+            ],
+        };
+        let model_node = FbxNode {
+            name: "Model".to_string(),
+            props: vec![
+                FbxProp::I64(200),
+                FbxProp::String("Cube".to_string()),
+                FbxProp::String("Mesh".to_string()),
+            ],
+            children: vec![FbxNode {
+                name: "Properties70".to_string(),
+                props: Vec::new(),
+                children: vec![FbxNode {
+                    name: "P".to_string(),
+                    props: vec![
+                        FbxProp::String("Lcl Translation".to_string()),
+                        FbxProp::String("Lcl Translation".to_string()),
+                        FbxProp::String(String::new()),
+                        FbxProp::String("A".to_string()),
+                        FbxProp::F64(5.0),
+                        FbxProp::F64(2.0),
+                        FbxProp::F64(0.0),
+                    ],
+                    children: Vec::new(),
+                }],
+            }],
+        };
+        let objects = FbxNode {
+            name: "Objects".to_string(),
+            props: Vec::new(),
+            children: vec![geom_node, model_node],
+        };
+        let connections = FbxNode {
+            name: "Connections".to_string(),
+            props: Vec::new(),
+            children: vec![FbxNode {
+                name: "C".to_string(),
+                props: vec![
+                    FbxProp::String("OO".to_string()),
+                    FbxProp::I64(100),
+                    FbxProp::I64(200),
+                ],
+                children: Vec::new(),
+            }],
+        };
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(FBX_BINARY_MAGIC);
+        buf.extend_from_slice(&[0x1A, 0x00]);
+        buf.extend_from_slice(&version.to_le_bytes());
+        write_fbx_node(
+            &mut buf,
+            &objects.name,
+            &objects.props,
+            &objects.children,
+            is_64,
+            compress_arrays,
+        );
+        write_fbx_node(
+            &mut buf,
+            &connections.name,
+            &connections.props,
+            &connections.children,
+            is_64,
+            compress_arrays,
+        );
+        buf.resize(buf.len() + if is_64 { 25 } else { 13 }, 0);
+        buf
+    }
+
+    #[test]
+    fn binary_fbx_v7400_uncompressed_and_v7500_zlib_compressed_with_model_transform() {
+        let fbx74 = build_synthetic_binary_fbx(7400, false);
+        let mesh74 = load_fbx_bytes(&fbx74).unwrap();
+        assert_eq!(mesh74.positions.len(), 4);
+        assert_eq!(mesh74.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert!((mesh74.bounds_min[0] - 5.0).abs() < 1e-4);
+        assert!((mesh74.bounds_min[1] - 2.0).abs() < 1e-4);
+        assert!((mesh74.bounds_max[0] - 7.0).abs() < 1e-4);
+
+        let fbx75 = build_synthetic_binary_fbx(7500, true);
+        let mesh75 = load_fbx_bytes(&fbx75).unwrap();
+        assert_eq!(mesh75.positions, mesh74.positions);
+        assert_eq!(mesh75.indices, mesh74.indices);
+    }
+
+    #[test]
+    fn ascii_fbx_quad_with_normals_and_uvs() {
+        let ascii = r#"
+; FBX 7.4.0 project file
+Objects:  {
+    Geometry: 1001, "Geometry::Quad", "Mesh" {
+        Vertices: *12 {
+            a: 0,0,0, 1,0,0, 1,1,0, 0,1,0
+        }
+        PolygonVertexIndex: *4 {
+            a: 0,1,2,-4
+        }
+        LayerElementNormal: 0 {
+            MappingInformationType: "ByPolygonVertex"
+            ReferenceInformationType: "Direct"
+            Normals: *12 {
+                a: 0,0,1, 0,0,1, 0,0,1, 0,0,1
+            }
+        }
+        LayerElementUV: 0 {
+            MappingInformationType: "ByPolygonVertex"
+            ReferenceInformationType: "IndexToDirect"
+            UV: *8 {
+                a: 0,0, 1,0, 1,1, 0,1
+            }
+            UVIndex: *4 {
+                a: 0,1,2,3
+            }
+        }
+    }
+}
+"#;
+        let mesh = load_fbx_bytes(ascii.as_bytes()).unwrap();
+        assert_eq!(mesh.positions.len(), 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(mesh.normals[0], [0.0, 0.0, 1.0]);
+        assert!((mesh.uvs[0][0] - 0.0).abs() < 1e-5);
+        assert!((mesh.uvs[0][1] - 1.0).abs() < 1e-5);
+        assert!((mesh.uvs[2][1] - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stl_binary_and_ascii_import() {
+        let mut bin = vec![0u8; 80];
+        bin.extend_from_slice(&1u32.to_le_bytes());
+        for val in [0.0f32, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&val.to_le_bytes());
+        }
+        bin.extend_from_slice(&0u16.to_le_bytes());
+        let mesh_bin = load_stl_bytes(&bin).unwrap();
+        assert_eq!(mesh_bin.positions.len(), 3);
+        assert_eq!(mesh_bin.indices, vec![0, 1, 2]);
+        assert!((mesh_bin.normals[0][2] - 1.0).abs() < 1e-5);
+
+        let ascii = "\
+solid tri
+  facet normal 0 0 1
+    outer loop
+      vertex 0 0 0
+      vertex 2 0 0
+      vertex 0 2 0
+    endloop
+  endfacet
+endsolid tri
+";
+        let mesh_ascii = load_stl_bytes(ascii.as_bytes()).unwrap();
+        assert_eq!(mesh_ascii.positions.len(), 3);
+        assert_eq!(mesh_ascii.bounds_max, [2.0, 2.0, 0.0]);
+    }
+
+    #[test]
+    fn ply_ascii_and_binary_little_endian() {
+        let ascii = "\
+ply
+format ascii 1.0
+element vertex 4
+property float x
+property float y
+property float z
+property float s
+property float t
+element face 1
+property list uchar int vertex_indices
+end_header
+0 0 0 0 0
+1 0 0 1 0
+1 1 0 1 1
+0 1 0 0 1
+4 0 1 2 3
+";
+        let mesh_a = load_ply_bytes(ascii.as_bytes()).unwrap();
+        assert_eq!(mesh_a.positions.len(), 4);
+        assert_eq!(mesh_a.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(mesh_a.uvs[2], [1.0, 1.0]);
+
+        let header = "ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n";
+        let mut bin = header.as_bytes().to_vec();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in v {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        bin.push(3u8);
+        for idx in [0i32, 1, 2] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let mesh_b = load_ply_bytes(&bin).unwrap();
+        assert_eq!(mesh_b.positions.len(), 3);
+        assert_eq!(mesh_b.indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn dae_collada_polylist_and_z_up_conversion() {
+        let dae = r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA version="1.4.1">
+  <asset><up_axis>Z_UP</up_axis></asset>
+  <library_geometries>
+    <geometry id="Quad-mesh">
+      <mesh>
+        <source id="Quad-positions">
+          <float_array id="Quad-positions-array" count="12">0 0 0 1 0 0 1 0 2 0 0 2</float_array>
+          <technique_common><accessor source="#Quad-positions-array" count="4" stride="3"/></technique_common>
+        </source>
+        <vertices id="Quad-vertices">
+          <input semantic="POSITION" source="#Quad-positions"/>
+        </vertices>
+        <polylist count="1">
+          <input semantic="VERTEX" source="#Quad-vertices" offset="0"/>
+          <vcount>4</vcount>
+          <p>0 1 2 3</p>
+        </polylist>
+      </mesh>
+    </geometry>
+  </library_geometries>
+</COLLADA>"##;
+        let mesh = load_dae_str(dae).unwrap();
+        assert_eq!(mesh.positions.len(), 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert!((mesh.bounds_max[1] - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn off_quad_import() {
+        let off = "\
+OFF
+4 1 0
+0 0 0
+2 0 0
+2 2 0
+0 2 0
+4 0 1 2 3
+";
+        let mesh = load_off_str(off).unwrap();
+        assert_eq!(mesh.positions.len(), 4);
+        assert_eq!(mesh.indices, vec![0, 1, 2, 0, 2, 3]);
+        assert_eq!(mesh.bounds_max, [2.0, 2.0, 0.0]);
+    }
+
+    fn write_blend_block(out: &mut Vec<u8>, code: &[u8; 4], old_ptr: u64, count: u32, payload: &[u8]) {
+        out.extend_from_slice(code);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&old_ptr.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(payload);
+    }
+
+    #[test]
+    fn blend_synthetic_sdna_mesh_and_zstd_clear_error() {
+        let zstd_err = load_blend_bytes(&[0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00]).unwrap_err();
+        assert!(zstd_err.contains("zstd"));
+
+        let mut dna = Vec::new();
+        dna.extend_from_slice(b"SDNA");
+        let names = ["*mvert", "*mpoly", "*mloop", "co[3]", "loopstart", "totloop", "v"];
+        dna.extend_from_slice(b"NAME");
+        dna.extend_from_slice(&(names.len() as u32).to_le_bytes());
+        for n in names {
+            dna.extend_from_slice(n.as_bytes());
+            dna.push(0);
+        }
+        while dna.len() % 4 != 0 {
+            dna.push(0);
+        }
+
+        let types = ["float", "int", "MVert", "MPoly", "MLoop", "Mesh"];
+        let tlens: [u16; 6] = [4, 4, 12, 8, 4, 24];
+        dna.extend_from_slice(b"TYPE");
+        dna.extend_from_slice(&(types.len() as u32).to_le_bytes());
+        for t in types {
+            dna.extend_from_slice(t.as_bytes());
+            dna.push(0);
+        }
+        while dna.len() % 4 != 0 {
+            dna.push(0);
+        }
+
+        dna.extend_from_slice(b"TLEN");
+        for l in tlens {
+            dna.extend_from_slice(&l.to_le_bytes());
+        }
+        while dna.len() % 4 != 0 {
+            dna.push(0);
+        }
+
+        dna.extend_from_slice(b"STRC");
+        dna.extend_from_slice(&4u32.to_le_bytes());
+        for (ti, fields) in [
+            (2u16, vec![(0u16, 3u16)]),
+            (3u16, vec![(1u16, 4u16), (1u16, 5u16)]),
+            (4u16, vec![(1u16, 6u16)]),
+            (5u16, vec![(2u16, 0u16), (3u16, 1u16), (4u16, 2u16)]),
+        ] {
+            dna.extend_from_slice(&ti.to_le_bytes());
+            dna.extend_from_slice(&(fields.len() as u16).to_le_bytes());
+            for (ft, fn_i) in fields {
+                dna.extend_from_slice(&ft.to_le_bytes());
+                dna.extend_from_slice(&fn_i.to_le_bytes());
+            }
+        }
+
+        let mut verts_payload = Vec::new();
+        for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 3.0]] {
+            for c in v {
+                verts_payload.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let mut poly_payload = Vec::new();
+        poly_payload.extend_from_slice(&0u32.to_le_bytes());
+        poly_payload.extend_from_slice(&3u32.to_le_bytes());
+
+        let mut loop_payload = Vec::new();
+        for vi in [0u32, 1, 2] {
+            loop_payload.extend_from_slice(&vi.to_le_bytes());
+        }
+
+        let mut me_payload = Vec::new();
+        me_payload.extend_from_slice(&0x1000u64.to_le_bytes());
+        me_payload.extend_from_slice(&0x2000u64.to_le_bytes());
+        me_payload.extend_from_slice(&0x3000u64.to_le_bytes());
+
+        let mut blend = Vec::new();
+        blend.extend_from_slice(b"BLENDER-v306");
+        write_blend_block(&mut blend, b"DATA", 0x1000, 3, &verts_payload);
+        write_blend_block(&mut blend, b"DATA", 0x2000, 1, &poly_payload);
+        write_blend_block(&mut blend, b"DATA", 0x3000, 3, &loop_payload);
+        write_blend_block(&mut blend, b"ME\0\0", 0x4000, 1, &me_payload);
+        write_blend_block(&mut blend, b"DNA1", 0, 1, &dna);
+        write_blend_block(&mut blend, b"ENDB", 0, 0, &[]);
+
+        let mesh = load_blend_bytes(&blend).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert!((mesh.bounds_max[1] - 3.0).abs() < 1e-4);
+    }
+}

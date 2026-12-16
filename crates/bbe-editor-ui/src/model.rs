@@ -205,6 +205,8 @@ pub struct MeshProps {
     pub cast_shadow: bool,
     pub receive_shadows: bool,
     pub double_sided: bool,
+    #[serde(default)]
+    pub mesh_path: Option<String>,
 }
 
 impl Default for MeshProps {
@@ -213,6 +215,7 @@ impl Default for MeshProps {
             cast_shadow: true,
             receive_shadows: true,
             double_sided: false,
+            mesh_path: None,
         }
     }
 }
@@ -1679,6 +1682,85 @@ impl SceneDocument {
             .collect()
     }
 
+    pub fn world_transform(&self, node_id: u32) -> Transform3DProps {
+        let mut chain = Vec::new();
+        let mut cur = Some(node_id);
+        let mut guard = 0usize;
+        while let Some(nid) = cur {
+            if guard >= 32 {
+                break;
+            }
+            guard += 1;
+            let Some(node) = self.node_by_id(nid) else {
+                break;
+            };
+            if node.kind != NodeKind::Environment {
+                chain.push(node.transform.clone());
+            }
+            cur = node.parent_id;
+        }
+        if chain.is_empty() {
+            return Transform3DProps::default();
+        }
+        if chain.len() == 1 {
+            return chain[0].clone();
+        }
+        let mut wp = [0.0f32; 3];
+        let mut wr = [0.0f32; 3];
+        let mut ws = [1.0f32; 3];
+        for t in chain.into_iter().rev() {
+            let scaled = [
+                t.position[0] * ws[0],
+                t.position[1] * ws[1],
+                t.position[2] * ws[2],
+            ];
+            let rotated = rotate_vec_euler_deg(scaled, wr);
+            wp = [
+                wp[0] + rotated[0],
+                wp[1] + rotated[1],
+                wp[2] + rotated[2],
+            ];
+            wr = [
+                wr[0] + t.rotation_deg[0],
+                wr[1] + t.rotation_deg[1],
+                wr[2] + t.rotation_deg[2],
+            ];
+            ws = [
+                ws[0] * t.scale[0],
+                ws[1] * t.scale[1],
+                ws[2] * t.scale[2],
+            ];
+        }
+        Transform3DProps {
+            position: wp,
+            rotation_deg: wr,
+            scale: ws,
+        }
+    }
+
+    pub fn descendant_mesh_ids(&self, root_id: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack = vec![root_id];
+        let mut guard = 0usize;
+        while let Some(cur) = stack.pop() {
+            if guard >= 1024 {
+                break;
+            }
+            guard += 1;
+            if let Some(node) = self.node_by_id(cur) {
+                if node.kind.primitive_shape().is_some() && self.is_effectively_visible(cur) {
+                    out.push(cur);
+                }
+            }
+            for child in &self.nodes {
+                if child.parent_id == Some(cur) {
+                    stack.push(child.id);
+                }
+            }
+        }
+        out
+    }
+
     pub fn is_effectively_visible(&self, node_id: u32) -> bool {
         let mut current = Some(node_id);
         let mut steps = 0usize;
@@ -2241,4 +2323,21 @@ mod model_tests {
             serde_json::from_str(&encoded).expect("deserialize particle emitter");
         assert_eq!(decoded, full);
     }
+}
+
+fn rotate_vec_euler_deg(v: [f32; 3], rot_deg: [f32; 3]) -> [f32; 3] {
+    let (sx, cx) = rot_deg[0].to_radians().sin_cos();
+    let (sy, cy) = rot_deg[1].to_radians().sin_cos();
+    let (sz, cz) = rot_deg[2].to_radians().sin_cos();
+    let x1 = v[0] * cz - v[1] * sz;
+    let y1 = v[0] * sz + v[1] * cz;
+    let z1 = v[2];
+    let x2 = x1;
+    let y2 = y1 * cx - z1 * sx;
+    let z2 = y1 * sx + z1 * cx;
+    [
+        x2 * cy + z2 * sy,
+        y2,
+        -x2 * sy + z2 * cy,
+    ]
 }

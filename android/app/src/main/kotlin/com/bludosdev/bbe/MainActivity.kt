@@ -3,6 +3,7 @@ package com.bludosdev.bbe
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -22,6 +23,7 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -491,6 +493,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             imeWasVisible = imeVisible
             view.onApplyWindowInsets(insets)
         }
+        applyDisplayCutoutSafeArea()
         setContentView(surfaceView)
         enableImmersiveMode()
 
@@ -707,10 +710,6 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "*/*"
-            putExtra(
-                Intent.EXTRA_MIME_TYPES,
-                arrayOf("image/*", "model/*", "audio/*", "application/octet-stream", "text/*")
-            )
         }
         runCatching {
             startActivityForResult(intent, REQUEST_CODE_IMPORT_FILE)
@@ -783,7 +782,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }.getOrNull()
     }
 
+    private fun applyDisplayCutoutSafeArea() {
+        window.decorView.setBackgroundColor(Color.BLACK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+            }
+        }
+    }
+
     private fun enableImmersiveMode() {
+        applyDisplayCutoutSafeArea()
         window.insetsController?.let { controller ->
             controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
             controller.systemBarsBehavior =

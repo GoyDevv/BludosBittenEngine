@@ -237,24 +237,6 @@ pub fn render_properties_card_with_assets(
                             .strong()
                             .color(Palette::TEXT_PRIMARY),
                     );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(icons::X)
-                                        .size(11.5)
-                                        .color(Palette::TEXT_MUTED),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Collapse Properties")
-                            .clicked()
-                        {
-                            studio.properties_minimized = true;
-                            ui.ctx().request_repaint();
-                        }
-                    });
                 });
 
                 ui.add_space(5.0);
@@ -1204,6 +1186,58 @@ pub fn render_properties_card_with_assets(
                                                             }
                                                         });
                                                     });
+                                                }
+                                                if let Some(full_path) = node.mesh.mesh_path.clone() {
+                                                    if matches_filter(&filter, "Mesh")
+                                                        || matches_filter(&filter, "Model")
+                                                        || matches_filter(&filter, "Path")
+                                                        || matches_filter(&filter, "File")
+                                                    {
+                                                        let file_label = std::path::Path::new(&full_path)
+                                                            .file_name()
+                                                            .and_then(|s| s.to_str())
+                                                            .filter(|s| !s.is_empty())
+                                                            .unwrap_or(full_path.as_str())
+                                                            .to_string();
+                                                        let mut clear_mesh = false;
+                                                        kv_row(ui, split_x, "Mesh File", |ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                                            let clear_w = 20.0;
+                                                            let label_w = (ui.available_width() - clear_w - 4.0).max(32.0);
+                                                            ui.add_sized(
+                                                                vec2(label_w, 18.0),
+                                                                Label::new(
+                                                                    RichText::new(&file_label)
+                                                                        .size(10.0)
+                                                                        .color(Palette::TEXT_PRIMARY),
+                                                                )
+                                                                .truncate()
+                                                                .selectable(false),
+                                                            )
+                                                            .on_hover_text(&full_path);
+                                                            if ui
+                                                                .add(
+                                                                    Button::new(
+                                                                        RichText::new(icons::X)
+                                                                            .size(10.0)
+                                                                            .color(Palette::TEXT_MUTED),
+                                                                    )
+                                                                    .fill(Palette::BG_SURFACE)
+                                                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                                    .corner_radius(CornerRadius::same(4))
+                                                                    .min_size(vec2(18.0, 18.0)),
+                                                                )
+                                                                .on_hover_text("Clear imported mesh")
+                                                                .clicked()
+                                                            {
+                                                                clear_mesh = true;
+                                                            }
+                                                        });
+                                                        if clear_mesh {
+                                                            node.mesh.mesh_path = None;
+                                                            t.mark_discrete();
+                                                        }
+                                                    }
                                                 }
                                                 if matches_filter(&filter, "Cast Shadows") {
                                                     if kv_checkbox_row(

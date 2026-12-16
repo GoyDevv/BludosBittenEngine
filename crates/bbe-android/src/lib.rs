@@ -586,6 +586,7 @@ impl SharedEditorScene {
                     metallic: metallic.clamp(0.0, 1.0),
                     roughness: roughness.clamp(0.04, 1.0),
                     emissive: [0.0, 0.0, 0.0],
+                    mesh_path: None,
                 };
                 if let Some(existing) = self.params.objects.iter_mut().find(|o| o.id == node_id) {
                     *existing = obj;

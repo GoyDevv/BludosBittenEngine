@@ -7,3 +7,4 @@ authors.workspace = true
 
 [dependencies]
 bbe-core = { workspace = true }
+flate2 = "1.1"

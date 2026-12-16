@@ -58,6 +58,229 @@ pub fn set_camera_focus_lock(ctx: &egui::Context, enabled: bool) {
     });
 }
 
+const THUMBSTICK_STATE_ID: &str = "bbe_editor_dynamic_thumbstick";
+const THUMBSTICK_PENDING_ID: &str = "bbe_editor_dynamic_thumbstick_pending";
+const THUMBSTICK_MAX_RADIUS: f32 = 44.0;
+const THUMBSTICK_KNOB_RADIUS: f32 = 18.0;
+const THUMBSTICK_DRAG_THRESHOLD: f32 = 4.0;
+const THUMBSTICK_HOLD_SECS: f64 = 0.14;
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DynamicThumbstickState {
+    pub active: bool,
+    pub origin: egui::Pos2,
+    pub current: egui::Pos2,
+    pub axis: [f32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThumbstickPending {
+    press_pos: egui::Pos2,
+    origin: egui::Pos2,
+    press_time: f64,
+}
+
+#[allow(dead_code)]
+pub fn editor_thumbstick_axis(ctx: &egui::Context) -> [f32; 2] {
+    ctx.data(|d| {
+        d.get_temp::<DynamicThumbstickState>(Id::new(THUMBSTICK_STATE_ID))
+            .filter(|s| s.active)
+            .map(|s| s.axis)
+            .unwrap_or([0.0, 0.0])
+    })
+}
+
+#[allow(dead_code)]
+pub fn editor_thumbstick_active(ctx: &egui::Context) -> bool {
+    ctx.data(|d| {
+        d.get_temp::<DynamicThumbstickState>(Id::new(THUMBSTICK_STATE_ID))
+            .is_some_and(|s| s.active)
+    })
+}
+
+fn thumbstick_activation_rect(vp_rect: Rect) -> Rect {
+    let min_x = vp_rect.left() + 52.0;
+    let max_x = (vp_rect.left() + (vp_rect.width() * 0.36).clamp(110.0, 220.0)).max(min_x);
+    let max_y = (vp_rect.bottom() - 8.0).max(vp_rect.top());
+    let min_y = (vp_rect.bottom() - (vp_rect.height() * 0.42).clamp(110.0, 200.0))
+        .clamp(vp_rect.top(), max_y);
+    Rect::from_min_max(pos2(min_x, min_y), pos2(max_x, max_y)).intersect(vp_rect)
+}
+
+fn clamp_thumbstick_origin(vp_rect: Rect, pos: Pos2) -> Pos2 {
+    let pad = THUMBSTICK_MAX_RADIUS + 4.0;
+    let min_x = (vp_rect.left() + pad).min(vp_rect.center().x);
+    let max_x = (vp_rect.right() - pad).max(vp_rect.center().x);
+    let min_y = (vp_rect.top() + pad).min(vp_rect.center().y);
+    let max_y = (vp_rect.bottom() - pad).max(vp_rect.center().y);
+    pos2(pos.x.clamp(min_x, max_x), pos.y.clamp(min_y, max_y))
+}
+
+fn compute_thumbstick_drag(origin: Pos2, pointer: Pos2, max_radius: f32) -> (Pos2, [f32; 2]) {
+    let r = max_radius.max(1.0);
+    let d = pointer - origin;
+    let len = d.length();
+    let clamped = if len > r && len > 1e-4 {
+        d * (r / len)
+    } else {
+        d
+    };
+    let current = origin + clamped;
+    let axis = [
+        (clamped.x / r).clamp(-1.0, 1.0),
+        (-clamped.y / r).clamp(-1.0, 1.0),
+    ];
+    (current, axis)
+}
+
+fn update_and_render_dynamic_thumbstick(
+    studio: &BbeStudioUi,
+    ui: &mut egui::Ui,
+    vp_rect: Rect,
+    tool_rect: Rect,
+    bottom_pill_rect: Option<Rect>,
+    blocked_by_overlay: bool,
+) -> (bool, bool) {
+    let ctx = ui.ctx();
+    if studio.playtest_running
+        || studio.any_modal_open()
+        || studio.panel_layout.active_splitter.is_some()
+        || studio.ui_drag_state.is_some()
+    {
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new(THUMBSTICK_STATE_ID), DynamicThumbstickState::default());
+            d.remove::<ThumbstickPending>(Id::new(THUMBSTICK_PENDING_ID));
+        });
+        return (false, false);
+    }
+
+    let mut state = ctx
+        .data(|d| d.get_temp::<DynamicThumbstickState>(Id::new(THUMBSTICK_STATE_ID)))
+        .unwrap_or_default();
+    let mut pending = ctx.data(|d| d.get_temp::<ThumbstickPending>(Id::new(THUMBSTICK_PENDING_ID)));
+
+    let (primary_pressed, primary_down, pointer_pos, now) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.interact_pos(),
+            i.time,
+        )
+    });
+
+    let zone = thumbstick_activation_rect(vp_rect);
+    let in_zone = |p: Pos2| {
+        zone.contains(p)
+            && !tool_rect.contains(p)
+            && !bottom_pill_rect.is_some_and(|r| r.contains(p))
+    };
+
+    let mut consumed = false;
+    let mut suppress_orbit = false;
+
+    if !primary_down {
+        if state.active {
+            consumed = true;
+        }
+        state = DynamicThumbstickState::default();
+        pending = None;
+    } else {
+        if primary_pressed && !state.active && !blocked_by_overlay {
+            if let Some(p) = pointer_pos {
+                if in_zone(p) {
+                    pending = Some(ThumbstickPending {
+                        press_pos: p,
+                        origin: clamp_thumbstick_origin(vp_rect, p),
+                        press_time: now,
+                    });
+                }
+            }
+        }
+
+        if state.active {
+            if let Some(p) = pointer_pos {
+                let (current, axis) =
+                    compute_thumbstick_drag(state.origin, p, THUMBSTICK_MAX_RADIUS);
+                state.current = current;
+                state.axis = axis;
+            }
+            consumed = true;
+            suppress_orbit = true;
+        } else if let Some(pend) = pending {
+            suppress_orbit = true;
+            if let Some(p) = pointer_pos {
+                let dist = (p - pend.press_pos).length();
+                let held = (now - pend.press_time) >= THUMBSTICK_HOLD_SECS;
+                if dist > THUMBSTICK_DRAG_THRESHOLD || held {
+                    let (current, axis) =
+                        compute_thumbstick_drag(pend.origin, p, THUMBSTICK_MAX_RADIUS);
+                    state = DynamicThumbstickState {
+                        active: true,
+                        origin: pend.origin,
+                        current,
+                        axis,
+                    };
+                    consumed = true;
+                }
+            }
+        }
+    }
+
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new(THUMBSTICK_STATE_ID), state);
+        if let Some(pend) = pending {
+            d.insert_temp(Id::new(THUMBSTICK_PENDING_ID), pend);
+        } else {
+            d.remove::<ThumbstickPending>(Id::new(THUMBSTICK_PENDING_ID));
+        }
+    });
+
+    if state.active {
+        let painter = ui.painter().with_clip_rect(vp_rect);
+        painter.circle(
+            state.origin,
+            THUMBSTICK_MAX_RADIUS,
+            Color32::from_rgba_unmultiplied(18, 21, 28, 132),
+            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(232, 238, 248, 178)),
+        );
+        painter.circle_stroke(
+            state.origin,
+            THUMBSTICK_MAX_RADIUS * 0.62,
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+        );
+        let tick_offset = THUMBSTICK_MAX_RADIUS - 11.0;
+        let tick_col = Color32::from_rgba_unmultiplied(230, 236, 246, 145);
+        for offset in [
+            vec2(0.0, -tick_offset),
+            vec2(0.0, tick_offset),
+            vec2(-tick_offset, 0.0),
+            vec2(tick_offset, 0.0),
+        ] {
+            painter.circle_filled(state.origin + offset, 2.0, tick_col);
+        }
+        painter.circle_filled(
+            state.current,
+            THUMBSTICK_KNOB_RADIUS + 3.5,
+            Color32::from_rgba_unmultiplied(236, 242, 252, 42),
+        );
+        painter.circle(
+            state.current,
+            THUMBSTICK_KNOB_RADIUS,
+            Color32::from_rgba_unmultiplied(236, 240, 248, 172),
+            Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 228)),
+        );
+        painter.circle_filled(
+            state.current - vec2(4.0, 4.0),
+            5.0,
+            Color32::from_rgba_unmultiplied(255, 255, 255, 68),
+        );
+        ctx.request_repaint();
+    }
+
+    (consumed, suppress_orbit)
+}
+
 fn selected_node_pos_bits(studio: &BbeStudioUi, id: u32) -> Option<[u32; 3]> {
     studio.scene.node_by_id(id).map(|n| {
         [
@@ -231,7 +454,7 @@ pub fn render_3d_viewport_overlay(
     }
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(tool_rect), |ui| {
-        ui.set_clip_rect(vp_rect);
+        ui.shrink_clip_rect(vp_rect);
         capsule_frame(Margin::same(4)).show(ui, |ui| {
             let btn_sz = vec2(28.0, 28.0);
             let render_tools = |ui: &mut egui::Ui| {
@@ -406,6 +629,18 @@ pub fn render_3d_viewport_overlay(
                 || bottom_pill_rect.is_some_and(|r| r.contains(p))
         });
 
+    let (thumb_consumed, thumb_suppress_orbit) = update_and_render_dynamic_thumbstick(
+        studio,
+        ui,
+        vp_rect,
+        tool_rect,
+        bottom_pill_rect,
+        overlay_consumed || pointer_on_overlay,
+    );
+    if thumb_consumed {
+        overlay_consumed = true;
+    }
+
     let allow_vp_input = !overlay_consumed
         && !pointer_on_overlay
         && !studio.any_modal_open()
@@ -443,7 +678,7 @@ pub fn render_3d_viewport_overlay(
                     });
                     studio.gizmo_drag_start = Some([ex, ey]);
                 }
-            } else {
+            } else if !thumb_suppress_orbit {
                 let d = bg_resp.drag_delta();
                 if d.length_sq() > 0.01 {
                     actions.push(StudioAction::OrbitCamera(-d.x * 0.008, -d.y * 0.008));
@@ -495,7 +730,7 @@ fn render_bottom_action_pill(
     let has_selection = studio.selected_node_id.is_some();
 
     ui.scope_builder(egui::UiBuilder::new().max_rect(pill_rect), |ui| {
-        ui.set_clip_rect(vp_rect);
+        ui.shrink_clip_rect(vp_rect);
         capsule_frame(Margin::symmetric(6, 4)).show(ui, |ui| {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -828,6 +1063,29 @@ fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
+fn normalize3(v: [f32; 3]) -> [f32; 3] {
+    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-6);
+    [v[0] / len, v[1] / len, v[2] / len]
+}
+
+fn quad_area_2d(q: &[Pos2; 4]) -> f32 {
+    let mut sum = 0.0_f32;
+    for i in 0..4 {
+        let a = q[i];
+        let b = q[(i + 1) % 4];
+        sum += a.x * b.y - b.x * a.y;
+    }
+    sum.abs() * 0.5
+}
+
+fn cube_face_label_alpha(nz: f32) -> f32 {
+    if nz <= 0.30 {
+        0.0
+    } else {
+        ((nz - 0.30) / 0.25).clamp(0.0, 1.0)
+    }
+}
+
 fn point_in_convex_quad(p: Pos2, quad: &[Pos2; 4]) -> bool {
     let mut sign = 0.0_f32;
     for i in 0..4 {
@@ -843,6 +1101,62 @@ fn point_in_convex_quad(p: Pos2, quad: &[Pos2; 4]) -> bool {
         }
     }
     sign != 0.0
+}
+
+fn draw_axis_stalk_and_orb(
+    painter: &egui::Painter,
+    start_pos: Pos2,
+    orb_pos: Pos2,
+    base_col: Color32,
+    label: &str,
+    is_front: bool,
+) {
+    let alpha_scale = if is_front { 1.0_f32 } else { 0.58_f32 };
+    let stalk_col = Color32::from_rgba_unmultiplied(
+        base_col.r(),
+        base_col.g(),
+        base_col.b(),
+        (235.0 * alpha_scale) as u8,
+    );
+    let orb_col = Color32::from_rgba_unmultiplied(
+        base_col.r(),
+        base_col.g(),
+        base_col.b(),
+        (248.0 * alpha_scale) as u8,
+    );
+    let delta = orb_pos - start_pos;
+    let len = delta.length();
+    if len > 1.5 {
+        let perp = vec2(-delta.y / len, delta.x / len);
+        let bw = if is_front { 1.35 } else { 1.05 };
+        let tw = if is_front { 0.65 } else { 0.5 };
+        let stalk = vec![
+            start_pos + perp * bw,
+            start_pos - perp * bw,
+            orb_pos - perp * tw,
+            orb_pos + perp * tw,
+        ];
+        painter.add(egui::Shape::convex_polygon(stalk, stalk_col, Stroke::NONE));
+    }
+    let orb_r = if is_front { 5.2 } else { 4.1 };
+    painter.circle_filled(
+        orb_pos,
+        orb_r + 0.8,
+        Color32::from_rgba_unmultiplied(10, 12, 18, if is_front { 210 } else { 135 }),
+    );
+    painter.circle_filled(orb_pos, orb_r, orb_col);
+    painter.circle_filled(
+        orb_pos + vec2(-1.4, -1.4),
+        if is_front { 1.5 } else { 1.1 },
+        Color32::from_rgba_unmultiplied(255, 255, 255, if is_front { 125 } else { 62 }),
+    );
+    painter.text(
+        orb_pos,
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(if is_front { 7.6 } else { 6.6 }),
+        Color32::from_rgba_unmultiplied(255, 255, 255, if is_front { 250 } else { 172 }),
+    );
 }
 
 fn render_orientation_cube(
@@ -866,8 +1180,8 @@ fn render_orientation_cube(
     let basis_u = [-sp * sy, cp, -sp * cy];
 
     let center = cube_rect.center();
-    let d = 4.5_f32;
-    let scale = 68.0_f32;
+    let d = 4.6_f32;
+    let scale = 56.0_f32;
     let project = |p: [f32; 3]| -> (Pos2, f32) {
         let vx = dot3(p, basis_r);
         let vy = dot3(p, basis_u);
@@ -971,6 +1285,9 @@ fn render_orientation_cube(
             projected[f.indices[2]].0,
             projected[f.indices[3]].0,
         ];
+        if quad_area_2d(&quad) < 4.0 {
+            continue;
+        }
         let avg_z = (projected[f.indices[0]].1
             + projected[f.indices[1]].1
             + projected[f.indices[2]].1
@@ -1000,54 +1317,212 @@ fn render_orientation_cube(
         }
     }
 
-    let painter = ui.painter().with_clip_rect(vp_rect);
-    let tripod_origin = [-1.18, -1.18, -1.18];
-    let (to_pos, to_z) = project(tripod_origin);
-    let mut axes = [
-        ([0.15, -1.18, -1.18], Palette::AXIS_X),
-        ([-1.18, 0.15, -1.18], Palette::AXIS_Y),
-        ([-1.18, -1.18, 0.15], Palette::AXIS_Z),
-    ]
-    .map(|(end, col)| {
-        let (ep, ez) = project(end);
-        (ep, (to_z + ez) * 0.5, col)
-    });
-    axes.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let cube_hovered = resp.hovered() || hovered_idx.is_some();
+    let cube_clip = cube_rect.expand(4.0).intersect(vp_rect);
+    let painter = ui.painter().with_clip_rect(cube_clip);
 
-    for (ep, az, col) in axes {
-        if az < 0.0 {
-            painter.line_segment([to_pos, ep], Stroke::new(1.4_f32, col));
-            painter.circle_filled(ep, 2.0, col);
+    painter.circle_filled(
+        center,
+        30.5,
+        Color32::from_rgba_unmultiplied(10, 12, 18, if cube_hovered { 84 } else { 52 }),
+    );
+    painter.circle_filled(
+        center,
+        27.0,
+        Color32::from_rgba_unmultiplied(15, 18, 26, if cube_hovered { 172 } else { 132 }),
+    );
+    painter.circle_filled(
+        center,
+        21.0,
+        Color32::from_rgba_unmultiplied(22, 26, 36, if cube_hovered { 116 } else { 78 }),
+    );
+
+    let ring_r = 28.5_f32;
+    let ring_col = if cube_hovered {
+        Color32::from_rgba_unmultiplied(220, 228, 244, 138)
+    } else {
+        Color32::from_rgba_unmultiplied(176, 188, 210, 48)
+    };
+    let ring_stroke = Stroke::new(if cube_hovered { 1.2_f32 } else { 0.9_f32 }, ring_col);
+    let oct: [Pos2; 8] = std::array::from_fn(|k| {
+        let a = (k as f32) * (PI * 0.25) + (PI * 0.125);
+        pos2(center.x + a.cos() * ring_r, center.y + a.sin() * ring_r)
+    });
+    for k in 0..8 {
+        painter.line_segment([oct[k], oct[(k + 1) % 8]], ring_stroke);
+    }
+
+    let tick_stroke = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(210, 218, 236, if cube_hovered { 140 } else { 64 }),
+    );
+    painter.line_segment(
+        [pos2(center.x + 26.2, center.y), pos2(center.x + 29.4, center.y)],
+        tick_stroke,
+    );
+    painter.line_segment(
+        [pos2(center.x - 26.2, center.y), pos2(center.x - 29.4, center.y)],
+        tick_stroke,
+    );
+    painter.line_segment(
+        [pos2(center.x, center.y + 26.2), pos2(center.x, center.y + 29.4)],
+        tick_stroke,
+    );
+
+    let pip_y = center.y - 28.2;
+    let pip_col = Color32::from_rgba_unmultiplied(
+        0xE8,
+        0xEE,
+        0xFA,
+        if cube_hovered { 238 } else { 176 },
+    );
+    let fang_left = vec![
+        pos2(center.x, pip_y - 3.6),
+        pos2(center.x - 3.8, pip_y + 0.4),
+        pos2(center.x - 1.1, pip_y + 3.4),
+        pos2(center.x, pip_y + 1.0),
+    ];
+    let fang_right = vec![
+        pos2(center.x, pip_y - 3.6),
+        pos2(center.x, pip_y + 1.0),
+        pos2(center.x + 1.1, pip_y + 3.4),
+        pos2(center.x + 3.8, pip_y + 0.4),
+    ];
+    painter.add(egui::Shape::convex_polygon(fang_left, pip_col, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(fang_right, pip_col, Stroke::NONE));
+
+    struct AxisStalk {
+        start: Pos2,
+        orb: Pos2,
+        orb_z: f32,
+        color: Color32,
+        label: &'static str,
+        snap: (f32, f32),
+    }
+
+    let mut axes: [AxisStalk; 3] = [
+        (
+            [1.0_f32, 0.0, 0.0],
+            Color32::from_rgb(0xE5, 0x48, 0x4D),
+            "X",
+            (FRAC_PI_2, 0.0),
+        ),
+        (
+            [0.0_f32, 1.0, 0.0],
+            Color32::from_rgb(0x30, 0xA4, 0x6C),
+            "Y",
+            (0.0, 1.48),
+        ),
+        (
+            [0.0_f32, 0.0, 1.0],
+            Color32::from_rgb(0x3B, 0x82, 0xF6),
+            "Z",
+            (0.0, 0.0),
+        ),
+    ]
+    .map(|(dir, color, label, snap)| {
+        let (start, _) = project([dir[0] * 0.88, dir[1] * 0.88, dir[2] * 0.88]);
+        let (orb, orb_z) = project([dir[0] * 1.52, dir[1] * 1.52, dir[2] * 1.52]);
+        AxisStalk {
+            start,
+            orb,
+            orb_z,
+            color,
+            label,
+            snap,
+        }
+    });
+    axes.sort_by(|a, b| a.orb_z.total_cmp(&b.orb_z));
+
+    for ax in &axes {
+        if ax.orb_z < 0.0 {
+            draw_axis_stalk_and_orb(&painter, ax.start, ax.orb, ax.color, ax.label, false);
         }
     }
 
+    let key_light = normalize3([0.42, 0.78, 0.46]);
+    let rim_light = normalize3([-0.55, 0.25, -0.80]);
+
     for (i, vf) in visible.iter().enumerate() {
         let is_hov = hovered_idx == Some(i);
-        let shade = (0.42 + 0.52 * vf.facing).clamp(0.0, 1.0);
-        let boost = if is_hov { 34.0 } else { 0.0 };
-        let r = (36.0 + shade * 78.0 + boost).clamp(0.0, 255.0) as u8;
-        let g = (40.0 + shade * 82.0 + boost).clamp(0.0, 255.0) as u8;
-        let b = (50.0 + shade * 92.0 + boost).clamp(0.0, 255.0) as u8;
-        let fill = Color32::from_rgba_unmultiplied(r, g, b, 232);
-        let stroke = Stroke::new(
-            1.0_f32,
-            if is_hov {
-                Palette::ACCENT
-            } else {
-                Color32::from_rgb(0x52, 0x57, 0x66)
-            },
-        );
-        painter.add(egui::Shape::convex_polygon(vf.quad.to_vec(), fill, stroke));
-        if vf.facing > 0.14 {
-            let alpha = (((vf.facing - 0.14) / 0.52).clamp(0.0, 1.0) * 242.0) as u8;
-            let text_col = Color32::from_rgba_unmultiplied(0xEC, 0xEE, 0xF2, alpha);
+        let ndotl = dot3(vf.normal, key_light).clamp(-1.0, 1.0) * 0.5 + 0.5;
+        let rim = dot3(vf.normal, rim_light).max(0.0);
+        let lum = (0.18 + 0.46 * ndotl + 0.30 * vf.facing + 0.08 * rim).clamp(0.0, 1.0);
+        let boost = if is_hov { 30.0 } else { 0.0 };
+        let r = (20.0 + lum * 56.0 + boost).clamp(0.0, 255.0) as u8;
+        let g = (23.0 + lum * 62.0 + boost).clamp(0.0, 255.0) as u8;
+        let b = (30.0 + lum * 76.0 + boost).clamp(0.0, 255.0) as u8;
+        let fill = Color32::from_rgba_unmultiplied(r, g, b, 240);
+        painter.add(egui::Shape::convex_polygon(
+            vf.quad.to_vec(),
+            fill,
+            Stroke::NONE,
+        ));
+
+        let edge_col = if is_hov {
+            Palette::ACCENT
+        } else {
+            Color32::from_rgba_unmultiplied(
+                212,
+                220,
+                236,
+                (115.0 + vf.facing * 105.0).clamp(0.0, 230.0) as u8,
+            )
+        };
+        let edge_stroke = Stroke::new(if is_hov { 1.35_f32 } else { 1.05_f32 }, edge_col);
+        for e in 0..4 {
+            painter.line_segment([vf.quad[e], vf.quad[(e + 1) % 4]], edge_stroke);
+        }
+
+        if vf.facing > 0.35 {
+            let fc = pos2(
+                (vf.quad[0].x + vf.quad[1].x + vf.quad[2].x + vf.quad[3].x) * 0.25,
+                (vf.quad[0].y + vf.quad[1].y + vf.quad[2].y + vf.quad[3].y) * 0.25,
+            );
+            let inner: [Pos2; 4] = std::array::from_fn(|k| vf.quad[k] + (fc - vf.quad[k]) * 0.14);
+            let chamfer_stroke = Stroke::new(
+                0.75_f32,
+                Color32::from_rgba_unmultiplied(232, 238, 250, if is_hov { 76 } else { 36 }),
+            );
+            for e in 0..4 {
+                painter.line_segment([inner[e], inner[(e + 1) % 4]], chamfer_stroke);
+            }
+        }
+
+        if vf.facing > 0.48 {
+            let inlay_alpha = (((vf.facing - 0.48) / 0.35).clamp(0.0, 1.0) * 145.0) as u8;
+            let inlay_col = Color32::from_rgba_unmultiplied(0xE2, 0xE8, 0xF6, inlay_alpha);
+            let diamond_uv = [
+                (0.66_f32, 0.76_f32),
+                (0.75_f32, 0.66_f32),
+                (0.66_f32, 0.56_f32),
+                (0.57_f32, 0.66_f32),
+            ];
+            let dpts: Vec<Pos2> = diamond_uv
+                .iter()
+                .map(|&(u, v)| {
+                    let p3 = [
+                        vf.normal[0] * 1.003 + vf.right_3d[0] * u + vf.up_3d[0] * v,
+                        vf.normal[1] * 1.003 + vf.right_3d[1] * u + vf.up_3d[1] * v,
+                        vf.normal[2] * 1.003 + vf.right_3d[2] * u + vf.up_3d[2] * v,
+                    ];
+                    project(p3).0
+                })
+                .collect();
+            painter.add(egui::Shape::convex_polygon(dpts, inlay_col, Stroke::NONE));
+        }
+
+        let label_alpha_norm = cube_face_label_alpha(vf.facing);
+        if label_alpha_norm > 0.0 {
+            let alpha = (label_alpha_norm * 244.0) as u8;
+            let text_col = Color32::from_rgba_unmultiplied(0xF0, 0xF3, 0xFA, alpha);
             let glyph_stroke = Stroke::new(1.15_f32, text_col);
             let chars = vf.label.as_bytes();
             let count = chars.len() as f32;
             if count > 0.0 {
-                let max_span = 1.40_f32;
+                let max_span = 1.32_f32;
                 let gap_ratio = 0.28_f32;
-                let unit_w = (max_span / (count + (count - 1.0) * gap_ratio)).min(0.28_f32);
+                let unit_w = (max_span / (count + (count - 1.0) * gap_ratio)).min(0.26_f32);
                 let gap = unit_w * gap_ratio;
                 let total_w = count * unit_w + (count - 1.0) * gap;
                 let start_u = -total_w * 0.5;
@@ -1058,7 +1533,7 @@ fn render_orientation_cube(
                             .iter()
                             .map(|&(gx, gy)| {
                                 let u = cell_u0 + gx * unit_w;
-                                let v = -0.24_f32 + gy * 0.48_f32;
+                                let v = -0.22_f32 + gy * 0.44_f32;
                                 let p3 = [
                                     vf.normal[0] * 1.002 + vf.right_3d[0] * u + vf.up_3d[0] * v,
                                     vf.normal[1] * 1.002 + vf.right_3d[1] * u + vf.up_3d[1] * v,
@@ -1067,8 +1542,8 @@ fn render_orientation_cube(
                                 project(p3).0
                             })
                             .collect();
-                        if pts.len() >= 2 {
-                            painter.add(egui::Shape::line(pts, glyph_stroke));
+                        for seg in pts.windows(2) {
+                            painter.line_segment([seg[0], seg[1]], glyph_stroke);
                         }
                     }
                 }
@@ -1076,10 +1551,9 @@ fn render_orientation_cube(
         }
     }
 
-    for (ep, az, col) in axes {
-        if az >= 0.0 {
-            painter.line_segment([to_pos, ep], Stroke::new(1.5_f32, col));
-            painter.circle_filled(ep, 2.2, col);
+    for ax in &axes {
+        if ax.orb_z >= 0.0 {
+            draw_axis_stalk_and_orb(&painter, ax.start, ax.orb, ax.color, ax.label, true);
         }
     }
 
@@ -1092,10 +1566,20 @@ fn render_orientation_cube(
         consumed = true;
     } else if resp.clicked() {
         if let Some(pos) = resp.interact_pointer_pos() {
-            for vf in visible.iter().rev() {
-                if point_in_convex_quad(pos, &vf.quad) {
-                    actions.push(StudioAction::SnapCameraView(vf.snap.0, vf.snap.1));
+            let mut snapped = false;
+            for ax in axes.iter().rev() {
+                if ax.orb_z >= 0.0 && (pos - ax.orb).length() <= 6.5 {
+                    actions.push(StudioAction::SnapCameraView(ax.snap.0, ax.snap.1));
+                    snapped = true;
                     break;
+                }
+            }
+            if !snapped {
+                for vf in visible.iter().rev() {
+                    if point_in_convex_quad(pos, &vf.quad) {
+                        actions.push(StudioAction::SnapCameraView(vf.snap.0, vf.snap.1));
+                        break;
+                    }
                 }
             }
         }
@@ -1962,6 +2446,153 @@ mod tests {
         let _ = click_vp(&mut studio, &ctx, vp_rect, del_pt);
         assert_eq!(studio.scene.nodes.len(), count_before_dup);
         assert!(studio.scene.node_by_id(dup_id).is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cube_edge_on_label_culling_and_degenerate_quad_area() {
+        assert_eq!(cube_face_label_alpha(-0.5), 0.0);
+        assert_eq!(cube_face_label_alpha(0.0), 0.0);
+        assert_eq!(cube_face_label_alpha(0.30), 0.0);
+        let mid = cube_face_label_alpha(0.425);
+        assert!((mid - 0.5).abs() < 1e-4);
+        assert_eq!(cube_face_label_alpha(0.55), 1.0);
+        assert_eq!(cube_face_label_alpha(1.0), 1.0);
+
+        let degenerate = [
+            pos2(100.0, 100.0),
+            pos2(140.0, 100.0),
+            pos2(140.0, 100.05),
+            pos2(100.0, 100.05),
+        ];
+        assert!(quad_area_2d(&degenerate) < 4.0);
+
+        let valid = [
+            pos2(0.0, 0.0),
+            pos2(20.0, 0.0),
+            pos2(20.0, 20.0),
+            pos2(0.0, 20.0),
+        ];
+        assert!((quad_area_2d(&valid) - 400.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn orientation_cube_shapes_stay_clipped_within_expanded_cube_rect() {
+        let root = temp_dir("cube_clip");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(100.0, 40.0), vec2(800.0, 520.0));
+        let cube_rect = orientation_cube_rect(vp_rect);
+        let expected_clip = cube_rect.expand(4.0).intersect(vp_rect);
+
+        let mut actions = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        let full = ctx.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_3d_viewport_overlay(
+                    &mut studio,
+                    ui,
+                    vp_rect,
+                    60.0,
+                    "Vulkan",
+                    0.78,
+                    0.025,
+                    &mut actions,
+                );
+            });
+        });
+
+        let cube_clipped_count = full
+            .shapes
+            .iter()
+            .filter(|cs| {
+                (cs.clip_rect.min.x - expected_clip.min.x).abs() < 0.5
+                    && (cs.clip_rect.max.x - expected_clip.max.x).abs() < 0.5
+                    && (cs.clip_rect.min.y - expected_clip.min.y).abs() < 0.5
+                    && (cs.clip_rect.max.y - expected_clip.max.y).abs() < 0.5
+            })
+            .count();
+        assert!(cube_clipped_count > 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dynamic_thumbstick_axis_math_and_lifecycle() {
+        let origin = pos2(200.0, 400.0);
+        let (cur_up, axis_up) = compute_thumbstick_drag(origin, pos2(200.0, 356.0), 44.0);
+        assert!((cur_up.y - 356.0).abs() < 1e-3);
+        assert!(axis_up[0].abs() < 1e-4);
+        assert!((axis_up[1] - 1.0).abs() < 1e-4);
+
+        let (cur_right, axis_right) = compute_thumbstick_drag(origin, pos2(320.0, 400.0), 44.0);
+        assert!((cur_right.x - 244.0).abs() < 1e-3);
+        assert!((axis_right[0] - 1.0).abs() < 1e-4);
+        assert!(axis_right[1].abs() < 1e-4);
+
+        let (cur_diag, axis_diag) = compute_thumbstick_drag(origin, pos2(300.0, 300.0), 44.0);
+        assert!(((cur_diag - origin).length() - 44.0).abs() < 1e-2);
+        assert!(axis_diag[0] > 0.7 && axis_diag[1] > 0.7);
+
+        let root = temp_dir("thumbstick_lifecycle");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(100.0, 40.0), vec2(800.0, 520.0));
+        let zone = thumbstick_activation_rect(vp_rect);
+        let start = zone.center();
+        let dragged = pos2(start.x + 22.0, start.y - 22.0);
+
+        let _ = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+        assert!(!editor_thumbstick_active(&ctx));
+        assert_eq!(editor_thumbstick_axis(&ctx), [0.0, 0.0]);
+
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!editor_thumbstick_active(&ctx));
+
+        let (drag_actions, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(dragged)],
+        );
+        assert!(editor_thumbstick_active(&ctx));
+        let ax = editor_thumbstick_axis(&ctx);
+        assert!(ax[0] > 0.35 && ax[1] > 0.35);
+        assert!(!drag_actions.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))));
+
+        let (rel_actions, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(dragged),
+                egui::Event::PointerButton {
+                    pos: dragged,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(!editor_thumbstick_active(&ctx));
+        assert_eq!(editor_thumbstick_axis(&ctx), [0.0, 0.0]);
+        assert!(!rel_actions.iter().any(|a| matches!(a, StudioAction::TapPick3D(_, _))));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -10,6 +10,12 @@ use std::ops::RangeInclusive;
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsScope {
+    Studio,
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
     General,
     Viewport,
@@ -20,6 +26,20 @@ pub enum SettingsCategory {
     Project,
     Export,
 }
+
+pub const STUDIO_CATEGORIES: &'static [SettingsCategory] = &[
+    SettingsCategory::General,
+    SettingsCategory::Viewport,
+    SettingsCategory::Camera,
+    SettingsCategory::Editor,
+];
+
+pub const PROJECT_CATEGORIES: &'static [SettingsCategory] = &[
+    SettingsCategory::Project,
+    SettingsCategory::Rendering,
+    SettingsCategory::Physics,
+    SettingsCategory::Export,
+];
 
 impl SettingsCategory {
     pub const ALL: &'static [SettingsCategory] = &[
@@ -356,6 +376,20 @@ impl StudioSettings {
             SettingsCategory::Project | SettingsCategory::Export => return false,
         }
         true
+    }
+
+    pub fn categories_modified(&self, categories: &[SettingsCategory]) -> bool {
+        categories.iter().any(|&cat| self.category_is_modified(cat))
+    }
+
+    pub fn reset_categories(&mut self, categories: &[SettingsCategory]) -> bool {
+        let mut any = false;
+        for &cat in categories {
+            if self.reset_category(cat) {
+                any = true;
+            }
+        }
+        any
     }
 
     pub fn reset_all(&mut self) -> bool {
@@ -1082,8 +1116,11 @@ fn render_category_content(
     changed
 }
 
-pub fn render_settings_modal(
+fn render_scoped_settings_modal(
     ctx: &egui::Context,
+    modal_id: &str,
+    title: &str,
+    categories: &[SettingsCategory],
     open: &mut bool,
     active_tab: &mut SettingsCategory,
     settings: &mut StudioSettings,
@@ -1091,8 +1128,11 @@ pub fn render_settings_modal(
     project_path: &str,
     on_export_requested: &mut bool,
 ) -> bool {
-    if !*open {
+    if !*open || categories.is_empty() {
         return false;
+    }
+    if !categories.contains(active_tab) {
+        *active_tab = categories[0];
     }
 
     let mut changed = false;
@@ -1100,13 +1140,13 @@ pub fn render_settings_modal(
     let mut footer_close = false;
     let mut footer_reset_all = false;
     let mut footer_reset_tab = false;
-    let all_modified = settings.is_modified();
+    let scope_modified = settings.categories_modified(categories);
     let tab_modified = settings.category_is_modified(*active_tab);
 
     let outcome = show_draggable_modal(
         ctx,
-        "bbe_studio_settings_modal",
-        &format!("{}  Studio Settings", icons::SETTINGS),
+        modal_id,
+        title,
         vec2(620.0, 440.0),
         false,
         |ui| {
@@ -1118,7 +1158,10 @@ pub fn render_settings_modal(
             };
             let sidebar_rect = Rect::from_min_max(
                 body_rect.min,
-                pos2((body_rect.left() + sidebar_w).min(body_rect.right() - 120.0), body_rect.max.y),
+                pos2(
+                    (body_rect.left() + sidebar_w).min(body_rect.right() - 120.0),
+                    body_rect.max.y,
+                ),
             );
             let divider_x = sidebar_rect.right() + 4.0;
             let content_rect = Rect::from_min_max(
@@ -1137,11 +1180,11 @@ pub fn render_settings_modal(
             ui.scope_builder(UiBuilder::new().max_rect(sidebar_rect), |ui| {
                 ui.shrink_clip_rect(sidebar_rect);
                 ScrollArea::vertical()
-                    .id_salt("bbe_settings_sidebar_scroll")
+                    .id_salt((modal_id, "sidebar_scroll"))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        for &cat in SettingsCategory::ALL {
+                        for &cat in categories {
                             let selected = *active_tab == cat;
                             let modified = settings.category_is_modified(cat);
                             let row_w = ui.available_width();
@@ -1206,7 +1249,7 @@ pub fn render_settings_modal(
                 ui.scope_builder(UiBuilder::new().max_rect(content_rect), |ui| {
                     ui.shrink_clip_rect(content_rect);
                     ScrollArea::vertical()
-                        .id_salt(("bbe_settings_content_scroll", *active_tab as u8))
+                        .id_salt((modal_id, "content_scroll", *active_tab as u8))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -1243,7 +1286,7 @@ pub fn render_settings_modal(
             let reset_all_btn = Button::new(
                 RichText::new(format!("{} Reset All", icons::ROTATE_CCW))
                     .size(10.0)
-                    .color(if all_modified {
+                    .color(if scope_modified {
                         Palette::TEXT_PRIMARY
                     } else {
                         Palette::TEXT_MUTED
@@ -1253,8 +1296,8 @@ pub fn render_settings_modal(
             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
             .corner_radius(CornerRadius::same(5));
             if ui
-                .add_enabled(all_modified, reset_all_btn)
-                .on_hover_text("Restore all settings to factory defaults")
+                .add_enabled(scope_modified, reset_all_btn)
+                .on_hover_text("Restore settings in this dialog to factory defaults")
                 .clicked()
             {
                 footer_reset_all = true;
@@ -1285,7 +1328,7 @@ pub fn render_settings_modal(
     if footer_close {
         close_requested = true;
     }
-    if footer_reset_all && settings.reset_all() {
+    if footer_reset_all && settings.reset_categories(categories) {
         changed = true;
     }
     if footer_reset_tab && settings.reset_category(*active_tab) {
@@ -1297,6 +1340,73 @@ pub fn render_settings_modal(
     }
 
     changed
+}
+
+pub fn render_studio_settings_modal(
+    ctx: &egui::Context,
+    open: &mut bool,
+    active_tab: &mut SettingsCategory,
+    settings: &mut StudioSettings,
+) -> bool {
+    let mut unused_export = false;
+    render_scoped_settings_modal(
+        ctx,
+        "bbe_studio_settings_modal",
+        &format!("{}  Studio Settings", icons::SETTINGS),
+        STUDIO_CATEGORIES,
+        open,
+        active_tab,
+        settings,
+        "",
+        "",
+        &mut unused_export,
+    )
+}
+
+pub fn render_project_settings_modal(
+    ctx: &egui::Context,
+    open: &mut bool,
+    active_tab: &mut SettingsCategory,
+    settings: &mut StudioSettings,
+    project_name: &str,
+    project_path: &str,
+    on_export_requested: &mut bool,
+) -> bool {
+    render_scoped_settings_modal(
+        ctx,
+        "bbe_project_settings_modal",
+        &format!("{}  Project Settings", icons::SLIDERS_HORIZONTAL),
+        PROJECT_CATEGORIES,
+        open,
+        active_tab,
+        settings,
+        project_name,
+        project_path,
+        on_export_requested,
+    )
+}
+
+pub fn render_settings_modal(
+    ctx: &egui::Context,
+    open: &mut bool,
+    active_tab: &mut SettingsCategory,
+    settings: &mut StudioSettings,
+    project_name: &str,
+    project_path: &str,
+    on_export_requested: &mut bool,
+) -> bool {
+    render_scoped_settings_modal(
+        ctx,
+        "bbe_studio_settings_modal",
+        &format!("{}  Studio Settings", icons::SETTINGS),
+        SettingsCategory::ALL,
+        open,
+        active_tab,
+        settings,
+        project_name,
+        project_path,
+        on_export_requested,
+    )
 }
 
 #[cfg(test)]

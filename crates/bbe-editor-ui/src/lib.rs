@@ -13,7 +13,7 @@ mod properties;
 pub mod settings;
 pub mod studio;
 pub mod theme;
-mod viewport;
+pub mod viewport;
 
 pub use color_picker::{
     ActiveColorPicker, ColorPickerOutcome, ColorTarget, ColorWheelPickerState, hsv_to_rgb,
@@ -26,8 +26,8 @@ pub use modal::{
 };
 pub use model::*;
 pub use studio::{
-    BbeStudioUi, BottomTab, ConsoleEntry, ConsoleLevel, DockRects, DockSplitter, PanelLayoutState,
-    ScriptTab, SettingsTab, StudioAction, StudioFrameOutput, compute_dock_rects,
+    BbeStudioUi, BottomTab, ConsoleEntry, ConsoleLevel, DockRects, DockSplitter, ImportRequestKind,
+    PanelLayoutState, ScriptTab, SettingsTab, StudioAction, StudioFrameOutput, compute_dock_rects,
 };
 pub use theme::{DockMetrics, Palette, apply_studio_theme};
 
@@ -1294,6 +1294,191 @@ mod tests {
         let _ = click_point(&mut studio, &ctx, [1280, 720], 1.0, leave_pt);
         assert!(studio.active_project.is_none());
         assert!(!studio.confirm_quit_open);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn studio_and_project_settings_modals_are_strictly_separated() {
+        let root = temp_storage_dir("separated_settings");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let proj = studio
+            .storage
+            .create_project("SepSettings", "empty_3d")
+            .expect("create");
+        studio.open_created_project(proj, "empty_3d");
+
+        assert_eq!(
+            settings::STUDIO_CATEGORIES,
+            &[
+                settings::SettingsCategory::General,
+                settings::SettingsCategory::Viewport,
+                settings::SettingsCategory::Camera,
+                settings::SettingsCategory::Editor,
+            ]
+        );
+        assert_eq!(
+            settings::PROJECT_CATEGORIES,
+            &[
+                settings::SettingsCategory::Project,
+                settings::SettingsCategory::Rendering,
+                settings::SettingsCategory::Physics,
+                settings::SettingsCategory::Export,
+            ]
+        );
+
+        let ctx = egui::Context::default();
+        let screen = [1024, 600];
+
+        studio.settings_modal = true;
+        studio.settings_tab = settings::SettingsCategory::Rendering;
+        let _ = run_headless_frame(&mut studio, &ctx, screen, 1.0);
+        let (_, full) = run_headless_frame_with_events(&mut studio, &ctx, screen, 1.0, Vec::new());
+        let mut studio_texts = Vec::new();
+        collect_shape_texts(&full.shapes, &mut studio_texts);
+        assert!(studio_texts.iter().any(|t| t.contains("Studio Settings")), "texts={:?}", studio_texts);
+        assert!(studio_texts.iter().any(|t| t == "General"));
+        assert!(studio_texts.iter().any(|t| t == "Viewport"));
+        assert!(!studio_texts.iter().any(|t| t == "Rendering"));
+        assert!(!studio_texts.iter().any(|t| t == "Physics"));
+        assert!(!studio_texts.iter().any(|t| t == "Export"));
+        assert!(!studio_texts.iter().any(|t| t.contains("Bloom")));
+        assert_eq!(studio.settings_tab, settings::SettingsCategory::General);
+
+        studio.settings_modal = false;
+        studio.project_settings_open = true;
+        studio.project_settings_tab = settings::SettingsCategory::General;
+        let _ = run_headless_frame(&mut studio, &ctx, screen, 1.0);
+        let (_, full_proj) =
+            run_headless_frame_with_events(&mut studio, &ctx, screen, 1.0, Vec::new());
+        let mut proj_texts = Vec::new();
+        collect_shape_texts(&full_proj.shapes, &mut proj_texts);
+        assert!(proj_texts.iter().any(|t| t.contains("Project Settings")), "texts={:?}", proj_texts);
+        assert!(proj_texts.iter().any(|t| t == "Project"));
+        assert!(proj_texts.iter().any(|t| t == "Rendering"));
+        assert!(proj_texts.iter().any(|t| t == "Physics"));
+        assert!(proj_texts.iter().any(|t| t == "Export"));
+        assert!(!proj_texts.iter().any(|t| t == "Viewport"));
+        assert!(!proj_texts.iter().any(|t| t == "Camera"));
+        assert_eq!(
+            studio.project_settings_tab,
+            settings::SettingsCategory::Project
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hamburger_menu_actions_panel_restore_and_import_kinds() {
+        let root = temp_storage_dir("hamburger_menu");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let proj = studio
+            .storage
+            .create_project("MenuCheck", "empty_3d")
+            .expect("create");
+        studio.open_created_project(proj, "empty_3d");
+
+        let ctx = egui::Context::default();
+        let screen = [1280, 720];
+
+        studio.hamburger_menu_open = true;
+        let _ = run_headless_frame(&mut studio, &ctx, screen, 1.0);
+        let (_, full) = run_headless_frame_with_events(&mut studio, &ctx, screen, 1.0, Vec::new());
+        let model_pt = find_text_rect_in_shapes(&full.shapes, "Import 3D Model (.glb / .fbx / .obj)", None)
+            .expect("Import 3D Model row")
+            .center();
+        let _ = click_point(&mut studio, &ctx, screen, 1.0, model_pt);
+        assert!(studio.pending_import_request);
+        assert_eq!(studio.pending_import_kind, Some(ImportRequestKind::Model3D));
+        assert_eq!(studio.take_import_request_kind(), Some(ImportRequestKind::Model3D));
+        assert!(!studio.pending_import_request);
+        assert!(studio.pending_import_kind.is_none());
+        assert!(!studio.hamburger_menu_open);
+
+        studio.hamburger_menu_open = true;
+        let _ = run_headless_frame(&mut studio, &ctx, screen, 1.0);
+        let (_, full) = run_headless_frame_with_events(&mut studio, &ctx, screen, 1.0, Vec::new());
+        let pack_pt =
+            find_text_rect_in_shapes(&full.shapes, "Import Asset Pack (.bbpak / .zip)", None)
+                .expect("Import Asset Pack row")
+                .center();
+        let _ = click_point(&mut studio, &ctx, screen, 1.0, pack_pt);
+        assert_eq!(
+            studio.take_import_request_kind(),
+            Some(ImportRequestKind::AssetPack)
+        );
+
+        studio.hamburger_menu_open = true;
+        let mut back_actions = Vec::new();
+        assert!(studio.handle_back_pressed(&ctx, &mut back_actions));
+        assert!(!studio.hamburger_menu_open);
+
+        assert!(studio.is_panel_open(dock::DockPanelId::Explorer));
+        studio.toggle_panel(dock::DockPanelId::Explorer);
+        assert!(!studio.is_panel_open(dock::DockPanelId::Explorer));
+        studio.restore_panel(dock::DockPanelId::Explorer);
+        assert!(studio.is_panel_open(dock::DockPanelId::Explorer));
+
+        studio.toggle_panel(dock::DockPanelId::Properties);
+        assert!(!studio.is_panel_open(dock::DockPanelId::Properties));
+        studio.reset_panel_layout();
+        assert!(studio.is_panel_open(dock::DockPanelId::Properties));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mesh_path_defaults_roundtrips_and_propagates_to_live_scene() {
+        assert_eq!(MeshProps::default().mesh_path, None);
+        let legacy: MeshProps = serde_json::from_str(
+            r#"{"primitive":"Cube","cast_shadows":true,"receive_shadows":true,"double_sided":false}"#,
+        )
+        .expect("legacy mesh json");
+        assert_eq!(legacy.mesh_path, None);
+
+        let with_path = MeshProps {
+            mesh_path: Some("assets/models/hero.glb".to_owned()),
+            ..MeshProps::default()
+        };
+        let encoded = serde_json::to_string(&with_path).expect("encode");
+        let decoded: MeshProps = serde_json::from_str(&encoded).expect("decode");
+        assert_eq!(decoded.mesh_path.as_deref(), Some("assets/models/hero.glb"));
+
+        let root = temp_storage_dir("mesh_path_live");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let proj = studio
+            .storage
+            .create_project("MeshPathProj", "empty_3d")
+            .expect("create");
+        studio.open_created_project(proj, "empty_3d");
+        let cube_id = studio.scene.add_node(NodeKind::Cube, Some(1));
+        if let Some(node) = studio.scene.node_by_id_mut(cube_id) {
+            node.mesh.mesh_path = Some("assets/models/hero.glb".to_owned());
+        }
+        studio.scene.select_node(Some(cube_id));
+        studio.selected_node_id = Some(cube_id);
+
+        let mut params = bbe_renderer::LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        let obj = params
+            .objects
+            .iter()
+            .find(|o| o.id == cube_id as u64)
+            .expect("cube object");
+        assert_eq!(obj.mesh_path.as_deref(), Some("assets/models/hero.glb"));
+
+        studio.properties_filter = "mesh".to_owned();
+        let ctx = egui::Context::default();
+        let _ = run_headless_frame(&mut studio, &ctx, [1280, 900], 1.0);
+        let (_, full) =
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 900], 1.0, Vec::new());
+        let mut texts = Vec::new();
+        collect_shape_texts(&full.shapes, &mut texts);
+        assert!(
+            texts.iter().any(|t| t.contains("hero.glb")),
+            "expected hero.glb in {:?}",
+            texts
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

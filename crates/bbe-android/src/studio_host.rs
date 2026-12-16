@@ -1,11 +1,13 @@
 use bbe_assets::file_manager::{AssetFileKind, ClipboardMode, FileEntry, ProjectFileManager};
+use bbe_assets::mesh_import::{is_supported_model_extension, load_model_file};
 use bbe_editor_ui::file_browser::{FileBrowserAction, FileBrowserEntry};
 use bbe_editor_ui::settings::StudioSettings;
 use bbe_editor_ui::{
-    BbeStudioUi, NodeKind, SceneDocument, StudioAction, StudioFrameOutput, WorkspaceMode,
+    BbeStudioUi, ImportRequestKind, NodeKind, SceneDocument, StudioAction, StudioFrameOutput,
+    WorkspaceMode,
 };
 use bbe_engine::playtest::TriggerZoneConfig;
-use bbe_renderer::{LiveLight, LiveSceneObject, LiveSceneParams, SceneObjectMaterial};
+use bbe_renderer::{CpuMesh, LiveLight, LiveSceneObject, LiveSceneParams, SceneObjectMaterial};
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
 use jni::sys::{jboolean, jfloat, jint};
@@ -86,6 +88,218 @@ fn ui_control_rect_logical(
     egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
 }
 
+
+struct LiveParticle {
+    pos: [f32; 3],
+    vel: [f32; 3],
+    age: f32,
+    max_life: f32,
+    size: f32,
+    color: [f32; 4],
+}
+
+struct EditorParticleSim {
+    particles: Vec<LiveParticle>,
+    accum: HashMap<u32, f32>,
+    rng: u64,
+    last_burst_timer: f32,
+}
+
+impl EditorParticleSim {
+    fn new() -> Self {
+        Self {
+            particles: Vec::with_capacity(256),
+            accum: HashMap::new(),
+            rng: 0x5EED_BBE1_2026_1216,
+            last_burst_timer: 0.0,
+        }
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        ((x >> 40) as u32) as f32 / ((1u32 << 24) as f32)
+    }
+
+    fn spawn_from_node(&mut self, scene: &SceneDocument, node_id: u32, count: usize) {
+        let Some(node) = scene.node_by_id(node_id) else {
+            return;
+        };
+        if node.kind != NodeKind::ParticleEmitter {
+            return;
+        }
+        let origin = scene.world_transform(node_id).position;
+        let p = &node.particles;
+        let max_life = p.lifetime.clamp(0.15, 10.0);
+        let speed = p.speed.clamp(0.1, 30.0);
+        let spread_rad = p.spread_deg.clamp(0.0, 180.0).to_radians();
+        let size = p.size.clamp(0.03, 2.5);
+        for _ in 0..count {
+            if self.particles.len() >= 512 {
+                self.particles.remove(0);
+            }
+            let u1 = self.next_f32();
+            let u2 = self.next_f32();
+            let u3 = self.next_f32();
+            let theta = u1 * std::f32::consts::TAU;
+            let phi = u2 * spread_rad;
+            let dir = [
+                phi.sin() * theta.cos(),
+                phi.cos(),
+                phi.sin() * theta.sin(),
+            ];
+            let spd = speed * (0.72 + 0.56 * u3);
+            let life_jitter = 0.8 + 0.4 * self.next_f32();
+            self.particles.push(LiveParticle {
+                pos: origin,
+                vel: [dir[0] * spd, dir[1] * spd, dir[2] * spd],
+                age: 0.0,
+                max_life: max_life * life_jitter,
+                size,
+                color: p.color,
+            });
+        }
+    }
+
+    fn step(
+        &mut self,
+        scene: &SceneDocument,
+        selected_id: Option<u32>,
+        burst_timer: f32,
+        dt: f32,
+    ) {
+        let burst_triggered = burst_timer > self.last_burst_timer + 1e-4;
+        self.last_burst_timer = burst_timer;
+
+        if burst_triggered {
+            let mut spawned_any = false;
+            if let Some(sid) = selected_id {
+                if let Some(node) = scene.node_by_id(sid) {
+                    if node.kind == NodeKind::ParticleEmitter {
+                        let count = node.particles.burst_count.clamp(8, 96) as usize;
+                        self.spawn_from_node(scene, sid, count);
+                        spawned_any = true;
+                    }
+                }
+            }
+            if !spawned_any {
+                let emitters: Vec<(u32, usize)> = scene
+                    .nodes
+                    .iter()
+                    .filter(|n| {
+                        n.kind == NodeKind::ParticleEmitter && scene.is_effectively_visible(n.id)
+                    })
+                    .map(|n| (n.id, n.particles.burst_count.clamp(8, 64) as usize))
+                    .collect();
+                for (nid, count) in emitters {
+                    self.spawn_from_node(scene, nid, count);
+                }
+            }
+        }
+
+        let mut gravity_default = -4.5f32;
+        let continuous: Vec<(u32, f32, f32)> = scene
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.kind == NodeKind::ParticleEmitter
+                    && scene.is_effectively_visible(n.id)
+                    && n.particles.playing
+                    && n.particles.emission_rate > 0.0
+            })
+            .map(|n| (n.id, n.particles.emission_rate.clamp(0.0, 120.0), n.particles.gravity))
+            .collect();
+
+        if let Some((_, _, g)) = continuous.first() {
+            gravity_default = *g;
+        }
+        for (nid, rate, _) in continuous {
+            let acc = self.accum.entry(nid).or_insert(0.0);
+            *acc += rate * dt;
+            let n_spawn = (*acc).floor() as usize;
+            if n_spawn > 0 {
+                *acc -= n_spawn as f32;
+                self.spawn_from_node(scene, nid, n_spawn.min(16));
+            }
+        }
+
+        for pt in &mut self.particles {
+            pt.age += dt;
+            pt.vel[1] += gravity_default * dt;
+            pt.pos[0] += pt.vel[0] * dt;
+            pt.pos[1] += pt.vel[1] * dt;
+            pt.pos[2] += pt.vel[2] * dt;
+        }
+        self.particles.retain(|pt| pt.age < pt.max_life);
+    }
+
+    fn render_overlay(
+        &self,
+        ctx: &egui::Context,
+        vp_rect_logical: [f32; 4],
+        view_proj: [[f32; 4]; 4],
+    ) {
+        if self.particles.is_empty() {
+            return;
+        }
+        let [vx, vy, vw, vh] = vp_rect_logical;
+        if vw < 4.0 || vh < 4.0 {
+            return;
+        }
+        let vp_rect = egui::Rect::from_min_size(egui::pos2(vx, vy), egui::vec2(vw, vh));
+        let painter = ctx
+            .layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("bbe_editor_particles"),
+            ))
+            .with_clip_rect(vp_rect);
+        let c0 = view_proj[0];
+        let c1 = view_proj[1];
+        let c2 = view_proj[2];
+        let c3 = view_proj[3];
+        for pt in &self.particles {
+            let x = pt.pos[0];
+            let y = pt.pos[1];
+            let z = pt.pos[2];
+            let clip_x = c0[0] * x + c1[0] * y + c2[0] * z + c3[0];
+            let clip_y = c0[1] * x + c1[1] * y + c2[1] * z + c3[1];
+            let clip_w = c0[3] * x + c1[3] * y + c2[3] * z + c3[3];
+            if clip_w <= 0.12 {
+                continue;
+            }
+            let ndc_x = clip_x / clip_w;
+            let ndc_y = clip_y / clip_w;
+            if ndc_x < -1.15 || ndc_x > 1.15 || ndc_y < -1.15 || ndc_y > 1.15 {
+                continue;
+            }
+            let sx = vx + (ndc_x * 0.5 + 0.5) * vw;
+            let sy = vy + (0.5 - ndc_y * 0.5) * vh;
+            let t = (pt.age / pt.max_life).clamp(0.0, 1.0);
+            let alpha = ((1.0 - t) * pt.color[3].clamp(0.2, 1.0)).clamp(0.0, 1.0);
+            let radius = ((pt.size * vh * 0.45) / clip_w).clamp(2.2, 26.0) * (1.0 - 0.35 * t);
+            let r = (pt.color[0].clamp(0.0, 1.0) * 255.0) as u8;
+            let g = (pt.color[1].clamp(0.0, 1.0) * 255.0) as u8;
+            let b = (pt.color[2].clamp(0.0, 1.0) * 255.0) as u8;
+            let outer_a = (alpha * 0.34 * 255.0) as u8;
+            let core_a = (alpha * 0.92 * 255.0) as u8;
+            let pos = egui::pos2(sx, sy);
+            painter.circle_filled(
+                pos,
+                radius * 1.65,
+                egui::Color32::from_rgba_unmultiplied(r, g, b, outer_a),
+            );
+            painter.circle_filled(
+                pos,
+                radius,
+                egui::Color32::from_rgba_unmultiplied(r, g, b, core_a),
+            );
+        }
+    }
+}
+
 struct StudioHost {
     egui_ctx: egui::Context,
     ui: BbeStudioUi,
@@ -111,6 +325,11 @@ struct StudioHost {
     file_manager_project: Option<String>,
     cached_render_params: LiveSceneParams,
     cached_render_params_valid: bool,
+    suppress_next_tap_pick: bool,
+    pending_import_kind_host: Option<ImportRequestKind>,
+    loaded_custom_meshes: HashMap<String, CpuMesh>,
+    particle_sim: EditorParticleSim,
+    last_view_proj: [[f32; 4]; 4],
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -145,6 +364,16 @@ impl StudioHost {
             file_manager_project: None,
             cached_render_params: LiveSceneParams::default(),
             cached_render_params_valid: false,
+            suppress_next_tap_pick: false,
+            pending_import_kind_host: None,
+            loaded_custom_meshes: HashMap::new(),
+            particle_sim: EditorParticleSim::new(),
+            last_view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -254,7 +483,8 @@ impl StudioHost {
     }
 
     fn process_file_browser_actions(&mut self) {
-        if self.ui.take_import_request() {
+        if let Some(kind) = self.ui.take_import_request_kind() {
+            self.pending_import_kind_host = Some(kind);
             IMPORT_REQUESTED.store(true, Ordering::Release);
         }
         let actions = self.ui.drain_file_actions();
@@ -458,8 +688,66 @@ impl StudioHost {
             .and_then(|fm| fm.import_bytes_into_current(filename, data));
         match res {
             Ok(dst_rel) => {
+                let _requested_kind = self.pending_import_kind_host.take();
                 let display = dst_rel.rsplit('/').next().unwrap_or(filename);
                 self.sync_file_browser();
+                let ext = Path::new(display)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("");
+                if is_supported_model_extension(ext) {
+                    let abs_opt = self
+                        .file_manager
+                        .as_ref()
+                        .map(|fm| fm.root().join(&dst_rel));
+                    if let Some(abs_path) = abs_opt {
+                        match load_model_file(&abs_path) {
+                            Ok(imported) => {
+                                let v_count = imported.positions.len();
+                                let t_count = imported.indices.len() / 3;
+                                self.loaded_custom_meshes.insert(
+                                    dst_rel.clone(),
+                                    CpuMesh {
+                                        positions: imported.positions,
+                                        normals: imported.normals,
+                                        indices: imported.indices,
+                                    },
+                                );
+                                let stem = Path::new(display)
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("ImportedModel");
+                                self.ui.push_undo();
+                                let new_id = self.ui.scene.add_node(NodeKind::Cube, None);
+                                if let Some(node) = self.ui.scene.node_by_id_mut(new_id) {
+                                    node.name = stem.to_string();
+                                    node.mesh.mesh_path = Some(dst_rel.clone());
+                                }
+                                self.ui.selected_node_id = Some(new_id);
+                                self.ui.scene.select_node(Some(new_id));
+                                self.ui.dirty = true;
+                                self.ui.bump_scene_revision();
+                                self.ui.file_browser.set_status_toast(
+                                    format!("Imported 3D model {display} ({t_count} tris)"),
+                                    toast_exp,
+                                );
+                                self.ui.log_info(format!(
+                                    "Imported 3D model '{dst_rel}' ({v_count} verts, {t_count} tris)"
+                                ));
+                                return true;
+                            }
+                            Err(err) => {
+                                self.ui.file_browser.set_status_toast(
+                                    format!("Saved {display} (mesh load: {err})"),
+                                    toast_exp,
+                                );
+                                self.ui.log_error(format!("3D model parse failed for '{dst_rel}': {err}"));
+                                return true;
+                            }
+                        }
+                    }
+                }
                 self.ui
                     .file_browser
                     .set_status_toast(format!("Imported {display}"), toast_exp);
@@ -534,12 +822,68 @@ impl StudioHost {
         }
     }
 
+    fn sync_custom_meshes(&mut self, params: &mut LiveSceneParams) {
+        let project_root = self
+            .file_manager
+            .as_ref()
+            .map(|fm| fm.root().to_path_buf())
+            .or_else(|| {
+                self.ui
+                    .active_project
+                    .as_deref()
+                    .map(|p| self.ui.storage.project_dir(p))
+            });
+        let needed: Vec<String> = self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| self.ui.scene.is_effectively_visible(n.id))
+            .filter_map(|n| n.mesh.mesh_path.clone())
+            .collect();
+        params.custom_meshes.clear();
+        for key in needed {
+            if !self.loaded_custom_meshes.contains_key(&key) {
+                let p = Path::new(&key);
+                let abs = if p.is_absolute() {
+                    p.to_path_buf()
+                } else if let Some(root) = project_root.as_ref() {
+                    root.join(p)
+                } else {
+                    p.to_path_buf()
+                };
+                if let Ok(imported) = load_model_file(&abs) {
+                    self.loaded_custom_meshes.insert(
+                        key.clone(),
+                        CpuMesh {
+                            positions: imported.positions,
+                            normals: imported.normals,
+                            indices: imported.indices,
+                        },
+                    );
+                }
+            }
+            if let Some(mesh) = self.loaded_custom_meshes.get(&key) {
+                params.custom_meshes.insert(key, mesh.clone());
+            }
+        }
+    }
+
     fn sync_selection_highlight(&mut self, params: &mut LiveSceneParams) {
         self.ui.sync_selection_with_explorer();
         params.selected_ids.clear();
         if !self.ui.playtest_running {
             for id in self.ui.scene.effective_selected_ids() {
-                params.selected_ids.push(id as u64);
+                let uid = id as u64;
+                if !params.selected_ids.contains(&uid) {
+                    params.selected_ids.push(uid);
+                }
+                for mid in self.ui.scene.descendant_mesh_ids(id) {
+                    let umid = mid as u64;
+                    if !params.selected_ids.contains(&umid) {
+                        params.selected_ids.push(umid);
+                    }
+                }
             }
         }
         params.highlight_selected =
@@ -710,6 +1054,7 @@ impl StudioHost {
         let pos = egui::pos2(x_px / ppp, y_px / ppp);
         match action {
             0 => {
+                self.suppress_next_tap_pick = false;
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -732,6 +1077,7 @@ impl StudioHost {
                 self.pending_events.push(egui::Event::PointerGone);
             }
             3 => {
+                self.suppress_next_tap_pick = true;
                 let offscreen = egui::pos2(-10_000.0, -10_000.0);
                 self.pending_events.push(egui::Event::PointerGone);
                 self.pending_events.push(egui::Event::PointerButton {
@@ -953,6 +1299,9 @@ impl StudioHost {
                     }
                 }
                 StudioAction::TapPick3D(nx, ny) => {
+                    if self.suppress_next_tap_pick {
+                        continue;
+                    }
                     let hit = scene.pick_node(nx, ny);
                     let new_sel = hit.map(|id| id as u32);
                     if self.ui.selected_node_id != new_sel {
@@ -1154,6 +1503,7 @@ impl StudioHost {
                                 node.material.base_color[1] * emissive_scale,
                                 node.material.base_color[2] * emissive_scale,
                             ],
+                            mesh_path: node.mesh.mesh_path.clone(),
                         });
                     }
                 }
@@ -1340,16 +1690,34 @@ impl StudioHost {
             wants_keyboard: false,
             actions: Vec::new(),
         };
+        let vp_mat_for_particles = self.last_view_proj;
+        let vp_rect_for_particles = self.last_viewport_rect_logical;
+        self.particle_sim.step(
+            &self.ui.scene,
+            self.ui.selected_node_id,
+            self.ui.particle_burst_timer,
+            dt,
+        );
+        let particle_sim_ref = &self.particle_sim;
+        let ui_ref = &mut self.ui;
+        let smoothed_fps = self.smoothed_fps;
         let full_output = self.egui_ctx.run(raw_input, |ctx| {
-            frame_out = self.ui.update_frame(
+            frame_out = ui_ref.update_frame(
                 ctx,
                 [screen_w, screen_h],
                 ppp,
-                self.smoothed_fps,
+                smoothed_fps,
                 backend_label,
                 yaw,
                 pitch,
             );
+            let live_vp = frame_out
+                .viewport_rect_px
+                .map(|[vx, vy, vw, vh]| [vx / ppp, vy / ppp, vw / ppp, vh / ppp])
+                .unwrap_or(vp_rect_for_particles);
+            if !ui_ref.playtest_running {
+                particle_sim_ref.render_overlay(ctx, live_vp, vp_mat_for_particles);
+            }
         });
 
         self.ensure_file_manager();
@@ -1392,13 +1760,35 @@ impl StudioHost {
                         ) && !n.kind.is_ui()
                             && !n.kind.is_2d()
                     })
-                    .map(|n| n.transform.position)
+                    .map(|n| self.ui.scene.world_transform(n.id).position)
             };
 
             self.apply_studio_actions(&mut scene, frame_out.actions);
+            if !self.ui.playtest_running
+                && bbe_editor_ui::viewport::editor_thumbstick_active(&self.egui_ctx)
+            {
+                let axis = bbe_editor_ui::viewport::editor_thumbstick_axis(&self.egui_ctx);
+                if axis[0].abs() > 0.01 || axis[1].abs() > 0.01 {
+                    let yaw_rad = scene.params.camera_yaw;
+                    let fwd = [-yaw_rad.sin(), 0.0, -yaw_rad.cos()];
+                    let right = [yaw_rad.cos(), 0.0, -yaw_rad.sin()];
+                    let speed = (scene.params.camera_dist * 0.85).clamp(3.0, 24.0)
+                        * self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
+                    let dx = (right[0] * axis[0] + fwd[0] * axis[1]) * speed * dt;
+                    let dz = (right[2] * axis[0] + fwd[2] * axis[1]) * speed * dt;
+                    scene.params.camera_target[0] += dx;
+                    scene.params.camera_target[2] += dz;
+                    scene.params.focus_target_goal = None;
+                    scene.params.focus_distance_goal = None;
+                    if self.ui.camera_locked_to_selection {
+                        self.ui.camera_locked_to_selection = false;
+                    }
+                }
+            }
             self.apply_pending_storage_root_if_idle();
             self.sync_selection_highlight(&mut scene.params);
             self.sync_camera_lock_and_tick(&mut scene, dt);
+            self.last_view_proj = scene.params.view_proj_matrix(scene.aspect);
 
             if self.ui.playtest_running {
                 self.last_synced_playtest = true;
@@ -1445,13 +1835,9 @@ impl StudioHost {
                 if needs_full_sync {
                     self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
+                    self.sync_custom_meshes(&mut scene.params);
                     self.sync_selection_highlight(&mut scene.params);
                     scene.parent_map.clear();
-                    for node in &self.ui.scene.nodes {
-                        if let Some(pid) = node.parent_id {
-                            scene.set_node_parent(node.id as u64, Some(pid as u64));
-                        }
-                    }
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
@@ -1715,6 +2101,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
     focus_x_px: jfloat,
     focus_y_px: jfloat,
 ) {
+    if let Ok(mut host) = studio_host().lock() {
+        host.suppress_next_tap_pick = true;
+    }
     if !focus_x_px.is_finite() || !focus_y_px.is_finite() {
         return;
     }
@@ -2383,5 +2772,92 @@ mod tests {
         assert!(!scene.params.camera_locked_to_selection);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_move_propagates_to_children_and_highlights_descendants() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let group_id = host.ui.scene.add_node(NodeKind::Node3D, None);
+        if let Some(g) = host.ui.scene.node_by_id_mut(group_id) {
+            g.name = "leg left".to_string();
+        }
+        let child_id = host.ui.scene.add_node(NodeKind::Cube, Some(group_id));
+        if let Some(c) = host.ui.scene.node_by_id_mut(child_id) {
+            c.name = "shin".to_string();
+            c.parent_id = Some(group_id);
+        }
+        if let Some(c) = host.ui.scene.node_by_id_mut(child_id) {
+            c.transform.position = [1.0, 2.0, 3.0];
+        }
+        if let Some(g) = host.ui.scene.node_by_id_mut(group_id) {
+            g.transform.position = [10.0, 0.0, -5.0];
+        }
+        host.ui.selected_node_id = Some(group_id);
+        host.ui.scene.select_node(Some(group_id));
+        host.ui.sync_to_live_params(&mut scene.params);
+        host.sync_selection_highlight(&mut scene.params);
+        let child_obj = scene
+            .params
+            .objects
+            .iter()
+            .find(|o| o.id == child_id as u64)
+            .expect("child mesh synced");
+        assert!((child_obj.position[0] - 11.0).abs() < 1e-4);
+        assert!((child_obj.position[1] - 2.0).abs() < 1e-4);
+        assert!((child_obj.position[2] - (-2.0)).abs() < 1e-4);
+        assert!(scene.params.selected_ids.contains(&(child_id as u64)));
+    }
+
+    #[test]
+    fn two_finger_cancel_suppresses_accidental_tap_deselect() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let cube_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        host.ui.selected_node_id = Some(cube_id);
+        host.ui.scene.select_node(Some(cube_id));
+        host.push_pointer_event(3, 100.0, 100.0);
+        host.apply_studio_actions(&mut scene, vec![StudioAction::TapPick3D(0.99, 0.99)]);
+        assert_eq!(host.ui.selected_node_id, Some(cube_id));
+    }
+
+    #[test]
+    fn particle_burst_spawns_live_particles() {
+        let mut host = StudioHost::new();
+        let em_id = host.ui.scene.add_node(NodeKind::ParticleEmitter, None);
+        host.ui.selected_node_id = Some(em_id);
+        host.ui.particle_burst_timer = 1.0;
+        host.particle_sim
+            .step(&host.ui.scene, host.ui.selected_node_id, host.ui.particle_burst_timer, 0.016);
+        assert!(!host.particle_sim.particles.is_empty());
+    }
+
+    #[test]
+    fn importing_obj_spawns_custom_mesh_node() {
+        let mut host = StudioHost::new();
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_obj_import_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(tmp.join("projects"));
+        host.ui.set_storage_root(tmp.clone());
+        host.ui.storage.create_project("ModelProj", "empty_3d").unwrap();
+        host.ui.open_project("ModelProj");
+        host.ensure_file_manager();
+        let obj = b"v 0 0 0
+v 1 0 0
+v 0 1 0
+f 1 2 3
+";
+        assert!(host.deliver_imported_file("tri.obj", obj));
+        let sel = host.ui.selected_node_id.expect("spawned node selected");
+        let node = host.ui.scene.node_by_id(sel).unwrap();
+        assert_eq!(node.name, "tri");
+        assert!(node.mesh.mesh_path.as_deref().unwrap_or("").ends_with("tri.obj"));
+        let mut params = bbe_renderer::LiveSceneParams::default();
+        host.sync_custom_meshes(&mut params);
+        assert_eq!(params.custom_meshes.len(), 1);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

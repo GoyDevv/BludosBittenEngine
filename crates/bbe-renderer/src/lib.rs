@@ -23,10 +23,11 @@ pub use gizmo_mesh::{
     build_translate_gizmo,
 };
 pub use mesh::{
-    AttributeVertex, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape, SplitMesh,
+    AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape,
+    SplitMesh,
 };
 pub use pbr::VulkanPbrOffscreenRenderer;
-pub use pbr_shader::PBR_TEXTURED_WGSL;
+pub use pbr_shader::{OUTLINE_WGSL, PBR_TEXTURED_WGSL};
 pub use postfx_pass::{POSTFX_WGSL, PostFxUniform};
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use shader::{CompiledShader, compile_wgsl};
@@ -39,8 +40,8 @@ pub use texture_cache::{
     decode_image_file,
 };
 pub use vulkan_live::{
-    LiveSceneParams, PbrMaterialUniform, PlaytestCameraOverride, SceneObjectMaterial,
-    VulkanLiveRenderer,
+    LiveSceneParams, OutlineVertex, PbrMaterialUniform, PlaytestCameraOverride,
+    SceneObjectMaterial, VulkanLiveRenderer, build_selection_outline_mesh,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

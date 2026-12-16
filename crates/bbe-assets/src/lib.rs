@@ -1,6 +1,7 @@
 #![deny(warnings)]
 
 pub mod file_manager;
+pub mod mesh_import;
 
 use std::collections::HashMap;
 use std::fmt;

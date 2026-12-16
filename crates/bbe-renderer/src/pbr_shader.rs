@@ -613,23 +613,24 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let l = normalize(scene.sun_dir.xyz);
     let h = normalize(v + l);
 
-    let mat_uv = compute_surface_uv(in.world_pos, n);
-    let sampled_albedo = textureSample(albedo_tex, mat_sampler, mat_uv).rgb;
-    let sampled_emission = textureSample(emission_tex, mat_sampler, mat_uv).rgb;
-    let albedo = in.base_color * material.albedo_tint.rgb * select(vec3<f32>(1.0), sampled_albedo, material.tex_flags.x > 0.5);
-    let emissive_sample = select(vec3<f32>(1.0), sampled_emission, material.tex_flags.y > 0.5);
+    var albedo = in.base_color * material.albedo_tint.rgb;
+    var emissive_sample = vec3<f32>(1.0);
+    if (material.tex_flags.x > 0.5 || material.tex_flags.y > 0.5) {
+        let mat_uv = compute_surface_uv(in.world_pos, n);
+        if (material.tex_flags.x > 0.5) {
+            albedo = albedo * textureSampleLevel(albedo_tex, mat_sampler, mat_uv, 0.0).rgb;
+        }
+        if (material.tex_flags.y > 0.5) {
+            emissive_sample = textureSampleLevel(emission_tex, mat_sampler, mat_uv, 0.0).rgb;
+        }
+    }
     let emission = max(in.emissive, vec3<f32>(0.0)) + max(material.emission_color_strength.rgb, vec3<f32>(0.0)) * max(material.emission_color_strength.w, 0.0) * emissive_sample;
     let rough = clamp(in.roughness, 0.045, 1.0);
     let metal = clamp(in.metallic, 0.0, 1.0);
 
     let shading_mode = scene.post_params_d.z;
     if (shading_mode > 1.5) {
-        var unlit = max(albedo + emission, vec3<f32>(0.0));
-        if (material.tex_flags.z > 0.5) {
-            let rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 2.4);
-            unlit = unlit + vec3<f32>(0.86, 0.93, 1.0) * (0.14 + 0.72 * rim);
-        }
-        return vec4<f32>(unlit, 1.0);
+        return vec4<f32>(max(albedo + emission, vec3<f32>(0.0)), 1.0);
     }
 
     let a = rough * rough;
@@ -703,10 +704,6 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 
     let ibl = diff_ibl + spec_ibl;
     var color = (direct + ibl) * 0.95 + emission;
-    if (material.tex_flags.z > 0.5) {
-        let rim = pow(clamp(1.0 - max(dot(n, v), 0.0), 0.0, 1.0), 2.4);
-        color = color + vec3<f32>(0.86, 0.93, 1.0) * (0.14 + 0.72 * rim);
-    }
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
@@ -723,14 +720,54 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub const OUTLINE_WGSL: &str = r#"
+struct OutlineUniform {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    outline_color: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> outline: OutlineUniform;
+
+@vertex
+fn vs_outline(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+) -> @builtin(position) vec4<f32> {
+    let dist = length(outline.camera_pos.xyz - pos);
+    let outline_width = clamp(dist * 0.0085, 0.015, 0.14);
+    let n_len = length(normal);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), normal / n_len, n_len > 1e-5);
+    let extruded = pos + n * outline_width;
+    return outline.view_proj * vec4<f32>(extruded, 1.0);
+}
+
+@fragment
+fn fs_outline() -> @location(0) vec4<f32> {
+    return outline.outline_color;
+}
+"#;
+
 #[cfg(test)]
 mod tests {
-    use super::PBR_TEXTURED_WGSL;
+    use super::{OUTLINE_WGSL, PBR_TEXTURED_WGSL};
     use crate::compile_wgsl;
 
     #[test]
     fn naga_compiles_pbr_textured_wgsl_to_spirv_and_gles300() {
         let compiled = compile_wgsl(PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr").unwrap();
+        assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
+        assert!(compiled.glsl_vs.contains("#version 300 es"));
+        assert!(compiled.glsl_fs.contains("#version 300 es"));
+        assert!(!PBR_TEXTURED_WGSL.contains("material.tex_flags.z"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleLevel(albedo_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleLevel(emission_tex"));
+    }
+
+    #[test]
+    fn naga_compiles_outline_wgsl_to_spirv_and_gles300() {
+        let compiled = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline").unwrap();
         assert_eq!(compiled.spirv.first().copied(), Some(0x0723_0203));
         assert!(compiled.glsl_vs.contains("#version 300 es"));
         assert!(compiled.glsl_fs.contains("#version 300 es"));
