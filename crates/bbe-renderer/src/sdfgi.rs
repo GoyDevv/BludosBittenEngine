@@ -897,24 +897,107 @@ impl SdfgiVolume {
         let nx = self.probes.dims[0] as usize;
         let ny = self.probes.dims[1] as usize;
         let nz = self.probes.dims[2] as usize;
-        let mut out = Vec::with_capacity(nx * ny * nz * 4 * 4);
+        let count = nx * ny * nz;
+        let mut filled = self.probes.probes.clone();
+        let mut valid: Vec<f32> = self.probes.probe_validity.clone();
+
+        for _pass in 0..3 {
+            let prev_sh = filled.clone();
+            let prev_v = valid.clone();
+            let mut changed = false;
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let idx = (iz * ny + iy) * nx + ix;
+                        if prev_v[idx] > 0.25 {
+                            continue;
+                        }
+                        let mut acc_c0 = Vec3::ZERO;
+                        let mut acc_cx = Vec3::ZERO;
+                        let mut acc_cy = Vec3::ZERO;
+                        let mut acc_cz = Vec3::ZERO;
+                        let mut wsum = 0.0_f32;
+                        for dz in -1_isize..=1 {
+                            let nz_i = iz as isize + dz;
+                            if nz_i < 0 || nz_i >= nz as isize {
+                                continue;
+                            }
+                            for dy in -1_isize..=1 {
+                                let ny_i = iy as isize + dy;
+                                if ny_i < 0 || ny_i >= ny as isize {
+                                    continue;
+                                }
+                                for dx in -1_isize..=1 {
+                                    let nx_i = ix as isize + dx;
+                                    if nx_i < 0 || nx_i >= nx as isize {
+                                        continue;
+                                    }
+                                    if dx == 0 && dy == 0 && dz == 0 {
+                                        continue;
+                                    }
+                                    let n_idx = ((nz_i as usize) * ny + (ny_i as usize)) * nx
+                                        + (nx_i as usize);
+                                    let nv = prev_v[n_idx];
+                                    if nv <= 0.25 {
+                                        continue;
+                                    }
+                                    let manhattan = dx.abs() + dy.abs() + dz.abs();
+                                    let w = if manhattan == 1 { 1.0 } else { 0.35 } * nv;
+                                    let nsh = prev_sh[n_idx];
+                                    acc_c0 += nsh.c0 * w;
+                                    acc_cx += nsh.cx * w;
+                                    acc_cy += nsh.cy * w;
+                                    acc_cz += nsh.cz * w;
+                                    wsum += w;
+                                }
+                            }
+                        }
+                        if wsum > 1e-4 {
+                            let inv = 1.0 / wsum;
+                            filled[idx] = SdfgiShL1 {
+                                c0: acc_c0 * inv,
+                                cx: acc_cx * inv,
+                                cy: acc_cy * inv,
+                                cz: acc_cz * inv,
+                            };
+                            valid[idx] = 0.85;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let fallback_c0 = (self.sky_zenith * 0.35 + self.sky_horizon * 0.65).max(Vec3::splat(0.06)) * 0.42;
+        for idx in 0..count {
+            if valid[idx] <= 0.25 {
+                filled[idx] = SdfgiShL1 {
+                    c0: fallback_c0,
+                    cx: Vec3::ZERO,
+                    cy: Vec3::ZERO,
+                    cz: Vec3::ZERO,
+                };
+                valid[idx] = 0.25;
+            }
+        }
+
+        let mut out = Vec::with_capacity(count * 4 * 4);
         for band in 0..4 {
             for iz in 0..nz {
                 for iy in 0..ny {
                     for ix in 0..nx {
                         let idx = (iz * ny + iy) * nx + ix;
-                        let sh = self.probes.probes[idx];
+                        let sh = filled[idx];
                         let v = match band {
                             0 => sh.c0,
                             1 => sh.cx,
                             2 => sh.cy,
                             _ => sh.cz,
                         };
-                        let a = if band == 0 {
-                            self.probes.probe_validity[idx]
-                        } else {
-                            0.0
-                        };
+                        let a = if band == 0 { valid[idx] } else { 0.0 };
                         out.push(f32_to_f16_bits(v.x));
                         out.push(f32_to_f16_bits(v.y));
                         out.push(f32_to_f16_bits(v.z));
@@ -1070,10 +1153,10 @@ impl LiveSdfgiParams {
 
     pub fn effective_cone_steps(&self) -> u32 {
         match self.preset {
-            0 => 6,
-            1 => 8,
-            2 => 10,
-            _ => 8,
+            0 => 4,
+            1 => 5,
+            2 => 6,
+            _ => 5,
         }
     }
 }
@@ -1782,5 +1865,52 @@ mod tests {
         let coalesced = latest.expect("coalesced async bake did not complete");
         assert_eq!(coalesced.key, 4);
         assert!((coalesced.uniform.params0[1] - 1.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pack_probes_atlas_dilates_invalid_interior_probes_non_black() {
+        let objects = vec![
+            SdfObject {
+                center: Vec3::new(0.0, -0.5, 0.0),
+                kind: SdfPrimitiveKind::Box {
+                    half_extents: Vec3::new(4.0, 0.5, 4.0),
+                },
+                material: SdfMaterial::diffuse(Vec3::new(0.7, 0.7, 0.7), 0.85),
+            },
+            SdfObject {
+                center: Vec3::new(0.0, 1.0, 0.0),
+                kind: SdfPrimitiveKind::Box {
+                    half_extents: Vec3::new(1.5, 1.5, 1.5),
+                },
+                material: SdfMaterial::diffuse(Vec3::new(0.8, 0.25, 0.2), 0.8),
+            },
+        ];
+        let volume = SdfgiVolume::build(
+            Vec3::new(-3.0, -1.0, -3.0),
+            Vec3::new(3.0, 3.0, 3.0),
+            [16, 12, 16],
+            [6, 5, 6],
+            &objects,
+            Vec3::new(0.4, 0.85, 0.3).normalize(),
+            Vec3::splat(3.5),
+            Vec3::new(0.2, 0.45, 0.9),
+            Vec3::new(0.7, 0.8, 0.92),
+            1,
+            16,
+        );
+        let packed = volume.pack_probes_atlas_rgba16f();
+        let count = (6 * 5 * 6) as usize;
+        let mut non_zero_c0 = 0usize;
+        for i in 0..count {
+            let r = packed[i * 4];
+            let g = packed[i * 4 + 1];
+            let b = packed[i * 4 + 2];
+            let a = packed[i * 4 + 3];
+            assert!(a > 0);
+            if r != 0 || g != 0 || b != 0 {
+                non_zero_c0 += 1;
+            }
+        }
+        assert_eq!(non_zero_c0, count);
     }
 }

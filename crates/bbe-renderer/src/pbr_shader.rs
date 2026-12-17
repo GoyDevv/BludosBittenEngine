@@ -1017,10 +1017,16 @@ fn sdfgi_sample_radiance(world_pos: vec3<f32>) -> vec3<f32> {
     return packed.rgb * (packed.a * 16.0);
 }
 
-fn sdfgi_sample_probe_band(uvw: vec3<f32>, band: f32) -> vec3<f32> {
+struct SdfgiEval {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+    validity: f32,
+};
+
+fn sdfgi_sample_probe_band_rgba(uvw: vec3<f32>, band: f32) -> vec4<f32> {
     let nz = max(sdfgi.params0.w, 2.0);
     let z_coord = ((band * nz) + 0.5 + clamp(uvw.z, 0.0, 1.0) * (nz - 1.0)) / (4.0 * nz);
-    return textureSampleLevel(probe_atlas_tex, dfg_lut_sampler, vec3<f32>(uvw.x, uvw.y, z_coord), 0.0).rgb;
+    return textureSampleLevel(probe_atlas_tex, dfg_lut_sampler, vec3<f32>(uvw.x, uvw.y, z_coord), 0.0);
 }
 
 fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
@@ -1029,76 +1035,38 @@ fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
         return 1.0;
     }
     let min_v = max(sdfgi.bounds_max.w, 0.06);
-    var occlusion: f32 = 0.0;
-    let t0 = min_v * 0.45;
+    let t0 = min_v * 0.55;
     let g0 = clamp((t0 - sdfgi_sample_distance(world_pos + normal * t0)) / t0, 0.0, 1.0);
-    let t1 = min_v * 0.95;
-    let g1 = clamp((t1 - sdfgi_sample_distance(world_pos + normal * t1)) / t1, 0.0, 1.0);
-    if (ao_str <= 0.35) {
-        occlusion = 0.62 * g0 * g0 + 0.38 * g1 * g1;
-    } else {
-        occlusion = 0.44 * g0 * g0 + 0.28 * g1 * g1;
-        let t2 = min_v * 1.65;
-        let g2 = clamp((t2 - sdfgi_sample_distance(world_pos + normal * t2)) / t2, 0.0, 1.0);
-        occlusion = occlusion + 0.17 * g2 * g2;
-        let t3 = min_v * 2.55;
-        let g3 = clamp((t3 - sdfgi_sample_distance(world_pos + normal * t3)) / t3, 0.0, 1.0);
-        occlusion = occlusion + 0.11 * g3 * g3;
+    var occlusion: f32 = g0 * g0;
+    if (ao_str > 0.40) {
+        let t1 = min_v * 1.45;
+        let g1 = clamp((t1 - sdfgi_sample_distance(world_pos + normal * t1)) / t1, 0.0, 1.0);
+        occlusion = 0.62 * occlusion + 0.38 * g1 * g1;
     }
-    return clamp(1.0 - occlusion * ao_str, 0.48, 1.0);
+    return clamp(1.0 - occlusion * ao_str, 0.52, 1.0);
 }
 
-fn sdfgi_sample_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
-    let n = normalize(normal);
-    let max_bias = max(sdfgi.params1.w, 0.03);
-    let d_ahead = sdfgi_sample_distance(world_pos + n * max_bias);
-    let safe_bias = select(max_bias, 0.03, d_ahead < 0.0);
-    let biased = world_pos + n * safe_bias;
-    let uvw = sdfgi_world_to_uvw(biased);
-    let c0 = sdfgi_sample_probe_band(uvw, 0.0);
-    let cx = sdfgi_sample_probe_band(uvw, 1.0);
-    let cy = sdfgi_sample_probe_band(uvw, 2.0);
-    let cz = sdfgi_sample_probe_band(uvw, 3.0);
-    let dc = c0 * 0.8862269;
-    let linear = (cx * n.x + cy * n.y + cz * n.z) * 1.0233267;
-    let irrad = max(dc + linear, vec3<f32>(0.0));
-    let ao = sdfgi_sample_ao(world_pos, n);
-    return irrad * ao;
-}
-
-fn sdfgi_sample_specular(
+fn sdfgi_trace_glossy(
     world_pos: vec3<f32>,
-    normal: vec3<f32>,
-    view_dir: vec3<f32>,
+    n: vec3<f32>,
+    refl: vec3<f32>,
     roughness: f32,
 ) -> vec3<f32> {
-    let n = normalize(normal);
-    let refl = reflect(-normalize(view_dir), n);
-    if (sdfgi.params1.x < 0.5 || roughness > sdfgi.params1.y) {
-        let max_bias = max(sdfgi.params1.w, 0.03);
-        let uvw = sdfgi_world_to_uvw(world_pos + n * max_bias);
-        let c0 = sdfgi_sample_probe_band(uvw, 0.0);
-        let cx = sdfgi_sample_probe_band(uvw, 1.0);
-        let cy = sdfgi_sample_probe_band(uvw, 2.0);
-        let cz = sdfgi_sample_probe_band(uvw, 3.0);
-        let probe_rad = c0 * 0.2820948 + (cx * refl.x + cy * refl.y + cz * refl.z) * 0.48860252;
-        return max(probe_rad, vec3<f32>(0.0));
-    }
     let rough = clamp(roughness, 0.04, 1.0);
-    let cone_tan = max(rough * rough * 1.10, 0.025);
-    let min_step = max(sdfgi.bounds_max.w, 0.06);
-    var t: f32 = min_step * 0.55;
+    let cone_tan = max(rough * rough * 1.15, 0.03);
+    let min_step = max(sdfgi.bounds_max.w, 0.08);
+    var t: f32 = min_step * 0.65;
     var accum_rad: vec3<f32> = vec3<f32>(0.0);
     var accum_alpha: f32 = 0.0;
     let max_dist = max(sdfgi.sky_zenith.w, 1.0);
-    let max_steps = clamp(i32(sdfgi.params1.z + 0.5), 4, 12);
-    for (var step: i32 = 0; step < 12; step = step + 1) {
-        if (step >= max_steps || t > max_dist || accum_alpha > 0.96) {
+    let max_steps = clamp(i32(sdfgi.params1.z + 0.5), 3, 6);
+    for (var step: i32 = 0; step < 6; step = step + 1) {
+        if (step >= max_steps || t > max_dist || accum_alpha > 0.94) {
             break;
         }
         let p = world_pos + n * (min_step * 0.45) + refl * t;
         let dist = sdfgi_sample_distance(p);
-        let cone_r = max(t * cone_tan, min_step * 0.28);
+        let cone_r = max(t * cone_tan, min_step * 0.32);
         if (dist < cone_r) {
             let coverage = clamp((cone_r - dist) / (cone_r * 1.85), 0.0, 1.0);
             let rad = sdfgi_sample_radiance(p);
@@ -1106,11 +1074,44 @@ fn sdfgi_sample_specular(
             accum_rad = accum_rad + rad * contrib;
             accum_alpha = accum_alpha + contrib;
         }
-        t = t + max(max(dist, cone_r * 0.55), min_step * 0.35);
+        t = t + max(max(dist, cone_r * 0.65), min_step * 0.45);
     }
     let up = clamp(refl.y, 0.0, 1.0);
     let sky = mix(sdfgi.sky_zenith.rgb, sdfgi.sky_horizon.rgb, pow(1.0 - up, 2.2));
     return accum_rad + sky * (1.0 - accum_alpha);
+}
+
+fn sdfgi_evaluate(
+    world_pos: vec3<f32>,
+    normal: vec3<f32>,
+    view_dir: vec3<f32>,
+    roughness: f32,
+) -> SdfgiEval {
+    let n = normalize(normal);
+    let refl = reflect(-normalize(view_dir), n);
+    let bias = max(sdfgi.params1.w, 0.04);
+    let uvw = sdfgi_world_to_uvw(world_pos + n * bias);
+    let c0_rgba = sdfgi_sample_probe_band_rgba(uvw, 0.0);
+    let c0 = c0_rgba.rgb;
+    let cx = sdfgi_sample_probe_band_rgba(uvw, 1.0).rgb;
+    let cy = sdfgi_sample_probe_band_rgba(uvw, 2.0).rgb;
+    let cz = sdfgi_sample_probe_band_rgba(uvw, 3.0).rgb;
+
+    let dc = c0 * 0.8862269;
+    let linear = (cx * n.x + cy * n.y + cz * n.z) * 1.0233267;
+    let irrad = max(dc + linear, dc * 0.25);
+    let ao = sdfgi_sample_ao(world_pos, n);
+
+    var spec: vec3<f32>;
+    if (sdfgi.params1.x >= 0.5 && roughness <= sdfgi.params1.y) {
+        spec = sdfgi_trace_glossy(world_pos, n, refl, roughness);
+    } else {
+        let probe_rad = c0 * 0.2820948 + (cx * refl.x + cy * refl.y + cz * refl.z) * 0.48860252;
+        spec = max(probe_rad, c0 * 0.12);
+    }
+
+    let validity = clamp(c0_rgba.a, 0.0, 1.0);
+    return SdfgiEval(irrad * ao, spec, validity);
 }
 
 @fragment
@@ -1376,10 +1377,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let vol_w = sdfgi_volume_weight(in.world_pos);
         if (vol_w > 0.001) {
             let gi_scale = max(sdfgi.params0.y, 0.0);
-            let gi_diff = sdfgi_sample_diffuse(in.world_pos, n) * gi_scale;
-            let gi_spec = sdfgi_sample_specular(in.world_pos, n, v, rough) * gi_scale;
-            irradiance = mix(irradiance, gi_diff, vol_w);
-            spec_ibl = mix(spec_ibl, gi_spec * f_env * energy_comp, vol_w);
+            let gi = sdfgi_evaluate(in.world_pos, n, v, rough);
+            let blend_w = vol_w * clamp(gi.validity, 0.0, 1.0);
+            irradiance = mix(irradiance, gi.diffuse * gi_scale, blend_w);
+            spec_ibl = mix(spec_ibl, gi.specular * gi_scale * f_env * energy_comp, blend_w);
         }
     }
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
@@ -1589,8 +1590,8 @@ mod tests {
         assert!(PBR_TEXTURED_WGSL.contains("SdfgiGpuUniform"));
         assert!(PBR_TEXTURED_WGSL.contains("probe_atlas_tex"));
         assert!(PBR_TEXTURED_WGSL.contains("sdfgi_sample_probe_band"));
-        assert!(PBR_TEXTURED_WGSL.contains("sdfgi_sample_diffuse"));
-        assert!(PBR_TEXTURED_WGSL.contains("sdfgi_sample_specular"));
+        assert!(PBR_TEXTURED_WGSL.contains("sdfgi_evaluate"));
+        assert!(PBR_TEXTURED_WGSL.contains("sdfgi_trace_glossy"));
     }
 
     #[test]

@@ -6202,14 +6202,20 @@ impl VulkanLiveRenderer {
         );
         if self.sdfgi_baker.last_submitted_key() != Some(key) {
             let half = (self.params.sdfgi.volume_extent * 0.5).clamp(2.0, 64.0);
-            let bounds_min = Vec3::new(-half, -half * 0.5, -half);
-            let bounds_max = Vec3::new(half, half, half);
+            let center = compute_sdfgi_volume_center(&self.params, &self.gpu_custom_meshes);
+            let bounds_min = Vec3::new(center.x - half, center.y - half * 0.5, center.z - half);
+            let bounds_max = Vec3::new(center.x + half, center.y + half, center.z + half);
             let req = SdfgiBakeRequest {
                 bounds_min,
                 bounds_max,
                 voxel_dims: self.params.sdfgi.effective_voxel_dims(),
                 probe_dims: self.params.sdfgi.effective_probe_dims(),
-                objects: build_sdfgi_objects(&self.params),
+                objects: build_sdfgi_objects_with_meshes(
+                    &self.params,
+                    &self.gpu_custom_meshes,
+                    bounds_min,
+                    bounds_max,
+                ),
                 sun_dir: cel.active_light_dir,
                 sun_color,
                 sky_zenith,
@@ -6243,10 +6249,20 @@ impl VulkanLiveRenderer {
     }
 
     fn upload_sdfgi_textures(&mut self, upload: &SdfgiGpuUpload) -> Result<(), RenderError> {
-        unsafe {
-            self.device
-                .queue_wait_idle(self.graphics_queue)
-                .map_err(RenderError::Vulkan)?;
+        let atlas_extent = [
+            upload.probe_dims[0],
+            upload.probe_dims[1],
+            upload.probe_dims[2] * 4,
+        ];
+        let needs_recreate = self.sdf_3d.extent != upload.voxel_dims
+            || self.radiance_3d.extent != upload.voxel_dims
+            || self.probe_atlas_3d.extent != atlas_extent;
+        if needs_recreate {
+            unsafe {
+                self.device
+                    .queue_wait_idle(self.graphics_queue)
+                    .map_err(RenderError::Vulkan)?;
+            }
         }
         let mut views_changed = false;
 
@@ -6264,19 +6280,6 @@ impl VulkanLiveRenderer {
             self.sdf_3d = new_img;
             views_changed = true;
         }
-        let sdf_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(upload.sdf_r8.as_ptr() as *const u8, upload.sdf_r8.len())
-        };
-        upload_image_3d_data(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            self.graphics_queue,
-            self.command_pool,
-            &self.sdf_3d,
-            sdf_bytes,
-        )?;
-
         if self.radiance_3d.extent != upload.voxel_dims {
             let new_img = create_image_3d(
                 &self.instance,
@@ -6291,27 +6294,6 @@ impl VulkanLiveRenderer {
             self.radiance_3d = new_img;
             views_changed = true;
         }
-        let rad_bytes: &[u8] = unsafe {
-            std::slice::from_raw_parts(
-                upload.radiance_rgba8.as_ptr() as *const u8,
-                upload.radiance_rgba8.len() * 4,
-            )
-        };
-        upload_image_3d_data(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            self.graphics_queue,
-            self.command_pool,
-            &self.radiance_3d,
-            rad_bytes,
-        )?;
-
-        let atlas_extent = [
-            upload.probe_dims[0],
-            upload.probe_dims[1],
-            upload.probe_dims[2] * 4,
-        ];
         if self.probe_atlas_3d.extent != atlas_extent {
             let new_img = create_image_3d(
                 &self.instance,
@@ -6326,20 +6308,33 @@ impl VulkanLiveRenderer {
             self.probe_atlas_3d = new_img;
             views_changed = true;
         }
+
+        let sdf_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(upload.sdf_r8.as_ptr() as *const u8, upload.sdf_r8.len())
+        };
+        let rad_bytes: &[u8] = unsafe {
+            std::slice::from_raw_parts(
+                upload.radiance_rgba8.as_ptr() as *const u8,
+                upload.radiance_rgba8.len() * 4,
+            )
+        };
         let probe_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(
                 upload.probe_atlas_rgba16f.as_ptr() as *const u8,
                 upload.probe_atlas_rgba16f.len() * 2,
             )
         };
-        upload_image_3d_data(
+        upload_images_3d_batch(
             &self.instance,
             self.physical_device,
             &self.device,
             self.graphics_queue,
             self.command_pool,
-            &self.probe_atlas_3d,
-            probe_bytes,
+            &[
+                (&self.sdf_3d, sdf_bytes),
+                (&self.radiance_3d, rad_bytes),
+                (&self.probe_atlas_3d, probe_bytes),
+            ],
         )?;
 
         if views_changed {
@@ -9301,10 +9296,228 @@ fn object_sdf_material(params: &LiveSceneParams, obj: &LiveSceneObject) -> SdfMa
     }
 }
 
-pub fn build_sdfgi_objects(params: &LiveSceneParams) -> Vec<SdfObject> {
+fn upload_images_3d_batch(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    queue: vk::Queue,
+    command_pool: vk::CommandPool,
+    items: &[(&Image3DAlloc, &[u8])],
+) -> Result<(), RenderError> {
+    let mut stagings = Vec::with_capacity(items.len());
+    for (_, bytes) in items {
+        stagings.push(create_buffer_with_data(
+            instance,
+            physical_device,
+            device,
+            bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?);
+    }
+    let cmd = unsafe {
+        device
+            .allocate_command_buffers(
+                &vk::CommandBufferAllocateInfo::default()
+                    .command_pool(command_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1),
+            )
+            .map_err(RenderError::Vulkan)?[0]
+    };
+    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }
+        .map_err(RenderError::Vulkan)?;
+    let subresource_range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    unsafe {
+        device
+            .begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+            .map_err(RenderError::Vulkan)?;
+        let to_transfer: Vec<vk::ImageMemoryBarrier> = items
+            .iter()
+            .map(|(img, _)| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(img.image)
+                    .subresource_range(subresource_range)
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            })
+            .collect();
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_transfer,
+        );
+        for ((img, _), staging) in items.iter().zip(stagings.iter()) {
+            let region = vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })
+                .image_extent(vk::Extent3D {
+                    width: img.extent[0].max(1),
+                    height: img.extent[1].max(1),
+                    depth: img.extent[2].max(1),
+                });
+            device.cmd_copy_buffer_to_image(
+                cmd,
+                staging.buffer,
+                img.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        let to_read: Vec<vk::ImageMemoryBarrier> = items
+            .iter()
+            .map(|(img, _)| {
+                vk::ImageMemoryBarrier::default()
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(img.image)
+                    .subresource_range(subresource_range)
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            })
+            .collect();
+        device.cmd_pipeline_barrier(
+            cmd,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &to_read,
+        );
+        device
+            .end_command_buffer(cmd)
+            .map_err(RenderError::Vulkan)?;
+        let cmds = [cmd];
+        let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+        device
+            .queue_submit(queue, &submit, fence)
+            .map_err(RenderError::Vulkan)?;
+        device
+            .wait_for_fences(&[fence], true, u64::MAX)
+            .map_err(RenderError::Vulkan)?;
+        device.destroy_fence(fence, None);
+        device.free_command_buffers(command_pool, &[cmd]);
+        for staging in &stagings {
+            destroy_buffer(device, staging);
+        }
+    }
+    Ok(())
+}
+
+fn transformed_mesh_aabb(
+    obj: &LiveSceneObject,
+    local_min: [f32; 3],
+    local_max: [f32; 3],
+) -> (Vec3, Vec3) {
+    let mat = if let Some(m) = obj.world_matrix {
+        Mat4::from_cols_array_2d(&m)
+    } else {
+        let r = euler_deg_to_quat_yxz(obj.rotation_deg);
+        Mat4::from_scale_rotation_translation(
+            Vec3::from_array(obj.scale),
+            r,
+            Vec3::from_array(obj.position),
+        )
+    };
+    let mut wmin = Vec3::splat(f32::INFINITY);
+    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+    for &x in &[local_min[0], local_max[0]] {
+        for &y in &[local_min[1], local_max[1]] {
+            for &z in &[local_min[2], local_max[2]] {
+                let p = mat.transform_point3(Vec3::new(x, y, z));
+                wmin = wmin.min(p);
+                wmax = wmax.max(p);
+            }
+        }
+    }
+    let center = (wmin + wmax) * 0.5;
+    let half_extents = ((wmax - wmin) * 0.5).max(Vec3::splat(0.05));
+    (center, half_extents)
+}
+
+fn compute_sdfgi_volume_center(
+    params: &LiveSceneParams,
+    custom_meshes: &HashMap<String, GpuCachedCustomMesh>,
+) -> Vec3 {
+    let mut sum = Vec3::ZERO;
+    let mut count = 0_u32;
+    for obj in &params.objects {
+        if obj.is_fully_transparent() || obj.shape == PrimitiveShape::Plane {
+            continue;
+        }
+        let c = if let Some(path) = obj.mesh_path.as_deref() {
+            if let Some(m) = custom_meshes.get(path) {
+                transformed_mesh_aabb(obj, m.bounds_min, m.bounds_max).0
+            } else {
+                continue;
+            }
+        } else {
+            object_center_and_scale(obj).0
+        };
+        if c.is_finite() {
+            sum += c;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Vec3::ZERO;
+    }
+    let avg = sum / count as f32;
+    Vec3::new(avg.x.round(), avg.y.round().clamp(-4.0, 8.0), avg.z.round())
+}
+
+fn build_sdfgi_objects_with_meshes(
+    params: &LiveSceneParams,
+    custom_meshes: &HashMap<String, GpuCachedCustomMesh>,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+) -> Vec<SdfObject> {
+    let vol_size = (bounds_max - bounds_min).max(Vec3::splat(1.0));
     let mut out = Vec::with_capacity(params.objects.len());
     for obj in &params.objects {
         if obj.is_fully_transparent() {
+            continue;
+        }
+        if let Some(path) = obj.mesh_path.as_deref() {
+            let Some(cached) = custom_meshes.get(path) else {
+                continue;
+            };
+            let (center, half_extents) =
+                transformed_mesh_aabb(obj, cached.bounds_min, cached.bounds_max);
+            let full = half_extents * 2.0;
+            if full.x > vol_size.x * 0.55 && full.y > vol_size.y * 0.55 && full.z > vol_size.z * 0.55
+            {
+                continue;
+            }
+            out.push(SdfObject {
+                center,
+                kind: SdfPrimitiveKind::Box { half_extents },
+                material: object_sdf_material(params, obj),
+            });
             continue;
         }
         let (center, scale) = object_center_and_scale(obj);
@@ -9334,6 +9547,16 @@ pub fn build_sdfgi_objects(params: &LiveSceneParams) -> Vec<SdfObject> {
         });
     }
     out
+}
+
+pub fn build_sdfgi_objects(params: &LiveSceneParams) -> Vec<SdfObject> {
+    let empty = HashMap::new();
+    build_sdfgi_objects_with_meshes(
+        params,
+        &empty,
+        Vec3::splat(-32.0),
+        Vec3::splat(32.0),
+    )
 }
 
 pub fn hash_sdfgi_scene(

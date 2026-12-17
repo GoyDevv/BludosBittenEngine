@@ -2066,7 +2066,8 @@ fn render_tree_node(
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if depth > 0 {
-                ui.add_space((depth as f32) * 10.0);
+                let indent_px = ((depth as f32) * 8.0).min(48.0);
+                ui.add_space(indent_px);
             }
 
             if has_children {
@@ -2077,10 +2078,10 @@ fn render_tree_node(
                 };
                 if ui
                     .add_sized(
-                        vec2(24.0, 22.0),
+                        vec2(18.0, 22.0),
                         Button::new(
                             RichText::new(chevron)
-                                .size(12.5)
+                                .size(12.0)
                                 .color(Palette::TEXT_SECONDARY),
                         )
                         .frame(false),
@@ -2091,7 +2092,7 @@ fn render_tree_node(
                     action_clicked = true;
                 }
             } else {
-                ui.add_space(24.0);
+                ui.add_space(18.0);
             }
 
             if multi_mode {

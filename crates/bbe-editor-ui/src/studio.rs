@@ -3194,9 +3194,7 @@ impl BbeStudioUi {
                     })
                     .corner_radius(CornerRadius::same(8))
                     .min_size(vec2(ui.available_width(), 30.0));
-                    let resp = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(btn)
-                    }).inner;
+                    let resp = ui.add(btn);
                     if resp.clicked() {
                         self.hub_tab = tab;
                         self.project_menu_open = None;
@@ -3456,10 +3454,20 @@ impl BbeStudioUi {
                 let mut switch_to_recent = false;
                 let active_menu_target = self.project_menu_open.clone();
 
+                ui.add_space(6.0);
+                let sep_rect = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover()).0;
+                ui.painter().hline(
+                    sep_rect.x_range(),
+                    sep_rect.center().y,
+                    Stroke::new(1.0_f32, Palette::BORDER),
+                );
+                ui.add_space(4.0);
+
                 ScrollArea::vertical()
                     .id_salt("bbe_hub_projects_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.add_space(4.0);
                         let avail_w = ui.available_width().max(180.0);
 
                         if self.hub_tab == HubTab::Home && !recent_sorted.is_empty() {
@@ -5718,18 +5726,14 @@ fn render_hub_project_card(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let menu_btn = ui
                         .push_id(("hub_card_menu", salt, &entry.dir_name), |ui| {
-                            ui.add_sized(
+                            paint_hub_more_button(
+                                ui,
                                 vec2(22.0, 22.0),
-                                Button::new(
-                                    RichText::new("⋮")
-                                        .size(14.0)
-                                        .color(if is_menu_target {
-                                            Palette::TEXT_PRIMARY
-                                        } else {
-                                            Palette::TEXT_MUTED
-                                        }),
-                                )
-                                .frame(false),
+                                if is_menu_target {
+                                    Palette::TEXT_PRIMARY
+                                } else {
+                                    Palette::TEXT_MUTED
+                                },
                             )
                         })
                         .inner;
@@ -5863,18 +5867,14 @@ fn render_hub_project_list_row(
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let menu_btn = ui
                     .push_id(("hub_list_menu", &entry.dir_name), |ui| {
-                        ui.add_sized(
+                        paint_hub_more_button(
+                            ui,
                             vec2(24.0, 24.0),
-                            Button::new(
-                                RichText::new("⋮")
-                                    .size(14.0)
-                                    .color(if is_menu_target {
-                                        Palette::TEXT_PRIMARY
-                                    } else {
-                                        Palette::TEXT_MUTED
-                                    }),
-                            )
-                            .frame(false),
+                            if is_menu_target {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::TEXT_MUTED
+                            },
                         )
                     })
                     .inner;
@@ -5894,6 +5894,20 @@ fn render_hub_project_list_row(
             *to_open = Some(entry.dir_name.clone());
         }
     }
+}
+
+fn paint_hub_more_button(ui: &mut egui::Ui, size: Vec2, color: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let col = if resp.hovered() {
+        Palette::TEXT_PRIMARY
+    } else {
+        color
+    };
+    let c = rect.center();
+    for dy in [-4.5_f32, 0.0, 4.5] {
+        ui.painter().circle_filled(pos2(c.x, c.y + dy), 1.35, col);
+    }
+    resp
 }
 
 fn paint_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke) {

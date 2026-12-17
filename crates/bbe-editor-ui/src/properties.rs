@@ -4109,11 +4109,11 @@ fn render_environment_properties(
                         });
                     }
 
-                    if sdfgi_section_hit || matches_filter(filter, "Glossy Reflections") {
+                    if sdfgi_section_hit || matches_filter(filter, "Glossy Reflections") || matches_filter(filter, "Glossy GI") {
                         if kv_checkbox_row(
                             ui,
                             split_x,
-                            "Glossy Reflections",
+                            "Glossy GI",
                             &mut env.sdfgi.glossy_reflections,
                         ) {
                             env.sdfgi.preset = 3;
@@ -4122,12 +4122,12 @@ fn render_environment_properties(
                     }
 
                     if env.sdfgi.glossy_reflections
-                        && (sdfgi_section_hit || matches_filter(filter, "Roughness Cutoff"))
+                        && (sdfgi_section_hit || matches_filter(filter, "Roughness Cutoff") || matches_filter(filter, "Glossy Cutoff"))
                     {
                         t.merge(kv_drag_row(
                             ui,
                             split_x,
-                            "Roughness Cutoff",
+                            "Glossy Cutoff",
                             &mut env.sdfgi.roughness_cutoff,
                             0.10..=0.80,
                             0.02,
@@ -4149,8 +4149,8 @@ fn render_environment_properties(
                         ));
                     }
 
-                    if sdfgi_section_hit || matches_filter(filter, "Dynamic Debounce") {
-                        kv_row(ui, split_x, "Dynamic Debounce", |ui| {
+                    if sdfgi_section_hit || matches_filter(filter, "Dynamic Debounce") || matches_filter(filter, "Update Delay") {
+                        kv_row(ui, split_x, "Update Delay", |ui| {
                             let debounce_label = match env.sdfgi.update_interval_ms {
                                 80 => "80 ms (Responsive)".to_string(),
                                 150 => "150 ms (Smooth)".to_string(),
@@ -6035,10 +6035,10 @@ mod properties_tests {
         assert!(texts_on.iter().any(|t| t == "Bounces"));
         assert!(texts_on.iter().any(|t| t == "Voxel Grid"));
         assert!(texts_on.iter().any(|t| t == "Probe Density"));
-        assert!(texts_on.iter().any(|t| t == "Glossy Reflections"));
-        assert!(texts_on.iter().any(|t| t == "Roughness Cutoff"));
+        assert!(texts_on.iter().any(|t| t == "Glossy GI"));
+        assert!(texts_on.iter().any(|t| t == "Glossy Cutoff"));
         assert!(texts_on.iter().any(|t| t == "Volume Extent"));
-        assert!(texts_on.iter().any(|t| t == "Dynamic Debounce"));
+        assert!(texts_on.iter().any(|t| t == "Update Delay"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
