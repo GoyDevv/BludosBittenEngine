@@ -20,6 +20,7 @@ use crate::postfx_pass::{
     VolumetricUniform, is_srgb_format, select_ao_format, select_hdr_format,
     select_sampled_depth_format, select_volumetric_format,
 };
+use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandwidth_bytes};
 use crate::quirks::{DeviceQuirks, DeviceTier};
 pub use crate::sdfgi::LiveSdfgiParams;
 use crate::sdfgi::{
@@ -46,6 +47,7 @@ const SHADOW_SIZE: u32 = 1024;
 const SHADOW_SIZE: u32 = 2048;
 const SKY_SH_SAMPLES: u32 = 256;
 const FRAMES_IN_FLIGHT: usize = 2;
+const TIMESTAMP_QUERIES_PER_FRAME: u32 = 16;
 const GIZMO_MAX_VERTICES: usize = 4096;
 const GIZMO_MAX_INDICES: usize = 16384;
 const BLOOM_MIP_COUNT: usize = 3;
@@ -1408,13 +1410,21 @@ struct Image3DAlloc {
 pub struct VulkanLiveRenderer {
     _entry: ash::Entry,
     instance: ash::Instance,
-    surface_loader: ash::khr::surface::Instance,
-    surface: vk::SurfaceKHR,
+    surface_loader: Option<ash::khr::surface::Instance>,
+    surface: Option<vk::SurfaceKHR>,
     physical_device: vk::PhysicalDevice,
     device: ash::Device,
     graphics_queue: vk::Queue,
-    swapchain_loader: ash::khr::swapchain::Device,
-    swapchain: vk::SwapchainKHR,
+    swapchain_loader: Option<ash::khr::swapchain::Device>,
+    swapchain: Option<vk::SwapchainKHR>,
+    headless_image: Option<ImageAlloc>,
+    headless_readback: Option<BufferAlloc>,
+    device_name: String,
+    timestamp_pool: Option<vk::QueryPool>,
+    timestamp_period_ns: f32,
+    timestamp_pass_written: [[bool; 8]; FRAMES_IN_FLIGHT],
+    timestamp_has_results: [bool; FRAMES_IN_FLIGHT],
+    last_timings: FrameTimings,
     surface_format: vk::SurfaceFormatKHR,
     hdr_format: vk::Format,
     ao_format: vk::Format,
@@ -1683,6 +1693,28 @@ impl VulkanLiveRenderer {
         )
     }
 
+    pub fn new_headless(
+        width: u32,
+        height: u32,
+        initial_params: LiveSceneParams,
+        quirks_override: Option<DeviceQuirks>,
+    ) -> Result<Self, RenderError> {
+        let entry = unsafe { ash::Entry::load() }
+            .map_err(|e| RenderError::ShaderCompile(format!("Vulkan loader: {e}")))?;
+        let app_name = c"BBEHeadless";
+        let engine_name = c"BludosBittenEngine";
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(app_name)
+            .application_version(vk::make_api_version(0, 0, 1, 0))
+            .engine_name(engine_name)
+            .engine_version(vk::make_api_version(0, 0, 1, 0))
+            .api_version(vk::API_VERSION_1_1);
+        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
+        let instance = unsafe { entry.create_instance(&create_info, None) }
+            .map_err(RenderError::Vulkan)?;
+        Self::init_internal(entry, instance, None, width, height, initial_params, quirks_override)
+    }
+
     pub fn init_with_surface(
         entry: ash::Entry,
         instance: ash::Instance,
@@ -1691,6 +1723,26 @@ impl VulkanLiveRenderer {
         width: u32,
         height: u32,
         initial_params: LiveSceneParams,
+    ) -> Result<Self, RenderError> {
+        Self::init_internal(
+            entry,
+            instance,
+            Some((surface_loader, surface)),
+            width,
+            height,
+            initial_params,
+            None,
+        )
+    }
+
+    fn init_internal(
+        entry: ash::Entry,
+        instance: ash::Instance,
+        surface_ctx: Option<(ash::khr::surface::Instance, vk::SurfaceKHR)>,
+        width: u32,
+        height: u32,
+        initial_params: LiveSceneParams,
+        quirks_override: Option<DeviceQuirks>,
     ) -> Result<Self, RenderError> {
         let shadow_spv = compile_wgsl(LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
         let shadow_alpha_spv =
@@ -1725,10 +1777,12 @@ impl VulkanLiveRenderer {
             }
             let qprops = unsafe { instance.get_physical_device_queue_family_properties(pd) };
             for (idx, q) in qprops.iter().enumerate() {
-                let present = unsafe {
-                    surface_loader
-                        .get_physical_device_surface_support(pd, idx as u32, surface)
-                        .unwrap_or(false)
+                let present = match &surface_ctx {
+                    Some((sl, surf)) => unsafe {
+                        sl.get_physical_device_surface_support(pd, idx as u32, *surf)
+                            .unwrap_or(false)
+                    },
+                    None => true,
                 };
                 if q.queue_flags.contains(vk::QueueFlags::GRAPHICS) && present {
                     let name = unsafe {
@@ -1736,8 +1790,10 @@ impl VulkanLiveRenderer {
                             .to_string_lossy()
                             .into_owned()
                     };
-                    let quirks = DeviceQuirks::detect(props.vendor_id, &name, props.api_version);
-                    chosen = Some((pd, idx as u32, quirks));
+                    let quirks = quirks_override
+                        .unwrap_or_else(|| DeviceQuirks::detect(props.vendor_id, &name, props.api_version));
+                    let ts_valid_bits = q.timestamp_valid_bits;
+                    chosen = Some((pd, idx as u32, quirks, name, ts_valid_bits));
                     break;
                 }
             }
@@ -1746,7 +1802,7 @@ impl VulkanLiveRenderer {
             }
         }
 
-        let (physical_device, queue_family, quirks) =
+        let (physical_device, queue_family, quirks, device_name, ts_valid_bits) =
             chosen.ok_or(RenderError::NoSuitableDevice)?;
 
         let priorities = [1.0f32];
@@ -1774,36 +1830,62 @@ impl VulkanLiveRenderer {
         let enabled_features = vk::PhysicalDeviceFeatures::default()
             .fill_mode_non_solid(supports_wireframe)
             .sampler_anisotropy(supports_anisotropy);
-        let dev_exts = [ash::khr::swapchain::NAME.as_ptr()];
+        let is_headless = surface_ctx.is_none();
+        let dev_exts_swap = [ash::khr::swapchain::NAME.as_ptr()];
+        let dev_exts: &[*const std::ffi::c_char] = if is_headless { &[] } else { &dev_exts_swap };
         let dev_ci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_ci)
-            .enabled_extension_names(&dev_exts)
+            .enabled_extension_names(dev_exts)
             .enabled_features(&enabled_features);
 
         let device = unsafe { instance.create_device(physical_device, &dev_ci, None) }
             .map_err(RenderError::Vulkan)?;
         let graphics_queue = unsafe { device.get_device_queue(queue_family, 0) };
-        let swapchain_loader = ash::khr::swapchain::Device::new(&instance, &device);
+        let swapchain_loader = if is_headless {
+            None
+        } else {
+            Some(ash::khr::swapchain::Device::new(&instance, &device))
+        };
 
-        let formats = unsafe {
-            surface_loader.get_physical_device_surface_formats(physical_device, surface)
-        }
-        .map_err(RenderError::Vulkan)?;
-        if formats.is_empty() {
-            return Err(RenderError::NoSuitableDevice);
-        }
-        let surface_format = formats
-            .iter()
-            .copied()
-            .find(|f| {
-                f.format == vk::Format::R8G8B8A8_UNORM || f.format == vk::Format::B8G8R8A8_UNORM
-            })
-            .or_else(|| {
-                formats.iter().copied().find(|f| {
-                    f.format == vk::Format::R8G8B8A8_SRGB || f.format == vk::Format::B8G8R8A8_SRGB
-                })
-            })
-            .unwrap_or(formats[0]);
+        let timestamp_period_ns = physical_device_properties.limits.timestamp_period;
+        let timestamp_pool = if ts_valid_bits > 0 && timestamp_period_ns > 0.0 {
+            let qp_ci = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(TIMESTAMP_QUERIES_PER_FRAME * FRAMES_IN_FLIGHT as u32);
+            unsafe { device.create_query_pool(&qp_ci, None) }.ok()
+        } else {
+            None
+        };
+
+        let surface_format = match &surface_ctx {
+            Some((sl, surf)) => {
+                let formats = unsafe {
+                    sl.get_physical_device_surface_formats(physical_device, *surf)
+                }
+                .map_err(RenderError::Vulkan)?;
+                if formats.is_empty() {
+                    return Err(RenderError::NoSuitableDevice);
+                }
+                formats
+                    .iter()
+                    .copied()
+                    .find(|f| {
+                        f.format == vk::Format::R8G8B8A8_UNORM
+                            || f.format == vk::Format::B8G8R8A8_UNORM
+                    })
+                    .or_else(|| {
+                        formats.iter().copied().find(|f| {
+                            f.format == vk::Format::R8G8B8A8_SRGB
+                                || f.format == vk::Format::B8G8R8A8_SRGB
+                        })
+                    })
+                    .unwrap_or(formats[0])
+            }
+            None => vk::SurfaceFormatKHR {
+                format: vk::Format::R8G8B8A8_UNORM,
+                color_space: vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            },
+        };
 
         let shadow_depth_format = select_shadow_depth_format(&instance, physical_device);
         let hdr_format = select_hdr_format(&instance, physical_device, quirks.use_r11g11b10f_hdr);
@@ -1842,21 +1924,62 @@ impl VulkanLiveRenderer {
         let bloom_rp = create_postfx_overwrite_render_pass(&device, hdr_format)?;
         let ao_rp = create_postfx_overwrite_render_pass(&device, ao_format)?;
         let vol_rp = create_postfx_overwrite_render_pass(&device, vol_format)?;
-        let swapchain_rp = create_swapchain_render_pass(&device, surface_format.format)?;
+        let swapchain_rp =
+            create_swapchain_render_pass(&device, surface_format.format, is_headless)?;
 
-        let (swapchain, extent, image_views, framebuffers, render_finished) =
-            create_swapchain_bundle(
-                &surface_loader,
-                &swapchain_loader,
+        let (
+            swapchain,
+            extent,
+            image_views,
+            framebuffers,
+            render_finished,
+            headless_image,
+            headless_readback,
+        ) = if let (Some((sl, surf)), Some(sw_loader)) = (&surface_ctx, &swapchain_loader) {
+            let (sc, ext, views, fbs, rf) = create_swapchain_bundle(
+                sl,
+                sw_loader,
                 physical_device,
                 &device,
-                surface,
+                *surf,
                 surface_format,
                 swapchain_rp,
                 width.max(1),
                 height.max(1),
                 vk::SwapchainKHR::null(),
             )?;
+            (Some(sc), ext, views, fbs, rf, None, None)
+        } else {
+            let ext = vk::Extent2D {
+                width: width.max(1),
+                height: height.max(1),
+            };
+            let img = create_image(
+                &instance,
+                physical_device,
+                &device,
+                ext.width,
+                ext.height,
+                surface_format.format,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC,
+                vk::ImageAspectFlags::COLOR,
+            )?;
+            let fb = create_framebuffer(&device, swapchain_rp, &[img.view], ext.width, ext.height)?;
+            let readback_bytes = (ext.width as usize) * (ext.height as usize) * 4;
+            let readback = create_buffer(
+                &instance,
+                physical_device,
+                &device,
+                readback_bytes as u64,
+                vk::BufferUsageFlags::TRANSFER_DST,
+                vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+            )?;
+            (None, ext, Vec::new(), vec![fb], Vec::new(), Some(img), Some(readback))
+        };
+        let (surface_loader, surface) = match surface_ctx {
+            Some((sl, surf)) => (Some(sl), Some(surf)),
+            None => (None, None),
+        };
 
         let init_vp = resolve_viewport_3d(initial_params.viewport_rect_px, extent);
         let hdr_extent = compute_hdr_extent(init_vp, extent, initial_params.render_scale);
@@ -3747,6 +3870,14 @@ impl VulkanLiveRenderer {
             graphics_queue,
             swapchain_loader,
             swapchain,
+            headless_image,
+            headless_readback,
+            device_name,
+            timestamp_pool,
+            timestamp_period_ns,
+            timestamp_pass_written: [[false; 8]; FRAMES_IN_FLIGHT],
+            timestamp_has_results: [false; FRAMES_IN_FLIGHT],
+            last_timings: FrameTimings::default(),
             surface_format,
             hdr_format,
             ao_format,
@@ -3968,6 +4099,95 @@ impl VulkanLiveRenderer {
             pending_material_diag: Vec::new(),
             quirks,
         })
+    }
+
+    pub fn last_frame_timings(&self) -> FrameTimings {
+        self.last_timings
+    }
+
+    pub fn device_name(&self) -> &str {
+        &self.device_name
+    }
+
+    pub fn quirks(&self) -> DeviceQuirks {
+        self.quirks
+    }
+
+    pub fn render_frame_headless(&mut self) -> Result<Vec<u8>, RenderError> {
+        let empty_delta = egui::TexturesDelta::default();
+        self.render_frame_internal(1.0, &empty_delta, &[], None)?;
+        let prev_fi = (self.frame_index + FRAMES_IN_FLIGHT - 1) % FRAMES_IN_FLIGHT;
+        let fence = self.in_flight[prev_fi];
+        unsafe {
+            self.device
+                .wait_for_fences(&[fence], true, u64::MAX)
+                .map_err(RenderError::Vulkan)?;
+        }
+        self.read_frame_timestamps(prev_fi);
+        let readback = self.headless_readback.as_ref().ok_or(RenderError::SurfaceLost)?;
+        let byte_len = (self.extent.width as usize) * (self.extent.height as usize) * 4;
+        let mut pixels = vec![0u8; byte_len];
+        unsafe {
+            if !readback.mapped.is_null() {
+                std::ptr::copy_nonoverlapping(readback.mapped as *const u8, pixels.as_mut_ptr(), byte_len);
+            } else {
+                let ptr = self
+                    .device
+                    .map_memory(readback.memory, 0, byte_len as u64, vk::MemoryMapFlags::empty())
+                    .map_err(RenderError::Vulkan)? as *const u8;
+                std::ptr::copy_nonoverlapping(ptr, pixels.as_mut_ptr(), byte_len);
+                self.device.unmap_memory(readback.memory);
+            }
+        }
+        Ok(pixels)
+    }
+
+    fn read_frame_timestamps(&mut self, fi: usize) {
+        let Some(pool) = self.timestamp_pool else {
+            return;
+        };
+        if !self.timestamp_has_results[fi] {
+            return;
+        }
+        let first_q = (fi as u32) * TIMESTAMP_QUERIES_PER_FRAME;
+        let ns_to_ms = (self.timestamp_period_ns as f64) * 1e-6;
+        let written = self.timestamp_pass_written[fi];
+        let pair_ms = |slot: usize| -> f32 {
+            if !written[slot] {
+                return 0.0;
+            }
+            let mut pair = [0u64; 2];
+            let ok = unsafe {
+                self.device.get_query_pool_results(
+                    pool,
+                    first_q + (slot as u32) * 2,
+                    &mut pair,
+                    vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT,
+                )
+            };
+            if ok.is_ok() && pair[1] >= pair[0] {
+                ((pair[1] - pair[0]) as f64 * ns_to_ms) as f32
+            } else {
+                0.0
+            }
+        };
+        self.last_timings.gpu_shadow_csm_ms = pair_ms(0);
+        self.last_timings.gpu_shadow_local_ms = pair_ms(1);
+        self.last_timings.gpu_scene_pbr_ms = pair_ms(2);
+        self.last_timings.gpu_gtao_ms = pair_ms(3);
+        self.last_timings.gpu_volumetric_ms = pair_ms(4);
+        self.last_timings.gpu_bloom_ms = pair_ms(5);
+        self.last_timings.gpu_postfx_ms = pair_ms(6);
+        let frame_span = pair_ms(7);
+        let pass_sum = self.last_timings.gpu_shadow_csm_ms
+            + self.last_timings.gpu_shadow_local_ms
+            + self.last_timings.gpu_scene_pbr_ms
+            + self.last_timings.gpu_gtao_ms
+            + self.last_timings.gpu_volumetric_ms
+            + self.last_timings.gpu_bloom_ms
+            + self.last_timings.gpu_postfx_ms;
+        self.last_timings.gpu_total_ms = if frame_span > 0.0 { frame_span } else { pass_sum };
+        self.timestamp_has_results[fi] = false;
     }
 
     pub fn take_material_diag_logs(&mut self) -> Vec<String> {
@@ -4208,20 +4428,27 @@ impl VulkanLiveRenderer {
         if width == 0 || height == 0 {
             return Ok(());
         }
+        let (Some(sl), Some(sw_loader), Some(surf), Some(old_swapchain)) = (
+            self.surface_loader.as_ref(),
+            self.swapchain_loader.as_ref(),
+            self.surface,
+            self.swapchain,
+        ) else {
+            return Ok(());
+        };
         unsafe {
             self.device
                 .device_wait_idle()
                 .map_err(RenderError::Vulkan)?;
         }
 
-        let old_swapchain = self.swapchain;
         let (new_swapchain, new_extent, new_views, new_fbs, new_sems) =
             create_swapchain_bundle(
-                &self.surface_loader,
-                &self.swapchain_loader,
+                sl,
+                sw_loader,
                 self.physical_device,
                 &self.device,
-                self.surface,
+                surf,
                 self.surface_format,
                 self.swapchain_rp,
                 width,
@@ -4239,10 +4466,10 @@ impl VulkanLiveRenderer {
             for &s in &self.render_finished {
                 self.device.destroy_semaphore(s, None);
             }
-            self.swapchain_loader.destroy_swapchain(old_swapchain, None);
+            sw_loader.destroy_swapchain(old_swapchain, None);
         }
 
-        self.swapchain = new_swapchain;
+        self.swapchain = Some(new_swapchain);
         self.extent = new_extent;
         self.image_views = new_views;
         self.framebuffers = new_fbs;
@@ -4489,6 +4716,8 @@ impl VulkanLiveRenderer {
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(RenderError::Vulkan)?;
         }
+        self.read_frame_timestamps(fi);
+        let t_frame_start = Instant::now();
 
         self.texture_cache.begin_frame(&self.device, self.frame_counter);
         self.flush_deferred_custom_meshes();
@@ -4620,20 +4849,26 @@ impl VulkanLiveRenderer {
             .upload_primitives(&self.device, fi, primitives)
             .map_err(RenderError::ShaderCompile)?;
 
-        let (img_idx, _suboptimal) = match unsafe {
-            self.swapchain_loader.acquire_next_image(
-                self.swapchain,
-                u64::MAX,
-                self.image_available[fi],
-                vk::Fence::null(),
-            )
-        } {
-            Ok(pair) => pair,
-            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-                self.recreate_swapchain(self.extent.width, self.extent.height)?;
-                return Ok(());
+        let img_idx = if let (Some(sw_loader), Some(sw)) =
+            (self.swapchain_loader.as_ref(), self.swapchain)
+        {
+            match unsafe {
+                sw_loader.acquire_next_image(
+                    sw,
+                    u64::MAX,
+                    self.image_available[fi],
+                    vk::Fence::null(),
+                )
+            } {
+                Ok((idx, _)) => idx,
+                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                    self.recreate_swapchain(self.extent.width, self.extent.height)?;
+                    return Ok(());
+                }
+                Err(e) => return Err(RenderError::Vulkan(e)),
             }
-            Err(e) => return Err(RenderError::Vulkan(e)),
+        } else {
+            0u32
         };
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
@@ -4722,7 +4957,9 @@ impl VulkanLiveRenderer {
             &self.local_shadow_ubos[fi],
             std::slice::from_ref(&local_shadow_u),
         )?;
+        let t_sdfgi = Instant::now();
         self.update_sdfgi_frame(fi)?;
+        let cpu_sdfgi_ms = t_sdfgi.elapsed().as_secs_f32() * 1000.0;
         write_buffer_data(
             &self.device,
             &self.atmo_ubos[fi],
@@ -4782,6 +5019,8 @@ impl VulkanLiveRenderer {
             write_buffer_data(&self.device, &self.bloom_ubos[fi], &bloom_packed)?;
         }
 
+        let cpu_scene_build_ms = (t_frame_start.elapsed().as_secs_f32() * 1000.0 - cpu_sdfgi_ms).max(0.0);
+        let t_cull_start = Instant::now();
         let obj_count = self.params.objects.len();
         let active_cull_mask = self.params.active_cull_mask();
         let needs_per_batch_draw = should_use_object_batches(&self.params)
@@ -5181,6 +5420,19 @@ impl VulkanLiveRenderer {
             )?;
         }
 
+        let cpu_culling_ms = t_cull_start.elapsed().as_secs_f32() * 1000.0;
+        let t_cmd_start = Instant::now();
+        let mut stat_draw_calls = 0u32;
+        let mut stat_shadow_draw_calls = 0u32;
+        let mut stat_local_shadow_draw_calls = 0u32;
+        let mut stat_triangle_count = 0u64;
+        let mut stat_visible_objects = 0u32;
+        let mut stat_csm_rendered = false;
+        let mut stat_local_shadow_rendered = false;
+        self.timestamp_pass_written[fi] = [false; 8];
+        let ts_base = (fi as u32) * TIMESTAMP_QUERIES_PER_FRAME;
+        let ts_pool = self.timestamp_pool;
+
         unsafe {
             self.device
                 .reset_fences(&[fence])
@@ -5196,6 +5448,11 @@ impl VulkanLiveRenderer {
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(RenderError::Vulkan)?;
+            if let Some(pool) = ts_pool {
+                self.device.cmd_reset_query_pool(cmd, pool, ts_base, TIMESTAMP_QUERIES_PER_FRAME);
+                self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 14);
+                self.timestamp_pass_written[fi][7] = true;
+            }
 
             if viewport_3d.is_some() {
                 let shadow_key = ShadowCacheKey {
@@ -5224,6 +5481,11 @@ impl VulkanLiveRenderer {
                         })
                         .clear_values(&shadow_clear);
 
+                    stat_csm_rendered = true;
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base);
+                        self.timestamp_pass_written[fi][0] = true;
+                    }
                     self.device.cmd_begin_render_pass(
                         cmd,
                         &shadow_begin,
@@ -5302,6 +5564,7 @@ impl VulkanLiveRenderer {
                                             0,
                                             0,
                                         );
+                                        stat_shadow_draw_calls += 1;
                                     }
                                 }
                             }
@@ -5378,6 +5641,7 @@ impl VulkanLiveRenderer {
                                 0,
                                 0,
                             );
+                            stat_shadow_draw_calls += 1;
                         }
                         let has_alpha_shadow_batches = self.index_count > 0
                             && self.draw_batches.iter().any(|b| {
@@ -5444,6 +5708,7 @@ impl VulkanLiveRenderer {
                                             0,
                                             0,
                                         );
+                                        stat_shadow_draw_calls += 1;
                                     }
                                 }
                             }
@@ -5502,10 +5767,14 @@ impl VulkanLiveRenderer {
                                     0,
                                     0,
                                 );
+                                stat_shadow_draw_calls += 1;
                             }
                         }
                     }
                     self.device.cmd_end_render_pass(cmd);
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 1);
+                    }
                     self.shadow_dirty = false;
                     self.last_shadow_key = Some(shadow_key);
                     self.baked_custom_shadow_hash = custom_shadow_hash(
@@ -5541,6 +5810,11 @@ impl VulkanLiveRenderer {
                             },
                         })
                         .clear_values(&local_clear);
+                    stat_local_shadow_rendered = true;
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 2);
+                        self.timestamp_pass_written[fi][1] = true;
+                    }
                     self.device.cmd_begin_render_pass(
                         cmd,
                         &local_begin,
@@ -5668,6 +5942,7 @@ impl VulkanLiveRenderer {
                                         0,
                                         0,
                                     );
+                                    stat_local_shadow_draw_calls += 1;
                                 }
                             }
                             let mut bound_local_mesh: Option<usize> = None;
@@ -5717,6 +5992,7 @@ impl VulkanLiveRenderer {
                                     0,
                                     0,
                                 );
+                                stat_local_shadow_draw_calls += 1;
                             }
                             if has_alpha_local_batches
                                 || !self.scratch_shadow_alpha_custom_draws.is_empty()
@@ -5793,6 +6069,7 @@ impl VulkanLiveRenderer {
                                             0,
                                             0,
                                         );
+                                        stat_local_shadow_draw_calls += 1;
                                     }
                                 }
                                 let mut bound_local_alpha_mesh: Option<usize> = None;
@@ -5865,11 +6142,15 @@ impl VulkanLiveRenderer {
                                         0,
                                         0,
                                     );
+                                    stat_local_shadow_draw_calls += 1;
                                 }
                             }
                         }
                     }
                     self.device.cmd_end_render_pass(cmd);
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 3);
+                    }
                     self.local_shadow_dirty = false;
                     self.last_local_shadow_key = Some(local_shadow_key);
                 }
@@ -5916,6 +6197,10 @@ impl VulkanLiveRenderer {
                     .framebuffer(self.scene_fb)
                     .render_area(hdr_sc)
                     .clear_values(&scene_clears);
+                if let Some(pool) = ts_pool {
+                    self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 4);
+                    self.timestamp_pass_written[fi][2] = true;
+                }
                 self.device.cmd_begin_render_pass(
                     cmd,
                     &scene_begin,
@@ -6081,6 +6366,9 @@ impl VulkanLiveRenderer {
                                 0,
                                 0,
                             );
+                            stat_draw_calls += 1;
+                            stat_visible_objects += 1;
+                            stat_triangle_count += (batch.index_count as u64) / 3;
                         }
                     }
                 }
@@ -6234,6 +6522,9 @@ impl VulkanLiveRenderer {
                             0,
                             0,
                         );
+                        stat_draw_calls += 1;
+                        stat_visible_objects += 1;
+                        stat_triangle_count += (meta.mesh_index_count as u64) / 3;
                     }
                 }
 
@@ -6344,6 +6635,9 @@ impl VulkanLiveRenderer {
                                         0,
                                         0,
                                     );
+                                    stat_draw_calls += 1;
+                                    stat_visible_objects += 1;
+                                    stat_triangle_count += (meta.mesh_index_count as u64) / 3;
                                 }
                             }
                         } else {
@@ -6390,6 +6684,9 @@ impl VulkanLiveRenderer {
                                 0,
                                 0,
                             );
+                            stat_draw_calls += 1;
+                            stat_visible_objects += 1;
+                            stat_triangle_count += (batch.index_count as u64) / 3;
                         }
                     }
                 }
@@ -6534,6 +6831,9 @@ impl VulkanLiveRenderer {
                                     0,
                                     0,
                                 );
+                                stat_draw_calls += 1;
+                                stat_visible_objects += 1;
+                                stat_triangle_count += (cached.outline_index_count as u64) / 3;
                             }
                         }
                     }
@@ -6600,6 +6900,9 @@ impl VulkanLiveRenderer {
                                 0,
                                 0,
                             );
+                            stat_draw_calls += 1;
+                            stat_visible_objects += 1;
+                            stat_triangle_count += (batch.index_count as u64) / 3;
                         }
                     }
                     let mut bound_outline_mesh: Option<usize> = None;
@@ -6655,10 +6958,16 @@ impl VulkanLiveRenderer {
                             0,
                             0,
                         );
+                        stat_draw_calls += 1;
+                        stat_visible_objects += 1;
+                        stat_triangle_count += (meta.mesh_index_count as u64) / 3;
                     }
                 }
 
                 self.device.cmd_end_render_pass(cmd);
+                if let Some(pool) = ts_pool {
+                    self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 5);
+                }
 
                 let color_barrier = vk::ImageMemoryBarrier::default()
                     .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -6718,6 +7027,10 @@ impl VulkanLiveRenderer {
                 }
 
                 if run_ao {
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 6);
+                        self.timestamp_pass_written[fi][3] = true;
+                    }
                     let ao_vp = [vk::Viewport {
                         x: 0.0,
                         y: 0.0,
@@ -6783,9 +7096,16 @@ impl VulkanLiveRenderer {
                     );
                     self.device.cmd_draw(cmd, 3, 1, 0, 0);
                     self.device.cmd_end_render_pass(cmd);
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 7);
+                    }
                 }
 
                 if run_volumetric {
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 8);
+                        self.timestamp_pass_written[fi][4] = true;
+                    }
                     let vol_vp = [vk::Viewport {
                         x: 0.0,
                         y: 0.0,
@@ -6851,9 +7171,16 @@ impl VulkanLiveRenderer {
                     );
                     self.device.cmd_draw(cmd, 3, 1, 0, 0);
                     self.device.cmd_end_render_pass(cmd);
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 9);
+                    }
                 }
 
                 if run_bloom {
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 10);
+                        self.timestamp_pass_written[fi][5] = true;
+                    }
                     for m in 0..BLOOM_MIP_COUNT {
                         let ext = self.bloom_extents[m];
                         let b_vp = [vk::Viewport {
@@ -6938,6 +7265,9 @@ impl VulkanLiveRenderer {
                         self.device.cmd_draw(cmd, 3, 1, 0, 0);
                         self.device.cmd_end_render_pass(cmd);
                     }
+                    if let Some(pool) = ts_pool {
+                        self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 11);
+                    }
                 }
             }
 
@@ -6954,6 +7284,10 @@ impl VulkanLiveRenderer {
                     extent: self.extent,
                 })
                 .clear_values(&swap_clears);
+            if let Some(pool) = ts_pool {
+                self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 12);
+                self.timestamp_pass_written[fi][6] = true;
+            }
             self.device
                 .cmd_begin_render_pass(cmd, &swap_begin, vk::SubpassContents::INLINE);
 
@@ -7050,42 +7384,122 @@ impl VulkanLiveRenderer {
             }
 
             self.device.cmd_end_render_pass(cmd);
+            if let Some(pool) = ts_pool {
+                self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 13);
+                self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 15);
+            }
+            if let (Some(h_img), Some(h_buf)) =
+                (self.headless_image.as_ref(), self.headless_readback.as_ref())
+            {
+                let copy_region = [vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: self.extent.width,
+                        height: self.extent.height,
+                        depth: 1,
+                    })];
+                self.device.cmd_copy_image_to_buffer(
+                    cmd,
+                    h_img.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    h_buf.buffer,
+                    &copy_region,
+                );
+            }
 
             self.device
                 .end_command_buffer(cmd)
                 .map_err(RenderError::Vulkan)?;
 
-            let wait_sems = [self.image_available[fi]];
-            let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
-            let sig_sems = [self.render_finished[img_idx as usize]];
             let cmds = [cmd];
-            let submit = [vk::SubmitInfo::default()
-                .wait_semaphores(&wait_sems)
-                .wait_dst_stage_mask(&wait_stages)
-                .command_buffers(&cmds)
-                .signal_semaphores(&sig_sems)];
-            self.device
-                .queue_submit(self.graphics_queue, &submit, fence)
-                .map_err(RenderError::Vulkan)?;
-
-            let swapchains = [self.swapchain];
-            let indices = [img_idx];
-            let present = vk::PresentInfoKHR::default()
-                .wait_semaphores(&sig_sems)
-                .swapchains(&swapchains)
-                .image_indices(&indices);
-            let needs_recreate = match self
-                .swapchain_loader
-                .queue_present(self.graphics_queue, &present)
+            if let (Some(sw_loader), Some(sw)) =
+                (self.swapchain_loader.as_ref(), self.swapchain)
             {
-                Ok(_) | Err(vk::Result::SUBOPTIMAL_KHR) => false,
-                Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => true,
-                Err(e) => return Err(RenderError::Vulkan(e)),
-            };
-            if needs_recreate {
-                self.recreate_swapchain(self.extent.width, self.extent.height)?;
+                let wait_sems = [self.image_available[fi]];
+                let wait_stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
+                let sig_sems = [self.render_finished[img_idx as usize]];
+                let submit = [vk::SubmitInfo::default()
+                    .wait_semaphores(&wait_sems)
+                    .wait_dst_stage_mask(&wait_stages)
+                    .command_buffers(&cmds)
+                    .signal_semaphores(&sig_sems)];
+                self.device
+                    .queue_submit(self.graphics_queue, &submit, fence)
+                    .map_err(RenderError::Vulkan)?;
+
+                let swapchains = [sw];
+                let indices = [img_idx];
+                let present = vk::PresentInfoKHR::default()
+                    .wait_semaphores(&sig_sems)
+                    .swapchains(&swapchains)
+                    .image_indices(&indices);
+                let needs_recreate = match sw_loader.queue_present(self.graphics_queue, &present) {
+                    Ok(_) | Err(vk::Result::SUBOPTIMAL_KHR) => false,
+                    Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => true,
+                    Err(e) => return Err(RenderError::Vulkan(e)),
+                };
+                if needs_recreate {
+                    self.recreate_swapchain(self.extent.width, self.extent.height)?;
+                }
+            } else {
+                let submit = [vk::SubmitInfo::default().command_buffers(&cmds)];
+                self.device
+                    .queue_submit(self.graphics_queue, &submit, fence)
+                    .map_err(RenderError::Vulkan)?;
             }
         }
+        if ts_pool.is_some() {
+            self.timestamp_has_results[fi] = true;
+        }
+        let cpu_draw_submit_ms = t_cmd_start.elapsed().as_secs_f32() * 1000.0;
+        let cpu_total_ms = t_frame_start.elapsed().as_secs_f32() * 1000.0;
+        let hdr_bpp = if self.hdr_format == vk::Format::B10G11R11_UFLOAT_PACK32 { 4 } else { 8 };
+        let depth_bpp = if self.depth_format == vk::Format::D16_UNORM { 2 } else { 4 };
+        let est_bw = estimate_frame_bandwidth_bytes(&BandwidthEstimateInput {
+            hdr_width: self.hdr_extent.width,
+            hdr_height: self.hdr_extent.height,
+            hdr_bpp,
+            depth_bpp,
+            depth_stored: need_depth_read,
+            output_width: self.extent.width,
+            output_height: self.extent.height,
+            csm_rendered: stat_csm_rendered,
+            csm_size: self.shadow_size,
+            local_shadow_rendered: stat_local_shadow_rendered,
+            local_shadow_atlas_size: LOCAL_SHADOW_ATLAS_SIZE,
+            ao_rendered: run_ao,
+            ao_width: self.ao_extent.width,
+            ao_height: self.ao_extent.height,
+            vol_rendered: run_volumetric,
+            vol_width: self.vol_extent.width,
+            vol_height: self.vol_extent.height,
+            bloom_rendered: run_bloom,
+        });
+        let total_scene_objects = self.params.objects.len() as u32;
+        self.last_timings.frame_index = self.frame_counter;
+        self.last_timings.cpu_scene_build_ms = cpu_scene_build_ms;
+        self.last_timings.cpu_sdfgi_ms = cpu_sdfgi_ms;
+        self.last_timings.cpu_culling_ms = cpu_culling_ms;
+        self.last_timings.cpu_draw_submit_ms = cpu_draw_submit_ms;
+        self.last_timings.cpu_total_ms = cpu_total_ms;
+        self.last_timings.draw_calls = stat_draw_calls;
+        self.last_timings.shadow_draw_calls = stat_shadow_draw_calls;
+        self.last_timings.local_shadow_draw_calls = stat_local_shadow_draw_calls;
+        self.last_timings.triangle_count = stat_triangle_count;
+        self.last_timings.active_lights = scene_u.point_light_count[0];
+        self.last_timings.shadow_casting_lights = self.scratch_local_shadow_jobs.len() as u32;
+        self.last_timings.visible_objects = stat_visible_objects;
+        self.last_timings.culled_objects = total_scene_objects.saturating_sub(stat_visible_objects);
+        self.last_timings.est_bandwidth_bytes = est_bw;
+        self.last_timings.render_width = self.hdr_extent.width;
+        self.last_timings.render_height = self.hdr_extent.height;
+        self.last_timings.output_width = self.extent.width;
+        self.last_timings.output_height = self.extent.height;
 
         self.scratch_custom_draw_indices = custom_draw_indices;
         self.scratch_batch_slots = batch_slots;
@@ -7316,10 +7730,24 @@ impl Drop for VulkanLiveRenderer {
             for &v in &self.image_views {
                 self.device.destroy_image_view(v, None);
             }
-            self.swapchain_loader
-                .destroy_swapchain(self.swapchain, None);
+            if let Some(pool) = self.timestamp_pool {
+                self.device.destroy_query_pool(pool, None);
+            }
+            if let Some(ref buf) = self.headless_readback {
+                destroy_buffer(&self.device, buf);
+            }
+            if let Some(ref img) = self.headless_image {
+                destroy_image(&self.device, img);
+            }
+            if let (Some(sw_loader), Some(sw)) =
+                (self.swapchain_loader.as_ref(), self.swapchain)
+            {
+                sw_loader.destroy_swapchain(sw, None);
+            }
             self.device.destroy_device(None);
-            self.surface_loader.destroy_surface(self.surface, None);
+            if let (Some(sl), Some(surf)) = (self.surface_loader.as_ref(), self.surface) {
+                sl.destroy_surface(surf, None);
+            }
             self.instance.destroy_instance(None);
         }
     }
@@ -11497,7 +11925,13 @@ fn create_postfx_overwrite_render_pass(
 fn create_swapchain_render_pass(
     device: &ash::Device,
     color_format: vk::Format,
+    is_headless: bool,
 ) -> Result<vk::RenderPass, RenderError> {
+    let final_layout = if is_headless {
+        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
+    } else {
+        vk::ImageLayout::PRESENT_SRC_KHR
+    };
     let attachments = [vk::AttachmentDescription::default()
         .format(color_format)
         .samples(vk::SampleCountFlags::TYPE_1)
@@ -11506,7 +11940,7 @@ fn create_swapchain_render_pass(
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
         .initial_layout(vk::ImageLayout::UNDEFINED)
-        .final_layout(vk::ImageLayout::PRESENT_SRC_KHR)];
+        .final_layout(final_layout)];
     let color_ref = [vk::AttachmentReference {
         attachment: 0,
         layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,

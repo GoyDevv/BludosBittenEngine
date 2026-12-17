@@ -1608,7 +1608,7 @@ fn render_orientation_cube(
 }
 
 fn render_profiler_card(
-    studio: &BbeStudioUi,
+    studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
     vp_rect: Rect,
     fps: f32,
@@ -1629,7 +1629,7 @@ fn render_profiler_card(
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_width(168.0);
+                    ui.set_width(254.0);
                     let ms = if fps > 0.1 { 1000.0 / fps } else { 0.0 };
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1680,6 +1680,29 @@ fn render_profiler_card(
                                 [pair[0], pair[1]],
                                 Stroke::new(1.5_f32, Palette::ACCENT),
                             );
+                        }
+                    }
+                    ui.add_space(4.0);
+                    for line in studio.frame_timings.overlay_summary_lines() {
+                        ui.label(
+                            RichText::new(line)
+                                .size(9.5)
+                                .monospace()
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                    }
+                    ui.add_space(3.0);
+                    if ui.small_button("Export JSON").clicked() {
+                        let json = studio.frame_timings.to_json();
+                        let out_dir = studio
+                            .active_project
+                            .as_ref()
+                            .map(|name| studio.storage.project_dir(name))
+                            .unwrap_or_else(|| studio.storage.root().to_path_buf());
+                        let out_path = out_dir.join("perf_timings.json");
+                        match std::fs::write(&out_path, json) {
+                            Ok(()) => studio.log_info(format!("Exported timings to {}", out_path.display())),
+                            Err(e) => studio.log_error(format!("Failed exporting timings: {e}")),
                         }
                     }
                 });

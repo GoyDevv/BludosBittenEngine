@@ -18,3 +18,4 @@ naga = { version = "29.0.1", features = ["wgsl-in", "spv-out", "glsl-out"] }
 
 [dev-dependencies]
 bbe-physics = { workspace = true }
+bbe-assets = { workspace = true }

@@ -5275,6 +5275,7 @@ impl StudioHost {
                         ) {
                             self.ui.log_error(format!("Vulkan render error: {err}"));
                         }
+                        self.ui.frame_timings = v.last_frame_timings();
                         mat_diag_logs = v.take_material_diag_logs();
                     }
                     super::LiveBackend::Gles(_) => {

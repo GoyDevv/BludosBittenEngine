@@ -9,6 +9,7 @@ pub mod mesh;
 pub mod pbr;
 pub mod pbr_shader;
 pub mod postfx_pass;
+pub mod profiler;
 pub mod quirks;
 pub mod sdfgi;
 pub mod shader;
@@ -36,6 +37,10 @@ pub use pbr_shader::{
     PBR_TEXTURED_WGSL,
 };
 pub use postfx_pass::{POSTFX_WGSL, PostFxUniform, VolumetricUniform};
+pub use profiler::{
+    BandwidthEstimateInput, FrameTimings, ProfilerRing, ShaderSpvStats, analyze_spirv_words,
+    collect_core_shader_stats, estimate_frame_bandwidth_bytes,
+};
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use sdfgi::{
     AsyncSdfgiBaker, LiveSdfgiParams, SDFGI_SAMPLE_WGSL, SdfMaterial, SdfObject, SdfPrimitiveKind,
