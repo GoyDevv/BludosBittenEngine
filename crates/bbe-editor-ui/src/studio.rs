@@ -3620,29 +3620,41 @@ impl BbeStudioUi {
                             let recent_top: Vec<&ProjectEntry> =
                                 recent_sorted.iter().take(4).collect();
                             let gap = 8.0_f32;
-                            let cols = ((avail_w / 145.0).floor() as usize).clamp(1, 4);
+                            let cols = (((avail_w + gap) / (150.0 + gap)).floor() as usize)
+                                .clamp(1, 4);
                             let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32))
                                 / (cols as f32))
-                                .max(118.0);
-                            for row_chunk in recent_top.chunks(cols) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for entry in row_chunk {
-                                        render_hub_project_card(
-                                            ui,
-                                            entry,
-                                            card_w,
-                                            now_unix,
-                                            active_menu_target.as_deref()
-                                                == Some(entry.dir_name.as_str()),
-                                            "recent",
-                                            &mut to_open,
-                                            &mut to_toggle_menu,
-                                        );
+                                .floor()
+                                .max(1.0);
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                let chunks: Vec<&[&ProjectEntry]> =
+                                    recent_top.chunks(cols).collect();
+                                for (row_i, row_chunk) in chunks.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                        for (col_i, entry) in row_chunk.iter().enumerate() {
+                                            if col_i > 0 {
+                                                ui.add_space(gap);
+                                            }
+                                            render_hub_project_card(
+                                                ui,
+                                                entry,
+                                                card_w,
+                                                now_unix,
+                                                active_menu_target.as_deref()
+                                                    == Some(entry.dir_name.as_str()),
+                                                "recent",
+                                                &mut to_open,
+                                                &mut to_toggle_menu,
+                                            );
+                                        }
+                                    });
+                                    if row_i + 1 < chunks.len() {
+                                        ui.add_space(gap);
                                     }
-                                });
-                                ui.add_space(gap);
-                            }
+                                }
+                            });
                             ui.add_space(6.0);
                         }
 
@@ -3743,54 +3755,70 @@ impl BbeStudioUi {
 
                         if self.project_grid_view {
                             let gap = 8.0_f32;
-                            let cols = ((avail_w / 150.0).floor() as usize).clamp(1, 4);
+                            let cols = (((avail_w + gap) / (150.0 + gap)).floor() as usize)
+                                .clamp(1, 4);
                             let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32))
                                 / (cols as f32))
-                                .max(122.0);
+                                .floor()
+                                .max(1.0);
                             let total_items = sorted_entries.len() + 1;
-                            let mut idx = 0usize;
-                            while idx < total_items {
-                                let row_end = (idx + cols).min(total_items);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for i in idx..row_end {
-                                        if i < sorted_entries.len() {
-                                            let entry = &sorted_entries[i];
-                                            render_hub_project_card(
-                                                ui,
-                                                entry,
-                                                card_w,
-                                                now_unix,
-                                                active_menu_target.as_deref()
-                                                    == Some(entry.dir_name.as_str()),
-                                                "grid",
-                                                &mut to_open,
-                                                &mut to_toggle_menu,
-                                            );
-                                        } else if render_create_new_project_card(ui, card_w, 98.0) {
-                                            open_create_modal = true;
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                let mut idx = 0usize;
+                                while idx < total_items {
+                                    let row_end = (idx + cols).min(total_items);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                        for i in idx..row_end {
+                                            if i > idx {
+                                                ui.add_space(gap);
+                                            }
+                                            if i < sorted_entries.len() {
+                                                let entry = &sorted_entries[i];
+                                                render_hub_project_card(
+                                                    ui,
+                                                    entry,
+                                                    card_w,
+                                                    now_unix,
+                                                    active_menu_target.as_deref()
+                                                        == Some(entry.dir_name.as_str()),
+                                                    "grid",
+                                                    &mut to_open,
+                                                    &mut to_toggle_menu,
+                                                );
+                                            } else if render_create_new_project_card(
+                                                ui, card_w, 98.0,
+                                            ) {
+                                                open_create_modal = true;
+                                            }
                                         }
+                                    });
+                                    idx = row_end;
+                                    if idx < total_items {
+                                        ui.add_space(gap);
                                     }
-                                });
-                                ui.add_space(gap);
-                                idx = row_end;
-                            }
+                                }
+                            });
                         } else {
-                            for entry in &sorted_entries {
-                                render_hub_project_list_row(
-                                    ui,
-                                    entry,
-                                    now_unix,
-                                    active_menu_target.as_deref()
-                                        == Some(entry.dir_name.as_str()),
-                                    &mut to_open,
-                                    &mut to_toggle_menu,
-                                );
-                                ui.add_space(5.0);
-                            }
-                            if render_create_new_project_card(ui, avail_w, 46.0) {
-                                open_create_modal = true;
-                            }
+                            let gap = 8.0_f32;
+                            ui.scope(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                                for entry in &sorted_entries {
+                                    render_hub_project_list_row(
+                                        ui,
+                                        entry,
+                                        now_unix,
+                                        active_menu_target.as_deref()
+                                            == Some(entry.dir_name.as_str()),
+                                        &mut to_open,
+                                        &mut to_toggle_menu,
+                                    );
+                                    ui.add_space(gap);
+                                }
+                                if render_create_new_project_card(ui, avail_w, 46.0) {
+                                    open_create_modal = true;
+                                }
+                            });
                         }
 
                         ui.add_space(24.0);
@@ -5869,7 +5897,9 @@ fn render_hub_project_card(
 
     let mut menu_clicked = false;
     let inner = card_rect.shrink2(vec2(10.0, 9.0));
-    ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+    {
+        let mut child_ui = ui.new_child(UiBuilder::new().max_rect(inner));
+        let ui = &mut child_ui;
         ui.shrink_clip_rect(inner);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
@@ -5948,7 +5978,7 @@ fn render_hub_project_card(
                 );
             });
         });
-    });
+    }
 
     if !menu_clicked {
         if card_resp.secondary_clicked() {

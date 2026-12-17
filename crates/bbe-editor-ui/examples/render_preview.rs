@@ -388,17 +388,33 @@ fn main() {
     let _ = studio.storage.create_project("ShadowCitadel", "3d_action");
     let _ = studio.storage.create_project("PixelRunner2D", "2d_platformer");
     let _ = studio.storage.create_project("MechLab", "3d_physics");
-    studio.project_menu_open = Some("CyberArena".to_string());
+    let _ = studio.storage.create_project("MyGame676767", "empty_3d");
+    let _ = studio.storage.create_project("MyGame7474", "empty_3d");
+    let _ = studio.storage.create_project("BackyardDemo", "empty_3d");
+    studio.refresh_projects_cache();
+    studio.project_menu_open = None;
 
     render_shot(
         &ctx,
         &mut textures,
         &mut studio,
-        1600,
-        720,
+        2000,
+        1080,
         2.0,
         out_dir.join("bbe_final_hub.png"),
     );
+
+    studio.project_grid_view = false;
+    render_shot(
+        &ctx,
+        &mut textures,
+        &mut studio,
+        2000,
+        1080,
+        2.0,
+        out_dir.join("bbe_final_hub_list.png"),
+    );
+    studio.project_grid_view = true;
 
     studio.open_project("CyberArena");
     studio.scene = SceneDocument::default_3d();
