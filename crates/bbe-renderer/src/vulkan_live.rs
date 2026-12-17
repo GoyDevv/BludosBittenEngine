@@ -10,7 +10,8 @@ use crate::mesh::{
     PrimitiveShape, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
 };
 use crate::pbr_shader::{
-    DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL, OUTLINE_ALPHA_WGSL,
+    DEBUG_LINE_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL,
+    OUTLINE_ALPHA_WGSL,
     OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL,
 };
 use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
@@ -34,7 +35,7 @@ use crate::skybox::{
 use crate::vulkan::{pick_pre_transform, select_depth_format, select_present_mode};
 use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
-use bbe_core::{Mat4, Quat, Vec3};
+use bbe_core::{Mat4, Quat, Vec3, Vec4};
 use std::f32::consts::{PI, TAU};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
@@ -56,7 +57,11 @@ const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
 const MAX_MATERIAL_SLOTS: usize = 512;
 const MATERIAL_UBO_STRIDE: usize = 256;
-const MAX_LIGHTS: usize = 16;
+const MAX_LIGHTS: usize = 64;
+const LIGHT_TILE_COLS: usize = 16;
+const LIGHT_TILE_ROWS: usize = 9;
+const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
+const LIGHT_TILE_PACKED: usize = LIGHT_TILE_COUNT / 2;
 const LOCAL_SHADOW_ATLAS_SIZE: u32 = 1024;
 const MAX_LOCAL_SHADOW_TILES: usize = 8;
 const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
@@ -1077,6 +1082,7 @@ struct SceneUniform {
     post_params_e: [f32; 4],
     camera_velocity: [f32; 4],
     screen_size: [f32; 4],
+    light_tile_masks: [[u32; 4]; LIGHT_TILE_PACKED],
 }
 
 struct BufferAlloc {
@@ -1113,6 +1119,17 @@ struct LocalShadowTileJob {
     px_h: u32,
     light_pos: Vec3,
     shadow_range: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct LocalShadowSingleTileKey {
+    tile_mat: [[f32; 4]; 4],
+    tile_uv_rect: [f32; 4],
+    tile_params: [f32; 4],
+    shadow_mode: u32,
+    cast_shadows: bool,
+    index_count: u32,
+    custom_shadow_hash: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1466,6 +1483,7 @@ pub struct VulkanLiveRenderer {
     shadow_size: u32,
     local_shadow_img: ImageAlloc,
     local_shadow_rp: vk::RenderPass,
+    local_shadow_rp_load: vk::RenderPass,
     local_shadow_fb: vk::Framebuffer,
     swapchain_rp: vk::RenderPass,
     pbr_ds_layout: vk::DescriptorSetLayout,
@@ -1516,6 +1534,9 @@ pub struct VulkanLiveRenderer {
     local_shadow_pipeline: vk::Pipeline,
     local_shadow_alpha_pipeline: vk::Pipeline,
     sky_pipeline: vk::Pipeline,
+    depth_prepass_pipeline: vk::Pipeline,
+    depth_prepass_front_cull_pipeline: vk::Pipeline,
+    depth_prepass_double_sided_pipeline: vk::Pipeline,
     pbr_pipeline: vk::Pipeline,
     pbr_front_cull_pipeline: vk::Pipeline,
     pbr_double_sided_pipeline: vk::Pipeline,
@@ -1612,6 +1633,8 @@ pub struct VulkanLiveRenderer {
     shadow_dirty: bool,
     last_shadow_key: Option<ShadowCacheKey>,
     local_shadow_dirty: bool,
+    local_shadow_atlas_initialized: bool,
+    cached_local_tile_keys: [Option<LocalShadowSingleTileKey>; MAX_LOCAL_SHADOW_TILES],
     last_local_shadow_key: Option<LocalShadowCacheKey>,
     cached_gizmo_key: Option<GizmoCacheKey>,
     cached_gizmo_verts: Vec<GizmoVertex>,
@@ -1745,6 +1768,7 @@ impl VulkanLiveRenderer {
         quirks_override: Option<DeviceQuirks>,
     ) -> Result<Self, RenderError> {
         let shadow_spv = compile_wgsl(LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
+        let depth_prepass_spv = compile_wgsl(DEPTH_PREPASS_WGSL, "vs_depth", "fs_depth")?;
         let shadow_alpha_spv =
             compile_wgsl(LIVE_SHADOW_ALPHA_WGSL, "vs_shadow_alpha", "fs_shadow_alpha")?;
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
@@ -1909,6 +1933,7 @@ impl VulkanLiveRenderer {
 
         let shadow_rp = create_shadow_render_pass(&device, shadow_depth_format)?;
         let local_shadow_rp = create_shadow_render_pass(&device, vk::Format::D16_UNORM)?;
+        let local_shadow_rp_load = create_shadow_render_pass_load(&device, vk::Format::D16_UNORM)?;
         let scene_rp_depth_discard = create_offscreen_scene_render_pass(
             &device,
             hdr_format,
@@ -3549,6 +3574,7 @@ impl VulkanLiveRenderer {
         };
 
         let shadow_mod = create_shader_module(&device, &shadow_spv.spirv)?;
+        let depth_prepass_mod = create_shader_module(&device, &depth_prepass_spv.spirv)?;
         let shadow_alpha_mod = create_shader_module(&device, &shadow_alpha_spv.spirv)?;
         let sky_mod = create_shader_module(&device, &sky_spv.spirv)?;
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
@@ -3586,6 +3612,27 @@ impl VulkanLiveRenderer {
         )?;
         let sky_pipeline =
             create_sky_pipeline(&device, scene_rp_depth_discard, sky_pipeline_layout, sky_mod)?;
+        let depth_prepass_pipeline = create_depth_prepass_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            depth_prepass_mod,
+            vk::CullModeFlags::BACK,
+        )?;
+        let depth_prepass_front_cull_pipeline = create_depth_prepass_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            depth_prepass_mod,
+            vk::CullModeFlags::FRONT,
+        )?;
+        let depth_prepass_double_sided_pipeline = create_depth_prepass_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            depth_prepass_mod,
+            vk::CullModeFlags::NONE,
+        )?;
         let pbr_pipeline = create_pbr_pipeline(
             &device,
             scene_rp_depth_discard,
@@ -3819,6 +3866,7 @@ impl VulkanLiveRenderer {
         )?;
 
         unsafe {
+            device.destroy_shader_module(depth_prepass_mod, None);
             device.destroy_shader_module(shadow_mod, None);
             device.destroy_shader_module(shadow_alpha_mod, None);
             device.destroy_shader_module(sky_mod, None);
@@ -3919,6 +3967,7 @@ impl VulkanLiveRenderer {
             shadow_size,
             local_shadow_img,
             local_shadow_rp,
+            local_shadow_rp_load,
             local_shadow_fb,
             swapchain_rp,
             pbr_ds_layout,
@@ -3969,6 +4018,9 @@ impl VulkanLiveRenderer {
             local_shadow_pipeline,
             local_shadow_alpha_pipeline,
             sky_pipeline,
+            depth_prepass_pipeline,
+            depth_prepass_front_cull_pipeline,
+            depth_prepass_double_sided_pipeline,
             pbr_pipeline,
             pbr_front_cull_pipeline,
             pbr_double_sided_pipeline,
@@ -4066,6 +4118,8 @@ impl VulkanLiveRenderer {
             shadow_dirty: true,
             last_shadow_key: None,
             local_shadow_dirty: true,
+            local_shadow_atlas_initialized: false,
+            cached_local_tile_keys: [None; MAX_LOCAL_SHADOW_TILES],
             last_local_shadow_key: None,
             cached_gizmo_key: None,
             cached_gizmo_verts: Vec::new(),
@@ -4927,7 +4981,7 @@ impl VulkanLiveRenderer {
             }
         }
 
-        let (scene_u, atmo_u, local_shadow_u, frustum_planes) =
+        let (mut scene_u, atmo_u, local_shadow_u, frustum_planes) =
             build_uniforms_with_local_shadows_into(
                 &self.params,
                 self.extent,
@@ -4939,6 +4993,9 @@ impl VulkanLiveRenderer {
                 &mut self.scratch_scored_lights,
                 &mut self.scratch_partitioned_lights,
             );
+        let hdr_w = self.hdr_extent.width.max(1) as f32;
+        let hdr_h = self.hdr_extent.height.max(1) as f32;
+        scene_u.screen_size = [hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h];
         let postfx_u = build_postfx_uniform(
             &self.params,
             self.hdr_extent,
@@ -5792,15 +5849,42 @@ impl VulkanLiveRenderer {
                     index_count: self.index_count,
                     custom_shadow_hash: self.baked_custom_shadow_hash,
                 };
-                if self.local_shadow_dirty || self.last_local_shadow_key != Some(local_shadow_key) {
+                let full_local_clear =
+                    self.local_shadow_dirty || !self.local_shadow_atlas_initialized;
+                let mut dirty_tile_mask = 0u32;
+                let mut new_tile_keys: [Option<LocalShadowSingleTileKey>; MAX_LOCAL_SHADOW_TILES] =
+                    [None; MAX_LOCAL_SHADOW_TILES];
+                for (ji, job) in self.scratch_local_shadow_jobs.iter().enumerate() {
+                    let ti = (job.tile_index as usize).min(MAX_LOCAL_SHADOW_TILES - 1);
+                    let tk = LocalShadowSingleTileKey {
+                        tile_mat: local_shadow_u.tile_mat[ti],
+                        tile_uv_rect: local_shadow_u.tile_uv_rect[ti],
+                        tile_params: local_shadow_u.tile_params[ti],
+                        shadow_mode: job.shadow_mode,
+                        cast_shadows: self.params.cast_shadows,
+                        index_count: self.index_count,
+                        custom_shadow_hash: self.baked_custom_shadow_hash,
+                    };
+                    new_tile_keys[ti] = Some(tk);
+                    if full_local_clear || self.cached_local_tile_keys[ti] != Some(tk) {
+                        dirty_tile_mask |= 1u32 << ji;
+                    }
+                }
+                if full_local_clear || dirty_tile_mask != 0 {
                     let local_clear = [vk::ClearValue {
                         depth_stencil: vk::ClearDepthStencilValue {
                             depth: 1.0,
                             stencil: 0,
                         },
                     }];
+                    let use_partial_load = !full_local_clear && self.local_shadow_atlas_initialized;
+                    let active_local_rp = if use_partial_load {
+                        self.local_shadow_rp_load
+                    } else {
+                        self.local_shadow_rp
+                    };
                     let local_begin = vk::RenderPassBeginInfo::default()
-                        .render_pass(self.local_shadow_rp)
+                        .render_pass(active_local_rp)
                         .framebuffer(self.local_shadow_fb)
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
@@ -5870,7 +5954,10 @@ impl VulkanLiveRenderer {
                                     && (b.render_layers & active_cull_mask) != 0
                             });
                         let mut bound_local_alpha = false;
-                        for job in &self.scratch_local_shadow_jobs {
+                        for (ji, job) in self.scratch_local_shadow_jobs.iter().enumerate() {
+                            if (dirty_tile_mask & (1u32 << ji)) == 0 {
+                                continue;
+                            }
                             if bound_local_alpha {
                                 self.device.cmd_bind_pipeline(
                                     cmd,
@@ -5897,6 +5984,32 @@ impl VulkanLiveRenderer {
                                     height: job.px_h,
                                 },
                             }];
+                            if use_partial_load {
+                                let clear_att = [vk::ClearAttachment {
+                                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                                    color_attachment: 0,
+                                    clear_value: vk::ClearValue {
+                                        depth_stencil: vk::ClearDepthStencilValue {
+                                            depth: 1.0,
+                                            stencil: 0,
+                                        },
+                                    },
+                                }];
+                                let clear_rect = [vk::ClearRect {
+                                    rect: tile_sc[0],
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                }];
+                                self.device.cmd_clear_attachments(cmd, &clear_att, &clear_rect);
+                            }
+                            let tile_frustum = if job.shadow_mode == 1 {
+                                let ti = (job.tile_index as usize).min(MAX_LOCAL_SHADOW_TILES - 1);
+                                Some(extract_frustum_planes(&Mat4::from_cols_array_2d(
+                                    &local_shadow_u.tile_mat[ti],
+                                )))
+                            } else {
+                                None
+                            };
                             self.device.cmd_set_viewport(cmd, 0, &tile_vp);
                             self.device.cmd_set_scissor(cmd, 0, &tile_sc);
                             if self.index_count > 0 {
@@ -5927,11 +6040,12 @@ impl VulkanLiveRenderer {
                                     {
                                         continue;
                                     }
-                                    let max_dist = job.shadow_range + batch.radius;
-                                    if (Vec3::from_array(batch.center) - job.light_pos)
-                                        .length_squared()
-                                        > max_dist * max_dist
-                                    {
+                                    if !caster_visible_in_local_tile(
+                                        job,
+                                        tile_frustum.as_ref(),
+                                        Vec3::from_array(batch.center),
+                                        batch.radius,
+                                    ) {
                                         continue;
                                     }
                                     self.device.cmd_draw_indexed(
@@ -5953,10 +6067,12 @@ impl VulkanLiveRenderer {
                                 if meta.mesh_index_count == 0 {
                                     continue;
                                 }
-                                let max_dist = job.shadow_range + meta.radius;
-                                if (meta.center - job.light_pos).length_squared()
-                                    > max_dist * max_dist
-                                {
+                                if !caster_visible_in_local_tile(
+                                    job,
+                                    tile_frustum.as_ref(),
+                                    meta.center,
+                                    meta.radius,
+                                ) {
                                     continue;
                                 }
                                 let mut tile_pc = meta.push_const;
@@ -6012,11 +6128,12 @@ impl VulkanLiveRenderer {
                                         {
                                             continue;
                                         }
-                                        let max_dist = job.shadow_range + batch.radius;
-                                        if (Vec3::from_array(batch.center) - job.light_pos)
-                                            .length_squared()
-                                            > max_dist * max_dist
-                                        {
+                                        if !caster_visible_in_local_tile(
+                                            job,
+                                            tile_frustum.as_ref(),
+                                            Vec3::from_array(batch.center),
+                                            batch.radius,
+                                        ) {
                                             continue;
                                         }
                                         if !bound_local_alpha {
@@ -6152,6 +6269,8 @@ impl VulkanLiveRenderer {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 3);
                     }
                     self.local_shadow_dirty = false;
+                    self.local_shadow_atlas_initialized = true;
+                    self.cached_local_tile_keys = new_tile_keys;
                     self.last_local_shadow_key = Some(local_shadow_key);
                 }
 
@@ -6451,6 +6570,72 @@ impl VulkanLiveRenderer {
                             (cull_key, alpha_mode, slot, mesh_ptr)
                         },
                     );
+                    let opaque_custom_count = self
+                        .scratch_visible_custom_draws
+                        .iter()
+                        .filter(|&&(am, _, _, _, _)| am == 0)
+                        .count();
+                    if opaque_custom_count >= 8 && !use_hw_wireframe {
+                        let mut bound_dp: Option<vk::Pipeline> = None;
+                        let mut bound_dp_mesh: Option<usize> = None;
+                        for &(am, cull_key, _, mesh_ptr, obj_idx) in
+                            &self.scratch_visible_custom_draws
+                        {
+                            if am != 0 {
+                                continue;
+                            }
+                            let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m)
+                            else {
+                                continue;
+                            };
+                            if meta.mesh_index_count == 0 {
+                                continue;
+                            }
+                            let dp_pipe = match cull_key {
+                                1 => self.depth_prepass_front_cull_pipeline,
+                                2 => self.depth_prepass_double_sided_pipeline,
+                                _ => self.depth_prepass_pipeline,
+                            };
+                            if bound_dp != Some(dp_pipe) {
+                                self.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    dp_pipe,
+                                );
+                                bound_dp = Some(dp_pipe);
+                            }
+                            if bound_dp_mesh != Some(mesh_ptr) {
+                                self.device.cmd_bind_vertex_buffers(
+                                    cmd,
+                                    0,
+                                    &[meta.mesh_vb_pos],
+                                    &[0],
+                                );
+                                self.device.cmd_bind_index_buffer(
+                                    cmd,
+                                    meta.mesh_ib,
+                                    0,
+                                    vk::IndexType::UINT32,
+                                );
+                                bound_dp_mesh = Some(mesh_ptr);
+                            }
+                            self.device.cmd_push_constants(
+                                cmd,
+                                self.pbr_pipeline_layout,
+                                vk::ShaderStageFlags::VERTEX,
+                                0,
+                                push_constants_bytes(&meta.push_const),
+                            );
+                            self.device.cmd_draw_indexed(
+                                cmd,
+                                meta.mesh_index_count,
+                                1,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                    }
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
                     let mut bound_mesh_ptr: Option<usize> = None;
@@ -7568,6 +7753,9 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.pbr_blend_back_pipeline, None);
             self.device.destroy_pipeline(self.pbr_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_front_cull_pipeline, None);
+            self.device.destroy_pipeline(self.depth_prepass_double_sided_pipeline, None);
+            self.device.destroy_pipeline(self.depth_prepass_front_cull_pipeline, None);
+            self.device.destroy_pipeline(self.depth_prepass_pipeline, None);
             self.device.destroy_pipeline(self.pbr_pipeline, None);
             self.device.destroy_pipeline(self.sky_pipeline, None);
             self.device.destroy_pipeline(self.local_shadow_alpha_pipeline, None);
@@ -7634,6 +7822,7 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_render_pass(self.bloom_rp, None);
             self.device.destroy_render_pass(self.scene_rp_depth_store, None);
             self.device.destroy_render_pass(self.scene_rp_depth_discard, None);
+            self.device.destroy_render_pass(self.local_shadow_rp_load, None);
             self.device.destroy_render_pass(self.local_shadow_rp, None);
             self.device.destroy_render_pass(self.shadow_rp, None);
             self.device.destroy_sampler(self.postfx_sampler, None);
@@ -9712,6 +9901,10 @@ fn build_uniforms_with_local_shadows_into(
             0.0
         },
     ];
+    let light_tile_masks = build_light_tile_masks(
+        &view_proj_mat,
+        &point_lights_pos_range[..total_count],
+    );
     let sun_col = cel.active_light_color * exposure;
     let scene_u = SceneUniform {
         view_proj: view_proj_arr,
@@ -9749,6 +9942,7 @@ fn build_uniforms_with_local_shadows_into(
         post_params_e,
         camera_velocity,
         screen_size,
+        light_tile_masks,
     };
 
     let atmo_params = params.atmosphere_params();
@@ -11771,6 +11965,249 @@ fn create_shader_module(
     unsafe { device.create_shader_module(&info, None) }.map_err(RenderError::Vulkan)
 }
 
+fn build_light_tile_masks(
+    view_proj: &Mat4,
+    lights_pos_range: &[[f32; 4]],
+) -> [[u32; 4]; LIGHT_TILE_PACKED] {
+    let mut masks = [[0u32; 4]; LIGHT_TILE_PACKED];
+    let corners_sign: [[f32; 3]; 8] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+    ];
+    for (light_idx, pr) in lights_pos_range.iter().enumerate() {
+        if light_idx >= MAX_LIGHTS {
+            break;
+        }
+        let inv_r2 = pr[3];
+        if inv_r2 <= 0.0 {
+            continue;
+        }
+        let range = (1.0 / inv_r2).sqrt();
+        let center = Vec3::new(pr[0], pr[1], pr[2]);
+        let mut any_in_front = false;
+        let mut any_behind = false;
+        let mut min_u = f32::INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_v = f32::INFINITY;
+        let mut max_v = f32::NEG_INFINITY;
+        for s in corners_sign {
+            let p = Vec4::new(
+                center.x + s[0] * range,
+                center.y + s[1] * range,
+                center.z + s[2] * range,
+                1.0,
+            );
+            let clip = *view_proj * p;
+            if clip.w > 1e-4 {
+                any_in_front = true;
+                let inv_w = 1.0 / clip.w;
+                let ndc_x = clip.x * inv_w;
+                let ndc_y = clip.y * inv_w;
+                let u = ndc_x * 0.5 + 0.5;
+                let v = 0.5 - ndc_y * 0.5;
+                if u < min_u {
+                    min_u = u;
+                }
+                if u > max_u {
+                    max_u = u;
+                }
+                if v < min_v {
+                    min_v = v;
+                }
+                if v > max_v {
+                    max_v = v;
+                }
+            } else {
+                any_behind = true;
+            }
+        }
+        if !any_in_front {
+            continue;
+        }
+        let (tx0, tx1, ty0, ty1) = if any_behind {
+            (0usize, LIGHT_TILE_COLS - 1, 0usize, LIGHT_TILE_ROWS - 1)
+        } else {
+            if max_u < 0.0 || min_u > 1.0 || max_v < 0.0 || min_v > 1.0 {
+                continue;
+            }
+            let x0 = (min_u.clamp(0.0, 1.0) * LIGHT_TILE_COLS as f32).floor() as usize;
+            let x1 = (max_u.clamp(0.0, 1.0) * LIGHT_TILE_COLS as f32).floor() as usize;
+            let y0 = (min_v.clamp(0.0, 1.0) * LIGHT_TILE_ROWS as f32).floor() as usize;
+            let y1 = (max_v.clamp(0.0, 1.0) * LIGHT_TILE_ROWS as f32).floor() as usize;
+            (
+                x0.min(LIGHT_TILE_COLS - 1),
+                x1.min(LIGHT_TILE_COLS - 1),
+                y0.min(LIGHT_TILE_ROWS - 1),
+                y1.min(LIGHT_TILE_ROWS - 1),
+            )
+        };
+        let is_hi = light_idx >= 32;
+        let bit = 1u32 << (if is_hi { light_idx - 32 } else { light_idx });
+        for ty in ty0..=ty1 {
+            let row_base = ty * LIGHT_TILE_COLS;
+            for tx in tx0..=tx1 {
+                let tile_idx = row_base + tx;
+                let packed = tile_idx >> 1;
+                let lane = (tile_idx & 1) * 2 + if is_hi { 1 } else { 0 };
+                masks[packed][lane] |= bit;
+            }
+        }
+    }
+    masks
+}
+
+fn caster_visible_in_local_tile(
+    job: &LocalShadowTileJob,
+    tile_frustum: Option<&[[f32; 4]; 6]>,
+    center: Vec3,
+    radius: f32,
+) -> bool {
+    let rel = center - job.light_pos;
+    let max_dist = job.shadow_range + radius;
+    if rel.length_squared() > max_dist * max_dist {
+        return false;
+    }
+    if job.shadow_mode == 1 {
+        if let Some(planes) = tile_frustum {
+            return sphere_in_frustum(planes, center, radius);
+        }
+        return true;
+    }
+    let hemi = if job.shadow_mode == 2 { 1.0 } else { -1.0 };
+    let z_hemi = rel.z * hemi;
+    z_hemi + radius >= -0.15 * max_dist
+}
+
+fn create_shadow_render_pass_load(
+    device: &ash::Device,
+    depth_format: vk::Format,
+) -> Result<vk::RenderPass, RenderError> {
+    let depth_att = [vk::AttachmentDescription::default()
+        .format(depth_format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::LOAD)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)
+        .final_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+    let depth_ref = vk::AttachmentReference {
+        attachment: 0,
+        layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+    };
+    let subpass = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .depth_stencil_attachment(&depth_ref)];
+    let deps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .dst_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(
+                vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            ),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::LATE_FRAGMENT_TESTS)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ),
+    ];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&depth_att)
+        .subpasses(&subpass)
+        .dependencies(&deps);
+    unsafe {
+        device
+            .create_render_pass(&info, None)
+            .map_err(RenderError::Vulkan)
+    }
+}
+
+fn create_depth_prepass_pipeline(
+    device: &ash::Device,
+    render_pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    module: vk::ShaderModule,
+    cull_mode: vk::CullModeFlags,
+) -> Result<vk::Pipeline, RenderError> {
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(module)
+            .name(c"vs_depth"),
+        vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(module)
+            .name(c"fs_depth"),
+    ];
+    let bindings = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: std::mem::size_of::<PositionVertex>() as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
+    let attrs = [vk::VertexInputAttributeDescription {
+        location: 0,
+        binding: 0,
+        format: vk::Format::R32G32B32_SFLOAT,
+        offset: 0,
+    }];
+    let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+        .vertex_binding_descriptions(&bindings)
+        .vertex_attribute_descriptions(&attrs);
+    let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
+        .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport_state = vk::PipelineViewportStateCreateInfo::default()
+        .viewport_count(1)
+        .scissor_count(1);
+    let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
+    let raster = vk::PipelineRasterizationStateCreateInfo::default()
+        .polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(cull_mode)
+        .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+        .line_width(1.0);
+    let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+        .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth = vk::PipelineDepthStencilStateCreateInfo::default()
+        .depth_test_enable(true)
+        .depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::empty())];
+    let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
+    let info = [vk::GraphicsPipelineCreateInfo::default()
+        .stages(&stages)
+        .vertex_input_state(&vertex_input)
+        .input_assembly_state(&input_assembly)
+        .viewport_state(&viewport_state)
+        .rasterization_state(&raster)
+        .multisample_state(&multisample)
+        .depth_stencil_state(&depth)
+        .color_blend_state(&blend)
+        .dynamic_state(&dynamic_state)
+        .layout(layout)
+        .render_pass(render_pass)
+        .subpass(0)];
+    unsafe {
+        device
+            .create_graphics_pipelines(vk::PipelineCache::null(), &info, None)
+            .map(|v| v[0])
+            .map_err(|(_, e)| RenderError::Vulkan(e))
+    }
+}
+
 fn create_shadow_render_pass(
     device: &ash::Device,
     depth_format: vk::Format,
@@ -12338,11 +12775,7 @@ fn create_pbr_pipeline(
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
         .depth_test_enable(true)
         .depth_write_enable(!alpha_blend)
-        .depth_compare_op(if alpha_blend {
-            vk::CompareOp::LESS_OR_EQUAL
-        } else {
-            vk::CompareOp::LESS
-        });
+        .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
     let blend_att = [if alpha_blend {
         vk::PipelineColorBlendAttachmentState::default()
             .blend_enable(true)
@@ -13057,7 +13490,7 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 1552);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 5776);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 768);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -13274,7 +13707,7 @@ mod tests {
 
     #[test]
     fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 1552);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 5776);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 768);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -13727,7 +14160,7 @@ mod tests {
             super::build_uniforms_with_local_shadows(&params, extent, &ShL2::default(), 0, [0.0; 4], true);
         let full_count = scene_u.point_light_count[0] as usize;
         let total_count = scene_u.point_light_count[1] as usize;
-        assert_eq!(total_count, 16);
+        assert_eq!(total_count, 20);
         assert!(full_count > 0 && full_count < total_count);
         assert_eq!(scene_u.point_light_count[2], 1);
         assert_eq!(scene_u.point_light_count[3], 4);

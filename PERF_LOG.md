@@ -49,3 +49,36 @@
    - Even at 0.5x render scale, Bloom executes 5 separate render passes (3 downsample + 2 upsample) with a 13-tap filter (`bloom_down` = 311 inst, 20 tex ops), causing repeated tile-memory flush/reload on Mali-G52 and explaining why 0.5x render scale stays pinned near 10–12 FPS.
 4. **Primary Bottleneck #3 — Local Shadow Atlas Re-rendering Without Per-Tile Caching or Per-Light Frustum/Range Culling**:
    - Whenever any light moves or is dragged (as in the front-porch 5-light screenshot), all 8 atlas tiles re-render all 232 nodes with no per-light range/frustum caster culling and no per-tile invalidation.
+
+---
+
+## Task 1: Light Performance Without Reducing Anything (`TESTED: Lavapipe + Mali-G52 Quirks`)
+
+### Changes Implemented
+1. **Screen-Space Tiled Light Culling (`16x9 = 144` tiles, 64-bit bitmask per tile, `MAX_LIGHTS = 64`)**:
+   - Expanded `SceneUniform` from 16 lights to **64 lights** with `light_tile_masks: [[u32; 4]; 72]` (zero extra GPU passes, zero extra descriptor bindings, Mali tile-friendly).
+   - CPU projects each active light's bounding volume into the 16x9 screen grid (`build_light_tile_masks`, accounting for Naga's `ADJUST_COORDINATE_SPACE` Y-flip and `hdr_extent` render scale); PBR fragment shaders iterate only set bits via `countTrailingZeros(bits); bits &= bits - 1u`.
+2. **Per-Tile Local Shadow Caching + Frustum/Hemisphere Caster Culling**:
+   - Added `local_shadow_rp_load` (`LOAD_OP_LOAD`) + `cached_local_tile_keys` so unchanged static light tiles are never re-rendered; dirty tiles clear only their own scissor rect via `cmd_clear_attachments`.
+   - Added `caster_visible_in_local_tile`: spot light tiles cull casters against all 6 spot frustum planes, and dual-paraboloid point tiles cull casters behind their active hemisphere (`z_hemi + radius < -0.15 * max_dist`).
+3. **In-Pass Early-Z Depth Pre-Pass (Zero Extra Render Passes)**:
+   - Added `DEPTH_PREPASS_WGSL` + `depth_prepass_*` pipelines (position-only vertex stream, `color_write_mask = empty`, `LESS` depth write) executed inside the existing HDR scene render pass (`active_scene_rp`) before opaque PBR draws (`LESS_OR_EQUAL`), eliminating occluded fragment shading with zero extra Mali tile flushes.
+4. **Branchless Lite Light Path**:
+   - Replaced per-pixel branching in the Lite light loop with branchless `select` spot-cone evaluation while preserving identical diffuse + Blinn-Phong specular (`mix(nh4, nh4 * nh4, gloss) * lite_spec_gain`) and shadow sampling.
+
+### Before vs. After Benchmark Table (`american_backyard_deck.glb` @ 232 nodes, Mali-G52 quirks)
+
+| Scenario | Scale | Lights | Shadows | Before PBR ms | After PBR ms | Delta PBR | Before Wall ms (FPS) | After Wall ms (FPS) | CPU ms (B->A) | Draw Calls | Pixel Diff vs Baseline |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `scale05_gi_superlight_5L_sh` | 0.5x | 5 | ON | 157.2 | 157.8 | +0.4% | 355.2 (2.81) | 362.1 (2.76) | 0.29 -> 0.34 | 89.6 | **0 max / 0.0000% diff** |
+| `scale05_5L_sh_off` | 0.5x | 5 | OFF | — | 152.7 | — | — | 356.1 (2.81) | 0.42 | 89.6 | — |
+| `scale05_16L_sh_on` | 0.5x | 16 | ON | 224.1 | **188.8** | **-15.7%** | 421.0 (2.38) | **392.3 (2.55)** | 0.31 -> 0.41 | 89.6 | **0 max / 0.0000% diff** |
+| `scale05_16L_sh_off` | 0.5x | 16 | OFF | 212.8 | **189.0** | **-11.2%** | 399.5 (2.50) | **388.0 (2.58)** | 0.30 -> 0.37 | 89.6 | **0 max / 0.0000% diff** |
+| `scale05_64L_sh_on` (now full 64L!) | 0.5x | 64 | ON | 219.8 (16L cap) | 342.2 (all 64L) | 4x lights | 418.5 (2.39) | 543.8 (1.84) | 0.36 -> 0.48 | 89.6 | N/A (64L vs 16L cap) |
+| `scale05_64L_sh_off` (now full 64L!) | 0.5x | 64 | OFF | 203.6 (16L cap) | 343.1 (all 64L) | 4x lights | 411.4 (2.43) | 544.6 (1.84) | 0.36 -> 0.38 | 89.6 | N/A (64L vs 16L cap) |
+| `scale10_gi_superlight_5L_sh` | 1.0x | 5 | ON | 480.9 | **462.3** | **-3.9%** | 698.0 (1.43) | **688.0 (1.45)** | 0.32 -> 0.38 | 89.6 | 0.0018 mean (0.0196% z-tie) |
+
+### Task 1 SPIR-V Shader Stats Delta
+- `pbr_textured`: 2,377 -> 2,505 inst (+128 for 64-bit tile bitmask iteration), tex_ops unchanged (34).
+- `pbr_textured_gi`: 3,071 -> 3,199 inst (+128 for 64-bit tile bitmask iteration), tex_ops unchanged (43).
+- `depth_prepass`: position-only vertex + empty fragment (zero texture ops, zero lighting ALU).

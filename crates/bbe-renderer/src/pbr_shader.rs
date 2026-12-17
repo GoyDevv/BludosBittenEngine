@@ -45,10 +45,10 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
-    point_lights_pos_range: array<vec4<f32>, 16>,
-    point_lights_color_int: array<vec4<f32>, 16>,
-    point_lights_dir_cos_outer: array<vec4<f32>, 16>,
-    point_lights_spot_params: array<vec4<f32>, 16>,
+    point_lights_pos_range: array<vec4<f32>, 64>,
+    point_lights_color_int: array<vec4<f32>, 64>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 64>,
+    point_lights_spot_params: array<vec4<f32>, 64>,
     point_light_count: vec4<u32>,
     fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
@@ -58,6 +58,7 @@ struct SceneUniform {
     post_params_e: vec4<f32>,
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
+    light_tile_masks: array<vec4<u32>, 72>,
 };
 
 struct LocalShadowUniform {
@@ -111,7 +112,8 @@ fn fs_shadow() -> @location(0) vec4<f32> {
 }
 "#;
 
-pub const LIVE_SHADOW_ALPHA_WGSL: &str = r#"
+
+pub const DEPTH_PREPASS_WGSL: &str = r#"
 struct SceneUniform {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
@@ -120,10 +122,10 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
-    point_lights_pos_range: array<vec4<f32>, 16>,
-    point_lights_color_int: array<vec4<f32>, 16>,
-    point_lights_dir_cos_outer: array<vec4<f32>, 16>,
-    point_lights_spot_params: array<vec4<f32>, 16>,
+    point_lights_pos_range: array<vec4<f32>, 64>,
+    point_lights_color_int: array<vec4<f32>, 64>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 64>,
+    point_lights_spot_params: array<vec4<f32>, 64>,
     point_light_count: vec4<u32>,
     fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
@@ -133,6 +135,55 @@ struct SceneUniform {
     post_params_e: vec4<f32>,
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
+    light_tile_masks: array<vec4<u32>, 72>,
+};
+
+struct ObjectPush {
+    model: mat4x4<f32>,
+    base_color_roughness: vec4<f32>,
+    obj_flags: vec4<f32>,
+};
+
+var<immediate> obj: ObjectPush;
+
+@group(0) @binding(0)
+var<uniform> scene: SceneUniform;
+
+@vertex
+fn vs_depth(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
+    let world_pos = (obj.model * vec4<f32>(pos, 1.0)).xyz;
+    return scene.view_proj * vec4<f32>(world_pos, 1.0);
+}
+
+@fragment
+fn fs_depth() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+}
+"#;
+
+pub const LIVE_SHADOW_ALPHA_WGSL: &str = r#"
+struct SceneUniform {
+    view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    point_lights_pos_range: array<vec4<f32>, 64>,
+    point_lights_color_int: array<vec4<f32>, 64>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 64>,
+    point_lights_spot_params: array<vec4<f32>, 64>,
+    point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
+    screen_size: vec4<f32>,
+    light_tile_masks: array<vec4<u32>, 72>,
 };
 
 struct LocalShadowUniform {
@@ -267,10 +318,10 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
-    point_lights_pos_range: array<vec4<f32>, 16>,
-    point_lights_color_int: array<vec4<f32>, 16>,
-    point_lights_dir_cos_outer: array<vec4<f32>, 16>,
-    point_lights_spot_params: array<vec4<f32>, 16>,
+    point_lights_pos_range: array<vec4<f32>, 64>,
+    point_lights_color_int: array<vec4<f32>, 64>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 64>,
+    point_lights_spot_params: array<vec4<f32>, 64>,
     point_light_count: vec4<u32>,
     fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
@@ -280,6 +331,7 @@ struct SceneUniform {
     post_params_e: vec4<f32>,
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
+    light_tile_masks: array<vec4<u32>, 72>,
 };
 
 @group(0) @binding(0)
@@ -680,10 +732,10 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
-    point_lights_pos_range: array<vec4<f32>, 16>,
-    point_lights_color_int: array<vec4<f32>, 16>,
-    point_lights_dir_cos_outer: array<vec4<f32>, 16>,
-    point_lights_spot_params: array<vec4<f32>, 16>,
+    point_lights_pos_range: array<vec4<f32>, 64>,
+    point_lights_color_int: array<vec4<f32>, 64>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 64>,
+    point_lights_spot_params: array<vec4<f32>, 64>,
     point_light_count: vec4<u32>,
     fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
@@ -693,6 +745,7 @@ struct SceneUniform {
     post_params_e: vec4<f32>,
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
+    light_tile_masks: array<vec4<u32>, 72>,
 };
 
 struct ObjectPushConstants {
@@ -1268,114 +1321,119 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
 
-    let full_count = min(scene.point_light_count.x, 16u);
-    let total_count = min(scene.point_light_count.y, 16u);
-    if (full_count > 0u) {
-        for (var li: u32 = 0u; li < full_count; li = li + 1u) {
-            let pos_inv_r2 = scene.point_lights_pos_range[li];
-            let inv_range_sq = pos_inv_r2.w;
-            if (inv_range_sq <= 0.0) {
-                continue;
-            }
-            let to_light = pos_inv_r2.xyz - in.world_pos;
-            let dist_sq = dot(to_light, to_light);
-            let r2 = dist_sq * inv_range_sq;
-            if (r2 >= 1.0 || dist_sq <= 1e-8) {
-                continue;
-            }
-            let n_dot_to = dot(n, to_light);
-            if (n_dot_to <= 0.0) {
-                continue;
-            }
-            let inv_dist = inverseSqrt(dist_sq);
-            let pl = to_light * inv_dist;
-            let pn_dot_l = n_dot_to * inv_dist;
-            let col_flags = scene.point_lights_color_int[li];
-            let flags = bitcast<u32>(col_flags.w);
-            let kind = flags & 3u;
-            let shadow_slot = (flags >> 2u) & 15u;
-            let dir_scale = scene.point_lights_dir_cos_outer[li];
-            var spot_atten = 1.0;
-            if (kind == 1u && dir_scale.w > 0.0) {
-                let cos_theta = dot(-pl, dir_scale.xyz);
-                let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
-                if (spot_t <= 0.0) {
-                    continue;
-                }
-                spot_atten = spot_t * spot_t * (3.0 - 2.0 * spot_t);
-            }
-            let window = max(1.0 - r2 * r2, 0.0);
-            let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
-            var l_shadow = 1.0;
-            if (receive_shadows && shadow_slot > 0u) {
-                l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l, in.clip_pos.xy);
-            }
-            if (l_shadow <= 1e-4) {
-                continue;
-            }
-            let ph = normalize(v + pl);
-            let pn_dot_h = max(dot(n, ph), 0.0);
-            let pv_dot_h = max(dot(v, ph), 0.0);
-            let pd = d_ggx(pn_dot_h, a);
-            let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
-            let pf = f_schlick(pv_dot_h, f0);
-            let pspec = (pd * pvis) * pf * energy_comp;
-            let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
-            direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
-        }
-    }
+    let full_count = min(scene.point_light_count.x, 64u);
+    let total_count = min(scene.point_light_count.y, 64u);
+    if (total_count > 0u) {
+        let tile_x = min(u32(max(in.clip_pos.x * scene.screen_size.z, 0.0) * 16.0), 15u);
+        let tile_y = min(u32(max(in.clip_pos.y * scene.screen_size.w, 0.0) * 9.0), 8u);
+        let tile_id = tile_y * 16u + tile_x;
+        let packed_mask = scene.light_tile_masks[tile_id >> 1u];
+        let tile_lo = select(packed_mask.x, packed_mask.z, (tile_id & 1u) != 0u);
+        let tile_hi = select(packed_mask.y, packed_mask.w, (tile_id & 1u) != 0u);
 
-    if (total_count > full_count) {
-        let gloss = clamp(1.0 - rough, 0.0, 1.0);
-        let lite_spec_gain = f0 * (0.25 + 0.75 * gloss);
-        for (var li: u32 = full_count; li < total_count; li = li + 1u) {
-            let pos_inv_r2 = scene.point_lights_pos_range[li];
-            let inv_range_sq = pos_inv_r2.w;
-            if (inv_range_sq <= 0.0) {
-                continue;
-            }
-            let to_light = pos_inv_r2.xyz - in.world_pos;
-            let dist_sq = dot(to_light, to_light);
-            let r2 = dist_sq * inv_range_sq;
-            if (r2 >= 1.0 || dist_sq <= 1e-8) {
-                continue;
-            }
-            let n_dot_to = dot(n, to_light);
-            if (n_dot_to <= 0.0) {
-                continue;
-            }
-            let inv_dist = inverseSqrt(dist_sq);
-            let pl = to_light * inv_dist;
-            let pn_dot_l = n_dot_to * inv_dist;
-            let col_flags = scene.point_lights_color_int[li];
-            let flags = bitcast<u32>(col_flags.w);
-            let kind = flags & 3u;
-            let shadow_slot = (flags >> 2u) & 15u;
-            let dir_scale = scene.point_lights_dir_cos_outer[li];
-            var spot_atten = 1.0;
-            if (kind == 1u && dir_scale.w > 0.0) {
-                let cos_theta = dot(-pl, dir_scale.xyz);
-                let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
-                if (spot_t <= 0.0) {
+        let full_lo = select(0xffffffffu, (1u << full_count) - 1u, full_count < 32u);
+        let full_hi = select(0u, select(0xffffffffu, (1u << (full_count - 32u)) - 1u, full_count < 64u), full_count > 32u);
+        let tot_lo = select(0xffffffffu, (1u << total_count) - 1u, total_count < 32u);
+        let tot_hi = select(0u, select(0xffffffffu, (1u << (total_count - 32u)) - 1u, total_count < 64u), total_count > 32u);
+
+        for (var word_idx: u32 = 0u; word_idx < 2u; word_idx = word_idx + 1u) {
+            var bits = select(tile_lo & full_lo, tile_hi & full_hi, word_idx != 0u);
+            let base_idx = word_idx * 32u;
+            while (bits != 0u) {
+                let bit = countTrailingZeros(bits);
+                bits = bits & (bits - 1u);
+                let li = base_idx + bit;
+                let pos_inv_r2 = scene.point_lights_pos_range[li];
+                let to_light = pos_inv_r2.xyz - in.world_pos;
+                let dist_sq = dot(to_light, to_light);
+                let r2 = dist_sq * pos_inv_r2.w;
+                let n_dot_to = dot(n, to_light);
+                if (r2 >= 1.0 || dist_sq <= 1e-8 || n_dot_to <= 0.0) {
                     continue;
                 }
-                spot_atten = spot_t * spot_t;
+                let inv_dist = inverseSqrt(dist_sq);
+                let pl = to_light * inv_dist;
+                let pn_dot_l = n_dot_to * inv_dist;
+                let col_flags = scene.point_lights_color_int[li];
+                let flags = bitcast<u32>(col_flags.w);
+                let kind = flags & 3u;
+                let shadow_slot = (flags >> 2u) & 15u;
+                let dir_scale = scene.point_lights_dir_cos_outer[li];
+                var spot_atten = 1.0;
+                if (kind == 1u && dir_scale.w > 0.0) {
+                    let cos_theta = dot(-pl, dir_scale.xyz);
+                    let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
+                    if (spot_t <= 0.0) {
+                        continue;
+                    }
+                    spot_atten = spot_t * spot_t * (3.0 - 2.0 * spot_t);
+                }
+                let window = max(1.0 - r2 * r2, 0.0);
+                let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
+                var l_shadow = 1.0;
+                if (receive_shadows && shadow_slot > 0u) {
+                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l, in.clip_pos.xy);
+                }
+                if (l_shadow <= 1e-4) {
+                    continue;
+                }
+                let ph = normalize(v + pl);
+                let pn_dot_h = max(dot(n, ph), 0.0);
+                let pv_dot_h = max(dot(v, ph), 0.0);
+                let pd = d_ggx(pn_dot_h, a);
+                let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
+                let pf = f_schlick(pv_dot_h, f0);
+                let pspec = (pd * pvis) * pf * energy_comp;
+                let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
+                direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
             }
-            let w = 1.0 - r2;
-            let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
-            var l_shadow = 1.0;
-            if (receive_shadows && shadow_slot > 0u) {
-                l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l);
+        }
+
+        let lite_lo = tile_lo & (tot_lo & (~full_lo));
+        let lite_hi = tile_hi & (tot_hi & (~full_hi));
+        if ((lite_lo | lite_hi) != 0u) {
+            let gloss = clamp(1.0 - rough, 0.0, 1.0);
+            let lite_spec_gain = f0 * (0.25 + 0.75 * gloss);
+            for (var word_idx: u32 = 0u; word_idx < 2u; word_idx = word_idx + 1u) {
+                var bits = select(lite_lo, lite_hi, word_idx != 0u);
+                let base_idx = word_idx * 32u;
+                while (bits != 0u) {
+                    let bit = countTrailingZeros(bits);
+                    bits = bits & (bits - 1u);
+                    let li = base_idx + bit;
+                    let pos_inv_r2 = scene.point_lights_pos_range[li];
+                    let to_light = pos_inv_r2.xyz - in.world_pos;
+                    let dist_sq = dot(to_light, to_light);
+                    let r2 = dist_sq * pos_inv_r2.w;
+                    let n_dot_to = dot(n, to_light);
+                    if (r2 >= 1.0 || n_dot_to <= 0.0) {
+                        continue;
+                    }
+                    let inv_dist = inverseSqrt(max(dist_sq, 1e-8));
+                    let pl = to_light * inv_dist;
+                    let pn_dot_l = n_dot_to * inv_dist;
+                    let col_flags = scene.point_lights_color_int[li];
+                    let flags = bitcast<u32>(col_flags.w);
+                    let kind = flags & 3u;
+                    let shadow_slot = (flags >> 2u) & 15u;
+                    let dir_scale = scene.point_lights_dir_cos_outer[li];
+                    let cos_theta = dot(-pl, dir_scale.xyz);
+                    let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
+                    let spot_atten = select(1.0, spot_t * spot_t, kind == 1u && dir_scale.w > 0.0);
+                    let w = 1.0 - r2;
+                    let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
+                    var l_shadow = 1.0;
+                    if (receive_shadows && shadow_slot > 0u) {
+                        l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l);
+                    }
+                    let ph = normalize(v + pl);
+                    let nh = max(dot(n, ph), 0.0);
+                    let nh2 = nh * nh;
+                    let nh4 = nh2 * nh2;
+                    let lite_spec = mix(nh4, nh4 * nh4, gloss) * lite_spec_gain;
+                    direct = direct + (diff_base + lite_spec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
+                }
             }
-            if (l_shadow <= 1e-4) {
-                continue;
-            }
-            let ph = normalize(v + pl);
-            let nh = max(dot(n, ph), 0.0);
-            let nh2 = nh * nh;
-            let nh4 = nh2 * nh2;
-            let lite_spec = mix(nh4, nh4 * nh4, gloss) * lite_spec_gain;
-            direct = direct + (diff_base + lite_spec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
         }
     }
 
@@ -1421,10 +1479,10 @@ struct SceneUniform {
     sun_dir: vec4<f32>,
     sun_color: vec4<f32>,
     sh_irradiance: array<vec4<f32>, 9>,
-    point_lights_pos_range: array<vec4<f32>, 16>,
-    point_lights_color_int: array<vec4<f32>, 16>,
-    point_lights_dir_cos_outer: array<vec4<f32>, 16>,
-    point_lights_spot_params: array<vec4<f32>, 16>,
+    point_lights_pos_range: array<vec4<f32>, 64>,
+    point_lights_color_int: array<vec4<f32>, 64>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 64>,
+    point_lights_spot_params: array<vec4<f32>, 64>,
     point_light_count: vec4<u32>,
     fog_color_density: vec4<f32>,
     post_params_a: vec4<f32>,
@@ -1434,6 +1492,7 @@ struct SceneUniform {
     post_params_e: vec4<f32>,
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
+    light_tile_masks: array<vec4<u32>, 72>,
 };
 
 struct ObjectPushConstants {
@@ -2195,114 +2254,119 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
 
-    let full_count = min(scene.point_light_count.x, 16u);
-    let total_count = min(scene.point_light_count.y, 16u);
-    if (full_count > 0u) {
-        for (var li: u32 = 0u; li < full_count; li = li + 1u) {
-            let pos_inv_r2 = scene.point_lights_pos_range[li];
-            let inv_range_sq = pos_inv_r2.w;
-            if (inv_range_sq <= 0.0) {
-                continue;
-            }
-            let to_light = pos_inv_r2.xyz - in.world_pos;
-            let dist_sq = dot(to_light, to_light);
-            let r2 = dist_sq * inv_range_sq;
-            if (r2 >= 1.0 || dist_sq <= 1e-8) {
-                continue;
-            }
-            let n_dot_to = dot(n, to_light);
-            if (n_dot_to <= 0.0) {
-                continue;
-            }
-            let inv_dist = inverseSqrt(dist_sq);
-            let pl = to_light * inv_dist;
-            let pn_dot_l = n_dot_to * inv_dist;
-            let col_flags = scene.point_lights_color_int[li];
-            let flags = bitcast<u32>(col_flags.w);
-            let kind = flags & 3u;
-            let shadow_slot = (flags >> 2u) & 15u;
-            let dir_scale = scene.point_lights_dir_cos_outer[li];
-            var spot_atten = 1.0;
-            if (kind == 1u && dir_scale.w > 0.0) {
-                let cos_theta = dot(-pl, dir_scale.xyz);
-                let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
-                if (spot_t <= 0.0) {
-                    continue;
-                }
-                spot_atten = spot_t * spot_t * (3.0 - 2.0 * spot_t);
-            }
-            let window = max(1.0 - r2 * r2, 0.0);
-            let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
-            var l_shadow = 1.0;
-            if (receive_shadows && shadow_slot > 0u) {
-                l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l, in.clip_pos.xy);
-            }
-            if (l_shadow <= 1e-4) {
-                continue;
-            }
-            let ph = normalize(v + pl);
-            let pn_dot_h = max(dot(n, ph), 0.0);
-            let pv_dot_h = max(dot(v, ph), 0.0);
-            let pd = d_ggx(pn_dot_h, a);
-            let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
-            let pf = f_schlick(pv_dot_h, f0);
-            let pspec = (pd * pvis) * pf * energy_comp;
-            let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
-            direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
-        }
-    }
+    let full_count = min(scene.point_light_count.x, 64u);
+    let total_count = min(scene.point_light_count.y, 64u);
+    if (total_count > 0u) {
+        let tile_x = min(u32(max(in.clip_pos.x * scene.screen_size.z, 0.0) * 16.0), 15u);
+        let tile_y = min(u32(max(in.clip_pos.y * scene.screen_size.w, 0.0) * 9.0), 8u);
+        let tile_id = tile_y * 16u + tile_x;
+        let packed_mask = scene.light_tile_masks[tile_id >> 1u];
+        let tile_lo = select(packed_mask.x, packed_mask.z, (tile_id & 1u) != 0u);
+        let tile_hi = select(packed_mask.y, packed_mask.w, (tile_id & 1u) != 0u);
 
-    if (total_count > full_count) {
-        let gloss = clamp(1.0 - rough, 0.0, 1.0);
-        let lite_spec_gain = f0 * (0.25 + 0.75 * gloss);
-        for (var li: u32 = full_count; li < total_count; li = li + 1u) {
-            let pos_inv_r2 = scene.point_lights_pos_range[li];
-            let inv_range_sq = pos_inv_r2.w;
-            if (inv_range_sq <= 0.0) {
-                continue;
-            }
-            let to_light = pos_inv_r2.xyz - in.world_pos;
-            let dist_sq = dot(to_light, to_light);
-            let r2 = dist_sq * inv_range_sq;
-            if (r2 >= 1.0 || dist_sq <= 1e-8) {
-                continue;
-            }
-            let n_dot_to = dot(n, to_light);
-            if (n_dot_to <= 0.0) {
-                continue;
-            }
-            let inv_dist = inverseSqrt(dist_sq);
-            let pl = to_light * inv_dist;
-            let pn_dot_l = n_dot_to * inv_dist;
-            let col_flags = scene.point_lights_color_int[li];
-            let flags = bitcast<u32>(col_flags.w);
-            let kind = flags & 3u;
-            let shadow_slot = (flags >> 2u) & 15u;
-            let dir_scale = scene.point_lights_dir_cos_outer[li];
-            var spot_atten = 1.0;
-            if (kind == 1u && dir_scale.w > 0.0) {
-                let cos_theta = dot(-pl, dir_scale.xyz);
-                let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
-                if (spot_t <= 0.0) {
+        let full_lo = select(0xffffffffu, (1u << full_count) - 1u, full_count < 32u);
+        let full_hi = select(0u, select(0xffffffffu, (1u << (full_count - 32u)) - 1u, full_count < 64u), full_count > 32u);
+        let tot_lo = select(0xffffffffu, (1u << total_count) - 1u, total_count < 32u);
+        let tot_hi = select(0u, select(0xffffffffu, (1u << (total_count - 32u)) - 1u, total_count < 64u), total_count > 32u);
+
+        for (var word_idx: u32 = 0u; word_idx < 2u; word_idx = word_idx + 1u) {
+            var bits = select(tile_lo & full_lo, tile_hi & full_hi, word_idx != 0u);
+            let base_idx = word_idx * 32u;
+            while (bits != 0u) {
+                let bit = countTrailingZeros(bits);
+                bits = bits & (bits - 1u);
+                let li = base_idx + bit;
+                let pos_inv_r2 = scene.point_lights_pos_range[li];
+                let to_light = pos_inv_r2.xyz - in.world_pos;
+                let dist_sq = dot(to_light, to_light);
+                let r2 = dist_sq * pos_inv_r2.w;
+                let n_dot_to = dot(n, to_light);
+                if (r2 >= 1.0 || dist_sq <= 1e-8 || n_dot_to <= 0.0) {
                     continue;
                 }
-                spot_atten = spot_t * spot_t;
+                let inv_dist = inverseSqrt(dist_sq);
+                let pl = to_light * inv_dist;
+                let pn_dot_l = n_dot_to * inv_dist;
+                let col_flags = scene.point_lights_color_int[li];
+                let flags = bitcast<u32>(col_flags.w);
+                let kind = flags & 3u;
+                let shadow_slot = (flags >> 2u) & 15u;
+                let dir_scale = scene.point_lights_dir_cos_outer[li];
+                var spot_atten = 1.0;
+                if (kind == 1u && dir_scale.w > 0.0) {
+                    let cos_theta = dot(-pl, dir_scale.xyz);
+                    let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
+                    if (spot_t <= 0.0) {
+                        continue;
+                    }
+                    spot_atten = spot_t * spot_t * (3.0 - 2.0 * spot_t);
+                }
+                let window = max(1.0 - r2 * r2, 0.0);
+                let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
+                var l_shadow = 1.0;
+                if (receive_shadows && shadow_slot > 0u) {
+                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l, in.clip_pos.xy);
+                }
+                if (l_shadow <= 1e-4) {
+                    continue;
+                }
+                let ph = normalize(v + pl);
+                let pn_dot_h = max(dot(n, ph), 0.0);
+                let pv_dot_h = max(dot(v, ph), 0.0);
+                let pd = d_ggx(pn_dot_h, a);
+                let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
+                let pf = f_schlick(pv_dot_h, f0);
+                let pspec = (pd * pvis) * pf * energy_comp;
+                let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
+                direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
             }
-            let w = 1.0 - r2;
-            let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
-            var l_shadow = 1.0;
-            if (receive_shadows && shadow_slot > 0u) {
-                l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l);
+        }
+
+        let lite_lo = tile_lo & (tot_lo & (~full_lo));
+        let lite_hi = tile_hi & (tot_hi & (~full_hi));
+        if ((lite_lo | lite_hi) != 0u) {
+            let gloss = clamp(1.0 - rough, 0.0, 1.0);
+            let lite_spec_gain = f0 * (0.25 + 0.75 * gloss);
+            for (var word_idx: u32 = 0u; word_idx < 2u; word_idx = word_idx + 1u) {
+                var bits = select(lite_lo, lite_hi, word_idx != 0u);
+                let base_idx = word_idx * 32u;
+                while (bits != 0u) {
+                    let bit = countTrailingZeros(bits);
+                    bits = bits & (bits - 1u);
+                    let li = base_idx + bit;
+                    let pos_inv_r2 = scene.point_lights_pos_range[li];
+                    let to_light = pos_inv_r2.xyz - in.world_pos;
+                    let dist_sq = dot(to_light, to_light);
+                    let r2 = dist_sq * pos_inv_r2.w;
+                    let n_dot_to = dot(n, to_light);
+                    if (r2 >= 1.0 || n_dot_to <= 0.0) {
+                        continue;
+                    }
+                    let inv_dist = inverseSqrt(max(dist_sq, 1e-8));
+                    let pl = to_light * inv_dist;
+                    let pn_dot_l = n_dot_to * inv_dist;
+                    let col_flags = scene.point_lights_color_int[li];
+                    let flags = bitcast<u32>(col_flags.w);
+                    let kind = flags & 3u;
+                    let shadow_slot = (flags >> 2u) & 15u;
+                    let dir_scale = scene.point_lights_dir_cos_outer[li];
+                    let cos_theta = dot(-pl, dir_scale.xyz);
+                    let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
+                    let spot_atten = select(1.0, spot_t * spot_t, kind == 1u && dir_scale.w > 0.0);
+                    let w = 1.0 - r2;
+                    let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
+                    var l_shadow = 1.0;
+                    if (receive_shadows && shadow_slot > 0u) {
+                        l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l);
+                    }
+                    let ph = normalize(v + pl);
+                    let nh = max(dot(n, ph), 0.0);
+                    let nh2 = nh * nh;
+                    let nh4 = nh2 * nh2;
+                    let lite_spec = mix(nh4, nh4 * nh4, gloss) * lite_spec_gain;
+                    direct = direct + (diff_base + lite_spec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
+                }
             }
-            if (l_shadow <= 1e-4) {
-                continue;
-            }
-            let ph = normalize(v + pl);
-            let nh = max(dot(n, ph), 0.0);
-            let nh2 = nh * nh;
-            let nh4 = nh2 * nh2;
-            let lite_spec = mix(nh4, nh4 * nh4, gloss) * lite_spec_gain;
-            direct = direct + (diff_base + lite_spec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
         }
     }
 
