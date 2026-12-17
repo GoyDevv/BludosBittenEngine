@@ -1707,12 +1707,41 @@ pub fn render_explorer_card_with_state(
                 let mut rendered_renaming_row = false;
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
-                    ScrollArea::vertical()
+                    let viewport_w = ui.available_width().max(40.0);
+                    let mut content_w = viewport_w;
+                    let font_id = FontId::proportional(10.5);
+                    let multi_extra = if state.multi_select_mode { 20.0 } else { 0.0 };
+                    ui.fonts(|f| {
+                        for row in &flat_rows {
+                            if let Some(node) = cache.node(&studio.scene, row.id) {
+                                let indent_px = if row.depth > 0 {
+                                    ((row.depth as f32) * 8.0).min(48.0)
+                                } else {
+                                    0.0
+                                };
+                                let name_px = f
+                                    .layout_no_wrap(
+                                        node.name.clone(),
+                                        font_id.clone(),
+                                        Color32::WHITE,
+                                    )
+                                    .size()
+                                    .x;
+                                let row_w =
+                                    8.0 + indent_px + 22.0 + multi_extra + 20.0 + name_px + 48.0;
+                                if row_w > content_w {
+                                    content_w = row_w;
+                                }
+                            }
+                        }
+                    });
+                    ScrollArea::both()
                         .id_salt("bbe_explorer_tree")
                         .max_height(tree_max_h)
                         .auto_shrink([false, false])
                         .show_rows(ui, TREE_ROW_HEIGHT, flat_rows.len(), |ui, row_range| {
-                            ui.set_max_width(ui.available_width());
+                            ui.set_min_width(content_w);
+                            ui.set_width(content_w);
                             ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
                             for row in &flat_rows[row_range] {
                                 if renaming_id == Some(row.id) {
@@ -1724,6 +1753,7 @@ pub fn render_explorer_card_with_state(
                                         &cache,
                                         ui,
                                         *row,
+                                        content_w,
                                         renaming_id,
                                         &mut rename_buf,
                                         dragging_id,
@@ -2102,6 +2132,7 @@ fn render_tree_node(
     cache: &ExplorerTreeCache,
     ui: &mut egui::Ui,
     row: FlatTreeRow,
+    content_w: f32,
     renaming_id: Option<u32>,
     rename_buf: &mut String,
     dragging_id: Option<u32>,
@@ -2131,7 +2162,7 @@ fn render_tree_node(
         pointer_released,
     } = input;
     let row_h = TREE_ROW_HEIGHT;
-    let avail_w = ui.available_width().max(40.0);
+    let avail_w = content_w.max(ui.available_width()).max(40.0);
     let row_sense = Sense::click();
     let (row_rect, row_resp) = ui.allocate_exact_size(vec2(avail_w, row_h), row_sense);
 
@@ -2359,7 +2390,7 @@ fn render_tree_node(
                     |ui| {
                         ui.add(
                             Label::new(RichText::new(&node.name).size(10.5).color(name_col))
-                                .truncate()
+                                .wrap_mode(egui::TextWrapMode::Extend)
                                 .selectable(false),
                         );
                     },
