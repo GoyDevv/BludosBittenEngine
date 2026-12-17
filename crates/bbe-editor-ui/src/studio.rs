@@ -11,7 +11,8 @@ use crate::file_browser::{self, FileBrowserAction, FileBrowserState};
 use crate::icons;
 use crate::modal::show_draggable_modal;
 use crate::model::{
-    ColliderShapeKind, GizmoMode, ImportProgressState, NodeKind, PlaytestWindowMode, PrefabSubtree,
+    ColliderShapeKind, CullMode, GizmoMode, ImportProgressState, NodeKind, PlaytestWindowMode,
+    PrefabSubtree,
     ProjectSettings, SceneDocument, StorageManager, UndoStack, WorkspaceMode,
 };
 use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_windowed_playtest};
@@ -1922,7 +1923,16 @@ impl BbeStudioUi {
                     opacity: node.material.opacity.clamp(0.0, 1.0),
                     alpha_mode: node.material.alpha_mode.min(2) as u32,
                     alpha_cutoff: node.material.alpha_cutoff.clamp(0.0, 1.0),
-                    double_sided: node.mesh.double_sided,
+                    cull_mode: match node.material.cull_mode {
+                        CullMode::Back if node.mesh.double_sided => {
+                            bbe_renderer::MaterialCullMode::Disabled
+                        }
+                        CullMode::Back => bbe_renderer::MaterialCullMode::Back,
+                        CullMode::Front => bbe_renderer::MaterialCullMode::Front,
+                        CullMode::Disabled => bbe_renderer::MaterialCullMode::Disabled,
+                    },
+                    double_sided: node.material.cull_mode == CullMode::Disabled
+                        || node.mesh.double_sided,
                     cast_shadows: node.mesh.cast_shadow,
                     receive_shadows: node.mesh.receive_shadows,
                 });

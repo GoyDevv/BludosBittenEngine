@@ -90,6 +90,8 @@ pub struct ImportedMaterial {
     pub emissive: [f32; 3],
     pub emissive_strength: f32,
     pub double_sided: bool,
+    pub normal_scale: f32,
+    pub unlit: bool,
     pub albedo_tex_index: Option<usize>,
     pub normal_tex_index: Option<usize>,
     pub orm_tex_index: Option<usize>,
@@ -123,6 +125,8 @@ impl Default for ImportedMaterial {
             emissive: [0.0, 0.0, 0.0],
             emissive_strength: 1.0,
             double_sided: false,
+            normal_scale: 1.0,
+            unlit: false,
             albedo_tex_index: None,
             normal_tex_index: None,
             orm_tex_index: None,
@@ -185,6 +189,7 @@ pub struct ImportedMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
@@ -386,6 +391,7 @@ pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<Impo
         positions,
         normals,
         uvs,
+        colors: Vec::new(),
         indices,
         bounds_min,
         bounds_max,
@@ -1408,6 +1414,7 @@ pub fn load_obj_scene_str_with_base(
                 positions: bucket.positions,
                 normals: bucket.normals,
                 uvs: bucket.uvs,
+                colors: Vec::new(),
                 indices: bucket.indices,
                 bounds_min,
                 bounds_max,
@@ -1457,6 +1464,7 @@ struct MeshBuilder {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    colors: Vec<[f32; 3]>,
     indices: Vec<u32>,
     material: Option<ImportedMaterial>,
     embedded_textures: Vec<ExtractedTexture>,
@@ -1468,6 +1476,7 @@ impl MeshBuilder {
             positions: Vec::new(),
             normals: Vec::new(),
             uvs: Vec::new(),
+            colors: Vec::new(),
             indices: Vec::new(),
             material: None,
             embedded_textures: Vec::new(),
@@ -1481,11 +1490,46 @@ impl MeshBuilder {
         self.indices.reserve(indices);
     }
 
+    fn push_colors(&mut self, prim_colors: Option<&[[f32; 3]]>, prev_verts: usize, vert_count: usize) {
+        if let Some(cols) = prim_colors {
+            if self.colors.len() < prev_verts {
+                self.colors.resize(prev_verts, [1.0, 1.0, 1.0]);
+            }
+            if cols.len() >= vert_count {
+                self.colors.extend_from_slice(&cols[..vert_count]);
+            } else {
+                self.colors.extend_from_slice(cols);
+                self.colors.resize(prev_verts + vert_count, [1.0, 1.0, 1.0]);
+            }
+        } else if !self.colors.is_empty() {
+            self.colors.resize(prev_verts + vert_count, [1.0, 1.0, 1.0]);
+        }
+    }
+
     fn append_transformed(
         &mut self,
         prim_positions: &[[f32; 3]],
         prim_normals: Option<&[[f32; 3]]>,
         prim_uvs: &[[f32; 2]],
+        prim_indices: &[u32],
+        world: Mat4,
+    ) -> Result<(), String> {
+        self.append_transformed_with_colors(
+            prim_positions,
+            prim_normals,
+            prim_uvs,
+            None,
+            prim_indices,
+            world,
+        )
+    }
+
+    fn append_transformed_with_colors(
+        &mut self,
+        prim_positions: &[[f32; 3]],
+        prim_normals: Option<&[[f32; 3]]>,
+        prim_uvs: &[[f32; 2]],
+        prim_colors: Option<&[[f32; 3]]>,
         prim_indices: &[u32],
         world: Mat4,
     ) -> Result<(), String> {
@@ -1501,7 +1545,8 @@ impl MeshBuilder {
             Mat3::IDENTITY
         };
 
-        let base_vertex = u32::try_from(self.positions.len())
+        let prev_verts = self.positions.len();
+        let base_vertex = u32::try_from(prev_verts)
             .map_err(|_| "combined mesh exceeds u32 vertex limit".to_string())?;
         let vert_count = prim_positions.len();
         let tri_count = (prim_indices.len() / 3) * 3;
@@ -1523,6 +1568,7 @@ impl MeshBuilder {
                 self.uvs
                     .resize(self.positions.len(), [0.0, 0.0]);
             }
+            self.push_colors(prim_colors, prev_verts, vert_count);
             for tri in prim_indices.chunks_exact(3) {
                 let (i0, i1, i2) = if flip_winding {
                     (tri[0], tri[2], tri[1])
@@ -1575,6 +1621,7 @@ impl MeshBuilder {
             self.uvs.extend_from_slice(prim_uvs);
             self.uvs.resize(self.positions.len(), [0.0, 0.0]);
         }
+        self.push_colors(prim_colors, prev_verts, vert_count);
         for idx in tri_indices {
             let shifted = base_vertex
                 .checked_add(idx)
@@ -1593,6 +1640,7 @@ impl MeshBuilder {
             positions: self.positions,
             normals: self.normals,
             uvs: self.uvs,
+            colors: self.colors,
             indices: self.indices,
             bounds_min,
             bounds_max,
@@ -2377,6 +2425,10 @@ fn extract_gltf_all_materials_and_textures(
         let (normal_idx, normal_rel, _) = resolve_tex(normal_tex_obj);
         mat.normal_tex_index = normal_idx;
         mat.normal_rel_path = normal_rel;
+        mat.normal_scale = normal_tex_obj
+            .and_then(|o| o.get_f32("scale"))
+            .unwrap_or(1.0)
+            .clamp(0.0, 4.0);
 
         if let Some(occ_obj) = mat_json.get_object("occlusionTexture") {
             record_tex_info(Some(occ_obj), false);
@@ -2442,6 +2494,10 @@ fn extract_gltf_all_materials_and_textures(
         };
         mat.alpha_cutoff = mat_json.get_f32("alphaCutoff").unwrap_or(0.5).clamp(0.0, 1.0);
         mat.double_sided = mat_json.get_bool("doubleSided").unwrap_or(false);
+        mat.unlit = mat_json
+            .get_object("extensions")
+            .and_then(|e| e.get_object("KHR_materials_unlit"))
+            .is_some();
 
         if let Some(extras) = mat_json.get("extras") {
             flatten_json_extras_prefixed(extras, "", &mut mat.custom_properties, true);
@@ -2837,6 +2893,16 @@ fn emit_gltf_mesh_submeshes(
             base_name.clone()
         };
 
+        let prim_colors = if let Some(col_acc_idx) = attributes.get_usize("COLOR_0") {
+            let mut loaded = read_color_accessor(col_acc_idx, accessors, buffer_views, buffers)?;
+            if loaded.len() != vert_count {
+                loaded.resize(vert_count, [1.0, 1.0, 1.0]);
+            }
+            loaded
+        } else {
+            Vec::new()
+        };
+
         let sub_idx = submeshes.len();
         submeshes.push(ImportedSubMesh {
             name: sub_name,
@@ -2844,6 +2910,7 @@ fn emit_gltf_mesh_submeshes(
                 positions: prim_positions,
                 normals: prim_normals,
                 uvs: prim_uvs,
+                colors: prim_colors,
                 indices: tri_indices,
                 bounds_min,
                 bounds_max,
@@ -3154,10 +3221,21 @@ fn emit_gltf_mesh(
             None
         };
 
-        builder.append_transformed(
+        let prim_colors = if let Some(col_acc_idx) = attributes.get_usize("COLOR_0") {
+            let mut loaded = read_color_accessor(col_acc_idx, accessors, buffer_views, buffers)?;
+            if loaded.len() != vert_count {
+                loaded.resize(vert_count, [1.0, 1.0, 1.0]);
+            }
+            Some(loaded)
+        } else {
+            None
+        };
+
+        builder.append_transformed_with_colors(
             &prim_positions,
             prim_normals.as_deref(),
             &prim_uvs,
+            prim_colors.as_deref(),
             &tri_indices,
             world,
         )?;
@@ -3402,6 +3480,64 @@ fn read_vec2_accessor(
             Ok(out)
         }
         other => Err(format!("unsupported glTF VEC2 componentType: {other}")),
+    }
+}
+
+fn read_color_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<[f32; 3]>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    let comps = match acc.accessor_type.as_str() {
+        "VEC3" => 3usize,
+        "VEC4" => 4usize,
+        _ => return Err("glTF COLOR_0 accessor must have VEC3 or VEC4 type".to_string()),
+    };
+    match acc.component_type {
+        COMPONENT_FLOAT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comps * 4)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let r = read_f32_le(bin_data, off)?.clamp(0.0, 1.0);
+                let g = read_f32_le(bin_data, off + 4)?.clamp(0.0, 1.0);
+                let b = read_f32_le(bin_data, off + 8)?.clamp(0.0, 1.0);
+                out.push([r, g, b]);
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_BYTE => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comps)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let r = f32::from(bin_data[off]) / 255.0;
+                let g = f32::from(bin_data[off + 1]) / 255.0;
+                let b = f32::from(bin_data[off + 2]) / 255.0;
+                out.push([r, g, b]);
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_SHORT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comps * 2)?;
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let r = f32::from(u16::from_le_bytes([bin_data[off], bin_data[off + 1]])) / 65535.0;
+                let g = f32::from(u16::from_le_bytes([bin_data[off + 2], bin_data[off + 3]])) / 65535.0;
+                let b = f32::from(u16::from_le_bytes([bin_data[off + 4], bin_data[off + 5]])) / 65535.0;
+                out.push([r, g, b]);
+            }
+            Ok(out)
+        }
+        other => Err(format!("unsupported glTF COLOR_0 componentType: {other}")),
     }
 }
 
@@ -5090,6 +5226,7 @@ fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, Stri
         positions,
         normals,
         uvs,
+        colors: Vec::new(),
         indices,
         bounds_min,
         bounds_max,
@@ -5169,6 +5306,7 @@ fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
         positions,
         normals,
         uvs,
+        colors: Vec::new(),
         indices,
         bounds_min,
         bounds_max,
@@ -5676,6 +5814,7 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
         positions,
         normals,
         uvs,
+        colors: Vec::new(),
         indices,
         bounds_min,
         bounds_max,
@@ -5814,6 +5953,7 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         positions,
         normals,
         uvs,
+        colors: Vec::new(),
         indices,
         bounds_min,
         bounds_max,
@@ -8418,5 +8558,106 @@ f 2/2 4/4 3/3
         assert!(m2.metallic > 0.8);
         assert!(m2.custom_properties.contains_key("khr_specular_factor"));
     }
+
+    #[test]
+    fn gltf_imports_normal_scale_unlit_and_vertex_colors() {
+        let mut bin = Vec::new();
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for p in positions {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let col_off = bin.len();
+        let colors: [[f32; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for c in colors {
+            for v in c {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let tex_off = bin.len();
+        let png = [
+            0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        bin.extend_from_slice(&png);
+        let tex_len = png.len();
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":{}}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "images":[{{"bufferView":3,"mimeType":"image/png"}}],
+                "textures":[{{"source":0}}],
+                "materials":[
+                    {{
+                        "name":"ScaledNormal",
+                        "normalTexture":{{"index":0,"scale":2.25}},
+                        "extensions":{{"KHR_materials_unlit":{{}}}}
+                    }}
+                ],
+                "meshes":[{{
+                    "name":"ColorTri",
+                    "primitives":[{{
+                        "attributes":{{"POSITION":0,"COLOR_0":1}},
+                        "indices":2,
+                        "material":0
+                    }}]
+                }}],
+                "nodes":[{{"name":"N0","mesh":0}}],
+                "scenes":[{{"nodes":[0]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            col_off,
+            idx_off,
+            tex_off,
+            tex_len,
+        );
+
+        let glb = wrap_glb(json, bin);
+        let scene = load_glb_scene_bytes(&glb, "NormalUnlitColor").unwrap();
+        assert_eq!(scene.materials.len(), 1);
+        let mat = &scene.materials[0];
+        assert!((mat.normal_scale - 2.25).abs() < 1e-5);
+        assert!(mat.unlit);
+        assert_eq!(scene.submeshes.len(), 1);
+        assert_eq!(scene.submeshes[0].mesh.colors.len(), 3);
+        assert_eq!(scene.submeshes[0].mesh.colors[0], [1.0, 0.0, 0.0]);
+        assert_eq!(scene.submeshes[0].mesh.colors[1], [0.0, 1.0, 0.0]);
+        assert_eq!(scene.submeshes[0].mesh.colors[2], [0.0, 0.0, 1.0]);
+
+        let merged = load_glb_bytes(&glb).unwrap();
+        assert_eq!(merged.colors.len(), 3);
+        assert_eq!(merged.colors[2], [0.0, 0.0, 1.0]);
+        let m = merged.material.unwrap();
+        assert!((m.normal_scale - 2.25).abs() < 1e-5);
+        assert!(m.unlit);
+    }
 }
+
 

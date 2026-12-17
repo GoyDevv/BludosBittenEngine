@@ -9,9 +9,9 @@ use bbe_core::Vec3;
 use bbe_editor_ui::file_browser::{FileBrowserAction, FileBrowserEntry};
 use bbe_editor_ui::settings::StudioSettings;
 use bbe_editor_ui::{
-    BbeStudioUi, BodyType3D, ColliderShapeKind, ImportProgressState, ImportRequestKind, NodeKind,
-    SceneDocument, SceneNode, ScriptTab, StudioAction, StudioFrameOutput, TextureFilterMode,
-    TextureWrapMode, WorkspaceMode,
+    BbeStudioUi, BodyType3D, ColliderShapeKind, CullMode, ImportProgressState, ImportRequestKind,
+    NodeKind, SceneDocument, SceneNode, ScriptTab, ShadingMode, StudioAction, StudioFrameOutput,
+    TextureFilterMode, TextureWrapMode, WorkspaceMode,
 };
 use bbe_engine::export::{ExportManifestOptions, ExtraPakAsset};
 use bbe_engine::gizmo::{
@@ -21,7 +21,7 @@ use bbe_engine::gizmo::{
 use bbe_engine::playtest::{ChildColliderPayload, ModelColliderPayload, TriggerZoneConfig};
 use bbe_renderer::{
     CpuMesh, DebugWireframeCollider, LiveLight, LiveParticle, LiveSceneObject, LiveSceneParams,
-    SamplerFilter, SamplerWrap, SceneObjectMaterial,
+    MaterialCullMode, SamplerFilter, SamplerWrap, SceneObjectMaterial,
 };
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
@@ -34,6 +34,15 @@ use std::time::Instant;
 
 static IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
 const MAX_CACHED_CUSTOM_MESHES: usize = 256;
+
+fn editor_cull_to_renderer(cull: CullMode, legacy_double_sided: bool) -> MaterialCullMode {
+    match cull {
+        CullMode::Back if legacy_double_sided => MaterialCullMode::Disabled,
+        CullMode::Back => MaterialCullMode::Back,
+        CullMode::Front => MaterialCullMode::Front,
+        CullMode::Disabled => MaterialCullMode::Disabled,
+    }
+}
 
 fn imported_wrap_to_editor(wrap: ImportedWrapMode) -> TextureWrapMode {
     match wrap {
@@ -108,6 +117,18 @@ fn apply_imported_material_fields(
     node.material.texture_wrap_u = imported_wrap_to_editor(mat.wrap_u);
     node.material.texture_wrap_v = imported_wrap_to_editor(mat.wrap_v);
     node.material.texture_filter = imported_filter_to_editor(mat.filter);
+    node.material.normal_scale = mat.normal_scale.clamp(0.0, 4.0);
+    node.material.shading_mode = if mat.unlit {
+        ShadingMode::Unshaded
+    } else {
+        ShadingMode::PerPixel
+    };
+    node.material.cull_mode = if mat.double_sided {
+        CullMode::Disabled
+    } else {
+        CullMode::Back
+    };
+    node.material.double_sided = mat.double_sided;
     node.mesh.double_sided = mat.double_sided;
 
     let em_sum = mat.emissive[0] + mat.emissive[1] + mat.emissive[2];
@@ -922,6 +943,7 @@ impl StudioHost {
                         positions: sub.mesh.positions.clone(),
                         normals: sub.mesh.normals.clone(),
                         uvs: sub.mesh.uvs.clone(),
+                        colors: sub.mesh.colors.clone(),
                         indices: sub.mesh.indices.clone(),
                     });
                     let collider =
@@ -1883,6 +1905,7 @@ impl StudioHost {
                                     positions: imported.positions.clone(),
                                     normals: imported.normals.clone(),
                                     uvs: imported.uvs.clone(),
+                                    colors: imported.colors.clone(),
                                     indices: imported.indices.clone(),
                                 }),
                                 imported.bounds_min,
@@ -2079,16 +2102,36 @@ impl StudioHost {
                 .ao_map
                 .as_deref()
                 .and_then(resolve_tex);
+            let metallic_path = node
+                .material
+                .metallic_map
+                .as_deref()
+                .and_then(resolve_tex);
+            let roughness_path = node
+                .material
+                .roughness_map
+                .as_deref()
+                .and_then(resolve_tex);
             let ao_strength = node.material.ao_strength.clamp(0.0, 1.0);
             let emission_strength = node.material.emission_strength.max(0.0);
+            let cull_mode = editor_cull_to_renderer(node.material.cull_mode, node.mesh.double_sided);
+            let normal_scale = node.material.normal_scale.clamp(0.0, 4.0);
+            let specular = node.material.specular.clamp(0.0, 1.0);
+            let unshaded = node.material.shading_mode == ShadingMode::Unshaded;
+            let metallic_channel = node.material.metallic_channel.index();
+            let roughness_channel = node.material.roughness_channel.index();
             if albedo_tex_path.is_some()
                 || emission_tex_path.is_some()
                 || normal_path.is_some()
                 || orm_path.is_some()
                 || ao_path.is_some()
+                || metallic_path.is_some()
+                || roughness_path.is_some()
+                || metallic_channel != 2
+                || roughness_channel != 1
                 || (ao_strength - 1.0).abs() > 1e-4
                 || emission_strength > 0.0
-                || node.mesh.double_sided
+                || cull_mode != MaterialCullMode::Back
                 || !node.mesh.cast_shadow
                 || !node.mesh.receive_shadows
                 || node.material.has_packed_ao
@@ -2097,6 +2140,14 @@ impl StudioHost {
                 || node.material.texture_wrap_u != TextureWrapMode::Repeat
                 || node.material.texture_wrap_v != TextureWrapMode::Repeat
                 || node.material.texture_filter != TextureFilterMode::Linear
+                || (node.material.uv_scale[0] - 1.0).abs() > 1e-4
+                || (node.material.uv_scale[1] - 1.0).abs() > 1e-4
+                || node.material.uv_offset[0].abs() > 1e-4
+                || node.material.uv_offset[1].abs() > 1e-4
+                || (normal_scale - 1.0).abs() > 1e-4
+                || (specular - 0.5).abs() > 1e-4
+                || unshaded
+                || node.material.vertex_color_use_as_albedo
             {
                 params.object_materials.insert(
                     node.id as u64,
@@ -2109,16 +2160,27 @@ impl StudioHost {
                         orm_path,
                         ao_path,
                         ao_strength,
+                        metallic_path,
+                        metallic_channel,
+                        roughness_path,
+                        roughness_channel,
                         opacity: node.material.opacity.clamp(0.0, 1.0),
                         alpha_mode: node.material.alpha_mode.min(2) as u32,
                         alpha_cutoff: node.material.alpha_cutoff.clamp(0.0, 1.0),
-                        double_sided: node.mesh.double_sided,
+                        cull_mode,
+                        double_sided: cull_mode == MaterialCullMode::Disabled,
                         cast_shadows: node.mesh.cast_shadow,
                         receive_shadows: node.mesh.receive_shadows,
                         has_packed_ao: node.material.has_packed_ao,
                         texture_wrap_u: editor_wrap_to_sampler(node.material.texture_wrap_u),
                         texture_wrap_v: editor_wrap_to_sampler(node.material.texture_wrap_v),
                         texture_filter: editor_filter_to_sampler(node.material.texture_filter),
+                        uv_scale: node.material.uv_scale,
+                        uv_offset: node.material.uv_offset,
+                        normal_scale,
+                        specular,
+                        unshaded,
+                        vertex_color_use_as_albedo: node.material.vertex_color_use_as_albedo,
                     },
                 );
             }
@@ -2193,6 +2255,7 @@ impl StudioHost {
                             positions: sub.mesh.positions,
                             normals: sub.mesh.normals,
                             uvs: sub.mesh.uvs,
+                            colors: sub.mesh.colors,
                             indices: sub.mesh.indices,
                         });
                         let bmin = sub.mesh.bounds_min;
@@ -2218,6 +2281,7 @@ impl StudioHost {
                                     positions: merged.positions,
                                     normals: merged.normals,
                                     uvs: merged.uvs,
+                                    colors: merged.colors,
                                     indices: merged.indices,
                                 }),
                                 merged.bounds_min,
@@ -3822,7 +3886,12 @@ impl StudioHost {
                                 node.material.base_color[2] * emissive_scale,
                             ],
                             mesh_path: node.mesh.mesh_path.clone(),
-                            double_sided: node.mesh.double_sided,
+                            cull_mode: editor_cull_to_renderer(
+                                node.material.cull_mode,
+                                node.mesh.double_sided,
+                            ),
+                            double_sided: node.material.cull_mode == CullMode::Disabled
+                                || node.mesh.double_sided,
                             cast_shadows: node.mesh.cast_shadow,
                             receive_shadows: node.mesh.receive_shadows,
                             ..LiveSceneObject::default()
@@ -5915,6 +5984,7 @@ f 5 7 8
             positions: vec![[4.0, 0.0, 0.0], [6.0, 2.0, 2.0], [4.0, 2.0, 0.0]],
             normals: vec![[0.0, 1.0, 0.0]; 3],
             uvs: vec![[0.0, 0.0]; 3],
+            colors: Vec::new(),
             indices: vec![0, 1, 2],
         });
         host.insert_cached_mesh(
@@ -6062,6 +6132,8 @@ f 5 7 8
             emissive: [0.1, 0.5, 0.9],
             emissive_strength: 2.5,
             double_sided: true,
+            normal_scale: 2.25,
+            unlit: true,
             albedo_rel_path: Some("albedo.png".to_string()),
             normal_rel_path: Some("normal.png".to_string()),
             orm_rel_path: Some("orm.png".to_string()),
@@ -6100,6 +6172,7 @@ f 5 7 8
             positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             normals: vec![[0.0, 0.0, 1.0]; 3],
             uvs: vec![[0.0, 0.0]; 3],
+            colors: Vec::new(),
             indices: vec![0, 1, 2],
             bounds_min: [0.0; 3],
             bounds_max: [1.0, 1.0, 0.0],
@@ -6130,6 +6203,9 @@ f 5 7 8
         assert_eq!(synced.texture_wrap_u, SamplerWrap::ClampToEdge);
         assert_eq!(synced.texture_wrap_v, SamplerWrap::MirroredRepeat);
         assert_eq!(synced.texture_filter, SamplerFilter::Nearest);
+        assert_eq!(synced.cull_mode, super::MaterialCullMode::Disabled);
+        assert!((synced.normal_scale - 2.25).abs() < 1e-6);
+        assert!(synced.unshaded);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

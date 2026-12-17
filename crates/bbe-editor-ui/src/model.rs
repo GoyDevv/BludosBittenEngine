@@ -203,11 +203,124 @@ fn default_ao_strength() -> f32 {
     1.0
 }
 
+fn default_uv_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
+fn default_uv_offset() -> [f32; 2] {
+    [0.0, 0.0]
+}
+
+fn default_normal_scale() -> f32 {
+    1.0
+}
+
+fn default_metallic_channel() -> TextureChannel {
+    TextureChannel::B
+}
+
+fn default_roughness_channel() -> TextureChannel {
+    TextureChannel::G
+}
+
+fn default_specular() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum CullMode {
+    #[default]
+    Back,
+    Front,
+    Disabled,
+}
+
+impl CullMode {
+    pub const ALL: [CullMode; 3] = [CullMode::Back, CullMode::Front, CullMode::Disabled];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Back => "Back",
+            Self::Front => "Front",
+            Self::Disabled => "Disabled",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextureChannel {
+    R,
+    G,
+    B,
+    A,
+}
+
+impl TextureChannel {
+    pub const ALL: [TextureChannel; 4] = [
+        TextureChannel::R,
+        TextureChannel::G,
+        TextureChannel::B,
+        TextureChannel::A,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::R => "R",
+            Self::G => "G",
+            Self::B => "B",
+            Self::A => "A",
+        }
+    }
+
+    pub fn index(self) -> u32 {
+        match self {
+            Self::R => 0,
+            Self::G => 1,
+            Self::B => 2,
+            Self::A => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum ShadingMode {
+    #[default]
+    PerPixel,
+    Unshaded,
+}
+
+impl ShadingMode {
+    pub const ALL: [ShadingMode; 2] = [ShadingMode::PerPixel, ShadingMode::Unshaded];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PerPixel => "Per-Pixel",
+            Self::Unshaded => "Unshaded",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TextureWrapMode {
     Repeat,
     ClampToEdge,
     MirroredRepeat,
+}
+
+impl TextureWrapMode {
+    pub const ALL: [TextureWrapMode; 3] = [
+        TextureWrapMode::Repeat,
+        TextureWrapMode::ClampToEdge,
+        TextureWrapMode::MirroredRepeat,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Repeat => "Repeat",
+            Self::ClampToEdge => "Clamp",
+            Self::MirroredRepeat => "Mirror",
+        }
+    }
 }
 
 impl Default for TextureWrapMode {
@@ -222,14 +335,103 @@ pub enum TextureFilterMode {
     Nearest,
 }
 
+impl TextureFilterMode {
+    pub const ALL: [TextureFilterMode; 2] = [
+        TextureFilterMode::Linear,
+        TextureFilterMode::Nearest,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Nearest => "Nearest",
+        }
+    }
+}
+
 impl Default for TextureFilterMode {
     fn default() -> Self {
         Self::Linear
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default)]
+struct MaterialPropsSerde {
+    base_color: [f32; 3],
+    metallic: f32,
+    roughness: f32,
+    emissive: f32,
+    albedo_texture: Option<String>,
+    normal_texture: Option<String>,
+    orm_texture: Option<String>,
+    ao_map: Option<String>,
+    ao_strength: f32,
+    metallic_map: Option<String>,
+    metallic_channel: TextureChannel,
+    roughness_map: Option<String>,
+    roughness_channel: TextureChannel,
+    emission_texture: Option<String>,
+    emission_color: [f32; 3],
+    emission_strength: f32,
+    opacity: f32,
+    alpha_mode: u8,
+    alpha_cutoff: f32,
+    has_packed_ao: bool,
+    texture_wrap_u: TextureWrapMode,
+    texture_wrap_v: TextureWrapMode,
+    texture_filter: TextureFilterMode,
+    uv_scale: [f32; 2],
+    uv_offset: [f32; 2],
+    cull_mode: Option<CullMode>,
+    double_sided: bool,
+    normal_scale: f32,
+    specular: f32,
+    shading_mode: ShadingMode,
+    vertex_color_use_as_albedo: bool,
+}
+
+impl Default for MaterialPropsSerde {
+    fn default() -> Self {
+        let d = MaterialProps::default();
+        Self {
+            base_color: d.base_color,
+            metallic: d.metallic,
+            roughness: d.roughness,
+            emissive: d.emissive,
+            albedo_texture: d.albedo_texture,
+            normal_texture: d.normal_texture,
+            orm_texture: d.orm_texture,
+            ao_map: d.ao_map,
+            ao_strength: d.ao_strength,
+            metallic_map: d.metallic_map,
+            metallic_channel: d.metallic_channel,
+            roughness_map: d.roughness_map,
+            roughness_channel: d.roughness_channel,
+            emission_texture: d.emission_texture,
+            emission_color: d.emission_color,
+            emission_strength: d.emission_strength,
+            opacity: d.opacity,
+            alpha_mode: d.alpha_mode,
+            alpha_cutoff: d.alpha_cutoff,
+            has_packed_ao: d.has_packed_ao,
+            texture_wrap_u: d.texture_wrap_u,
+            texture_wrap_v: d.texture_wrap_v,
+            texture_filter: d.texture_filter,
+            uv_scale: d.uv_scale,
+            uv_offset: d.uv_offset,
+            cull_mode: None,
+            double_sided: d.double_sided,
+            normal_scale: d.normal_scale,
+            specular: d.specular,
+            shading_mode: d.shading_mode,
+            vertex_color_use_as_albedo: d.vertex_color_use_as_albedo,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "MaterialPropsSerde")]
 pub struct MaterialProps {
     pub base_color: [f32; 3],
     pub metallic: f32,
@@ -245,6 +447,14 @@ pub struct MaterialProps {
     pub ao_map: Option<String>,
     #[serde(default = "default_ao_strength")]
     pub ao_strength: f32,
+    #[serde(default)]
+    pub metallic_map: Option<String>,
+    #[serde(default = "default_metallic_channel")]
+    pub metallic_channel: TextureChannel,
+    #[serde(default)]
+    pub roughness_map: Option<String>,
+    #[serde(default = "default_roughness_channel")]
+    pub roughness_channel: TextureChannel,
     #[serde(default)]
     pub emission_texture: Option<String>,
     #[serde(default)]
@@ -265,6 +475,66 @@ pub struct MaterialProps {
     pub texture_wrap_v: TextureWrapMode,
     #[serde(default)]
     pub texture_filter: TextureFilterMode,
+    #[serde(default = "default_uv_scale")]
+    pub uv_scale: [f32; 2],
+    #[serde(default = "default_uv_offset")]
+    pub uv_offset: [f32; 2],
+    #[serde(default)]
+    pub cull_mode: CullMode,
+    #[serde(default)]
+    pub double_sided: bool,
+    #[serde(default = "default_normal_scale")]
+    pub normal_scale: f32,
+    #[serde(default = "default_specular")]
+    pub specular: f32,
+    #[serde(default)]
+    pub shading_mode: ShadingMode,
+    #[serde(default)]
+    pub vertex_color_use_as_albedo: bool,
+}
+
+impl From<MaterialPropsSerde> for MaterialProps {
+    fn from(raw: MaterialPropsSerde) -> Self {
+        let cull_mode = match raw.cull_mode {
+            Some(mode) => mode,
+            None if raw.double_sided => CullMode::Disabled,
+            None => CullMode::Back,
+        };
+        let double_sided = cull_mode == CullMode::Disabled;
+        Self {
+            base_color: raw.base_color,
+            metallic: raw.metallic,
+            roughness: raw.roughness,
+            emissive: raw.emissive,
+            albedo_texture: raw.albedo_texture,
+            normal_texture: raw.normal_texture,
+            orm_texture: raw.orm_texture,
+            ao_map: raw.ao_map,
+            ao_strength: raw.ao_strength,
+            metallic_map: raw.metallic_map,
+            metallic_channel: raw.metallic_channel,
+            roughness_map: raw.roughness_map,
+            roughness_channel: raw.roughness_channel,
+            emission_texture: raw.emission_texture,
+            emission_color: raw.emission_color,
+            emission_strength: raw.emission_strength,
+            opacity: raw.opacity,
+            alpha_mode: raw.alpha_mode,
+            alpha_cutoff: raw.alpha_cutoff,
+            has_packed_ao: raw.has_packed_ao,
+            texture_wrap_u: raw.texture_wrap_u,
+            texture_wrap_v: raw.texture_wrap_v,
+            texture_filter: raw.texture_filter,
+            uv_scale: raw.uv_scale,
+            uv_offset: raw.uv_offset,
+            cull_mode,
+            double_sided,
+            normal_scale: raw.normal_scale,
+            specular: raw.specular,
+            shading_mode: raw.shading_mode,
+            vertex_color_use_as_albedo: raw.vertex_color_use_as_albedo,
+        }
+    }
 }
 
 impl Default for MaterialProps {
@@ -279,6 +549,10 @@ impl Default for MaterialProps {
             orm_texture: None,
             ao_map: None,
             ao_strength: default_ao_strength(),
+            metallic_map: None,
+            metallic_channel: default_metallic_channel(),
+            roughness_map: None,
+            roughness_channel: default_roughness_channel(),
             emission_texture: None,
             emission_color: [0.0, 0.0, 0.0],
             emission_strength: 0.0,
@@ -289,6 +563,14 @@ impl Default for MaterialProps {
             texture_wrap_u: TextureWrapMode::Repeat,
             texture_wrap_v: TextureWrapMode::Repeat,
             texture_filter: TextureFilterMode::Linear,
+            uv_scale: default_uv_scale(),
+            uv_offset: default_uv_offset(),
+            cull_mode: CullMode::Back,
+            double_sided: false,
+            normal_scale: default_normal_scale(),
+            specular: default_specular(),
+            shading_mode: ShadingMode::PerPixel,
+            vertex_color_use_as_albedo: false,
         }
     }
 }
@@ -2582,6 +2864,12 @@ impl StorageManager {
                 .replace("fn on_repeat(dt: f32)", "on repeat(dt: num)");
             doc.main_script = migrated;
         }
+        for node in &mut doc.nodes {
+            if node.mesh.double_sided && node.material.cull_mode == CullMode::Back {
+                node.material.cull_mode = CullMode::Disabled;
+                node.material.double_sided = true;
+            }
+        }
         doc.ensure_hierarchy_roots();
         Ok(doc)
     }
@@ -2729,6 +3017,50 @@ mod model_tests {
         let encoded = serde_json::to_string(&full).expect("serialize full material");
         let decoded: MaterialProps = serde_json::from_str(&encoded).expect("deserialize full material");
         assert_eq!(decoded, full);
+    }
+
+    #[test]
+    fn material_props_task4_serde_roundtrip_and_legacy_double_sided_migration() {
+        let legacy_ds = r#"{"base_color":[1.0,1.0,1.0],"double_sided":true}"#;
+        let migrated: MaterialProps =
+            serde_json::from_str(legacy_ds).expect("legacy double_sided json");
+        assert_eq!(migrated.cull_mode, CullMode::Disabled);
+        assert!(migrated.double_sided);
+        assert_eq!(migrated.uv_scale, [1.0, 1.0]);
+        assert_eq!(migrated.uv_offset, [0.0, 0.0]);
+        assert!((migrated.normal_scale - 1.0).abs() < 1e-6);
+        assert_eq!(migrated.metallic_map, None);
+        assert_eq!(migrated.metallic_channel, TextureChannel::B);
+        assert_eq!(migrated.roughness_map, None);
+        assert_eq!(migrated.roughness_channel, TextureChannel::G);
+        assert!((migrated.specular - 0.5).abs() < 1e-6);
+        assert_eq!(migrated.shading_mode, ShadingMode::PerPixel);
+        assert!(!migrated.vertex_color_use_as_albedo);
+
+        let explicit_front = r#"{"cull_mode":"Front","double_sided":true}"#;
+        let parsed_front: MaterialProps =
+            serde_json::from_str(explicit_front).expect("explicit front cull");
+        assert_eq!(parsed_front.cull_mode, CullMode::Front);
+        assert!(!parsed_front.double_sided);
+
+        let mut full = MaterialProps::default();
+        full.uv_scale = [4.0, 2.5];
+        full.uv_offset = [0.1, -0.25];
+        full.cull_mode = CullMode::Disabled;
+        full.double_sided = true;
+        full.normal_scale = 2.75;
+        full.metallic_map = Some("textures/metal.png".to_string());
+        full.metallic_channel = TextureChannel::R;
+        full.roughness_map = Some("textures/rough.png".to_string());
+        full.roughness_channel = TextureChannel::A;
+        full.specular = 0.85;
+        full.shading_mode = ShadingMode::Unshaded;
+        full.vertex_color_use_as_albedo = true;
+
+        let json = serde_json::to_string(&full).expect("serialize task4 material");
+        let roundtrip: MaterialProps =
+            serde_json::from_str(&json).expect("deserialize task4 material");
+        assert_eq!(roundtrip, full);
     }
 
     #[test]

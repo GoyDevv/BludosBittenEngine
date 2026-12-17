@@ -6,8 +6,8 @@ use crate::gizmo_mesh::{
     build_scale_gizmo_oriented, build_translate_gizmo_oriented,
 };
 use crate::mesh::{
-    AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PositionVertex, PrimitiveShape,
-    SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
+    AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, MaterialCullMode, PositionVertex,
+    PrimitiveShape, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
 };
 use crate::pbr_shader::{
     DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_WGSL,
@@ -63,9 +63,14 @@ pub struct SceneObjectMaterial {
     pub orm_path: Option<String>,
     pub ao_path: Option<String>,
     pub ao_strength: f32,
+    pub metallic_path: Option<String>,
+    pub metallic_channel: u32,
+    pub roughness_path: Option<String>,
+    pub roughness_channel: u32,
     pub opacity: f32,
     pub alpha_mode: u32,
     pub alpha_cutoff: f32,
+    pub cull_mode: MaterialCullMode,
     pub double_sided: bool,
     pub cast_shadows: bool,
     pub receive_shadows: bool,
@@ -73,6 +78,12 @@ pub struct SceneObjectMaterial {
     pub texture_wrap_u: SamplerWrap,
     pub texture_wrap_v: SamplerWrap,
     pub texture_filter: SamplerFilter,
+    pub uv_scale: [f32; 2],
+    pub uv_offset: [f32; 2],
+    pub normal_scale: f32,
+    pub specular: f32,
+    pub unshaded: bool,
+    pub vertex_color_use_as_albedo: bool,
 }
 
 impl Default for SceneObjectMaterial {
@@ -86,9 +97,14 @@ impl Default for SceneObjectMaterial {
             orm_path: None,
             ao_path: None,
             ao_strength: 1.0,
+            metallic_path: None,
+            metallic_channel: 2,
+            roughness_path: None,
+            roughness_channel: 1,
             opacity: 1.0,
             alpha_mode: 0,
             alpha_cutoff: 0.5,
+            cull_mode: MaterialCullMode::Back,
             double_sided: false,
             cast_shadows: true,
             receive_shadows: true,
@@ -96,6 +112,12 @@ impl Default for SceneObjectMaterial {
             texture_wrap_u: SamplerWrap::Repeat,
             texture_wrap_v: SamplerWrap::Repeat,
             texture_filter: SamplerFilter::Linear,
+            uv_scale: [1.0, 1.0],
+            uv_offset: [0.0, 0.0],
+            normal_scale: 1.0,
+            specular: 0.5,
+            unshaded: false,
+            vertex_color_use_as_albedo: false,
         }
     }
 }
@@ -108,6 +130,9 @@ pub struct PbrMaterialUniform {
     pub tex_flags: [f32; 4],
     pub alpha_params: [f32; 4],
     pub ao_params: [f32; 4],
+    pub uv_transform: [f32; 4],
+    pub pbr_params: [f32; 4],
+    pub channel_params: [f32; 4],
 }
 
 impl Default for PbrMaterialUniform {
@@ -118,6 +143,9 @@ impl Default for PbrMaterialUniform {
             tex_flags: [0.0, 0.0, 0.0, 0.0],
             alpha_params: [1.0, 0.0, 0.5, 0.0],
             ao_params: [0.0, 1.0, 0.0, 0.0],
+            uv_transform: [1.0, 1.0, 0.0, 0.0],
+            pbr_params: [1.0, 0.5, 0.0, 0.0],
+            channel_params: [2.0, 1.0, 0.0, 0.0],
         }
     }
 }
@@ -128,7 +156,16 @@ impl PbrMaterialUniform {
         has_albedo_tex: bool,
         has_emission_tex: bool,
     ) -> Self {
-        Self::from_material_with_ao(mat, has_albedo_tex, has_emission_tex, false, false, false)
+        Self::from_material_complete(
+            mat,
+            has_albedo_tex,
+            has_emission_tex,
+            false,
+            false,
+            false,
+            false,
+            false,
+        )
     }
 
     pub fn from_material_full(
@@ -138,12 +175,14 @@ impl PbrMaterialUniform {
         has_normal_tex: bool,
         has_orm_tex: bool,
     ) -> Self {
-        Self::from_material_with_ao(
+        Self::from_material_complete(
             mat,
             has_albedo_tex,
             has_emission_tex,
             has_normal_tex,
             has_orm_tex,
+            false,
+            false,
             false,
         )
     }
@@ -155,6 +194,29 @@ impl PbrMaterialUniform {
         has_normal_tex: bool,
         has_orm_tex: bool,
         has_ao_tex: bool,
+    ) -> Self {
+        Self::from_material_complete(
+            mat,
+            has_albedo_tex,
+            has_emission_tex,
+            has_normal_tex,
+            has_orm_tex,
+            has_ao_tex,
+            false,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_material_complete(
+        mat: &SceneObjectMaterial,
+        has_albedo_tex: bool,
+        has_emission_tex: bool,
+        has_normal_tex: bool,
+        has_orm_tex: bool,
+        has_ao_tex: bool,
+        has_metallic_tex: bool,
+        has_roughness_tex: bool,
     ) -> Self {
         Self {
             albedo_tint: [1.0, 1.0, 1.0, 1.0],
@@ -179,6 +241,24 @@ impl PbrMaterialUniform {
             ao_params: [
                 if has_ao_tex { 1.0 } else { 0.0 },
                 mat.ao_strength.clamp(0.0, 1.0),
+                if has_metallic_tex { 1.0 } else { 0.0 },
+                if has_roughness_tex { 1.0 } else { 0.0 },
+            ],
+            uv_transform: [
+                mat.uv_scale[0],
+                mat.uv_scale[1],
+                mat.uv_offset[0],
+                mat.uv_offset[1],
+            ],
+            pbr_params: [
+                mat.normal_scale.clamp(0.0, 4.0),
+                mat.specular.clamp(0.0, 1.0),
+                if mat.unshaded { 1.0 } else { 0.0 },
+                if mat.vertex_color_use_as_albedo { 1.0 } else { 0.0 },
+            ],
+            channel_params: [
+                mat.metallic_channel.min(3) as f32,
+                mat.roughness_channel.min(3) as f32,
                 0.0,
                 0.0,
             ],
@@ -866,7 +946,7 @@ struct SceneDrawBatch {
     first_index: u32,
     index_count: u32,
     cast_shadows: bool,
-    double_sided: bool,
+    cull_mode: MaterialCullMode,
     alpha_mode: u32,
     center: [f32; 3],
 }
@@ -879,6 +959,8 @@ struct MaterialSlotViews {
     normal: vk::ImageView,
     orm: vk::ImageView,
     ao: vk::ImageView,
+    metallic: vk::ImageView,
+    roughness: vk::ImageView,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -891,6 +973,10 @@ struct MaterialDedupKey {
     orm_path: Option<String>,
     ao_path: Option<String>,
     ao_strength: u32,
+    metallic_path: Option<String>,
+    metallic_channel: u32,
+    roughness_path: Option<String>,
+    roughness_channel: u32,
     opacity: u32,
     alpha_mode: u32,
     alpha_cutoff: u32,
@@ -898,6 +984,12 @@ struct MaterialDedupKey {
     texture_wrap_u: SamplerWrap,
     texture_wrap_v: SamplerWrap,
     texture_filter: SamplerFilter,
+    uv_scale: [u32; 2],
+    uv_offset: [u32; 2],
+    normal_scale: u32,
+    specular: u32,
+    unshaded: bool,
+    vertex_color_use_as_albedo: bool,
 }
 
 impl MaterialDedupKey {
@@ -915,6 +1007,10 @@ impl MaterialDedupKey {
             orm_path: mat.orm_path.clone(),
             ao_path: mat.ao_path.clone(),
             ao_strength: mat.ao_strength.to_bits(),
+            metallic_path: mat.metallic_path.clone(),
+            metallic_channel: mat.metallic_channel,
+            roughness_path: mat.roughness_path.clone(),
+            roughness_channel: mat.roughness_channel,
             opacity: mat.opacity.to_bits(),
             alpha_mode: mat.alpha_mode,
             alpha_cutoff: mat.alpha_cutoff.to_bits(),
@@ -922,6 +1018,12 @@ impl MaterialDedupKey {
             texture_wrap_u: mat.texture_wrap_u,
             texture_wrap_v: mat.texture_wrap_v,
             texture_filter: mat.texture_filter,
+            uv_scale: [mat.uv_scale[0].to_bits(), mat.uv_scale[1].to_bits()],
+            uv_offset: [mat.uv_offset[0].to_bits(), mat.uv_offset[1].to_bits()],
+            normal_scale: mat.normal_scale.to_bits(),
+            specular: mat.specular.to_bits(),
+            unshaded: mat.unshaded,
+            vertex_color_use_as_albedo: mat.vertex_color_use_as_albedo,
         }
     }
 }
@@ -1108,7 +1210,10 @@ pub struct VulkanLiveRenderer {
     shadow_pipeline: vk::Pipeline,
     sky_pipeline: vk::Pipeline,
     pbr_pipeline: vk::Pipeline,
+    pbr_front_cull_pipeline: vk::Pipeline,
     pbr_double_sided_pipeline: vk::Pipeline,
+    pbr_blend_back_pipeline: vk::Pipeline,
+    pbr_blend_front_pipeline: vk::Pipeline,
     pbr_blend_pipeline: vk::Pipeline,
     pbr_wireframe_pipeline: Option<vk::Pipeline>,
     supports_wireframe: bool,
@@ -1185,10 +1290,10 @@ pub struct VulkanLiveRenderer {
     last_scene_revision: u64,
     scratch_material_dedup: HashMap<MaterialDedupKey, usize>,
     scratch_custom_draw_indices: Vec<(usize, usize)>,
-    scratch_visible_custom_draws: Vec<(u32, bool, usize, usize, usize)>,
+    scratch_visible_custom_draws: Vec<(u32, u8, usize, usize, usize)>,
     scratch_batch_slots: Vec<usize>,
     scratch_opaque_order: Vec<usize>,
-    scratch_blend_indices: Vec<(bool, usize, usize, f32)>,
+    scratch_blend_indices: Vec<(bool, usize, usize, MaterialCullMode, f32)>,
     scratch_selected_custom_outlines: Vec<(String, [[f32; 4]; 4])>,
     pub quirks: DeviceQuirks,
 }
@@ -1931,6 +2036,16 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(8)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let material_ds_layout = unsafe {
             device
@@ -1952,7 +2067,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: total_mat_sets * 5,
+                descriptor_count: total_mat_sets * 7,
             },
         ];
         let material_ds_pool = unsafe {
@@ -1985,6 +2100,8 @@ impl VulkanLiveRenderer {
             normal: texture_cache.flat_normal_view(),
             orm: texture_cache.white_linear_view(),
             ao: texture_cache.white_linear_view(),
+            metallic: texture_cache.white_linear_view(),
+            roughness: texture_cache.white_linear_view(),
         };
         for fi in 0..FRAMES_IN_FLIGHT {
             for slot in 0..MAX_MATERIAL_SLOTS {
@@ -2011,6 +2128,12 @@ impl VulkanLiveRenderer {
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let ao_info = [vk::DescriptorImageInfo::default()
                     .image_view(default_views.ao)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let metallic_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.metallic)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let roughness_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.roughness)
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let mat_writes = [
                     vk::WriteDescriptorSet::default()
@@ -2048,6 +2171,16 @@ impl VulkanLiveRenderer {
                         .dst_binding(6)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .image_info(&ao_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(7)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&metallic_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(8)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&roughness_info),
                 ];
                 unsafe { device.update_descriptor_sets(&mat_writes, &[]) };
             }
@@ -2618,6 +2751,15 @@ impl VulkanLiveRenderer {
             false,
             vk::PolygonMode::FILL,
         )?;
+        let pbr_front_cull_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_mod,
+            vk::CullModeFlags::FRONT,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
         let pbr_double_sided_pipeline = create_pbr_pipeline(
             &device,
             scene_rp_depth_discard,
@@ -2625,6 +2767,24 @@ impl VulkanLiveRenderer {
             pbr_mod,
             vk::CullModeFlags::NONE,
             false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_blend_back_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_mod,
+            vk::CullModeFlags::BACK,
+            true,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_blend_front_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_mod,
+            vk::CullModeFlags::FRONT,
+            true,
             vk::PolygonMode::FILL,
         )?;
         let pbr_blend_pipeline = create_pbr_pipeline(
@@ -2852,7 +3012,10 @@ impl VulkanLiveRenderer {
             shadow_pipeline,
             sky_pipeline,
             pbr_pipeline,
+            pbr_front_cull_pipeline,
             pbr_double_sided_pipeline,
+            pbr_blend_back_pipeline,
+            pbr_blend_front_pipeline,
             pbr_blend_pipeline,
             pbr_wireframe_pipeline,
             supports_wireframe,
@@ -3480,7 +3643,7 @@ impl VulkanLiveRenderer {
             || self
                 .draw_batches
                 .iter()
-                .any(|b| b.double_sided || b.alpha_mode == 2);
+                .any(|b| b.cull_mode != MaterialCullMode::Back || b.alpha_mode == 2);
         if needs_per_batch_draw && !self.draw_batches.is_empty() {
             for batch_idx in 0..self.draw_batches.len() {
                 let obj_id = self.draw_batches[batch_idx].object_id;
@@ -4010,28 +4173,30 @@ impl VulkanLiveRenderer {
                             if batch.alpha_mode == 2 && !use_hw_wireframe {
                                 let d2 = (Vec3::from_array(batch.center) - cam_pos)
                                     .length_squared();
-                                self.scratch_blend_indices.push((false, idx, batch_slots[idx], d2));
+                                self.scratch_blend_indices.push((
+                                    false,
+                                    idx,
+                                    batch_slots[idx],
+                                    batch.cull_mode,
+                                    d2,
+                                ));
                             } else {
                                 self.scratch_opaque_order.push(idx);
                             }
                         }
                         self.scratch_opaque_order.sort_by_key(|&idx| {
-                            (self.draw_batches[idx].double_sided, batch_slots[idx])
+                            (self.draw_batches[idx].cull_mode.sort_key(), batch_slots[idx])
                         });
                         let mut bound_pipe: Option<vk::Pipeline> = None;
                         let mut bound_slot: Option<usize> = None;
                         for &idx in &self.scratch_opaque_order {
                             let batch = self.draw_batches[idx];
                             let slot = batch_slots[idx];
-                            let pipe = if let Some(wp) =
-                                self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe)
-                            {
-                                wp
-                            } else if batch.double_sided {
-                                self.pbr_double_sided_pipeline
-                            } else {
-                                self.pbr_pipeline
-                            };
+                            let pipe = self.select_pbr_pipeline(
+                                batch.cull_mode,
+                                false,
+                                use_hw_wireframe,
+                            );
                             if bound_pipe != Some(pipe) {
                                 self.device.cmd_bind_pipeline(
                                     cmd,
@@ -4085,43 +4250,49 @@ impl VulkanLiveRenderer {
                         if !sphere_in_frustum(&frustum_planes, center, radius) {
                             continue;
                         }
+                        let base_cull = obj.effective_cull_mode();
+                        let eff_cull = if flip_winding {
+                            base_cull.flipped_for_negative_scale()
+                        } else {
+                            base_cull
+                        };
                         if obj.alpha_mode == 2 && !use_hw_wireframe {
                             let d2 = (center - cam_pos).length_squared();
-                            self.scratch_blend_indices.push((true, obj_idx, slot, d2));
+                            self.scratch_blend_indices.push((true, obj_idx, slot, eff_cull, d2));
                             continue;
                         }
-                        let eff_double_sided = obj.double_sided || flip_winding;
                         self.scratch_visible_custom_draws.push((
                             obj.alpha_mode,
-                            eff_double_sided,
+                            eff_cull.sort_key(),
                             slot,
                             cached.mesh_ptr,
                             obj_idx,
                         ));
                     }
                     self.scratch_visible_custom_draws.sort_unstable_by_key(
-                        |&(alpha_mode, double_sided, slot, mesh_ptr, _)| {
-                            (alpha_mode, double_sided, slot, mesh_ptr)
+                        |&(alpha_mode, cull_key, slot, mesh_ptr, _)| {
+                            (alpha_mode, cull_key, slot, mesh_ptr)
                         },
                     );
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
                     let mut bound_mesh_ptr: Option<usize> = None;
-                    for &(_, eff_double_sided, slot, mesh_ptr, obj_idx) in
+                    for &(_, cull_key, slot, mesh_ptr, obj_idx) in
                         &self.scratch_visible_custom_draws
                     {
                         let obj = &self.params.objects[obj_idx];
+                        let eff_cull = match cull_key {
+                            1 => MaterialCullMode::Front,
+                            2 => MaterialCullMode::Disabled,
+                            _ => MaterialCullMode::Back,
+                        };
                         if let Some(ref mp) = obj.mesh_path {
                             if let Some(cached) = self.gpu_custom_meshes.get(mp) {
-                                let pipe = if let Some(wp) =
-                                    self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe)
-                                {
-                                    wp
-                                } else if eff_double_sided {
-                                    self.pbr_double_sided_pipeline
-                                } else {
-                                    self.pbr_pipeline
-                                };
+                                let pipe = self.select_pbr_pipeline(
+                                    eff_cull,
+                                    false,
+                                    use_hw_wireframe,
+                                );
                                 if bound_pipe != Some(pipe) {
                                     self.device.cmd_bind_pipeline(
                                         cmd,
@@ -4194,13 +4365,8 @@ impl VulkanLiveRenderer {
 
                 if !self.scratch_blend_indices.is_empty() {
                     self.scratch_blend_indices.sort_by(|a, b| {
-                        b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal)
+                        b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal)
                     });
-                    self.device.cmd_bind_pipeline(
-                        cmd,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pbr_blend_pipeline,
-                    );
                     self.device.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
@@ -4209,8 +4375,18 @@ impl VulkanLiveRenderer {
                         &[self.pbr_sets[fi]],
                         &[],
                     );
+                    let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
-                    for &(is_custom, idx, slot, _) in &self.scratch_blend_indices {
+                    for &(is_custom, idx, slot, cull_mode, _) in &self.scratch_blend_indices {
+                        let pipe = self.select_pbr_pipeline(cull_mode, true, false);
+                        if bound_pipe != Some(pipe) {
+                            self.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipe,
+                            );
+                            bound_pipe = Some(pipe);
+                        }
                         if bound_slot != Some(slot) {
                             self.device.cmd_bind_descriptor_sets(
                                 cmd,
@@ -4850,7 +5026,10 @@ impl Drop for VulkanLiveRenderer {
                 self.device.destroy_pipeline(wp, None);
             }
             self.device.destroy_pipeline(self.pbr_blend_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_blend_front_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_blend_back_pipeline, None);
             self.device.destroy_pipeline(self.pbr_double_sided_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_front_cull_pipeline, None);
             self.device.destroy_pipeline(self.pbr_pipeline, None);
             self.device.destroy_pipeline(self.sky_pipeline, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
@@ -5052,6 +5231,30 @@ impl VulkanLiveRenderer {
         Ok(())
     }
 
+    fn select_pbr_pipeline(
+        &self,
+        cull_mode: MaterialCullMode,
+        blend: bool,
+        use_hw_wireframe: bool,
+    ) -> vk::Pipeline {
+        if let Some(wp) = self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe) {
+            return wp;
+        }
+        if blend {
+            match cull_mode {
+                MaterialCullMode::Back => self.pbr_blend_back_pipeline,
+                MaterialCullMode::Front => self.pbr_blend_front_pipeline,
+                MaterialCullMode::Disabled => self.pbr_blend_pipeline,
+            }
+        } else {
+            match cull_mode {
+                MaterialCullMode::Back => self.pbr_pipeline,
+                MaterialCullMode::Front => self.pbr_front_cull_pipeline,
+                MaterialCullMode::Disabled => self.pbr_double_sided_pipeline,
+            }
+        }
+    }
+
     fn resolve_material_slot(
         &mut self,
         fi: usize,
@@ -5066,6 +5269,10 @@ impl VulkanLiveRenderer {
                 || mat.normal_path.is_some()
                 || mat.orm_path.is_some()
                 || mat.ao_path.is_some()
+                || mat.metallic_path.is_some()
+                || mat.roughness_path.is_some()
+                || mat.metallic_channel != 2
+                || mat.roughness_channel != 1
                 || (mat.ao_strength - 1.0).abs() > 1e-4
                 || mat.emission_strength > 0.0
                 || mat.alpha_mode != 0
@@ -5074,6 +5281,14 @@ impl VulkanLiveRenderer {
                 || mat.texture_wrap_u != SamplerWrap::Repeat
                 || mat.texture_wrap_v != SamplerWrap::Repeat
                 || mat.texture_filter != SamplerFilter::Linear
+                || (mat.uv_scale[0] - 1.0).abs() > 1e-4
+                || (mat.uv_scale[1] - 1.0).abs() > 1e-4
+                || mat.uv_offset[0].abs() > 1e-4
+                || mat.uv_offset[1].abs() > 1e-4
+                || (mat.normal_scale - 1.0).abs() > 1e-4
+                || (mat.specular - 0.5).abs() > 1e-4
+                || mat.unshaded
+                || mat.vertex_color_use_as_albedo
         });
         if !needs_custom {
             return 0;
@@ -5163,17 +5378,49 @@ impl VulkanLiveRenderer {
             },
             None => (self.texture_cache.white_linear_view(), false),
         };
+        let (metallic_view, has_metallic) = match mat.metallic_path.as_deref() {
+            Some(p) => match self.texture_cache.get_or_load_with_space(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.graphics_queue,
+                self.command_pool,
+                p,
+                TextureColorSpace::Linear,
+            ) {
+                Some(v) => (v, true),
+                None => (self.texture_cache.white_linear_view(), false),
+            },
+            None => (self.texture_cache.white_linear_view(), false),
+        };
+        let (roughness_view, has_roughness) = match mat.roughness_path.as_deref() {
+            Some(p) => match self.texture_cache.get_or_load_with_space(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.graphics_queue,
+                self.command_pool,
+                p,
+                TextureColorSpace::Linear,
+            ) {
+                Some(v) => (v, true),
+                None => (self.texture_cache.white_linear_view(), false),
+            },
+            None => (self.texture_cache.white_linear_view(), false),
+        };
         let sampler = self.texture_cache.get_or_create_sampler(
             &self.device,
             SamplerKey::new(mat.texture_wrap_u, mat.texture_wrap_v, mat.texture_filter),
         );
-        let mat_u = PbrMaterialUniform::from_material_with_ao(
+        let mat_u = PbrMaterialUniform::from_material_complete(
             &mat,
             has_albedo,
             has_emission,
             has_normal,
             has_orm,
             has_ao,
+            has_metallic,
+            has_roughness,
         );
         unsafe {
             let dst = self.material_ubos[fi]
@@ -5192,6 +5439,8 @@ impl VulkanLiveRenderer {
             normal: normal_view,
             orm: orm_view,
             ao: ao_view,
+            metallic: metallic_view,
+            roughness: roughness_view,
         };
         if self.material_slot_views[fi][slot] != Some(desired) {
             let ds = self.material_sets[fi][slot];
@@ -5210,6 +5459,12 @@ impl VulkanLiveRenderer {
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let ao_info = [vk::DescriptorImageInfo::default()
                 .image_view(desired.ao)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let metallic_info = [vk::DescriptorImageInfo::default()
+                .image_view(desired.metallic)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let roughness_info = [vk::DescriptorImageInfo::default()
+                .image_view(desired.roughness)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let writes = [
                 vk::WriteDescriptorSet::default()
@@ -5242,6 +5497,16 @@ impl VulkanLiveRenderer {
                     .dst_binding(6)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&ao_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&metallic_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(8)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&roughness_info),
             ];
             unsafe { self.device.update_descriptor_sets(&writes, &[]) };
             self.material_slot_views[fi][slot] = Some(desired);
@@ -5565,7 +5830,7 @@ fn build_scene_mesh_batches(
             first_index,
             index_count,
             cast_shadows: obj.cast_shadows,
-            double_sided: obj.double_sided,
+            cull_mode: obj.effective_cull_mode(),
             alpha_mode: obj.alpha_mode,
             center: obj.position,
         });
@@ -6308,14 +6573,28 @@ fn should_use_object_batches(params: &LiveSceneParams) -> bool {
             || mat.normal_path.is_some()
             || mat.orm_path.is_some()
             || mat.ao_path.is_some()
+            || mat.metallic_path.is_some()
+            || mat.roughness_path.is_some()
+            || mat.metallic_channel != 2
+            || mat.roughness_channel != 1
             || mat.has_packed_ao
+            || (mat.ao_strength - 1.0).abs() > 1e-4
             || mat.emission_strength > 0.0
             || mat.alpha_mode != 0
             || mat.double_sided
+            || mat.cull_mode != MaterialCullMode::Back
             || (mat.opacity - 1.0).abs() > 1e-4
             || mat.texture_wrap_u != SamplerWrap::Repeat
             || mat.texture_wrap_v != SamplerWrap::Repeat
             || mat.texture_filter != SamplerFilter::Linear
+            || (mat.uv_scale[0] - 1.0).abs() > 1e-4
+            || (mat.uv_scale[1] - 1.0).abs() > 1e-4
+            || mat.uv_offset[0].abs() > 1e-4
+            || mat.uv_offset[1].abs() > 1e-4
+            || (mat.normal_scale - 1.0).abs() > 1e-4
+            || (mat.specular - 0.5).abs() > 1e-4
+            || mat.unshaded
+            || mat.vertex_color_use_as_albedo
     })
 }
 
@@ -8690,7 +8969,7 @@ mod tests {
 
     #[test]
     fn material_uniform_alignment_and_scene_draw_batches_match_objects() {
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 80);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
 
         let def_mat = super::SceneObjectMaterial::default();
@@ -9003,7 +9282,7 @@ mod tests {
         assert!(std::mem::size_of::<super::ObjectPushConstants>() <= 128);
         assert_eq!(std::mem::size_of::<super::OutlinePushConstants>(), 64);
         assert_eq!(std::mem::size_of::<super::ParticleUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 80);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
         assert_eq!(super::DEBUG_LINE_MAX_VERTICES, 32768);
 
         let mat_default = super::SceneObjectMaterial::default();
@@ -9020,6 +9299,7 @@ mod tests {
             positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
             normals: vec![[0.0, 0.0, 1.0]; 3],
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            colors: Vec::new(),
             indices: vec![0, 1, 2],
         });
         let local_split = crate::mesh::SplitMesh::build_local_custom(&cpu);
@@ -9192,4 +9472,58 @@ mod tests {
         params.object_materials.insert(1, mat);
         assert!(super::should_use_object_batches(&params));
     }
+
+    #[test]
+    fn task4_material_uniform_std140_and_cull_mode_behavior() {
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
+        assert!(std::mem::size_of::<super::PbrMaterialUniform>() <= super::MATERIAL_UBO_STRIDE);
+
+        let mut mat = super::SceneObjectMaterial::default();
+        mat.uv_scale = [3.0, 2.0];
+        mat.uv_offset = [0.25, -0.5];
+        mat.normal_scale = 2.5;
+        mat.specular = 0.75;
+        mat.unshaded = true;
+        mat.vertex_color_use_as_albedo = true;
+        mat.metallic_path = Some("tex/metal.png".to_string());
+        mat.metallic_channel = 0;
+        mat.roughness_path = Some("tex/rough.png".to_string());
+        mat.roughness_channel = 3;
+        mat.cull_mode = crate::MaterialCullMode::Front;
+
+        let u = super::PbrMaterialUniform::from_material_complete(
+            &mat, true, false, true, false, false, true, true,
+        );
+        assert_eq!(u.uv_transform, [3.0, 2.0, 0.25, -0.5]);
+        assert_eq!(u.pbr_params, [2.5, 0.75, 1.0, 1.0]);
+        assert_eq!(u.channel_params, [0.0, 3.0, 0.0, 0.0]);
+        assert!((u.ao_params[2] - 1.0).abs() < 1e-6);
+        assert!((u.ao_params[3] - 1.0).abs() < 1e-6);
+
+        let k1 = super::MaterialDedupKey::from_material(&mat);
+        let mut mat2 = mat.clone();
+        mat2.specular = 0.25;
+        assert_ne!(k1, super::MaterialDedupKey::from_material(&mat2));
+
+        assert_eq!(
+            crate::MaterialCullMode::Back.flipped_for_negative_scale(),
+            crate::MaterialCullMode::Front
+        );
+        assert_eq!(
+            crate::MaterialCullMode::Front.flipped_for_negative_scale(),
+            crate::MaterialCullMode::Back
+        );
+        assert_eq!(
+            crate::MaterialCullMode::Disabled.flipped_for_negative_scale(),
+            crate::MaterialCullMode::Disabled
+        );
+
+        let mut obj = crate::LiveSceneObject::default();
+        obj.cull_mode = crate::MaterialCullMode::Front;
+        let (_mesh, batches) = super::build_scene_mesh_batches(&[obj], &std::collections::HashMap::new());
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].cull_mode, crate::MaterialCullMode::Front);
+    }
 }
+

@@ -1527,4 +1527,85 @@ mod tests {
         assert!(studio.syntax_diagnostics[0].col >= 1);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn properties_ui_renders_all_task4_material_controls_without_panic() {
+        let root = temp_storage_dir("task4_props_ui");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let proj = studio
+            .storage
+            .create_project("Task4PropsProj", "empty_3d")
+            .expect("create");
+        studio.open_created_project(proj, "empty_3d");
+        let cube_id = studio.scene.add_node(NodeKind::Cube, Some(1));
+        if let Some(node) = studio.scene.node_by_id_mut(cube_id) {
+            node.material.uv_scale = [2.0, 3.0];
+            node.material.uv_offset = [0.25, 0.5];
+            node.material.cull_mode = CullMode::Front;
+            node.material.normal_scale = 1.75;
+            node.material.ao_map = Some("textures/ao.png".to_string());
+            node.material.ao_strength = 0.8;
+            node.material.metallic_map = Some("textures/metal.png".to_string());
+            node.material.metallic_channel = TextureChannel::R;
+            node.material.roughness_map = Some("textures/rough.png".to_string());
+            node.material.roughness_channel = TextureChannel::G;
+            node.material.specular = 0.65;
+            node.material.shading_mode = ShadingMode::Unshaded;
+            node.material.vertex_color_use_as_albedo = true;
+            node.material.texture_wrap_u = TextureWrapMode::ClampToEdge;
+            node.material.texture_wrap_v = TextureWrapMode::ClampToEdge;
+            node.material.texture_filter = TextureFilterMode::Nearest;
+        }
+        studio.scene.select_node(Some(cube_id));
+        studio.selected_node_id = Some(cube_id);
+        studio.available_textures = vec![
+            "textures/ao.png".to_string(),
+            "textures/metal.png".to_string(),
+            "textures/rough.png".to_string(),
+        ];
+
+        let mut params = bbe_renderer::LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        let obj = params
+            .objects
+            .iter()
+            .find(|o| o.id == cube_id as u64)
+            .expect("cube object");
+        assert_eq!(obj.cull_mode, bbe_renderer::MaterialCullMode::Front);
+
+        let ctx = egui::Context::default();
+        let _ = run_headless_frame(&mut studio, &ctx, [1280, 2400], 1.0);
+        let (_, full) =
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 2400], 1.0, Vec::new());
+        let mut texts = Vec::new();
+        collect_shape_texts(&full.shapes, &mut texts);
+        for expected in [
+            "Normal Scale",
+            "AO Map",
+            "AO Strength",
+            "Metallic Map",
+            "Metallic Channel",
+            "Roughness Map",
+            "Roughness Channel",
+            "Specular",
+            "Shading Mode",
+            "Cull Mode",
+            "Vertex Color as Albedo",
+            "UV Scale",
+            "UV Offset",
+            "Texture Repeat",
+            "Texture Filter",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "expected '{expected}' in properties panel texts: {:?}",
+                texts
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t == "Double Sided"),
+            "Double Sided checkbox must be replaced by Cull Mode"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

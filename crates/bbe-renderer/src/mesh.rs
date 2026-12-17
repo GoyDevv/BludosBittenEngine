@@ -24,11 +24,38 @@ impl PrimitiveShape {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum MaterialCullMode {
+    #[default]
+    Back,
+    Front,
+    Disabled,
+}
+
+impl MaterialCullMode {
+    pub fn sort_key(self) -> u8 {
+        match self {
+            Self::Back => 0,
+            Self::Front => 1,
+            Self::Disabled => 2,
+        }
+    }
+
+    pub fn flipped_for_negative_scale(self) -> Self {
+        match self {
+            Self::Back => Self::Front,
+            Self::Front => Self::Back,
+            Self::Disabled => Self::Disabled,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct CpuMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
 }
 
@@ -47,9 +74,22 @@ pub struct LiveSceneObject {
     pub opacity: f32,
     pub alpha_mode: u32,
     pub alpha_cutoff: f32,
+    pub cull_mode: MaterialCullMode,
     pub double_sided: bool,
     pub cast_shadows: bool,
     pub receive_shadows: bool,
+}
+
+impl LiveSceneObject {
+    pub fn effective_cull_mode(&self) -> MaterialCullMode {
+        if self.cull_mode != MaterialCullMode::Back {
+            self.cull_mode
+        } else if self.double_sided {
+            MaterialCullMode::Disabled
+        } else {
+            MaterialCullMode::Back
+        }
+    }
 }
 
 impl Default for LiveSceneObject {
@@ -68,6 +108,7 @@ impl Default for LiveSceneObject {
             opacity: 1.0,
             alpha_mode: 0,
             alpha_cutoff: 0.5,
+            cull_mode: MaterialCullMode::Back,
             double_sided: false,
             cast_shadows: true,
             receive_shadows: true,
@@ -707,6 +748,7 @@ impl SplitMesh {
         let vert_count = custom.positions.len();
         let has_normals = custom.normals.len() == vert_count;
         let has_uvs = custom.uvs.len() == vert_count;
+        let has_colors = custom.colors.len() == vert_count;
         let flags = encode_vertex_flags(true, has_uvs);
         let mut computed_normals = if has_normals {
             Vec::new()
@@ -751,9 +793,14 @@ impl SplitMesh {
             mesh.positions.push(PositionVertex {
                 pos: custom.positions[i],
             });
+            let vcol = if has_colors {
+                custom.colors[i]
+            } else {
+                [1.0, 1.0, 1.0]
+            };
             mesh.attributes.push(AttributeVertex {
                 normal: final_n.to_array(),
-                base_color: [1.0, 1.0, 1.0],
+                base_color: vcol,
                 metallic: 1.0,
                 roughness: 1.0,
                 emissive: [0.0, 0.0, 0.0],
@@ -1084,6 +1131,7 @@ mod tests {
                 ],
                 normals: Vec::new(),
                 uvs: Vec::new(),
+                colors: Vec::new(),
                 indices: vec![0, 1, 2],
             }),
         );
@@ -1113,6 +1161,7 @@ mod tests {
                 ],
                 normals: vec![[0.0, 0.0, 1.0]; 3],
                 uvs: vec![[0.5, 0.0], [0.0, 1.0], [1.0, 1.0]],
+                colors: Vec::new(),
                 indices: vec![0, 1, 2],
             }),
         );

@@ -519,6 +519,9 @@ struct MaterialUniform {
     tex_flags: vec4<f32>,
     alpha_params: vec4<f32>,
     ao_params: vec4<f32>,
+    uv_transform: vec4<f32>,
+    pbr_params: vec4<f32>,
+    channel_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -557,6 +560,12 @@ var orm_tex: texture_2d<f32>;
 @group(1) @binding(6)
 var ao_tex: texture_2d<f32>;
 
+@group(1) @binding(7)
+var metallic_tex: texture_2d<f32>;
+
+@group(1) @binding(8)
+var roughness_tex: texture_2d<f32>;
+
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) world_pos: vec3<f32>,
@@ -568,6 +577,7 @@ struct VsOut {
     @location(6) light_clip: vec4<f32>,
     @location(7) uv: vec2<f32>,
     @location(8) flags: f32,
+    @location(9) vertex_color: vec3<f32>,
 };
 
 @vertex
@@ -600,7 +610,9 @@ fn vs_pbr(
     out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.normal = n_vs;
-    out.base_color = base_color * pc.base_color_metallic.xyz;
+    let is_custom_mesh = pc.obj_flags.y > 0.5;
+    out.base_color = select(base_color * pc.base_color_metallic.xyz, pc.base_color_metallic.xyz, is_custom_mesh);
+    out.vertex_color = select(vec3<f32>(1.0, 1.0, 1.0), base_color, is_custom_mesh);
     out.metallic = metallic * pc.base_color_metallic.w;
     out.roughness = roughness * pc.emissive_roughness.w;
     out.emissive = emissive + pc.emissive_roughness.xyz;
@@ -610,6 +622,19 @@ fn vs_pbr(
     let final_flags = select(raw_flags & (~1u), raw_flags, pc.obj_flags.x > 0.5);
     out.flags = f32(final_flags);
     return out;
+}
+
+fn sample_channel(c: vec4<f32>, ch: u32) -> f32 {
+    if (ch == 0u) {
+        return c.r;
+    }
+    if (ch == 1u) {
+        return c.g;
+    }
+    if (ch == 2u) {
+        return c.b;
+    }
+    return c.a;
 }
 
 fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
@@ -762,15 +787,22 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let flag_bits = u32(max(in.flags, 0.0) + 0.5);
     let receive_shadows = (flag_bits & 1u) != 0u;
     let has_uv = (flag_bits & 2u) != 0u;
-    let mat_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
 
     var n = n_geom;
     if (material.tex_flags.z > 0.5) {
-        let map_n = textureSample(normal_tex, mat_sampler, mat_uv).xyz * 2.0 - vec3<f32>(1.0);
+        let normal_scale = clamp(material.pbr_params.x, 0.0, 4.0);
+        var map_n = textureSample(normal_tex, mat_sampler, mat_uv).xyz * 2.0 - vec3<f32>(1.0);
+        map_n.x = map_n.x * normal_scale;
+        map_n.y = map_n.y * normal_scale;
         n = perturb_normal(n_geom, in.world_pos, mat_uv, map_n);
     }
 
     var albedo = in.base_color * material.albedo_tint.rgb;
+    if (material.pbr_params.w > 0.5) {
+        albedo = albedo * in.vertex_color;
+    }
     var albedo_alpha = material.albedo_tint.a * material.alpha_params.x;
     if (material.tex_flags.x > 0.5) {
         let albedo_sample = textureSample(albedo_tex, mat_sampler, mat_uv);
@@ -795,13 +827,29 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     var metal = clamp(in.metallic, 0.0, 1.0);
     var mat_ao = 1.0;
     let ao_strength = clamp(material.ao_params.y, 0.0, 1.0);
+    let metal_ch = u32(clamp(material.channel_params.x, 0.0, 3.0) + 0.5);
+    let rough_ch = u32(clamp(material.channel_params.y, 0.0, 3.0) + 0.5);
+    let has_metal_tex = material.ao_params.z > 0.5;
+    let has_rough_tex = material.ao_params.w > 0.5;
     if (material.tex_flags.w > 0.5) {
         let orm = textureSample(orm_tex, mat_sampler, mat_uv);
         if (material.alpha_params.w > 0.5 && material.ao_params.x <= 0.5) {
             mat_ao = mix(1.0, orm.r, ao_strength);
         }
-        rough = clamp(rough * orm.g, 0.045, 1.0);
-        metal = clamp(metal * orm.b, 0.0, 1.0);
+        if (!has_rough_tex) {
+            rough = clamp(rough * sample_channel(orm, rough_ch), 0.045, 1.0);
+        }
+        if (!has_metal_tex) {
+            metal = clamp(metal * sample_channel(orm, metal_ch), 0.0, 1.0);
+        }
+    }
+    if (has_rough_tex) {
+        let r_sample = textureSample(roughness_tex, mat_sampler, mat_uv);
+        rough = clamp(rough * sample_channel(r_sample, rough_ch), 0.045, 1.0);
+    }
+    if (has_metal_tex) {
+        let m_sample = textureSample(metallic_tex, mat_sampler, mat_uv);
+        metal = clamp(metal * sample_channel(m_sample, metal_ch), 0.0, 1.0);
     }
     if (material.ao_params.x > 0.5) {
         let ao_sample = textureSample(ao_tex, mat_sampler, mat_uv).r;
@@ -823,7 +871,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     let shading_mode = scene.post_params_d.z;
-    if (shading_mode > 1.5) {
+    let mat_unshaded = material.pbr_params.z > 0.5;
+    if (shading_mode > 1.5 || mat_unshaded) {
         return vec4<f32>(max(albedo + emission, vec3<f32>(0.0)), out_alpha);
     }
 
@@ -839,7 +888,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let n_dot_h = max(dot(n, h), 0.0);
     let v_dot_h = max(dot(v, h), 0.0);
 
-    let f0 = mix(vec3<f32>(0.04), albedo, metal);
+    let dielectric_f0 = vec3<f32>(0.08 * clamp(material.pbr_params.y, 0.0, 1.0));
+    let f0 = mix(dielectric_f0, albedo, metal);
     let dfg_uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0));
     let dfg = textureSample(dfg_lut_tex, dfg_lut_sampler, dfg_uv).rg;
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
@@ -1093,6 +1143,15 @@ mod tests {
         assert!(PBR_TEXTURED_WGSL.contains("material.ao_params"));
         assert!(PBR_TEXTURED_WGSL.contains("mix(1.0, ao_sample, ao_strength)"));
         assert!(PBR_TEXTURED_WGSL.contains("perturb_normal"));
+        assert!(PBR_TEXTURED_WGSL.contains("material.uv_transform"));
+        assert!(PBR_TEXTURED_WGSL.contains("material.pbr_params"));
+        assert!(PBR_TEXTURED_WGSL.contains("material.channel_params"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSample(metallic_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSample(roughness_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("sample_channel"));
+        assert!(PBR_TEXTURED_WGSL.contains("dielectric_f0"));
+        assert!(PBR_TEXTURED_WGSL.contains("mat_unshaded"));
+        assert!(PBR_TEXTURED_WGSL.contains("in.vertex_color"));
     }
 
     #[test]

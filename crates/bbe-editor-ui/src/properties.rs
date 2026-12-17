@@ -1,6 +1,9 @@
 use crate::color_picker::{ColorTarget, rgb_to_color32};
 use crate::icons;
-use crate::model::{BodyType3D, ColliderShapeKind, NodeKind, PostProcessSettings, UiAnchor};
+use crate::model::{
+    BodyType3D, ColliderShapeKind, CullMode, NodeKind, PostProcessSettings, ShadingMode,
+    TextureChannel, TextureFilterMode, TextureWrapMode, UiAnchor,
+};
 use crate::studio::{BbeStudioUi, BottomTab, ScriptTab};
 use crate::theme::{Palette, apply_input_visuals};
 use egui::{
@@ -1179,6 +1182,20 @@ pub fn render_properties_card_with_all_assets(
                                                         "Clear texture",
                                                     ));
                                                 }
+                                                if matches_filter(&filter, "Normal Scale")
+                                                    || matches_filter(&filter, "Normal")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Normal Scale",
+                                                        &mut node.material.normal_scale,
+                                                        0.0..=4.0,
+                                                        0.05,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
                                                 if matches_filter(&filter, "ORM Map")
                                                     || matches_filter(&filter, "Texture")
                                                 {
@@ -1192,6 +1209,297 @@ pub fn render_properties_card_with_all_assets(
                                                         "No textures",
                                                         "Clear texture",
                                                     ));
+                                                }
+                                                if matches_filter(&filter, "AO Map")
+                                                    || matches_filter(&filter, "Occlusion")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_asset_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "AO Map",
+                                                        ("tex_ao", sel_id),
+                                                        &mut node.material.ao_map,
+                                                        available_textures,
+                                                        "No textures",
+                                                        "Clear texture",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "AO Strength")
+                                                    || matches_filter(&filter, "Occlusion")
+                                                {
+                                                    t.merge(fx_slider(
+                                                        ui,
+                                                        split_x,
+                                                        "AO Strength",
+                                                        &mut node.material.ao_strength,
+                                                        0.0..=1.0,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Metallic Map")
+                                                    || matches_filter(&filter, "Metallic")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_asset_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Metallic Map",
+                                                        ("tex_metallic", sel_id),
+                                                        &mut node.material.metallic_map,
+                                                        available_textures,
+                                                        "No textures",
+                                                        "Clear texture",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Metallic Channel")
+                                                    || matches_filter(&filter, "Metallic")
+                                                {
+                                                    kv_row(ui, split_x, "Metallic Channel", |ui| {
+                                                        ComboBox::from_id_salt((
+                                                            "mat_metallic_ch",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(
+                                                            node.material.metallic_channel.label(),
+                                                        )
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for ch in TextureChannel::ALL {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .material
+                                                                            .metallic_channel,
+                                                                        ch,
+                                                                        ch.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Roughness Map")
+                                                    || matches_filter(&filter, "Roughness")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_asset_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Roughness Map",
+                                                        ("tex_roughness", sel_id),
+                                                        &mut node.material.roughness_map,
+                                                        available_textures,
+                                                        "No textures",
+                                                        "Clear texture",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Roughness Channel")
+                                                    || matches_filter(&filter, "Roughness")
+                                                {
+                                                    kv_row(ui, split_x, "Roughness Channel", |ui| {
+                                                        ComboBox::from_id_salt((
+                                                            "mat_roughness_ch",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(
+                                                            node.material.roughness_channel.label(),
+                                                        )
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for ch in TextureChannel::ALL {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .material
+                                                                            .roughness_channel,
+                                                                        ch,
+                                                                        ch.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Specular") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Specular",
+                                                        &mut node.material.specular,
+                                                        0.0..=1.0,
+                                                        0.01,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Shading Mode")
+                                                    || matches_filter(&filter, "Unshaded")
+                                                {
+                                                    kv_row(ui, split_x, "Shading Mode", |ui| {
+                                                        ComboBox::from_id_salt((
+                                                            "mat_shading_mode",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(
+                                                            node.material.shading_mode.label(),
+                                                        )
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for sm in ShadingMode::ALL {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .material
+                                                                            .shading_mode,
+                                                                        sm,
+                                                                        sm.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Cull Mode")
+                                                    || matches_filter(&filter, "Double Sided")
+                                                {
+                                                    kv_row(ui, split_x, "Cull Mode", |ui| {
+                                                        ComboBox::from_id_salt((
+                                                            "mat_cull_mode",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(
+                                                            node.material.cull_mode.label(),
+                                                        )
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for cm in CullMode::ALL {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .material
+                                                                            .cull_mode,
+                                                                        cm,
+                                                                        cm.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    let ds = node.material.cull_mode
+                                                                        == CullMode::Disabled;
+                                                                    node.material.double_sided = ds;
+                                                                    node.mesh.double_sided = ds;
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Vertex Color as Albedo")
+                                                    || matches_filter(&filter, "Vertex Color")
+                                                {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Vertex Color as Albedo",
+                                                        &mut node
+                                                            .material
+                                                            .vertex_color_use_as_albedo,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "UV Scale")
+                                                    || matches_filter(&filter, "UV")
+                                                {
+                                                    t.merge(kv_vec2_row(
+                                                        ui,
+                                                        split_x,
+                                                        "UV Scale",
+                                                        &mut node.material.uv_scale,
+                                                        0.05,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "UV Offset")
+                                                    || matches_filter(&filter, "UV")
+                                                {
+                                                    t.merge(kv_vec2_row(
+                                                        ui,
+                                                        split_x,
+                                                        "UV Offset",
+                                                        &mut node.material.uv_offset,
+                                                        0.02,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Texture Repeat")
+                                                    || matches_filter(&filter, "Wrap")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    kv_row(ui, split_x, "Texture Repeat", |ui| {
+                                                        let mut wrap = node.material.texture_wrap_u;
+                                                        ComboBox::from_id_salt((
+                                                            "mat_tex_repeat",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(wrap.label())
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for wm in TextureWrapMode::ALL {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut wrap,
+                                                                        wm,
+                                                                        wm.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    node.material.texture_wrap_u =
+                                                                        wrap;
+                                                                    node.material.texture_wrap_v =
+                                                                        wrap;
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Texture Filter")
+                                                    || matches_filter(&filter, "Filter")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    kv_row(ui, split_x, "Texture Filter", |ui| {
+                                                        ComboBox::from_id_salt((
+                                                            "mat_tex_filter",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(
+                                                            node.material.texture_filter.label(),
+                                                        )
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for fm in TextureFilterMode::ALL {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .material
+                                                                            .texture_filter,
+                                                                        fm,
+                                                                        fm.label(),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
                                                 }
                                                 t
                                             },
@@ -1328,16 +1636,6 @@ pub fn render_properties_card_with_all_assets(
                                                         split_x,
                                                         "Receive Shadows",
                                                         &mut node.mesh.receive_shadows,
-                                                    ) {
-                                                        t.mark_discrete();
-                                                    }
-                                                }
-                                                if matches_filter(&filter, "Double Sided") {
-                                                    if kv_checkbox_row(
-                                                        ui,
-                                                        split_x,
-                                                        "Double Sided",
-                                                        &mut node.mesh.double_sided,
                                                     ) {
                                                         t.mark_discrete();
                                                     }
