@@ -2306,7 +2306,7 @@ pub fn render_properties_card_with_all_assets(
                                                         "",
                                                     ));
                                                 }
-                                                if kind == NodeKind::SpotLight
+                                                if kind.is_spot_light()
                                                     && matches_filter(&filter, "Spot Angle")
                                                 {
                                                     t.merge(kv_drag_row(
@@ -2320,47 +2320,125 @@ pub fn render_properties_card_with_all_assets(
                                                         "°",
                                                     ));
                                                 }
-                                                if kind.is_directional_light() {
-                                                    if matches_filter(&filter, "Cast Shadows")
-                                                        || matches_filter(&filter, "Shadows")
-                                                    {
-                                                        if kv_checkbox_row(
-                                                            ui,
-                                                            split_x,
-                                                            "Cast Shadows",
-                                                            &mut node.light.cast_shadows,
-                                                        ) {
-                                                            t.mark_discrete();
-                                                        }
+                                                if kind != NodeKind::SunLight
+                                                    && (matches_filter(&filter, "Light Mode")
+                                                        || matches_filter(&filter, "Lite"))
+                                                {
+                                                    kv_row(ui, split_x, "Light Mode", |ui| {
+                                                        let mode_label = if node.light.is_lite {
+                                                            "Lite (7x Fast)"
+                                                        } else {
+                                                            "Full PBR"
+                                                        };
+                                                        ComboBox::from_id_salt((
+                                                            "light_mode_combo",
+                                                            sel_id,
+                                                        ))
+                                                        .width(ui.available_width())
+                                                        .selected_text(mode_label)
+                                                        .show_ui(ui, |ui| {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    !node.light.is_lite,
+                                                                    "Full PBR",
+                                                                )
+                                                                .clicked()
+                                                                && node.light.is_lite
+                                                            {
+                                                                node.light.is_lite = false;
+                                                                t.mark_discrete();
+                                                            }
+                                                            if ui
+                                                                .selectable_label(
+                                                                    node.light.is_lite,
+                                                                    "Lite (7x Fast)",
+                                                                )
+                                                                .clicked()
+                                                                && !node.light.is_lite
+                                                            {
+                                                                node.light.is_lite = true;
+                                                                t.mark_discrete();
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Cast Shadows")
+                                                    || matches_filter(&filter, "Shadows")
+                                                {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Cast Shadows",
+                                                        &mut node.light.cast_shadows,
+                                                    ) {
+                                                        t.mark_discrete();
                                                     }
-                                                    if matches_filter(&filter, "Shadow Bias")
-                                                        || matches_filter(&filter, "Shadows")
-                                                    {
-                                                        t.merge(kv_drag_row(
-                                                            ui,
-                                                            split_x,
-                                                            "Shadow Bias",
-                                                            &mut node.light.shadow_bias,
-                                                            0.0001..=0.02,
-                                                            0.0001,
-                                                            4,
-                                                            "",
-                                                        ));
-                                                    }
-                                                    if matches_filter(&filter, "Shadow Distance")
-                                                        || matches_filter(&filter, "Shadows")
-                                                    {
-                                                        t.merge(kv_drag_row(
-                                                            ui,
-                                                            split_x,
-                                                            "Shadow Distance",
-                                                            &mut node.light.shadow_distance,
-                                                            4.0..=200.0,
-                                                            1.0,
-                                                            1,
-                                                            "m",
-                                                        ));
-                                                    }
+                                                }
+                                                if matches_filter(&filter, "Shadow Bias")
+                                                    || matches_filter(&filter, "Shadows")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Shadow Bias",
+                                                        &mut node.light.shadow_bias,
+                                                        0.0001..=0.02,
+                                                        0.0001,
+                                                        4,
+                                                        "",
+                                                    ));
+                                                }
+                                                let shadow_dist_label = if kind.is_directional_light() {
+                                                    "Shadow Distance"
+                                                } else {
+                                                    "Shadow Range"
+                                                };
+                                                if matches_filter(&filter, shadow_dist_label)
+                                                    || matches_filter(&filter, "Shadow Distance")
+                                                    || matches_filter(&filter, "Shadow Range")
+                                                    || matches_filter(&filter, "Shadows")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        shadow_dist_label,
+                                                        &mut node.light.shadow_distance,
+                                                        4.0..=200.0,
+                                                        1.0,
+                                                        1,
+                                                        "m",
+                                                    ));
+                                                }
+                                                if !kind.is_directional_light()
+                                                    && node.light.cast_shadows
+                                                    && (matches_filter(&filter, "Shadow Resolution")
+                                                        || matches_filter(&filter, "Shadows"))
+                                                {
+                                                    kv_row(ui, split_x, "Shadow Resolution", |ui| {
+                                                        let res_label =
+                                                            format!("{}", node.light.shadow_resolution);
+                                                        ComboBox::from_id_salt((
+                                                            "light_shadow_res_combo",
+                                                            sel_id,
+                                                        ))
+                                                        .width(ui.available_width())
+                                                        .selected_text(res_label)
+                                                        .show_ui(ui, |ui| {
+                                                            for res in [256u16, 512, 1024] {
+                                                                if ui
+                                                                    .selectable_label(
+                                                                        node.light.shadow_resolution == res,
+                                                                        format!("{res}"),
+                                                                    )
+                                                                    .clicked()
+                                                                    && node.light.shadow_resolution != res
+                                                                {
+                                                                    node.light.shadow_resolution = res;
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
                                                 }
                                                 t
                                             },

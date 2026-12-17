@@ -12,8 +12,8 @@ use crate::icons;
 use crate::modal::show_draggable_modal;
 use crate::model::{
     ColliderShapeKind, CullMode, GizmoMode, ImportProgressState, NodeKind, PlaytestWindowMode,
-    PrefabSubtree,
-    ProjectSettings, SceneDocument, StorageManager, UndoStack, WorkspaceMode,
+    PrefabSubtree, ProjectEntry, ProjectSettings, ProjectSortMode, SceneDocument, StorageManager,
+    UndoStack, WorkspaceMode, now_unix_secs,
 };
 use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_windowed_playtest};
 use crate::properties::render_properties_card_with_all_assets;
@@ -267,6 +267,15 @@ pub enum ImportRequestKind {
 
 pub type SettingsTab = SettingsCategory;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum HubTab {
+    #[default]
+    Home,
+    Recent,
+    AllProjects,
+    Favorites,
+}
+
 pub struct BbeStudioUi {
     pub storage: StorageManager,
     pub active_project: Option<String>,
@@ -347,6 +356,12 @@ pub struct BbeStudioUi {
     pub output_auto_scroll: bool,
     pub cached_projects: Vec<String>,
     pub cached_project_meta: HashMap<String, (bool, usize, String)>,
+    pub cached_project_entries: Vec<ProjectEntry>,
+    pub hub_tab: HubTab,
+    pub project_sort_mode: ProjectSortMode,
+    pub project_grid_view: bool,
+    pub pending_project_import_request: bool,
+    pub hub_status_toast: Option<(String, bool, f64)>,
     pub cached_scenes: Vec<String>,
     pub cached_prefabs: Vec<String>,
     pub scene_load_failed: bool,
@@ -486,6 +501,12 @@ impl BbeStudioUi {
             output_auto_scroll: true,
             cached_projects: Vec::new(),
             cached_project_meta: HashMap::new(),
+            cached_project_entries: Vec::new(),
+            hub_tab: HubTab::Home,
+            project_sort_mode: ProjectSortMode::LastModified,
+            project_grid_view: true,
+            pending_project_import_request: false,
+            hub_status_toast: None,
             cached_scenes: Vec::new(),
             cached_prefabs: Vec::new(),
             scene_load_failed: false,
@@ -568,6 +589,10 @@ impl BbeStudioUi {
 
     pub fn take_storage_access_request(&mut self) -> bool {
         std::mem::take(&mut self.pending_storage_access_request)
+    }
+
+    pub fn take_project_import_request(&mut self) -> bool {
+        std::mem::take(&mut self.pending_project_import_request)
     }
 
     pub fn any_modal_open(&self) -> bool {
@@ -671,25 +696,18 @@ impl BbeStudioUi {
     }
 
     pub fn refresh_projects_cache(&mut self) {
-        let projects = self.storage.list_projects();
-        let mut meta = HashMap::with_capacity(projects.len());
-        for proj in &projects {
-            let is_2d = self.storage.project_is_2d(proj);
-            let scenes = self.storage.list_scenes(proj);
-            let scene_count = scenes.len().max(1);
-            let preferred = if scenes.iter().any(|s| s == "Main") {
-                "Main".to_string()
-            } else {
-                scenes
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "Main".to_string())
-            };
+        let entries = self.storage.list_project_entries();
+        let mut projects = Vec::with_capacity(entries.len());
+        let mut meta = HashMap::with_capacity(entries.len());
+        for entry in &entries {
+            let is_2d = entry.manifest.dimension.eq_ignore_ascii_case("2D");
+            projects.push(entry.dir_name.clone());
             meta.insert(
-                proj.clone(),
-                (is_2d, scene_count, format!("{}.scene", preferred.to_ascii_lowercase())),
+                entry.dir_name.clone(),
+                (is_2d, entry.scene_count, entry.primary_scene.clone()),
             );
         }
+        self.cached_project_entries = entries;
         self.cached_projects = projects;
         self.cached_project_meta = meta;
     }
@@ -1981,11 +1999,16 @@ impl BbeStudioUi {
                     extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
                     render_layers: node.geometry.render_layers,
                 });
-            } else if matches!(node.kind, NodeKind::PointLight | NodeKind::SpotLight)
-                && node.light.enabled
+            } else if matches!(
+                node.kind,
+                NodeKind::PointLight
+                    | NodeKind::SpotLight
+                    | NodeKind::PointLightLite
+                    | NodeKind::SpotLightLite
+            ) && node.light.enabled
             {
                 let wt = self.scene.world_transform(node.id);
-                let (direction, spot_angle_deg, inner_cone_cos) = if node.kind == NodeKind::SpotLight {
+                let (direction, spot_angle_deg, inner_cone_cos) = if node.kind.is_spot_light() {
                     let outer_deg = node.light.spot_angle_deg.clamp(5.0, 85.0);
                     let inner_cos = (outer_deg * 0.75).to_radians().cos();
                     (spot_direction_from_euler_deg(wt.rotation_deg), outer_deg, inner_cos)
@@ -2001,6 +2024,11 @@ impl BbeStudioUi {
                     direction,
                     spot_angle_deg,
                     inner_cone_cos,
+                    is_lite: node.light.is_lite || node.kind.is_lite_light(),
+                    cast_shadows: node.light.cast_shadows,
+                    shadow_bias: node.light.shadow_bias,
+                    shadow_range: node.light.shadow_distance,
+                    shadow_resolution: node.light.shadow_resolution,
                 });
             }
 
@@ -3085,31 +3113,134 @@ impl BbeStudioUi {
     }
 
     fn render_project_manager(&mut self, ctx: &egui::Context, actions: &mut Vec<StudioAction>) {
+        let now_ui = ctx.input(|i| i.time);
+        let now_unix = now_unix_secs();
+        let screen_w = ctx.screen_rect().width();
+        let sidebar_w = if screen_w < 640.0 { 150.0 } else { 172.0 };
+
+        egui::SidePanel::left("bbe_hub_sidebar")
+            .resizable(false)
+            .exact_width(sidebar_w)
+            .frame(
+                Frame::new()
+                    .fill(Color32::from_rgb(0x12, 0x12, 0x14))
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .inner_margin(Margin::symmetric(12, 14)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let (logo_rect, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                    paint_bbe_logo(ui.painter(), logo_rect);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new("BludosBitten")
+                                .size(13.0)
+                                .strong()
+                                .color(Palette::TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new("Projects")
+                                .size(10.0)
+                                .color(Palette::TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(18.0);
+                let nav_items: [(HubTab, &str, &str); 4] = [
+                    (HubTab::Home, icons::HOME, "Home"),
+                    (HubTab::Recent, icons::CLOCK, "Recent"),
+                    (HubTab::AllProjects, icons::FOLDER, "All Projects"),
+                    (HubTab::Favorites, icons::STAR, "Favorites"),
+                ];
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (tab, icon, label) in nav_items {
+                    let active = self.hub_tab == tab;
+                    let pill_fill = if active {
+                        Color32::from_rgb(0x23, 0x26, 0x30)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let text_col = if active {
+                        Palette::TEXT_PRIMARY
+                    } else {
+                        Palette::TEXT_MUTED
+                    };
+                    let btn = Button::new(
+                        RichText::new(format!("{icon}   {label}"))
+                            .size(11.5)
+                            .color(text_col),
+                    )
+                    .fill(pill_fill)
+                    .stroke(if active {
+                        Stroke::new(1.0_f32, Palette::BORDER_BRIGHT)
+                    } else {
+                        Stroke::NONE
+                    })
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(vec2(ui.available_width(), 30.0));
+                    let resp = ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(btn)
+                    }).inner;
+                    if resp.clicked() {
+                        self.hub_tab = tab;
+                        self.project_menu_open = None;
+                    }
+                }
+            });
+
         CentralPanel::default()
             .frame(
                 Frame::new()
                     .fill(Palette::BG_DEEP)
-                    .inner_margin(Margin::symmetric(20, 14)),
+                    .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ctx, |ui| {
                 let screen = ui.max_rect();
+
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(icons::BOXES)
-                            .size(16.0)
-                            .color(Palette::TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new("BludosBitten")
-                            .size(15.0)
-                            .strong()
-                            .color(Palette::TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new("Projects")
-                            .size(15.0)
-                            .color(Palette::TEXT_MUTED),
-                    );
+                    let right_btns_w = 70.0_f32;
+                    let search_w = (ui.available_width() - right_btns_w).clamp(120.0, 320.0);
+                    Frame::new()
+                        .fill(Palette::BG_PANEL)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.set_width(search_w);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(icons::SEARCH)
+                                        .size(11.5)
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                                let reserve = if self.project_search.is_empty() { 4.0 } else { 18.0 };
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.project_search)
+                                        .frame(false)
+                                        .font(FontId::proportional(11.0))
+                                        .hint_text("Search projects...")
+                                        .desired_width((ui.available_width() - reserve).max(60.0)),
+                                );
+                                if !self.project_search.is_empty()
+                                    && ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(icons::X)
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                {
+                                    self.project_search.clear();
+                                }
+                            });
+                        });
+
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if ui
@@ -3121,8 +3252,8 @@ impl BbeStudioUi {
                                 )
                                 .fill(Palette::BG_PANEL)
                                 .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                .corner_radius(CornerRadius::same(7))
-                                .min_size(vec2(28.0, 28.0)),
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(30.0, 30.0)),
                             )
                             .on_hover_text("Studio Settings")
                             .clicked()
@@ -3132,59 +3263,20 @@ impl BbeStudioUi {
                         if ui
                             .add(
                                 Button::new(
-                                    RichText::new(icons::FOLDER_OPEN)
+                                    RichText::new(icons::FOLDER_PLUS)
                                         .size(13.5)
-                                        .color(Palette::TEXT_MUTED),
+                                        .color(Palette::TEXT_PRIMARY),
                                 )
                                 .fill(Palette::BG_PANEL)
                                 .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                .corner_radius(CornerRadius::same(7))
-                                .min_size(vec2(28.0, 28.0)),
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(vec2(30.0, 30.0)),
                             )
-                            .on_hover_text(format!("Projects: {}", self.storage.root().display()))
+                            .on_hover_text("Import project folder")
                             .clicked()
                         {
-                            self.refresh_projects_cache();
-                            self.log_info(format!(
-                                "Projects folder: {}",
-                                self.storage.root().display()
-                            ));
+                            self.pending_project_import_request = true;
                         }
-                        Frame::new()
-                            .fill(Palette::BG_PANEL)
-                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                            .corner_radius(CornerRadius::same(7))
-                            .inner_margin(Margin::symmetric(9, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(icons::SEARCH)
-                                            .size(11.5)
-                                            .color(Palette::TEXT_MUTED),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.project_search)
-                                            .frame(false)
-                                            .font(FontId::proportional(11.0))
-                                            .hint_text("Search projects...")
-                                            .desired_width(132.0),
-                                    );
-                                    if !self.project_search.is_empty()
-                                        && ui
-                                            .add(
-                                                Button::new(
-                                                    RichText::new(icons::X)
-                                                        .size(10.5)
-                                                        .color(Palette::TEXT_MUTED),
-                                                )
-                                                .frame(false),
-                                            )
-                                            .clicked()
-                                    {
-                                        self.project_search.clear();
-                                    }
-                                });
-                            });
                     });
                 });
 
@@ -3193,7 +3285,7 @@ impl BbeStudioUi {
                     Frame::new()
                         .fill(Palette::BG_SURFACE)
                         .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
-                        .corner_radius(CornerRadius::same(7))
+                        .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
@@ -3228,209 +3320,372 @@ impl BbeStudioUi {
                         });
                 }
 
+                if let Some((toast_msg, is_err, expires_at)) = self.hub_status_toast.clone() {
+                    if expires_at > 0.0 && now_ui > expires_at {
+                        self.hub_status_toast = None;
+                    } else {
+                        ui.add_space(8.0);
+                        let accent = if is_err { Palette::DANGER } else { Palette::SUCCESS };
+                        Frame::new()
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, accent))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(if is_err { icons::ALERT_CIRCLE } else { icons::CHECK_CIRCLE_2 })
+                                            .size(12.0)
+                                            .color(accent),
+                                    );
+                                    ui.label(
+                                        RichText::new(&toast_msg)
+                                            .size(10.5)
+                                            .color(Palette::TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(icons::X)
+                                                        .size(10.5)
+                                                        .color(Palette::TEXT_MUTED),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.hub_status_toast = None;
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                }
+
                 ui.add_space(12.0);
                 let query = self.project_search.trim().to_ascii_lowercase();
-                let projects: Vec<String> = self
-                    .cached_projects
+                let filtered: Vec<ProjectEntry> = self
+                    .cached_project_entries
                     .iter()
-                    .filter(|p| query.is_empty() || p.to_ascii_lowercase().contains(&query))
+                    .filter(|e| {
+                        query.is_empty()
+                            || e.dir_name.to_ascii_lowercase().contains(&query)
+                            || e.manifest.name.to_ascii_lowercase().contains(&query)
+                    })
                     .cloned()
                     .collect();
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{} PROJECTS  •  TAP TO OPEN, HOLD OR MENU FOR OPTIONS",
-                            projects.len()
-                        ))
-                        .size(9.5)
-                        .color(Palette::TEXT_MUTED),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new("Modified ↓")
-                                .size(10.0)
-                                .color(Palette::TEXT_MUTED),
-                        );
-                    });
+                let mut recent_sorted = filtered.clone();
+                recent_sorted.sort_by(|a, b| {
+                    b.manifest
+                        .updated_at
+                        .cmp(&a.manifest.updated_at)
+                        .then_with(|| {
+                            a.manifest
+                                .name
+                                .to_ascii_lowercase()
+                                .cmp(&b.manifest.name.to_ascii_lowercase())
+                        })
                 });
-                ui.add_space(6.0);
+
+                let mut sorted_entries = match self.hub_tab {
+                    HubTab::Favorites => filtered
+                        .iter()
+                        .filter(|e| e.manifest.favorite)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                    _ => filtered.clone(),
+                };
+                match self.project_sort_mode {
+                    ProjectSortMode::LastModified => {
+                        sorted_entries.sort_by(|a, b| {
+                            b.manifest
+                                .updated_at
+                                .cmp(&a.manifest.updated_at)
+                                .then_with(|| {
+                                    a.manifest
+                                        .name
+                                        .to_ascii_lowercase()
+                                        .cmp(&b.manifest.name.to_ascii_lowercase())
+                                })
+                        });
+                    }
+                    ProjectSortMode::Name => {
+                        sorted_entries.sort_by(|a, b| {
+                            a.manifest
+                                .name
+                                .to_ascii_lowercase()
+                                .cmp(&b.manifest.name.to_ascii_lowercase())
+                        });
+                    }
+                    ProjectSortMode::Created => {
+                        sorted_entries.sort_by(|a, b| {
+                            b.manifest
+                                .created_at
+                                .cmp(&a.manifest.created_at)
+                                .then_with(|| {
+                                    a.manifest
+                                        .name
+                                        .to_ascii_lowercase()
+                                        .cmp(&b.manifest.name.to_ascii_lowercase())
+                                })
+                        });
+                    }
+                }
+                if self.hub_tab == HubTab::Recent {
+                    sorted_entries = recent_sorted.clone();
+                }
 
                 let mut to_open: Option<String> = None;
-                let mut to_toggle_menu: Option<String> = None;
-                let mut menu_anchor_y: f32 = 96.0;
+                let mut to_toggle_menu: Option<(String, Pos2)> = None;
+                let mut open_create_modal = false;
+                let mut switch_to_recent = false;
+                let active_menu_target = self.project_menu_open.clone();
 
                 ScrollArea::vertical()
                     .id_salt("bbe_hub_projects_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if projects.is_empty() {
-                            Frame::new()
-                                .fill(Palette::BG_PANEL)
-                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::same(24))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new(icons::BOXES)
-                                                .size(22.0)
-                                                .color(Palette::TEXT_MUTED),
-                                        );
-                                        ui.add_space(4.0);
-                                        ui.label(
-                                            RichText::new(
-                                                "No projects found. Click + Create to start a new game.",
+                        let avail_w = ui.available_width().max(180.0);
+
+                        if self.hub_tab == HubTab::Home && !recent_sorted.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Recent Projects")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Palette::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(format!("See all {}", icons::ARROW_RIGHT))
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_MUTED),
                                             )
-                                            .size(11.0)
-                                            .color(Palette::TEXT_MUTED),
-                                        );
-                                    });
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        switch_to_recent = true;
+                                    }
                                 });
+                            });
+                            ui.add_space(6.0);
+
+                            let recent_top: Vec<&ProjectEntry> =
+                                recent_sorted.iter().take(4).collect();
+                            let gap = 8.0_f32;
+                            let cols = ((avail_w / 145.0).floor() as usize).clamp(1, 4);
+                            let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32))
+                                / (cols as f32))
+                                .max(118.0);
+                            for row_chunk in recent_top.chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for entry in row_chunk {
+                                        render_hub_project_card(
+                                            ui,
+                                            entry,
+                                            card_w,
+                                            now_unix,
+                                            active_menu_target.as_deref()
+                                                == Some(entry.dir_name.as_str()),
+                                            "recent",
+                                            &mut to_open,
+                                            &mut to_toggle_menu,
+                                        );
+                                    }
+                                });
+                                ui.add_space(gap);
+                            }
+                            ui.add_space(6.0);
                         }
 
-                        for proj in &projects {
-                            let is_menu_target = self.project_menu_open.as_deref() == Some(proj);
-                            let (is_2d, scene_count, first_scene) = self
-                                .cached_project_meta
-                                .get(proj)
-                                .cloned()
-                                .unwrap_or_else(|| (false, 1, "main.scene".to_string()));
-                            let meta = if scene_count == 1 {
-                                format!("{} • {}", if is_2d { "2D" } else { "3D" }, first_scene)
-                            } else {
-                                format!(
-                                    "{} • {} scenes • {}",
-                                    if is_2d { "2D" } else { "3D" },
-                                    scene_count,
-                                    first_scene
-                                )
-                            };
+                        let section_title = match self.hub_tab {
+                            HubTab::Home | HubTab::AllProjects => "All Projects",
+                            HubTab::Recent => "Recent Projects",
+                            HubTab::Favorites => "Favorite Projects",
+                        };
 
-                            let row_frame = Frame::new()
-                                .fill(if is_menu_target {
-                                    Palette::BG_ELEVATED
-                                } else {
-                                    Palette::BG_PANEL
-                                })
-                                .stroke(Stroke::new(
-                                    1.0_f32,
-                                    if is_menu_target {
-                                        Palette::BORDER_BRIGHT
-                                    } else {
-                                        Palette::BORDER
-                                    },
-                                ))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(Margin::symmetric(10, 7))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        Frame::new()
-                                            .fill(Palette::BG_INPUT)
-                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
-                                            .corner_radius(CornerRadius::same(6))
-                                            .inner_margin(Margin::ZERO)
-                                            .show(ui, |ui| {
-                                                let (badge_r, _) = ui.allocate_exact_size(
-                                                    vec2(42.0, 30.0),
-                                                    Sense::hover(),
-                                                );
-                                                ui.painter().text(
-                                                    badge_r.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    if is_2d { icons::LAYERS } else { icons::BOX },
-                                                    FontId::proportional(15.0),
-                                                    Palette::TEXT_PRIMARY,
-                                                );
-                                            });
-                                        ui.add_space(6.0);
-                                        let body_resp = ui
-                                            .vertical(|ui| {
-                                                ui.spacing_mut().item_spacing.y = 1.0;
-                                                let title_btn = ui.add(
-                                                    Button::new(
-                                                        RichText::new(proj)
-                                                            .size(12.5)
-                                                            .strong()
-                                                            .color(Palette::TEXT_PRIMARY),
-                                                    )
-                                                    .frame(false),
-                                                );
-                                                if title_btn.clicked() {
-                                                    to_open = Some(proj.clone());
-                                                }
-                                                if title_btn.secondary_clicked() {
-                                                    to_toggle_menu = Some(proj.clone());
-                                                }
-                                                ui.label(
-                                                    RichText::new(&meta)
-                                                        .size(10.0)
-                                                        .color(Palette::TEXT_MUTED),
-                                                );
-                                            })
-                                            .response;
-                                        if body_resp.secondary_clicked() {
-                                            to_toggle_menu = Some(proj.clone());
-                                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(section_title)
+                                    .size(13.5)
+                                    .strong()
+                                    .color(Palette::TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(icons::LIST)
+                                                .size(12.0)
+                                                .color(if !self.project_grid_view {
+                                                    Palette::TEXT_PRIMARY
+                                                } else {
+                                                    Palette::TEXT_MUTED
+                                                }),
+                                        )
+                                        .fill(if !self.project_grid_view {
+                                            Palette::BG_ELEVATED
+                                        } else {
+                                            Palette::BG_PANEL
+                                        })
+                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(vec2(26.0, 24.0)),
+                                    )
+                                    .on_hover_text("List View")
+                                    .clicked()
+                                {
+                                    self.project_grid_view = false;
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(icons::LAYOUT_GRID)
+                                                .size(12.0)
+                                                .color(if self.project_grid_view {
+                                                    Palette::TEXT_PRIMARY
+                                                } else {
+                                                    Palette::TEXT_MUTED
+                                                }),
+                                        )
+                                        .fill(if self.project_grid_view {
+                                            Palette::BG_ELEVATED
+                                        } else {
+                                            Palette::BG_PANEL
+                                        })
+                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(vec2(26.0, 24.0)),
+                                    )
+                                    .on_hover_text("Grid View")
+                                    .clicked()
+                                {
+                                    self.project_grid_view = true;
+                                }
 
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui
-                                                .add_sized(
-                                                    vec2(28.0, 26.0),
-                                                    Button::new(
-                                                        RichText::new(icons::SLIDERS_HORIZONTAL)
-                                                            .size(13.0)
-                                                            .color(if is_menu_target {
-                                                                Palette::TEXT_PRIMARY
-                                                            } else {
-                                                                Palette::TEXT_MUTED
-                                                            }),
+                                if self.hub_tab != HubTab::Recent {
+                                    egui::ComboBox::from_id_salt("bbe_hub_sort_combo")
+                                        .width(126.0)
+                                        .selected_text(format!(
+                                            "Sort by: {}",
+                                            self.project_sort_mode.label()
+                                        ))
+                                        .show_ui(ui, |ui| {
+                                            for mode in [
+                                                ProjectSortMode::LastModified,
+                                                ProjectSortMode::Name,
+                                                ProjectSortMode::Created,
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.project_sort_mode == mode,
+                                                        mode.label(),
                                                     )
-                                                    .frame(false),
-                                                )
-                                                .on_hover_text("Project Options")
-                                                .clicked()
-                                            {
-                                                to_toggle_menu = Some(proj.clone());
+                                                    .clicked()
+                                                {
+                                                    self.project_sort_mode = mode;
+                                                }
                                             }
                                         });
-                                    });
-                                });
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
 
-                            if is_menu_target {
-                                menu_anchor_y = row_frame
-                                    .response
-                                    .rect
-                                    .top()
-                                    .clamp(56.0, (screen.bottom() - 190.0).max(56.0));
+                        if self.project_grid_view {
+                            let gap = 8.0_f32;
+                            let cols = ((avail_w / 150.0).floor() as usize).clamp(1, 4);
+                            let card_w = ((avail_w - gap * (cols.saturating_sub(1) as f32))
+                                / (cols as f32))
+                                .max(122.0);
+                            let total_items = sorted_entries.len() + 1;
+                            let mut idx = 0usize;
+                            while idx < total_items {
+                                let row_end = (idx + cols).min(total_items);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for i in idx..row_end {
+                                        if i < sorted_entries.len() {
+                                            let entry = &sorted_entries[i];
+                                            render_hub_project_card(
+                                                ui,
+                                                entry,
+                                                card_w,
+                                                now_unix,
+                                                active_menu_target.as_deref()
+                                                    == Some(entry.dir_name.as_str()),
+                                                "grid",
+                                                &mut to_open,
+                                                &mut to_toggle_menu,
+                                            );
+                                        } else if render_create_new_project_card(ui, card_w, 98.0) {
+                                            open_create_modal = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(gap);
+                                idx = row_end;
                             }
-                            let row_interact = ui.interact(
-                                row_frame.response.rect.shrink2(vec2(36.0, 0.0)),
-                                Id::new(("bbe_proj_row", proj)),
-                                Sense::click(),
-                            );
-                            if row_interact.secondary_clicked() {
-                                to_toggle_menu = Some(proj.clone());
-                            } else if row_interact.clicked() && self.project_menu_open.is_none() {
-                                to_open = Some(proj.clone());
+                        } else {
+                            for entry in &sorted_entries {
+                                render_hub_project_list_row(
+                                    ui,
+                                    entry,
+                                    now_unix,
+                                    active_menu_target.as_deref()
+                                        == Some(entry.dir_name.as_str()),
+                                    &mut to_open,
+                                    &mut to_toggle_menu,
+                                );
+                                ui.add_space(5.0);
                             }
-                            ui.add_space(5.0);
+                            if render_create_new_project_card(ui, avail_w, 46.0) {
+                                open_create_modal = true;
+                            }
                         }
-                        ui.add_space(48.0);
+
+                        ui.add_space(24.0);
                     });
 
-                if let Some(p) = to_toggle_menu {
-                    if self.project_menu_open.as_deref() == Some(p.as_str()) {
+                if switch_to_recent {
+                    self.hub_tab = HubTab::Recent;
+                    self.project_menu_open = None;
+                }
+                if open_create_modal {
+                    self.project_menu_open = None;
+                    self.create_project_modal = true;
+                }
+
+                let menu_anchor_id = Id::new("bbe_hub_context_menu_anchor");
+                if let Some((proj, anchor)) = to_toggle_menu {
+                    if self.project_menu_open.as_deref() == Some(proj.as_str()) {
                         self.project_menu_open = None;
                     } else {
-                        self.project_menu_open = Some(p);
+                        self.project_menu_open = Some(proj);
+                        ctx.data_mut(|d| d.insert_temp(menu_anchor_id, anchor));
                     }
                 }
 
                 if let Some(menu_proj) = self.project_menu_open.clone() {
-                    let menu_pos = pos2((screen.right() - 196.0).max(20.0), menu_anchor_y);
+                    let stored_anchor = ctx
+                        .data(|d| d.get_temp::<Pos2>(menu_anchor_id))
+                        .unwrap_or_else(|| pos2(screen.right() - 180.0, 96.0));
+                    let menu_pos = pos2(
+                        (stored_anchor.x - 148.0).clamp(screen.left() + 8.0, (screen.right() - 168.0).max(8.0)),
+                        stored_anchor.y.clamp(screen.top() + 8.0, (screen.bottom() - 220.0).max(8.0)),
+                    );
+                    let is_fav = self
+                        .cached_project_entries
+                        .iter()
+                        .find(|e| e.dir_name == menu_proj)
+                        .is_some_and(|e| e.manifest.favorite);
                     Area::new(Id::new("bbe_hub_context_menu"))
                         .order(Order::Foreground)
                         .fixed_pos(menu_pos)
@@ -3447,7 +3702,7 @@ impl BbeStudioUi {
                                 })
                                 .inner_margin(Margin::same(6))
                                 .show(ui, |ui| {
-                                    ui.set_width(148.0);
+                                    ui.set_width(156.0);
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         if hub_menu_item(
@@ -3457,6 +3712,18 @@ impl BbeStudioUi {
                                             Palette::TEXT_PRIMARY,
                                         ) {
                                             to_open = Some(menu_proj.clone());
+                                            self.project_menu_open = None;
+                                        }
+                                        if hub_menu_item(
+                                            ui,
+                                            icons::STAR,
+                                            if is_fav { "Unfavorite" } else { "Favorite" },
+                                            if is_fav { Palette::AMBER } else { Palette::TEXT_PRIMARY },
+                                        ) {
+                                            let _ = self
+                                                .storage
+                                                .set_project_favorite(&menu_proj, !is_fav);
+                                            self.refresh_projects_cache();
                                             self.project_menu_open = None;
                                         }
                                         if hub_menu_item(
@@ -3512,32 +3779,6 @@ impl BbeStudioUi {
                                 });
                         });
                 }
-
-                let fab_pos = pos2(screen.right() - 122.0, screen.bottom() - 44.0);
-                Area::new(Id::new("bbe_hub_create_fab"))
-                    .order(Order::Foreground)
-                    .fixed_pos(fab_pos)
-                    .show(ctx, |ui| {
-                        let (rect, resp) =
-                            ui.allocate_exact_size(vec2(106.0, 34.0), Sense::click());
-                        let fill = if resp.hovered() {
-                            Color32::WHITE
-                        } else {
-                            Color32::from_rgb(0xF3, 0xF4, 0xF7)
-                        };
-                        ui.painter().rect_filled(rect, CornerRadius::same(17), fill);
-                        ui.painter().text(
-                            rect.center(),
-                            Align2::CENTER_CENTER,
-                            format!("{}  Create", icons::PLUS),
-                            FontId::proportional(12.0),
-                            Palette::BG_DEEP,
-                        );
-                        if resp.clicked() {
-                            self.project_menu_open = None;
-                            self.create_project_modal = true;
-                        }
-                    });
 
                 if let Some(p) = to_open {
                     self.open_project(&p);
@@ -5281,6 +5522,437 @@ impl BbeStudioUi {
         }
     }
 
+}
+
+pub fn paint_bbe_logo(painter: &egui::Painter, rect: Rect) {
+    let map = |x: f32, y: f32| -> Pos2 {
+        let nx = (x - 24.0) / 60.0;
+        let ny = (y - 24.0) / 60.0;
+        pos2(rect.left() + nx * rect.width(), rect.top() + ny * rect.height())
+    };
+    let s = (rect.width().min(rect.height()) / 60.0).max(0.25);
+
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            map(54.0, 26.5),
+            map(77.8, 40.25),
+            map(77.8, 67.75),
+            map(54.0, 81.5),
+            map(30.2, 67.75),
+            map(30.2, 40.25),
+        ],
+        Color32::from_rgba_unmultiplied(0x3B, 0x82, 0xF6, 0x18),
+        Stroke::NONE,
+    ));
+
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(54.0, 29.0), map(75.65, 41.5), map(54.0, 54.0), map(32.35, 41.5)],
+        Color32::from_rgb(0xF8, 0xFA, 0xFC),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(32.35, 41.5), map(54.0, 54.0), map(54.0, 79.0), map(32.35, 66.5)],
+        Color32::from_rgb(0xCB, 0xD5, 0xE1),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(54.0, 54.0), map(75.65, 41.5), map(75.65, 66.5), map(54.0, 79.0)],
+        Color32::from_rgb(0x47, 0x55, 0x69),
+        Stroke::NONE,
+    ));
+
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(54.0, 41.5), map(64.83, 47.75), map(54.0, 54.0), map(43.17, 47.75)],
+        Color32::from_rgb(0x0F, 0x13, 0x1C),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(43.17, 47.75), map(54.0, 54.0), map(54.0, 66.5), map(43.17, 60.25)],
+        Color32::from_rgb(0x1E, 0x29, 0x3B),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(54.0, 54.0), map(64.83, 47.75), map(64.83, 60.25), map(54.0, 66.5)],
+        Color32::from_rgb(0x0A, 0x0B, 0x0F),
+        Stroke::NONE,
+    ));
+
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(54.0, 48.5), map(58.76, 51.25), map(54.0, 54.0), map(49.24, 51.25)],
+        Color32::from_rgb(0xE2, 0xE8, 0xF0),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(49.24, 51.25), map(54.0, 54.0), map(54.0, 59.5), map(49.24, 56.75)],
+        Color32::from_rgb(0x94, 0xA3, 0xB8),
+        Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(54.0, 54.0), map(58.76, 51.25), map(58.76, 56.75), map(54.0, 59.5)],
+        Color32::from_rgb(0x33, 0x41, 0x55),
+        Stroke::NONE,
+    ));
+
+    painter.add(egui::Shape::closed_line(
+        vec![
+            map(54.0, 29.0),
+            map(75.65, 41.5),
+            map(75.65, 66.5),
+            map(54.0, 79.0),
+            map(32.35, 66.5),
+            map(32.35, 41.5),
+        ],
+        Stroke::new((1.1 * s).max(0.7), Color32::from_rgb(0xE2, 0xE8, 0xF0)),
+    ));
+
+    let blue_stroke = Stroke::new((1.4 * s).max(0.9), Color32::from_rgb(0x3B, 0x82, 0xF6));
+    painter.line_segment([map(54.0, 54.0), map(75.65, 41.5)], blue_stroke);
+    painter.line_segment([map(54.0, 54.0), map(54.0, 79.0)], blue_stroke);
+    painter.line_segment([map(54.0, 29.0), map(75.65, 41.5)], Stroke::new((1.2 * s).max(0.8), Color32::from_rgb(0x3B, 0x82, 0xF6)));
+    painter.line_segment([map(75.65, 41.5), map(75.65, 66.5)], Stroke::new((1.2 * s).max(0.8), Color32::from_rgb(0x3B, 0x82, 0xF6)));
+
+    painter.add(egui::Shape::convex_polygon(
+        vec![map(54.0, 52.2), map(55.8, 54.0), map(54.0, 55.8), map(52.2, 54.0)],
+        Color32::from_rgb(0x60, 0xA5, 0xFA),
+        Stroke::NONE,
+    ));
+}
+
+fn format_relative_time(updated_at: u64, now_secs: u64) -> String {
+    if updated_at == 0 {
+        return "Just now".to_string();
+    }
+    let diff = now_secs.saturating_sub(updated_at);
+    if diff < 60 {
+        "Just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86_400 {
+        format!("{}h ago", diff / 3600)
+    } else if diff < 604_800 {
+        format!("{}d ago", diff / 86_400)
+    } else {
+        format!("{}w ago", diff / 604_800)
+    }
+}
+
+fn render_hub_project_card(
+    ui: &mut egui::Ui,
+    entry: &ProjectEntry,
+    card_w: f32,
+    now_unix: u64,
+    is_menu_target: bool,
+    salt: &str,
+    to_open: &mut Option<String>,
+    to_toggle_menu: &mut Option<(String, Pos2)>,
+) {
+    let is_2d = entry.manifest.dimension.eq_ignore_ascii_case("2D");
+    let rel_time = format_relative_time(entry.manifest.updated_at, now_unix);
+    let card_h = 98.0_f32;
+    let (card_rect, card_resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+    let hovered = card_resp.hovered();
+    let fill = if is_menu_target {
+        Palette::BG_ELEVATED
+    } else if hovered {
+        Color32::from_rgb(0x18, 0x1A, 0x22)
+    } else {
+        Color32::from_rgb(0x14, 0x15, 0x1A)
+    };
+    let stroke_col = if is_menu_target || hovered {
+        Palette::BORDER_BRIGHT
+    } else {
+        Palette::BORDER
+    };
+    ui.painter()
+        .rect_filled(card_rect, CornerRadius::same(10), fill);
+    ui.painter().rect_stroke(
+        card_rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0_f32, stroke_col),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut menu_clicked = false;
+    let inner = card_rect.shrink2(vec2(10.0, 9.0));
+    ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+        ui.shrink_clip_rect(inner);
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                let (badge_rect, _) = ui.allocate_exact_size(vec2(30.0, 26.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(badge_rect, CornerRadius::same(6), Palette::BG_INPUT);
+                ui.painter().rect_stroke(
+                    badge_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(1.0_f32, Palette::BORDER_BRIGHT),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    badge_rect.center(),
+                    Align2::CENTER_CENTER,
+                    if is_2d { icons::LAYERS } else { icons::BOX },
+                    FontId::proportional(14.0),
+                    Palette::TEXT_PRIMARY,
+                );
+                if entry.manifest.favorite {
+                    ui.label(
+                        RichText::new(icons::STAR)
+                            .size(10.5)
+                            .color(Palette::AMBER),
+                    );
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let menu_btn = ui
+                        .push_id(("hub_card_menu", salt, &entry.dir_name), |ui| {
+                            ui.add_sized(
+                                vec2(22.0, 22.0),
+                                Button::new(
+                                    RichText::new("⋮")
+                                        .size(14.0)
+                                        .color(if is_menu_target {
+                                            Palette::TEXT_PRIMARY
+                                        } else {
+                                            Palette::TEXT_MUTED
+                                        }),
+                                )
+                                .frame(false),
+                            )
+                        })
+                        .inner;
+                    if menu_btn.clicked() {
+                        *to_toggle_menu =
+                            Some((entry.dir_name.clone(), pos2(menu_btn.rect.right(), menu_btn.rect.bottom() + 2.0)));
+                        menu_clicked = true;
+                    }
+                });
+            });
+
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&entry.manifest.name)
+                        .size(12.0)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                )
+                .truncate()
+                .selectable(false),
+            );
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.label(
+                    RichText::new(icons::CLOCK)
+                        .size(9.5)
+                        .color(Palette::TEXT_MUTED),
+                );
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{rel_time}  •  {}", entry.manifest.dimension))
+                            .size(9.5)
+                            .color(Palette::TEXT_MUTED),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+            });
+        });
+    });
+
+    if !menu_clicked {
+        if card_resp.secondary_clicked() {
+            *to_toggle_menu = Some((entry.dir_name.clone(), pos2(card_rect.right(), card_rect.top() + 24.0)));
+        } else if card_resp.clicked() {
+            *to_open = Some(entry.dir_name.clone());
+        }
+    }
+}
+
+fn render_hub_project_list_row(
+    ui: &mut egui::Ui,
+    entry: &ProjectEntry,
+    now_unix: u64,
+    is_menu_target: bool,
+    to_open: &mut Option<String>,
+    to_toggle_menu: &mut Option<(String, Pos2)>,
+) {
+    let is_2d = entry.manifest.dimension.eq_ignore_ascii_case("2D");
+    let rel_time = format_relative_time(entry.manifest.updated_at, now_unix);
+    let row_w = ui.available_width().max(180.0);
+    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(row_w, 46.0), Sense::click());
+    let fill = if is_menu_target {
+        Palette::BG_ELEVATED
+    } else if row_resp.hovered() {
+        Color32::from_rgb(0x18, 0x1A, 0x22)
+    } else {
+        Color32::from_rgb(0x14, 0x15, 0x1A)
+    };
+    ui.painter()
+        .rect_filled(row_rect, CornerRadius::same(8), fill);
+    ui.painter().rect_stroke(
+        row_rect,
+        CornerRadius::same(8),
+        Stroke::new(
+            1.0_f32,
+            if is_menu_target || row_resp.hovered() {
+                Palette::BORDER_BRIGHT
+            } else {
+                Palette::BORDER
+            },
+        ),
+        egui::StrokeKind::Inside,
+    );
+
+    let mut menu_clicked = false;
+    let inner = row_rect.shrink2(vec2(10.0, 6.0));
+    ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
+        ui.shrink_clip_rect(inner);
+        ui.horizontal_centered(|ui| {
+            let (badge_rect, _) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::hover());
+            ui.painter()
+                .rect_filled(badge_rect, CornerRadius::same(6), Palette::BG_INPUT);
+            ui.painter().text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                if is_2d { icons::LAYERS } else { icons::BOX },
+                FontId::proportional(14.0),
+                Palette::TEXT_PRIMARY,
+            );
+            ui.add_space(6.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(&entry.manifest.name)
+                            .size(12.0)
+                            .strong()
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    if entry.manifest.favorite {
+                        ui.label(
+                            RichText::new(icons::STAR)
+                                .size(10.0)
+                                .color(Palette::AMBER),
+                        );
+                    }
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} {rel_time}  •  {}  •  {}",
+                        icons::CLOCK,
+                        entry.manifest.dimension,
+                        entry.primary_scene
+                    ))
+                    .size(9.5)
+                    .color(Palette::TEXT_MUTED),
+                );
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let menu_btn = ui
+                    .push_id(("hub_list_menu", &entry.dir_name), |ui| {
+                        ui.add_sized(
+                            vec2(24.0, 24.0),
+                            Button::new(
+                                RichText::new("⋮")
+                                    .size(14.0)
+                                    .color(if is_menu_target {
+                                        Palette::TEXT_PRIMARY
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    }),
+                            )
+                            .frame(false),
+                        )
+                    })
+                    .inner;
+                if menu_btn.clicked() {
+                    *to_toggle_menu =
+                        Some((entry.dir_name.clone(), pos2(menu_btn.rect.right(), menu_btn.rect.bottom() + 2.0)));
+                    menu_clicked = true;
+                }
+            });
+        });
+    });
+
+    if !menu_clicked {
+        if row_resp.secondary_clicked() {
+            *to_toggle_menu = Some((entry.dir_name.clone(), pos2(row_rect.right(), row_rect.top() + 24.0)));
+        } else if row_resp.clicked() {
+            *to_open = Some(entry.dir_name.clone());
+        }
+    }
+}
+
+fn paint_dashed_rect(painter: &egui::Painter, rect: Rect, stroke: Stroke) {
+    let dash = 6.0_f32;
+    let gap = 4.0_f32;
+    let step = dash + gap;
+    let mut x = rect.left() + 4.0;
+    while x < rect.right() - 4.0 {
+        let x2 = (x + dash).min(rect.right() - 4.0);
+        painter.line_segment([pos2(x, rect.top()), pos2(x2, rect.top())], stroke);
+        painter.line_segment([pos2(x, rect.bottom()), pos2(x2, rect.bottom())], stroke);
+        x += step;
+    }
+    let mut y = rect.top() + 4.0;
+    while y < rect.bottom() - 4.0 {
+        let y2 = (y + dash).min(rect.bottom() - 4.0);
+        painter.line_segment([pos2(rect.left(), y), pos2(rect.left(), y2)], stroke);
+        painter.line_segment([pos2(rect.right(), y), pos2(rect.right(), y2)], stroke);
+        y += step;
+    }
+}
+
+fn render_create_new_project_card(ui: &mut egui::Ui, width: f32, height: f32) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let fill = if resp.hovered() {
+        Color32::from_rgb(0x17, 0x19, 0x20)
+    } else {
+        Color32::from_rgb(0x11, 0x12, 0x17)
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
+    paint_dashed_rect(
+        ui.painter(),
+        rect.shrink(1.0),
+        Stroke::new(
+            1.0_f32,
+            if resp.hovered() {
+                Palette::BORDER_BRIGHT
+            } else {
+                Palette::BORDER
+            },
+        ),
+    );
+    let label_col = if resp.hovered() {
+        Palette::TEXT_PRIMARY
+    } else {
+        Palette::TEXT_MUTED
+    };
+    if height >= 70.0 {
+        ui.painter().text(
+            pos2(rect.center().x, rect.center().y - 10.0),
+            Align2::CENTER_CENTER,
+            icons::PLUS,
+            FontId::proportional(18.0),
+            label_col,
+        );
+        ui.painter().text(
+            pos2(rect.center().x, rect.center().y + 12.0),
+            Align2::CENTER_CENTER,
+            "Create New Project",
+            FontId::proportional(11.0),
+            label_col,
+        );
+    } else {
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            format!("{}  Create New Project", icons::PLUS),
+            FontId::proportional(11.5),
+            label_col,
+        );
+    }
+    resp.clicked()
 }
 
 fn hub_menu_item(ui: &mut egui::Ui, icon: &str, label: &str, color: Color32) -> bool {

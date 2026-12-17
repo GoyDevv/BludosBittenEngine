@@ -11,6 +11,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
@@ -78,6 +79,10 @@ object BbeNativeBridge {
     external fun studioGetActiveProjectName(): String
     external fun studioIsPointInEditorJoystickZone(xPx: Float, yPx: Float): Boolean
     external fun studioSetEditorJoystick(active: Boolean, originXPx: Float, originYPx: Float, dx: Float, dy: Float)
+    external fun studioClearTextFocus()
+    external fun studioPollProjectImportRequest(): Boolean
+    external fun studioImportProjectFromStaging(stagingDir: String, suggestedName: String): String
+    external fun studioNotifyProjectImportError(reason: String)
 }
 
 private sealed class ImportReadResult {
@@ -87,7 +92,8 @@ private sealed class ImportReadResult {
 
 private class StudioSurfaceView(
     context: Context,
-    private val onImeActionDone: () -> Unit = {}
+    private val onImeActionDone: () -> Unit = {},
+    private val onImeBackDismiss: () -> Unit = {}
 ) : SurfaceView(context) {
     private var multiTouchActive = false
     private var suppressUntilAllUp = false
@@ -247,6 +253,13 @@ private class StudioSurfaceView(
             KeyEvent.KEYCODE_PLUS -> true
             else -> event.unicodeChar >= 32
         }
+    }
+
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+            onImeBackDismiss()
+        }
+        return super.onKeyPreIme(keyCode, event)
     }
 
     fun handleHardwareKeyEvent(event: KeyEvent): Boolean {
@@ -648,6 +661,8 @@ private class StudioSurfaceView(
 class MainActivity : Activity(), SurfaceHolder.Callback {
     companion object {
         private const val REQUEST_CODE_IMPORT_FILE = 4102
+        private const val REQUEST_CODE_IMPORT_PROJECT_TREE = 4103
+        private const val MAX_PROJECT_IMPORT_BYTES = 256L * 1024L * 1024L
         private const val MAX_IMPORT_BYTES = 64 * 1024 * 1024
         private const val IMPORT_PROGRESS_BYTES_STEP = 256 * 1024
         private const val IMPORT_PROGRESS_INTERVAL_MS = 60L
@@ -734,6 +749,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 launchFileImportPicker()
             }
         }
+        if (BbeNativeBridge.studioPollProjectImportRequest()) {
+            runOnUiThread {
+                launchProjectFolderPicker()
+            }
+        }
         if (BbeNativeBridge.studioPollStorageAccessRequest()) {
             runOnUiThread {
                 requestStorageAccess()
@@ -753,7 +773,18 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         renderThread = HandlerThread("BbeRenderThread").apply { start() }
         renderHandler = Handler(renderThread.looper)
 
-        surfaceView = StudioSurfaceView(this) { handleImeDone() }
+        surfaceView = StudioSurfaceView(
+            context = this,
+            onImeActionDone = { handleImeDone() },
+            onImeBackDismiss = {
+                if (imeWasVisible || lastWantsKeyboard) {
+                    BbeNativeBridge.studioClearTextFocus()
+                    lastWantsKeyboard = false
+                    lastWantsMultiline = false
+                    lastKbToggleMs = SystemClock.uptimeMillis()
+                }
+            }
+        )
         surfaceView.holder.addCallback(this)
         surfaceView.setOnApplyWindowInsetsListener { view, insets ->
             val imeVisible = insets.isVisible(WindowInsets.Type.ime())
@@ -763,6 +794,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 BbeNativeBridge.studioSetImeInset(imeBottom)
             }
             if (imeWasVisible && !imeVisible) {
+                BbeNativeBridge.studioClearTextFocus()
                 lastWantsKeyboard = false
                 lastWantsMultiline = false
                 lastKbToggleMs = SystemClock.uptimeMillis()
@@ -857,6 +889,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun handleBackAction() {
+        if (imeWasVisible || lastWantsKeyboard) {
+            BbeNativeBridge.studioClearTextFocus()
+            lastWantsKeyboard = false
+            lastWantsMultiline = false
+            lastKbToggleMs = SystemClock.uptimeMillis()
+            toggleSoftKeyboard(false)
+            return
+        }
         if (!BbeNativeBridge.studioOnBackPressed()) {
             finish()
         }
@@ -925,6 +965,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ENTER, true)
         BbeNativeBridge.studioOnKeyEvent(KeyEvent.KEYCODE_ENTER, false)
         if (!BbeNativeBridge.studioWantsMultilineIme() && lastWantsKeyboard) {
+            BbeNativeBridge.studioClearTextFocus()
             lastWantsKeyboard = false
             lastWantsMultiline = false
             lastKbToggleMs = SystemClock.uptimeMillis()
@@ -1044,6 +1085,133 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
             if (uris.isNotEmpty()) {
                 importSelectedDocuments(uris)
+            }
+        } else if (requestCode == REQUEST_CODE_IMPORT_PROJECT_TREE && resultCode == RESULT_OK && data != null) {
+            data.data?.let { treeUri ->
+                importProjectTree(treeUri)
+            }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun launchProjectFolderPicker() {
+        if (isActivityDestroyed || isFinishing) {
+            return
+        }
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching {
+            startActivityForResult(intent, REQUEST_CODE_IMPORT_PROJECT_TREE)
+        }
+    }
+
+    private fun importProjectTree(treeUri: Uri) {
+        ioExecutor.execute {
+            val stagingDir = File(cacheDir, "bbe_project_import_${System.currentTimeMillis()}")
+            try {
+                stagingDir.mkdirs()
+                val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+                val rootDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+                val folderName = resolveTreeDisplayName(rootDocUri, treeDocId)
+                val totalBytes = longArrayOf(0L)
+                copyDocumentTreeRecursive(treeUri, treeDocId, stagingDir, 0, totalBytes)
+                if (!isActivityDestroyed) {
+                    renderHandler.post {
+                        try {
+                            if (!isActivityDestroyed) {
+                                val err = BbeNativeBridge.studioImportProjectFromStaging(
+                                    stagingDir.absolutePath,
+                                    folderName
+                                )
+                                if (err.isNotEmpty()) {
+                                    BbeNativeBridge.studioNotifyProjectImportError(err)
+                                }
+                            }
+                        } finally {
+                            stagingDir.deleteRecursively()
+                        }
+                    }
+                } else {
+                    stagingDir.deleteRecursively()
+                }
+            } catch (e: Exception) {
+                stagingDir.deleteRecursively()
+                val msg = e.message ?: "Failed to read selected folder"
+                if (!isActivityDestroyed) {
+                    renderHandler.post {
+                        if (!isActivityDestroyed) {
+                            BbeNativeBridge.studioNotifyProjectImportError(msg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun resolveTreeDisplayName(docUri: Uri, fallbackDocId: String): String {
+        val queried = runCatching {
+            contentResolver.query(
+                docUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+        val raw = queried?.takeIf { it.isNotBlank() }
+            ?: fallbackDocId.substringAfterLast('/').substringAfterLast(':')
+        return raw.trim().ifEmpty { "ImportedProject" }
+    }
+
+    private fun copyDocumentTreeRecursive(
+        treeUri: Uri,
+        parentDocId: String,
+        targetDir: File,
+        depth: Int,
+        totalBytes: LongArray
+    ) {
+        if (depth > 8 || isActivityDestroyed) {
+            return
+        }
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE
+        )
+        contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            while (cursor.moveToNext() && !isActivityDestroyed) {
+                val childDocId = cursor.getString(0) ?: continue
+                val rawName = cursor.getString(1) ?: continue
+                val mime = cursor.getString(2) ?: ""
+                val safeName = rawName.replace('/', '_').replace('\\', '_').trim()
+                if (safeName.isEmpty() || safeName == "." || safeName == "..") {
+                    continue
+                }
+                val dest = File(targetDir, safeName)
+                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                    dest.mkdirs()
+                    copyDocumentTreeRecursive(treeUri, childDocId, dest, depth + 1, totalBytes)
+                } else {
+                    val childUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, childDocId)
+                    contentResolver.openInputStream(childUri)?.use { input ->
+                        dest.outputStream().use { output ->
+                            val buf = ByteArray(16384)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                totalBytes[0] += n.toLong()
+                                if (totalBytes[0] > MAX_PROJECT_IMPORT_BYTES) {
+                                    throw IllegalStateException("Project folder exceeds 256 MB import limit")
+                                }
+                                output.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
             }
         }
     }

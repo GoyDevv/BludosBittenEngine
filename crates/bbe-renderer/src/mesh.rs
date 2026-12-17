@@ -157,6 +157,11 @@ pub struct LiveLight {
     pub direction: [f32; 3],
     pub spot_angle_deg: f32,
     pub inner_cone_cos: f32,
+    pub is_lite: bool,
+    pub cast_shadows: bool,
+    pub shadow_bias: f32,
+    pub shadow_range: f32,
+    pub shadow_resolution: u16,
 }
 
 impl Default for LiveLight {
@@ -170,6 +175,11 @@ impl Default for LiveLight {
             direction: [0.0, -1.0, 0.0],
             spot_angle_deg: 0.0,
             inner_cone_cos: 0.0,
+            is_lite: false,
+            cast_shadows: false,
+            shadow_bias: 0.002,
+            shadow_range: 0.0,
+            shadow_resolution: 512,
         }
     }
 }

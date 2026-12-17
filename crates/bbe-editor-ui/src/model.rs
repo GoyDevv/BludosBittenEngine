@@ -21,6 +21,8 @@ pub enum NodeKind {
     DirectionalLight,
     PointLight,
     SpotLight,
+    PointLightLite,
+    SpotLightLite,
     Camera,
     AudioSource,
     TriggerZone,
@@ -54,6 +56,8 @@ impl NodeKind {
             Self::DirectionalLight => "DirectionalLight",
             Self::PointLight => "PointLight",
             Self::SpotLight => "SpotLight",
+            Self::PointLightLite => "PointLightLite",
+            Self::SpotLightLite => "SpotLightLite",
             Self::Camera => "Camera3D",
             Self::AudioSource => "AudioSource",
             Self::TriggerZone => "TriggerZone",
@@ -87,6 +91,8 @@ impl NodeKind {
             Self::DirectionalLight => "DIR",
             Self::PointLight => "PNT",
             Self::SpotLight => "SPT",
+            Self::PointLightLite => "PNTL",
+            Self::SpotLightLite => "SPTL",
             Self::Camera => "CAM",
             Self::AudioSource => "AUD",
             Self::TriggerZone => "TRG",
@@ -143,15 +149,36 @@ impl NodeKind {
             && !self.is_2d()
     }
 
+    pub fn short_tag(self) -> &'static str {
+        self.badge()
+    }
+
     pub fn is_light(self) -> bool {
         matches!(
             self,
-            Self::SunLight | Self::DirectionalLight | Self::PointLight | Self::SpotLight
+            Self::SunLight
+                | Self::DirectionalLight
+                | Self::PointLight
+                | Self::SpotLight
+                | Self::PointLightLite
+                | Self::SpotLightLite
         )
     }
 
     pub fn is_directional_light(self) -> bool {
         matches!(self, Self::SunLight | Self::DirectionalLight)
+    }
+
+    pub fn is_lite_light(self) -> bool {
+        matches!(self, Self::PointLightLite | Self::SpotLightLite)
+    }
+
+    pub fn is_point_light(self) -> bool {
+        matches!(self, Self::PointLight | Self::PointLightLite)
+    }
+
+    pub fn is_spot_light(self) -> bool {
+        matches!(self, Self::SpotLight | Self::SpotLightLite)
     }
 
     pub fn is_script(self) -> bool {
@@ -787,6 +814,14 @@ fn default_shadow_distance() -> f32 {
     36.0
 }
 
+fn default_is_lite() -> bool {
+    false
+}
+
+fn default_light_shadow_resolution() -> u16 {
+    512
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LightProps {
@@ -800,6 +835,10 @@ pub struct LightProps {
     pub shadow_bias: f32,
     #[serde(default = "default_shadow_distance")]
     pub shadow_distance: f32,
+    #[serde(default = "default_is_lite")]
+    pub is_lite: bool,
+    #[serde(default = "default_light_shadow_resolution")]
+    pub shadow_resolution: u16,
 }
 
 impl Default for LightProps {
@@ -813,6 +852,8 @@ impl Default for LightProps {
             enabled: true,
             shadow_bias: default_shadow_bias(),
             shadow_distance: default_shadow_distance(),
+            is_lite: default_is_lite(),
+            shadow_resolution: default_light_shadow_resolution(),
         }
     }
 }
@@ -1244,6 +1285,13 @@ impl SceneNode {
             }
             NodeKind::PointLight | NodeKind::SpotLight => {
                 node.transform.position = [2.0, 3.0, 2.0];
+                node.light.cast_shadows = false;
+                node.light.is_lite = false;
+            }
+            NodeKind::PointLightLite | NodeKind::SpotLightLite => {
+                node.transform.position = [2.0, 3.0, 2.0];
+                node.light.cast_shadows = false;
+                node.light.is_lite = true;
             }
             NodeKind::Camera => {
                 node.transform.position = [0.0, 2.5, 7.0];
@@ -2702,6 +2750,100 @@ impl UndoStack {
     }
 }
 
+pub const PROJECT_MANIFEST_FILE: &str = "project.bbe";
+pub const PROJECT_MANIFEST_FORMAT: &str = "bbe-project";
+pub const PROJECT_MANIFEST_VERSION: u32 = 1;
+
+fn default_manifest_format() -> String {
+    PROJECT_MANIFEST_FORMAT.to_string()
+}
+
+fn default_manifest_version() -> u32 {
+    PROJECT_MANIFEST_VERSION
+}
+
+fn default_manifest_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+fn default_manifest_dimension() -> String {
+    "3D".to_string()
+}
+
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectManifest {
+    #[serde(default = "default_manifest_format")]
+    pub format: String,
+    #[serde(default = "default_manifest_version")]
+    pub format_version: u32,
+    #[serde(default = "default_manifest_app_version")]
+    pub app_version: String,
+    pub name: String,
+    #[serde(default = "default_manifest_dimension")]
+    pub dimension: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub favorite: bool,
+}
+
+impl Default for ProjectManifest {
+    fn default() -> Self {
+        let now = now_unix_secs();
+        Self {
+            format: default_manifest_format(),
+            format_version: default_manifest_version(),
+            app_version: default_manifest_app_version(),
+            name: "Untitled".to_string(),
+            dimension: default_manifest_dimension(),
+            created_at: now,
+            updated_at: now,
+            favorite: false,
+        }
+    }
+}
+
+impl ProjectManifest {
+    pub fn is_valid(&self) -> bool {
+        self.format == PROJECT_MANIFEST_FORMAT
+            && self.format_version >= 1
+            && !self.name.trim().is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectEntry {
+    pub dir_name: String,
+    pub manifest: ProjectManifest,
+    pub scene_count: usize,
+    pub primary_scene: String,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ProjectSortMode {
+    #[default]
+    LastModified,
+    Name,
+    Created,
+}
+
+impl ProjectSortMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LastModified => "Last Modified",
+            Self::Name => "Name",
+            Self::Created => "Created",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct StorageManager {
     storage_root: PathBuf,
@@ -2750,18 +2892,228 @@ impl StorageManager {
         self.project_dir(project).join("prefabs")
     }
 
-    pub fn list_projects(&self) -> Vec<String> {
+    fn is_excluded_project_dir(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        name.starts_with('.') || lower == "crashes" || lower == "trash"
+    }
+
+    fn load_manifest_from_dir(dir: &Path) -> Option<ProjectManifest> {
+        let raw = fs::read_to_string(dir.join(PROJECT_MANIFEST_FILE)).ok()?;
+        let manifest: ProjectManifest = serde_json::from_str(&raw).ok()?;
+        if manifest.is_valid() {
+            Some(manifest)
+        } else {
+            None
+        }
+    }
+
+    fn write_manifest_to_dir(dir: &Path, manifest: &ProjectManifest) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(manifest).map_err(|e| e.to_string())?;
+        Self::write_atomic(&dir.join(PROJECT_MANIFEST_FILE), &json)
+    }
+
+    fn dir_mtime_secs(dir: &Path) -> u64 {
+        fs::metadata(dir)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or_else(now_unix_secs)
+    }
+
+    fn dir_has_scene_files(dir: &Path) -> bool {
+        let scenes_path = dir.join("scenes");
+        let Ok(entries) = fs::read_dir(scenes_path) else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            let p = e.path();
+            p.is_file()
+                && matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("json") | Some("scene")
+                )
+        })
+    }
+
+    fn try_migrate_legacy_project(&self, dir: &Path, dir_name: &str) -> Option<ProjectManifest> {
+        let raw_settings = fs::read_to_string(dir.join("project.json")).ok()?;
+        let settings: ProjectSettings = serde_json::from_str(&raw_settings).ok()?;
+        if !Self::dir_has_scene_files(dir) {
+            return None;
+        }
+        let mtime = Self::dir_mtime_secs(dir);
+        let display_name = if settings.app_name.trim().is_empty() {
+            dir_name.to_string()
+        } else {
+            settings.app_name
+        };
+        let dimension = if self.project_is_2d(dir_name) {
+            "2D".to_string()
+        } else {
+            "3D".to_string()
+        };
+        let manifest = ProjectManifest {
+            format: PROJECT_MANIFEST_FORMAT.to_string(),
+            format_version: PROJECT_MANIFEST_VERSION,
+            app_version: default_manifest_app_version(),
+            name: display_name,
+            dimension,
+            created_at: mtime,
+            updated_at: mtime,
+            favorite: false,
+        };
+        if Self::write_manifest_to_dir(dir, &manifest).is_ok() {
+            Some(manifest)
+        } else {
+            None
+        }
+    }
+
+    pub fn list_project_entries(&self) -> Vec<ProjectEntry> {
         let dir = self.projects_dir();
         let Ok(entries) = fs::read_dir(dir) else {
             return Vec::new();
         };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| e.file_name().into_string().ok())
+        let mut results = Vec::new();
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(dir_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            if Self::is_excluded_project_dir(&dir_name) {
+                continue;
+            }
+            let path = entry.path();
+            let manifest = match Self::load_manifest_from_dir(&path) {
+                Some(m) => m,
+                None => match self.try_migrate_legacy_project(&path, &dir_name) {
+                    Some(m) => m,
+                    None => continue,
+                },
+            };
+            let scenes = self.list_scenes(&dir_name);
+            let scene_count = scenes.len().max(1);
+            let preferred = if scenes.iter().any(|s| s == "Main") {
+                "Main".to_string()
+            } else {
+                scenes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Main".to_string())
+            };
+            let primary_scene = format!("{}.scene", preferred.to_ascii_lowercase());
+            results.push(ProjectEntry {
+                dir_name,
+                manifest,
+                scene_count,
+                primary_scene,
+            });
+        }
+        results.sort_by(|a, b| a.dir_name.cmp(&b.dir_name));
+        results
+    }
+
+    pub fn list_projects(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .list_project_entries()
+            .into_iter()
+            .map(|e| e.dir_name)
             .collect();
         names.sort();
         names
+    }
+
+    pub fn set_project_favorite(&self, project: &str, fav: bool) -> bool {
+        let dir = self.project_dir(project);
+        let Some(mut manifest) = Self::load_manifest_from_dir(&dir) else {
+            return false;
+        };
+        manifest.favorite = fav;
+        Self::write_manifest_to_dir(&dir, &manifest).is_ok()
+    }
+
+    pub fn touch_project_updated(&self, project: &str) {
+        let dir = self.project_dir(project);
+        if let Some(mut manifest) = Self::load_manifest_from_dir(&dir) {
+            manifest.updated_at = now_unix_secs();
+            let _ = Self::write_manifest_to_dir(&dir, &manifest);
+        }
+    }
+
+    pub fn import_project_from_dir(
+        &self,
+        staging_dir: &Path,
+        suggested_name: &str,
+    ) -> Result<String, String> {
+        if !staging_dir.is_dir() {
+            return Err("Selected import path is not a directory.".to_string());
+        }
+        let now = now_unix_secs();
+        let mut manifest = if let Some(existing) = Self::load_manifest_from_dir(staging_dir) {
+            existing
+        } else {
+            let parsed_settings = fs::read_to_string(staging_dir.join("project.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<ProjectSettings>(&s).ok());
+            let has_scenes = Self::dir_has_scene_files(staging_dir);
+            let has_main_scene = staging_dir.join("main.scene").is_file();
+            let has_main_script = staging_dir.join("scripts").join("main.bb").is_file();
+            if parsed_settings.is_none() && !has_scenes && !has_main_scene && !has_main_script {
+                return Err(
+                    "Folder is not a valid BludosBitten project (missing project.bbe or valid project structure)."
+                        .to_string(),
+                );
+            }
+            let base_name = if !suggested_name.trim().is_empty() {
+                suggested_name.trim().to_string()
+            } else if let Some(ref s) = parsed_settings {
+                if !s.app_name.trim().is_empty() {
+                    s.app_name.clone()
+                } else {
+                    "ImportedProject".to_string()
+                }
+            } else {
+                "ImportedProject".to_string()
+            };
+            ProjectManifest {
+                format: PROJECT_MANIFEST_FORMAT.to_string(),
+                format_version: PROJECT_MANIFEST_VERSION,
+                app_version: default_manifest_app_version(),
+                name: Self::sanitize_name(&base_name),
+                dimension: "3D".to_string(),
+                created_at: now,
+                updated_at: now,
+                favorite: false,
+            }
+        };
+
+        let raw_target = if !suggested_name.trim().is_empty() {
+            suggested_name
+        } else {
+            &manifest.name
+        };
+        let base_safe = Self::sanitize_name(raw_target);
+        let projects_root = self.projects_dir();
+        fs::create_dir_all(&projects_root).map_err(|e| e.to_string())?;
+        let mut final_name = base_safe.clone();
+        let mut idx = 2u32;
+        while projects_root.join(&final_name).exists() {
+            final_name = format!("{base_safe} {idx}");
+            idx += 1;
+        }
+        let dst_dir = projects_root.join(&final_name);
+        Self::copy_dir_recursive(staging_dir, &dst_dir)?;
+        manifest.name = final_name.clone();
+        manifest.updated_at = now;
+        if self.project_is_2d(&final_name) {
+            manifest.dimension = "2D".to_string();
+        }
+        Self::write_manifest_to_dir(&dst_dir, &manifest)?;
+        Ok(final_name)
     }
 
     fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
@@ -2806,7 +3158,20 @@ impl StorageManager {
         let doc = SceneDocument::from_template("Main", template);
         self.save_scene(&safe_name, "Main", &doc)?;
 
-        let _ = pdir;
+        let now = now_unix_secs();
+        let is_2d = template.to_ascii_lowercase().contains("2d") || self.project_is_2d(&safe_name);
+        let manifest = ProjectManifest {
+            format: PROJECT_MANIFEST_FORMAT.to_string(),
+            format_version: PROJECT_MANIFEST_VERSION,
+            app_version: default_manifest_app_version(),
+            name: safe_name.clone(),
+            dimension: if is_2d { "2D".to_string() } else { "3D".to_string() },
+            created_at: now,
+            updated_at: now,
+            favorite: false,
+        };
+        Self::write_manifest_to_dir(&pdir, &manifest)?;
+
         Ok(settings)
     }
 
@@ -2835,6 +3200,10 @@ impl StorageManager {
         let mut settings = self.load_project_settings(&safe_new);
         settings.app_name = safe_new.clone();
         self.save_project_settings(&safe_new, &settings)?;
+        let mut manifest = Self::load_manifest_from_dir(&new_dir).unwrap_or_default();
+        manifest.name = safe_new.clone();
+        manifest.updated_at = now_unix_secs();
+        Self::write_manifest_to_dir(&new_dir, &manifest)?;
         Ok(safe_new)
     }
 
@@ -2855,6 +3224,13 @@ impl StorageManager {
         let mut settings = self.load_project_settings(&candidate);
         settings.app_name = candidate.clone();
         self.save_project_settings(&candidate, &settings)?;
+        let now = now_unix_secs();
+        let mut manifest = Self::load_manifest_from_dir(&dst_dir).unwrap_or_default();
+        manifest.name = candidate.clone();
+        manifest.created_at = now;
+        manifest.updated_at = now;
+        manifest.favorite = false;
+        Self::write_manifest_to_dir(&dst_dir, &manifest)?;
         Ok(candidate)
     }
 
@@ -2926,7 +3302,9 @@ impl StorageManager {
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let safe = Self::sanitize_name(scene_name);
         let json = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
-        Self::write_atomic(&dir.join(format!("{safe}.json")), &json)
+        Self::write_atomic(&dir.join(format!("{safe}.json")), &json)?;
+        self.touch_project_updated(project);
+        Ok(())
     }
 
     pub fn scene_path(&self, project: &str, scene_name: &str) -> PathBuf {
@@ -3635,5 +4013,193 @@ mod wave1d_tests {
         assert!((deep_wt.position[0] - 48.0).abs() < 1e-3);
         let deep_mat = scene.world_matrix(last);
         assert!((deep_mat.w_axis.x - 48.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn project_manifest_lifecycle_and_crashes_exclusion() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("bbe_manifest_test_{nanos}"));
+        let _ = fs::create_dir_all(&root);
+        let storage = StorageManager::new(root.clone());
+
+        storage.create_project("OrbitalSim", "empty_3d").unwrap();
+        assert!(storage.project_dir("OrbitalSim").join(PROJECT_MANIFEST_FILE).is_file());
+
+        let crashes_dir = root.join("projects").join("crashes");
+        fs::create_dir_all(&crashes_dir).unwrap();
+        fs::write(crashes_dir.join("crash_001.log"), "stack trace").unwrap();
+
+        let dot_trash = root.join("projects").join(".trash");
+        fs::create_dir_all(&dot_trash).unwrap();
+
+        let random_dir = root.join("projects").join("RandomJunk");
+        fs::create_dir_all(&random_dir).unwrap();
+        fs::write(random_dir.join("notes.txt"), "hello").unwrap();
+
+        let entries = storage.list_project_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].dir_name, "OrbitalSim");
+        assert_eq!(entries[0].manifest.format, PROJECT_MANIFEST_FORMAT);
+        assert_eq!(entries[0].manifest.format_version, PROJECT_MANIFEST_VERSION);
+        assert!(!entries[0].manifest.favorite);
+
+        assert!(storage.set_project_favorite("OrbitalSim", true));
+        let entries_fav = storage.list_project_entries();
+        assert!(entries_fav[0].manifest.favorite);
+
+        let renamed = storage.rename_project("OrbitalSim", "OrbitalSimV2").unwrap();
+        assert_eq!(renamed, "OrbitalSimV2");
+        let dup = storage.duplicate_project("OrbitalSimV2").unwrap();
+        assert_eq!(dup, "OrbitalSimV2 Copy");
+        let list = storage.list_projects();
+        assert!(list.contains(&"OrbitalSimV2".to_string()));
+        assert!(list.contains(&"OrbitalSimV2 Copy".to_string()));
+        assert!(!list.contains(&"crashes".to_string()));
+        assert!(!list.contains(&".trash".to_string()));
+        assert!(!list.contains(&"RandomJunk".to_string()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_project_auto_migrates_only_when_valid() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("bbe_legacy_mig_test_{nanos}"));
+        let _ = fs::create_dir_all(&root);
+        let storage = StorageManager::new(root.clone());
+
+        let legacy_dir = root.join("projects").join("OldGame");
+        fs::create_dir_all(legacy_dir.join("scenes")).unwrap();
+        let settings = ProjectSettings {
+            app_name: "OldGame".to_string(),
+            ..ProjectSettings::default()
+        };
+        fs::write(
+            legacy_dir.join("project.json"),
+            serde_json::to_string_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+        let doc = SceneDocument::from_template("Main", "empty_3d");
+        fs::write(
+            legacy_dir.join("scenes").join("Main.json"),
+            serde_json::to_string_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+
+        let partial_dir = root.join("projects").join("NoScenesDir");
+        fs::create_dir_all(&partial_dir).unwrap();
+        fs::write(
+            partial_dir.join("project.json"),
+            serde_json::to_string_pretty(&settings).unwrap(),
+        )
+        .unwrap();
+
+        let entries = storage.list_project_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].dir_name, "OldGame");
+        assert!(legacy_dir.join(PROJECT_MANIFEST_FILE).is_file());
+        assert!(!partial_dir.join(PROJECT_MANIFEST_FILE).is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn import_project_from_dir_validates_and_copies() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("bbe_import_test_{nanos}"));
+        let staging_invalid = root.join("staging_invalid");
+        let staging_valid_manifest = root.join("staging_manifest");
+        let staging_valid_legacy = root.join("staging_legacy");
+        fs::create_dir_all(&staging_invalid).unwrap();
+        fs::write(staging_invalid.join("readme.txt"), "not a project").unwrap();
+
+        fs::create_dir_all(staging_valid_manifest.join("scenes")).unwrap();
+        let manifest = ProjectManifest {
+            name: "ImportedOne".to_string(),
+            ..ProjectManifest::default()
+        };
+        fs::write(
+            staging_valid_manifest.join(PROJECT_MANIFEST_FILE),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        fs::create_dir_all(staging_valid_legacy.join("scripts")).unwrap();
+        fs::write(
+            staging_valid_legacy.join("scripts").join("main.bb"),
+            "on once { }
+",
+        )
+        .unwrap();
+
+        let storage = StorageManager::new(root.join("storage"));
+        assert!(storage.import_project_from_dir(&staging_invalid, "Bad").is_err());
+
+        let imported1 = storage
+            .import_project_from_dir(&staging_valid_manifest, "ImportedOne")
+            .unwrap();
+        assert_eq!(imported1, "ImportedOne");
+        let imported1_dup = storage
+            .import_project_from_dir(&staging_valid_manifest, "ImportedOne")
+            .unwrap();
+        assert_eq!(imported1_dup, "ImportedOne 2");
+
+        let imported2 = storage
+            .import_project_from_dir(&staging_valid_legacy, "LegacyScriptProj")
+            .unwrap();
+        assert_eq!(imported2, "LegacyScriptProj");
+        assert!(storage
+            .project_dir("LegacyScriptProj")
+            .join(PROJECT_MANIFEST_FILE)
+            .is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lite_lights_and_point_spot_shadow_defaults() {
+        let mut doc = SceneDocument::default_3d();
+        let p = doc.add_node(NodeKind::PointLight, None);
+        let s = doc.add_node(NodeKind::SpotLight, None);
+        let pl = doc.add_node(NodeKind::PointLightLite, None);
+        let sl = doc.add_node(NodeKind::SpotLightLite, None);
+
+        let pn = doc.node_by_id(p).unwrap();
+        assert!(!pn.light.cast_shadows);
+        assert!(!pn.light.is_lite);
+        assert_eq!(pn.light.shadow_resolution, 512);
+        assert!(pn.kind.is_point_light());
+        assert!(!pn.kind.is_lite_light());
+
+        let sn = doc.node_by_id(s).unwrap();
+        assert!(!sn.light.cast_shadows);
+        assert!(!sn.light.is_lite);
+        assert!(sn.kind.is_spot_light());
+
+        let pln = doc.node_by_id(pl).unwrap();
+        assert!(!pln.light.cast_shadows);
+        assert!(pln.light.is_lite);
+        assert!(pln.kind.is_point_light());
+        assert!(pln.kind.is_lite_light());
+
+        let sln = doc.node_by_id(sl).unwrap();
+        assert!(!sln.light.cast_shadows);
+        assert!(sln.light.is_lite);
+        assert!(sln.kind.is_spot_light());
+        assert!(sln.kind.is_lite_light());
+
+        let legacy_json = r#"{"color":[1.0,1.0,1.0],"intensity":2.0,"range":10.0,"cast_shadows":false,"spot_angle_deg":30.0,"enabled":true}"#;
+        let parsed: LightProps = serde_json::from_str(legacy_json).unwrap();
+        assert!(!parsed.is_lite);
+        assert_eq!(parsed.shadow_resolution, 512);
     }
 }

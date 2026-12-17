@@ -793,6 +793,7 @@ impl SharedEditorScene {
                     direction: [0.0, -1.0, 0.0],
                     spot_angle_deg: if kind == 4 { 35.0 } else { 0.0 },
                     inner_cone_cos: 0.0,
+                    ..LiveLight::default()
                 };
                 if let Some(existing) = self.params.lights.iter_mut().find(|l| l.id == node_id) {
                     *existing = light;

@@ -322,6 +322,7 @@ pub fn render_3d_viewport_overlay(
                 ) {
                     studio.snap_enabled = !studio.snap_enabled;
                     studio.settings.snap_transforms = studio.snap_enabled;
+                    studio.settings_dirty = true;
                     studio.bump_scene_revision();
                     overlay_consumed = true;
                 }
@@ -437,6 +438,7 @@ pub fn render_3d_viewport_overlay(
                             )
                             .changed()
                         {
+                            studio.settings_dirty = true;
                             studio.bump_scene_revision();
                         }
                     });
@@ -454,6 +456,7 @@ pub fn render_3d_viewport_overlay(
                             )
                             .changed()
                         {
+                            studio.settings_dirty = true;
                             studio.bump_scene_revision();
                         }
                     });

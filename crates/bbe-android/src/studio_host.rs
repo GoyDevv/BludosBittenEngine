@@ -33,6 +33,8 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 static IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static PROJECT_IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static PENDING_CLEAR_TEXT_FOCUS: AtomicBool = AtomicBool::new(false);
 const MAX_CACHED_CUSTOM_MESHES: usize = 2048;
 
 fn editor_cull_to_renderer(cull: CullMode, legacy_double_sided: bool) -> MaterialCullMode {
@@ -605,6 +607,8 @@ struct StudioHost {
     model_import_tx: mpsc::Sender<ModelImportJobResult>,
     model_import_rx: mpsc::Receiver<ModelImportJobResult>,
     last_import_progress_version: u64,
+    fps_look_drag_active: bool,
+    was_editor_joystick_active: bool,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -659,6 +663,8 @@ impl StudioHost {
             model_import_tx,
             model_import_rx,
             last_import_progress_version: super::import_progress_version(),
+            fps_look_drag_active: false,
+            was_editor_joystick_active: false,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -715,6 +721,9 @@ impl StudioHost {
     }
 
     fn set_config_dir(&mut self, dir: PathBuf) {
+        if self.config_dir.as_ref() == Some(&dir) {
+            return;
+        }
         let settings_path = dir.join("studio_settings.json");
         self.config_dir = Some(dir);
         self.ui.settings = StudioSettings::load_from_path(&settings_path);
@@ -1639,6 +1648,9 @@ impl StudioHost {
     }
 
     fn process_file_browser_actions(&mut self) {
+        if self.ui.take_project_import_request() {
+            PROJECT_IMPORT_REQUESTED.store(true, Ordering::Release);
+        }
         if let Some(kind) = self.ui.take_import_request_kind() {
             self.pending_import_kind_host = Some(kind);
             IMPORT_REQUESTED.store(true, Ordering::Release);
@@ -2754,12 +2766,17 @@ impl StudioHost {
             if !self.ui.scene.is_effectively_visible(node.id) {
                 continue;
             }
-            if matches!(node.kind, NodeKind::PointLight | NodeKind::SpotLight)
-                && node.light.enabled
+            if matches!(
+                node.kind,
+                NodeKind::PointLight
+                    | NodeKind::SpotLight
+                    | NodeKind::PointLightLite
+                    | NodeKind::SpotLightLite
+            ) && node.light.enabled
             {
                 let wt = self.ui.scene.world_transform(node.id);
                 let (direction, spot_angle_deg, inner_cone_cos) =
-                    if node.kind == NodeKind::SpotLight {
+                    if node.kind.is_spot_light() {
                         let outer_deg = node.light.spot_angle_deg.clamp(5.0, 85.0);
                         let inner_cos = (outer_deg * 0.75).to_radians().cos();
                         (spot_direction_from_euler(wt.rotation_deg), outer_deg, inner_cos)
@@ -2775,6 +2792,11 @@ impl StudioHost {
                     direction,
                     spot_angle_deg,
                     inner_cone_cos,
+                    is_lite: node.light.is_lite || node.kind.is_lite_light(),
+                    cast_shadows: node.light.cast_shadows && self.ui.project_settings.shadows_enabled,
+                    shadow_bias: node.light.shadow_bias,
+                    shadow_range: node.light.shadow_distance.min(node.light.range),
+                    shadow_resolution: node.light.shadow_resolution,
                 });
             }
         }
@@ -2790,6 +2812,8 @@ impl StudioHost {
             0 => {
                 self.pinch_in_viewport = None;
                 self.suppress_next_tap_pick = false;
+                self.fps_look_drag_active = self.ui.editor_joystick_active
+                    || editor_joystick_state().lock().map(|g| g.0).unwrap_or(false);
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -2812,6 +2836,7 @@ impl StudioHost {
                 self.pending_events.push(egui::Event::PointerMoved(pos));
             }
             1 => {
+                self.fps_look_drag_active = false;
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -2822,6 +2847,7 @@ impl StudioHost {
                 self.pending_events.push(egui::Event::PointerGone);
             }
             3 => {
+                self.fps_look_drag_active = false;
                 self.pinch_in_viewport = None;
                 self.suppress_next_tap_pick = true;
                 let offscreen = egui::pos2(-10_000.0, -10_000.0);
@@ -3888,7 +3914,9 @@ impl StudioHost {
                 StudioAction::OrbitCamera(dx, dy) => {
                     let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
                     let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
-                    if self.ui.editor_joystick_active && !self.ui.camera_locked_to_selection {
+                    if (self.ui.editor_joystick_active || self.fps_look_drag_active)
+                        && !self.ui.camera_locked_to_selection
+                    {
                         let eye = scene.params.camera_position();
                         let dist = scene.params.camera_dist.max(0.2);
                         scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
@@ -4728,7 +4756,9 @@ impl StudioHost {
             .lock()
             .map(|g| *g)
             .unwrap_or((false, 0.0, 0.0, 0.0, 0.0));
-        if joy_active && !self.ui.playtest_running && self.ui.workspace_mode == WorkspaceMode::Mode3D {
+        let joy_allowed_now =
+            joy_active && !self.ui.playtest_running && self.ui.workspace_mode == WorkspaceMode::Mode3D;
+        if joy_allowed_now {
             self.ui.editor_joystick_active = true;
             self.ui.editor_joystick_origin_logical = [joy_ox / ppp_joy, joy_oy / ppp_joy];
             self.ui.editor_joystick_axis = [joy_dx, joy_dy];
@@ -4746,11 +4776,33 @@ impl StudioHost {
                     scene.params.focus_target_goal = None;
                     scene.params.camera_locked_to_selection = false;
                 }
-                self.ui.camera_locked_to_selection = false;
+                if self.ui.camera_locked_to_selection {
+                    self.ui.camera_locked_to_selection = false;
+                    bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
+                }
             }
         } else {
+            if self.was_editor_joystick_active {
+                if let Ok(mut scene) = super::scene_state().lock() {
+                    let eye = scene.params.camera_position();
+                    let forward = (scene.params.camera_target() - eye).normalize_or_zero();
+                    if forward.length_squared() > 1e-6 {
+                        let new_dist = scene.params.camera_dist.clamp(2.5, 12.0);
+                        scene.params.camera_dist = new_dist;
+                        scene.params.camera_target = (eye + forward * new_dist).to_array();
+                        scene.params.focus_target_goal = None;
+                    }
+                }
+            }
             self.ui.editor_joystick_active = false;
             self.ui.editor_joystick_axis = [0.0, 0.0];
+        }
+        self.was_editor_joystick_active = joy_allowed_now;
+        if PENDING_CLEAR_TEXT_FOCUS.swap(false, Ordering::AcqRel) {
+            if let Some(focused_id) = self.egui_ctx.memory(|m| m.focused()) {
+                self.egui_ctx.memory_mut(|m| m.surrender_focus(focused_id));
+            }
+            self.ui.script_editor_focused = false;
         }
         let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
         self.smoothed_fps = self.smoothed_fps * 0.9 + inst_fps * 0.1;
@@ -5395,6 +5447,90 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnBackPresse
         }
         false
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioClearTextFocus<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) {
+    PENDING_CLEAR_TEXT_FOCUS.store(true, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioPollProjectImportRequest<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    PROJECT_IMPORT_REQUESTED.swap(false, Ordering::AcqRel)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioImportProjectFromStaging<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    staging_dir: JString<'local>,
+    suggested_name: JString<'local>,
+) -> JString<'local> {
+    let err_msg = crate::crash_guard::run_guarded(
+        "studioImportProjectFromStaging",
+        "Project import failed".to_string(),
+        || {
+            let staging = unowned_env
+                .with_env(|env| staging_dir.try_to_string(env))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+            let name = unowned_env
+                .with_env(|env| suggested_name.try_to_string(env))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+            if staging.is_empty() {
+                return "Empty staging directory".to_string();
+            }
+            if let Ok(mut host) = studio_host().lock() {
+                let now = host.elapsed_secs();
+                match host
+                    .ui
+                    .storage
+                    .import_project_from_dir(std::path::Path::new(&staging), &name)
+                {
+                    Ok(imported_name) => {
+                        host.ui.refresh_projects_cache();
+                        host.ui.hub_status_toast = Some((
+                            format!("Imported project '{imported_name}'"),
+                            false,
+                            now + 4.5,
+                        ));
+                        String::new()
+                    }
+                    Err(err) => {
+                        host.ui.hub_status_toast = Some((err.clone(), true, now + 5.5));
+                        err
+                    }
+                }
+            } else {
+                "Studio host busy".to_string()
+            }
+        },
+    );
+    unowned_env
+        .with_env(|env| env.new_string(&err_msg))
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioNotifyProjectImportError<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    reason: JString<'local>,
+) {
+    crate::crash_guard::run_guarded("studioNotifyProjectImportError", (), || {
+        let msg = unowned_env
+            .with_env(|env| reason.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if let Ok(mut host) = studio_host().lock() {
+            let now = host.elapsed_secs();
+            host.ui.hub_status_toast = Some((msg, true, now + 5.5));
+        }
+    });
 }
 
 #[unsafe(no_mangle)]

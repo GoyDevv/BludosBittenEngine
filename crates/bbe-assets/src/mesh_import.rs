@@ -12,7 +12,9 @@ const GLB_VERSION: u32 = 2;
 const GLB_CHUNK_JSON: u32 = 0x4E4F_534A;
 const GLB_CHUNK_BIN: u32 = 0x004E_4942;
 
+const COMPONENT_BYTE: u32 = 5120;
 const COMPONENT_UNSIGNED_BYTE: u32 = 5121;
+const COMPONENT_SHORT: u32 = 5122;
 const COMPONENT_UNSIGNED_SHORT: u32 = 5123;
 const COMPONENT_UNSIGNED_INT: u32 = 5125;
 const COMPONENT_FLOAT: u32 = 5126;
@@ -2456,14 +2458,6 @@ fn extract_gltf_all_materials_and_textures(
                 if fallback_sampler.is_none() {
                     fallback_sampler = resolve_sampler(sg_tex_obj);
                 }
-                let (sg_idx, sg_rel, sg_img) = resolve_tex(sg_tex_obj);
-                if mat.orm_tex_index.is_none() && mat.orm_rel_path.is_none() {
-                    mat.orm_tex_index = sg_idx;
-                    mat.orm_rel_path = sg_rel;
-                    if orm_img_idx.is_none() {
-                        orm_img_idx = sg_img;
-                    }
-                }
                 mat.custom_properties
                     .insert("khr_specular_glossiness_texture".to_string(), "true".to_string());
             }
@@ -3021,7 +3015,7 @@ fn emit_gltf_mesh_submeshes(
                 .collect::<Result<Vec<u32>, String>>()?
         };
 
-        let tri_indices = expand_gltf_primitive_indices(mode, &raw_indices);
+        let mut tri_indices = expand_gltf_primitive_indices(mode, &raw_indices);
         if tri_indices.is_empty() {
             continue;
         }
@@ -3047,6 +3041,7 @@ fn emit_gltf_mesh_submeshes(
                     apply_gltf_bind_pose_skinning(
                         &mut prim_positions,
                         explicit_normals.as_deref_mut(),
+                        &mut tri_indices,
                         &joints,
                         &weights,
                         skin,
@@ -3392,7 +3387,7 @@ fn emit_gltf_mesh(
                 .collect::<Result<Vec<u32>, String>>()?
         };
 
-        let tri_indices = expand_gltf_primitive_indices(mode, &raw_indices);
+        let mut tri_indices = expand_gltf_primitive_indices(mode, &raw_indices);
         if tri_indices.is_empty() {
             continue;
         }
@@ -3419,6 +3414,7 @@ fn emit_gltf_mesh(
                     apply_gltf_bind_pose_skinning(
                         &mut prim_positions,
                         prim_normals.as_deref_mut(),
+                        &mut tri_indices,
                         &joints,
                         &weights,
                         skin,
@@ -3514,6 +3510,7 @@ struct AccessorDef {
     buffer_view: Option<usize>,
     byte_offset: usize,
     component_type: u32,
+    normalized: bool,
     count: usize,
     accessor_type: String,
     sparse: Option<AccessorSparseDef>,
@@ -3621,14 +3618,127 @@ fn parse_gltf_skins(
     Ok(out)
 }
 
+fn median_f32(vals: &mut [f32]) -> f32 {
+    let mid = vals.len() / 2;
+    vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    vals[mid]
+}
+
+fn quantile_f32(vals: &mut [f32], q: f32) -> f32 {
+    let idx = (((vals.len().saturating_sub(1)) as f32) * q.clamp(0.0, 1.0)).round() as usize;
+    let idx = idx.min(vals.len().saturating_sub(1));
+    vals.select_nth_unstable_by(idx, |a, b| a.total_cmp(b));
+    vals[idx]
+}
+
+fn detect_anomalous_ibm_scale(
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    skin: &SkinDef,
+    node_worlds: &[Mat4],
+) -> Option<Vec3> {
+    let mut used = vec![false; skin.joints.len()];
+    for v in 0..joints.len() {
+        let jv = joints[v];
+        let wv = weights[v];
+        for k in 0..4 {
+            if wv[k] > 1e-4 {
+                let ji = usize::from(jv[k]);
+                if ji < used.len() {
+                    used[ji] = true;
+                }
+            }
+        }
+    }
+    let mut ibm_sx = Vec::new();
+    let mut ibm_sy = Vec::new();
+    let mut ibm_sz = Vec::new();
+    let mut iso_world_count = 0usize;
+    let mut total_used = 0usize;
+    for (j_idx, &is_used) in used.iter().enumerate() {
+        if !is_used {
+            continue;
+        }
+        let Some(&ibm) = skin.inverse_bind_matrices.get(j_idx) else {
+            continue;
+        };
+        let cx = ibm.x_axis.truncate().length();
+        let cy = ibm.y_axis.truncate().length();
+        let cz = ibm.z_axis.truncate().length();
+        if !cx.is_finite()
+            || !cy.is_finite()
+            || !cz.is_finite()
+            || cx <= 1e-6
+            || cy <= 1e-6
+            || cz <= 1e-6
+        {
+            continue;
+        }
+        let node_idx = skin.joints[j_idx];
+        let j_world = node_worlds.get(node_idx).copied().unwrap_or(Mat4::IDENTITY);
+        let wx = j_world.x_axis.truncate().length();
+        let wy = j_world.y_axis.truncate().length();
+        let wz = j_world.z_axis.truncate().length();
+        if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
+            continue;
+        }
+        let w_min = wx.min(wy).min(wz);
+        let w_max = wx.max(wy).max(wz);
+        if w_min <= 1e-12 {
+            continue;
+        }
+        total_used += 1;
+        if w_max / w_min < 1.05 {
+            iso_world_count += 1;
+        }
+        ibm_sx.push(cx);
+        ibm_sy.push(cy);
+        ibm_sz.push(cz);
+    }
+    if total_used < 2 || iso_world_count * 10 < total_used * 8 {
+        return None;
+    }
+    let mut sx_tmp = ibm_sx.clone();
+    let mut sy_tmp = ibm_sy.clone();
+    let mut sz_tmp = ibm_sz.clone();
+    let med_x = median_f32(&mut sx_tmp);
+    let med_y = median_f32(&mut sy_tmp);
+    let med_z = median_f32(&mut sz_tmp);
+    let c_min = med_x.min(med_y).min(med_z);
+    let c_max = med_x.max(med_y).max(med_z);
+    if c_min <= 1e-6 || c_max / c_min <= 1.15 {
+        return None;
+    }
+    let mut consistent = 0usize;
+    for i in 0..total_used {
+        if (ibm_sx[i] - med_x).abs() <= med_x * 0.10
+            && (ibm_sy[i] - med_y).abs() <= med_y * 0.10
+            && (ibm_sz[i] - med_z).abs() <= med_z * 0.10
+        {
+            consistent += 1;
+        }
+    }
+    if consistent * 10 < total_used * 8 {
+        return None;
+    }
+    let inv_scale = Vec3::new(1.0 / med_x, 1.0 / med_y, 1.0 / med_z)
+        .clamp(Vec3::splat(0.25), Vec3::splat(4.0));
+    if inv_scale.is_finite() {
+        Some(inv_scale)
+    } else {
+        None
+    }
+}
+
 fn compute_bind_pose_offset_correction(
     positions: &[[f32; 3]],
     joints: &[[u16; 4]],
     weights: &[[f32; 4]],
     skin: &SkinDef,
-) -> Vec3 {
+    node_worlds: &[Mat4],
+) -> (Vec3, Vec3) {
     if positions.is_empty() || skin.inverse_bind_matrices.is_empty() {
-        return Vec3::ZERO;
+        return (Vec3::ONE, Vec3::ZERO);
     }
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
@@ -3639,7 +3749,7 @@ fn compute_bind_pose_offset_correction(
     }
     let diag = (bmax - bmin).length();
     if !diag.is_finite() || diag < 1e-4 {
-        return Vec3::ZERO;
+        return (Vec3::ONE, Vec3::ZERO);
     }
     let bind_positions: Vec<Option<Vec3>> = skin
         .inverse_bind_matrices
@@ -3656,9 +3766,7 @@ fn compute_bind_pose_offset_correction(
             None
         })
         .collect();
-    let mut dx = Vec::with_capacity(positions.len());
-    let mut dy = Vec::with_capacity(positions.len());
-    let mut dz = Vec::with_capacity(positions.len());
+    let mut samples: Vec<(Vec3, Vec3)> = Vec::with_capacity(positions.len());
     let mut raw_dists = Vec::with_capacity(positions.len());
     for v in 0..positions.len() {
         let jv = joints[v];
@@ -3676,72 +3784,132 @@ fn compute_bind_pose_offset_correction(
             }
         }
         if w_acc > 0.5 {
+            let pos = Vec3::from(positions[v]);
             let bp = bp_acc / w_acc;
-            let diff = bp - Vec3::from(positions[v]);
+            let diff = bp - pos;
             if diff.is_finite() {
-                dx.push(diff.x);
-                dy.push(diff.y);
-                dz.push(diff.z);
+                samples.push((pos, bp));
                 raw_dists.push(diff.length());
             }
         }
     }
-    if dx.len() < 8 {
-        return Vec3::ZERO;
+    if samples.len() < 8 {
+        return (Vec3::ONE, Vec3::ZERO);
     }
-    let mid = dx.len() / 2;
-    dx.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    dy.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    dz.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    raw_dists.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    let delta = Vec3::new(dx[mid], dy[mid], dz[mid]);
-    if delta.length() < diag * 0.20 {
-        return Vec3::ZERO;
+    let raw_med = median_f32(&mut raw_dists);
+    let anomalous_scale = detect_anomalous_ibm_scale(joints, weights, skin, node_worlds);
+    if raw_med < diag * 0.20 && anomalous_scale.is_none() {
+        return (Vec3::ONE, Vec3::ZERO);
     }
-    let raw_med = raw_dists[mid];
-    let mut shifted_dists = Vec::with_capacity(dx.len());
-    for v in 0..positions.len() {
-        let jv = joints[v];
-        let wv = weights[v];
-        let mut w_acc = 0.0_f32;
-        let mut bp_acc = Vec3::ZERO;
-        for k in 0..4 {
-            let w = wv[k];
-            if w <= 1e-6 {
-                continue;
-            }
-            if let Some(Some(bp)) = bind_positions.get(usize::from(jv[k])) {
-                bp_acc += *bp * w;
-                w_acc += w;
-            }
+
+    if let Some(scale) = anomalous_scale {
+        let mut ox = Vec::with_capacity(samples.len());
+        let mut oy = Vec::with_capacity(samples.len());
+        let mut oz = Vec::with_capacity(samples.len());
+        for &(pos, bp) in &samples {
+            let d = bp - pos * scale;
+            ox.push(d.x);
+            oy.push(d.y);
+            oz.push(d.z);
         }
-        if w_acc > 0.5 {
-            let bp = bp_acc / w_acc;
-            shifted_dists.push((bp - (Vec3::from(positions[v]) + delta)).length());
+        let offset = Vec3::new(
+            median_f32(&mut ox),
+            median_f32(&mut oy),
+            median_f32(&mut oz),
+        );
+        let mut corr_dists = Vec::with_capacity(samples.len());
+        for &(pos, bp) in &samples {
+            corr_dists.push((bp - (pos * scale + offset)).length());
+        }
+        let corr_med = median_f32(&mut corr_dists);
+        if corr_med < raw_med * 0.65 {
+            return (scale, offset);
+        }
+        if raw_med < diag * 0.20 {
+            return (Vec3::ONE, Vec3::ZERO);
         }
     }
-    if shifted_dists.is_empty() {
-        return Vec3::ZERO;
+
+    let mut dx = Vec::with_capacity(samples.len());
+    let mut dy = Vec::with_capacity(samples.len());
+    let mut dz = Vec::with_capacity(samples.len());
+    for &(pos, bp) in &samples {
+        let d = bp - pos;
+        dx.push(d.x);
+        dy.push(d.y);
+        dz.push(d.z);
     }
-    let smid = shifted_dists.len() / 2;
-    shifted_dists.select_nth_unstable_by(smid, |a, b| a.total_cmp(b));
-    let shifted_med = shifted_dists[smid];
-    if shifted_med < raw_med * 0.65 {
-        delta
+    let delta = Vec3::new(
+        median_f32(&mut dx),
+        median_f32(&mut dy),
+        median_f32(&mut dz),
+    );
+    let mut shifted_dists = Vec::with_capacity(samples.len());
+    for &(pos, bp) in &samples {
+        shifted_dists.push((bp - (pos + delta)).length());
+    }
+    let shifted_med = median_f32(&mut shifted_dists);
+    if delta.length() >= diag * 0.20 && shifted_med < raw_med * 0.65 {
+        return (Vec3::ONE, delta);
+    }
+
+    let mut px = Vec::with_capacity(samples.len());
+    let mut py = Vec::with_capacity(samples.len());
+    let mut pz = Vec::with_capacity(samples.len());
+    let mut bx = Vec::with_capacity(samples.len());
+    let mut by = Vec::with_capacity(samples.len());
+    let mut bz = Vec::with_capacity(samples.len());
+    for &(pos, bp) in &samples {
+        px.push(pos.x);
+        py.push(pos.y);
+        pz.push(pos.z);
+        bx.push(bp.x);
+        by.push(bp.y);
+        bz.push(bp.z);
+    }
+    let fit_axis = |p: &mut [f32], b: &mut [f32]| -> (f32, f32) {
+        let p10 = quantile_f32(p, 0.10);
+        let p50 = quantile_f32(p, 0.50);
+        let p90 = quantile_f32(p, 0.90);
+        let b10 = quantile_f32(b, 0.10);
+        let b50 = quantile_f32(b, 0.50);
+        let b90 = quantile_f32(b, 0.90);
+        let span_p = p90 - p10;
+        let s = if span_p.abs() > 1e-5 {
+            ((b90 - b10) / span_p).clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        (s, b50 - s * p50)
+    };
+    let (sx, ox) = fit_axis(&mut px, &mut bx);
+    let (sy, oy) = fit_axis(&mut py, &mut by);
+    let (sz, oz) = fit_axis(&mut pz, &mut bz);
+    let aff_scale = Vec3::new(sx, sy, sz);
+    let aff_offset = Vec3::new(ox, oy, oz);
+    let mut aff_dists = Vec::with_capacity(samples.len());
+    for &(pos, bp) in &samples {
+        aff_dists.push((bp - (pos * aff_scale + aff_offset)).length());
+    }
+    let aff_med = median_f32(&mut aff_dists);
+    if aff_med < raw_med * 0.50 && aff_med < shifted_med * 0.75 {
+        (aff_scale, aff_offset)
     } else {
-        Vec3::ZERO
+        (Vec3::ONE, Vec3::ZERO)
     }
 }
 
 fn apply_gltf_bind_pose_skinning(
     positions: &mut [[f32; 3]],
     mut normals: Option<&mut [[f32; 3]]>,
+    indices: &mut [u32],
     joints: &[[u16; 4]],
     weights: &[[f32; 4]],
     skin: &SkinDef,
     node_worlds: &[Mat4],
 ) {
-    let bind_offset = compute_bind_pose_offset_correction(positions, joints, weights, skin);
+    let (bind_scale, bind_offset) =
+        compute_bind_pose_offset_correction(positions, joints, weights, skin, node_worlds);
     let joint_matrices: Vec<Mat4> = skin
         .joints
         .iter()
@@ -3756,6 +3924,9 @@ fn apply_gltf_bind_pose_skinning(
             j_world * ibm
         })
         .collect();
+
+    let bind_scale_mat = Mat3::from_diagonal(bind_scale);
+    let mut neg_det_verts = vec![false; positions.len()];
 
     for v in 0..positions.len() {
         let jv = joints[v];
@@ -3785,18 +3956,46 @@ fn apply_gltf_bind_pose_skinning(
         }
         let m_skin = Mat4::from_cols(c0, c1, c2, c3);
         positions[v] = m_skin
-            .transform_point3(Vec3::from(positions[v]) + bind_offset)
+            .transform_point3(Vec3::from(positions[v]) * bind_scale + bind_offset)
             .to_array();
+        let m3 = Mat3::from_mat4(m_skin) * bind_scale_mat;
+        let det = m3.determinant();
+        if det < 0.0 {
+            neg_det_verts[v] = true;
+        }
         if let Some(ref mut norms) = normals {
-            let m3 = Mat3::from_mat4(m_skin);
-            let det = m3.determinant();
             let normal_mat = if det.abs() > 1e-10 {
-                m3.inverse().transpose()
+                let inv_t = m3.inverse().transpose();
+                if det < 0.0 {
+                    inv_t * -1.0
+                } else {
+                    inv_t
+                }
             } else {
                 m3
             };
             let tn = normal_mat * Vec3::from(norms[v]);
             norms[v] = normalize3(tn.to_array());
+        }
+    }
+
+    let mut neg_tris = 0usize;
+    let mut total_tris = 0usize;
+    for tri in indices.chunks_exact(3) {
+        total_tris += 1;
+        let mut neg_count = 0usize;
+        for &idx in tri {
+            if neg_det_verts.get(idx as usize).copied().unwrap_or(false) {
+                neg_count += 1;
+            }
+        }
+        if neg_count >= 2 {
+            neg_tris += 1;
+        }
+    }
+    if total_tris > 0 && neg_tris * 2 > total_tris {
+        for tri in indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
         }
     }
 }
@@ -3834,6 +4033,7 @@ fn parse_accessors(root: &JsonValue) -> Result<Vec<AccessorDef>, String> {
         let component_type = item
             .get_u32("componentType")
             .ok_or_else(|| "glTF accessor missing componentType".to_string())?;
+        let normalized = item.get_bool("normalized").unwrap_or(false);
         let count = item
             .get_usize("count")
             .ok_or_else(|| "glTF accessor missing count".to_string())?;
@@ -3877,6 +4077,7 @@ fn parse_accessors(root: &JsonValue) -> Result<Vec<AccessorDef>, String> {
             buffer_view,
             byte_offset,
             component_type,
+            normalized,
             count,
             accessor_type,
             sparse,
@@ -4032,6 +4233,82 @@ fn accessor_slice_params<'a>(
     Ok((Cow::Owned(dense), 0, elem_size, acc.count))
 }
 
+fn gltf_component_byte_size(component_type: u32) -> Result<usize, String> {
+    match component_type {
+        COMPONENT_BYTE | COMPONENT_UNSIGNED_BYTE => Ok(1),
+        COMPONENT_SHORT | COMPONENT_UNSIGNED_SHORT => Ok(2),
+        COMPONENT_FLOAT => Ok(4),
+        other => Err(format!("unsupported glTF vector componentType: {other}")),
+    }
+}
+
+fn decode_gltf_component_f32(
+    bytes: &[u8],
+    off: usize,
+    component_type: u32,
+    normalized: bool,
+) -> Result<f32, String> {
+    match component_type {
+        COMPONENT_FLOAT => read_f32_le(bytes, off),
+        COMPONENT_BYTE => {
+            let v = bytes
+                .get(off)
+                .copied()
+                .ok_or_else(|| "unexpected EOF reading glTF i8 component".to_string())?
+                as i8;
+            Ok(if normalized {
+                (f32::from(v) / 127.0).max(-1.0)
+            } else {
+                f32::from(v)
+            })
+        }
+        COMPONENT_UNSIGNED_BYTE => {
+            let v = bytes
+                .get(off)
+                .copied()
+                .ok_or_else(|| "unexpected EOF reading glTF u8 component".to_string())?;
+            Ok(if normalized {
+                f32::from(v) / 255.0
+            } else {
+                f32::from(v)
+            })
+        }
+        COMPONENT_SHORT => {
+            let b0 = bytes
+                .get(off)
+                .copied()
+                .ok_or_else(|| "unexpected EOF reading glTF i16 component".to_string())?;
+            let b1 = bytes
+                .get(off + 1)
+                .copied()
+                .ok_or_else(|| "unexpected EOF reading glTF i16 component".to_string())?;
+            let v = i16::from_le_bytes([b0, b1]);
+            Ok(if normalized {
+                (f32::from(v) / 32767.0).max(-1.0)
+            } else {
+                f32::from(v)
+            })
+        }
+        COMPONENT_UNSIGNED_SHORT => {
+            let b0 = bytes
+                .get(off)
+                .copied()
+                .ok_or_else(|| "unexpected EOF reading glTF u16 component".to_string())?;
+            let b1 = bytes
+                .get(off + 1)
+                .copied()
+                .ok_or_else(|| "unexpected EOF reading glTF u16 component".to_string())?;
+            let v = u16::from_le_bytes([b0, b1]);
+            Ok(if normalized {
+                f32::from(v) / 65535.0
+            } else {
+                f32::from(v)
+            })
+        }
+        other => Err(format!("unsupported glTF vector componentType: {other}")),
+    }
+}
+
 fn read_vec3_accessor(
     acc_idx: usize,
     accessors: &[AccessorDef],
@@ -4041,18 +4318,29 @@ fn read_vec3_accessor(
     let acc = accessors
         .get(acc_idx)
         .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
-    if acc.component_type != COMPONENT_FLOAT || acc.accessor_type != "VEC3" {
-        return Err("glTF VEC3 accessor must use FLOAT componentType".to_string());
+    if acc.accessor_type != "VEC3" {
+        return Err("glTF VEC3 accessor must have VEC3 type".to_string());
     }
+    let comp_size = gltf_component_byte_size(acc.component_type)?;
     let (bin_data, start, stride, count) =
-        accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 12)?;
+        accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comp_size * 3)?;
     let bytes = bin_data.as_ref();
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = start + i * stride;
-        let x = read_f32_le(bytes, off)?;
-        let y = read_f32_le(bytes, off + 4)?;
-        let z = read_f32_le(bytes, off + 8)?;
+        let x = decode_gltf_component_f32(bytes, off, acc.component_type, acc.normalized)?;
+        let y = decode_gltf_component_f32(
+            bytes,
+            off + comp_size,
+            acc.component_type,
+            acc.normalized,
+        )?;
+        let z = decode_gltf_component_f32(
+            bytes,
+            off + comp_size * 2,
+            acc.component_type,
+            acc.normalized,
+        )?;
         out.push([x, y, z]);
     }
     Ok(out)
@@ -4070,48 +4358,23 @@ fn read_vec2_accessor(
     if acc.accessor_type != "VEC2" {
         return Err("glTF TEXCOORD accessor must have VEC2 type".to_string());
     }
-    match acc.component_type {
-        COMPONENT_FLOAT => {
-            let (bin_data, start, stride, count) =
-                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 8)?;
-            let bytes = bin_data.as_ref();
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = start + i * stride;
-                let u = read_f32_le(bytes, off)?;
-                let v = read_f32_le(bytes, off + 4)?;
-                out.push([u, v]);
-            }
-            Ok(out)
-        }
-        COMPONENT_UNSIGNED_BYTE => {
-            let (bin_data, start, stride, count) =
-                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 2)?;
-            let bytes = bin_data.as_ref();
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = start + i * stride;
-                let u = f32::from(bytes[off]) / 255.0;
-                let v = f32::from(bytes[off + 1]) / 255.0;
-                out.push([u, v]);
-            }
-            Ok(out)
-        }
-        COMPONENT_UNSIGNED_SHORT => {
-            let (bin_data, start, stride, count) =
-                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 4)?;
-            let bytes = bin_data.as_ref();
-            let mut out = Vec::with_capacity(count);
-            for i in 0..count {
-                let off = start + i * stride;
-                let u = f32::from(u16::from_le_bytes([bytes[off], bytes[off + 1]])) / 65535.0;
-                let v = f32::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]])) / 65535.0;
-                out.push([u, v]);
-            }
-            Ok(out)
-        }
-        other => Err(format!("unsupported glTF VEC2 componentType: {other}")),
+    let comp_size = gltf_component_byte_size(acc.component_type)?;
+    let (bin_data, start, stride, count) =
+        accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comp_size * 2)?;
+    let bytes = bin_data.as_ref();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = start + i * stride;
+        let u = decode_gltf_component_f32(bytes, off, acc.component_type, acc.normalized)?;
+        let v = decode_gltf_component_f32(
+            bytes,
+            off + comp_size,
+            acc.component_type,
+            acc.normalized,
+        )?;
+        out.push([u, v]);
     }
+    Ok(out)
 }
 
 fn read_color_accessor(
@@ -10175,7 +10438,13 @@ f 2/2 4/4 3/3
         assert_eq!(scene.materials.len(), 1);
         let mat = &scene.materials[0];
         assert_eq!(mat.albedo_tex_index, Some(0));
-        assert_eq!(mat.orm_tex_index, Some(1));
+        assert_eq!(mat.orm_tex_index, None);
+        assert_eq!(
+            mat.custom_properties
+                .get("khr_specular_glossiness_texture")
+                .map(String::as_str),
+            Some("true")
+        );
         assert!((mat.roughness - 0.2).abs() < 1e-5);
     }
 
@@ -10413,6 +10682,347 @@ Connections: {
             compute_scene_root_normalization([0.0, 0.0, 0.0], [0.01, 0.005, 0.005], true);
         assert!((scale_tiny - 100.0).abs() < 1e-4);
     }
+    #[test]
+    fn gltf_negative_determinant_skinning_preserves_normals_and_flips_winding() {
+        let mut positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut normals = vec![[0.0, 0.0, 1.0]; 3];
+        let mut indices = vec![0u32, 1, 2];
+        let joints = vec![[0u16, 0, 0, 0]; 3];
+        let weights = vec![[1.0f32, 0.0, 0.0, 0.0]; 3];
+        let skin = SkinDef {
+            joints: vec![0],
+            inverse_bind_matrices: vec![Mat4::IDENTITY],
+        };
+        let mirrored_world = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        apply_gltf_bind_pose_skinning(
+            &mut positions,
+            Some(&mut normals),
+            &mut indices,
+            &joints,
+            &weights,
+            &skin,
+            &[mirrored_world],
+        );
+        assert_eq!(indices, vec![0, 2, 1]);
+        assert!((positions[1][0] - (-1.0)).abs() < 1e-5);
+        for n in &normals {
+            assert!(n[2] < -0.99);
+        }
+    }
+
+    #[test]
+    fn gltf_bind_pose_repair_fixes_anomalous_non_uniform_ibm_and_preserves_valid_rigs() {
+        let mut positions = Vec::new();
+        let mut joints = Vec::new();
+        let mut weights = Vec::new();
+        for i in 0..12 {
+            let t = i as f32 / 11.0;
+            positions.push([0.0, t * 2.0, (t - 0.5) * 0.4]);
+            let j = if i < 6 { 0u16 } else { 1u16 };
+            joints.push([j, 0, 0, 0]);
+            weights.push([1.0, 0.0, 0.0, 0.0]);
+        }
+        let valid_skin = SkinDef {
+            joints: vec![0, 1],
+            inverse_bind_matrices: vec![
+                Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)),
+                Mat4::from_translation(Vec3::new(0.0, -1.5, 0.0)),
+            ],
+        };
+        let valid_worlds = vec![
+            Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, 1.5, 0.0)),
+        ];
+        let (s_valid, o_valid) = compute_bind_pose_offset_correction(
+            &positions,
+            &joints,
+            &weights,
+            &valid_skin,
+            &valid_worlds,
+        );
+        assert!((s_valid - Vec3::ONE).length() < 1e-6);
+        assert!(o_valid.length() < 1e-6);
+
+        let bad_col_scale = Vec3::new(0.785, 0.710, 1.222);
+        let shift = Vec3::new(10.0, -5.0, 20.0);
+        let bad_ibm_0 =
+            Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)) * Mat4::from_scale(bad_col_scale);
+        let bad_ibm_1 =
+            Mat4::from_translation(Vec3::new(0.0, -1.5, 0.0)) * Mat4::from_scale(bad_col_scale);
+        let bad_skin = SkinDef {
+            joints: vec![0, 1],
+            inverse_bind_matrices: vec![bad_ibm_0, bad_ibm_1],
+        };
+        let shifted_positions: Vec<[f32; 3]> = positions
+            .iter()
+            .map(|p| (Vec3::from(*p) + shift).to_array())
+            .collect();
+        let (s_bad, _o_bad) = compute_bind_pose_offset_correction(
+            &shifted_positions,
+            &joints,
+            &weights,
+            &bad_skin,
+            &valid_worlds,
+        );
+        assert!((s_bad.x - 1.0 / 0.785).abs() < 1e-3);
+        assert!((s_bad.y - 1.0 / 0.710).abs() < 1e-3);
+        assert!((s_bad.z - 1.0 / 1.222).abs() < 1e-3);
+    }
+
+    #[test]
+    fn gltf_khr_mesh_quantization_reads_all_integer_vec3_and_vec2_types() {
+        let mut bin = Vec::new();
+        let pos_i16_off = bin.len();
+        for v in [0i16, 0, 0, 1000, 0, 0, 0, 2000, 0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let norm_i8_off = bin.len();
+        for v in [0i8, 0, 127, 0, 0, 127, 0, 0, -128] {
+            bin.push(v as u8);
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let uv_i16_norm_off = bin.len();
+        for v in [0i16, 0, 32767, 0, -32768, 32767] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let uv_u8_raw_off = bin.len();
+        for v in [0u8, 1, 2, 3, 4, 5] {
+            bin.push(v);
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let idx_off = bin.len();
+        for idx in [0u16, 1, 2] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "extensionsUsed":["KHR_mesh_quantization"],
+                "extensionsRequired":["KHR_mesh_quantization"],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":{},"byteLength":18}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":9}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":12}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5122,"count":3,"type":"VEC3","normalized":false}},
+                    {{"bufferView":1,"componentType":5120,"count":3,"type":"VEC3","normalized":true}},
+                    {{"bufferView":2,"componentType":5122,"count":3,"type":"VEC2","normalized":true}},
+                    {{"bufferView":3,"componentType":5121,"count":3,"type":"VEC2","normalized":false}},
+                    {{"bufferView":4,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "meshes":[{{
+                    "primitives":[{{
+                        "attributes":{{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2}},
+                        "indices":4
+                    }}]
+                }}]
+            }}"#,
+            bin.len(),
+            pos_i16_off,
+            norm_i8_off,
+            uv_i16_norm_off,
+            uv_u8_raw_off,
+            idx_off,
+        );
+
+        let glb = wrap_glb(json, bin.clone());
+        let scene = load_glb_scene_bytes(&glb, "Quantized").unwrap();
+        assert_eq!(scene.submeshes.len(), 1);
+        let mesh = &scene.submeshes[0].mesh;
+        assert_eq!(mesh.positions.len(), 3);
+        assert!(((mesh.positions[1][0] - mesh.positions[0][0]) - 1000.0).abs() < 1e-4);
+        assert!(((mesh.positions[2][1] - mesh.positions[0][1]) - 2000.0).abs() < 1e-4);
+        assert!((mesh.normals[0][2] - 1.0).abs() < 1e-4);
+        assert!((mesh.normals[2][2] - (-1.0)).abs() < 1e-4);
+        assert!((mesh.uvs[1][0] - 1.0).abs() < 1e-4);
+        assert!((mesh.uvs[2][0] - (-1.0)).abs() < 1e-4);
+        assert!((mesh.uvs[2][1] - 1.0).abs() < 1e-4);
+
+        let accessors = vec![
+            AccessorDef {
+                buffer_view: Some(0),
+                byte_offset: 0,
+                component_type: COMPONENT_UNSIGNED_BYTE,
+                normalized: false,
+                count: 3,
+                accessor_type: "VEC2".to_string(),
+                sparse: None,
+            },
+            AccessorDef {
+                buffer_view: Some(1),
+                byte_offset: 0,
+                component_type: COMPONENT_UNSIGNED_SHORT,
+                normalized: true,
+                count: 1,
+                accessor_type: "VEC3".to_string(),
+                sparse: None,
+            },
+        ];
+        let mut raw_buf = vec![0u8, 1, 2, 3, 4, 5];
+        let u16_off = raw_buf.len();
+        for v in [0u16, 32768, 65535] {
+            raw_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let bvs = vec![
+            BufferViewDef {
+                buffer: 0,
+                byte_offset: 0,
+                byte_length: 6,
+                byte_stride: None,
+            },
+            BufferViewDef {
+                buffer: 0,
+                byte_offset: u16_off,
+                byte_length: 6,
+                byte_stride: None,
+            },
+        ];
+        let bufs = vec![raw_buf];
+        let uvs_raw = read_vec2_accessor(0, &accessors, &bvs, &bufs).unwrap();
+        assert_eq!(uvs_raw, vec![[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]]);
+        let pos_u16 = read_vec3_accessor(1, &accessors, &bvs, &bufs).unwrap();
+        assert!((pos_u16[0][0] - 0.0).abs() < 1e-5);
+        assert!((pos_u16[0][1] - (32768.0 / 65535.0)).abs() < 1e-5);
+        assert!((pos_u16[0][2] - 1.0).abs() < 1e-5);
+    }
+    #[test]
+    fn real_sketchfab_unity_fbx_glbs_have_accurate_proportions_and_alignment() {
+        let compute_scene_worlds = |scene: &ImportedScene| -> Vec<Mat4> {
+            let n = scene.nodes.len();
+            let locals: Vec<Mat4> = scene
+                .nodes
+                .iter()
+                .map(|node| {
+                    Mat4::from_scale_rotation_translation(
+                        Vec3::from(node.scale),
+                        euler_yxz_deg_to_quat(node.rotation_deg),
+                        Vec3::from(node.translation),
+                    )
+                })
+                .collect();
+            let mut worlds = vec![Mat4::IDENTITY; n];
+            for i in 0..n {
+                let mut m = locals[i];
+                let mut cur = scene.nodes[i].parent;
+                let mut depth = 0usize;
+                while let Some(p) = cur {
+                    m = locals[p] * m;
+                    cur = scene.nodes[p].parent;
+                    depth += 1;
+                    if depth > 128 {
+                        break;
+                    }
+                }
+                worlds[i] = m;
+            }
+            worlds
+        };
+
+        let slendrina_path = std::path::Path::new(
+            "/working_dir/c_faf722887b3feb68/user_uploaded_files/ttl=63d/user_uploaded/slendrinas_mother_in_christmas_theme.glb",
+        );
+        if slendrina_path.exists() {
+            let scene = load_model_scene(slendrina_path).unwrap();
+            let worlds = compute_scene_worlds(&scene);
+            let mut skinned_min = Vec3::splat(f32::INFINITY);
+            let mut skinned_max = Vec3::splat(f32::NEG_INFINITY);
+            let mut shadow_y = None;
+            for (ni, node) in scene.nodes.iter().enumerate() {
+                for &sub_idx in &node.submesh_indices {
+                    let sub = &scene.submeshes[sub_idx];
+                    let m = worlds[ni];
+                    let mut wmin = Vec3::splat(f32::INFINITY);
+                    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+                    for &p in &sub.mesh.positions {
+                        let wp = m.transform_point3(Vec3::from(p));
+                        wmin = wmin.min(wp);
+                        wmax = wmax.max(wp);
+                    }
+                    if sub.mesh.positions.len() > 1000 {
+                        skinned_min = skinned_min.min(wmin);
+                        skinned_max = skinned_max.max(wmax);
+                    } else {
+                        shadow_y = Some(wmin.y);
+                    }
+                }
+            }
+            let ext = skinned_max - skinned_min;
+            let sy = shadow_y.unwrap();
+            eprintln!(
+                "SLENDRINA: skinned_min={:?} skinned_max={:?} ext={:?} shadow_y={:.5} hem_gap={:.5}",
+                skinned_min,
+                skinned_max,
+                ext,
+                sy,
+                (skinned_min.y - sy).abs()
+            );
+            assert!((skinned_min.y - sy).abs() < ext.y * 0.05);
+            assert!(ext.y > ext.z * 1.2);
+        }
+
+        let granny_path = std::path::Path::new(
+            "/working_dir/c_faf722887b3feb68/user_uploaded_files/ttl=63d/user_uploaded/granny_7.glb",
+        );
+        if granny_path.exists() {
+            let scene = load_model_scene(granny_path).unwrap();
+            let worlds = compute_scene_worlds(&scene);
+            let mut skinned_min = Vec3::splat(f32::INFINITY);
+            let mut skinned_max = Vec3::splat(f32::NEG_INFINITY);
+            let mut leg_min_y = f32::INFINITY;
+            let mut leg_max_y = f32::NEG_INFINITY;
+            let mut eye_min_y = f32::INFINITY;
+            let mut eye_max_y = f32::NEG_INFINITY;
+            let mut hat_min_y = f32::INFINITY;
+            for (ni, node) in scene.nodes.iter().enumerate() {
+                for &sub_idx in &node.submesh_indices {
+                    let sub = &scene.submeshes[sub_idx];
+                    let m = worlds[ni];
+                    let mut wmin = Vec3::splat(f32::INFINITY);
+                    let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+                    for &p in &sub.mesh.positions {
+                        let wp = m.transform_point3(Vec3::from(p));
+                        wmin = wmin.min(wp);
+                        wmax = wmax.max(wp);
+                    }
+                    let lname = node.name.to_ascii_lowercase();
+                    if sub.mesh.positions.len() > 2000 {
+                        skinned_min = skinned_min.min(wmin);
+                        skinned_max = skinned_max.max(wmax);
+                    } else if lname.contains("leg") {
+                        leg_min_y = leg_min_y.min(wmin.y);
+                        leg_max_y = leg_max_y.max(wmax.y);
+                    } else if lname.contains("eyes_eye") {
+                        eye_min_y = eye_min_y.min(wmin.y);
+                        eye_max_y = eye_max_y.max(wmax.y);
+                    } else if lname.contains("hat") {
+                        hat_min_y = hat_min_y.min(wmin.y);
+                    }
+                }
+            }
+            let ext = skinned_max - skinned_min;
+            eprintln!(
+                "GRANNY: skinned_min={:?} skinned_max={:?} ext={:?} legs_y=[{:.5},{:.5}] eyes_y=[{:.5},{:.5}] hat_min_y={:.5}",
+                skinned_min, skinned_max, ext, leg_min_y, leg_max_y, eye_min_y, eye_max_y, hat_min_y
+            );
+            assert!(skinned_min.y >= leg_min_y && skinned_min.y <= leg_max_y);
+            assert!(skinned_max.y >= eye_max_y);
+            assert!((skinned_max.y - hat_min_y).abs() < ext.y * 0.10);
+            assert!(ext.y > ext.z * 1.2);
+        }
+    }
 }
-
-
