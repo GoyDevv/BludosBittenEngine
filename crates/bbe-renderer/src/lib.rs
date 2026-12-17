@@ -48,7 +48,7 @@ pub use texture_cache::{
 pub use vulkan_live::{
     CustomPostFxPassSpec, DebugWireframeCollider, LiveParticle, LiveSceneParams, OutlineVertex,
     PbrMaterialUniform, PlaytestCameraOverride, SceneObjectMaterial, VulkanLiveRenderer,
-    build_selection_outline_mesh, validate_custom_postfx_wgsl,
+    build_selection_outline_mesh, format_material_diag_line, validate_custom_postfx_wgsl,
 };
 
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]

@@ -27,7 +27,7 @@ use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
 use bbe_core::{Mat4, Quat, Vec3};
 use std::f32::consts::{PI, TAU};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::CStr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -131,6 +131,28 @@ impl Default for SceneObjectMaterial {
 }
 
 pub const DEFAULT_CULL_MASK: u32 = 0x000F_FFFF;
+
+pub fn format_material_diag_line(
+    slot: usize,
+    max_slots: usize,
+    overflow: bool,
+    mat: &SceneObjectMaterial,
+    albedo_status: &str,
+) -> String {
+    format!(
+        "[MAT_DIAG] slot={}/{} overflow={} albedo_path={} decode_upload={} base_color=[{:.3},{:.3},{:.3}] metallic={:.3} roughness={:.3}",
+        slot,
+        max_slots,
+        overflow,
+        mat.albedo_tex_path.as_deref().unwrap_or("<none>"),
+        albedo_status,
+        mat.base_color[0],
+        mat.base_color[1],
+        mat.base_color[2],
+        mat.metallic,
+        mat.roughness,
+    )
+}
 
 pub fn compute_lod_bias_offset(lod_bias: f32) -> f32 {
     let clamped = lod_bias.clamp(0.001, 128.0);
@@ -1382,6 +1404,8 @@ pub struct VulkanLiveRenderer {
     scratch_opaque_order: Vec<usize>,
     scratch_blend_indices: Vec<BlendDrawItem>,
     scratch_selected_custom_outlines: Vec<(String, [[f32; 4]; 4])>,
+    logged_material_diag: HashSet<String>,
+    pending_material_diag: Vec<String>,
     pub quirks: DeviceQuirks,
 }
 
@@ -3184,8 +3208,19 @@ impl VulkanLiveRenderer {
             scratch_opaque_order: Vec::new(),
             scratch_blend_indices: Vec::new(),
             scratch_selected_custom_outlines: Vec::new(),
+            logged_material_diag: HashSet::new(),
+            pending_material_diag: Vec::new(),
             quirks,
         })
+    }
+
+    pub fn take_material_diag_logs(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_material_diag)
+    }
+
+    pub fn reset_material_diag_logs(&mut self) {
+        self.logged_material_diag.clear();
+        self.pending_material_diag.clear();
     }
 
     pub fn set_params(&mut self, params: LiveSceneParams) {
@@ -5544,6 +5579,19 @@ impl VulkanLiveRenderer {
             return existing_slot;
         }
         if *next_slot >= MAX_MATERIAL_SLOTS {
+            let line = format_material_diag_line(
+                *next_slot,
+                MAX_MATERIAL_SLOTS,
+                true,
+                mat,
+                "slot_overflow_fallback_0",
+            );
+            if self.logged_material_diag.insert(line.clone()) {
+                if self.pending_material_diag.len() < 512 {
+                    self.pending_material_diag.push(line.clone());
+                }
+                eprintln!("{line}");
+            }
             return 0;
         }
         let slot = *next_slot;
@@ -5563,6 +5611,24 @@ impl VulkanLiveRenderer {
             },
             None => (self.texture_cache.white_view(), false),
         };
+        let albedo_status = mat
+            .albedo_tex_path
+            .as_deref()
+            .map(|p| self.texture_cache.status_for(p, TextureColorSpace::Srgb))
+            .unwrap_or_else(|| "none".to_string());
+        let diag_line = format_material_diag_line(
+            slot,
+            MAX_MATERIAL_SLOTS,
+            false,
+            mat,
+            &albedo_status,
+        );
+        if self.logged_material_diag.insert(diag_line.clone()) {
+            if self.pending_material_diag.len() < 512 {
+                self.pending_material_diag.push(diag_line.clone());
+            }
+            eprintln!("{diag_line}");
+        }
         let (emission_view, has_emission) = match mat.emission_tex_path.as_deref() {
             Some(p) => match self.texture_cache.get_or_load_with_space(
                 &self.instance,
@@ -10053,6 +10119,66 @@ mod tests {
         assert!(blend.iter().any(|b| b.idx == 0 && b.is_overlay));
         assert!(blend.iter().any(|b| b.idx == 1 && !b.is_overlay));
         assert!(!blend.iter().any(|b| b.idx == 2));
+    }
+
+    #[test]
+    fn format_material_diag_line_ok_case() {
+        let mut mat = super::SceneObjectMaterial::default();
+        mat.albedo_tex_path = Some("assets/wood_albedo.png".to_string());
+        mat.base_color = [0.8, 0.5, 0.25];
+        mat.metallic = 0.1;
+        mat.roughness = 0.65;
+        let line = super::format_material_diag_line(
+            3,
+            super::MAX_MATERIAL_SLOTS,
+            false,
+            &mat,
+            "ok(512x512, mips=10)",
+        );
+        assert_eq!(
+            line,
+            "[MAT_DIAG] slot=3/64 overflow=false albedo_path=assets/wood_albedo.png decode_upload=ok(512x512, mips=10) base_color=[0.800,0.500,0.250] metallic=0.100 roughness=0.650"
+        );
+    }
+
+    #[test]
+    fn format_material_diag_line_decode_error_case() {
+        let mut mat = super::SceneObjectMaterial::default();
+        mat.albedo_tex_path = Some("assets/corrupt.ktx".to_string());
+        mat.base_color = [1.0, 1.0, 1.0];
+        mat.metallic = 0.0;
+        mat.roughness = 0.9;
+        let line = super::format_material_diag_line(
+            7,
+            super::MAX_MATERIAL_SLOTS,
+            false,
+            &mat,
+            "err_decode(failed to decode image bytes: unsupported)",
+        );
+        assert_eq!(
+            line,
+            "[MAT_DIAG] slot=7/64 overflow=false albedo_path=assets/corrupt.ktx decode_upload=err_decode(failed to decode image bytes: unsupported) base_color=[1.000,1.000,1.000] metallic=0.000 roughness=0.900"
+        );
+    }
+
+    #[test]
+    fn format_material_diag_line_slot_overflow_case() {
+        let mut mat = super::SceneObjectMaterial::default();
+        mat.albedo_tex_path = None;
+        mat.base_color = [0.2, 0.3, 0.4];
+        mat.metallic = 0.5;
+        mat.roughness = 0.3;
+        let line = super::format_material_diag_line(
+            64,
+            super::MAX_MATERIAL_SLOTS,
+            true,
+            &mat,
+            "slot_overflow_fallback_0",
+        );
+        assert_eq!(
+            line,
+            "[MAT_DIAG] slot=64/64 overflow=true albedo_path=<none> decode_upload=slot_overflow_fallback_0 base_color=[0.200,0.300,0.400] metallic=0.500 roughness=0.300"
+        );
     }
 }
 

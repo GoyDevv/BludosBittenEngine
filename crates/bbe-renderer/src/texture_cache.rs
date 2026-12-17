@@ -158,6 +158,7 @@ pub struct GpuTextureCache {
     max_anisotropy: f32,
     entries: HashMap<(String, TextureColorSpace), CachedTextureEntry>,
     failed_paths: HashSet<(String, TextureColorSpace)>,
+    status_by_key: HashMap<(String, TextureColorSpace), String>,
     deferred_destroy: Vec<DeferredDestroyItem>,
     access_counter: u64,
     current_frame: u64,
@@ -292,6 +293,7 @@ impl GpuTextureCache {
             max_anisotropy: clamped_anisotropy,
             entries: HashMap::new(),
             failed_paths: HashSet::new(),
+            status_by_key: HashMap::new(),
             deferred_destroy: Vec::new(),
             access_counter: 0,
             current_frame: 0,
@@ -353,6 +355,13 @@ impl GpuTextureCache {
 
     pub fn pending_destroy_count(&self) -> usize {
         self.deferred_destroy.len()
+    }
+
+    pub fn status_for(&self, path: &str, color_space: TextureColorSpace) -> String {
+        self.status_by_key
+            .get(&(path.to_string(), color_space))
+            .cloned()
+            .unwrap_or_else(|| "none".to_string())
     }
 
     pub fn begin_frame(&mut self, device: &ash::Device, frame_index: u64) {
@@ -430,10 +439,22 @@ impl GpuTextureCache {
         if self.failed_paths.contains(&key) {
             return None;
         }
-        let decoded = match decode_image_file(Path::new(path)) {
+        let bytes = match std::fs::read(Path::new(path)) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status_by_key
+                    .insert(key.clone(), format!("err_read({e})"));
+                eprintln!("texture_cache: failed to read '{}': {}", path, e);
+                self.failed_paths.insert(key);
+                return None;
+            }
+        };
+        let decoded = match decode_image_bytes(&bytes) {
             Ok(tex) => tex,
-            Err(err) => {
-                eprintln!("texture_cache: failed to load '{}': {}", path, err);
+            Err(e) => {
+                self.status_by_key
+                    .insert(key.clone(), format!("err_decode({e})"));
+                eprintln!("texture_cache: failed to decode '{}': {}", path, e);
                 self.failed_paths.insert(key);
                 return None;
             }
@@ -448,6 +469,11 @@ impl GpuTextureCache {
             color_space,
         ) {
             Ok(gpu_tex) => {
+                let mip_levels = gpu_tex.mip_levels;
+                self.status_by_key.insert(
+                    key.clone(),
+                    format!("ok({}x{}, mips={})", decoded.width, decoded.height, mip_levels),
+                );
                 self.evict_if_full();
                 let view = gpu_tex.view;
                 self.entries.insert(
@@ -459,8 +485,10 @@ impl GpuTextureCache {
                 );
                 Some(view)
             }
-            Err(err) => {
-                eprintln!("texture_cache: failed to upload '{}': {:?}", path, err);
+            Err(e) => {
+                self.status_by_key
+                    .insert(key.clone(), format!("err_upload({e:?})"));
+                eprintln!("texture_cache: failed to upload '{}': {:?}", path, e);
                 self.failed_paths.insert(key);
                 None
             }
@@ -533,6 +561,7 @@ impl GpuTextureCache {
         for space in [TextureColorSpace::Srgb, TextureColorSpace::Linear] {
             let key = (path.to_string(), space);
             self.failed_paths.remove(&key);
+            self.status_by_key.remove(&key);
             if let Some(old) = self.entries.remove(&key) {
                 self.deferred_destroy.push(DeferredDestroyItem {
                     retire_frame: self.current_frame.saturating_add(3),
@@ -555,6 +584,7 @@ impl GpuTextureCache {
                 destroy_gpu_texture(device, &item.texture);
             }
             self.failed_paths.clear();
+            self.status_by_key.clear();
             destroy_gpu_texture(device, &self.white_linear_default);
             destroy_gpu_texture(device, &self.flat_normal_default);
             destroy_gpu_texture(device, &self.black_default);

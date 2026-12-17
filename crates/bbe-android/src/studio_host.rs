@@ -722,6 +722,12 @@ impl StudioHost {
         }
         self.loaded_custom_meshes.clear();
         self.failed_mesh_paths.clear();
+        #[cfg(target_os = "android")]
+        if let Some(backend) = self.renderer.as_mut() {
+            if let super::LiveBackend::Vulkan(vk) = &mut backend.0 {
+                vk.reset_material_diag_logs();
+            }
+        }
         match self.ui.active_project.clone() {
             Some(proj) => {
                 crate::crash_guard::set_active_project(Some(&proj));
@@ -4453,6 +4459,7 @@ impl StudioHost {
 
         #[cfg(target_os = "android")]
         {
+            let mut mat_diag_logs = Vec::new();
             if let Some(backend) = self.renderer.as_mut() {
                 match &mut backend.0 {
                     super::LiveBackend::Vulkan(v) => {
@@ -4465,6 +4472,7 @@ impl StudioHost {
                         ) {
                             self.ui.log_error(format!("Vulkan render error: {err}"));
                         }
+                        mat_diag_logs = v.take_material_diag_logs();
                     }
                     super::LiveBackend::Gles(_) => {
                         backend.0.render_frame_with_egui_layered(
@@ -4476,6 +4484,19 @@ impl StudioHost {
                         );
                     }
                 }
+            }
+            for line in mat_diag_logs {
+                crate::crash_guard::push_log("MAT_DIAG", &line);
+                if let Ok(c_msg) = std::ffi::CString::new(line.as_str()) {
+                    unsafe {
+                        ndk_sys::__android_log_write(
+                            ndk_sys::android_LogPriority::ANDROID_LOG_INFO.0 as i32,
+                            c"BBE_MAT".as_ptr(),
+                            c_msg.as_ptr(),
+                        );
+                    }
+                }
+                self.ui.log_info(line);
             }
             let fps_x10 = (self.smoothed_fps * 10.0).round().clamp(0.0, 2400.0) as u32;
             super::RENDER_FPS_X10.store(fps_x10, Ordering::Relaxed);
