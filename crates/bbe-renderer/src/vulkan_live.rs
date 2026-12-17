@@ -733,7 +733,7 @@ impl LiveSceneParams {
             let target = pos + rot * Vec3::NEG_Z;
             let up = (rot * Vec3::Y).normalize_or_zero();
             let view = Mat4::look_at_rh(pos, target, if up.length_squared() > 1e-4 { up } else { Vec3::Y });
-            let near = cam.near_clip.clamp(0.01, 10.0);
+            let near = cam.near_clip.clamp(0.05, 10.0);
             let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
             let fov = cam.fov_deg.clamp(20.0, 120.0).to_radians();
             let proj = Mat4::perspective_rh(fov, asp, near, far);
@@ -747,8 +747,8 @@ impl LiveSceneParams {
             let half_w = half_h * asp;
             Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, -200.0, 400.0)
         } else {
-            let max_near = self.camera_near.clamp(0.01, 10.0);
-            let near = (self.camera_dist * 0.04).clamp(0.01, max_near);
+            let max_near = self.camera_near.clamp(0.05, 10.0);
+            let near = (self.camera_dist * 0.04).clamp(0.05, max_near);
             let far = self.camera_far.max(near + 1.0).clamp(10.0, 4000.0);
             let fov = self.camera_fov_deg.clamp(20.0, 120.0).to_radians();
             Mat4::perspective_rh(fov, asp, near, far)
@@ -1310,7 +1310,7 @@ impl VulkanLiveRenderer {
         let hdr_format = select_hdr_format(&instance, physical_device, quirks.use_r11g11b10f_hdr);
         let ao_format = select_ao_format(&instance, physical_device);
         let depth_format =
-            select_sampled_depth_format(&instance, physical_device, matches!(quirks.tier, DeviceTier::Low));
+            select_sampled_depth_format(&instance, physical_device, false);
 
         let pool_ci = vk::CommandPoolCreateInfo::default()
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
@@ -6095,14 +6095,14 @@ fn build_postfx_uniform(
         None => [0.0, 0.0, 1.0, 1.0],
     };
     let (near_plane, far_plane, is_ortho) = if let Some(cam) = params.active_camera_override {
-        let near = cam.near_clip.clamp(0.01, 10.0);
+        let near = cam.near_clip.clamp(0.05, 10.0);
         let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
         (near, far, 0.0)
     } else if params.is_ortho {
         (-200.0, 400.0, 1.0)
     } else {
-        let max_near = params.camera_near.clamp(0.01, 10.0);
-        let near = (params.camera_dist * 0.04).clamp(0.01, max_near);
+        let max_near = params.camera_near.clamp(0.05, 10.0);
+        let near = (params.camera_dist * 0.04).clamp(0.05, max_near);
         let far = params.camera_far.max(near + 1.0).clamp(10.0, 4000.0);
         (near, far, 0.0)
     };
@@ -6170,7 +6170,7 @@ fn build_ao_uniform(
     let aspect = (vp_w / vp_h).max(1e-4);
     let (near_p, far_p, proj_x, proj_y, is_ortho) = if let Some(cam) = params.active_camera_override
     {
-        let near = cam.near_clip.clamp(0.01, 10.0);
+        let near = cam.near_clip.clamp(0.05, 10.0);
         let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
         let tan_y = (cam.fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
         (near, far, tan_y * aspect, tan_y, 0.0)
@@ -6178,7 +6178,8 @@ fn build_ao_uniform(
         let half_h = (params.camera_dist * 0.42).clamp(0.5, 80.0);
         (-200.0, 400.0, half_h * aspect, half_h, 1.0)
     } else {
-        let near = params.camera_near.clamp(0.01, 10.0);
+        let max_near = params.camera_near.clamp(0.05, 10.0);
+        let near = (params.camera_dist * 0.04).clamp(0.05, max_near);
         let far = params.camera_far.max(near + 1.0).clamp(10.0, 4000.0);
         let tan_y = (params.camera_fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
         (near, far, tan_y * aspect, tan_y, 0.0)
@@ -9038,7 +9039,7 @@ mod tests {
             [0.0; 4],
         );
         assert_eq!(pfx_no_bloom.post_params_b[2], 0.0);
-        assert!((pfx_no_bloom.near_plane - 0.014).abs() < 1e-5);
+        assert!((pfx_no_bloom.near_plane - 0.05).abs() < 1e-5);
 
         let vp = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
         let planes = super::extract_frustum_planes(&vp);
