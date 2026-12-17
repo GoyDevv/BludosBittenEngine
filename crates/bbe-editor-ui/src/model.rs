@@ -1,3 +1,4 @@
+use bbe_engine::gizmo::{Mat4, Quat, Vec3, Vec4};
 use bbe_renderer::mesh::PrimitiveShape;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -2424,12 +2425,36 @@ impl SceneDocument {
             .collect()
     }
 
+    pub fn world_matrix(&self, node_id: u32) -> Mat4 {
+        let mut chain = Vec::new();
+        let mut cur = Some(node_id);
+        let mut guard = 0usize;
+        while let Some(nid) = cur {
+            if guard >= 128 {
+                break;
+            }
+            guard += 1;
+            let Some(node) = self.node_by_id(nid) else {
+                break;
+            };
+            if node.kind != NodeKind::Environment {
+                chain.push(node.transform.clone());
+            }
+            cur = node.parent_id;
+        }
+        let mut mat = Mat4::IDENTITY;
+        for t in chain.into_iter().rev() {
+            mat *= local_transform_matrix(&t);
+        }
+        mat
+    }
+
     pub fn world_transform(&self, node_id: u32) -> Transform3DProps {
         let mut chain = Vec::new();
         let mut cur = Some(node_id);
         let mut guard = 0usize;
         while let Some(nid) = cur {
-            if guard >= 32 {
+            if guard >= 128 {
                 break;
             }
             guard += 1;
@@ -2447,34 +2472,11 @@ impl SceneDocument {
         if chain.len() == 1 {
             return chain[0].clone();
         }
-        let mut wp = [0.0f32; 3];
-        let mut wq = [0.0f32, 0.0, 0.0, 1.0];
-        let mut ws = [1.0f32; 3];
+        let mut mat = Mat4::IDENTITY;
         for t in chain.into_iter().rev() {
-            let scaled = [
-                t.position[0] * ws[0],
-                t.position[1] * ws[1],
-                t.position[2] * ws[2],
-            ];
-            let rotated = quat_rotate_vec(wq, scaled);
-            wp = [
-                wp[0] + rotated[0],
-                wp[1] + rotated[1],
-                wp[2] + rotated[2],
-            ];
-            let lq = euler_yxz_deg_to_quat(t.rotation_deg);
-            wq = quat_normalize(quat_mul(wq, lq));
-            ws = [
-                ws[0] * t.scale[0],
-                ws[1] * t.scale[1],
-                ws[2] * t.scale[2],
-            ];
+            mat *= local_transform_matrix(&t);
         }
-        Transform3DProps {
-            position: wp,
-            rotation_deg: quat_to_euler_yxz_deg(wq),
-            scale: ws,
-        }
+        decompose_world_matrix(mat)
     }
 
     pub fn descendant_mesh_ids(&self, root_id: u32) -> Vec<u32> {
@@ -3267,6 +3269,65 @@ mod model_tests {
     }
 }
 
+fn local_transform_matrix(t: &Transform3DProps) -> Mat4 {
+    let q = bbe_engine::gizmo::euler_yxz_deg_to_quat(t.rotation_deg);
+    Mat4::from_scale_rotation_translation(
+        Vec3::from_array(t.scale),
+        q,
+        Vec3::from_array(t.position),
+    )
+}
+
+fn decompose_world_matrix(mat: Mat4) -> Transform3DProps {
+    let pos = mat.w_axis.truncate();
+    let c0 = mat.x_axis.truncate();
+    let c1 = mat.y_axis.truncate();
+    let c2 = mat.z_axis.truncate();
+
+    let mut sx = c0.length();
+    let mut sy = c1.length();
+    let mut sz = c2.length();
+
+    let det = c0.cross(c1).dot(c2);
+    let mut r0 = if sx > 1e-7 { c0 / sx } else { Vec3::X };
+    if det < 0.0 {
+        sx = -sx;
+        r0 = -r0;
+    }
+
+    let c1_orth = c1 - r0 * c1.dot(r0);
+    let r1_len = c1_orth.length();
+    let r1 = if r1_len > 1e-7 {
+        c1_orth / r1_len
+    } else {
+        let fallback = if r0.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        r0.cross(fallback).normalize_or_zero()
+    };
+    if sy <= 1e-7 {
+        sy = 0.0;
+    }
+
+    let r2 = r0.cross(r1).normalize_or_zero();
+    if sz <= 1e-7 {
+        sz = 0.0;
+    }
+
+    let rot_mat = Mat4::from_cols(
+        r0.extend(0.0),
+        r1.extend(0.0),
+        r2.extend(0.0),
+        Vec4::W,
+    );
+    let q = Quat::from_mat4(&rot_mat).normalize();
+    let rot_deg = bbe_engine::gizmo::quat_to_euler_yxz_deg(q);
+
+    Transform3DProps {
+        position: pos.to_array(),
+        rotation_deg: rot_deg,
+        scale: [sx, sy, sz],
+    }
+}
+
 fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [
         a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
@@ -3481,5 +3542,71 @@ mod wave1d_tests {
         let nr = scene.node_by_id(new_root).unwrap();
         assert_eq!(nr.prefab_source.as_deref(), Some("prefabs/test.json"));
         assert_eq!(scene.children_of(Some(new_root)).len(), 1);
+    }
+
+    #[test]
+    fn world_transform_mat4_non_uniform_and_negative_parent_scale_and_depth_128() {
+        let mut scene = SceneDocument::from_template("Mat4Test", "3D");
+        let p1 = scene.add_node(NodeKind::Node3D, None);
+        {
+            let p = scene.node_by_id_mut(p1).unwrap();
+            p.transform.position = [1.0, 2.0, 3.0];
+            p.transform.rotation_deg = [0.0, 0.0, 0.0];
+            p.transform.scale = [2.0, 1.0, 1.0];
+        }
+        let c1 = scene.add_node(NodeKind::Cube, Some(p1));
+        {
+            let c = scene.node_by_id_mut(c1).unwrap();
+            c.transform.position = [1.0, 0.0, 0.0];
+            c.transform.rotation_deg = [0.0, 90.0, 0.0];
+            c.transform.scale = [1.0, 1.0, 1.0];
+        }
+        let wt1 = scene.world_transform(c1);
+        assert!((wt1.position[0] - 3.0).abs() < 1e-4);
+        assert!((wt1.position[1] - 2.0).abs() < 1e-4);
+        assert!((wt1.position[2] - 3.0).abs() < 1e-4);
+        assert!((wt1.scale[0] - 1.0).abs() < 1e-4);
+        assert!((wt1.scale[1] - 1.0).abs() < 1e-4);
+        assert!((wt1.scale[2] - 2.0).abs() < 1e-4);
+
+        let wm1 = scene.world_matrix(c1);
+        let expected_tip = wm1.transform_point3(Vec3::new(0.0, 0.0, 1.0));
+        assert!((expected_tip.x - 5.0).abs() < 1e-4);
+
+        let mirror_p = scene.add_node(NodeKind::Node3D, None);
+        {
+            let p = scene.node_by_id_mut(mirror_p).unwrap();
+            p.transform.position = [0.0, 0.0, 0.0];
+            p.transform.rotation_deg = [0.0, 0.0, 0.0];
+            p.transform.scale = [-1.0, 1.0, 1.0];
+        }
+        let mirror_c = scene.add_node(NodeKind::Cube, Some(mirror_p));
+        {
+            let c = scene.node_by_id_mut(mirror_c).unwrap();
+            c.transform.position = [2.0, 0.5, 0.0];
+            c.transform.rotation_deg = [0.0, 0.0, 0.0];
+            c.transform.scale = [3.0, 4.0, 5.0];
+        }
+        let wt_mirror = scene.world_transform(mirror_c);
+        assert!((wt_mirror.position[0] - (-2.0)).abs() < 1e-4);
+        assert!((wt_mirror.scale[0] - (-3.0)).abs() < 1e-4);
+        assert!((wt_mirror.scale[1] - 4.0).abs() < 1e-4);
+        assert!((wt_mirror.scale[2] - 5.0).abs() < 1e-4);
+
+        let mut parent = None;
+        let mut last = 0u32;
+        for _ in 0..48 {
+            let nid = scene.add_node(NodeKind::Node3D, parent);
+            let n = scene.node_by_id_mut(nid).unwrap();
+            n.transform.position = [1.0, 0.0, 0.0];
+            n.transform.rotation_deg = [0.0, 0.0, 0.0];
+            n.transform.scale = [1.0, 1.0, 1.0];
+            parent = Some(nid);
+            last = nid;
+        }
+        let deep_wt = scene.world_transform(last);
+        assert!((deep_wt.position[0] - 48.0).abs() < 1e-3);
+        let deep_mat = scene.world_matrix(last);
+        assert!((deep_mat.w_axis.x - 48.0).abs() < 1e-3);
     }
 }

@@ -649,16 +649,24 @@ fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
 }
 
 fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3<f32>) -> vec3<f32> {
-    let dp1 = dpdx(world_pos);
-    let dp2 = -dpdy(world_pos);
-    let duv1 = dpdx(uv);
-    let duv2 = -dpdy(uv);
+    let raw_dp1 = dpdx(world_pos);
+    let raw_dp2 = dpdy(world_pos);
+    let raw_duv1 = dpdx(uv);
+    let raw_duv2 = dpdy(uv);
+    let dp_max = max(length(raw_dp1), length(raw_dp2));
+    let duv_max = max(length(raw_duv1), length(raw_duv2));
+    let inv_dp = 1.0 / max(dp_max, 1e-12);
+    let inv_duv = 1.0 / max(duv_max, 1e-12);
+    let dp1 = raw_dp1 * inv_dp;
+    let dp2 = raw_dp2 * inv_dp;
+    let duv1 = raw_duv1 * inv_duv;
+    let duv2 = raw_duv2 * inv_duv;
     let dp2perp = cross(dp2, n);
     let dp1perp = cross(n, dp1);
     let t = dp2perp * duv1.x + dp1perp * duv2.x;
     let b = dp2perp * duv1.y + dp1perp * duv2.y;
     let max_sq = max(dot(t, t), dot(b, b));
-    if (max_sq < 1e-10) {
+    if (max_sq < 1e-10 || dp_max < 1e-12 || duv_max < 1e-12) {
         return n;
     }
     let invmax = inverseSqrt(max_sq);
@@ -794,9 +802,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     var n = n_geom;
     if (material.tex_flags.z > 0.5) {
         let normal_scale = clamp(material.pbr_params.x, 0.0, 4.0);
-        var map_n = textureSampleBias(normal_tex, mat_sampler, mat_uv, lod_bias_offset).xyz * 2.0 - vec3<f32>(1.0);
-        map_n.x = map_n.x * normal_scale;
-        map_n.y = map_n.y * normal_scale;
+        let raw_n = textureSampleBias(normal_tex, mat_sampler, mat_uv, lod_bias_offset).xy * 2.0 - vec2<f32>(1.0);
+        let scaled_xy = raw_n * normal_scale;
+        let xy_len_sq = dot(scaled_xy, scaled_xy);
+        let clamped_xy = select(scaled_xy, scaled_xy * inverseSqrt(xy_len_sq) * 0.995, xy_len_sq > 0.99);
+        let map_z = sqrt(max(1.0 - dot(clamped_xy, clamped_xy), 1e-4));
+        let map_n = vec3<f32>(clamped_xy, map_z);
         n = perturb_normal(n_geom, in.world_pos, mat_uv, map_n);
     }
 

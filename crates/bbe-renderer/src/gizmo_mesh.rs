@@ -373,7 +373,7 @@ pub fn build_translate_gizmo_oriented(
         &mut indices,
         orig,
         rot,
-        0.060 * s,
+        0.038 * s,
         COLOR_CENTER,
         3.0,
     );
@@ -389,8 +389,8 @@ pub fn build_translate_gizmo_oriented(
             t0,
             t1,
             0.0,
-            0.78 * s,
-            0.026 * s,
+            0.85 * s,
+            0.017 * s,
             10,
             color,
             shader_axis,
@@ -402,9 +402,9 @@ pub fn build_translate_gizmo_oriented(
             axis,
             t0,
             t1,
-            0.78 * s,
+            0.85 * s,
             1.0 * s,
-            0.075 * s,
+            0.048 * s,
             12,
             color,
             shader_axis,
@@ -414,8 +414,8 @@ pub fn build_translate_gizmo_oriented(
     let ax = rot * Vec3::X;
     let ay = rot * Vec3::Y;
     let az = rot * Vec3::Z;
-    let inner = 0.26 * s;
-    let outer = 0.52 * s;
+    let inner = 0.22 * s;
+    let outer = 0.39 * s;
     push_plane_quad(
         &mut verts,
         &mut indices,
@@ -485,7 +485,7 @@ pub fn build_rotate_gizmo_oriented(
             t0,
             t1,
             0.90 * s,
-            0.028 * s,
+            0.018 * s,
             36,
             8,
             color,
@@ -526,7 +526,7 @@ pub fn build_scale_gizmo_oriented(
         &mut indices,
         orig,
         rot,
-        0.090 * s,
+        0.058 * s,
         center_color,
         3.0,
     );
@@ -542,8 +542,8 @@ pub fn build_scale_gizmo_oriented(
             t0,
             t1,
             0.0,
-            0.84 * s,
-            0.026 * s,
+            0.88 * s,
+            0.017 * s,
             10,
             color,
             shader_axis,
@@ -551,9 +551,9 @@ pub fn build_scale_gizmo_oriented(
         push_oriented_cube(
             &mut verts,
             &mut indices,
-            orig + axis * (0.91 * s),
+            orig + axis * (0.93 * s),
             rot,
-            0.068 * s,
+            0.044 * s,
             color,
             shader_axis,
         );

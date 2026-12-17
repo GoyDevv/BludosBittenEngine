@@ -1541,9 +1541,7 @@ pub fn render_properties_card_with_all_assets(
                                                 );
                                                 if sc.changed {
                                                     for c in &mut node.transform.scale {
-                                                        if !c.is_finite() || *c < 0.01 {
-                                                            *c = 0.01;
-                                                        }
+                                                        sanitize_scale_component(c);
                                                     }
                                                 }
                                                 t.merge(sc);
@@ -3747,6 +3745,14 @@ fn kv_color_row(ui: &mut egui::Ui, split_x: f32, key: &str, rgb: [f32; 3]) -> bo
     clicked
 }
 
+fn sanitize_scale_component(c: &mut f32) {
+    if !c.is_finite() {
+        *c = 1.0;
+    } else if c.abs() < 1e-4 {
+        *c = if *c < 0.0 { -1e-4 } else { 1e-4 };
+    }
+}
+
 fn axis_drag_cell(
     ui: &mut egui::Ui,
     cell_rect: Rect,
@@ -3755,6 +3761,13 @@ fn axis_drag_cell(
     accent: Color32,
 ) -> EditTrack {
     let mut track = EditTrack::default();
+    let abs_v = val.abs();
+    let is_small_nonzero = abs_v > 0.0 && abs_v < 0.1;
+    let eff_speed = if is_small_nonzero {
+        speed.min(0.001)
+    } else {
+        speed
+    };
     ui.scope_builder(
         UiBuilder::new()
             .max_rect(cell_rect)
@@ -3762,10 +3775,15 @@ fn axis_drag_cell(
         |ui| {
             ui.shrink_clip_rect(cell_rect);
             apply_input_visuals(ui);
-            track.drag(ui.add_sized(
-                cell_rect.size(),
-                DragValue::new(val).speed(speed).fixed_decimals(1),
-            ));
+            let drag = if is_small_nonzero {
+                DragValue::new(val)
+                    .speed(eff_speed)
+                    .min_decimals(1)
+                    .max_decimals(3)
+            } else {
+                DragValue::new(val).speed(eff_speed).fixed_decimals(1)
+            };
+            track.drag(ui.add_sized(cell_rect.size(), drag));
         },
     );
     let bar_r = Rect::from_min_size(
@@ -4259,6 +4277,7 @@ fn render_multi_select_properties(
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
                                         for i in 0..3 {
                                             n.transform.scale[i] += delta[i];
+                                            sanitize_scale_component(&mut n.transform.scale[i]);
                                         }
                                     }
                                 }
@@ -5331,4 +5350,36 @@ fn render_inline_material_editor(
         t.mark_discrete();
     }
     t
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_scale_component;
+
+    #[test]
+    fn scale_sanitize_allows_small_and_negative_prevents_zero() {
+        let mut small = 0.004_f32;
+        sanitize_scale_component(&mut small);
+        assert!((small - 0.004).abs() < 1e-6);
+
+        let mut neg = -1.5_f32;
+        sanitize_scale_component(&mut neg);
+        assert!((neg - (-1.5)).abs() < 1e-6);
+
+        let mut neg_small = -0.0005_f32;
+        sanitize_scale_component(&mut neg_small);
+        assert!((neg_small - (-0.0005)).abs() < 1e-7);
+
+        let mut zero = 0.0_f32;
+        sanitize_scale_component(&mut zero);
+        assert!((zero - 1e-4).abs() < 1e-7);
+
+        let mut tiny_neg = -1e-6_f32;
+        sanitize_scale_component(&mut tiny_neg);
+        assert!((tiny_neg - (-1e-4)).abs() < 1e-7);
+
+        let mut nan = f32::NAN;
+        sanitize_scale_component(&mut nan);
+        assert!((nan - 1.0).abs() < 1e-6);
+    }
 }

@@ -60,6 +60,13 @@ pub enum StudioAction {
         end_nx: f32,
         end_ny: f32,
     },
+    SurfaceDrag3D {
+        nx: f32,
+        ny: f32,
+        dx: f32,
+        dy: f32,
+        phase: u8,
+    },
     UiInputAxis(f32, f32),
     UiButtonState(u32, bool),
 }
@@ -363,6 +370,7 @@ pub struct BbeStudioUi {
     pub canvas_2d_zoom: f32,
     pub ui_drag_state: Option<UiDragState>,
     pub gizmo_drag_start: Option<[f32; 2]>,
+    pub surface_drag_active: bool,
     pub particle_burst_timer: f32,
     pub syntax_diagnostics: Vec<ScriptDiagnostic>,
     pub joystick_axis: [f32; 2],
@@ -498,6 +506,7 @@ impl BbeStudioUi {
             canvas_2d_zoom: 1.0,
             ui_drag_state: None,
             gizmo_drag_start: None,
+            surface_drag_active: false,
             particle_burst_timer: 0.0,
             syntax_diagnostics: Vec::new(),
             joystick_axis: [0.0, 0.0],
@@ -5665,6 +5674,7 @@ mod wave4b_tests {
             StudioAction::OrbitCamera(_, _)
                 | StudioAction::PanCamera(_, _)
                 | StudioAction::DragGizmo3D { .. }
+                | StudioAction::SurfaceDrag3D { .. }
                 | StudioAction::TapPick3D(_, _)
         )));
         let prop_release = run_step(vec![egui::Event::PointerButton {
@@ -5696,6 +5706,7 @@ mod wave4b_tests {
             StudioAction::OrbitCamera(_, _)
                 | StudioAction::PanCamera(_, _)
                 | StudioAction::DragGizmo3D { .. }
+                | StudioAction::SurfaceDrag3D { .. }
                 | StudioAction::TapPick3D(_, _)
         )));
 

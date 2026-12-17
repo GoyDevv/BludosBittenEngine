@@ -11,7 +11,7 @@ use bbe_editor_ui::settings::StudioSettings;
 use bbe_editor_ui::{
     BbeStudioUi, BodyType3D, ColliderShapeKind, CullMode, ImportProgressState, ImportRequestKind,
     NodeKind, SceneDocument, SceneNode, ScriptTab, ShadingMode, StudioAction, StudioFrameOutput,
-    TextureFilterMode, TextureWrapMode, WorkspaceMode,
+    TextureChannel, TextureFilterMode, TextureWrapMode, WorkspaceMode,
 };
 use bbe_engine::export::{ExportManifestOptions, ExtraPakAsset};
 use bbe_engine::gizmo::{
@@ -101,6 +101,16 @@ fn apply_imported_material_fields(
         pick_tex(mat.occlusion_tex_index, mat.occlusion_rel_path.as_ref())
     };
     let emissive_tex = pick_tex(mat.emissive_tex_index, mat.emissive_rel_path.as_ref());
+    let metallic_tex = if orm_tex.is_none() {
+        pick_tex(None, mat.metallic_rel_path.as_ref())
+    } else {
+        None
+    };
+    let roughness_tex = if orm_tex.is_none() {
+        pick_tex(None, mat.roughness_rel_path.as_ref())
+    } else {
+        None
+    };
 
     node.material.base_color = [
         mat.base_color[0].clamp(0.0, 1.0),
@@ -156,6 +166,16 @@ fn apply_imported_material_fields(
     }
     if emissive_tex.is_some() {
         node.material.emission_texture = emissive_tex;
+        textures_applied += 1;
+    }
+    if metallic_tex.is_some() {
+        node.material.metallic_map = metallic_tex;
+        node.material.metallic_channel = TextureChannel::R;
+        textures_applied += 1;
+    }
+    if roughness_tex.is_some() {
+        node.material.roughness_map = roughness_tex;
+        node.material.roughness_channel = TextureChannel::R;
         textures_applied += 1;
     }
 
@@ -555,6 +575,9 @@ struct StudioHost {
     last_fps_display_update: Instant,
     wants_keyboard: bool,
     gizmo_drag_tried: bool,
+    surface_drag_node_id: Option<u32>,
+    surface_drag_half_extents: Vec3,
+    surface_drag_center_offset: Vec3,
     saved_playtest_doc: Option<SceneDocument>,
     saved_playtest_scene_name: Option<String>,
     saved_playtest_dirty: bool,
@@ -606,6 +629,9 @@ impl StudioHost {
             last_fps_display_update: now,
             wants_keyboard: false,
             gizmo_drag_tried: false,
+            surface_drag_node_id: None,
+            surface_drag_half_extents: Vec3::splat(0.5),
+            surface_drag_center_offset: Vec3::ZERO,
             saved_playtest_doc: None,
             saved_playtest_scene_name: None,
             saved_playtest_dirty: false,
@@ -1110,9 +1136,12 @@ impl StudioHost {
             let (spawn_pos, spawn_scale) = if !needs_root {
                 (
                     [
-                        imp_node.translation[0] + import.scene.root_offset[0],
-                        imp_node.translation[1] + import.scene.root_offset[1],
-                        imp_node.translation[2] + import.scene.root_offset[2],
+                        imp_node.translation[0] * import.scene.root_scale
+                            + import.scene.root_offset[0],
+                        imp_node.translation[1] * import.scene.root_scale
+                            + import.scene.root_offset[1],
+                        imp_node.translation[2] * import.scene.root_scale
+                            + import.scene.root_offset[2],
                     ],
                     [
                         imp_node.scale[0] * import.scene.root_scale,
@@ -2957,6 +2986,433 @@ impl StudioHost {
         wt.position
     }
 
+    fn collect_subtree_ids(&self, root_id: u32) -> HashSet<u64> {
+        let mut out = HashSet::new();
+        let mut stack = vec![root_id];
+        while let Some(nid) = stack.pop() {
+            if !out.insert(u64::from(nid)) {
+                continue;
+            }
+            for child in &self.ui.scene.nodes {
+                if child.parent_id == Some(nid) {
+                    stack.push(child.id);
+                }
+            }
+        }
+        out
+    }
+
+    fn is_ancestor_of(&self, ancestor_id: u32, node_id: u32) -> bool {
+        let mut cur = Some(node_id);
+        for _ in 0..128 {
+            let Some(cid) = cur else {
+                return false;
+            };
+            if cid == ancestor_id {
+                return true;
+            }
+            cur = self.ui.scene.node_by_id(cid).and_then(|n| n.parent_id);
+        }
+        false
+    }
+
+    fn ray_intersect_obb_with_normal(
+        ray_origin: Vec3,
+        ray_dir: Vec3,
+        wp: [f32; 3],
+        wr: [f32; 3],
+        ws: [f32; 3],
+        bmin: [f32; 3],
+        bmax: [f32; 3],
+    ) -> Option<(f32, Vec3)> {
+        let rot = euler_yxz_deg_to_quat(wr);
+        let inv_rot = rot.conjugate();
+        let pos = Vec3::from_array(wp);
+        let safe_s = Vec3::new(
+            if ws[0].abs() < 1e-6 { 1e-6 } else { ws[0] },
+            if ws[1].abs() < 1e-6 { 1e-6 } else { ws[1] },
+            if ws[2].abs() < 1e-6 { 1e-6 } else { ws[2] },
+        );
+        let ro_l = (inv_rot * (ray_origin - pos)) / safe_s;
+        let rd_l = (inv_rot * ray_dir) / safe_s;
+
+        let mut tmin = 0.0_f32;
+        let mut tmax = f32::INFINITY;
+        let mut hit_axis = 1usize;
+        let mut hit_sign = 1.0_f32;
+
+        for axis in 0..3 {
+            let o = ro_l[axis];
+            let d = rd_l[axis];
+            let lo = bmin[axis].min(bmax[axis]);
+            let hi = bmin[axis].max(bmax[axis]);
+            if d.abs() < 1e-8 {
+                if o < lo || o > hi {
+                    return None;
+                }
+            } else {
+                let inv_d = 1.0 / d;
+                let mut t1 = (lo - o) * inv_d;
+                let mut t2 = (hi - o) * inv_d;
+                let mut s1 = -1.0_f32;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                    s1 = 1.0_f32;
+                }
+                if t1 > tmin {
+                    tmin = t1;
+                    hit_axis = axis;
+                    hit_sign = s1;
+                }
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    return None;
+                }
+            }
+        }
+        if tmin <= 1e-4 {
+            return None;
+        }
+        let mut local_n = [0.0_f32; 3];
+        local_n[hit_axis] = hit_sign;
+        let wn_scaled = Vec3::new(
+            local_n[0] / safe_s.x,
+            local_n[1] / safe_s.y,
+            local_n[2] / safe_s.z,
+        );
+        let mut world_n = (rot * wn_scaled).normalize_or_zero();
+        if world_n.length_squared() < 1e-6 {
+            world_n = Vec3::Y;
+        } else if world_n.dot(ray_dir) > 0.0 {
+            world_n = -world_n;
+        }
+        Some((tmin, world_n))
+    }
+
+    fn ray_intersect_mesh_with_normal(
+        ray_origin: Vec3,
+        ray_dir: Vec3,
+        wp: [f32; 3],
+        wr: [f32; 3],
+        ws: [f32; 3],
+        positions: &[[f32; 3]],
+        indices: &[u32],
+        bmin: [f32; 3],
+        bmax: [f32; 3],
+    ) -> Option<(f32, Vec3)> {
+        let rot = euler_yxz_deg_to_quat(wr);
+        let inv_rot = rot.conjugate();
+        let pos = Vec3::from_array(wp);
+        let safe_s = Vec3::new(
+            if ws[0].abs() < 1e-6 { 1e-6 } else { ws[0] },
+            if ws[1].abs() < 1e-6 { 1e-6 } else { ws[1] },
+            if ws[2].abs() < 1e-6 { 1e-6 } else { ws[2] },
+        );
+        let ro_l = (inv_rot * (ray_origin - pos)) / safe_s;
+        let rd_l = (inv_rot * ray_dir) / safe_s;
+
+        let mut tmin = 0.0_f32;
+        let mut tmax = f32::INFINITY;
+        for axis in 0..3 {
+            let o = ro_l[axis];
+            let d = rd_l[axis];
+            let lo = bmin[axis].min(bmax[axis]);
+            let hi = bmin[axis].max(bmax[axis]);
+            if d.abs() < 1e-8 {
+                if o < lo || o > hi {
+                    return None;
+                }
+            } else {
+                let inv_d = 1.0 / d;
+                let mut t1 = (lo - o) * inv_d;
+                let mut t2 = (hi - o) * inv_d;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    return None;
+                }
+            }
+        }
+
+        let mut best_t = f32::INFINITY;
+        let mut best_local_n = Vec3::Y;
+        for tri in indices.chunks_exact(3) {
+            let (Some(&p0), Some(&p1), Some(&p2)) = (
+                positions.get(tri[0] as usize),
+                positions.get(tri[1] as usize),
+                positions.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let v0 = Vec3::from_array(p0);
+            let v1 = Vec3::from_array(p1);
+            let v2 = Vec3::from_array(p2);
+            let e1 = v1 - v0;
+            let e2 = v2 - v0;
+            let pvec = rd_l.cross(e2);
+            let det = e1.dot(pvec);
+            if det.abs() < 1e-8 {
+                continue;
+            }
+            let inv_det = 1.0 / det;
+            let tvec = ro_l - v0;
+            let u = tvec.dot(pvec) * inv_det;
+            if !(0.0..=1.0).contains(&u) {
+                continue;
+            }
+            let qvec = tvec.cross(e1);
+            let v = rd_l.dot(qvec) * inv_det;
+            if v < 0.0 || u + v > 1.0 {
+                continue;
+            }
+            let t = e2.dot(qvec) * inv_det;
+            if t > 1e-4 && t < best_t {
+                best_t = t;
+                best_local_n = e1.cross(e2);
+            }
+        }
+        if !best_t.is_finite() {
+            return None;
+        }
+        let wn_scaled = Vec3::new(
+            best_local_n.x / safe_s.x,
+            best_local_n.y / safe_s.y,
+            best_local_n.z / safe_s.z,
+        );
+        let mut world_n = (rot * wn_scaled).normalize_or_zero();
+        if world_n.length_squared() < 1e-6 {
+            world_n = Vec3::Y;
+        } else if world_n.dot(ray_dir) > 0.0 {
+            world_n = -world_n;
+        }
+        Some((best_t, world_n))
+    }
+
+    fn raycast_surface_for_drag(
+        &self,
+        scene: &super::SharedEditorScene,
+        nx: f32,
+        ny: f32,
+        excluded: &HashSet<u64>,
+    ) -> Option<(Vec3, Vec3)> {
+        let ray = scene.cast_ray(nx, ny);
+        let ro = Vec3::from_array(ray.origin);
+        let rd = Vec3::from_array(ray.dir).normalize_or_zero();
+        if rd.length_squared() < 1e-6 {
+            return None;
+        }
+
+        let mut best: Option<(f32, Vec3)> = None;
+
+        for obj in &scene.params.objects {
+            if obj.id == 0
+                || excluded.contains(&obj.id)
+                || scene.environment_id == Some(obj.id)
+            {
+                continue;
+            }
+            let hit = if let Some((mesh_path, mesh)) = obj
+                .mesh_path
+                .as_ref()
+                .and_then(|mp| scene.params.custom_meshes.get(mp).map(|m| (mp, m)))
+            {
+                let (bmin, bmax) = if let Some(&bounds) = scene.custom_mesh_bounds.get(mesh_path) {
+                    bounds
+                } else {
+                    let mut bmin = [f32::INFINITY; 3];
+                    let mut bmax = [f32::NEG_INFINITY; 3];
+                    for pt in &mesh.positions {
+                        for k in 0..3 {
+                            bmin[k] = bmin[k].min(pt[k]);
+                            bmax[k] = bmax[k].max(pt[k]);
+                        }
+                    }
+                    (bmin, bmax)
+                };
+                if bmin[0].is_finite() && bmax[0].is_finite() {
+                    Self::ray_intersect_mesh_with_normal(
+                        ro,
+                        rd,
+                        obj.position,
+                        obj.rotation_deg,
+                        obj.scale,
+                        &mesh.positions,
+                        &mesh.indices,
+                        bmin,
+                        bmax,
+                    )
+                } else {
+                    None
+                }
+            } else if obj.shape == bbe_renderer::PrimitiveShape::Plane {
+                let hx = (obj.scale[0].abs() * 0.5).max(0.05);
+                let hy = 0.02_f32;
+                let hz = (obj.scale[2].abs() * 0.5).max(0.05);
+                Self::ray_intersect_obb_with_normal(
+                    ro,
+                    rd,
+                    obj.position,
+                    obj.rotation_deg,
+                    [1.0, 1.0, 1.0],
+                    [-hx, -hy, -hz],
+                    [hx, hy, hz],
+                )
+            } else {
+                let hx = (obj.scale[0].abs() * 0.5).max(0.05);
+                let hy = (obj.scale[1].abs() * 0.5).max(0.05);
+                let hz = (obj.scale[2].abs() * 0.5).max(0.05);
+                Self::ray_intersect_obb_with_normal(
+                    ro,
+                    rd,
+                    obj.position,
+                    obj.rotation_deg,
+                    [1.0, 1.0, 1.0],
+                    [-hx, -hy, -hz],
+                    [hx, hy, hz],
+                )
+            };
+
+            if let Some((t, n)) = hit {
+                if best.is_none_or(|(bt, _)| t < bt) {
+                    best = Some((t, n));
+                }
+            }
+        }
+
+        if rd.y < -1e-4 {
+            let t_ground = -ro.y / rd.y;
+            if t_ground > 1e-4 && t_ground < 500.0 && best.is_none_or(|(bt, _)| t_ground < bt) {
+                best = Some((t_ground, Vec3::Y));
+            }
+        }
+
+        best.map(|(t, n)| (ro + rd * t, n))
+    }
+
+    fn handle_surface_drag(
+        &mut self,
+        scene: &mut super::SharedEditorScene,
+        nx: f32,
+        ny: f32,
+        dx: f32,
+        dy: f32,
+        phase: u8,
+    ) {
+        if phase == 2 {
+            self.surface_drag_node_id = None;
+            return;
+        }
+        if phase == 0 {
+            self.surface_drag_node_id = None;
+            let Some(hit_u64) = scene.pick_node(nx, ny) else {
+                return;
+            };
+            let hit_id = hit_u64 as u32;
+            let is_movable_3d = |nid: u32| -> bool {
+                self.ui.scene.node_by_id(nid).is_some_and(|n| {
+                    !n.locked
+                        && !matches!(
+                            n.kind,
+                            NodeKind::Environment
+                                | NodeKind::SunLight
+                                | NodeKind::DirectionalLight
+                                | NodeKind::Script
+                                | NodeKind::ScreenGui
+                        )
+                        && !n.kind.is_ui()
+                        && !n.kind.is_2d()
+                })
+            };
+            let drag_id = if let Some(sel_id) = self.ui.selected_node_id {
+                if is_movable_3d(sel_id) && self.is_ancestor_of(sel_id, hit_id) {
+                    sel_id
+                } else {
+                    hit_id
+                }
+            } else {
+                hit_id
+            };
+            if !is_movable_3d(drag_id) {
+                return;
+            }
+
+            if self.ui.selected_node_id != Some(drag_id) {
+                self.ui.selected_node_id = Some(drag_id);
+                self.ui.scene.select_node(Some(drag_id));
+                scene.params.selected_node_id = Some(u64::from(drag_id));
+                self.ui.bump_scene_revision();
+            }
+            let wt = self.ui.scene.world_transform(drag_id);
+            let origin = Vec3::from_array(wt.position);
+            let (half_extents, center_offset) =
+                if let Some((bmin, bmax)) = self.compute_node_subtree_world_aabb(drag_id) {
+                    let bmin_v = Vec3::from_array(bmin);
+                    let bmax_v = Vec3::from_array(bmax);
+                    ((bmax_v - bmin_v) * 0.5, (bmin_v + bmax_v) * 0.5 - origin)
+                } else {
+                    (Vec3::splat(0.5), Vec3::ZERO)
+                };
+            self.ui.push_undo();
+            self.surface_drag_node_id = Some(drag_id);
+            self.surface_drag_half_extents = half_extents;
+            self.surface_drag_center_offset = center_offset;
+            return;
+        }
+        if phase == 1 {
+            let Some(drag_id) = self.surface_drag_node_id else {
+                let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
+                let y_sign = if self.ui.settings.invert_orbit_y {
+                    -1.0
+                } else {
+                    1.0
+                };
+                scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
+                return;
+            };
+            let excluded = self.collect_subtree_ids(drag_id);
+            let Some((hit_pos, hit_normal)) = self.raycast_surface_for_drag(scene, nx, ny, &excluded)
+            else {
+                return;
+            };
+            let he = self.surface_drag_half_extents;
+            let push_out = he.x * hit_normal.x.abs()
+                + he.y * hit_normal.y.abs()
+                + he.z * hit_normal.z.abs();
+            let mut target_world = hit_pos + hit_normal * push_out - self.surface_drag_center_offset;
+            if scene.params.snap_enabled {
+                let step = self.ui.settings.translate_snap.max(1e-3);
+                target_world.x = (target_world.x / step).round() * step;
+                target_world.z = (target_world.z / step).round() * step;
+                if hit_normal.y.abs() <= 0.7 {
+                    target_world.y = (target_world.y / step).round() * step;
+                }
+            }
+            let parent_id = self.ui.scene.node_by_id(drag_id).and_then(|n| n.parent_id);
+            let new_local = if let Some(pid) = parent_id {
+                let pmat = self.ui.scene.world_matrix(pid);
+                if pmat.determinant().abs() > 1e-12 {
+                    pmat.inverse().transform_point3(target_world)
+                } else {
+                    target_world
+                }
+            } else {
+                target_world
+            };
+            if let Some(node) = self.ui.scene.node_by_id_mut(drag_id) {
+                node.transform.position = new_local.to_array();
+                self.ui.dirty = true;
+                self.ui.bump_scene_revision();
+            }
+            let updated_wt = self.ui.scene.world_transform(drag_id);
+            if let Some(obj) = scene.params.objects.iter_mut().find(|o| o.id == u64::from(drag_id)) {
+                obj.position = updated_wt.position;
+            }
+        }
+    }
+
     fn compute_node_subtree_world_aabb(&self, root_id: u32) -> Option<([f32; 3], [f32; 3])> {
         self.ui.scene.node_by_id(root_id)?;
         let mut stack = vec![root_id];
@@ -3552,6 +4008,15 @@ impl StudioHost {
                     }
                     scene.params.selected_node_id = hit;
                 }
+                StudioAction::SurfaceDrag3D {
+                    nx,
+                    ny,
+                    dx,
+                    dy,
+                    phase,
+                } => {
+                    self.handle_surface_drag(scene, nx, ny, dx, dy, phase);
+                }
                 StudioAction::DragGizmo3D {
                     start_nx,
                     start_ny,
@@ -3909,12 +4374,13 @@ impl StudioHost {
                                 eff_mat.alpha_mode as u32,
                                 transparency,
                             );
+                        let wt = self.ui.scene.world_transform(nid);
                         scene.params.objects.push(LiveSceneObject {
                             id: u64::from(nid),
                             shape,
-                            position: node.transform.position,
-                            rotation_deg: node.transform.rotation_deg,
-                            scale: node.transform.scale,
+                            position: wt.position,
+                            rotation_deg: wt.rotation_deg,
+                            scale: wt.scale,
                             base_color: eff_mat.base_color,
                             metallic: eff_mat.metallic,
                             roughness: eff_mat.roughness,
@@ -6316,5 +6782,112 @@ f 5 7 8
         assert!((ol_mat.lod_bias - 2.0).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn select_mode_surface_drag_rests_on_objects_and_ground_and_orbits_sky() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        scene.params.camera_target = [0.0, 0.5, 0.0];
+        scene.params.camera_dist = 10.0;
+        scene.params.camera_yaw = 0.0;
+        scene.params.camera_pitch = 0.95;
+        scene.params.snap_enabled = false;
+
+        let platform_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(node) = host.ui.scene.node_by_id_mut(platform_id) {
+            node.transform.position = [0.0, 0.5, 0.0];
+            node.transform.scale = [4.0, 1.0, 4.0];
+        }
+        let mover_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(node) = host.ui.scene.node_by_id_mut(mover_id) {
+            node.transform.position = [3.0, 0.5, 0.0];
+            node.transform.scale = [1.0, 1.0, 1.0];
+        }
+        scene.params.objects.clear();
+        for &nid in &[platform_id, mover_id] {
+            let wt = host.ui.scene.world_transform(nid);
+            let mut obj = super::LiveSceneObject::default();
+            obj.id = u64::from(nid);
+            obj.shape = bbe_renderer::PrimitiveShape::Cube;
+            obj.position = wt.position;
+            obj.rotation_deg = wt.rotation_deg;
+            obj.scale = wt.scale;
+            scene.params.objects.push(obj);
+        }
+
+        let mut hit_mover_uv = None;
+        for ix in 0..=40 {
+            for iy in 0..=40 {
+                let nx = ix as f32 / 40.0;
+                let ny = iy as f32 / 40.0;
+                if scene.pick_node(nx, ny) == Some(u64::from(mover_id)) {
+                    hit_mover_uv = Some((nx, ny));
+                    break;
+                }
+            }
+            if hit_mover_uv.is_some() {
+                break;
+            }
+        }
+        let (start_nx, start_ny) = hit_mover_uv.expect("mover cube should be pickable");
+
+        host.handle_surface_drag(&mut scene, start_nx, start_ny, 0.0, 0.0, 0);
+        assert_eq!(host.surface_drag_node_id, Some(mover_id));
+        assert_eq!(host.ui.selected_node_id, Some(mover_id));
+
+        host.handle_surface_drag(&mut scene, 0.5, 0.45, 0.0, 0.0, 1);
+        let pos_on_platform = host
+            .ui
+            .scene
+            .node_by_id(mover_id)
+            .unwrap()
+            .transform
+            .position;
+        assert!(
+            (pos_on_platform[1] - 1.5).abs() < 0.08,
+            "cube dragged onto 1m-tall platform should rest at Y=1.5, got {:?}",
+            pos_on_platform
+        );
+
+        host.handle_surface_drag(&mut scene, 0.12, 0.65, 0.0, 0.0, 1);
+        let pos_on_ground = host
+            .ui
+            .scene
+            .node_by_id(mover_id)
+            .unwrap()
+            .transform
+            .position;
+        assert!(
+            (pos_on_ground[1] - 0.5).abs() < 0.05,
+            "cube dragged onto ground should rest at Y=0.5, got {:?}",
+            pos_on_ground
+        );
+
+        host.handle_surface_drag(&mut scene, 0.0, 0.0, 0.0, 0.0, 2);
+        assert_eq!(host.surface_drag_node_id, None);
+
+        let yaw_before = scene.params.camera_yaw;
+        host.handle_surface_drag(&mut scene, 0.05, 0.05, 0.0, 0.0, 0);
+        assert_eq!(host.surface_drag_node_id, None);
+        host.handle_surface_drag(&mut scene, 0.15, 0.05, -0.2, 0.0, 1);
+        assert!(
+            (scene.params.camera_yaw - yaw_before).abs() > 1e-3,
+            "dragging empty sky in Select mode should orbit camera"
+        );
+        host.handle_surface_drag(&mut scene, 0.0, 0.0, 0.0, 0.0, 2);
+    }
+
+    #[test]
+    fn imported_american_backyard_deck_glb_loads_all_nodes_and_materials() {
+        let glb = std::path::Path::new("/working_dir/c_faf722887b3feb68/user_uploaded_files/ttl=63d/user_uploaded/american_backyard_deck.glb");
+        if !glb.exists() {
+            return;
+        }
+        let scene = super::load_model_scene(glb).expect("american_backyard_deck.glb must import cleanly");
+        assert_eq!(scene.nodes.len(), 26);
+        assert!(scene.materials.len() >= 9);
+        assert!(scene.textures.len() >= 12);
+        assert!(scene.root_scale > 0.5 && scene.root_scale <= 2.0);
     }
 }

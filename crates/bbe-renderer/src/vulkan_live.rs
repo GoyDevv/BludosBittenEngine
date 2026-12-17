@@ -44,7 +44,7 @@ const BLOOM_MIP_COUNT: usize = 3;
 const BLOOM_PASS_SLOTS: usize = 5;
 const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
-const MAX_MATERIAL_SLOTS: usize = 64;
+const MAX_MATERIAL_SLOTS: usize = 512;
 const MATERIAL_UBO_STRIDE: usize = 256;
 const MAX_LIGHTS: usize = 8;
 const PARTICLE_MAX_COUNT: usize = 4096;
@@ -10137,7 +10137,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "[MAT_DIAG] slot=3/64 overflow=false albedo_path=assets/wood_albedo.png decode_upload=ok(512x512, mips=10) base_color=[0.800,0.500,0.250] metallic=0.100 roughness=0.650"
+            "[MAT_DIAG] slot=3/512 overflow=false albedo_path=assets/wood_albedo.png decode_upload=ok(512x512, mips=10) base_color=[0.800,0.500,0.250] metallic=0.100 roughness=0.650"
         );
     }
 
@@ -10157,7 +10157,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "[MAT_DIAG] slot=7/64 overflow=false albedo_path=assets/corrupt.ktx decode_upload=err_decode(failed to decode image bytes: unsupported) base_color=[1.000,1.000,1.000] metallic=0.000 roughness=0.900"
+            "[MAT_DIAG] slot=7/512 overflow=false albedo_path=assets/corrupt.ktx decode_upload=err_decode(failed to decode image bytes: unsupported) base_color=[1.000,1.000,1.000] metallic=0.000 roughness=0.900"
         );
     }
 
@@ -10169,7 +10169,7 @@ mod tests {
         mat.metallic = 0.5;
         mat.roughness = 0.3;
         let line = super::format_material_diag_line(
-            64,
+            512,
             super::MAX_MATERIAL_SLOTS,
             true,
             &mat,
@@ -10177,7 +10177,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "[MAT_DIAG] slot=64/64 overflow=true albedo_path=<none> decode_upload=slot_overflow_fallback_0 base_color=[0.200,0.300,0.400] metallic=0.500 roughness=0.300"
+            "[MAT_DIAG] slot=512/512 overflow=true albedo_path=<none> decode_upload=slot_overflow_fallback_0 base_color=[0.200,0.300,0.400] metallic=0.500 roughness=0.300"
         );
     }
 }

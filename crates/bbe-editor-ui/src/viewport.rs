@@ -583,6 +583,16 @@ pub fn render_3d_viewport_overlay(
 
     if !allow_vp_input {
         studio.gizmo_drag_start = None;
+        if studio.surface_drag_active {
+            actions.push(StudioAction::SurfaceDrag3D {
+                nx: 0.0,
+                ny: 0.0,
+                dx: 0.0,
+                dy: 0.0,
+                phase: 2,
+            });
+            studio.surface_drag_active = false;
+        }
     } else {
         let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
         if !overlay_consumed
@@ -597,10 +607,21 @@ pub fn render_3d_viewport_overlay(
         if bg_resp.drag_started_by(egui::PointerButton::Primary) {
             if press_owned_vp {
                 if let Some(pos) = press_origin.or_else(|| bg_resp.interact_pointer_pos()) {
-                    if has_selection
-                        && !selected_is_locked
-                        && studio.gizmo_mode != GizmoMode::Select
-                    {
+                    if studio.gizmo_mode == GizmoMode::Select {
+                        studio.gizmo_drag_start = None;
+                        if vp_rect.contains(pos) {
+                            let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
+                            let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
+                            actions.push(StudioAction::SurfaceDrag3D {
+                                nx,
+                                ny,
+                                dx: 0.0,
+                                dy: 0.0,
+                                phase: 0,
+                            });
+                            studio.surface_drag_active = true;
+                        }
+                    } else if has_selection && !selected_is_locked {
                         let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
                         let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
                         studio.gizmo_drag_start = Some([nx, ny]);
@@ -614,7 +635,22 @@ pub fn render_3d_viewport_overlay(
         }
         if bg_resp.dragged_by(egui::PointerButton::Primary) {
             if press_owned_vp {
-                if let Some([sx, sy]) = studio.gizmo_drag_start {
+                if studio.surface_drag_active {
+                    let d = bg_resp.drag_delta();
+                    if d.length_sq() > 0.01 {
+                        if let Some(pos) = bg_resp.interact_pointer_pos().or(latest_pos) {
+                            let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
+                            let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
+                            actions.push(StudioAction::SurfaceDrag3D {
+                                nx,
+                                ny,
+                                dx: -d.x * 0.008,
+                                dy: -d.y * 0.008,
+                                phase: 1,
+                            });
+                        }
+                    }
+                } else if let Some([sx, sy]) = studio.gizmo_drag_start {
                     if let Some(pos) = bg_resp.interact_pointer_pos().or(latest_pos) {
                         let ex = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
                         let ey = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
@@ -634,10 +670,30 @@ pub fn render_3d_viewport_overlay(
                 }
             } else {
                 studio.gizmo_drag_start = None;
+                if studio.surface_drag_active {
+                    actions.push(StudioAction::SurfaceDrag3D {
+                        nx: 0.0,
+                        ny: 0.0,
+                        dx: 0.0,
+                        dy: 0.0,
+                        phase: 2,
+                    });
+                    studio.surface_drag_active = false;
+                }
             }
         }
         if bg_resp.drag_stopped() {
             studio.gizmo_drag_start = None;
+            if studio.surface_drag_active {
+                actions.push(StudioAction::SurfaceDrag3D {
+                    nx: 0.0,
+                    ny: 0.0,
+                    dx: 0.0,
+                    dy: 0.0,
+                    phase: 2,
+                });
+                studio.surface_drag_active = false;
+            }
         }
         if bg_resp.dragged_by(egui::PointerButton::Middle)
             || bg_resp.dragged_by(egui::PointerButton::Secondary)
@@ -2472,11 +2528,14 @@ mod tests {
             vp_rect,
             vec![egui::Event::PointerMoved(drag_end)],
         );
-        let orbit = drag_actions.iter().find_map(|a| match *a {
+        let delta = drag_actions.iter().find_map(|a| match *a {
             StudioAction::OrbitCamera(dx, dy) => Some((dx, dy)),
+            StudioAction::SurfaceDrag3D {
+                dx, dy, phase: 1, ..
+            } => Some((dx, dy)),
             _ => None,
         });
-        let (dx, dy) = orbit.expect("in-bounds drag emits raw OrbitCamera");
+        let (dx, dy) = delta.expect("in-bounds drag emits raw delta");
         assert!((dx - (-25.0 * 0.008)).abs() < 1e-4);
         assert!((dy - (-15.0 * 0.008)).abs() < 1e-4);
 
@@ -2516,9 +2575,16 @@ mod tests {
             vp_rect,
             vec![egui::Event::PointerMoved(over_toolbar)],
         );
+        let is_primary_drag = |a: &StudioAction| {
+            matches!(
+                a,
+                StudioAction::OrbitCamera(_, _)
+                    | StudioAction::SurfaceDrag3D { phase: 1, .. }
+            )
+        };
         assert!(
-            a1.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))),
-            "orbit drag must continue when crossing left gizmo toolbar"
+            a1.iter().any(is_primary_drag),
+            "drag must continue when crossing left gizmo toolbar"
         );
         let (a2, _) = run_vp_frame(
             &mut studio,
@@ -2527,8 +2593,8 @@ mod tests {
             vec![egui::Event::PointerMoved(outside_right)],
         );
         assert!(
-            a2.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))),
-            "orbit drag must continue when moving outside vp_rect"
+            a2.iter().any(is_primary_drag),
+            "drag must continue when moving outside vp_rect"
         );
         let (a3, _) = run_vp_frame(
             &mut studio,
@@ -2537,8 +2603,8 @@ mod tests {
             vec![egui::Event::PointerMoved(outside_further)],
         );
         assert!(
-            a3.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))),
-            "orbit drag must keep emitting actions outside vp_rect until release"
+            a3.iter().any(is_primary_drag),
+            "drag must keep emitting actions outside vp_rect until release"
         );
         let _ = run_vp_frame(
             &mut studio,
@@ -2609,11 +2675,115 @@ mod tests {
             vec![egui::Event::PointerMoved(start)],
         );
         assert!(
-            !from_overlay
-                .iter()
-                .any(|a| matches!(a, StudioAction::OrbitCamera(_, _))),
-            "drag starting on overlay must not orbit camera"
+            !from_overlay.iter().any(|a| matches!(
+                a,
+                StudioAction::OrbitCamera(_, _) | StudioAction::SurfaceDrag3D { .. }
+            )),
+            "drag starting on overlay must not orbit or surface drag"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn select_mode_surface_drag_3d_lifecycle() {
+        let root = temp_dir("select_surface_drag_lifecycle");
+        let mut studio = BbeStudioUi::new(root.clone());
+        studio.gizmo_mode = GizmoMode::Select;
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(260.0, 44.0), vec2(600.0, 460.0));
+        let _ = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+
+        let start = vp_rect.center();
+        let moved = pos2(start.x + 30.0, start.y - 20.0);
+
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+
+        let (move_actions, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(moved)],
+        );
+        assert!(studio.surface_drag_active);
+        let p0 = move_actions.iter().find_map(|a| match *a {
+            StudioAction::SurfaceDrag3D { nx, ny, dx, dy, phase: 0 } => Some((nx, ny, dx, dy)),
+            _ => None,
+        });
+        let (nx0, ny0, dx0, dy0) = p0.expect("phase 0 SurfaceDrag3D emitted");
+        assert!((nx0 - 0.5).abs() < 1e-3);
+        assert!((ny0 - 0.5).abs() < 1e-3);
+        assert!(dx0.abs() < 1e-6 && dy0.abs() < 1e-6);
+
+        let p1 = move_actions.iter().find_map(|a| match *a {
+            StudioAction::SurfaceDrag3D { nx, ny, dx, dy, phase: 1 } => Some((nx, ny, dx, dy)),
+            _ => None,
+        });
+        let (nx1, ny1, dx1, dy1) = p1.expect("phase 1 SurfaceDrag3D emitted");
+        assert!((nx1 - (0.5 + 30.0 / 600.0)).abs() < 1e-3);
+        assert!((ny1 - (0.5 - 20.0 / 460.0)).abs() < 1e-3);
+        assert!((dx1 - (-30.0 * 0.008)).abs() < 1e-4);
+        assert!((dy1 - (20.0 * 0.008)).abs() < 1e-4);
+        assert!(!move_actions.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))));
+
+        let (end_actions, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerButton {
+                pos: moved,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(!studio.surface_drag_active);
+        assert!(end_actions.iter().any(|a| matches!(
+            a,
+            StudioAction::SurfaceDrag3D { phase: 2, .. }
+        )));
+
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(moved)],
+        );
+        assert!(studio.surface_drag_active);
+        studio.settings_modal = true;
+        let (cancel_actions, _) = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+        assert!(!studio.surface_drag_active);
+        assert!(cancel_actions.iter().any(|a| matches!(
+            a,
+            StudioAction::SurfaceDrag3D { phase: 2, .. }
+        )));
 
         let _ = std::fs::remove_dir_all(&root);
     }

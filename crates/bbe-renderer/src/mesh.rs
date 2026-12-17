@@ -208,8 +208,8 @@ pub fn encode_vertex_flags(receive_shadows: bool, has_uv: bool) -> f32 {
 }
 
 fn safe_scale_axis(v: f32) -> f32 {
-    if v.abs() < 0.001 {
-        if v < 0.0 { -0.001 } else { 0.001 }
+    if v.abs() < 1e-6 {
+        if v < 0.0 { -1e-6 } else { 1e-6 }
     } else {
         v
     }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
 use std::io::Read;
@@ -100,6 +101,8 @@ pub struct ImportedMaterial {
     pub albedo_rel_path: Option<String>,
     pub normal_rel_path: Option<String>,
     pub orm_rel_path: Option<String>,
+    pub metallic_rel_path: Option<String>,
+    pub roughness_rel_path: Option<String>,
     pub occlusion_rel_path: Option<String>,
     pub emissive_rel_path: Option<String>,
     pub occlusion_strength: f32,
@@ -135,6 +138,8 @@ impl Default for ImportedMaterial {
             albedo_rel_path: None,
             normal_rel_path: None,
             orm_rel_path: None,
+            metallic_rel_path: None,
+            roughness_rel_path: None,
             occlusion_rel_path: None,
             emissive_rel_path: None,
             occlusion_strength: 1.0,
@@ -408,9 +413,8 @@ fn resolve_obj_material(
     let Some(dir) = base_dir else {
         return (None, Vec::new());
     };
-    let mut materials: HashMap<String, ImportedMaterial> = HashMap::new();
+    let mut materials: HashMap<String, (ImportedMaterial, std::path::PathBuf)> = HashMap::new();
     let mut first_name: Option<String> = None;
-    let mut mtl_dir = dir.to_path_buf();
 
     for lib in mtl_libs {
         let normalized = lib.replace('\\', "/");
@@ -428,15 +432,16 @@ fn resolve_obj_material(
             continue;
         };
         if let Ok(mtl_src) = std::fs::read_to_string(&mtl_path) {
-            if let Some(parent) = mtl_path.parent() {
-                mtl_dir = parent.to_path_buf();
-            }
+            let this_mtl_dir = mtl_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dir.to_path_buf());
             let (parsed, first) = parse_mtl_str(&mtl_src);
             if first_name.is_none() {
                 first_name = first;
             }
             for (k, v) in parsed {
-                materials.entry(k).or_insert(v);
+                materials.entry(k).or_insert((v, this_mtl_dir.clone()));
             }
         }
     }
@@ -446,7 +451,7 @@ fn resolve_obj_material(
         .map(str::to_string)
         .or(first_name);
 
-    let Some(mut mat) = selected_key.and_then(|k| materials.remove(&k)) else {
+    let Some((mut mat, mat_dir)) = selected_key.and_then(|k| materials.remove(&k)) else {
         return (None, Vec::new());
     };
 
@@ -454,7 +459,7 @@ fn resolve_obj_material(
     let mut path_to_idx: HashMap<String, usize> = HashMap::new();
     let mut hash_map: HashMap<u64, Vec<usize>> = HashMap::new();
     resolve_material_external_textures(
-        &mtl_dir,
+        &mat_dir,
         &mut mat,
         &mut embedded_textures,
         &mut path_to_idx,
@@ -562,7 +567,8 @@ fn load_external_texture_if_exists(
     hash_map: &mut HashMap<u64, Vec<usize>>,
 ) -> Option<usize> {
     let normalized = rel_path.replace('\\', "/");
-    if let Some(&existing) = path_to_idx.get(&normalized) {
+    let cache_key = format!("{}::{}", base_dir.display(), normalized);
+    if let Some(&existing) = path_to_idx.get(&cache_key) {
         return Some(existing);
     }
     let full = base_dir.join(&normalized);
@@ -587,7 +593,7 @@ fn load_external_texture_if_exists(
         .map(sanitize_texture_name)
         .unwrap_or_else(|| format!("tex_{}", embedded_textures.len()));
     let idx = push_dedup_texture(embedded_textures, hash_map, name, bytes, ext);
-    path_to_idx.insert(normalized, idx);
+    path_to_idx.insert(cache_key, idx);
     Some(idx)
 }
 
@@ -699,10 +705,20 @@ fn parse_mtl_str(src: &str) -> (HashMap<String, ImportedMaterial>, Option<String
                     current_mat.normal_rel_path = Some(p);
                 }
             }
-            "map_Pr" | "map_Pm" | "map_Ns" => {
-                if current_mat.orm_rel_path.is_none() {
+            "map_Pm" => {
+                if let Some(p) = extract_mtl_map_path(rest) {
+                    current_mat.metallic_rel_path = Some(p);
+                }
+            }
+            "map_Pr" => {
+                if let Some(p) = extract_mtl_map_path(rest) {
+                    current_mat.roughness_rel_path = Some(p);
+                }
+            }
+            "map_Ns" => {
+                if current_mat.roughness_rel_path.is_none() {
                     if let Some(p) = extract_mtl_map_path(rest) {
-                        current_mat.orm_rel_path = Some(p);
+                        current_mat.roughness_rel_path = Some(p);
                     }
                 }
             }
@@ -1070,8 +1086,10 @@ fn compute_scene_root_normalization(
     let extent_y = bounds_max[1] - bounds_min[1];
     let extent_z = bounds_max[2] - bounds_min[2];
     let max_extent = extent_x.max(extent_y).max(extent_z);
-    let root_scale = if max_extent > 10.0 {
-        2.0 / max_extent
+    let root_scale = if max_extent > 50.0 {
+        20.0 / max_extent
+    } else if max_extent < 0.05 && max_extent > 1e-6 {
+        1.0 / max_extent
     } else {
         1.0
     };
@@ -1310,8 +1328,7 @@ pub fn load_obj_scene_str_with_base(
         return Err("OBJ contains no geometry".to_string());
     }
 
-    let mut parsed_mtls: HashMap<String, ImportedMaterial> = HashMap::new();
-    let mut mtl_dir = base_dir.map(Path::to_path_buf);
+    let mut parsed_mtls: HashMap<String, (ImportedMaterial, std::path::PathBuf)> = HashMap::new();
     if let Some(dir) = base_dir {
         for lib in &mtl_libs {
             let normalized = lib.replace('\\', "/");
@@ -1329,12 +1346,13 @@ pub fn load_obj_scene_str_with_base(
                 continue;
             };
             if let Ok(mtl_src) = std::fs::read_to_string(&mtl_path) {
-                if let Some(parent) = mtl_path.parent() {
-                    mtl_dir = Some(parent.to_path_buf());
-                }
+                let this_mtl_dir = mtl_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| dir.to_path_buf());
                 let (parsed, _) = parse_mtl_str(&mtl_src);
                 for (k, v) in parsed {
-                    parsed_mtls.entry(k).or_insert(v);
+                    parsed_mtls.entry(k).or_insert((v, this_mtl_dir.clone()));
                 }
             }
         }
@@ -1370,19 +1388,17 @@ pub fn load_obj_scene_str_with_base(
         let material_index = if let Some(ref mtl_name) = bucket.material_name {
             if let Some(&idx) = mat_name_to_idx.get(mtl_name) {
                 Some(idx)
-            } else if let Some(mut mat) = parsed_mtls.remove(mtl_name) {
+            } else if let Some((mut mat, mat_dir)) = parsed_mtls.remove(mtl_name) {
                 if mat.name.is_empty() {
                     mat.name = mtl_name.clone();
                 }
-                if let Some(ref dir) = mtl_dir {
-                    resolve_material_external_textures(
-                        dir,
-                        &mut mat,
-                        &mut textures,
-                        &mut path_to_idx,
-                        &mut hash_map,
-                    );
-                }
+                resolve_material_external_textures(
+                    &mat_dir,
+                    &mut mat,
+                    &mut textures,
+                    &mut path_to_idx,
+                    &mut hash_map,
+                );
                 let idx = materials.len();
                 materials.push(mat);
                 mat_name_to_idx.insert(mtl_name.clone(), idx);
@@ -1665,10 +1681,12 @@ fn load_gltf_document(
     let mut builder = MeshBuilder::new();
     builder.reserve(est_verts, est_indices);
 
+    let skins = parse_gltf_skins(root, &accessors, &buffer_views, buffers)?;
     let mut primary_material: Option<usize> = None;
     let nodes = root.get_array("nodes");
 
     if let Some(nodes_arr) = nodes.filter(|n| !n.is_empty()) {
+        let node_worlds = compute_gltf_node_world_matrices(root, nodes_arr);
         let root_indices = collect_gltf_root_nodes(root, nodes_arr);
         for root_idx in root_indices {
             traverse_gltf_node(
@@ -1676,6 +1694,8 @@ fn load_gltf_document(
                 Mat4::IDENTITY,
                 nodes_arr,
                 meshes,
+                &skins,
+                &node_worlds,
                 &accessors,
                 &buffer_views,
                 buffers,
@@ -1691,6 +1711,8 @@ fn load_gltf_document(
             emit_gltf_mesh(
                 mesh_val,
                 Mat4::IDENTITY,
+                None,
+                &[],
                 &accessors,
                 &buffer_views,
                 buffers,
@@ -1897,25 +1919,56 @@ fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     let mut c0 = mat.x_axis.truncate();
     let c1 = mat.y_axis.truncate();
     let c2 = mat.z_axis.truncate();
-    let mut sx = c0.length();
-    let sy = c1.length();
-    let sz = c2.length();
     let det = Mat3::from_cols(c0, c1, c2).determinant();
-    if det < 0.0 {
-        sx = -sx;
+    let neg_det = det < 0.0;
+    if neg_det {
         c0 = -c0;
     }
-    let r0 = if sx.abs() > 1e-8 { c0 / sx.abs() } else { Vec3::X };
-    let r1 = if sy.abs() > 1e-8 { c1 / sy } else { Vec3::Y };
-    let r2 = if sz.abs() > 1e-8 { c2 / sz } else { Vec3::Z };
-    let rot_q = Quat::from_mat3(&Mat3::from_cols(r0, r1, r2));
+    let sx_mag = c0.length();
+    let r0 = if sx_mag > 1e-8 { c0 / sx_mag } else { Vec3::X };
+    let c1_orth = c1 - r0 * c1.dot(r0);
+    let sy_orth = c1_orth.length();
+    let r1 = if sy_orth > 1e-8 {
+        c1_orth / sy_orth
+    } else {
+        let fallback = if r0.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
+        let f = (fallback - r0 * fallback.dot(r0)).normalize_or_zero();
+        if f.length_squared() > 1e-8 {
+            f
+        } else {
+            Vec3::Y
+        }
+    };
+    let c2_orth = c2 - r0 * c2.dot(r0) - r1 * c2.dot(r1);
+    let sz_orth = c2_orth.length();
+    let mut r2 = if sz_orth > 1e-8 {
+        c2_orth / sz_orth
+    } else {
+        r0.cross(r1).normalize_or_zero()
+    };
+    if r0.cross(r1).dot(r2) < 0.0 {
+        r2 = -r2;
+    }
+    let rot_q = Quat::from_mat3(&Mat3::from_cols(r0, r1, r2)).normalize();
     let rotation_deg = quat_to_euler_yxz_deg(rot_q);
-    let scale = [
-        if sx.abs() > 1e-8 { sx } else { 1.0 },
-        if sy.abs() > 1e-8 { sy } else { 1.0 },
-        if sz.abs() > 1e-8 { sz } else { 1.0 },
-    ];
-    (translation, rotation_deg, scale)
+    let sx = if sx_mag > 1e-8 {
+        if neg_det { -sx_mag } else { sx_mag }
+    } else {
+        0.0
+    };
+    let c1_len = c1.length();
+    let sy = if c1_len > 1e-8 {
+        if sy_orth > 1e-8 { sy_orth } else { c1_len }
+    } else {
+        0.0
+    };
+    let c2_len = c2.length();
+    let sz = if c2_len > 1e-8 {
+        if sz_orth > 1e-8 { sz_orth } else { c2_len }
+    } else {
+        0.0
+    };
+    (translation, rotation_deg, [sx, sy, sz])
 }
 
 fn gltf_node_trs_and_matrix(node: &JsonValue) -> ([f32; 3], [f32; 3], [f32; 3], Mat4) {
@@ -2263,12 +2316,20 @@ fn extract_gltf_all_materials_and_textures(
             let Some(tex_obj) = textures_arr.get(tex_idx) else {
                 return (None, None, None);
             };
-            let img_idx = tex_obj.get_usize("source").or_else(|| {
-                tex_obj
-                    .get_object("extensions")
-                    .and_then(|ext| ext.get_object("EXT_texture_webp"))
-                    .and_then(|webp| webp.get_usize("source"))
-            });
+            let img_idx = tex_obj
+                .get_usize("source")
+                .or_else(|| {
+                    tex_obj
+                        .get_object("extensions")
+                        .and_then(|ext| ext.get_object("EXT_texture_webp"))
+                        .and_then(|webp| webp.get_usize("source"))
+                })
+                .or_else(|| {
+                    tex_obj
+                        .get_object("extensions")
+                        .and_then(|ext| ext.get_object("KHR_texture_basisu"))
+                        .and_then(|basisu| basisu.get_usize("source"))
+                });
             let Some(img_i) = img_idx else {
                 return (None, None, None);
             };
@@ -2388,6 +2449,23 @@ fn extract_gltf_all_materials_and_textures(
                 mat.albedo_rel_path = diff_rel;
                 has_albedo_tex_obj = true;
                 albedo_sampler = resolve_sampler(diff_tex_obj);
+            }
+            let sg_tex_obj = sg.get_object("specularGlossinessTexture");
+            if sg_tex_obj.is_some() {
+                record_tex_info(sg_tex_obj, false);
+                if fallback_sampler.is_none() {
+                    fallback_sampler = resolve_sampler(sg_tex_obj);
+                }
+                let (sg_idx, sg_rel, sg_img) = resolve_tex(sg_tex_obj);
+                if mat.orm_tex_index.is_none() && mat.orm_rel_path.is_none() {
+                    mat.orm_tex_index = sg_idx;
+                    mat.orm_rel_path = sg_rel;
+                    if orm_img_idx.is_none() {
+                        orm_img_idx = sg_img;
+                    }
+                }
+                mat.custom_properties
+                    .insert("khr_specular_glossiness_texture".to_string(), "true".to_string());
             }
             let glossiness = sg.get_f32("glossinessFactor").unwrap_or(1.0).clamp(0.0, 1.0);
             mat.roughness = (1.0 - glossiness).clamp(0.04, 1.0);
@@ -2573,8 +2651,11 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
     let mut scene_max = [f32::NEG_INFINITY; 3];
     let mut has_bounds = false;
 
+    let skins = parse_gltf_skins(root, &accessors, &buffer_views, buffers)?;
+
     on_progress(0.65, "Building scene hierarchy");
     if let Some(nodes_arr) = root.get_array("nodes").filter(|n| !n.is_empty()) {
+        let node_worlds = compute_gltf_node_world_matrices(root, nodes_arr);
         let root_indices = collect_gltf_root_nodes(root, nodes_arr);
         for root_idx in root_indices {
             traverse_gltf_scene_node(
@@ -2583,6 +2664,8 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 Mat4::IDENTITY,
                 nodes_arr,
                 meshes,
+                &skins,
+                &node_worlds,
                 &accessors,
                 &buffer_views,
                 buffers,
@@ -2599,10 +2682,12 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
         }
     } else if !meshes.is_empty() {
         for (mesh_idx, mesh_val) in meshes.iter().enumerate() {
-            let sub_indices = emit_gltf_mesh_submeshes(
+            let (sub_indices, _) = emit_gltf_mesh_submeshes(
                 mesh_idx,
                 mesh_val,
                 None,
+                None,
+                &[],
                 &accessors,
                 &buffer_views,
                 buffers,
@@ -2677,6 +2762,8 @@ fn traverse_gltf_scene_node(
     parent_world: Mat4,
     nodes_arr: &[JsonValue],
     meshes: &[JsonValue],
+    skins: &[SkinDef],
+    node_worlds: &[Mat4],
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
@@ -2710,16 +2797,20 @@ fn traverse_gltf_scene_node(
         flatten_json_extras_prefixed(extras, "", &mut custom_properties, true);
     }
 
+    let skin_opt = node.get_usize("skin").and_then(|si| skins.get(si));
     let mut submesh_indices = Vec::new();
+    let mut is_skinned = false;
     if let Some(mesh_idx) = node.get_usize("mesh") {
         if let Some(mesh_val) = meshes.get(mesh_idx) {
             if let Some(mesh_extras) = mesh_val.get("extras") {
                 flatten_json_extras_prefixed(mesh_extras, "", &mut custom_properties, false);
             }
-            submesh_indices = emit_gltf_mesh_submeshes(
+            let (subs, applied_skin) = emit_gltf_mesh_submeshes(
                 mesh_idx,
                 mesh_val,
                 Some(&node_name),
+                skin_opt,
+                node_worlds,
                 accessors,
                 buffer_views,
                 buffers,
@@ -2727,9 +2818,15 @@ fn traverse_gltf_scene_node(
                 submeshes,
                 mesh_to_submeshes,
             )?;
+            submesh_indices = subs;
+            is_skinned = applied_skin;
             for &si in &submesh_indices {
                 for &p in &submeshes[si].mesh.positions {
-                    let wp = world.transform_point3(Vec3::from(p)).to_array();
+                    let wp = if is_skinned {
+                        p
+                    } else {
+                        world.transform_point3(Vec3::from(p)).to_array()
+                    };
                     for axis in 0..3 {
                         scene_min[axis] = scene_min[axis].min(wp[axis]);
                         scene_max[axis] = scene_max[axis].max(wp[axis]);
@@ -2746,17 +2843,61 @@ fn traverse_gltf_scene_node(
         .and_then(|lp| lp.get_usize("light"))
         .and_then(|raw_idx| light_index_map.get(raw_idx).copied().flatten());
 
-    let my_scene_idx = out_nodes.len();
-    out_nodes.push(ImportedSceneNode {
-        name: node_name,
-        parent: parent_scene_node,
-        translation,
-        rotation_deg,
-        scale,
-        submesh_indices,
-        light_index,
-        custom_properties,
-    });
+    let has_children = node
+        .get_array("children")
+        .map(|c| !c.is_empty())
+        .unwrap_or(false);
+
+    let my_scene_idx = if is_skinned && !has_children && light_index.is_none() {
+        let idx = out_nodes.len();
+        out_nodes.push(ImportedSceneNode {
+            name: node_name,
+            parent: None,
+            translation: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            submesh_indices,
+            light_index: None,
+            custom_properties,
+        });
+        idx
+    } else if is_skinned {
+        let idx = out_nodes.len();
+        out_nodes.push(ImportedSceneNode {
+            name: node_name.clone(),
+            parent: parent_scene_node,
+            translation,
+            rotation_deg,
+            scale,
+            submesh_indices: Vec::new(),
+            light_index,
+            custom_properties: custom_properties.clone(),
+        });
+        out_nodes.push(ImportedSceneNode {
+            name: node_name,
+            parent: None,
+            translation: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            submesh_indices,
+            light_index: None,
+            custom_properties,
+        });
+        idx
+    } else {
+        let idx = out_nodes.len();
+        out_nodes.push(ImportedSceneNode {
+            name: node_name,
+            parent: parent_scene_node,
+            translation,
+            rotation_deg,
+            scale,
+            submesh_indices,
+            light_index,
+            custom_properties,
+        });
+        idx
+    };
 
     if let Some(children) = node.get_array("children") {
         for child_val in children {
@@ -2767,6 +2908,8 @@ fn traverse_gltf_scene_node(
                     world,
                     nodes_arr,
                     meshes,
+                    skins,
+                    node_worlds,
                     accessors,
                     buffer_views,
                     buffers,
@@ -2792,19 +2935,25 @@ fn emit_gltf_mesh_submeshes(
     mesh_idx: usize,
     mesh_val: &JsonValue,
     fallback_name: Option<&str>,
+    skin_opt: Option<&SkinDef>,
+    node_worlds: &[Mat4],
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
     materials: &[ImportedMaterial],
     submeshes: &mut Vec<ImportedSubMesh>,
     mesh_to_submeshes: &mut HashMap<usize, Vec<usize>>,
-) -> Result<Vec<usize>, String> {
-    if let Some(existing) = mesh_to_submeshes.get(&mesh_idx) {
-        return Ok(existing.clone());
+) -> Result<(Vec<usize>, bool), String> {
+    if skin_opt.is_none() {
+        if let Some(existing) = mesh_to_submeshes.get(&mesh_idx) {
+            return Ok((existing.clone(), false));
+        }
     }
     let Some(primitives) = mesh_val.get_array("primitives") else {
-        mesh_to_submeshes.insert(mesh_idx, Vec::new());
-        return Ok(Vec::new());
+        if skin_opt.is_none() {
+            mesh_to_submeshes.insert(mesh_idx, Vec::new());
+        }
+        return Ok((Vec::new(), false));
     };
     let base_name = mesh_val
         .get_str("name")
@@ -2814,6 +2963,7 @@ fn emit_gltf_mesh_submeshes(
         .unwrap_or_else(|| format!("Mesh_{mesh_idx}"));
 
     let mut indices_out = Vec::new();
+    let mut applied_any_skin = false;
     for (prim_idx, prim) in primitives.iter().enumerate() {
         let mode = prim.get_u32("mode").unwrap_or(4);
         if !matches!(mode, 4 | 5 | 6) {
@@ -2826,7 +2976,7 @@ fn emit_gltf_mesh_submeshes(
             .get_usize("POSITION")
             .ok_or_else(|| "glTF primitive missing POSITION attribute".to_string())?;
 
-        let prim_positions = read_vec3_accessor(pos_acc_idx, accessors, buffer_views, buffers)?;
+        let mut prim_positions = read_vec3_accessor(pos_acc_idx, accessors, buffer_views, buffers)?;
         if prim_positions.is_empty() {
             continue;
         }
@@ -2876,15 +3026,39 @@ fn emit_gltf_mesh_submeshes(
             continue;
         }
 
-        let prim_normals = if let Some(norm_acc_idx) = attributes.get_usize("NORMAL") {
+        let mut explicit_normals = if let Some(norm_acc_idx) = attributes.get_usize("NORMAL") {
             let loaded = read_vec3_accessor(norm_acc_idx, accessors, buffer_views, buffers)?;
             if loaded.len() != vert_count {
                 return Err("glTF NORMAL count does not match POSITION count".to_string());
             }
-            loaded.into_iter().map(normalize3).collect()
+            Some(loaded.into_iter().map(normalize3).collect::<Vec<[f32; 3]>>())
         } else {
-            compute_smooth_normals(&prim_positions, &tri_indices)
+            None
         };
+
+        if let Some(skin) = skin_opt {
+            if let (Some(j_acc_idx), Some(w_acc_idx)) = (
+                attributes.get_usize("JOINTS_0"),
+                attributes.get_usize("WEIGHTS_0"),
+            ) {
+                let joints = read_joints_accessor(j_acc_idx, accessors, buffer_views, buffers)?;
+                let weights = read_weights_accessor(w_acc_idx, accessors, buffer_views, buffers)?;
+                if joints.len() == vert_count && weights.len() == vert_count {
+                    apply_gltf_bind_pose_skinning(
+                        &mut prim_positions,
+                        explicit_normals.as_deref_mut(),
+                        &joints,
+                        &weights,
+                        skin,
+                        node_worlds,
+                    );
+                    applied_any_skin = true;
+                }
+            }
+        }
+
+        let prim_normals = explicit_normals
+            .unwrap_or_else(|| compute_smooth_normals(&prim_positions, &tri_indices));
 
         let (bounds_min, bounds_max) = compute_bounds(&prim_positions);
         let sub_name = if primitives.len() > 1 {
@@ -2923,8 +3097,10 @@ fn emit_gltf_mesh_submeshes(
         indices_out.push(sub_idx);
     }
 
-    mesh_to_submeshes.insert(mesh_idx, indices_out.clone());
-    Ok(indices_out)
+    if skin_opt.is_none() {
+        mesh_to_submeshes.insert(mesh_idx, indices_out.clone());
+    }
+    Ok((indices_out, applied_any_skin))
 }
 
 fn extract_data_uri_mime(uri: &str) -> Option<&str> {
@@ -3096,6 +3272,8 @@ fn traverse_gltf_node(
     parent_world: Mat4,
     nodes_arr: &[JsonValue],
     meshes: &[JsonValue],
+    skins: &[SkinDef],
+    node_worlds: &[Mat4],
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
@@ -3110,11 +3288,14 @@ fn traverse_gltf_node(
         return Ok(());
     };
     let world = parent_world * gltf_node_local_matrix(node);
+    let skin_opt = node.get_usize("skin").and_then(|si| skins.get(si));
     if let Some(mesh_idx) = node.get_usize("mesh") {
         if let Some(mesh_val) = meshes.get(mesh_idx) {
             emit_gltf_mesh(
                 mesh_val,
                 world,
+                skin_opt,
+                node_worlds,
                 accessors,
                 buffer_views,
                 buffers,
@@ -3131,6 +3312,8 @@ fn traverse_gltf_node(
                     world,
                     nodes_arr,
                     meshes,
+                    skins,
+                    node_worlds,
                     accessors,
                     buffer_views,
                     buffers,
@@ -3144,9 +3327,12 @@ fn traverse_gltf_node(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_gltf_mesh(
     mesh_val: &JsonValue,
     world: Mat4,
+    skin_opt: Option<&SkinDef>,
+    node_worlds: &[Mat4],
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
     buffers: &[Vec<u8>],
@@ -3173,7 +3359,7 @@ fn emit_gltf_mesh(
             .get_usize("POSITION")
             .ok_or_else(|| "glTF primitive missing POSITION attribute".to_string())?;
 
-        let prim_positions = read_vec3_accessor(pos_acc_idx, accessors, buffer_views, buffers)?;
+        let mut prim_positions = read_vec3_accessor(pos_acc_idx, accessors, buffer_views, buffers)?;
         if prim_positions.is_empty() {
             continue;
         }
@@ -3211,7 +3397,7 @@ fn emit_gltf_mesh(
             continue;
         }
 
-        let prim_normals = if let Some(norm_acc_idx) = attributes.get_usize("NORMAL") {
+        let mut prim_normals = if let Some(norm_acc_idx) = attributes.get_usize("NORMAL") {
             let loaded = read_vec3_accessor(norm_acc_idx, accessors, buffer_views, buffers)?;
             if loaded.len() != vert_count {
                 return Err("glTF NORMAL count does not match POSITION count".to_string());
@@ -3220,6 +3406,28 @@ fn emit_gltf_mesh(
         } else {
             None
         };
+
+        let mut prim_world = world;
+        if let Some(skin) = skin_opt {
+            if let (Some(j_acc_idx), Some(w_acc_idx)) = (
+                attributes.get_usize("JOINTS_0"),
+                attributes.get_usize("WEIGHTS_0"),
+            ) {
+                let joints = read_joints_accessor(j_acc_idx, accessors, buffer_views, buffers)?;
+                let weights = read_weights_accessor(w_acc_idx, accessors, buffer_views, buffers)?;
+                if joints.len() == vert_count && weights.len() == vert_count {
+                    apply_gltf_bind_pose_skinning(
+                        &mut prim_positions,
+                        prim_normals.as_deref_mut(),
+                        &joints,
+                        &weights,
+                        skin,
+                        node_worlds,
+                    );
+                    prim_world = Mat4::IDENTITY;
+                }
+            }
+        }
 
         let prim_colors = if let Some(col_acc_idx) = attributes.get_usize("COLOR_0") {
             let mut loaded = read_color_accessor(col_acc_idx, accessors, buffer_views, buffers)?;
@@ -3237,7 +3445,7 @@ fn emit_gltf_mesh(
             &prim_uvs,
             prim_colors.as_deref(),
             &tri_indices,
-            world,
+            prim_world,
         )?;
     }
     Ok(())
@@ -3292,12 +3500,190 @@ struct BufferViewDef {
 }
 
 #[derive(Clone, Debug)]
+struct AccessorSparseDef {
+    count: usize,
+    indices_buffer_view: usize,
+    indices_byte_offset: usize,
+    indices_component_type: u32,
+    values_buffer_view: usize,
+    values_byte_offset: usize,
+}
+
+#[derive(Clone, Debug)]
 struct AccessorDef {
-    buffer_view: usize,
+    buffer_view: Option<usize>,
     byte_offset: usize,
     component_type: u32,
     count: usize,
     accessor_type: String,
+    sparse: Option<AccessorSparseDef>,
+}
+
+#[derive(Clone, Debug)]
+struct SkinDef {
+    joints: Vec<usize>,
+    inverse_bind_matrices: Vec<Mat4>,
+}
+
+fn fill_gltf_node_world(
+    node_idx: usize,
+    parent_world: Mat4,
+    nodes_arr: &[JsonValue],
+    worlds: &mut [Mat4],
+    visited: &mut [bool],
+    depth: usize,
+) {
+    if depth > 128 || node_idx >= nodes_arr.len() {
+        return;
+    }
+    let node = &nodes_arr[node_idx];
+    let world = parent_world * gltf_node_local_matrix(node);
+    worlds[node_idx] = world;
+    visited[node_idx] = true;
+    if let Some(children) = node.get_array("children") {
+        for child_val in children {
+            if let Some(child_idx) = child_val.as_usize() {
+                fill_gltf_node_world(child_idx, world, nodes_arr, worlds, visited, depth + 1);
+            }
+        }
+    }
+}
+
+fn compute_gltf_node_world_matrices(root: &JsonValue, nodes_arr: &[JsonValue]) -> Vec<Mat4> {
+    let mut worlds = vec![Mat4::IDENTITY; nodes_arr.len()];
+    let mut visited = vec![false; nodes_arr.len()];
+    let root_indices = collect_gltf_root_nodes(root, nodes_arr);
+    for root_idx in root_indices {
+        fill_gltf_node_world(
+            root_idx,
+            Mat4::IDENTITY,
+            nodes_arr,
+            &mut worlds,
+            &mut visited,
+            0,
+        );
+    }
+    if visited.iter().any(|&v| !v) {
+        let mut is_child = vec![false; nodes_arr.len()];
+        for node in nodes_arr {
+            if let Some(children) = node.get_array("children") {
+                for c in children {
+                    if let Some(ci) = c.as_usize() {
+                        if ci < is_child.len() {
+                            is_child[ci] = true;
+                        }
+                    }
+                }
+            }
+        }
+        for i in 0..nodes_arr.len() {
+            if !visited[i] && !is_child[i] {
+                fill_gltf_node_world(i, Mat4::IDENTITY, nodes_arr, &mut worlds, &mut visited, 0);
+            }
+        }
+        for i in 0..nodes_arr.len() {
+            if !visited[i] {
+                worlds[i] = gltf_node_local_matrix(&nodes_arr[i]);
+            }
+        }
+    }
+    worlds
+}
+
+fn parse_gltf_skins(
+    root: &JsonValue,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<SkinDef>, String> {
+    let Some(skins_arr) = root.get_array("skins") else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(skins_arr.len());
+    for skin_val in skins_arr {
+        let joints: Vec<usize> = skin_val
+            .get_array("joints")
+            .map(|arr| arr.iter().filter_map(JsonValue::as_usize).collect())
+            .unwrap_or_default();
+        let mut inverse_bind_matrices = if let Some(ibm_acc_idx) = skin_val.get_usize("inverseBindMatrices") {
+            read_mat4_accessor(ibm_acc_idx, accessors, buffer_views, buffers)?
+        } else {
+            vec![Mat4::IDENTITY; joints.len()]
+        };
+        if inverse_bind_matrices.len() < joints.len() {
+            inverse_bind_matrices.resize(joints.len(), Mat4::IDENTITY);
+        }
+        out.push(SkinDef {
+            joints,
+            inverse_bind_matrices,
+        });
+    }
+    Ok(out)
+}
+
+fn apply_gltf_bind_pose_skinning(
+    positions: &mut [[f32; 3]],
+    mut normals: Option<&mut [[f32; 3]]>,
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    skin: &SkinDef,
+    node_worlds: &[Mat4],
+) {
+    let joint_matrices: Vec<Mat4> = skin
+        .joints
+        .iter()
+        .enumerate()
+        .map(|(j_idx, &node_idx)| {
+            let j_world = node_worlds.get(node_idx).copied().unwrap_or(Mat4::IDENTITY);
+            let ibm = skin
+                .inverse_bind_matrices
+                .get(j_idx)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            j_world * ibm
+        })
+        .collect();
+
+    for v in 0..positions.len() {
+        let jv = joints[v];
+        let wv = weights[v];
+        let w_sum = wv[0] + wv[1] + wv[2] + wv[3];
+        if w_sum <= 1e-6 {
+            continue;
+        }
+        let inv_sum = 1.0 / w_sum;
+        let mut c0 = bbe_core::Vec4::ZERO;
+        let mut c1 = bbe_core::Vec4::ZERO;
+        let mut c2 = bbe_core::Vec4::ZERO;
+        let mut c3 = bbe_core::Vec4::ZERO;
+        for k in 0..4 {
+            let w = wv[k] * inv_sum;
+            if w == 0.0 {
+                continue;
+            }
+            let jm = joint_matrices
+                .get(usize::from(jv[k]))
+                .copied()
+                .unwrap_or(Mat4::IDENTITY);
+            c0 += jm.x_axis * w;
+            c1 += jm.y_axis * w;
+            c2 += jm.z_axis * w;
+            c3 += jm.w_axis * w;
+        }
+        let m_skin = Mat4::from_cols(c0, c1, c2, c3);
+        positions[v] = m_skin.transform_point3(Vec3::from(positions[v])).to_array();
+        if let Some(ref mut norms) = normals {
+            let m3 = Mat3::from_mat4(m_skin);
+            let det = m3.determinant();
+            let normal_mat = if det.abs() > 1e-10 {
+                m3.inverse().transpose()
+            } else {
+                m3
+            };
+            let tn = normal_mat * Vec3::from(norms[v]);
+            norms[v] = normalize3(tn.to_array());
+        }
+    }
 }
 
 fn parse_buffer_views(root: &JsonValue) -> Result<Vec<BufferViewDef>, String> {
@@ -3328,9 +3714,7 @@ fn parse_accessors(root: &JsonValue) -> Result<Vec<AccessorDef>, String> {
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let buffer_view = item
-            .get_usize("bufferView")
-            .ok_or_else(|| "glTF accessor missing bufferView".to_string())?;
+        let buffer_view = item.get_usize("bufferView");
         let byte_offset = item.get_usize("byteOffset").unwrap_or(0);
         let component_type = item
             .get_u32("componentType")
@@ -3342,30 +3726,61 @@ fn parse_accessors(root: &JsonValue) -> Result<Vec<AccessorDef>, String> {
             .get_str("type")
             .ok_or_else(|| "glTF accessor missing type".to_string())?
             .to_string();
+        let sparse = if let Some(sp) = item.get_object("sparse") {
+            let sp_count = sp
+                .get_usize("count")
+                .ok_or_else(|| "glTF sparse accessor missing count".to_string())?;
+            let indices_obj = sp
+                .get_object("indices")
+                .ok_or_else(|| "glTF sparse accessor missing indices".to_string())?;
+            let values_obj = sp
+                .get_object("values")
+                .ok_or_else(|| "glTF sparse accessor missing values".to_string())?;
+            let indices_buffer_view = indices_obj
+                .get_usize("bufferView")
+                .ok_or_else(|| "glTF sparse indices missing bufferView".to_string())?;
+            let indices_byte_offset = indices_obj.get_usize("byteOffset").unwrap_or(0);
+            let indices_component_type = indices_obj
+                .get_u32("componentType")
+                .ok_or_else(|| "glTF sparse indices missing componentType".to_string())?;
+            let values_buffer_view = values_obj
+                .get_usize("bufferView")
+                .ok_or_else(|| "glTF sparse values missing bufferView".to_string())?;
+            let values_byte_offset = values_obj.get_usize("byteOffset").unwrap_or(0);
+            Some(AccessorSparseDef {
+                count: sp_count,
+                indices_buffer_view,
+                indices_byte_offset,
+                indices_component_type,
+                values_buffer_view,
+                values_byte_offset,
+            })
+        } else {
+            None
+        };
         out.push(AccessorDef {
             buffer_view,
             byte_offset,
             component_type,
             count,
             accessor_type,
+            sparse,
         });
     }
     Ok(out)
 }
 
-fn accessor_slice_params<'a>(
-    acc_idx: usize,
-    accessors: &[AccessorDef],
+fn buffer_view_slice_params<'a>(
+    bv_idx: usize,
+    byte_offset: usize,
+    count: usize,
     buffer_views: &[BufferViewDef],
     buffers: &'a [Vec<u8>],
     elem_size: usize,
-) -> Result<(&'a [u8], usize, usize, usize), String> {
-    let acc = accessors
-        .get(acc_idx)
-        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+) -> Result<(&'a [u8], usize, usize), String> {
     let bv = buffer_views
-        .get(acc.buffer_view)
-        .ok_or_else(|| format!("glTF bufferView index {} out of bounds", acc.buffer_view))?;
+        .get(bv_idx)
+        .ok_or_else(|| format!("glTF bufferView index {bv_idx} out of bounds"))?;
     let bin_data = buffers
         .get(bv.buffer)
         .ok_or_else(|| format!("glTF buffer index {} out of bounds", bv.buffer))?
@@ -3376,7 +3791,7 @@ fn accessor_slice_params<'a>(
     }
     let start = bv
         .byte_offset
-        .checked_add(acc.byte_offset)
+        .checked_add(byte_offset)
         .ok_or_else(|| "glTF accessor byte offset overflow".to_string())?;
     let bv_end = bv
         .byte_offset
@@ -3385,10 +3800,10 @@ fn accessor_slice_params<'a>(
     if bv_end > bin_data.len() {
         return Err("glTF bufferView exceeds buffer length".to_string());
     }
-    if acc.count > 0 {
+    if count > 0 {
         let last_start = start
             .checked_add(
-                (acc.count - 1)
+                (count - 1)
                     .checked_mul(stride)
                     .ok_or_else(|| "glTF accessor span overflow".to_string())?,
             )
@@ -3400,7 +3815,106 @@ fn accessor_slice_params<'a>(
             return Err("glTF accessor range exceeds bufferView length".to_string());
         }
     }
-    Ok((bin_data, start, stride, acc.count))
+    Ok((bin_data, start, stride))
+}
+
+fn accessor_slice_params<'a>(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &'a [Vec<u8>],
+    elem_size: usize,
+) -> Result<(Cow<'a, [u8]>, usize, usize, usize), String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    if let (Some(bv_idx), None) = (acc.buffer_view, &acc.sparse) {
+        let (bin_data, start, stride) = buffer_view_slice_params(
+            bv_idx,
+            acc.byte_offset,
+            acc.count,
+            buffer_views,
+            buffers,
+            elem_size,
+        )?;
+        return Ok((Cow::Borrowed(bin_data), start, stride, acc.count));
+    }
+    let total_bytes = acc
+        .count
+        .checked_mul(elem_size)
+        .ok_or_else(|| "glTF accessor byte length overflow".to_string())?;
+    let mut dense = vec![0u8; total_bytes];
+    if let Some(bv_idx) = acc.buffer_view {
+        let (bin_data, start, stride) = buffer_view_slice_params(
+            bv_idx,
+            acc.byte_offset,
+            acc.count,
+            buffer_views,
+            buffers,
+            elem_size,
+        )?;
+        if stride == elem_size {
+            if total_bytes > 0 {
+                dense.copy_from_slice(&bin_data[start..start + total_bytes]);
+            }
+        } else {
+            for i in 0..acc.count {
+                let src_off = start + i * stride;
+                let dst_off = i * elem_size;
+                dense[dst_off..dst_off + elem_size]
+                    .copy_from_slice(&bin_data[src_off..src_off + elem_size]);
+            }
+        }
+    }
+    if let Some(ref sp) = acc.sparse {
+        if sp.count > 0 {
+            let idx_elem_size = match sp.indices_component_type {
+                COMPONENT_UNSIGNED_BYTE => 1usize,
+                COMPONENT_UNSIGNED_SHORT => 2usize,
+                COMPONENT_UNSIGNED_INT => 4usize,
+                other => {
+                    return Err(format!(
+                        "unsupported glTF sparse indices componentType: {other}"
+                    ))
+                }
+            };
+            let (idx_data, idx_start, idx_stride) = buffer_view_slice_params(
+                sp.indices_buffer_view,
+                sp.indices_byte_offset,
+                sp.count,
+                buffer_views,
+                buffers,
+                idx_elem_size,
+            )?;
+            let (val_data, val_start, val_stride) = buffer_view_slice_params(
+                sp.values_buffer_view,
+                sp.values_byte_offset,
+                sp.count,
+                buffer_views,
+                buffers,
+                elem_size,
+            )?;
+            for k in 0..sp.count {
+                let ioff = idx_start + k * idx_stride;
+                let target_idx = match sp.indices_component_type {
+                    COMPONENT_UNSIGNED_BYTE => usize::from(idx_data[ioff]),
+                    COMPONENT_UNSIGNED_SHORT => {
+                        usize::from(u16::from_le_bytes([idx_data[ioff], idx_data[ioff + 1]]))
+                    }
+                    COMPONENT_UNSIGNED_INT => read_u32_le(idx_data, ioff)? as usize,
+                    _ => unreachable!(),
+                };
+                if target_idx >= acc.count {
+                    return Err("glTF sparse accessor index out of bounds".to_string());
+                }
+                let voff = val_start + k * val_stride;
+                let dst_off = target_idx * elem_size;
+                dense[dst_off..dst_off + elem_size]
+                    .copy_from_slice(&val_data[voff..voff + elem_size]);
+            }
+        }
+    }
+    Ok((Cow::Owned(dense), 0, elem_size, acc.count))
 }
 
 fn read_vec3_accessor(
@@ -3417,12 +3931,13 @@ fn read_vec3_accessor(
     }
     let (bin_data, start, stride, count) =
         accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 12)?;
+    let bytes = bin_data.as_ref();
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let off = start + i * stride;
-        let x = read_f32_le(bin_data, off)?;
-        let y = read_f32_le(bin_data, off + 4)?;
-        let z = read_f32_le(bin_data, off + 8)?;
+        let x = read_f32_le(bytes, off)?;
+        let y = read_f32_le(bytes, off + 4)?;
+        let z = read_f32_le(bytes, off + 8)?;
         out.push([x, y, z]);
     }
     Ok(out)
@@ -3444,11 +3959,12 @@ fn read_vec2_accessor(
         COMPONENT_FLOAT => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 8)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = start + i * stride;
-                let u = read_f32_le(bin_data, off)?;
-                let v = read_f32_le(bin_data, off + 4)?;
+                let u = read_f32_le(bytes, off)?;
+                let v = read_f32_le(bytes, off + 4)?;
                 out.push([u, v]);
             }
             Ok(out)
@@ -3456,11 +3972,12 @@ fn read_vec2_accessor(
         COMPONENT_UNSIGNED_BYTE => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 2)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = start + i * stride;
-                let u = f32::from(bin_data[off]) / 255.0;
-                let v = f32::from(bin_data[off + 1]) / 255.0;
+                let u = f32::from(bytes[off]) / 255.0;
+                let v = f32::from(bytes[off + 1]) / 255.0;
                 out.push([u, v]);
             }
             Ok(out)
@@ -3468,13 +3985,12 @@ fn read_vec2_accessor(
         COMPONENT_UNSIGNED_SHORT => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 4)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = start + i * stride;
-                let u = f32::from(u16::from_le_bytes([bin_data[off], bin_data[off + 1]]))
-                    / 65535.0;
-                let v = f32::from(u16::from_le_bytes([bin_data[off + 2], bin_data[off + 3]]))
-                    / 65535.0;
+                let u = f32::from(u16::from_le_bytes([bytes[off], bytes[off + 1]])) / 65535.0;
+                let v = f32::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]])) / 65535.0;
                 out.push([u, v]);
             }
             Ok(out)
@@ -3501,12 +4017,13 @@ fn read_color_accessor(
         COMPONENT_FLOAT => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comps * 4)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = start + i * stride;
-                let r = read_f32_le(bin_data, off)?.clamp(0.0, 1.0);
-                let g = read_f32_le(bin_data, off + 4)?.clamp(0.0, 1.0);
-                let b = read_f32_le(bin_data, off + 8)?.clamp(0.0, 1.0);
+                let r = read_f32_le(bytes, off)?.clamp(0.0, 1.0);
+                let g = read_f32_le(bytes, off + 4)?.clamp(0.0, 1.0);
+                let b = read_f32_le(bytes, off + 8)?.clamp(0.0, 1.0);
                 out.push([r, g, b]);
             }
             Ok(out)
@@ -3514,12 +4031,13 @@ fn read_color_accessor(
         COMPONENT_UNSIGNED_BYTE => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comps)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = start + i * stride;
-                let r = f32::from(bin_data[off]) / 255.0;
-                let g = f32::from(bin_data[off + 1]) / 255.0;
-                let b = f32::from(bin_data[off + 2]) / 255.0;
+                let r = f32::from(bytes[off]) / 255.0;
+                let g = f32::from(bytes[off + 1]) / 255.0;
+                let b = f32::from(bytes[off + 2]) / 255.0;
                 out.push([r, g, b]);
             }
             Ok(out)
@@ -3527,12 +4045,13 @@ fn read_color_accessor(
         COMPONENT_UNSIGNED_SHORT => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comps * 2)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = start + i * stride;
-                let r = f32::from(u16::from_le_bytes([bin_data[off], bin_data[off + 1]])) / 65535.0;
-                let g = f32::from(u16::from_le_bytes([bin_data[off + 2], bin_data[off + 3]])) / 65535.0;
-                let b = f32::from(u16::from_le_bytes([bin_data[off + 4], bin_data[off + 5]])) / 65535.0;
+                let r = f32::from(u16::from_le_bytes([bytes[off], bytes[off + 1]])) / 65535.0;
+                let g = f32::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]])) / 65535.0;
+                let b = f32::from(u16::from_le_bytes([bytes[off + 4], bytes[off + 5]])) / 65535.0;
                 out.push([r, g, b]);
             }
             Ok(out)
@@ -3557,19 +4076,21 @@ fn read_index_accessor(
         COMPONENT_UNSIGNED_BYTE => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 1)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                out.push(u32::from(bin_data[start + i * stride]));
+                out.push(u32::from(bytes[start + i * stride]));
             }
             Ok(out)
         }
         COMPONENT_UNSIGNED_SHORT => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 2)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = start + i * stride;
-                let v = u16::from_le_bytes([bin_data[off], bin_data[off + 1]]);
+                let v = u16::from_le_bytes([bytes[off], bytes[off + 1]]);
                 out.push(u32::from(v));
             }
             Ok(out)
@@ -3577,13 +4098,155 @@ fn read_index_accessor(
         COMPONENT_UNSIGNED_INT => {
             let (bin_data, start, stride, count) =
                 accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 4)?;
+            let bytes = bin_data.as_ref();
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
-                out.push(read_u32_le(bin_data, start + i * stride)?);
+                out.push(read_u32_le(bytes, start + i * stride)?);
             }
             Ok(out)
         }
         other => Err(format!("unsupported glTF index componentType: {other}")),
+    }
+}
+
+fn read_mat4_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<Mat4>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    if acc.component_type != COMPONENT_FLOAT || acc.accessor_type != "MAT4" {
+        return Err("glTF MAT4 accessor must use FLOAT componentType".to_string());
+    }
+    let (bin_data, start, stride, count) =
+        accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 64)?;
+    let bytes = bin_data.as_ref();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = start + i * stride;
+        let mut cols = [0.0f32; 16];
+        for (k, slot) in cols.iter_mut().enumerate() {
+            *slot = read_f32_le(bytes, off + k * 4)?;
+        }
+        out.push(Mat4::from_cols_array(&cols));
+    }
+    Ok(out)
+}
+
+fn read_joints_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<[u16; 4]>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    if acc.accessor_type != "VEC4" {
+        return Err("glTF JOINTS_0 accessor must have VEC4 type".to_string());
+    }
+    match acc.component_type {
+        COMPONENT_UNSIGNED_BYTE => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 4)?;
+            let bytes = bin_data.as_ref();
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                out.push([
+                    u16::from(bytes[off]),
+                    u16::from(bytes[off + 1]),
+                    u16::from(bytes[off + 2]),
+                    u16::from(bytes[off + 3]),
+                ]);
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_SHORT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 8)?;
+            let bytes = bin_data.as_ref();
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                out.push([
+                    u16::from_le_bytes([bytes[off], bytes[off + 1]]),
+                    u16::from_le_bytes([bytes[off + 2], bytes[off + 3]]),
+                    u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]),
+                    u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]),
+                ]);
+            }
+            Ok(out)
+        }
+        other => Err(format!("unsupported glTF JOINTS_0 componentType: {other}")),
+    }
+}
+
+fn read_weights_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<[f32; 4]>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    if acc.accessor_type != "VEC4" {
+        return Err("glTF WEIGHTS_0 accessor must have VEC4 type".to_string());
+    }
+    match acc.component_type {
+        COMPONENT_FLOAT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 16)?;
+            let bytes = bin_data.as_ref();
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                out.push([
+                    read_f32_le(bytes, off)?,
+                    read_f32_le(bytes, off + 4)?,
+                    read_f32_le(bytes, off + 8)?,
+                    read_f32_le(bytes, off + 12)?,
+                ]);
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_BYTE => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 4)?;
+            let bytes = bin_data.as_ref();
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                out.push([
+                    f32::from(bytes[off]) / 255.0,
+                    f32::from(bytes[off + 1]) / 255.0,
+                    f32::from(bytes[off + 2]) / 255.0,
+                    f32::from(bytes[off + 3]) / 255.0,
+                ]);
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_SHORT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 8)?;
+            let bytes = bin_data.as_ref();
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                out.push([
+                    f32::from(u16::from_le_bytes([bytes[off], bytes[off + 1]])) / 65535.0,
+                    f32::from(u16::from_le_bytes([bytes[off + 2], bytes[off + 3]])) / 65535.0,
+                    f32::from(u16::from_le_bytes([bytes[off + 4], bytes[off + 5]])) / 65535.0,
+                    f32::from(u16::from_le_bytes([bytes[off + 6], bytes[off + 7]])) / 65535.0,
+                ]);
+            }
+            Ok(out)
+        }
+        other => Err(format!("unsupported glTF WEIGHTS_0 componentType: {other}")),
     }
 }
 
@@ -4270,16 +4933,35 @@ struct FbxGeometry {
     uvs: Option<FbxLayerVec2>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FbxMappingMode {
+    ByControlPoint,
+    ByPolygonVertex,
+    ByPolygon,
+    AllSame,
+}
+
+impl FbxMappingMode {
+    fn from_str(s: &str) -> Self {
+        match s {
+            "ByVertice" | "ByVertex" | "ByControlPoint" => Self::ByControlPoint,
+            "ByPolygon" => Self::ByPolygon,
+            "AllSame" => Self::AllSame,
+            _ => Self::ByPolygonVertex,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct FbxLayerVec3 {
-    by_polygon_vertex: bool,
+    mapping: FbxMappingMode,
     values: Vec<[f32; 3]>,
     indices: Option<Vec<i32>>,
 }
 
 #[derive(Clone, Debug)]
 struct FbxLayerVec2 {
-    by_polygon_vertex: bool,
+    mapping: FbxMappingMode,
     values: Vec<[f32; 2]>,
     indices: Option<Vec<i32>>,
 }
@@ -4291,6 +4973,8 @@ struct FbxModel {
     lcl_rotation_deg: Vec3,
     lcl_scaling: Vec3,
     pre_rotation_deg: Vec3,
+    post_rotation_deg: Vec3,
+    rotation_order: i32,
     geom_translation: Vec3,
     geom_rotation_deg: Vec3,
     geom_scaling: Vec3,
@@ -4304,6 +4988,8 @@ impl FbxModel {
             lcl_rotation_deg: Vec3::ZERO,
             lcl_scaling: Vec3::ONE,
             pre_rotation_deg: Vec3::ZERO,
+            post_rotation_deg: Vec3::ZERO,
+            rotation_order: 0,
             geom_translation: Vec3::ZERO,
             geom_rotation_deg: Vec3::ZERO,
             geom_scaling: Vec3::ONE,
@@ -4312,30 +4998,54 @@ impl FbxModel {
 
     fn local_matrix(&self) -> Mat4 {
         let t = Mat4::from_translation(self.lcl_translation);
-        let pre_r = fbx_euler_xyz_matrix(self.pre_rotation_deg);
-        let lcl_r = fbx_euler_xyz_matrix(self.lcl_rotation_deg);
+        let pre_r = fbx_euler_matrix(self.pre_rotation_deg, 0);
+        let lcl_r = fbx_euler_matrix(self.lcl_rotation_deg, self.rotation_order);
+        let post_r_inv = fbx_euler_matrix(self.post_rotation_deg, 0).inverse();
         let s = Mat4::from_scale(self.lcl_scaling);
-        t * pre_r * lcl_r * s
+        t * pre_r * lcl_r * post_r_inv * s
     }
 
     fn geometric_matrix(&self) -> Mat4 {
         let t = Mat4::from_translation(self.geom_translation);
-        let r = fbx_euler_xyz_matrix(self.geom_rotation_deg);
+        let r = fbx_euler_matrix(self.geom_rotation_deg, 0);
         let s = Mat4::from_scale(self.geom_scaling);
         t * r * s
     }
 }
 
-fn fbx_euler_xyz_matrix(deg: Vec3) -> Mat4 {
+fn fbx_euler_matrix(deg: Vec3, order: i32) -> Mat4 {
     let rx = Mat4::from_rotation_x(deg.x.to_radians());
     let ry = Mat4::from_rotation_y(deg.y.to_radians());
     let rz = Mat4::from_rotation_z(deg.z.to_radians());
-    rz * ry * rx
+    match order {
+        1 => ry * rz * rx,
+        2 => rx * rz * ry,
+        3 => rz * rx * ry,
+        4 => ry * rx * rz,
+        5 => rx * ry * rz,
+        _ => rz * ry * rx,
+    }
+}
+
+fn fbx_axis_unit(axis: i64, sign: i64) -> Vec3 {
+    let s = if sign < 0 { -1.0 } else { 1.0 };
+    match axis {
+        0 => Vec3::new(s, 0.0, 0.0),
+        1 => Vec3::new(0.0, s, 0.0),
+        2 => Vec3::new(0.0, 0.0, s),
+        _ => Vec3::new(0.0, s, 0.0),
+    }
 }
 
 fn parse_fbx_up_axis_matrix(nodes: &[FbxNode]) -> Mat4 {
     let mut up_axis = 1i64;
     let mut up_sign = 1i64;
+    let mut front_axis = 2i64;
+    let mut front_sign = 1i64;
+    let mut coord_axis = 0i64;
+    let mut coord_sign = 1i64;
+    let mut has_front_or_coord = false;
+    let mut unit_scale = 1.0f32;
     if let Some(gs) = nodes.iter().find(|n| n.name == "GlobalSettings") {
         if let Some(p70) = gs.child("Properties70") {
             for p in &p70.children {
@@ -4353,28 +5063,80 @@ fn parse_fbx_up_axis_matrix(nodes: &[FbxNode]) -> Mat4 {
                             up_sign = v;
                         }
                     }
+                    Some("FrontAxis") => {
+                        if let Some(v) = p.props[4].as_i64() {
+                            front_axis = v;
+                            has_front_or_coord = true;
+                        }
+                    }
+                    Some("FrontAxisSign") => {
+                        if let Some(v) = p.props[4].as_i64() {
+                            front_sign = v;
+                            has_front_or_coord = true;
+                        }
+                    }
+                    Some("CoordAxis") => {
+                        if let Some(v) = p.props[4].as_i64() {
+                            coord_axis = v;
+                            has_front_or_coord = true;
+                        }
+                    }
+                    Some("CoordAxisSign") => {
+                        if let Some(v) = p.props[4].as_i64() {
+                            coord_sign = v;
+                            has_front_or_coord = true;
+                        }
+                    }
+                    Some("UnitScaleFactor") => {
+                        if let Some(v) = p.props[4].as_f64() {
+                            let s = (v as f32) * 0.01;
+                            if s.is_finite() && s > 0.0 {
+                                unit_scale = s;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
         }
     }
-    match up_axis {
-        2 => {
-            if up_sign >= 0 {
-                Mat4::from_rotation_x(-FRAC_PI_2)
-            } else {
-                Mat4::from_rotation_x(FRAC_PI_2)
+    let axis_mat = if has_front_or_coord
+        && up_axis != front_axis
+        && up_axis != coord_axis
+        && front_axis != coord_axis
+        && (0..=2).contains(&up_axis)
+        && (0..=2).contains(&front_axis)
+        && (0..=2).contains(&coord_axis)
+    {
+        let right = fbx_axis_unit(coord_axis, coord_sign);
+        let up = fbx_axis_unit(up_axis, up_sign);
+        let front = fbx_axis_unit(front_axis, front_sign);
+        let rot3 = Mat3::from_cols(
+            Vec3::new(right.x, up.x, front.x),
+            Vec3::new(right.y, up.y, front.y),
+            Vec3::new(right.z, up.z, front.z),
+        );
+        Mat4::from_mat3(rot3)
+    } else {
+        match up_axis {
+            2 => {
+                if up_sign >= 0 {
+                    Mat4::from_rotation_x(-FRAC_PI_2)
+                } else {
+                    Mat4::from_rotation_x(FRAC_PI_2)
+                }
             }
-        }
-        0 => {
-            if up_sign >= 0 {
-                Mat4::from_rotation_z(FRAC_PI_2)
-            } else {
-                Mat4::from_rotation_z(-FRAC_PI_2)
+            0 => {
+                if up_sign >= 0 {
+                    Mat4::from_rotation_z(FRAC_PI_2)
+                } else {
+                    Mat4::from_rotation_z(-FRAC_PI_2)
+                }
             }
+            _ => Mat4::IDENTITY,
         }
-        _ => Mat4::IDENTITY,
-    }
+    };
+    axis_mat * Mat4::from_scale(Vec3::splat(unit_scale))
 }
 
 fn parse_fbx_geometry_node(node: &FbxNode, fallback_id: i64) -> Option<FbxGeometry> {
@@ -4418,7 +5180,7 @@ fn parse_fbx_geometry_node(node: &FbxNode, fallback_id: i64) -> Option<FbxGeomet
             None
         };
         Some(FbxLayerVec3 {
-            by_polygon_vertex: mapping != "ByVertice" && mapping != "ByVertex",
+            mapping: FbxMappingMode::from_str(mapping),
             values,
             indices,
         })
@@ -4449,7 +5211,7 @@ fn parse_fbx_geometry_node(node: &FbxNode, fallback_id: i64) -> Option<FbxGeomet
             None
         };
         Some(FbxLayerVec2 {
-            by_polygon_vertex: mapping != "ByVertice" && mapping != "ByVertex",
+            mapping: FbxMappingMode::from_str(mapping),
             values,
             indices,
         })
@@ -4473,12 +5235,21 @@ fn parse_fbx_model_node(node: &FbxNode, fallback_id: i64) -> FbxModel {
     let mut model = FbxModel::new(id);
     if let Some(p70) = node.child("Properties70") {
         for p in &p70.children {
-            if p.name != "P" || p.props.len() < 7 {
+            if p.name != "P" || p.props.len() < 5 {
                 continue;
             }
             let Some(prop_name) = p.props[0].as_str() else {
                 continue;
             };
+            if prop_name == "RotationOrder" {
+                if let Some(ord) = p.props[4].as_i64() {
+                    model.rotation_order = ord as i32;
+                }
+                continue;
+            }
+            if p.props.len() < 7 {
+                continue;
+            }
             let (Some(x), Some(y), Some(z)) = (
                 p.props[4].as_f64(),
                 p.props[5].as_f64(),
@@ -4492,6 +5263,7 @@ fn parse_fbx_model_node(node: &FbxNode, fallback_id: i64) -> FbxModel {
                 "Lcl Rotation" => model.lcl_rotation_deg = v,
                 "Lcl Scaling" => model.lcl_scaling = v,
                 "PreRotation" => model.pre_rotation_deg = v,
+                "PostRotation" => model.post_rotation_deg = v,
                 "GeometricTranslation" => model.geom_translation = v,
                 "GeometricRotation" => model.geom_rotation_deg = v,
                 "GeometricScaling" => model.geom_scaling = v,
@@ -4639,6 +5411,7 @@ fn triangulate_fbx_geometry(
 
     let has_normals = geom.normals.is_some();
     let mut poly: Vec<(usize, usize)> = Vec::new();
+    let mut poly_idx = 0usize;
 
     for (pv_idx, &raw) in geom.polygon_vertex_indices.iter().enumerate() {
         let end_of_poly = raw < 0;
@@ -4660,10 +5433,10 @@ fn triangulate_fbx_geometry(
                         .map_err(|_| "FBX geometry exceeds u32 vertex limit".to_string())?;
                     positions.push(geom.positions[vi]);
                     if let Some(layer_n) = &geom.normals {
-                        normals.push(sample_fbx_vec3(layer_n, vi, pvi));
+                        normals.push(sample_fbx_vec3(layer_n, vi, pvi, poly_idx));
                     }
                     if let Some(layer_uv) = &geom.uvs {
-                        uvs.push(sample_fbx_vec2(layer_uv, vi, pvi));
+                        uvs.push(sample_fbx_vec2(layer_uv, vi, pvi, poly_idx));
                     } else {
                         uvs.push([0.0, 0.0]);
                     }
@@ -4676,6 +5449,7 @@ fn triangulate_fbx_geometry(
                 }
             }
             poly.clear();
+            poly_idx += 1;
         }
     }
 
@@ -4683,8 +5457,18 @@ fn triangulate_fbx_geometry(
     Ok((positions, opt_normals, uvs, indices))
 }
 
-fn sample_fbx_vec3(layer: &FbxLayerVec3, v_idx: usize, pv_idx: usize) -> [f32; 3] {
-    let lookup = if layer.by_polygon_vertex { pv_idx } else { v_idx };
+fn sample_fbx_vec3(
+    layer: &FbxLayerVec3,
+    v_idx: usize,
+    pv_idx: usize,
+    poly_idx: usize,
+) -> [f32; 3] {
+    let lookup = match layer.mapping {
+        FbxMappingMode::ByControlPoint => v_idx,
+        FbxMappingMode::ByPolygonVertex => pv_idx,
+        FbxMappingMode::ByPolygon => poly_idx,
+        FbxMappingMode::AllSame => 0,
+    };
     let direct_idx = if let Some(idx_arr) = &layer.indices {
         idx_arr.get(lookup).copied().unwrap_or(0).max(0) as usize
     } else {
@@ -4697,8 +5481,18 @@ fn sample_fbx_vec3(layer: &FbxLayerVec3, v_idx: usize, pv_idx: usize) -> [f32; 3
         .unwrap_or([0.0, 1.0, 0.0])
 }
 
-fn sample_fbx_vec2(layer: &FbxLayerVec2, v_idx: usize, pv_idx: usize) -> [f32; 2] {
-    let lookup = if layer.by_polygon_vertex { pv_idx } else { v_idx };
+fn sample_fbx_vec2(
+    layer: &FbxLayerVec2,
+    v_idx: usize,
+    pv_idx: usize,
+    poly_idx: usize,
+) -> [f32; 2] {
+    let lookup = match layer.mapping {
+        FbxMappingMode::ByControlPoint => v_idx,
+        FbxMappingMode::ByPolygonVertex => pv_idx,
+        FbxMappingMode::ByPolygon => poly_idx,
+        FbxMappingMode::AllSame => 0,
+    };
     let direct_idx = if let Some(idx_arr) = &layer.indices {
         idx_arr.get(lookup).copied().unwrap_or(0).max(0) as usize
     } else {
@@ -5170,6 +5964,10 @@ pub fn load_stl_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
     Err("invalid STL file: neither valid binary STL nor ASCII STL".to_string())
 }
 
+fn stl_z_up_to_y_up(v: [f32; 3]) -> [f32; 3] {
+    [v[0], v[2], -v[1]]
+}
+
 fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, String> {
     let mut positions = Vec::with_capacity(tri_count * 3);
     let mut normals = Vec::with_capacity(tri_count * 3);
@@ -5181,24 +5979,24 @@ fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, Stri
         let nx = read_f32_le(bytes, off)?;
         let ny = read_f32_le(bytes, off + 4)?;
         let nz = read_f32_le(bytes, off + 8)?;
-        let v0 = [
+        let v0 = stl_z_up_to_y_up([
             read_f32_le(bytes, off + 12)?,
             read_f32_le(bytes, off + 16)?,
             read_f32_le(bytes, off + 20)?,
-        ];
-        let v1 = [
+        ]);
+        let v1 = stl_z_up_to_y_up([
             read_f32_le(bytes, off + 24)?,
             read_f32_le(bytes, off + 28)?,
             read_f32_le(bytes, off + 32)?,
-        ];
-        let v2 = [
+        ]);
+        let v2 = stl_z_up_to_y_up([
             read_f32_le(bytes, off + 36)?,
             read_f32_le(bytes, off + 40)?,
             read_f32_le(bytes, off + 44)?,
-        ];
+        ]);
         let n_len_sq = nx * nx + ny * ny + nz * nz;
         let n = if n_len_sq > 1e-12 && nx.is_finite() && ny.is_finite() && nz.is_finite() {
-            normalize3([nx, ny, nz])
+            normalize3(stl_z_up_to_y_up([nx, ny, nz]))
         } else {
             face_normal(v0, v1, v2)
         };
@@ -5266,7 +6064,7 @@ fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
                     ) {
                         let len_sq = nx * nx + ny * ny + nz * nz;
                         if len_sq > 1e-12 {
-                            cur_normal = Some(normalize3([nx, ny, nz]));
+                            cur_normal = Some(normalize3(stl_z_up_to_y_up([nx, ny, nz])));
                         }
                     }
                 }
@@ -5275,7 +6073,7 @@ fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
             let x = parse_f32_token(parts.next(), line_idx + 1, "vertex.x")?;
             let y = parse_f32_token(parts.next(), line_idx + 1, "vertex.y")?;
             let z = parse_f32_token(parts.next(), line_idx + 1, "vertex.z")?;
-            cur_verts.push([x, y, z]);
+            cur_verts.push(stl_z_up_to_y_up([x, y, z]));
         } else if first.eq_ignore_ascii_case("endfacet") {
             if cur_verts.len() >= 3 {
                 let n = cur_normal
@@ -5571,8 +6369,25 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
     let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
+    let mut colors: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut indices: Vec<u32> = Vec::with_capacity(est_faces.saturating_mul(3));
     let mut has_normals = false;
+    let mut has_colors = false;
+
+    let norm_ply_color = |val: f32, ty: PlyScalarType| -> f32 {
+        match ty {
+            PlyScalarType::U8 => (val / 255.0).clamp(0.0, 1.0),
+            PlyScalarType::U16 => (val / 65535.0).clamp(0.0, 1.0),
+            PlyScalarType::F32 | PlyScalarType::F64 => val.clamp(0.0, 1.0),
+            _ => {
+                if val > 1.0 {
+                    (val / 255.0).clamp(0.0, 1.0)
+                } else {
+                    val.clamp(0.0, 1.0)
+                }
+            }
+        }
+    };
 
     match format {
         PlyFormat::Ascii => {
@@ -5584,6 +6399,14 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                 .filter(|l| !l.is_empty());
 
             for elem in &elements {
+                let has_explicit_vert_list = elem.name == "face"
+                    && elem.props.iter().any(|p| {
+                        matches!(
+                            p,
+                            PlyProp::List { name, .. }
+                                if name == "vertex_indices" || name == "vertex_index"
+                        )
+                    });
                 for _ in 0..elem.count {
                     let line = lines
                         .next()
@@ -5595,10 +6418,12 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                         let mut p = [0.0f32; 3];
                         let mut n = [0.0f32; 3];
                         let mut uv = [0.0f32; 2];
+                        let mut col = [1.0f32; 3];
                         let mut got_n = 0u8;
+                        let mut got_c = 0u8;
                         for prop in &elem.props {
                             match prop {
-                                PlyProp::Scalar { name, .. } => {
+                                PlyProp::Scalar { name, ty } => {
                                     let val = toks
                                         .get(t_idx)
                                         .ok_or_else(|| "truncated ASCII PLY vertex".to_string())?
@@ -5622,7 +6447,19 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                                             got_n |= 4;
                                         }
                                         "s" | "u" | "texture_u" => uv[0] = val,
-                                        "t" | "v" | "texture_v" => uv[1] = val,
+                                        "t" | "v" | "texture_v" => uv[1] = 1.0 - val,
+                                        "red" | "r" | "diffuse_red" => {
+                                            col[0] = norm_ply_color(val, *ty);
+                                            got_c |= 1;
+                                        }
+                                        "green" | "g" | "diffuse_green" => {
+                                            col[1] = norm_ply_color(val, *ty);
+                                            got_c |= 2;
+                                        }
+                                        "blue" | "b" | "diffuse_blue" => {
+                                            col[2] = norm_ply_color(val, *ty);
+                                            got_c |= 4;
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -5641,6 +6478,12 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                         } else {
                             normals.push([0.0, 1.0, 0.0]);
                         }
+                        if got_c == 7 {
+                            has_colors = true;
+                            colors.push(col);
+                        } else {
+                            colors.push([1.0, 1.0, 1.0]);
+                        }
                         positions.push(p);
                         uvs.push(uv);
                     } else if elem.name == "face" {
@@ -5657,9 +6500,13 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                                         .parse::<usize>()
                                         .map_err(|_| "invalid ASCII PLY face count".to_string())?;
                                     t_idx += 1;
-                                    let is_vert_list = !picked
-                                        || name == "vertex_indices"
-                                        || name == "vertex_index";
+                                    let is_vert_list = if has_explicit_vert_list {
+                                        !picked
+                                            && (name == "vertex_indices"
+                                                || name == "vertex_index")
+                                    } else {
+                                        !picked
+                                    };
                                     if is_vert_list && cnt >= 3 {
                                         let mut poly = Vec::with_capacity(cnt);
                                         for k in 0..cnt {
@@ -5693,12 +6540,22 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
             let le = format == PlyFormat::BinaryLe;
             let mut cursor = body_offset;
             for elem in &elements {
+                let has_explicit_vert_list = elem.name == "face"
+                    && elem.props.iter().any(|p| {
+                        matches!(
+                            p,
+                            PlyProp::List { name, .. }
+                                if name == "vertex_indices" || name == "vertex_index"
+                        )
+                    });
                 for _ in 0..elem.count {
                     if elem.name == "vertex" {
                         let mut p = [0.0f32; 3];
                         let mut n = [0.0f32; 3];
                         let mut uv = [0.0f32; 2];
+                        let mut col = [1.0f32; 3];
                         let mut got_n = 0u8;
+                        let mut got_c = 0u8;
                         for prop in &elem.props {
                             match prop {
                                 PlyProp::Scalar { name, ty } => {
@@ -5720,7 +6577,19 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                                             got_n |= 4;
                                         }
                                         "s" | "u" | "texture_u" => uv[0] = val,
-                                        "t" | "v" | "texture_v" => uv[1] = val,
+                                        "t" | "v" | "texture_v" => uv[1] = 1.0 - val,
+                                        "red" | "r" | "diffuse_red" => {
+                                            col[0] = norm_ply_color(val, *ty);
+                                            got_c |= 1;
+                                        }
+                                        "green" | "g" | "diffuse_green" => {
+                                            col[1] = norm_ply_color(val, *ty);
+                                            got_c |= 2;
+                                        }
+                                        "blue" | "b" | "diffuse_blue" => {
+                                            col[2] = norm_ply_color(val, *ty);
+                                            got_c |= 4;
+                                        }
                                         _ => {}
                                     }
                                 }
@@ -5740,6 +6609,12 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                         } else {
                             normals.push([0.0, 1.0, 0.0]);
                         }
+                        if got_c == 7 {
+                            has_colors = true;
+                            colors.push(col);
+                        } else {
+                            colors.push([1.0, 1.0, 1.0]);
+                        }
                         positions.push(p);
                         uvs.push(uv);
                     } else if elem.name == "face" {
@@ -5755,9 +6630,13 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                                     item_ty,
                                 } => {
                                     let cnt = count_ty.read_bin(bytes, &mut cursor, le)? as usize;
-                                    let is_vert_list = !picked
-                                        || name == "vertex_indices"
-                                        || name == "vertex_index";
+                                    let is_vert_list = if has_explicit_vert_list {
+                                        !picked
+                                            && (name == "vertex_indices"
+                                                || name == "vertex_index")
+                                    } else {
+                                        !picked
+                                    };
                                     let mut poly = Vec::with_capacity(if is_vert_list { cnt } else { 0 });
                                     for _ in 0..cnt {
                                         let val = item_ty.read_bin(bytes, &mut cursor, le)? as u32;
@@ -5814,7 +6693,7 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
         positions,
         normals,
         uvs,
-        colors: Vec::new(),
+        colors: if has_colors { colors } else { Vec::new() },
         indices,
         bounds_min,
         bounds_max,
@@ -5841,8 +6720,14 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
     if !magic.ends_with("OFF") {
         return Err(format!("invalid OFF header: '{magic}'"));
     }
-    let has_normals = magic.contains('N');
-    let has_colors = magic.contains('C');
+    let prefix = &magic[..magic.len() - 3];
+    let has_uvs = prefix.contains("ST");
+    let has_normals = prefix.contains('N');
+    let has_colors = prefix.contains('C');
+    let normals_before_colors = match (prefix.find('N'), prefix.find('C')) {
+        (Some(ni), Some(ci)) => ni < ci,
+        _ => false,
+    };
 
     let counts_tokens: Vec<&str> = {
         let rest: Vec<&str> = header_toks.collect();
@@ -5868,7 +6753,9 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
     let mut positions = Vec::with_capacity(vert_count);
     let mut normals = Vec::with_capacity(vert_count);
     let mut uvs = Vec::with_capacity(vert_count);
+    let mut colors = Vec::with_capacity(vert_count);
     let mut parsed_normals = false;
+    let mut parsed_colors = false;
 
     for i in 0..vert_count {
         let line = lines
@@ -5889,13 +6776,30 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
             .map_err(|_| "invalid OFF vertex z".to_string())?;
         positions.push([x, y, z]);
 
-        if has_normals {
-            let n_start = if has_colors && toks.len() >= 9 { 6 } else { 3 };
-            if toks.len() >= n_start + 3 {
+        let uv_tail = if has_uvs && toks.len() >= 5 { 2 } else { 0 };
+        let body_end = toks.len() - uv_tail;
+        let rem = body_end.saturating_sub(3);
+
+        let (c_start, n_start) = match (has_colors, has_normals) {
+            (true, true) => {
+                if normals_before_colors {
+                    (Some(6usize), Some(3usize))
+                } else {
+                    let color_len = if rem >= 7 { 4usize } else { 3usize };
+                    (Some(3usize), Some(3 + color_len))
+                }
+            }
+            (true, false) => (Some(3usize), None),
+            (false, true) => (None, Some(3usize)),
+            (false, false) => (None, None),
+        };
+
+        if let Some(ns) = n_start {
+            if body_end >= ns + 3 {
                 if let (Ok(nx), Ok(ny), Ok(nz)) = (
-                    toks[n_start].parse::<f32>(),
-                    toks[n_start + 1].parse::<f32>(),
-                    toks[n_start + 2].parse::<f32>(),
+                    toks[ns].parse::<f32>(),
+                    toks[ns + 1].parse::<f32>(),
+                    toks[ns + 2].parse::<f32>(),
                 ) {
                     normals.push(normalize3([nx, ny, nz]));
                     parsed_normals = true;
@@ -5908,7 +6812,47 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         } else {
             normals.push([0.0, 1.0, 0.0]);
         }
-        uvs.push([0.0, 0.0]);
+
+        if let Some(cs) = c_start {
+            if body_end >= cs + 3 {
+                if let (Ok(r), Ok(g), Ok(b)) = (
+                    toks[cs].parse::<f32>(),
+                    toks[cs + 1].parse::<f32>(),
+                    toks[cs + 2].parse::<f32>(),
+                ) {
+                    let scale = if r > 1.0 || g > 1.0 || b > 1.0 {
+                        1.0 / 255.0
+                    } else {
+                        1.0
+                    };
+                    colors.push([
+                        (r * scale).clamp(0.0, 1.0),
+                        (g * scale).clamp(0.0, 1.0),
+                        (b * scale).clamp(0.0, 1.0),
+                    ]);
+                    parsed_colors = true;
+                } else {
+                    colors.push([1.0, 1.0, 1.0]);
+                }
+            } else {
+                colors.push([1.0, 1.0, 1.0]);
+            }
+        } else {
+            colors.push([1.0, 1.0, 1.0]);
+        }
+
+        if uv_tail == 2 {
+            if let (Ok(u), Ok(v)) = (
+                toks[body_end].parse::<f32>(),
+                toks[body_end + 1].parse::<f32>(),
+            ) {
+                uvs.push([u, 1.0 - v]);
+            } else {
+                uvs.push([0.0, 0.0]);
+            }
+        } else {
+            uvs.push([0.0, 0.0]);
+        }
     }
 
     let mut indices = Vec::with_capacity(face_count.saturating_mul(3));
@@ -5953,7 +6897,7 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         positions,
         normals,
         uvs,
-        colors: Vec::new(),
+        colors: if parsed_colors { colors } else { Vec::new() },
         indices,
         bounds_min,
         bounds_max,
@@ -6169,6 +7113,117 @@ impl<'a> XmlParser<'a> {
     }
 }
 
+struct DaePrimitive {
+    positions: Vec<[f32; 3]>,
+    normals: Option<Vec<[f32; 3]>>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+
+fn parse_dae_node_local_matrix(node: &XmlNode) -> Mat4 {
+    let mut local = Mat4::IDENTITY;
+    for child in &node.children {
+        match child.tag.as_str() {
+            "matrix" => {
+                let vals: Vec<f32> = child
+                    .text
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<f32>().ok())
+                    .collect();
+                if vals.len() == 16 {
+                    let mat = Mat4::from_cols_array(&[
+                        vals[0], vals[4], vals[8], vals[12],
+                        vals[1], vals[5], vals[9], vals[13],
+                        vals[2], vals[6], vals[10], vals[14],
+                        vals[3], vals[7], vals[11], vals[15],
+                    ]);
+                    local *= mat;
+                }
+            }
+            "translate" => {
+                let vals: Vec<f32> = child
+                    .text
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<f32>().ok())
+                    .collect();
+                if vals.len() >= 3 {
+                    local *= Mat4::from_translation(Vec3::new(vals[0], vals[1], vals[2]));
+                }
+            }
+            "rotate" => {
+                let vals: Vec<f32> = child
+                    .text
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<f32>().ok())
+                    .collect();
+                if vals.len() >= 4 {
+                    let axis = Vec3::new(vals[0], vals[1], vals[2]);
+                    if axis.length_squared() > 1e-10 {
+                        local *= Mat4::from_axis_angle(axis.normalize(), vals[3].to_radians());
+                    }
+                }
+            }
+            "scale" => {
+                let vals: Vec<f32> = child
+                    .text
+                    .split_whitespace()
+                    .filter_map(|t| t.parse::<f32>().ok())
+                    .collect();
+                if vals.len() >= 3 {
+                    local *= Mat4::from_scale(Vec3::new(vals[0], vals[1], vals[2]));
+                }
+            }
+            _ => {}
+        }
+    }
+    local
+}
+
+fn traverse_dae_visual_node(
+    node: &XmlNode,
+    parent_world: Mat4,
+    asset_mat: Mat4,
+    geometries: &HashMap<String, Vec<DaePrimitive>>,
+    builder: &mut MeshBuilder,
+    emitted_any: &mut bool,
+    depth: usize,
+) -> Result<(), String> {
+    if depth > 128 {
+        return Ok(());
+    }
+    let world = parent_world * parse_dae_node_local_matrix(node);
+    for inst in node.children_by_tag("instance_geometry") {
+        if let Some(url) = inst.attr("url") {
+            let geom_id = url.trim_start_matches('#');
+            if let Some(prims) = geometries.get(geom_id) {
+                let final_mat = asset_mat * world;
+                for p in prims {
+                    builder.append_transformed(
+                        &p.positions,
+                        p.normals.as_deref(),
+                        &p.uvs,
+                        &p.indices,
+                        final_mat,
+                    )?;
+                }
+                *emitted_any = true;
+            }
+        }
+    }
+    for child in node.children_by_tag("node") {
+        traverse_dae_visual_node(
+            child,
+            world,
+            asset_mat,
+            geometries,
+            builder,
+            emitted_any,
+            depth + 1,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
     let mut parser = XmlParser::new(src);
     let root = parser
@@ -6185,15 +7240,35 @@ pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
         })
         .unwrap_or(Mat4::IDENTITY);
 
+    let unit_scale = root
+        .child("asset")
+        .and_then(|a| a.child("unit"))
+        .and_then(|u| u.attr("meter"))
+        .and_then(|m| m.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let asset_mat = up_mat * Mat4::from_scale(Vec3::splat(unit_scale));
+
     let lib_geoms = root
         .child("library_geometries")
         .ok_or_else(|| "COLLADA missing library_geometries".to_string())?;
 
-    let mut builder = MeshBuilder::new();
+    let mut geometries: HashMap<String, Vec<DaePrimitive>> = HashMap::new();
+    let mut geom_order: Vec<String> = Vec::new();
+    let mut anon_counter = 0usize;
+
     for geom in lib_geoms.children_by_tag("geometry") {
         let Some(mesh_node) = geom.child("mesh") else {
             continue;
         };
+        let geom_id = geom
+            .attr("id")
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let id = format!("__anon_geom_{anon_counter}");
+                anon_counter += 1;
+                id
+            });
         let mut sources: HashMap<String, (Vec<f32>, usize)> = HashMap::new();
         for src_node in mesh_node.children_by_tag("source") {
             let Some(id) = src_node.attr("id") else {
@@ -6231,6 +7306,7 @@ pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
             vertices_map.insert(id.to_string(), entries);
         }
 
+        let mut geom_prims: Vec<DaePrimitive> = Vec::new();
         for prim in &mesh_node.children {
             if !matches!(prim.tag.as_str(), "triangles" | "polylist" | "polygons") {
                 continue;
@@ -6385,13 +7461,61 @@ pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
             } else {
                 None
             };
-            builder.append_transformed(
-                &prim_positions,
-                opt_norms.as_deref(),
-                &prim_uvs,
-                &prim_indices,
-                up_mat,
-            )?;
+            geom_prims.push(DaePrimitive {
+                positions: prim_positions,
+                normals: opt_norms,
+                uvs: prim_uvs,
+                indices: prim_indices,
+            });
+        }
+        geom_order.push(geom_id.clone());
+        geometries.insert(geom_id, geom_prims);
+    }
+
+    let mut builder = MeshBuilder::new();
+    let mut emitted_any = false;
+
+    if let Some(lib_vs) = root.child("library_visual_scenes") {
+        let active_vs_id = root
+            .child("scene")
+            .and_then(|s| s.child("instance_visual_scene"))
+            .and_then(|iv| iv.attr("url"))
+            .map(|u| u.trim_start_matches('#'));
+        let chosen_vs = active_vs_id
+            .and_then(|id| {
+                lib_vs
+                    .children_by_tag("visual_scene")
+                    .find(|vs| vs.attr("id") == Some(id))
+            })
+            .or_else(|| lib_vs.child("visual_scene"));
+        if let Some(vs) = chosen_vs {
+            for node in vs.children_by_tag("node") {
+                traverse_dae_visual_node(
+                    node,
+                    Mat4::IDENTITY,
+                    asset_mat,
+                    &geometries,
+                    &mut builder,
+                    &mut emitted_any,
+                    0,
+                )?;
+            }
+        }
+    }
+
+    if !emitted_any {
+        for geom_id in &geom_order {
+            if let Some(prims) = geometries.get(geom_id) {
+                for p in prims {
+                    builder.append_transformed(
+                        &p.positions,
+                        p.normals.as_deref(),
+                        &p.uvs,
+                        &p.indices,
+                        asset_mat,
+                    )?;
+                }
+            }
         }
     }
 
@@ -7427,7 +8551,7 @@ Objects:  {
         let mesh_bin = load_stl_bytes(&bin).unwrap();
         assert_eq!(mesh_bin.positions.len(), 3);
         assert_eq!(mesh_bin.indices, vec![0, 1, 2]);
-        assert!((mesh_bin.normals[0][2] - 1.0).abs() < 1e-5);
+        assert!((mesh_bin.normals[0][1] - 1.0).abs() < 1e-5);
 
         let ascii = "\
 solid tri
@@ -7442,7 +8566,8 @@ endsolid tri
 ";
         let mesh_ascii = load_stl_bytes(ascii.as_bytes()).unwrap();
         assert_eq!(mesh_ascii.positions.len(), 3);
-        assert_eq!(mesh_ascii.bounds_max, [2.0, 2.0, 0.0]);
+        assert_eq!(mesh_ascii.bounds_min, [0.0, 0.0, -2.0]);
+        assert_eq!(mesh_ascii.bounds_max, [2.0, 0.0, 0.0]);
     }
 
     #[test]
@@ -7468,7 +8593,7 @@ end_header
         let mesh_a = load_ply_bytes(ascii.as_bytes()).unwrap();
         assert_eq!(mesh_a.positions.len(), 4);
         assert_eq!(mesh_a.indices, vec![0, 1, 2, 0, 2, 3]);
-        assert_eq!(mesh_a.uvs[2], [1.0, 1.0]);
+        assert_eq!(mesh_a.uvs[2], [1.0, 0.0]);
 
         let header = "ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 1\nproperty list uchar int vertex_indices\nend_header\n";
         let mut bin = header.as_bytes().to_vec();
@@ -7829,7 +8954,8 @@ f 1/1 2/2 3/3
         assert!((mat.emissive[0] - 0.1).abs() < 1e-5);
         assert_eq!(mat.albedo_rel_path.as_deref(), Some("tex/brick.png"));
         assert_eq!(mat.normal_rel_path.as_deref(), Some("tex/brick_n.png"));
-        assert_eq!(mat.orm_rel_path.as_deref(), Some("tex/brick_r.png"));
+        assert_eq!(mat.roughness_rel_path.as_deref(), Some("tex/brick_r.png"));
+        assert_eq!(mat.orm_rel_path, None);
         assert_eq!(mat.emissive_rel_path.as_deref(), Some("tex/brick_e.png"));
         assert_eq!(mat.albedo_tex_index, Some(0));
         assert_eq!(mesh.embedded_textures.len(), 1);
@@ -8114,10 +9240,10 @@ f 2/2 4/4 3/3
         assert_eq!(scene.submeshes.len(), 1);
         assert_eq!(scene.bounds_min, [100.0, 10.0, 50.0]);
         assert_eq!(scene.bounds_max, [120.0, 30.0, 50.0]);
-        assert!((scene.root_scale - 0.1).abs() < 1e-5);
-        assert!((scene.root_offset[0] - (-11.0)).abs() < 1e-4);
-        assert!((scene.root_offset[1] - (-1.0)).abs() < 1e-4);
-        assert!((scene.root_offset[2] - (-5.0)).abs() < 1e-4);
+        assert!((scene.root_scale - 1.0).abs() < 1e-5);
+        assert!((scene.root_offset[0] - (-110.0)).abs() < 1e-4);
+        assert!((scene.root_offset[1] - (-10.0)).abs() < 1e-4);
+        assert!((scene.root_offset[2] - (-50.0)).abs() < 1e-4);
         assert_eq!(scene.submeshes[0].mesh.positions[0], [100.0, 10.0, 50.0]);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -8657,6 +9783,520 @@ f 2/2 4/4 3/3
         let m = merged.material.unwrap();
         assert!((m.normal_scale - 2.25).abs() < 1e-5);
         assert!(m.unlit);
+    }
+
+    #[test]
+    fn gltf_bind_pose_skinning_transforms_vertices_and_ignores_mesh_node_transform() {
+        let mut bin = Vec::new();
+        let positions = [[1.0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0]];
+        for p in positions {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for c in [1.0f32, 0.0, 0.0] {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let joints_off = bin.len();
+        for _ in 0..3 {
+            bin.extend_from_slice(&[0u8, 0, 0, 0]);
+        }
+        let weights_off = bin.len();
+        for _ in 0..3 {
+            for c in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let ibm_off = bin.len();
+        let ibm = Mat4::from_translation(Vec3::new(-1.0, 0.0, 0.0));
+        for c in ibm.to_cols_array() {
+            bin.extend_from_slice(&c.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let rot_y_90 = Quat::from_rotation_y(FRAC_PI_2);
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "scene":0,
+                "scenes":[{{"nodes":[0,2]}}],
+                "nodes":[
+                    {{"name":"OuterParent","translation":[100.0,0.0,0.0],"children":[1]}},
+                    {{"name":"SkinnedBody","translation":[0.0,50.0,0.0],"mesh":0,"skin":0}},
+                    {{"name":"Joint0","translation":[10.0,2.0,0.0],"rotation":[{},{},{},{}]}}
+                ],
+                "skins":[{{"joints":[2],"inverseBindMatrices":4}}],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":12}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":64}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5126,"count":1,"type":"MAT4"}},
+                    {{"bufferView":5,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "meshes":[{{
+                    "name":"BodyMesh",
+                    "primitives":[{{
+                        "attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}},
+                        "indices":5
+                    }}]
+                }}]
+            }}"#,
+            rot_y_90.x,
+            rot_y_90.y,
+            rot_y_90.z,
+            rot_y_90.w,
+            bin.len(),
+            norm_off,
+            joints_off,
+            weights_off,
+            ibm_off,
+            idx_off,
+        );
+
+        let glb = wrap_glb(json, bin);
+        let scene = load_glb_scene_bytes(&glb, "SkinnedHero").unwrap();
+        let skinned_node = scene
+            .nodes
+            .iter()
+            .find(|n| n.name == "SkinnedBody")
+            .unwrap();
+        assert_eq!(skinned_node.parent, None);
+        assert_eq!(skinned_node.rotation_deg, [0.0, 0.0, 0.0]);
+        assert_eq!(skinned_node.scale, [1.0, 1.0, 1.0]);
+
+        let sub = &scene.submeshes[skinned_node.submesh_indices[0]];
+        let expected_world = [
+            Vec3::new(10.0, 2.0, 0.0),
+            Vec3::new(10.0, 2.0, -1.0),
+            Vec3::new(10.0, 3.0, 0.0),
+        ];
+        for (i, exp) in expected_world.iter().enumerate() {
+            let p = Vec3::from(skinned_node.translation) + Vec3::from(sub.mesh.positions[i]);
+            assert!((p - *exp).length() < 1e-4);
+        }
+        assert!((Vec3::from(sub.mesh.normals[0]) - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4);
+
+        let merged = load_glb_bytes(&glb).unwrap();
+        for (i, exp) in expected_world.iter().enumerate() {
+            assert!((Vec3::from(merged.positions[i]) - *exp).length() < 1e-4);
+        }
+        assert!((Vec3::from(merged.normals[0]) - Vec3::new(0.0, 0.0, -1.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn gltf_sparse_bufferviewless_accessor_and_sheared_matrix_decomposition() {
+        let mut bin = Vec::new();
+        let sparse_idx_off = bin.len();
+        for i in [1u16, 2u16] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let sparse_val_off = bin.len();
+        for p in [[2.0f32, 0.0, 0.0], [0.0, 3.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "scene":0,
+                "scenes":[{{"nodes":[0,1]}}],
+                "nodes":[
+                    {{
+                        "name":"SparseMesh",
+                        "mesh":0,
+                        "matrix":[2.0,0.0,0.0,0.0, 1.0,3.0,0.0,0.0, 0.0,0.0,4.0,0.0, 5.0,6.0,7.0,1.0]
+                    }},
+                    {{
+                        "name":"ZeroHelper",
+                        "matrix":[0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 1.0,2.0,3.0,1.0]
+                    }}
+                ],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":{},"byteLength":4}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}}
+                ],
+                "accessors":[
+                    {{
+                        "componentType":5126,
+                        "count":3,
+                        "type":"VEC3",
+                        "sparse":{{
+                            "count":2,
+                            "indices":{{"bufferView":0,"componentType":5123}},
+                            "values":{{"bufferView":1}}
+                        }}
+                    }},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "meshes":[{{
+                    "primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]
+                }}]
+            }}"#,
+            bin.len(),
+            sparse_idx_off,
+            sparse_val_off,
+            idx_off,
+        );
+
+        let glb = wrap_glb(json, bin);
+        let scene = load_glb_scene_bytes(&glb, "SparseSheared").unwrap();
+        let mesh_node = scene.nodes.iter().find(|n| n.name == "SparseMesh").unwrap();
+        assert!(mesh_node.rotation_deg.iter().all(|v| v.is_finite()));
+        assert!((mesh_node.scale[0] - 2.0).abs() < 1e-4);
+        assert!((mesh_node.scale[1] - 3.0).abs() < 1e-4);
+        assert!((mesh_node.scale[2] - 4.0).abs() < 1e-4);
+
+        let zero_node = scene.nodes.iter().find(|n| n.name == "ZeroHelper").unwrap();
+        assert_eq!(zero_node.scale, [0.0, 0.0, 0.0]);
+        assert_eq!(zero_node.translation, [1.0, 2.0, 3.0]);
+
+        let sub = &scene.submeshes[mesh_node.submesh_indices[0]];
+        let p0 = Vec3::from(sub.mesh.positions[0]);
+        let p1 = Vec3::from(sub.mesh.positions[1]);
+        let p2 = Vec3::from(sub.mesh.positions[2]);
+        assert!(((p1 - p0) - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-4);
+        assert!(((p2 - p0) - Vec3::new(0.0, 3.0, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn gltf_basisu_and_specular_glossiness_texture_fallbacks() {
+        let mut bin = Vec::new();
+        for p in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let idx_off = bin.len();
+        for i in [0u16, 1, 2] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let img0_off = bin.len();
+        let fake_ktx: [u8; 8] = [0xAB, 0x4B, 0x54, 0x58, 0x20, 0x32, 0x30, 0xBB];
+        bin.extend_from_slice(&fake_ktx);
+        let img1_off = bin.len();
+        let fake_png: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        bin.extend_from_slice(&fake_png);
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "scene":0,
+                "scenes":[{{"nodes":[0]}}],
+                "nodes":[{{"name":"SpecNode","mesh":0}}],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "images":[
+                    {{"bufferView":2,"mimeType":"image/ktx2"}},
+                    {{"bufferView":3,"mimeType":"image/png"}}
+                ],
+                "textures":[
+                    {{"extensions":{{"KHR_texture_basisu":{{"source":0}}}}}},
+                    {{"source":1}}
+                ],
+                "materials":[{{
+                    "name":"SpecMat",
+                    "extensions":{{
+                        "KHR_materials_pbrSpecularGlossiness":{{
+                            "diffuseTexture":{{"index":0}},
+                            "specularGlossinessTexture":{{"index":1}},
+                            "glossinessFactor":0.8
+                        }}
+                    }}
+                }}],
+                "meshes":[{{
+                    "primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"material":0}}]
+                }}]
+            }}"#,
+            bin.len(),
+            idx_off,
+            img0_off,
+            img1_off,
+        );
+
+        let glb = wrap_glb(json, bin);
+        let scene = load_glb_scene_bytes(&glb, "BasisuSpec").unwrap();
+        assert_eq!(scene.materials.len(), 1);
+        let mat = &scene.materials[0];
+        assert_eq!(mat.albedo_tex_index, Some(0));
+        assert_eq!(mat.orm_tex_index, Some(1));
+        assert!((mat.roughness - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn obj_separate_metallic_roughness_and_multi_mtl_directories() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_obj_multi_mtl_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mats_a")).unwrap();
+        std::fs::create_dir_all(dir.join("mats_b")).unwrap();
+
+        let fake_png_a: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        let fake_png_b: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0B];
+        std::fs::write(dir.join("mats_a/metal.png"), fake_png_a).unwrap();
+        std::fs::write(dir.join("mats_a/rough.png"), fake_png_b).unwrap();
+        std::fs::write(dir.join("mats_b/albedo.png"), fake_png_a).unwrap();
+
+        std::fs::write(
+            dir.join("mats_a/a.mtl"),
+            "newmtl MatA\nmap_Pm metal.png\nmap_Pr rough.png\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mats_b/b.mtl"),
+            "newmtl MatB\nmap_Kd albedo.png\n",
+        )
+        .unwrap();
+
+        let obj_path = dir.join("scene.obj");
+        std::fs::write(
+            &obj_path,
+            "mtllib mats_a/a.mtl\nmtllib mats_b/b.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\nusemtl MatA\nf 1 2 3\nusemtl MatB\nf 4 5 6\n",
+        )
+        .unwrap();
+
+        let scene = load_model_scene(&obj_path).unwrap();
+        let mat_a = scene.materials.iter().find(|m| m.name == "MatA").unwrap();
+        let mat_b = scene.materials.iter().find(|m| m.name == "MatB").unwrap();
+        assert_eq!(mat_a.metallic_rel_path.as_deref(), Some("metal.png"));
+        assert_eq!(mat_a.roughness_rel_path.as_deref(), Some("rough.png"));
+        assert_eq!(mat_a.orm_rel_path, None);
+        assert_eq!(mat_b.albedo_rel_path.as_deref(), Some("albedo.png"));
+        assert!(mat_b.albedo_tex_index.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ply_uv_flip_vertex_colors_and_strict_vertex_indices() {
+        let ply = "\
+ply
+format ascii 1.0
+element vertex 3
+property float x
+property float y
+property float z
+property float s
+property float t
+property uchar red
+property uchar green
+property uchar blue
+element face 1
+property list uchar float texcoord
+property list uchar int vertex_indices
+end_header
+0 0 0 0.25 0.25 255 0 0
+1 0 0 0.75 0.75 0 255 0
+0 1 0 0.50 1.00 0 0 255
+6 0.0 0.0 1.0 0.0 0.0 1.0 3 0 1 2
+";
+        let mesh = load_ply_bytes(ply.as_bytes()).unwrap();
+        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert!((mesh.uvs[0][0] - 0.25).abs() < 1e-5);
+        assert!((mesh.uvs[0][1] - 0.75).abs() < 1e-5);
+        assert!((mesh.uvs[1][1] - 0.25).abs() < 1e-5);
+        assert!((mesh.uvs[2][1] - 0.0).abs() < 1e-5);
+        assert_eq!(mesh.colors.len(), 3);
+        assert_eq!(mesh.colors[0], [1.0, 0.0, 0.0]);
+        assert_eq!(mesh.colors[1], [0.0, 1.0, 0.0]);
+        assert_eq!(mesh.colors[2], [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn off_rgba_cnoff_normal_offset_colors_and_stoff_uvs() {
+        let cnoff = "\
+CNOFF
+3 1 0
+0 0 0  1.0 0.5 0.0 1.0  0 1 0
+1 0 0  0.0 1.0 0.5 1.0  0 1 0
+0 0 1  0.5 0.0 1.0 1.0  0 1 0
+3 0 1 2
+";
+        let mesh_c = load_off_str(cnoff).unwrap();
+        assert_eq!(mesh_c.colors.len(), 3);
+        assert!((mesh_c.colors[0][0] - 1.0).abs() < 1e-5);
+        assert!((mesh_c.colors[0][1] - 0.5).abs() < 1e-5);
+        assert!((mesh_c.normals[0][1] - 1.0).abs() < 1e-5);
+
+        let stoff = "\
+STOFF
+3 1 0
+0 0 0 0.2 0.8
+1 0 0 0.6 0.4
+0 1 0 0.9 0.1
+3 0 1 2
+";
+        let mesh_st = load_off_str(stoff).unwrap();
+        assert!((mesh_st.uvs[0][0] - 0.2).abs() < 1e-5);
+        assert!((mesh_st.uvs[0][1] - 0.2).abs() < 1e-5);
+        assert!((mesh_st.uvs[2][0] - 0.9).abs() < 1e-5);
+    }
+
+    #[test]
+    fn fbx_unit_scale_pre_post_rotation_and_by_polygon_all_same() {
+        let ascii = r#"
+GlobalSettings: {
+    Properties70: {
+        P: "UnitScaleFactor", "double", "Number", "", 1.0
+        P: "UpAxis", "int", "Integer", "", 1
+        P: "UpAxisSign", "int", "Integer", "", 1
+        P: "FrontAxis", "int", "Integer", "", 2
+        P: "FrontAxisSign", "int", "Integer", "", 1
+        P: "CoordAxis", "int", "Integer", "", 0
+        P: "CoordAxisSign", "int", "Integer", "", 1
+    }
+}
+Objects: {
+    Geometry: 100, "Geometry::", "Mesh" {
+        Vertices: *9 {
+            a: 0,0,0, 100,0,0, 0,100,0
+        }
+        PolygonVertexIndex: *3 {
+            a: 0,1,-3
+        }
+        LayerElementNormal: 0 {
+            MappingInformationType: "ByPolygon"
+            ReferenceInformationType: "Direct"
+            Normals: *3 {
+                a: 0,0,1
+            }
+        }
+        LayerElementUV: 0 {
+            MappingInformationType: "AllSame"
+            ReferenceInformationType: "Direct"
+            UV: *2 {
+                a: 0.25,0.75
+            }
+        }
+    }
+    Model: 200, "Model::RotatedTri", "Mesh" {
+        Properties70: {
+            P: "PreRotation", "Vector3D", "Vector", "", 0, 90, 0
+            P: "Lcl Translation", "Lcl Translation", "", "A", 100, 0, 0
+        }
+    }
+}
+Connections: {
+    C: "OO", 100, 200
+}
+"#;
+        let mesh = load_fbx_bytes(ascii.as_bytes()).unwrap();
+        assert_eq!(mesh.positions.len(), 3);
+        assert!((Vec3::from(mesh.positions[0]) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((Vec3::from(mesh.positions[1]) - Vec3::new(1.0, 0.0, -1.0)).length() < 1e-4);
+        assert!((Vec3::from(mesh.positions[2]) - Vec3::new(1.0, 1.0, 0.0)).length() < 1e-4);
+        assert!((Vec3::from(mesh.normals[0]) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((mesh.uvs[0][0] - 0.25).abs() < 1e-5);
+        assert!((mesh.uvs[0][1] - 0.25).abs() < 1e-5);
+        assert_eq!(mesh.uvs[1], mesh.uvs[0]);
+    }
+
+    #[test]
+    fn dae_unit_meter_and_visual_scene_node_transforms() {
+        let dae = r##"<?xml version="1.0" encoding="utf-8"?>
+<COLLADA version="1.4.1">
+  <asset>
+    <unit meter="0.5"/>
+    <up_axis>Y_UP</up_axis>
+  </asset>
+  <library_geometries>
+    <geometry id="Tri-mesh">
+      <mesh>
+        <source id="Tri-positions">
+          <float_array id="Tri-positions-array" count="9">0 0 0 2 0 0 0 2 0</float_array>
+          <technique_common><accessor source="#Tri-positions-array" count="3" stride="3"/></technique_common>
+        </source>
+        <vertices id="Tri-vertices">
+          <input semantic="POSITION" source="#Tri-positions"/>
+        </vertices>
+        <triangles count="1">
+          <input semantic="VERTEX" source="#Tri-vertices" offset="0"/>
+          <p>0 1 2</p>
+        </triangles>
+      </mesh>
+    </geometry>
+  </library_geometries>
+  <library_visual_scenes>
+    <visual_scene id="Scene">
+      <node id="PartA">
+        <translate>10 0 0</translate>
+        <instance_geometry url="#Tri-mesh"/>
+      </node>
+      <node id="PartB">
+        <translate>0 4 0</translate>
+        <scale>2 1 1</scale>
+        <instance_geometry url="#Tri-mesh"/>
+      </node>
+    </visual_scene>
+  </library_visual_scenes>
+</COLLADA>"##;
+        let mesh = load_dae_str(dae).unwrap();
+        assert_eq!(mesh.positions.len(), 6);
+        assert!((Vec3::from(mesh.positions[0]) - Vec3::new(5.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((Vec3::from(mesh.positions[1]) - Vec3::new(6.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((Vec3::from(mesh.positions[3]) - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-4);
+        assert!((Vec3::from(mesh.positions[4]) - Vec3::new(2.0, 2.0, 0.0)).length() < 1e-4);
+    }
+
+    #[test]
+    fn scene_root_normalization_preserves_normal_scale_and_clamps_outliers() {
+        let (scale_25m, offset_25m) =
+            compute_scene_root_normalization([0.0, 0.0, 0.0], [25.0, 10.0, 15.0], true);
+        assert!((scale_25m - 1.0).abs() < 1e-6);
+        assert!((offset_25m[0] - (-12.5)).abs() < 1e-5);
+        assert!((offset_25m[1] - 0.0).abs() < 1e-5);
+        assert!((offset_25m[2] - (-7.5)).abs() < 1e-5);
+
+        let (scale_huge, _) =
+            compute_scene_root_normalization([0.0, 0.0, 0.0], [100.0, 10.0, 10.0], true);
+        assert!((scale_huge - 0.2).abs() < 1e-6);
+
+        let (scale_tiny, _) =
+            compute_scene_root_normalization([0.0, 0.0, 0.0], [0.01, 0.005, 0.005], true);
+        assert!((scale_tiny - 100.0).abs() < 1e-4);
     }
 }
 
