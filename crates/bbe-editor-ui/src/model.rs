@@ -1557,6 +1557,97 @@ fn default_sdfgi_update_interval_ms() -> u32 {
     200
 }
 
+
+fn default_sdf_resolution() -> u32 {
+    32
+}
+
+fn default_sdf_ao_strength() -> f32 {
+    0.50
+}
+
+fn default_sdf_ao_radius() -> f32 {
+    1.0
+}
+
+fn default_sdf_contact_shadows() -> bool {
+    true
+}
+
+fn default_sdf_contact_shadow_strength() -> f32 {
+    0.65
+}
+
+fn default_sdf_contact_shadow_distance() -> f32 {
+    1.5
+}
+
+fn default_sdf_roughness_cutoff() -> f32 {
+    0.35
+}
+
+fn default_sdf_trace_steps() -> u32 {
+    8
+}
+
+fn default_sdf_volume_extent() -> f32 {
+    28.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SdfSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_sdf_resolution")]
+    pub resolution: u32,
+    #[serde(default = "default_sdf_ao_strength")]
+    pub ao_strength: f32,
+    #[serde(default = "default_sdf_ao_radius")]
+    pub ao_radius: f32,
+    #[serde(default = "default_sdf_contact_shadows")]
+    pub contact_shadows: bool,
+    #[serde(default = "default_sdf_contact_shadow_strength")]
+    pub contact_shadow_strength: f32,
+    #[serde(default = "default_sdf_contact_shadow_distance")]
+    pub contact_shadow_distance: f32,
+    #[serde(default)]
+    pub glossy_reflections: bool,
+    #[serde(default = "default_sdf_roughness_cutoff")]
+    pub roughness_cutoff: f32,
+    #[serde(default = "default_sdf_trace_steps")]
+    pub trace_steps: u32,
+    #[serde(default = "default_sdf_volume_extent")]
+    pub volume_extent: f32,
+}
+
+impl Default for SdfSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            resolution: default_sdf_resolution(),
+            ao_strength: default_sdf_ao_strength(),
+            ao_radius: default_sdf_ao_radius(),
+            contact_shadows: default_sdf_contact_shadows(),
+            contact_shadow_strength: default_sdf_contact_shadow_strength(),
+            contact_shadow_distance: default_sdf_contact_shadow_distance(),
+            glossy_reflections: false,
+            roughness_cutoff: default_sdf_roughness_cutoff(),
+            trace_steps: default_sdf_trace_steps(),
+            volume_extent: default_sdf_volume_extent(),
+        }
+    }
+}
+
+impl SdfSettings {
+    pub fn estimated_vram_kb(&self) -> u32 {
+        let r = self.resolution.clamp(16, 96) as u64;
+        let ry = ((r * 3) / 4).max(12);
+        let bytes = r * ry * r * 2;
+        ((bytes + 1023) / 1024).max(1) as u32
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SdfgiSettings {
@@ -1828,6 +1919,8 @@ pub struct EnvironmentSettings {
     #[serde(default)]
     pub sdfgi: SdfgiSettings,
     #[serde(default)]
+    pub sdf: SdfSettings,
+    #[serde(default)]
     pub volumetric_fog: VolumetricFogSettings,
 }
 
@@ -1845,6 +1938,7 @@ impl Default for EnvironmentSettings {
             fog_color: default_fog_color(),
             fog_density: default_fog_density(),
             sdfgi: SdfgiSettings::default(),
+            sdf: SdfSettings::default(),
             volumetric_fog: VolumetricFogSettings::default(),
         }
     }

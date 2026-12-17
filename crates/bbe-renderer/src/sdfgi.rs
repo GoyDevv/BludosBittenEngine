@@ -593,8 +593,11 @@ impl SdfgiVoxelGrid {
                     } else {
                         0.0
                     };
+                    let sky_hemi_w = 0.5 + 0.5 * n.y;
                     let mut rad =
-                        diffuse_albedo * sun_color * (ndotl * sun_vis / PI) + grid.emissives[idx];
+                        diffuse_albedo * sun_color * (ndotl * sun_vis * 0.92)
+                            + diffuse_albedo * Vec3::splat(0.14 * sky_hemi_w)
+                            + grid.emissives[idx];
 
                     for light in local_lights {
                         let range = light.range.max(0.01);
@@ -640,7 +643,7 @@ impl SdfgiVoxelGrid {
                         };
                         rad += diffuse_albedo
                             * light.color
-                            * (ndotl_l * atten * spot_atten * light_vis / PI);
+                            * (ndotl_l * atten * spot_atten * light_vis * 0.95);
                     }
 
                     grid.direct_radiance[idx] = rad;
@@ -1069,7 +1072,7 @@ impl SdfgiProbeGrid {
                                         voxels.albedos[idx] * (1.0 - voxels.metallics[idx]);
                                     voxels.total_radiance[idx] =
                                         voxels.direct_radiance[idx]
-                                            + diffuse_albedo * (irrad * (0.72 / PI));
+                                            + diffuse_albedo * (irrad * (0.90 / PI));
                                 }
                             }
                         }
@@ -1787,6 +1790,37 @@ impl SdfgiGpuUniform {
         self.params1[0] = if params.glossy_reflections { 1.0 } else { 0.0 };
         self.params1[1] = params.roughness_cutoff.clamp(0.04, 1.0);
         self.params1[2] = params.effective_cone_steps() as f32;
+        self
+    }
+
+    pub fn with_live_gi_and_sdf(
+        mut self,
+        gi: &LiveSdfgiParams,
+        sdf: &crate::sdf::LiveSdfParams,
+        gi_fade: f32,
+        sdf_fade: f32,
+    ) -> Self {
+        let gf = if gi.enabled { gi_fade.clamp(0.0, 1.0) } else { 0.0 };
+        let sf = if sdf.enabled { sdf_fade.clamp(0.0, 1.0) } else { 0.0 };
+        self.params0[0] = gf;
+        self.params0[1] = gi.intensity.max(0.0);
+        self.params0[2] = if sdf.enabled {
+            (sdf.ao_strength * sf).clamp(0.0, 1.5)
+        } else {
+            0.0
+        };
+        self.params1[0] = if sdf.enabled && sdf.glossy_reflections && sf > 0.01 {
+            1.0
+        } else {
+            0.0
+        };
+        self.params1[1] = sdf.roughness_cutoff.clamp(0.04, 1.0);
+        self.params1[2] = sdf.effective_trace_steps() as f32;
+        self.params1[3] = if sdf.enabled && sdf.contact_shadows {
+            (sdf.contact_shadow_strength * sf).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         self
     }
 

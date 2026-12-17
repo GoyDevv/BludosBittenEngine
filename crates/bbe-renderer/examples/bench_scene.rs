@@ -1,7 +1,7 @@
 use bbe_assets::mesh_import::load_model_scene;
 use bbe_renderer::{
     CpuMesh, DeviceQuirks, FrameTimings, LiveLight, LiveSceneObject, LiveSceneParams,
-    LiveSdfgiParams, MaterialCullMode, PrimitiveShape, SceneObjectMaterial, VulkanLiveRenderer,
+    LiveSdfParams, LiveSdfgiParams, MaterialCullMode, PrimitiveShape, SceneObjectMaterial, VulkanLiveRenderer,
     collect_core_shader_stats,
 };
 use image::{ImageBuffer, Rgba};
@@ -26,6 +26,7 @@ struct BenchConfig {
     gi_preset: u8,
     gi_enabled: bool,
     gi_bounce: f32,
+    sdf_enabled: bool,
     mali_g52: bool,
     save_frames: Vec<usize>,
     fixed_camera: Option<String>,
@@ -49,6 +50,7 @@ impl Default for BenchConfig {
             gi_preset: 0,
             gi_enabled: true,
             gi_bounce: 1.0,
+            sdf_enabled: true,
             mali_g52: true,
             save_frames: vec![0, 100, 200],
             fixed_camera: None,
@@ -134,6 +136,10 @@ fn parse_args() -> BenchConfig {
                 i += 1;
                 cfg.gi_bounce = args[i].parse().unwrap_or(1.0);
             }
+            "--sdf" if i + 1 < args.len() => {
+                i += 1;
+                cfg.sdf_enabled = args[i] != "off" && args[i] != "false" && args[i] != "0";
+            }
             "--no-mali" => {
                 cfg.mali_g52 = false;
             }
@@ -187,6 +193,8 @@ fn build_scene_from_glb(cfg: &BenchConfig, tex_dir: &Path) -> Result<LiveScenePa
     params.sdfgi = LiveSdfgiParams::from_preset(cfg.gi_preset as u32);
     params.sdfgi.enabled = cfg.gi_enabled;
     params.sdfgi.intensity = cfg.gi_bounce;
+    params.sdf = LiveSdfParams::default();
+    params.sdf.enabled = cfg.sdf_enabled;
 
     let mut custom_meshes: HashMap<String, Arc<CpuMesh>> = HashMap::new();
     let mut objects: Vec<LiveSceneObject> = Vec::new();

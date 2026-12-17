@@ -82,3 +82,27 @@
 - `pbr_textured`: 2,377 -> 2,505 inst (+128 for 64-bit tile bitmask iteration), tex_ops unchanged (34).
 - `pbr_textured_gi`: 3,071 -> 3,199 inst (+128 for 64-bit tile bitmask iteration), tex_ops unchanged (43).
 - `depth_prepass`: position-only vertex + empty fragment (zero texture ops, zero lighting ALU).
+
+---
+
+## Task 2: Decoupled GI & SDF Systems + Bounce Energy Fix
+
+### What Changed
+- **Split SDF into its own independent module**: Added `crates/bbe-renderer/src/sdf.rs` (`LiveSdfParams`) and `SdfSettings` in `crates/bbe-editor-ui/src/model.rs`, with its own collapsible `Signed Distance Field (SDF)` section in `properties.rs` (Enable SDF, Est. VRAM, SDF Grid Resolution, Contact AO Strength & Radius, Contact Shadows toggle/strength/distance, Glossy Reflections toggle/roughness cutoff/trace steps, Volume Extent).
+- **Independent runtime execution**: `SdfgiGpuUniform::with_live_gi_and_sdf` packs independent GI fade/intensity and SDF AO/contact-shadow/glossy controls into the 96-byte std140 UBO; `pbr_shader.rs` decouples `sdfgi_sample_ao`, `sdf_contact_shadow` (4-step sun SDF shadow march), and `sdfgi_trace_glossy` from `gi_enable_w` so GI-only and SDF-only work independently without the other.
+- **GI bounce energy & multi-bounce correctness**: Removed double `/ PI` energy crushing in `SdfgiVoxelGrid::voxelize`, added sky-hemisphere indirect fill (`0.14`) and boosted local light bounce injection (`0.95`) + multi-bounce propagation (`0.90 / PI`), and blended `gi_filled = sky_irrad * 0.22 + gi_diff` in `pbr_shader.rs` so `Bounce Intensity` and presets (`Super Light` vs `Device Eater`) visibly tint surfaces and fill shaded areas instead of collapsing to flat dark.
+- **Zero frame stalls**: Async background baker (`AsyncSdfgiBaker`) stays completely non-blocking (`cpu_sdfgi_ms = 0.04–0.06 ms/frame`).
+
+### Measured Matrix (TESTED — Lavapipe + Mali-G52 Quirks, 1280x720 @ 0.5x, 232 nodes, 5 Lite Lights + Shadows, Fixed Camera `back_deck`, Frame 14)
+
+| Mode | Wall ms | PBR ms | CPU total ms | CPU GI ms | Mean Luma | Mean Diff vs Off | Max Diff vs Off | SSIM vs Off | SSIM vs Ref (`1000008770.jpg`) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `GI Off + SDF Off` (baseline) | 293.4 | 94.8 | 0.30 | 0.002 | 0.1186 | 0.00 | 0.0 | 1.0000 | 0.0122 |
+| `GI Only (Super Light, Bounce 1.0)` | 322.5 | 124.5 | 0.34 | 0.060 | 0.1289 (+8.7%) | 2.19 | 19.0 | 0.9804 | 0.0035 |
+| `GI Only (Super Light, Bounce 3.0)` | 319.9 | 123.9 | 0.30 | 0.044 | 0.1456 (+22.8%) | 5.90 | 44.0 | 0.8903 | -0.0035 |
+| `GI Only (Device Eater, Bounce 3.0)` | 320.6 | 124.6 | 0.34 | 0.052 | 0.1635 (+37.9%) | 9.94 | 78.0 | 0.7820 | -0.0101 |
+| `SDF Only (GI Off, SDF On)` | 379.7 | 185.0 | 0.36 | 0.067 | 0.1017 (-14.2%) | 3.76 | 33.0 | 0.8774 | 0.0428 |
+| `GI Super Light (1.0) + SDF On` | 324.3 | 125.0 | 0.31 | 0.046 | 0.1105 | 2.32 | 25.0 | 0.9483 | 0.0354 |
+| `GI Device Eater (3.0) + SDF On` | 325.6 | 126.5 | 0.34 | 0.047 | 0.1526 (+28.7%) | 7.41 | 45.0 | 0.8498 | -0.0015 |
+
+*(Note: `1000008770.jpg` is a full-house phone screenshot with UI chrome, mean luma `0.0875`; SSIM against it is structurally low because `american_house_complete_with_entrance.glb` exceeded the 45 MiB upload limit and sandbox renders use `american_backyard_deck.glb`. On-device Vivo Y27 verification with the full house GLB is `UNVERIFIED`.)*

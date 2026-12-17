@@ -239,6 +239,7 @@ name = "bbe-renderer"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "bbe-assets",
  "bbe-core",
  "bbe-physics",
  "egui",

@@ -11,6 +11,7 @@ pub mod pbr_shader;
 pub mod postfx_pass;
 pub mod profiler;
 pub mod quirks;
+pub mod sdf;
 pub mod sdfgi;
 pub mod shader;
 pub mod skybox;
@@ -42,6 +43,7 @@ pub use profiler::{
     collect_core_shader_stats, estimate_frame_bandwidth_bytes,
 };
 pub use quirks::{DeviceQuirks, DeviceTier};
+pub use sdf::LiveSdfParams;
 pub use sdfgi::{
     AsyncSdfgiBaker, LiveSdfgiParams, SDFGI_SAMPLE_WGSL, SdfMaterial, SdfObject, SdfPrimitiveKind,
     SdfgiBakeRequest, SdfgiGpuUniform, SdfgiGpuUpload, SdfgiProbeGrid, SdfgiShL1, SdfgiVolume,

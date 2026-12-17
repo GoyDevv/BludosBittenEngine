@@ -23,6 +23,7 @@ use crate::postfx_pass::{
 };
 use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandwidth_bytes};
 use crate::quirks::{DeviceQuirks, DeviceTier};
+pub use crate::sdf::LiveSdfParams;
 pub use crate::sdfgi::LiveSdfgiParams;
 use crate::sdfgi::{
     AsyncSdfgiBaker, SdfLight, SdfMaterial, SdfObject, SdfPrimitiveKind, SdfTriangleMesh,
@@ -556,6 +557,7 @@ pub struct LiveSceneParams {
     pub playtest_foreground: bool,
     pub scene_revision: u64,
     pub sdfgi: LiveSdfgiParams,
+    pub sdf: LiveSdfParams,
     pub volumetric_fog: LiveVolumetricFogParams,
 }
 
@@ -732,6 +734,7 @@ impl Default for LiveSceneParams {
             playtest_foreground: false,
             scene_revision: 0,
             sdfgi: LiveSdfgiParams::default(),
+            sdf: LiveSdfParams::default(),
             volumetric_fog: LiveVolumetricFogParams::default(),
         }
     }
@@ -7944,7 +7947,8 @@ impl Drop for VulkanLiveRenderer {
 
 impl VulkanLiveRenderer {
     fn update_sdfgi_frame(&mut self, fi: usize) -> Result<(), RenderError> {
-        if !self.params.sdfgi.enabled && self.sdfgi_fade_weight <= 0.0001 {
+        let any_gi_or_sdf = self.params.sdfgi.enabled || self.params.sdf.enabled;
+        if !any_gi_or_sdf && self.sdfgi_fade_weight <= 0.0001 {
             self.sdfgi_fade_weight = 0.0;
             if !self.sdfgi_ubo_is_disabled[fi] {
                 let uniform = SdfgiGpuUniform::disabled();
@@ -7970,7 +7974,7 @@ impl VulkanLiveRenderer {
             self.sdfgi_probe_blend_t = 1.0;
         }
 
-        if self.params.sdfgi.enabled {
+        if any_gi_or_sdf {
             let cel = self.params.evaluate_celestial();
             let atmo = self.params.atmosphere_params();
             let exposure = self.params.exposure.max(0.05);
@@ -7990,7 +7994,14 @@ impl VulkanLiveRenderer {
                 sky_horizon,
             );
             if self.sdfgi_baker.last_submitted_key() != Some(key) {
-                let half = (self.params.sdfgi.volume_extent * 0.5).clamp(2.0, 64.0);
+                let active_extent = if self.params.sdfgi.enabled && self.params.sdf.enabled {
+                    self.params.sdfgi.volume_extent.max(self.params.sdf.volume_extent)
+                } else if self.params.sdfgi.enabled {
+                    self.params.sdfgi.volume_extent
+                } else {
+                    self.params.sdf.volume_extent
+                };
+                let half = (active_extent * 0.5).clamp(2.0, 64.0);
                 let center = compute_sdfgi_volume_center(
                     &self.params,
                     &self.gpu_custom_meshes,
@@ -8003,11 +8014,25 @@ impl VulkanLiveRenderer {
                 let (objects, triangle_meshes) =
                     build_sdfgi_objects_with_meshes(&self.params, &self.gpu_custom_meshes);
                 let local_lights = build_sdfgi_lights(&self.params, exposure);
+                let voxel_dims = if self.params.sdfgi.enabled && self.params.sdf.enabled {
+                    let g = self.params.sdfgi.effective_voxel_dims();
+                    let d = self.params.sdf.effective_voxel_dims();
+                    [g[0].max(d[0]), g[1].max(d[1]), g[2].max(d[2])]
+                } else if self.params.sdfgi.enabled {
+                    self.params.sdfgi.effective_voxel_dims()
+                } else {
+                    self.params.sdf.effective_voxel_dims()
+                };
+                let probe_dims = if self.params.sdfgi.enabled {
+                    self.params.sdfgi.effective_probe_dims()
+                } else {
+                    [2, 2, 2]
+                };
                 let req = SdfgiBakeRequest {
                     bounds_min,
                     bounds_max,
-                    voxel_dims: self.params.sdfgi.effective_voxel_dims(),
-                    probe_dims: self.params.sdfgi.effective_probe_dims(),
+                    voxel_dims,
+                    probe_dims,
                     objects,
                     triangle_meshes,
                     local_lights,
@@ -8015,9 +8040,21 @@ impl VulkanLiveRenderer {
                     sun_color,
                     sky_zenith,
                     sky_horizon,
-                    bounces: self.params.sdfgi.bounces.clamp(1, 4),
-                    rays_per_probe: self.params.sdfgi.effective_rays_per_probe(),
-                    bake_cone_steps: self.params.sdfgi.effective_bake_cone_steps(),
+                    bounces: if self.params.sdfgi.enabled {
+                        self.params.sdfgi.bounces.clamp(1, 4)
+                    } else {
+                        1
+                    },
+                    rays_per_probe: if self.params.sdfgi.enabled {
+                        self.params.sdfgi.effective_rays_per_probe()
+                    } else {
+                        12
+                    },
+                    bake_cone_steps: if self.params.sdfgi.enabled {
+                        self.params.sdfgi.effective_bake_cone_steps()
+                    } else {
+                        8
+                    },
                     params: self.params.sdfgi,
                 };
                 self.sdfgi_baker
@@ -8032,7 +8069,7 @@ impl VulkanLiveRenderer {
             }
         }
 
-        let target = if self.params.sdfgi.enabled && self.sdfgi_has_valid_bake {
+        let target = if any_gi_or_sdf && self.sdfgi_has_valid_bake {
             1.0
         } else {
             0.0
@@ -8045,10 +8082,15 @@ impl VulkanLiveRenderer {
         }
 
         if self.sdfgi_has_valid_bake && self.sdfgi_fade_weight > 0.0 {
-            let uniform = self
+            let mut uniform = self
                 .sdfgi_active_uniform
-                .with_live_params(&self.params.sdfgi)
-                .with_temporal(self.sdfgi_fade_weight, self.sdfgi_probe_blend_t);
+                .with_live_gi_and_sdf(
+                    &self.params.sdfgi,
+                    &self.params.sdf,
+                    self.sdfgi_fade_weight,
+                    self.sdfgi_fade_weight,
+                );
+            uniform.sky_horizon[3] = self.sdfgi_probe_blend_t.clamp(0.0, 1.0);
             write_buffer_data(
                 &self.device,
                 &self.sdfgi_ubos[fi],
@@ -11875,6 +11917,10 @@ pub fn hash_sdfgi_scene(
     fnv1a_u32(&mut h, params.sdfgi.voxel_resolution);
     fnv1a_u32(&mut h, params.sdfgi.probe_density);
     fnv1a_f32(&mut h, params.sdfgi.volume_extent);
+    fnv1a_u32(&mut h, params.sdfgi.enabled as u32);
+    fnv1a_u32(&mut h, params.sdf.enabled as u32);
+    fnv1a_u32(&mut h, params.sdf.resolution);
+    fnv1a_f32(&mut h, params.sdf.volume_extent);
     fnv1a_u32(&mut h, params.custom_meshes_version as u32);
     fnv1a_u32(&mut h, (params.custom_meshes_version >> 32) as u32);
     fnv1a_f32(&mut h, sun_dir.x);

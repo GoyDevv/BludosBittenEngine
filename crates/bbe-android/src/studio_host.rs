@@ -2768,6 +2768,19 @@ impl StudioHost {
             volume_extent: env.sdfgi.volume_extent.clamp(6.0, 64.0),
             update_interval_ms: env.sdfgi.update_interval_ms.clamp(50, 1000),
         };
+        params.sdf = bbe_renderer::LiveSdfParams {
+            enabled: env.sdf.enabled,
+            resolution: env.sdf.resolution.clamp(16, 96),
+            ao_strength: env.sdf.ao_strength.clamp(0.0, 1.5),
+            ao_radius: env.sdf.ao_radius.clamp(0.25, 3.0),
+            contact_shadows: env.sdf.contact_shadows,
+            contact_shadow_strength: env.sdf.contact_shadow_strength.clamp(0.0, 1.0),
+            contact_shadow_distance: env.sdf.contact_shadow_distance.clamp(0.2, 6.0),
+            glossy_reflections: env.sdf.glossy_reflections,
+            roughness_cutoff: env.sdf.roughness_cutoff.clamp(0.04, 1.0),
+            trace_steps: env.sdf.trace_steps.clamp(4, 24),
+            volume_extent: env.sdf.volume_extent.clamp(6.0, 64.0),
+        };
         params.volumetric_fog = bbe_renderer::LiveVolumetricFogParams {
             enabled: env.volumetric_fog.enabled,
             preset: env.volumetric_fog.preset,

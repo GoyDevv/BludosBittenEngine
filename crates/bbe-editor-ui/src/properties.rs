@@ -4419,6 +4419,156 @@ fn render_environment_properties(
         ));
     }
 
+
+    let sdf_matches = matches_filter(filter, "SDF")
+        || matches_filter(filter, "Signed Distance Field")
+        || matches_filter(filter, "Contact AO")
+        || matches_filter(filter, "Contact Shadows")
+        || matches_filter(filter, "Glossy")
+        || matches_filter(filter, "Trace Steps");
+
+    if sdf_matches {
+        track.merge(section_bar(
+            ui,
+            "prop_sec_sdf",
+            "Signed Distance Field (SDF)",
+            true,
+            |ui| {
+                let mut t = EditTrack::default();
+                let sdf_section_hit = matches_filter(filter, "SDF")
+                    || matches_filter(filter, "Signed Distance Field");
+
+                if sdf_section_hit || matches_filter(filter, "Enable SDF") {
+                    if kv_checkbox_row(ui, split_x, "Enable SDF", &mut env.sdf.enabled) {
+                        t.mark_discrete();
+                    }
+                }
+
+                if env.sdf.enabled {
+                    if sdf_section_hit || matches_filter(filter, "VRAM") {
+                        kv_row(ui, split_x, "Est. VRAM", |ui| {
+                            let vram_kb = env.sdf.estimated_vram_kb();
+                            let label = if vram_kb >= 1024 {
+                                format!("{:.2} MB", vram_kb as f32 / 1024.0)
+                            } else {
+                                format!("{vram_kb} KB")
+                            };
+                            ui.label(
+                                RichText::new(label)
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(160, 175, 195)),
+                            );
+                        });
+                    }
+
+                    if sdf_section_hit || matches_filter(filter, "Resolution") {
+                        kv_row(ui, split_x, "SDF Grid", |ui| {
+                            let res_label = format!("{}", env.sdf.resolution);
+                            ComboBox::from_id_salt("env_sdf_resolution")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(res_label)
+                                .show_ui(ui, |ui| {
+                                    for res in [16_u32, 24, 32, 48, 64] {
+                                        t.discrete(ui.selectable_value(
+                                            &mut env.sdf.resolution,
+                                            res,
+                                            format!("{res}"),
+                                        ));
+                                    }
+                                });
+                        });
+                    }
+
+                    if sdf_section_hit || matches_filter(filter, "Contact AO") {
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Contact AO",
+                            &mut env.sdf.ao_strength,
+                            0.0..=1.5,
+                            0.02,
+                            2,
+                            "",
+                        ));
+                    }
+
+                    if sdf_section_hit || matches_filter(filter, "Contact Shadows") {
+                        if kv_checkbox_row(
+                            ui,
+                            split_x,
+                            "Contact Shadows",
+                            &mut env.sdf.contact_shadows,
+                        ) {
+                            t.mark_discrete();
+                        }
+                    }
+
+                    if env.sdf.contact_shadows
+                        && (sdf_section_hit || matches_filter(filter, "Shadow Strength"))
+                    {
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Shadow Strength",
+                            &mut env.sdf.contact_shadow_strength,
+                            0.0..=1.0,
+                            0.02,
+                            2,
+                            "",
+                        ));
+                    }
+
+                    if sdf_section_hit || matches_filter(filter, "Glossy") {
+                        if kv_checkbox_row(
+                            ui,
+                            split_x,
+                            "SDF Reflections",
+                            &mut env.sdf.glossy_reflections,
+                        ) {
+                            t.mark_discrete();
+                        }
+                    }
+
+                    if env.sdf.glossy_reflections
+                        && (sdf_section_hit || matches_filter(filter, "Roughness Cutoff"))
+                    {
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Glossy Cutoff",
+                            &mut env.sdf.roughness_cutoff,
+                            0.10..=0.90,
+                            0.02,
+                            2,
+                            "",
+                        ));
+                    }
+
+                    if env.sdf.glossy_reflections
+                        && (sdf_section_hit || matches_filter(filter, "Trace Steps"))
+                    {
+                        kv_row(ui, split_x, "Trace Steps", |ui| {
+                            let step_label = format!("{}", env.sdf.trace_steps);
+                            ComboBox::from_id_salt("env_sdf_trace_steps")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(step_label)
+                                .show_ui(ui, |ui| {
+                                    for steps in [4_u32, 8, 12, 16, 24] {
+                                        t.discrete(ui.selectable_value(
+                                            &mut env.sdf.trace_steps,
+                                            steps,
+                                            format!("{steps}"),
+                                        ));
+                                    }
+                                });
+                        });
+                    }
+                }
+                t
+            },
+        ));
+    }
+
     let pp = &mut studio.scene.post_process;
     track.merge(section_bar(
         ui,

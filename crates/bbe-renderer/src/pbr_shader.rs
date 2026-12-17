@@ -2083,6 +2083,23 @@ fn sdfgi_trace_glossy(
     return accum_rad + sky * (1.0 - accum_a);
 }
 
+fn sdf_contact_shadow(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f32>, strength: f32) -> f32 {
+    if (strength <= 0.001) {
+        return 1.0;
+    }
+    let min_v = max(sdfgi.bounds_max.w, 0.06);
+    var vis = 1.0;
+    var t = min_v * 0.55;
+    for (var s: i32 = 0; s < 4; s = s + 1) {
+        let p = world_pos + normal * (min_v * 0.35) + light_dir * t;
+        let d = sdfgi_sample_distance(p);
+        let pen = clamp(d / max(t * 0.35, min_v * 0.25), 0.0, 1.0);
+        vis = min(vis, pen);
+        t = t + max(d, min_v * 0.65);
+    }
+    return mix(1.0, vis, clamp(strength, 0.0, 1.0));
+}
+
 fn sdfgi_evaluate(
     world_pos: vec3<f32>,
     normal: vec3<f32>,
@@ -2092,7 +2109,7 @@ fn sdfgi_evaluate(
     let n = normalize(normal);
     let refl = reflect(-normalize(view_dir), n);
     let min_voxel = max(sdfgi.bounds_max.w, 0.06);
-    let bias = max(sdfgi.params1.w, min_voxel * 0.65);
+    let bias = min_voxel * 0.70;
     let uvw = sdfgi_world_to_uvw(world_pos + n * bias);
     let c0_rgba = sdfgi_sample_probe_band_rgba(uvw, 0.0);
     let c0 = c0_rgba.rgb;
@@ -2102,8 +2119,7 @@ fn sdfgi_evaluate(
 
     let dc = c0 * 0.8862269;
     let linear = (cx * n.x + cy * n.y + cz * n.z) * 1.0233267;
-    let irrad = max(dc + linear, dc * 0.06);
-    let ao = sdfgi_sample_ao(world_pos, n);
+    let irrad = max(dc + linear, dc * 0.12);
 
     var spec: vec3<f32>;
     if (sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && roughness <= sdfgi.params1.y) {
@@ -2114,7 +2130,7 @@ fn sdfgi_evaluate(
     }
 
     let validity = clamp(c0_rgba.a, 0.0, 1.0);
-    return SdfgiEval(irrad * ao, spec * ao, validity);
+    return SdfgiEval(irrad, spec, validity);
 }
 
 @fragment
@@ -2384,39 +2400,59 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     var gi_spec = vec3<f32>(0.0);
 
     let gi_enable_w = clamp(sdfgi.params0.x, 0.0, 1.0);
-    if (gi_enable_w > 0.002) {
-        let vol_w = sdfgi_volume_weight(in.world_pos);
-        if (vol_w > 0.001) {
+    let sdf_ao_str = clamp(sdfgi.params0.z, 0.0, 1.5);
+    let sdf_cs_str = clamp(sdfgi.params1.w, 0.0, 1.0);
+    let sdf_glossy_req = sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && rough <= sdfgi.params1.y;
+    let vol_w = sdfgi_volume_weight(in.world_pos);
+    var sdf_ao = 1.0;
+    var sdf_cs = 1.0;
+    if (vol_w > 0.001) {
+        if (sdf_ao_str > 0.001) {
+            sdf_ao = mix(1.0, sdfgi_sample_ao(in.world_pos, n), vol_w);
+        }
+        if (sdf_cs_str > 0.001 && receive_shadows) {
+            sdf_cs = mix(1.0, sdf_contact_shadow(in.world_pos, n, l, sdf_cs_str), vol_w);
+        }
+        if (gi_enable_w > 0.002) {
             let gi_scale = max(sdfgi.params0.y, 0.0);
             let gi = sdfgi_evaluate(in.world_pos, n, v, rough);
             blend_w = vol_w * clamp(gi.validity, 0.0, 1.0) * gi_enable_w;
             gi_diff = gi.diffuse * gi_scale;
-            gi_glossy_used = sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && rough <= sdfgi.params1.y;
+            gi_glossy_used = sdf_glossy_req;
             gi_spec = gi.specular * gi_scale * spec_scale;
+        } else if (sdf_glossy_req) {
+            let refl_dir = reflect(-v, n);
+            gi_spec = sdfgi_trace_glossy(in.world_pos, n, refl_dir, rough) * spec_scale;
+            gi_glossy_used = true;
+            blend_w = vol_w;
         }
     }
 
-    if (blend_w < 0.995) {
-        let sky_irrad = eval_sh_irradiance(n) * 0.62;
-        irradiance = mix(sky_irrad, gi_diff, blend_w);
+    let sky_irrad = eval_sh_irradiance(n) * 0.62;
+    if (gi_enable_w > 0.002 && blend_w > 0.001) {
+        let gi_filled = sky_irrad * 0.22 + gi_diff;
+        irradiance = mix(sky_irrad, gi_filled, blend_w) * sdf_ao;
     } else {
-        irradiance = gi_diff;
+        irradiance = sky_irrad * sdf_ao;
     }
 
-    if (blend_w < 0.995 || !gi_glossy_used) {
+    if (gi_glossy_used && vol_w > 0.001) {
         let prefiltered = sample_sky_ibl(r_dir, rough, l);
         let sky_spec = prefiltered * spec_scale;
-        let spec_blend = select(blend_w * 0.28, blend_w, gi_glossy_used);
-        spec_ibl = mix(sky_spec, gi_spec, spec_blend);
+        spec_ibl = mix(sky_spec, gi_spec, vol_w) * sdf_ao;
+    } else if (gi_enable_w > 0.002 && blend_w > 0.001) {
+        let prefiltered = sample_sky_ibl(r_dir, rough, l);
+        let sky_spec = prefiltered * spec_scale;
+        spec_ibl = mix(sky_spec, gi_spec, blend_w * 0.35) * sdf_ao;
     } else {
-        spec_ibl = gi_spec;
+        spec_ibl = sample_sky_ibl(r_dir, rough, l) * spec_scale * sdf_ao;
     }
 
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
     let ibl = (diff_ibl + spec_ibl) * mat_ao;
-    var color = (direct + ibl) * 0.95 + emission;
+    var color = (direct * sdf_cs + ibl) * 0.95 + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
