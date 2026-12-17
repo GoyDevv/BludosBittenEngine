@@ -257,9 +257,10 @@ fn vs_pbr(
 }
 
 fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
-    let a2 = a * a;
+    let a_safe = max(a, 0.0036);
+    let a2 = a_safe * a_safe;
     let d = (n_dot_h * a2 - n_dot_h) * n_dot_h + 1.0;
-    return a2 / (3.14159265 * d * d + 1e-6);
+    return a2 / (3.14159265 * d * d + 1e-5);
 }
 
 fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, a: f32) -> f32 {
@@ -297,7 +298,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
     let horizon_sh = eval_sh_irradiance(horiz_dir);
     let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
-    let hemi_ambient = eval_sh_irradiance(dir) * 0.28;
+    let hemi_ambient = eval_sh_irradiance(dir) * 0.48;
 
     let r = clamp(roughness, 0.04, 1.0);
     let blur = r * r;
@@ -306,7 +307,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
 
     let zenith = zenith_sh * mix(0.28, 0.44, crisp);
     let horizon = horizon_sh * mix(0.32, 0.52, crisp);
-    let ground = ground_sh * mix(0.22, 0.11, crisp);
+    let ground = ground_sh * mix(0.28, 0.16, crisp);
 
     let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.38, 1.15, blur)));
     let down_col = mix(horizon * mix(0.22, 0.45, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.32));
@@ -459,7 +460,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     );
     let spec_ibl = prefiltered * f_env * energy_comp;
 
-    let irradiance = eval_sh_irradiance(n) * 0.25;
+    let irradiance = eval_sh_irradiance(n) * 0.62;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
@@ -476,7 +477,8 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
         color = mix(color * 0.22, vec3<f32>(0.35, 0.78, 1.0), wire);
     }
 
-    return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
+    let safe_color = select(vec3<f32>(0.0), clamp(color, vec3<f32>(0.0), vec3<f32>(64.0)), color == color);
+    return vec4<f32>(safe_color, 1.0);
 }
 "#;
 
@@ -672,13 +674,20 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3
     let invmax = inverseSqrt(max_sq);
     let t_norm = t * invmax;
     let b_norm = b * invmax;
-    return normalize(t_norm * map_n.x + b_norm * map_n.y + n * map_n.z);
+    let perturbed = t_norm * map_n.x + b_norm * map_n.y + n * map_n.z;
+    let p_len_sq = dot(perturbed, perturbed);
+    if (!(p_len_sq > 1e-8) || !(p_len_sq < 1e8)) {
+        return n;
+    }
+    let out_n = perturbed * inverseSqrt(p_len_sq);
+    return select(n, out_n, dot(out_n, n) > 0.0);
 }
 
 fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
-    let a2 = a * a;
+    let a_safe = max(a, 0.0036);
+    let a2 = a_safe * a_safe;
     let d = (n_dot_h * a2 - n_dot_h) * n_dot_h + 1.0;
-    return a2 / (3.14159265 * d * d + 1e-6);
+    return a2 / (3.14159265 * d * d + 1e-5);
 }
 
 fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, a: f32) -> f32 {
@@ -716,7 +725,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
     let horizon_sh = eval_sh_irradiance(horiz_dir);
     let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
-    let hemi_ambient = eval_sh_irradiance(dir) * 0.28;
+    let hemi_ambient = eval_sh_irradiance(dir) * 0.48;
 
     let r = clamp(roughness, 0.04, 1.0);
     let blur = r * r;
@@ -725,7 +734,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
 
     let zenith = zenith_sh * mix(0.28, 0.44, crisp);
     let horizon = horizon_sh * mix(0.32, 0.52, crisp);
-    let ground = ground_sh * mix(0.22, 0.11, crisp);
+    let ground = ground_sh * mix(0.28, 0.16, crisp);
 
     let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.38, 1.15, blur)));
     let down_col = mix(horizon * mix(0.22, 0.45, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.32));
@@ -967,7 +976,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     );
     let spec_ibl = prefiltered * f_env * energy_comp;
 
-    let irradiance = eval_sh_irradiance(n) * 0.25;
+    let irradiance = eval_sh_irradiance(n) * 0.62;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
@@ -988,7 +997,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
 
-    return vec4<f32>(max(color, vec3<f32>(0.0)), out_alpha);
+    let safe_color = select(vec3<f32>(0.0), clamp(color, vec3<f32>(0.0), vec3<f32>(64.0)), color == color);
+    return vec4<f32>(safe_color, out_alpha);
 }
 "#;
 

@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub const MAX_TEXTURE_DIM: u32 = 1024;
-pub const MAX_CACHED_TEXTURES: usize = 128;
+pub const MAX_CACHED_TEXTURES: usize = 512;
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 pub enum TextureColorSpace {
@@ -1095,7 +1095,7 @@ mod tests {
         assert_eq!(compute_mip_levels(1, 1), 1);
         assert_eq!(compute_mip_levels(2, 2), 2);
         assert_eq!(compute_mip_levels(1024, 512), 11);
-        assert_eq!(MAX_CACHED_TEXTURES, 128);
+        assert_eq!(MAX_CACHED_TEXTURES, 512);
     }
 
     #[test]

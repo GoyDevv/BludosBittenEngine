@@ -33,7 +33,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Instant;
 
 static IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
-const MAX_CACHED_CUSTOM_MESHES: usize = 256;
+const MAX_CACHED_CUSTOM_MESHES: usize = 2048;
 
 fn editor_cull_to_renderer(cull: CullMode, legacy_double_sided: bool) -> MaterialCullMode {
     match cull {
@@ -3407,8 +3407,10 @@ impl StudioHost {
                 self.ui.bump_scene_revision();
             }
             let updated_wt = self.ui.scene.world_transform(drag_id);
+            let updated_wm = self.ui.scene.world_matrix(drag_id).to_cols_array_2d();
             if let Some(obj) = scene.params.objects.iter_mut().find(|o| o.id == u64::from(drag_id)) {
                 obj.position = updated_wt.position;
+                obj.world_matrix = Some(updated_wm);
             }
         }
     }
@@ -4381,6 +4383,7 @@ impl StudioHost {
                             position: wt.position,
                             rotation_deg: wt.rotation_deg,
                             scale: wt.scale,
+                            world_matrix: Some(self.ui.scene.world_matrix(nid).to_cols_array_2d()),
                             base_color: eff_mat.base_color,
                             metallic: eff_mat.metallic,
                             roughness: eff_mat.roughness,
@@ -4453,10 +4456,12 @@ impl StudioHost {
         for rid in updated_roots {
             for mid in self.ui.scene.descendant_mesh_ids(rid) {
                 let cwt = self.ui.scene.world_transform(mid);
+                let cwm = self.ui.scene.world_matrix(mid).to_cols_array_2d();
                 if let Some(obj) = scene.params.objects.iter_mut().find(|o| o.id == mid as u64) {
                     obj.position = cwt.position;
                     obj.rotation_deg = cwt.rotation_deg;
                     obj.scale = cwt.scale;
+                    obj.world_matrix = Some(cwm);
                 }
             }
         }

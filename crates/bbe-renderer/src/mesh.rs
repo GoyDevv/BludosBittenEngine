@@ -66,6 +66,7 @@ pub struct LiveSceneObject {
     pub position: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
+    pub world_matrix: Option<[[f32; 4]; 4]>,
     pub base_color: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
@@ -123,6 +124,7 @@ impl Default for LiveSceneObject {
             position: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
+            world_matrix: None,
             base_color: [0.8, 0.8, 0.8],
             metallic: 0.0,
             roughness: 0.5,
@@ -222,6 +224,18 @@ pub fn euler_deg_to_quat_yxz(rotation_deg: [f32; 3]) -> Quat {
 }
 
 pub(crate) fn object_transform_matrices(obj: &LiveSceneObject) -> (Mat4, Mat3, bool) {
+    if let Some(cols) = obj.world_matrix {
+        let model = Mat4::from_cols_array_2d(&cols);
+        let m3 = Mat3::from_mat4(model);
+        let det = m3.determinant();
+        let normal_mat = if det.is_finite() && det.abs() > 1e-10 {
+            m3.inverse().transpose()
+        } else {
+            Mat3::IDENTITY
+        };
+        let flip_winding = det.is_finite() && det < 0.0;
+        return (model, normal_mat, flip_winding);
+    }
     let sx = safe_scale_axis(obj.scale[0]);
     let sy = safe_scale_axis(obj.scale[1]);
     let sz = safe_scale_axis(obj.scale[2]);
@@ -1202,5 +1216,24 @@ mod tests {
         let uv_mesh = SplitMesh::build_from_objects_with_meshes(&[uv_obj], &custom_meshes);
         assert_eq!(uv_mesh.attributes[0].uv, [0.5, 0.0]);
         assert_eq!(uv_mesh.attributes[0].flags, encode_vertex_flags(true, true));
+    }
+
+    #[test]
+    fn world_matrix_preserves_shear_and_negative_determinant_mirroring() {
+        let sheared = bbe_core::Mat4::from_cols_array_2d(&[
+            [-2.0, 0.0, 0.0, 0.0],
+            [0.5, 1.5, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [3.0, 4.0, 5.0, 1.0],
+        ]);
+        let obj = LiveSceneObject {
+            world_matrix: Some(sheared.to_cols_array_2d()),
+            ..LiveSceneObject::default()
+        };
+        let (model, normal_mat, flip_winding) = super::object_transform_matrices(&obj);
+        assert!(flip_winding);
+        assert!((model.y_axis.x - 0.5).abs() < 1e-5);
+        assert!((model.w_axis.x - 3.0).abs() < 1e-5);
+        assert!(normal_mat.determinant().is_finite());
     }
 }

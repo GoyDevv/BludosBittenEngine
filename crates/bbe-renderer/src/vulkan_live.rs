@@ -3271,6 +3271,95 @@ impl VulkanLiveRenderer {
         )
     }
 
+    pub fn set_params_ref(&mut self, params: &LiveSceneParams) {
+        if params.sky_cache_key_changed(&self.baked_sky_params) {
+            self.sky_sh_dirty = true;
+        }
+        let fast_reuse = params.scene_revision != 0
+            && params.scene_revision == self.last_scene_revision
+            && params.custom_meshes_version == self.params.custom_meshes_version
+            && params.objects.len() == self.params.objects.len();
+        if fast_reuse {
+            self.params.time_of_day_hours = params.time_of_day_hours;
+            self.params.turbidity = params.turbidity;
+            self.params.gi_intensity = params.gi_intensity;
+            self.params.exposure = params.exposure;
+            self.params.sky_mode = params.sky_mode;
+            self.params.sun_enabled = params.sun_enabled;
+            self.params.sun_intensity = params.sun_intensity;
+            self.params.sun_color = params.sun_color;
+            self.params.fog_enabled = params.fog_enabled;
+            self.params.fog_color = params.fog_color;
+            self.params.fog_density = params.fog_density;
+            self.params.cast_shadows = params.cast_shadows;
+            self.params.camera_yaw = params.camera_yaw;
+            self.params.camera_pitch = params.camera_pitch;
+            self.params.camera_dist = params.camera_dist;
+            self.params.camera_target = params.camera_target;
+            self.params.gizmo_mode = params.gizmo_mode;
+            self.params.active_gizmo_axis = params.active_gizmo_axis;
+            self.params.selected_node_id = params.selected_node_id;
+            self.params.selected_origin = params.selected_origin;
+            if self.params.selected_ids != params.selected_ids {
+                self.params.selected_ids.clone_from(&params.selected_ids);
+                self.outline_dirty = true;
+            }
+            self.params.highlight_selected = params.highlight_selected;
+            self.params.sun_angle_deg = params.sun_angle_deg;
+            self.params.atmosphere_density = params.atmosphere_density;
+            self.params.is_ortho = params.is_ortho;
+            self.params.shading_mode = params.shading_mode;
+            self.params.snap_enabled = params.snap_enabled;
+            self.params.tonemap_mode = params.tonemap_mode;
+            self.params.pp_exposure = params.pp_exposure;
+            self.params.contrast = params.contrast;
+            self.params.saturation = params.saturation;
+            self.params.vignette_intensity = params.vignette_intensity;
+            self.params.vignette_smoothness = params.vignette_smoothness;
+            self.params.bloom_intensity = params.bloom_intensity;
+            self.params.bloom_threshold = params.bloom_threshold;
+            self.params.ao_intensity = params.ao_intensity;
+            self.params.grain_intensity = params.grain_intensity;
+            self.params.temperature = params.temperature;
+            self.params.tint = params.tint;
+            self.params.chromatic_intensity = params.chromatic_intensity;
+            self.params.sharpen_strength = params.sharpen_strength;
+            self.params.dof_focus_dist = params.dof_focus_dist;
+            self.params.dof_aperture = params.dof_aperture;
+            self.params.motion_blur_intensity = params.motion_blur_intensity;
+            self.params.motion_blur_shutter = params.motion_blur_shutter;
+            self.params.show_grid = params.show_grid;
+            self.params.active_camera_override = params.active_camera_override.clone();
+            self.params.viewport_rect_px = params.viewport_rect_px;
+            self.params.camera_fov_deg = params.camera_fov_deg;
+            self.params.camera_near = params.camera_near;
+            self.params.camera_far = params.camera_far;
+            self.params.camera_cull_mask = params.camera_cull_mask;
+            self.params.focus_target_goal = params.focus_target_goal;
+            self.params.focus_distance_goal = params.focus_distance_goal;
+            self.params.focus_yaw_goal = params.focus_yaw_goal;
+            self.params.focus_pitch_goal = params.focus_pitch_goal;
+            self.params.camera_locked_to_selection = params.camera_locked_to_selection;
+            self.params.focus_lerp_speed = params.focus_lerp_speed;
+            self.params.render_scale = params.render_scale;
+            self.params.shadow_bias = params.shadow_bias;
+            self.params.shadow_distance = params.shadow_distance;
+            self.params.gizmo_rotation_deg = params.gizmo_rotation_deg;
+            if !self.params.particles.is_empty() || !params.particles.is_empty() {
+                self.params.particles.clone_from(&params.particles);
+            }
+            self.params.particle_additive = params.particle_additive;
+            if self.params.particle_flipbook_texture != params.particle_flipbook_texture {
+                self.params.particle_flipbook_texture = params.particle_flipbook_texture.clone();
+            }
+            self.params.show_collider_wireframes = params.show_collider_wireframes;
+            self.params.ui_pixels_per_point = params.ui_pixels_per_point;
+            self.params.playtest_foreground = params.playtest_foreground;
+            return;
+        }
+        self.set_params(params.clone());
+    }
+
     pub fn render_frame_with_egui_layered(
         &mut self,
         params: &LiveSceneParams,
@@ -3279,7 +3368,7 @@ impl VulkanLiveRenderer {
         primitives: &[egui::ClippedPrimitive],
         foreground_egui_start: Option<usize>,
     ) -> Result<(), String> {
-        self.set_params(params.clone());
+        self.set_params_ref(params);
         self.render_frame_internal(
             pixels_per_point,
             textures_delta,
@@ -3926,7 +4015,7 @@ impl VulkanLiveRenderer {
                 };
                 let half_tan =
                     (self.params.camera_fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
-                let gizmo_scale = (dist * half_tan * 0.28).clamp(0.35, 25.0);
+                let gizmo_scale = (dist * half_tan * 0.145).clamp(0.18, 6.0);
                 let grot = self.params.gizmo_rotation_deg;
                 let gizmo_key = GizmoCacheKey {
                     mode: self.params.gizmo_mode,
