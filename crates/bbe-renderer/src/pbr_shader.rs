@@ -779,7 +779,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
     let horizon_sh = eval_sh_irradiance(horiz_dir);
     let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
-    let hemi_ambient = eval_sh_irradiance(dir) * 0.48;
+    let hemi_ambient = eval_sh_irradiance(dir) * (0.62 / 3.14159265);
 
     let r = clamp(roughness, 0.04, 1.0);
     let blur = r * r;
@@ -806,7 +806,23 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     let sun_halo = pow(sun_dot, halo_pow) * mix(1.35, 0.16, r);
     env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.42;
 
-    return mix(env, hemi_ambient + scene.sun_color.xyz * sun_halo * 0.22, rough_mix);
+    return mix(env, hemi_ambient + scene.sun_color.xyz * (sun_halo * 0.22 * (1.0 - rough_mix * 0.65)), rough_mix);
+}
+
+fn sample_shadow_bilinear(uv: vec2<f32>, texel: f32, ref_depth: f32) -> f32 {
+    let size = 1.0 / texel;
+    let tex_pos = uv * size - vec2<f32>(0.5);
+    let base = floor(tex_pos);
+    let f = tex_pos - base;
+    let uv00 = (base + vec2<f32>(0.5, 0.5)) * texel;
+    let uv10 = uv00 + vec2<f32>(texel, 0.0);
+    let uv01 = uv00 + vec2<f32>(0.0, texel);
+    let uv11 = uv00 + vec2<f32>(texel, texel);
+    let s00 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv00, 0));
+    let s10 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv10, 0));
+    let s01 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv01, 0));
+    let s11 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv11, 0));
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 
 fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
@@ -829,27 +845,38 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
     let slope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.05), 0.0, 4.0);
     let bias = max(base_bias * (0.5 + slope * 0.75), base_bias * 0.5);
-    let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
-    let s = sin(angle);
-    let c = cos(angle);
-    let radius = texel * 1.45;
-    var offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-0.326212, -0.405810),
-        vec2<f32>(-0.840144, 0.073580),
-        vec2<f32>(0.695914, 0.457137),
-        vec2<f32>(0.203345, -0.620716)
-    );
-    var vis = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let p = offsets[i];
-        let rot = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) * radius;
-        let s_depth = textureSampleLevel(shadow_tex, shadow_sampler, uv + rot, 0);
-        if (depth - bias <= s_depth) {
-            vis = vis + 1.0;
-        }
-    }
-    let raw_vis = vis * 0.25;
+    let ref_depth = depth - bias;
+    let spread = texel * 1.15;
+    let raw_vis = (
+        sample_shadow_bilinear(uv + vec2<f32>(-spread, -spread * 0.5), texel, ref_depth) +
+        sample_shadow_bilinear(uv + vec2<f32>(spread * 0.5, -spread), texel, ref_depth) +
+        sample_shadow_bilinear(uv + vec2<f32>(spread, spread * 0.5), texel, ref_depth) +
+        sample_shadow_bilinear(uv + vec2<f32>(-spread * 0.5, spread), texel, ref_depth)
+    ) * 0.25;
     return mix(1.0, raw_vis, horizon_fade * border_fade);
+}
+
+fn sample_local_shadow_bilinear(
+    uv: vec2<f32>,
+    inv_atlas: f32,
+    uv_min: vec2<f32>,
+    uv_max: vec2<f32>,
+    ref_depth: f32,
+) -> f32 {
+    let size = 1.0 / inv_atlas;
+    let tex_pos = uv * size - vec2<f32>(0.5);
+    let base = floor(tex_pos);
+    let f = tex_pos - base;
+    let uv00_raw = (base + vec2<f32>(0.5, 0.5)) * inv_atlas;
+    let uv00 = clamp(uv00_raw, uv_min, uv_max);
+    let uv10 = clamp(uv00_raw + vec2<f32>(inv_atlas, 0.0), uv_min, uv_max);
+    let uv01 = clamp(uv00_raw + vec2<f32>(0.0, inv_atlas), uv_min, uv_max);
+    let uv11 = clamp(uv00_raw + vec2<f32>(inv_atlas, inv_atlas), uv_min, uv_max);
+    let s00 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv00, 0));
+    let s10 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv10, 0));
+    let s01 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv01, 0));
+    let s11 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv11, 0));
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 
 fn sample_local_shadow(
@@ -898,27 +925,15 @@ fn sample_local_shadow(
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = max(params.x * (1.5 - ndl), params.x * 0.5);
-    let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
-    let s = sin(angle);
-    let c = cos(angle);
-    let radius = inv_atlas * 1.35;
-    var offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-0.326212, -0.405810),
-        vec2<f32>(-0.840144, 0.073580),
-        vec2<f32>(0.695914, 0.457137),
-        vec2<f32>(0.203345, -0.620716)
-    );
-    var vis = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let p = offsets[i];
-        let rot = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) * radius;
-        let sample_uv = clamp(atlas_uv + rot, uv_min, uv_max);
-        let s_depth = textureSampleLevel(local_shadow_atlas, shadow_sampler, sample_uv, 0);
-        if (depth - bias <= s_depth) {
-            vis = vis + 1.0;
-        }
-    }
-    return vis * 0.25;
+    let ref_depth = depth - bias;
+    let spread = inv_atlas * 1.05;
+    let vis = (
+        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
+        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(spread * 0.5, -spread), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
+        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
+        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth)
+    ) * 0.25;
+    return vis;
 }
 
 fn sample_local_shadow_fast(
@@ -1085,21 +1100,25 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let diff_base = albedo * ((1.0 - metal) * 0.31830989);
     var direct = vec3<f32>(0.0);
-    if (n_dot_l > 0.0 && max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
-        let h = normalize(v + l);
-        let n_dot_h = max(dot(n, h), 0.0);
-        let v_dot_h = max(dot(v, h), 0.0);
-        let d = d_ggx(n_dot_h, a);
-        let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
-        let f = f_schlick(v_dot_h, f0);
-        let spec_direct = (d * vis) * f * energy_comp;
-        let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
-        var shadow = 1.0;
-        if (receive_shadows) {
-            shadow = sample_shadow(in.light_clip, n_geom, l, in.clip_pos.xy);
+    var sun_shadow = 1.0;
+    if (max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
+        if (n_dot_l > 0.0) {
+            let h = normalize(v + l);
+            let n_dot_h = max(dot(n, h), 0.0);
+            let v_dot_h = max(dot(v, h), 0.0);
+            let d = d_ggx(n_dot_h, a);
+            let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
+            let f = f_schlick(v_dot_h, f0);
+            let spec_direct = (d * vis) * f * energy_comp;
+            let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
+            if (receive_shadows) {
+                sun_shadow = sample_shadow(in.light_clip, n_geom, l, in.clip_pos.xy);
+            }
+            let sun_radiance = scene.sun_color.xyz * 4.2;
+            direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * sun_shadow));
+        } else if (receive_shadows) {
+            sun_shadow = 0.0;
         }
-        let sun_radiance = scene.sun_color.xyz * 4.2;
-        direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * shadow));
     }
 
     let full_count = min(scene.point_light_count.x, 16u);
@@ -1215,17 +1234,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let r_dir = reflect(-v, n);
     let prefiltered = sample_sky_ibl(r_dir, rough, l);
-    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
-    let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
-    let gf_x2 = gf_x * gf_x;
-    let grazing_fresnel = gf_x2 * gf_x2 * gf_x;
-    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
-    let f_env = clamp(
-        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0)
-    );
-    var spec_ibl = prefiltered * f_env * energy_comp;
+    let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
+    let spec_rough_atten = mix(1.0, 0.45, rough * rough);
+    let spec_cavity = mix(0.55, 1.0, sun_shadow);
+    var spec_ibl = prefiltered * f_env * energy_comp * (spec_rough_atten * spec_cavity);
 
     var irradiance = eval_sh_irradiance(n) * 0.62;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
@@ -1344,6 +1356,9 @@ var radiance_tex: texture_3d<f32>;
 
 @group(0) @binding(10)
 var probe_atlas_tex: texture_3d<f32>;
+
+@group(0) @binding(12)
+var probe_atlas_prev_tex: texture_3d<f32>;
 
 @group(1) @binding(0)
 var<uniform> material: MaterialUniform;
@@ -1529,7 +1544,7 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
     let horizon_sh = eval_sh_irradiance(horiz_dir);
     let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
-    let hemi_ambient = eval_sh_irradiance(dir) * 0.48;
+    let hemi_ambient = eval_sh_irradiance(dir) * (0.62 / 3.14159265);
 
     let r = clamp(roughness, 0.04, 1.0);
     let blur = r * r;
@@ -1556,7 +1571,23 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     let sun_halo = pow(sun_dot, halo_pow) * mix(1.35, 0.16, r);
     env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.42;
 
-    return mix(env, hemi_ambient + scene.sun_color.xyz * sun_halo * 0.22, rough_mix);
+    return mix(env, hemi_ambient + scene.sun_color.xyz * (sun_halo * 0.22 * (1.0 - rough_mix * 0.65)), rough_mix);
+}
+
+fn sample_shadow_bilinear(uv: vec2<f32>, texel: f32, ref_depth: f32) -> f32 {
+    let size = 1.0 / texel;
+    let tex_pos = uv * size - vec2<f32>(0.5);
+    let base = floor(tex_pos);
+    let f = tex_pos - base;
+    let uv00 = (base + vec2<f32>(0.5, 0.5)) * texel;
+    let uv10 = uv00 + vec2<f32>(texel, 0.0);
+    let uv01 = uv00 + vec2<f32>(0.0, texel);
+    let uv11 = uv00 + vec2<f32>(texel, texel);
+    let s00 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv00, 0));
+    let s10 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv10, 0));
+    let s01 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv01, 0));
+    let s11 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv11, 0));
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 
 fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
@@ -1579,27 +1610,38 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
     let slope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.05), 0.0, 4.0);
     let bias = max(base_bias * (0.5 + slope * 0.75), base_bias * 0.5);
-    let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
-    let s = sin(angle);
-    let c = cos(angle);
-    let radius = texel * 1.45;
-    var offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-0.326212, -0.405810),
-        vec2<f32>(-0.840144, 0.073580),
-        vec2<f32>(0.695914, 0.457137),
-        vec2<f32>(0.203345, -0.620716)
-    );
-    var vis = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let p = offsets[i];
-        let rot = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) * radius;
-        let s_depth = textureSampleLevel(shadow_tex, shadow_sampler, uv + rot, 0);
-        if (depth - bias <= s_depth) {
-            vis = vis + 1.0;
-        }
-    }
-    let raw_vis = vis * 0.25;
+    let ref_depth = depth - bias;
+    let spread = texel * 1.15;
+    let raw_vis = (
+        sample_shadow_bilinear(uv + vec2<f32>(-spread, -spread * 0.5), texel, ref_depth) +
+        sample_shadow_bilinear(uv + vec2<f32>(spread * 0.5, -spread), texel, ref_depth) +
+        sample_shadow_bilinear(uv + vec2<f32>(spread, spread * 0.5), texel, ref_depth) +
+        sample_shadow_bilinear(uv + vec2<f32>(-spread * 0.5, spread), texel, ref_depth)
+    ) * 0.25;
     return mix(1.0, raw_vis, horizon_fade * border_fade);
+}
+
+fn sample_local_shadow_bilinear(
+    uv: vec2<f32>,
+    inv_atlas: f32,
+    uv_min: vec2<f32>,
+    uv_max: vec2<f32>,
+    ref_depth: f32,
+) -> f32 {
+    let size = 1.0 / inv_atlas;
+    let tex_pos = uv * size - vec2<f32>(0.5);
+    let base = floor(tex_pos);
+    let f = tex_pos - base;
+    let uv00_raw = (base + vec2<f32>(0.5, 0.5)) * inv_atlas;
+    let uv00 = clamp(uv00_raw, uv_min, uv_max);
+    let uv10 = clamp(uv00_raw + vec2<f32>(inv_atlas, 0.0), uv_min, uv_max);
+    let uv01 = clamp(uv00_raw + vec2<f32>(0.0, inv_atlas), uv_min, uv_max);
+    let uv11 = clamp(uv00_raw + vec2<f32>(inv_atlas, inv_atlas), uv_min, uv_max);
+    let s00 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv00, 0));
+    let s10 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv10, 0));
+    let s01 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv01, 0));
+    let s11 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv11, 0));
+    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 
 fn sample_local_shadow(
@@ -1648,27 +1690,15 @@ fn sample_local_shadow(
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = max(params.x * (1.5 - ndl), params.x * 0.5);
-    let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
-    let s = sin(angle);
-    let c = cos(angle);
-    let radius = inv_atlas * 1.35;
-    var offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-0.326212, -0.405810),
-        vec2<f32>(-0.840144, 0.073580),
-        vec2<f32>(0.695914, 0.457137),
-        vec2<f32>(0.203345, -0.620716)
-    );
-    var vis = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let p = offsets[i];
-        let rot = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) * radius;
-        let sample_uv = clamp(atlas_uv + rot, uv_min, uv_max);
-        let s_depth = textureSampleLevel(local_shadow_atlas, shadow_sampler, sample_uv, 0);
-        if (depth - bias <= s_depth) {
-            vis = vis + 1.0;
-        }
-    }
-    return vis * 0.25;
+    let ref_depth = depth - bias;
+    let spread = inv_atlas * 1.05;
+    let vis = (
+        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
+        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(spread * 0.5, -spread), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
+        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
+        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth)
+    ) * 0.25;
+    return vis;
 }
 
 fn sample_local_shadow_fast(
@@ -1742,8 +1772,9 @@ fn sdfgi_sample_distance(world_pos: vec3<f32>) -> f32 {
 
 fn sdfgi_sample_radiance(world_pos: vec3<f32>) -> vec3<f32> {
     let uvw = sdfgi_world_to_uvw(world_pos);
-    let packed = textureSampleLevel(radiance_tex, dfg_lut_sampler, uvw, 0.0);
-    return packed.rgb * (packed.a * 16.0);
+    let raw = textureSampleLevel(radiance_tex, dfg_lut_sampler, uvw, 0.0);
+    let scale = raw.a * raw.a * 16.0;
+    return raw.rgb * scale;
 }
 
 struct SdfgiEval {
@@ -1753,9 +1784,20 @@ struct SdfgiEval {
 };
 
 fn sdfgi_sample_probe_band_rgba(uvw: vec3<f32>, band: f32) -> vec4<f32> {
+    let dims = max(vec3<f32>(textureDimensions(probe_atlas_tex)), vec3<f32>(2.0));
     let nz = max(sdfgi.params0.w, 2.0);
-    let z_coord = ((band * nz) + 0.5 + clamp(uvw.z, 0.0, 1.0) * (nz - 1.0)) / (4.0 * nz);
-    return textureSampleLevel(probe_atlas_tex, dfg_lut_sampler, vec3<f32>(uvw.x, uvw.y, z_coord), 0.0);
+    let cu = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
+    let px = (0.5 + cu.x * (dims.x - 1.0)) / dims.x;
+    let py = (0.5 + cu.y * (dims.y - 1.0)) / dims.y;
+    let pz = ((band * nz) + 0.5 + cu.z * (nz - 1.0)) / (4.0 * nz);
+    let coord = vec3<f32>(px, py, pz);
+    let curr = textureSampleLevel(probe_atlas_tex, dfg_lut_sampler, coord, 0.0);
+    let blend_t = sdfgi.sky_horizon.w;
+    if (blend_t < 0.995) {
+        let prev = textureSampleLevel(probe_atlas_prev_tex, dfg_lut_sampler, coord, 0.0);
+        return mix(prev, curr, clamp(blend_t, 0.0, 1.0));
+    }
+    return curr;
 }
 
 fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
@@ -1767,10 +1809,16 @@ fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
     let t0 = min_v * 0.50;
     let g0 = clamp((t0 - sdfgi_sample_distance(world_pos + normal * t0)) / t0, 0.0, 1.0);
     var occlusion: f32 = g0 * g0;
-    if (ao_str > 0.30) {
+    if (ao_str > 0.35) {
         let t1 = min_v * 1.35;
         let g1 = clamp((t1 - sdfgi_sample_distance(world_pos + normal * t1)) / t1, 0.0, 1.0);
-        occlusion = 0.58 * occlusion + 0.42 * g1 * g1;
+        if (ao_str > 0.63) {
+            let t2 = min_v * 2.20;
+            let g2 = clamp((t2 - sdfgi_sample_distance(world_pos + normal * t2)) / t2, 0.0, 1.0);
+            occlusion = 0.46 * occlusion + 0.34 * g1 * g1 + 0.20 * g2 * g2;
+        } else {
+            occlusion = 0.58 * occlusion + 0.42 * g1 * g1;
+        }
     }
     return clamp(1.0 - occlusion * ao_str * 0.88, 0.28, 1.0);
 }
@@ -1788,8 +1836,8 @@ fn sdfgi_trace_glossy(
     var accum_rad: vec3<f32> = vec3<f32>(0.0);
     var accum_alpha: f32 = 0.0;
     let max_dist = max(sdfgi.sky_zenith.w, 1.0);
-    let max_steps = clamp(i32(sdfgi.params1.z + 0.5), 3, 6);
-    for (var step: i32 = 0; step < 6; step = step + 1) {
+    let max_steps = clamp(i32(sdfgi.params1.z + 0.5), 3, 8);
+    for (var step: i32 = 0; step < 8; step = step + 1) {
         if (step >= max_steps || t > max_dist || accum_alpha > 0.94) {
             break;
         }
@@ -1806,7 +1854,10 @@ fn sdfgi_trace_glossy(
         t = t + max(max(dist, cone_r * 0.65), min_step * 0.45);
     }
     let up = clamp(refl.y, 0.0, 1.0);
-    let sky = mix(sdfgi.sky_zenith.rgb, sdfgi.sky_horizon.rgb, pow(1.0 - up, 2.2));
+    var sky = mix(sdfgi.sky_zenith.rgb, sdfgi.sky_horizon.rgb, pow(1.0 - up, 2.2));
+    if (refl.y < 0.0) {
+        sky = sky * (0.28 + 0.72 * clamp(1.0 + refl.y, 0.0, 1.0));
+    }
     return accum_rad + sky * (1.0 - accum_alpha);
 }
 
@@ -1818,7 +1869,8 @@ fn sdfgi_evaluate(
 ) -> SdfgiEval {
     let n = normalize(normal);
     let refl = reflect(-normalize(view_dir), n);
-    let bias = max(sdfgi.params1.w, 0.04);
+    let min_voxel = max(sdfgi.bounds_max.w, 0.06);
+    let bias = max(sdfgi.params1.w, min_voxel * 0.65);
     let uvw = sdfgi_world_to_uvw(world_pos + n * bias);
     let c0_rgba = sdfgi_sample_probe_band_rgba(uvw, 0.0);
     let c0 = c0_rgba.rgb;
@@ -1828,7 +1880,7 @@ fn sdfgi_evaluate(
 
     let dc = c0 * 0.8862269;
     let linear = (cx * n.x + cy * n.y + cz * n.z) * 1.0233267;
-    let irrad = max(dc + linear, dc * 0.25);
+    let irrad = max(dc + linear, dc * 0.06);
     let ao = sdfgi_sample_ao(world_pos, n);
 
     var spec: vec3<f32>;
@@ -1840,7 +1892,7 @@ fn sdfgi_evaluate(
     }
 
     let validity = clamp(c0_rgba.a, 0.0, 1.0);
-    return SdfgiEval(irrad * ao, spec, validity);
+    return SdfgiEval(irrad * ao, spec * ao, validity);
 }
 
 @fragment
@@ -1959,21 +2011,25 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let diff_base = albedo * ((1.0 - metal) * 0.31830989);
     var direct = vec3<f32>(0.0);
-    if (n_dot_l > 0.0 && max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
-        let h = normalize(v + l);
-        let n_dot_h = max(dot(n, h), 0.0);
-        let v_dot_h = max(dot(v, h), 0.0);
-        let d = d_ggx(n_dot_h, a);
-        let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
-        let f = f_schlick(v_dot_h, f0);
-        let spec_direct = (d * vis) * f * energy_comp;
-        let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
-        var shadow = 1.0;
-        if (receive_shadows) {
-            shadow = sample_shadow(in.light_clip, n_geom, l, in.clip_pos.xy);
+    var sun_shadow = 1.0;
+    if (max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
+        if (n_dot_l > 0.0) {
+            let h = normalize(v + l);
+            let n_dot_h = max(dot(n, h), 0.0);
+            let v_dot_h = max(dot(v, h), 0.0);
+            let d = d_ggx(n_dot_h, a);
+            let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
+            let f = f_schlick(v_dot_h, f0);
+            let spec_direct = (d * vis) * f * energy_comp;
+            let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
+            if (receive_shadows) {
+                sun_shadow = sample_shadow(in.light_clip, n_geom, l, in.clip_pos.xy);
+            }
+            let sun_radiance = scene.sun_color.xyz * 4.2;
+            direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * sun_shadow));
+        } else if (receive_shadows) {
+            sun_shadow = 0.0;
         }
-        let sun_radiance = scene.sun_color.xyz * 4.2;
-        direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * shadow));
     }
 
     let full_count = min(scene.point_light_count.x, 16u);
@@ -2088,32 +2144,47 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     let r_dir = reflect(-v, n);
-    let prefiltered = sample_sky_ibl(r_dir, rough, l);
-    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
-    let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
-    let gf_x2 = gf_x * gf_x;
-    let grazing_fresnel = gf_x2 * gf_x2 * gf_x;
-    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
-    let f_env = clamp(
-        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0)
-    );
-    var spec_ibl = prefiltered * f_env * energy_comp;
+    let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
+    let spec_rough_atten = mix(1.0, 0.45, rough * rough);
+    let spec_cavity = mix(0.55, 1.0, sun_shadow);
+    let spec_scale = f_env * energy_comp * (spec_rough_atten * spec_cavity);
 
-    var irradiance = eval_sh_irradiance(n) * 0.62;
-    if (sdfgi.params0.x > 0.5) {
+    var irradiance = vec3<f32>(0.0);
+    var spec_ibl = vec3<f32>(0.0);
+    var blend_w = 0.0;
+    var gi_glossy_used = false;
+    var gi_diff = vec3<f32>(0.0);
+    var gi_spec = vec3<f32>(0.0);
+
+    let gi_enable_w = clamp(sdfgi.params0.x, 0.0, 1.0);
+    if (gi_enable_w > 0.002) {
         let vol_w = sdfgi_volume_weight(in.world_pos);
         if (vol_w > 0.001) {
             let gi_scale = max(sdfgi.params0.y, 0.0);
             let gi = sdfgi_evaluate(in.world_pos, n, v, rough);
-            let blend_w = vol_w * clamp(gi.validity, 0.0, 1.0);
-            irradiance = mix(irradiance, gi.diffuse * gi_scale, blend_w);
-            let glossy_active = sdfgi.params1.x >= 0.5 && rough <= sdfgi.params1.y;
-            let spec_blend = select(blend_w * 0.28, blend_w, glossy_active);
-            spec_ibl = mix(spec_ibl, gi.specular * gi_scale * f_env * energy_comp, spec_blend);
+            blend_w = vol_w * clamp(gi.validity, 0.0, 1.0) * gi_enable_w;
+            gi_diff = gi.diffuse * gi_scale;
+            gi_glossy_used = sdfgi.params1.x >= 0.5 && rough <= sdfgi.params1.y;
+            gi_spec = gi.specular * gi_scale * spec_scale;
         }
     }
+
+    if (blend_w < 0.995) {
+        let sky_irrad = eval_sh_irradiance(n) * 0.62;
+        irradiance = mix(sky_irrad, gi_diff, blend_w);
+    } else {
+        irradiance = gi_diff;
+    }
+
+    if (blend_w < 0.995 || !gi_glossy_used) {
+        let prefiltered = sample_sky_ibl(r_dir, rough, l);
+        let sky_spec = prefiltered * spec_scale;
+        let spec_blend = select(blend_w * 0.28, blend_w, gi_glossy_used);
+        spec_ibl = mix(sky_spec, gi_spec, spec_blend);
+    } else {
+        spec_ibl = gi_spec;
+    }
+
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
@@ -2328,6 +2399,9 @@ mod tests {
         assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_sample_probe_band"));
         assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_evaluate"));
         assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_trace_glossy"));
+        assert!(PBR_TEXTURED_GI_WGSL.contains("probe_atlas_prev_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("sample_shadow_bilinear"));
+        assert!(PBR_TEXTURED_GI_WGSL.contains("sample_shadow_bilinear"));
     }
 
     #[test]

@@ -678,21 +678,46 @@ fn downsample_rgba8_2x2(
             match color_space {
                 TextureColorSpace::Srgb => {
                     let lut = srgb_lut.expect("srgb lut required");
-                    let r = 0.25
-                        * (lut[src[i00] as usize]
-                            + lut[src[i10] as usize]
-                            + lut[src[i01] as usize]
-                            + lut[src[i11] as usize]);
-                    let g = 0.25
-                        * (lut[src[i00 + 1] as usize]
-                            + lut[src[i10 + 1] as usize]
-                            + lut[src[i01 + 1] as usize]
-                            + lut[src[i11 + 1] as usize]);
-                    let b = 0.25
-                        * (lut[src[i00 + 2] as usize]
-                            + lut[src[i10 + 2] as usize]
-                            + lut[src[i01 + 2] as usize]
-                            + lut[src[i11 + 2] as usize]);
+                    let w00 = src[i00 + 3] as f32 / 255.0;
+                    let w10 = src[i10 + 3] as f32 / 255.0;
+                    let w01 = src[i01 + 3] as f32 / 255.0;
+                    let w11 = src[i11 + 3] as f32 / 255.0;
+                    let w_sum = w00 + w10 + w01 + w11;
+                    let (r, g, b) = if w_sum > 1e-4 {
+                        let inv_w = 1.0 / w_sum;
+                        (
+                            (lut[src[i00] as usize] * w00
+                                + lut[src[i10] as usize] * w10
+                                + lut[src[i01] as usize] * w01
+                                + lut[src[i11] as usize] * w11)
+                                * inv_w,
+                            (lut[src[i00 + 1] as usize] * w00
+                                + lut[src[i10 + 1] as usize] * w10
+                                + lut[src[i01 + 1] as usize] * w01
+                                + lut[src[i11 + 1] as usize] * w11)
+                                * inv_w,
+                            (lut[src[i00 + 2] as usize] * w00
+                                + lut[src[i10 + 2] as usize] * w10
+                                + lut[src[i01 + 2] as usize] * w01
+                                + lut[src[i11 + 2] as usize] * w11)
+                                * inv_w,
+                        )
+                    } else {
+                        (
+                            0.25 * (lut[src[i00] as usize]
+                                + lut[src[i10] as usize]
+                                + lut[src[i01] as usize]
+                                + lut[src[i11] as usize]),
+                            0.25 * (lut[src[i00 + 1] as usize]
+                                + lut[src[i10 + 1] as usize]
+                                + lut[src[i01 + 1] as usize]
+                                + lut[src[i11 + 1] as usize]),
+                            0.25 * (lut[src[i00 + 2] as usize]
+                                + lut[src[i10 + 2] as usize]
+                                + lut[src[i01 + 2] as usize]
+                                + lut[src[i11 + 2] as usize]),
+                        )
+                    };
                     let a = ((src[i00 + 3] as u16
                         + src[i10 + 3] as u16
                         + src[i01 + 3] as u16
@@ -1104,10 +1129,10 @@ mod tests {
             width: 2,
             height: 2,
             rgba: vec![
-                0, 0, 0, 0,
-                255, 255, 255, 255,
-                255, 255, 255, 255,
-                0, 0, 0, 0,
+                0, 0, 0, 128,
+                255, 255, 255, 128,
+                255, 255, 255, 128,
+                0, 0, 0, 128,
             ],
         };
         let (srgb_buf, srgb_regions, srgb_levels) =
@@ -1202,5 +1227,41 @@ mod tests {
             }
         }
         assert_eq!(keys.len(), 18);
+    }
+
+    #[test]
+    fn srgb_downsample_alpha_weighted_prevents_transparent_bleed() {
+        let lut = super::build_srgb_to_linear_lut();
+        let block: Vec<u8> = vec![
+            0, 200, 0, 255,
+            255, 255, 255, 0,
+            255, 255, 255, 0,
+            255, 255, 255, 0,
+        ];
+        let (dw, dh, dst) =
+            super::downsample_rgba8_2x2(&block, 2, 2, TextureColorSpace::Srgb, Some(&lut));
+        assert_eq!((dw, dh), (1, 1));
+        assert_eq!(dst[0], 0);
+        assert_eq!(dst[1], 200);
+        assert_eq!(dst[2], 0);
+        assert!((dst[3] as i32 - 64).abs() <= 1);
+
+        let all_transparent: Vec<u8> = vec![
+            0, 0, 0, 0,
+            255, 255, 255, 0,
+            255, 255, 255, 0,
+            0, 0, 0, 0,
+        ];
+        let (_, _, fallback) = super::downsample_rgba8_2x2(
+            &all_transparent,
+            2,
+            2,
+            TextureColorSpace::Srgb,
+            Some(&lut),
+        );
+        assert!((fallback[0] as i32 - 188).abs() <= 1);
+        assert_eq!(fallback[0], fallback[1]);
+        assert_eq!(fallback[1], fallback[2]);
+        assert_eq!(fallback[3], 0);
     }
 }

@@ -1,6 +1,6 @@
 use crate::icons;
 use crate::modal::show_draggable_modal;
-use crate::model::{NodeKind, SceneDocument};
+use crate::model::{NodeKind, SceneDocument, SceneNode};
 use crate::studio::{BbeStudioUi, BottomTab, ScriptTab};
 use crate::theme::Palette;
 use egui::{
@@ -8,13 +8,15 @@ use egui::{
     Order, Pos2, Rect, Response, RichText, ScrollArea, Sense, Stroke, TextEdit, UiBuilder, Vec2,
     pos2, vec2,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 pub const LONG_PRESS_DURATION_SECS: f64 = 0.42;
 pub const LONG_PRESS_MAX_DRAG_PX: f32 = 10.0;
 pub const CONTEXT_MENU_MAX_HEIGHT: f32 = 260.0;
 pub const CONTEXT_MENU_WIDTH: f32 = 204.0;
+const TREE_ROW_HEIGHT: f32 = 24.0;
+const TREE_ROW_SPACING: f32 = 2.0;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ExplorerContextAction {
@@ -131,6 +133,150 @@ impl ExplorerInteractionState {
             }
         }
     }
+
+    fn prune_missing_nodes_cached(&mut self, cache: &ExplorerTreeCache) {
+        self.multi_selected_ids.retain(|id| cache.contains(*id));
+        if let Some(menu) = self.context_menu {
+            if !cache.contains(menu.node_id) {
+                self.context_menu = None;
+            }
+        }
+        if let Some(lp) = self.long_press {
+            if !cache.contains(lp.node_id) {
+                self.long_press = None;
+            }
+        }
+    }
+}
+
+struct ExplorerTreeCache {
+    index_by_id: HashMap<u32, usize>,
+    children_by_parent: HashMap<Option<u32>, Vec<u32>>,
+    effectively_visible: HashMap<u32, bool>,
+    effectively_locked: HashMap<u32, bool>,
+}
+
+impl ExplorerTreeCache {
+    fn build(scene: &SceneDocument) -> Self {
+        let len = scene.nodes.len();
+        let mut index_by_id = HashMap::with_capacity(len);
+        let mut children_by_parent: HashMap<Option<u32>, Vec<u32>> = HashMap::new();
+        for (idx, node) in scene.nodes.iter().enumerate() {
+            index_by_id.insert(node.id, idx);
+            children_by_parent
+                .entry(node.parent_id)
+                .or_default()
+                .push(node.id);
+        }
+        let mut effectively_visible = HashMap::with_capacity(len);
+        let mut effectively_locked = HashMap::with_capacity(len);
+        let mut stack: Vec<(u32, bool, bool)> = Vec::with_capacity(len);
+        if let Some(roots) = children_by_parent.get(&None) {
+            for &root_id in roots.iter().rev() {
+                stack.push((root_id, true, false));
+            }
+        }
+        while let Some((id, parent_visible, parent_locked)) = stack.pop() {
+            if effectively_visible.contains_key(&id) {
+                continue;
+            }
+            let Some(&idx) = index_by_id.get(&id) else {
+                continue;
+            };
+            let node = &scene.nodes[idx];
+            let eff_vis = parent_visible && node.visible;
+            let eff_lock = parent_locked || node.locked;
+            effectively_visible.insert(id, eff_vis);
+            effectively_locked.insert(id, eff_lock);
+            if let Some(children) = children_by_parent.get(&Some(id)) {
+                for &child_id in children.iter().rev() {
+                    stack.push((child_id, eff_vis, eff_lock));
+                }
+            }
+        }
+        Self {
+            index_by_id,
+            children_by_parent,
+            effectively_visible,
+            effectively_locked,
+        }
+    }
+
+    fn node<'a>(&self, scene: &'a SceneDocument, id: u32) -> Option<&'a SceneNode> {
+        self.index_by_id
+            .get(&id)
+            .and_then(|&idx| scene.nodes.get(idx))
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.index_by_id.contains_key(&id)
+    }
+
+    fn children(&self, parent_id: Option<u32>) -> &[u32] {
+        self.children_by_parent
+            .get(&parent_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    fn has_children(&self, id: u32) -> bool {
+        !self.children(Some(id)).is_empty()
+    }
+
+    #[allow(dead_code)]
+    fn is_effectively_visible(&self, id: u32) -> bool {
+        self.effectively_visible.get(&id).copied().unwrap_or(false)
+    }
+
+    fn is_effectively_locked(&self, id: u32) -> bool {
+        self.effectively_locked.get(&id).copied().unwrap_or(false)
+    }
+
+    fn can_reparent(&self, scene: &SceneDocument, node_id: u32, new_parent_id: u32) -> bool {
+        if node_id == new_parent_id {
+            return false;
+        }
+        let Some(node) = self.node(scene, node_id) else {
+            return false;
+        };
+        if node.kind == NodeKind::Environment {
+            return false;
+        }
+        if !self.contains(new_parent_id) {
+            return false;
+        }
+        let mut cur = Some(new_parent_id);
+        let mut steps = 0usize;
+        while let Some(id) = cur {
+            if id == node_id {
+                return false;
+            }
+            if steps > scene.nodes.len() {
+                return false;
+            }
+            steps += 1;
+            cur = self.node(scene, id).and_then(|n| n.parent_id);
+        }
+        true
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct FlatTreeRow {
+    id: u32,
+    depth: usize,
+    eff_visible: bool,
+    eff_locked: bool,
+    has_children: bool,
+    is_expanded: bool,
+}
+
+#[derive(Copy, Clone)]
+struct TreeInputSnapshot {
+    now: f64,
+    primary_down: bool,
+    pointer_pos: Option<Pos2>,
+    pointer_released: bool,
 }
 
 pub fn clamp_popup_pos(anchor: Pos2, popup_size: Vec2, screen: Rect) -> Pos2 {
@@ -795,7 +941,8 @@ fn render_explorer_context_menu_inner(
     unpack_prefab_id: &mut Option<u32>,
 ) -> Option<ExplorerContextAction> {
     let menu = state.context_menu?;
-    let Some(node) = studio.scene.node_by_id(menu.node_id) else {
+    let cache = ExplorerTreeCache::build(&studio.scene);
+    let Some(node) = cache.node(&studio.scene, menu.node_id) else {
         state.close_context_menu();
         return None;
     };
@@ -806,30 +953,28 @@ fn render_explorer_context_menu_inner(
 
     let node_id = node.id;
     let is_env = node.kind == NodeKind::Environment;
-    let is_eff_locked = is_node_effectively_locked(&studio.scene, node_id);
+    let is_eff_locked = cache.is_effectively_locked(node_id);
     let is_deletable = node.kind.is_deletable() && !is_eff_locked;
     let env_id = studio.scene.environment_id();
     let can_unparent = !is_env && node.parent_id.is_some_and(|pid| Some(pid) != env_id);
     let can_group = if state.multi_select_mode && !state.multi_selected_ids.is_empty() {
         state.multi_selected_ids.iter().any(|&id| {
-            studio
-                .scene
-                .node_by_id(id)
+            cache
+                .node(&studio.scene, id)
                 .is_some_and(|n| n.kind != NodeKind::Environment)
-                && !is_node_effectively_locked(&studio.scene, id)
+                && !cache.is_effectively_locked(id)
         })
     } else {
         studio
             .selected_node_id
             .or(studio.scene.selected_id)
             .or(Some(node_id))
-            .and_then(|id| studio.scene.node_by_id(id))
+            .and_then(|id| cache.node(&studio.scene, id))
             .is_some_and(|n| {
-                n.kind != NodeKind::Environment
-                    && !is_node_effectively_locked(&studio.scene, n.id)
+                n.kind != NodeKind::Environment && !cache.is_effectively_locked(n.id)
             })
     };
-    let can_ungroup = !is_env && !studio.scene.children_of(Some(node_id)).is_empty();
+    let can_ungroup = !is_env && cache.has_children(node_id);
     let is_prefab = node.prefab_source.is_some();
     let has_clipboard = state.clipboard_has_node;
     let (node_ic, node_ic_col) = node_icon_and_color(node.kind);
@@ -851,22 +996,22 @@ fn render_explorer_context_menu_inner(
     let is_multi_ctx = state.multi_select_mode && state.multi_selected_ids.len() > 1;
     let any_multi_unlocked = is_multi_ctx
         && state.multi_selected_ids.iter().any(|&id| {
-            studio
-                .scene
-                .node_by_id(id)
+            cache
+                .node(&studio.scene, id)
                 .is_some_and(|n| n.kind != NodeKind::Environment && !n.locked)
         });
     let any_multi_deletable = is_multi_ctx
         && state.multi_selected_ids.iter().any(|&id| {
-            studio.scene.node_by_id(id).is_some_and(|n| n.kind.is_deletable())
-                && !is_node_effectively_locked(&studio.scene, id)
+            cache
+                .node(&studio.scene, id)
+                .is_some_and(|n| n.kind.is_deletable())
+                && !cache.is_effectively_locked(id)
         });
     let any_multi_unparentable = is_multi_ctx
         && state.multi_selected_ids.iter().any(|&id| {
-            studio
-                .scene
-                .node_by_id(id)
-                .is_some_and(|n| n.kind != NodeKind::Environment && n.parent_id.is_some_and(|pid| Some(pid) != env_id))
+            cache.node(&studio.scene, id).is_some_and(|n| {
+                n.kind != NodeKind::Environment && n.parent_id.is_some_and(|pid| Some(pid) != env_id)
+            })
         });
 
     let mut emitted: Option<ExplorerContextAction> = None;
@@ -1180,7 +1325,8 @@ pub fn render_explorer_card_with_state(
     rect: Rect,
     state: &mut ExplorerInteractionState,
 ) -> Vec<ExplorerContextAction> {
-    state.prune_missing_nodes(&studio.scene);
+    let cache = ExplorerTreeCache::build(&studio.scene);
+    state.prune_missing_nodes_cached(&cache);
     let mut emitted_context_actions = Vec::new();
 
     ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
@@ -1227,10 +1373,7 @@ pub fn render_explorer_card_with_state(
                                 .scene
                                 .nodes
                                 .iter()
-                                .filter(|n| {
-                                    n.parent_id.is_some()
-                                        && !studio.scene.children_of(Some(n.id)).is_empty()
-                                })
+                                .filter(|n| n.parent_id.is_some() && cache.has_children(n.id))
                                 .map(|n| n.id)
                                 .collect();
                             if to_collapse.is_empty() {
@@ -1238,7 +1381,7 @@ pub fn render_explorer_card_with_state(
                                     .scene
                                     .nodes
                                     .iter()
-                                    .filter(|n| !studio.scene.children_of(Some(n.id)).is_empty())
+                                    .filter(|n| cache.has_children(n.id))
                                     .map(|n| n.id)
                                     .collect();
                             }
@@ -1303,11 +1446,11 @@ pub fn render_explorer_card_with_state(
                 });
 
                 if let Some(sel_id) = studio.selected_node_id {
-                    if let Some(sel_node) = studio.scene.node_by_id(sel_id) {
+                    if let Some(sel_node) = cache.node(&studio.scene, sel_id) {
                         let sel_kind = sel_node.kind;
                         let sel_vis = sel_node.visible;
                         let sel_locked = sel_node.locked;
-                        let sel_eff_locked = is_node_effectively_locked(&studio.scene, sel_id);
+                        let sel_eff_locked = cache.is_effectively_locked(sel_id);
                         ui.add_space(3.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
@@ -1523,46 +1666,46 @@ pub fn render_explorer_card_with_state(
                 ui.add_space(6.0);
 
                 let query = studio.explorer_search.trim().to_ascii_lowercase();
-                let mut roots = studio.scene.children_of(None);
-                roots.sort_by_key(|id| {
-                    studio
-                        .scene
-                        .node_by_id(*id)
-                        .map(|n| match n.kind {
-                            NodeKind::Environment => 0,
-                            NodeKind::ScreenGui => 1,
-                            _ => 2,
-                        })
-                        .unwrap_or(3)
-                });
+                let flat_rows = flatten_explorer_tree(studio, &cache, &query);
 
                 let renaming_id = studio.renaming_node_id;
                 let mut rename_buf = studio.rename_node_buf.clone();
                 let dragging_id = studio.explorer_drag_node_id;
 
                 let tree_max_h = ui.available_height().max(48.0);
-                ScrollArea::vertical()
-                    .id_salt("bbe_explorer_tree")
-                    .max_height(tree_max_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        for root_id in roots {
-                            render_tree_node(
-                                studio,
-                                ui,
-                                root_id,
-                                0,
-                                &query,
-                                renaming_id,
-                                &mut rename_buf,
-                                dragging_id,
-                                state,
-                                &mut actions,
-                            );
-                        }
-                    });
+                let input_snap = ui.input(|i| TreeInputSnapshot {
+                    now: i.time,
+                    primary_down: i.pointer.primary_down(),
+                    pointer_pos: i.pointer.interact_pos(),
+                    pointer_released: i.pointer.primary_released(),
+                });
+                ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
+                    ScrollArea::vertical()
+                        .id_salt("bbe_explorer_tree")
+                        .max_height(tree_max_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, TREE_ROW_HEIGHT, flat_rows.len(), |ui, row_range| {
+                            ui.set_max_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
+                            for row in &flat_rows[row_range] {
+                                ui.push_id(row.id, |ui| {
+                                    render_tree_node(
+                                        studio,
+                                        &cache,
+                                        ui,
+                                        *row,
+                                        renaming_id,
+                                        &mut rename_buf,
+                                        dragging_id,
+                                        input_snap,
+                                        state,
+                                        &mut actions,
+                                    );
+                                });
+                            }
+                        });
+                });
 
                 studio.rename_node_buf = rename_buf;
 
@@ -1576,9 +1719,7 @@ pub fn render_explorer_card_with_state(
                 }
 
                 if let Some(drag_start) = actions.start_drag {
-                    if !state.is_context_menu_open()
-                        && !is_node_effectively_locked(&studio.scene, drag_start)
-                    {
+                    if !state.is_context_menu_open() && !cache.is_effectively_locked(drag_start) {
                         studio.explorer_drag_node_id = Some(drag_start);
                     }
                 }
@@ -1786,70 +1927,186 @@ struct TreeRowActions {
     open_context_menu: Option<(u32, Pos2, f64)>,
 }
 
-fn subtree_matches(studio: &BbeStudioUi, node_id: u32, query: &str) -> bool {
-    if query.is_empty() {
-        return true;
+fn mark_matching_subtrees(
+    scene: &SceneDocument,
+    cache: &ExplorerTreeCache,
+    node_id: u32,
+    query: &str,
+    out: &mut HashSet<u32>,
+    visited: &mut HashSet<u32>,
+) -> bool {
+    if !visited.insert(node_id) {
+        return out.contains(&node_id);
     }
-    if let Some(node) = studio.scene.node_by_id(node_id) {
-        if node.name.to_ascii_lowercase().contains(query)
+    let mut matched = cache.node(scene, node_id).is_some_and(|node| {
+        node.name.to_ascii_lowercase().contains(query)
             || node.kind.display_name().to_ascii_lowercase().contains(query)
-        {
-            return true;
+    });
+    for &child_id in cache.children(Some(node_id)) {
+        if mark_matching_subtrees(scene, cache, child_id, query, out, visited) {
+            matched = true;
         }
     }
-    for child in studio.scene.children_of(Some(node_id)) {
-        if subtree_matches(studio, child, query) {
-            return true;
+    if matched {
+        out.insert(node_id);
+    }
+    matched
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_tree_node(
+    studio: &BbeStudioUi,
+    cache: &ExplorerTreeCache,
+    node_id: u32,
+    depth: usize,
+    parent_visible: bool,
+    parent_locked: bool,
+    query: &str,
+    matching: Option<&HashSet<u32>>,
+    visited: &mut HashSet<u32>,
+    out: &mut Vec<FlatTreeRow>,
+) {
+    if !visited.insert(node_id) {
+        return;
+    }
+    if let Some(m) = matching {
+        if !m.contains(&node_id) {
+            return;
         }
     }
-    false
+    let Some(node) = cache.node(&studio.scene, node_id) else {
+        return;
+    };
+    let eff_visible = parent_visible && node.visible;
+    let eff_locked = parent_locked || node.locked;
+    let children = cache.children(Some(node_id));
+    let has_children = !children.is_empty();
+    let is_expanded = !studio.collapsed_nodes.contains(&node_id) || !query.is_empty();
+    out.push(FlatTreeRow {
+        id: node_id,
+        depth,
+        eff_visible,
+        eff_locked,
+        has_children,
+        is_expanded,
+    });
+    if is_expanded {
+        for &child_id in children {
+            flatten_tree_node(
+                studio,
+                cache,
+                child_id,
+                depth + 1,
+                eff_visible,
+                eff_locked,
+                query,
+                matching,
+                visited,
+                out,
+            );
+        }
+    }
+}
+
+fn flatten_explorer_tree(
+    studio: &BbeStudioUi,
+    cache: &ExplorerTreeCache,
+    query: &str,
+) -> Vec<FlatTreeRow> {
+    let mut roots: Vec<u32> = cache.children(None).to_vec();
+    roots.sort_by_key(|id| {
+        cache
+            .node(&studio.scene, *id)
+            .map(|n| match n.kind {
+                NodeKind::Environment => 0,
+                NodeKind::ScreenGui => 1,
+                _ => 2,
+            })
+            .unwrap_or(3)
+    });
+
+    let matching = if query.is_empty() {
+        None
+    } else {
+        let mut matched_set = HashSet::new();
+        let mut visited = HashSet::with_capacity(studio.scene.nodes.len());
+        for &root_id in &roots {
+            mark_matching_subtrees(
+                &studio.scene,
+                cache,
+                root_id,
+                query,
+                &mut matched_set,
+                &mut visited,
+            );
+        }
+        Some(matched_set)
+    };
+
+    let mut out = Vec::with_capacity(studio.scene.nodes.len());
+    let mut visited = HashSet::with_capacity(studio.scene.nodes.len());
+    for root_id in roots {
+        flatten_tree_node(
+            studio,
+            cache,
+            root_id,
+            0,
+            true,
+            false,
+            query,
+            matching.as_ref(),
+            &mut visited,
+            &mut out,
+        );
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_tree_node(
     studio: &BbeStudioUi,
+    cache: &ExplorerTreeCache,
     ui: &mut egui::Ui,
-    node_id: u32,
-    depth: usize,
-    query: &str,
+    row: FlatTreeRow,
     renaming_id: Option<u32>,
     rename_buf: &mut String,
     dragging_id: Option<u32>,
+    input: TreeInputSnapshot,
     state: &mut ExplorerInteractionState,
     actions: &mut TreeRowActions,
 ) {
-    if !subtree_matches(studio, node_id, query) {
-        return;
-    }
-    let Some(node) = studio.scene.node_by_id(node_id) else {
+    let node_id = row.id;
+    let Some(node) = cache.node(&studio.scene, node_id) else {
         return;
     };
-    let children = studio.scene.children_of(Some(node_id));
-    let has_children = !children.is_empty();
-    let is_expanded = !studio.collapsed_nodes.contains(&node_id) || !query.is_empty();
+    let depth = row.depth;
+    let has_children = row.has_children;
+    let is_expanded = row.is_expanded;
+    let effectively_visible = row.eff_visible;
+    let effectively_locked = row.eff_locked;
     let is_selected = studio.selected_node_id == Some(node_id);
     let multi_mode = state.multi_select_mode;
     let is_multi_selected = multi_mode && state.multi_selected_ids.contains(&node_id);
     let is_renaming = renaming_id == Some(node_id);
     let (icon_glyph, base_icon_col) = node_icon_and_color(node.kind);
 
-    let (now, primary_down, pointer_pos, pointer_released) = ui.input(|i| {
-        (
-            i.time,
-            i.pointer.primary_down(),
-            i.pointer.interact_pos(),
-            i.pointer.primary_released(),
-        )
-    });
-    let row_h = 24.0;
+    let TreeInputSnapshot {
+        now,
+        primary_down,
+        pointer_pos,
+        pointer_released,
+    } = input;
+    let row_h = TREE_ROW_HEIGHT;
     let avail_w = ui.available_width().max(40.0);
     let row_sense = Sense::click();
     let (row_rect, row_resp) = ui.allocate_exact_size(vec2(avail_w, row_h), row_sense);
 
-    let can_drop_onto = dragging_id.is_some_and(|did| studio.scene.can_reparent(did, node_id));
+    let can_drop_onto = dragging_id.is_some_and(|did| cache.can_reparent(&studio.scene, did, node_id));
     let can_drop_sibling = dragging_id.is_some_and(|did| {
         did != node_id
-            && node.parent_id.is_some_and(|pid| studio.scene.can_reparent(did, pid))
+            && node
+                .parent_id
+                .is_some_and(|pid| cache.can_reparent(&studio.scene, did, pid))
     });
     let drop_zone: Option<u8> = if let Some(p) = pointer_pos {
         if row_rect.contains(p) && (can_drop_onto || can_drop_sibling) {
@@ -1875,7 +2132,7 @@ fn render_tree_node(
             match zone {
                 0 | 2 => {
                     if let Some(pid) = node.parent_id {
-                        let siblings = studio.scene.children_of(Some(pid));
+                        let siblings = cache.children(Some(pid));
                         let pos = siblings.iter().position(|&sid| sid == node_id).unwrap_or(0);
                         let insert_idx = if zone == 0 { pos } else { pos + 1 };
                         actions.reorder = Some((did, pid, insert_idx));
@@ -1910,12 +2167,18 @@ fn render_tree_node(
     }
     if drop_zone == Some(0) {
         ui.painter().line_segment(
-            [pos2(row_rect.left() + 4.0, row_rect.top()), pos2(row_rect.right() - 4.0, row_rect.top())],
+            [
+                pos2(row_rect.left() + 4.0, row_rect.top()),
+                pos2(row_rect.right() - 4.0, row_rect.top()),
+            ],
             Stroke::new(2.0_f32, Palette::ACCENT),
         );
     } else if drop_zone == Some(2) {
         ui.painter().line_segment(
-            [pos2(row_rect.left() + 4.0, row_rect.bottom()), pos2(row_rect.right() - 4.0, row_rect.bottom())],
+            [
+                pos2(row_rect.left() + 4.0, row_rect.bottom()),
+                pos2(row_rect.right() - 4.0, row_rect.bottom()),
+            ],
             Stroke::new(2.0_f32, Palette::ACCENT),
         );
     } else if drop_onto {
@@ -1994,8 +2257,6 @@ fn render_tree_node(
                 }
             }
 
-            let effectively_visible = studio.scene.is_effectively_visible(node_id);
-            let effectively_locked = is_node_effectively_locked(&studio.scene, node_id);
             let can_drag = is_selected
                 && !multi_mode
                 && node.kind != NodeKind::Environment
@@ -2188,31 +2449,12 @@ fn render_tree_node(
             } else if row_resp.double_clicked() {
                 if node.kind.is_script() {
                     actions.open_script = Some(node_id);
-                } else if node.kind != NodeKind::Environment
-                    && !is_node_effectively_locked(&studio.scene, node_id)
-                {
+                } else if node.kind != NodeKind::Environment && !effectively_locked {
                     actions.start_rename = Some(node_id);
                 }
             } else if row_resp.clicked() {
                 actions.select = Some(node_id);
             }
-        }
-    }
-
-    if is_expanded {
-        for child_id in children {
-            render_tree_node(
-                studio,
-                ui,
-                child_id,
-                depth + 1,
-                query,
-                renaming_id,
-                rename_buf,
-                dragging_id,
-                state,
-                actions,
-            );
         }
     }
 }
@@ -2529,6 +2771,104 @@ mod tests {
             ],
         );
         assert!(!state.is_context_menu_open());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn count_text_shapes_inner(shape: &egui::Shape, prefix: &str) -> usize {
+        match shape {
+            egui::Shape::Text(t) => usize::from(t.galley.job.text.starts_with(prefix)),
+            egui::Shape::Vec(v) => v.iter().map(|s| count_text_shapes_inner(s, prefix)).sum(),
+            _ => 0,
+        }
+    }
+
+    fn count_text_shapes(shapes: &[egui::epaint::ClippedShape], prefix: &str) -> usize {
+        shapes
+            .iter()
+            .map(|c| count_text_shapes_inner(&c.shape, prefix))
+            .sum()
+    }
+
+    #[test]
+    fn explorer_tree_cache_matches_scene_and_virtualizes_232_nodes() {
+        let root = temp_dir("cache_232");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let env_id = studio.scene.environment_id().unwrap();
+        let house_id = studio.scene.add_node(NodeKind::Node3D, Some(env_id));
+        if let Some(n) = studio.scene.node_by_id_mut(house_id) {
+            n.name = "HouseRoot".to_string();
+        }
+        let mut group_ids = Vec::new();
+        for g in 0..8 {
+            let gid = studio.scene.add_node(NodeKind::Node3D, Some(house_id));
+            if let Some(n) = studio.scene.node_by_id_mut(gid) {
+                n.name = format!("HouseRoom_{g:02}");
+                if g == 2 {
+                    n.visible = false;
+                }
+                if g == 3 {
+                    n.locked = true;
+                }
+            }
+            group_ids.push(gid);
+        }
+        let mut idx = 0usize;
+        while studio.scene.nodes.len() < 232 {
+            let parent = group_ids[idx % group_ids.len()];
+            let nid = studio.scene.add_node(NodeKind::Mesh3D, Some(parent));
+            if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                n.name = format!("HousePart_{idx:03}");
+            }
+            idx += 1;
+        }
+        assert_eq!(studio.scene.nodes.len(), 232);
+
+        let cache = ExplorerTreeCache::build(&studio.scene);
+        for node in &studio.scene.nodes {
+            assert_eq!(cache.node(&studio.scene, node.id).map(|n| n.id), Some(node.id));
+            assert_eq!(
+                cache.children(Some(node.id)),
+                studio.scene.children_of(Some(node.id)).as_slice()
+            );
+            assert_eq!(
+                cache.is_effectively_visible(node.id),
+                studio.scene.is_effectively_visible(node.id)
+            );
+            assert_eq!(
+                cache.is_effectively_locked(node.id),
+                is_node_effectively_locked(&studio.scene, node.id)
+            );
+            assert_eq!(
+                cache.can_reparent(&studio.scene, node.id, house_id),
+                studio.scene.can_reparent(node.id, house_id)
+            );
+        }
+
+        let flat_all = flatten_explorer_tree(&studio, &cache, "");
+        assert_eq!(flat_all.len(), 232);
+        for row in &flat_all {
+            assert_eq!(row.eff_visible, studio.scene.is_effectively_visible(row.id));
+            assert_eq!(row.eff_locked, is_node_effectively_locked(&studio.scene, row.id));
+        }
+
+        studio.collapsed_nodes.insert(house_id);
+        let flat_collapsed = flatten_explorer_tree(&studio, &cache, "");
+        assert!(flat_collapsed.len() < 20);
+        let flat_searched = flatten_explorer_tree(&studio, &cache, "housepart_005");
+        assert!(flat_searched.iter().any(|r| {
+            cache
+                .node(&studio.scene, r.id)
+                .is_some_and(|n| n.name == "HousePart_005")
+        }));
+        studio.collapsed_nodes.clear();
+
+        let ctx = egui::Context::default();
+        crate::theme::apply_studio_theme(&ctx);
+        let mut state = ExplorerInteractionState::new();
+        let (_, out) = run_explorer_frame(&mut studio, &mut state, &ctx, 1.0, vec![]);
+        let rendered_parts = count_text_shapes(&out.shapes, "House");
+        assert!(rendered_parts > 0 && rendered_parts < 40);
 
         let _ = std::fs::remove_dir_all(&root);
     }

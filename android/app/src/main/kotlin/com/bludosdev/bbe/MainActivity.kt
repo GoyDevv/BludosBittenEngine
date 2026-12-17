@@ -468,6 +468,13 @@ private class StudioSurfaceView(
             return true
         }
 
+        if (suppressUntilAllUp) {
+            if (masked == MotionEvent.ACTION_UP) {
+                resetGestureState()
+            }
+            return true
+        }
+
         if (!multiTouchActive && masked == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
             val newIdx = event.actionIndex
             val newPid = event.getPointerId(newIdx)
@@ -480,43 +487,25 @@ private class StudioSurfaceView(
                 }
                 return true
             }
-            if (primaryPointerId != MotionEvent.INVALID_POINTER_ID
-                && BbeNativeBridge.studioIsPointInEditorJoystickZone(newPx, newPy)
-            ) {
-                editorJoyPointerId = newPid
-                editorJoyOriginX = newPx
-                editorJoyOriginY = newPy
-                updateEditorJoystick(newPx, newPy)
-                return true
-            }
             releaseEditorJoystick()
-            if (!suppressUntilAllUp) {
-                val cancelPid = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    primaryPointerId
-                } else {
-                    event.getPointerId(0)
-                }
-                val cancelIdx = event.findPointerIndex(cancelPid).let { if (it >= 0) it else 0 }
-                primaryPointerId = MotionEvent.INVALID_POINTER_ID
-                BbeNativeBridge.studioOnPointerEvent(
-                    3,
-                    event.getX(cancelIdx),
-                    event.getY(cancelIdx),
-                    cancelPid
-                )
+            val cancelPid = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
+                primaryPointerId
+            } else {
+                event.getPointerId(0)
             }
+            val cancelIdx = event.findPointerIndex(cancelPid).let { if (it >= 0) it else 0 }
+            primaryPointerId = MotionEvent.INVALID_POINTER_ID
+            BbeNativeBridge.studioOnPointerEvent(
+                3,
+                event.getX(cancelIdx),
+                event.getY(cancelIdx),
+                cancelPid
+            )
             multiTouchActive = true
             suppressUntilAllUp = false
             pinchId0 = event.getPointerId(0)
             pinchId1 = event.getPointerId(1)
             initPinchTracking(event, 0, 1)
-            return true
-        }
-
-        if (suppressUntilAllUp) {
-            if (masked == MotionEvent.ACTION_UP) {
-                resetGestureState()
-            }
             return true
         }
 
@@ -580,7 +569,7 @@ private class StudioSurfaceView(
                             val cy = (y0 + y1) * 0.5f
                             val dx = cx - lastPinchCx
                             val dy = cy - lastPinchCy
-                            val scaleFactor = if (lastPinchSpan >= 6f && currSpan >= 6f) {
+                            val scaleFactor = if (lastPinchSpan >= 32f && currSpan >= 32f) {
                                 (currSpan / lastPinchSpan).coerceIn(0.5f, 2.0f)
                             } else {
                                 1.0f

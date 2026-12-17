@@ -2726,6 +2726,8 @@ impl StudioHost {
         dst.active_camera_override = None;
         dst.viewport_rect_px = viewport_rect_px;
         dst.ui_pixels_per_point = src.ui_pixels_per_point;
+        dst.sdfgi = src.sdfgi.clone();
+        dst.volumetric_fog = src.volumetric_fog.clone();
         dst.scene_revision = src.scene_revision;
         dst.playtest_foreground = src.playtest_foreground;
     }
@@ -2755,10 +2757,10 @@ impl StudioHost {
         params.fog_density = env.fog_density;
         params.sdfgi = bbe_renderer::LiveSdfgiParams {
             enabled: env.sdfgi.enabled,
-            preset: env.sdfgi.preset,
+            preset: env.sdfgi.preset.min(6),
             intensity: env.sdfgi.intensity.clamp(0.0, 3.0),
             ao_strength: env.sdfgi.ao_strength.clamp(0.0, 1.5),
-            bounces: env.sdfgi.bounces.clamp(1, 3),
+            bounces: env.sdfgi.bounces.clamp(1, 4),
             voxel_resolution: env.sdfgi.voxel_resolution.clamp(16, 64),
             probe_density: env.sdfgi.probe_density.clamp(4, 16),
             glossy_reflections: env.sdfgi.glossy_reflections,
@@ -2978,6 +2980,10 @@ impl StudioHost {
                 self.ui.gizmo_drag_start = None;
                 self.ui.ui_drag_state = None;
                 self.ui.panel_layout.active_splitter = None;
+                self.ui.surface_drag_active = false;
+                self.ui.surface_hold_start_time = None;
+                self.ui.surface_hold_origin = None;
+                self.ui.surface_hold_aborted = false;
             }
             _ => {}
         }
@@ -4039,11 +4045,18 @@ impl StudioHost {
                 StudioAction::OrbitCamera(dx, dy) => {
                     let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
                     let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
+                    let [editor_joy_x, editor_joy_y] = self.ui.editor_joystick_axis;
+                    if !self.ui.editor_joystick_active
+                        && editor_joy_x.abs() < 1e-4
+                        && editor_joy_y.abs() < 1e-4
+                    {
+                        self.fps_look_drag_active = false;
+                    }
                     if (self.ui.editor_joystick_active || self.fps_look_drag_active)
                         && !self.ui.camera_locked_to_selection
                     {
                         let eye = scene.params.camera_position();
-                        let dist = scene.params.camera_dist.max(0.2);
+                        let dist = scene.params.camera_dist.max(0.15);
                         scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
                         let new_offset = scene.params.camera_position() - scene.params.camera_target();
                         let new_forward = (-new_offset).normalize_or_zero();
@@ -4766,12 +4779,17 @@ impl StudioHost {
         if scale_factor.is_finite() && scale_factor > 0.0 {
             let sf = scale_factor.clamp(0.5, 2.0);
             if (sf - 1.0).abs() > 1e-4 {
-                let adjusted_sf = (1.0 + (sf - 1.0) * zoom_sens).max(0.2);
+                let adjusted_sf = sf.powf(zoom_sens).clamp(0.5, 2.0);
                 let old_dist = scene.params.camera_dist;
+                scene.params.focus_yaw_goal = None;
+                scene.params.focus_pitch_goal = None;
                 scene.params.zoom_infinite(adjusted_sf);
                 if !locked {
                     let new_dist = scene.params.camera_dist;
-                    let shift_factor = (old_dist - new_dist) * 0.42;
+                    let fov_half_tan =
+                        (scene.params.camera_fov_deg.clamp(20.0, 110.0).to_radians() * 0.5).tan();
+                    let shift_factor = ((old_dist - new_dist) * fov_half_tan)
+                        .clamp(-old_dist * 0.35, old_dist * 0.35);
                     if shift_factor.abs() > 1e-5
                         && (focus_offset[0].abs() > 1e-3 || focus_offset[1].abs() > 1e-3)
                     {
@@ -4985,11 +5003,16 @@ impl StudioHost {
             .or_default()
             .native_pixels_per_point = Some(ppp);
 
-        let (yaw, pitch) = if let Ok(scene) = super::scene_state().lock() {
-            (scene.params.camera_yaw, scene.params.camera_pitch)
+        let (yaw, pitch, camera_dist) = if let Ok(scene) = super::scene_state().lock() {
+            (
+                scene.params.camera_yaw,
+                scene.params.camera_pitch,
+                scene.params.camera_dist,
+            )
         } else {
-            (0.0, 0.14)
+            (0.0, 0.14, self.ui.camera_dist)
         };
+        self.ui.camera_dist = camera_dist;
         let backend_label = super::active_backend_label();
 
         let mut frame_out = StudioFrameOutput {
@@ -5118,6 +5141,7 @@ impl StudioHost {
             self.apply_pending_storage_root_if_idle();
             self.sync_selection_highlight(&mut scene.params);
             self.sync_camera_lock_and_tick(&mut scene, dt);
+            self.ui.camera_dist = scene.params.camera_dist;
             scene.params.particles = self.particle_sim.to_live_particles();
 
             if self.ui.playtest_running {

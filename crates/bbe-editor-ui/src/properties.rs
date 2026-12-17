@@ -4111,8 +4111,10 @@ fn render_environment_properties(
 
     let sdfgi_matches = matches_filter(filter, "SDFGI")
         || matches_filter(filter, "Global Illumination")
-        || matches_filter(filter, "Enable SDFGI")
+        || matches_filter(filter, "Enable GI")
         || matches_filter(filter, "Preset")
+        || matches_filter(filter, "Super Light")
+        || matches_filter(filter, "Ultra")
         || matches_filter(filter, "VRAM")
         || matches_filter(filter, "Bounce Intensity")
         || matches_filter(filter, "Contact AO")
@@ -4120,9 +4122,12 @@ fn render_environment_properties(
         || matches_filter(filter, "Voxel Grid")
         || matches_filter(filter, "Probe Density")
         || matches_filter(filter, "Glossy Reflections")
+        || matches_filter(filter, "Glossy GI")
         || matches_filter(filter, "Roughness Cutoff")
+        || matches_filter(filter, "Glossy Cutoff")
         || matches_filter(filter, "Volume Extent")
-        || matches_filter(filter, "Dynamic Debounce");
+        || matches_filter(filter, "Dynamic Debounce")
+        || matches_filter(filter, "Update Delay");
 
     if sdfgi_matches {
         track.merge(section_bar(
@@ -4135,31 +4140,41 @@ fn render_environment_properties(
                 let sdfgi_section_hit = matches_filter(filter, "SDFGI")
                     || matches_filter(filter, "Global Illumination");
 
-                if sdfgi_section_hit || matches_filter(filter, "Enable SDFGI") {
+                if sdfgi_section_hit || matches_filter(filter, "Enable GI") {
                     if kv_checkbox_row(ui, split_x, "Enable GI", &mut env.sdfgi.enabled) {
                         t.mark_discrete();
                     }
                 }
 
                 if env.sdfgi.enabled {
-                    if sdfgi_section_hit || matches_filter(filter, "Preset") {
+                    if sdfgi_section_hit
+                        || matches_filter(filter, "Preset")
+                        || matches_filter(filter, "Super Light")
+                        || matches_filter(filter, "Ultra")
+                    {
                         kv_row(ui, split_x, "Preset", |ui| {
                             let preset_label = match env.sdfgi.preset {
-                                0 => "Performance",
-                                1 => "Balanced",
-                                2 => "High",
+                                0 => "Super Light",
+                                1 => "Light",
+                                2 => "Low",
+                                3 => "Medium",
+                                4 => "High",
+                                5 => "Ultra",
                                 _ => "Custom",
                             };
-                            let mut chosen = env.sdfgi.preset.min(3);
+                            let mut chosen = env.sdfgi.preset.min(6);
                             ComboBox::from_id_salt("env_sdfgi_preset")
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(preset_label)
                                 .show_ui(ui, |ui| {
                                     for (idx, label) in [
-                                        (0_u32, "Performance"),
-                                        (1_u32, "Balanced"),
-                                        (2_u32, "High"),
-                                        (3_u32, "Custom"),
+                                        (0_u32, "Super Light"),
+                                        (1_u32, "Light"),
+                                        (2_u32, "Low"),
+                                        (3_u32, "Medium"),
+                                        (4_u32, "High"),
+                                        (5_u32, "Ultra"),
+                                        (6_u32, "Custom"),
                                     ] {
                                         if ui.selectable_value(&mut chosen, idx, label).changed() {
                                             env.sdfgi.apply_preset(chosen);
@@ -4199,7 +4214,7 @@ fn render_environment_properties(
                     }
 
                     if sdfgi_section_hit || matches_filter(filter, "Contact AO") {
-                        t.merge(kv_drag_row(
+                        let edit = kv_drag_row(
                             ui,
                             split_x,
                             "Contact AO",
@@ -4208,7 +4223,11 @@ fn render_environment_properties(
                             0.02,
                             2,
                             "",
-                        ));
+                        );
+                        if edit.changed {
+                            env.sdfgi.preset = 6;
+                        }
+                        t.merge(edit);
                     }
 
                     if sdfgi_section_hit || matches_filter(filter, "Bounces") {
@@ -4218,26 +4237,32 @@ fn render_environment_properties(
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(bounces_label)
                                 .show_ui(ui, |ui| {
-                                    for b in [1_u32, 2, 3] {
+                                    for b in [1_u32, 2, 3, 4] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.bounces,
                                             b,
                                             format!("{b}"),
                                         )) {
-                                            env.sdfgi.preset = 3;
+                                            env.sdfgi.preset = 6;
                                         }
                                     }
                                 });
                         });
                     }
 
-                    if sdfgi_section_hit || matches_filter(filter, "Voxel Grid") {
+                    if sdfgi_section_hit
+                        || matches_filter(filter, "Voxel Grid")
+                        || matches_filter(filter, "Super Light")
+                        || matches_filter(filter, "Ultra")
+                    {
                         kv_row(ui, split_x, "Voxel Grid", |ui| {
                             let voxel_label = match env.sdfgi.voxel_resolution {
-                                24 => "24 (Fast)".to_string(),
-                                32 => "32 (Performance)".to_string(),
-                                48 => "48 (Balanced)".to_string(),
-                                64 => "64 (High)".to_string(),
+                                16 => "16 (Super Light)".to_string(),
+                                24 => "24 (Light)".to_string(),
+                                32 => "32 (Low)".to_string(),
+                                40 => "40 (Medium)".to_string(),
+                                48 => "48 (High)".to_string(),
+                                64 => "64 (Ultra)".to_string(),
                                 other => format!("{other}"),
                             };
                             ComboBox::from_id_salt("env_sdfgi_voxel_grid")
@@ -4245,17 +4270,19 @@ fn render_environment_properties(
                                 .selected_text(voxel_label)
                                 .show_ui(ui, |ui| {
                                     for (res, label) in [
-                                        (24_u32, "24 (Fast)"),
-                                        (32_u32, "32 (Performance)"),
-                                        (48_u32, "48 (Balanced)"),
-                                        (64_u32, "64 (High)"),
+                                        (16_u32, "16 (Super Light)"),
+                                        (24_u32, "24 (Light)"),
+                                        (32_u32, "32 (Low)"),
+                                        (40_u32, "40 (Medium)"),
+                                        (48_u32, "48 (High)"),
+                                        (64_u32, "64 (Ultra)"),
                                     ] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.voxel_resolution,
                                             res,
                                             label,
                                         )) {
-                                            env.sdfgi.preset = 3;
+                                            env.sdfgi.preset = 6;
                                         }
                                     }
                                 });
@@ -4269,13 +4296,13 @@ fn render_environment_properties(
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(probe_label)
                                 .show_ui(ui, |ui| {
-                                    for p in [6_u32, 8, 12, 16] {
+                                    for p in [4_u32, 6, 8, 10, 12, 16] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.probe_density,
                                             p,
                                             format!("{p}"),
                                         )) {
-                                            env.sdfgi.preset = 3;
+                                            env.sdfgi.preset = 6;
                                         }
                                     }
                                 });
@@ -4289,7 +4316,7 @@ fn render_environment_properties(
                             "Glossy GI",
                             &mut env.sdfgi.glossy_reflections,
                         ) {
-                            env.sdfgi.preset = 3;
+                            env.sdfgi.preset = 6;
                             t.mark_discrete();
                         }
                     }
@@ -4297,7 +4324,7 @@ fn render_environment_properties(
                     if env.sdfgi.glossy_reflections
                         && (sdfgi_section_hit || matches_filter(filter, "Roughness Cutoff") || matches_filter(filter, "Glossy Cutoff"))
                     {
-                        t.merge(kv_drag_row(
+                        let edit = kv_drag_row(
                             ui,
                             split_x,
                             "Glossy Cutoff",
@@ -4306,7 +4333,11 @@ fn render_environment_properties(
                             0.02,
                             2,
                             "",
-                        ));
+                        );
+                        if edit.changed {
+                            env.sdfgi.preset = 6;
+                        }
+                        t.merge(edit);
                     }
 
                     if sdfgi_section_hit || matches_filter(filter, "Volume Extent") {
@@ -4324,27 +4355,18 @@ fn render_environment_properties(
 
                     if sdfgi_section_hit || matches_filter(filter, "Dynamic Debounce") || matches_filter(filter, "Update Delay") {
                         kv_row(ui, split_x, "Update Delay", |ui| {
-                            let debounce_label = match env.sdfgi.update_interval_ms {
-                                80 => "80 ms (Responsive)".to_string(),
-                                150 => "150 ms (Smooth)".to_string(),
-                                300 => "300 ms (Battery)".to_string(),
-                                other => format!("{other} ms"),
-                            };
+                            let debounce_label = format!("{} ms", env.sdfgi.update_interval_ms);
                             ComboBox::from_id_salt("env_sdfgi_debounce")
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(debounce_label)
                                 .show_ui(ui, |ui| {
-                                    for (ms, label) in [
-                                        (80_u32, "80 ms (Responsive)"),
-                                        (150_u32, "150 ms (Smooth)"),
-                                        (300_u32, "300 ms (Battery)"),
-                                    ] {
+                                    for ms in [80_u32, 120, 160, 200, 250, 350] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.update_interval_ms,
                                             ms,
-                                            label,
+                                            format!("{ms} ms"),
                                         )) {
-                                            env.sdfgi.preset = 3;
+                                            env.sdfgi.preset = 6;
                                         }
                                     }
                                 });
@@ -6222,7 +6244,7 @@ mod properties_tests {
         assert!(!texts_off.iter().any(|t| t == "Preset"));
 
         studio.scene.environment.sdfgi.enabled = true;
-        studio.scene.environment.sdfgi.apply_preset(1);
+        studio.scene.environment.sdfgi.apply_preset(4);
         let out_on = ctx.run(raw, |c| {
             egui::CentralPanel::default().show(c, |ui| {
                 let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 1160.0));
@@ -6231,8 +6253,9 @@ mod properties_tests {
         });
         let texts_on = collect_texts(&out_on);
         assert!(texts_on.iter().any(|t| t == "Preset"));
+        assert!(texts_on.iter().any(|t| t == "High"));
         assert!(texts_on.iter().any(|t| t == "Est. VRAM"));
-        assert!(texts_on.iter().any(|t| t == "446 KB"));
+        assert!(texts_on.iter().any(|t| t == "486 KB"));
         assert!(texts_on.iter().any(|t| t == "Bounce Intensity"));
         assert!(texts_on.iter().any(|t| t == "Contact AO"));
         assert!(texts_on.iter().any(|t| t == "Bounces"));

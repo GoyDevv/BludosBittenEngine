@@ -23,8 +23,8 @@ use crate::postfx_pass::{
 use crate::quirks::{DeviceQuirks, DeviceTier};
 pub use crate::sdfgi::LiveSdfgiParams;
 use crate::sdfgi::{
-    AsyncSdfgiBaker, SdfMaterial, SdfObject, SdfPrimitiveKind, SdfgiBakeRequest, SdfgiGpuUniform,
-    SdfgiGpuUpload,
+    AsyncSdfgiBaker, SdfLight, SdfMaterial, SdfObject, SdfPrimitiveKind, SdfTriangleMesh,
+    SdfgiBakeRequest, SdfgiGpuUniform, SdfgiGpuUpload,
 };
 use crate::skybox::{
     AtmosphereParams, AtmosphereUniform, SKYBOX_LUT_WGSL, bake_atmosphere_sh,
@@ -1322,6 +1322,8 @@ struct GpuCachedCustomMesh {
     mesh_ptr: usize,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
+    sdf_positions: Vec<[f32; 3]>,
+    sdf_indices: Vec<[u32; 3]>,
 }
 
 #[derive(Clone, Copy)]
@@ -1519,9 +1521,14 @@ pub struct VulkanLiveRenderer {
     sdf_3d: Image3DAlloc,
     radiance_3d: Image3DAlloc,
     probe_atlas_3d: Image3DAlloc,
+    probe_atlas_prev_3d: Image3DAlloc,
     sdfgi_baker: AsyncSdfgiBaker,
     sdfgi_active_uniform: SdfgiGpuUniform,
     sdfgi_has_valid_bake: bool,
+    sdfgi_fade_weight: f32,
+    sdfgi_probe_blend_t: f32,
+    last_sdfgi_time: Option<Instant>,
+    last_sdfgi_volume_center: Option<Vec3>,
     shadow_sampler: vk::Sampler,
     dfg_sampler: vk::Sampler,
     postfx_sampler: vk::Sampler,
@@ -2317,6 +2324,22 @@ impl VulkanLiveRenderer {
             &probe_atlas_3d,
             &[0u8; 32 * 8],
         )?;
+        let probe_atlas_prev_3d = create_image_3d(
+            &instance,
+            physical_device,
+            &device,
+            [2, 2, 8],
+            vk::Format::R16G16B16A16_SFLOAT,
+        )?;
+        upload_image_3d_data(
+            &instance,
+            physical_device,
+            &device,
+            graphics_queue,
+            command_pool,
+            &probe_atlas_prev_3d,
+            &[0u8; 32 * 8],
+        )?;
 
         let shadow_sampler = create_shadow_sampler(&device)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
@@ -2375,6 +2398,11 @@ impl VulkanLiveRenderer {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(10)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(12)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -2852,7 +2880,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (4 + 4 + BLOOM_PASS_SLOTS + (BLOOM_MIP_COUNT - 1) + 8)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (4 + 4 + BLOOM_PASS_SLOTS + (BLOOM_MIP_COUNT - 1) + 10)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -2972,6 +3000,9 @@ impl VulkanLiveRenderer {
             let probe_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(probe_atlas_3d.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let probe_prev_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(probe_atlas_prev_3d.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let atmo_info = [vk::DescriptorBufferInfo::default()
                 .buffer(atmo_ubos[i].buffer)
                 .offset(0)
@@ -3037,6 +3068,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(10)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&probe_img_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
+                    .dst_binding(12)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&probe_prev_img_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(sky_sets[i])
                     .dst_binding(0)
@@ -3626,9 +3662,14 @@ impl VulkanLiveRenderer {
             sdf_3d,
             radiance_3d,
             probe_atlas_3d,
+            probe_atlas_prev_3d,
             sdfgi_baker: AsyncSdfgiBaker::new(),
             sdfgi_active_uniform: SdfgiGpuUniform::disabled(),
             sdfgi_has_valid_bake: false,
+            sdfgi_fade_weight: 0.0,
+            sdfgi_probe_blend_t: 1.0,
+            last_sdfgi_time: None,
+            last_sdfgi_volume_center: None,
             shadow_sampler,
             dfg_sampler,
             postfx_sampler,
@@ -4345,13 +4386,10 @@ impl VulkanLiveRenderer {
             &self.atmo_ubos[fi],
             std::slice::from_ref(&atmo_u),
         )?;
-        let gi_ao_active = self.sdfgi_has_valid_bake
-            && self.params.sdfgi.enabled
-            && self.params.sdfgi.ao_strength > 0.05;
+        let gi_ao_blend = self.sdfgi_fade_weight
+            * ((self.params.sdfgi.ao_strength - 0.05) / 0.20).clamp(0.0, 1.0);
         let mut postfx_u = postfx_u;
-        if gi_ao_active {
-            postfx_u.post_params_c[0] = 0.0;
-        }
+        postfx_u.post_params_c[0] *= 1.0 - gi_ao_blend;
         write_buffer_data(
             &self.device,
             &self.postfx_ubos[fi],
@@ -4364,7 +4402,7 @@ impl VulkanLiveRenderer {
             std::slice::from_ref(&vol_u),
         )?;
 
-        let run_ao = self.params.ao_intensity > 0.001 && !gi_ao_active;
+        let run_ao = self.params.ao_intensity > 0.001 && gi_ao_blend < 0.995;
         let run_dof = self.params.dof_focus_dist > 0.0 && self.params.dof_aperture > 0.001;
         let run_volumetric =
             self.params.volumetric_fog.enabled && self.params.volumetric_fog.density > 0.0001;
@@ -6310,6 +6348,7 @@ impl Drop for VulkanLiveRenderer {
             destroy_image(&self.device, &self.local_shadow_img);
             destroy_image(&self.device, &self.shadow_img);
             destroy_image(&self.device, &self.dfg_img);
+            destroy_image_3d(&self.device, &self.probe_atlas_prev_3d);
             destroy_image_3d(&self.device, &self.probe_atlas_3d);
             destroy_image_3d(&self.device, &self.radiance_3d);
             destroy_image_3d(&self.device, &self.sdf_3d);
@@ -6390,71 +6429,97 @@ impl Drop for VulkanLiveRenderer {
 
 impl VulkanLiveRenderer {
     fn update_sdfgi_frame(&mut self, fi: usize) -> Result<(), RenderError> {
-        if !self.params.sdfgi.enabled {
-            let disabled = SdfgiGpuUniform::disabled();
-            write_buffer_data(
-                &self.device,
-                &self.sdfgi_ubos[fi],
-                std::slice::from_ref(&disabled),
-            )?;
-            return Ok(());
+        let now = Instant::now();
+        let dt = self
+            .last_sdfgi_time
+            .map(|prev| now.saturating_duration_since(prev).as_secs_f32().clamp(0.0, 0.1))
+            .unwrap_or(0.016);
+        self.last_sdfgi_time = Some(now);
+
+        self.sdfgi_probe_blend_t +=
+            (1.0 - self.sdfgi_probe_blend_t) * (1.0 - (-dt / 0.18).exp());
+        if self.sdfgi_probe_blend_t > 0.998 {
+            self.sdfgi_probe_blend_t = 1.0;
         }
 
-        let cel = self.params.evaluate_celestial();
-        let atmo = self.params.atmosphere_params();
-        let exposure = self.params.exposure.max(0.05);
-        let env_scale = self.params.gi_intensity.max(0.0) * exposure * 0.62;
-        let sky_zenith = evaluate_sky_radiance(Vec3::Y, &atmo) * env_scale;
-        let sky_horizon = (evaluate_sky_radiance(Vec3::X, &atmo)
-            + evaluate_sky_radiance(Vec3::NEG_X, &atmo)
-            + evaluate_sky_radiance(Vec3::Z, &atmo)
-            + evaluate_sky_radiance(Vec3::NEG_Z, &atmo))
-            * (0.25 * env_scale);
-        let sun_color = cel.active_light_color * exposure;
-        let key = hash_sdfgi_scene(
-            &self.params,
-            cel.active_light_dir,
-            sun_color,
-            sky_zenith,
-            sky_horizon,
-        );
-        if self.sdfgi_baker.last_submitted_key() != Some(key) {
-            let half = (self.params.sdfgi.volume_extent * 0.5).clamp(2.0, 64.0);
-            let center = compute_sdfgi_volume_center(&self.params, &self.gpu_custom_meshes);
-            let bounds_min = Vec3::new(center.x - half, center.y - half * 0.5, center.z - half);
-            let bounds_max = Vec3::new(center.x + half, center.y + half, center.z + half);
-            let req = SdfgiBakeRequest {
-                bounds_min,
-                bounds_max,
-                voxel_dims: self.params.sdfgi.effective_voxel_dims(),
-                probe_dims: self.params.sdfgi.effective_probe_dims(),
-                objects: build_sdfgi_objects_with_meshes(
-                    &self.params,
-                    &self.gpu_custom_meshes,
-                    bounds_min,
-                    bounds_max,
-                ),
-                sun_dir: cel.active_light_dir,
+        if self.params.sdfgi.enabled {
+            let cel = self.params.evaluate_celestial();
+            let atmo = self.params.atmosphere_params();
+            let exposure = self.params.exposure.max(0.05);
+            let env_scale = self.params.gi_intensity.max(0.0) * exposure * 0.62;
+            let sky_zenith = evaluate_sky_radiance(Vec3::Y, &atmo) * env_scale;
+            let sky_horizon = (evaluate_sky_radiance(Vec3::X, &atmo)
+                + evaluate_sky_radiance(Vec3::NEG_X, &atmo)
+                + evaluate_sky_radiance(Vec3::Z, &atmo)
+                + evaluate_sky_radiance(Vec3::NEG_Z, &atmo))
+                * (0.25 * env_scale);
+            let sun_color = cel.active_light_color * exposure * 4.2;
+            let key = hash_sdfgi_scene(
+                &self.params,
+                cel.active_light_dir,
                 sun_color,
                 sky_zenith,
                 sky_horizon,
-                bounces: self.params.sdfgi.bounces.clamp(1, 4),
-                rays_per_probe: self.params.sdfgi.effective_rays_per_probe(),
-                params: self.params.sdfgi,
-            };
-            self.sdfgi_baker
-                .request_bake(key, req, self.params.sdfgi.update_interval_ms);
+            );
+            if self.sdfgi_baker.last_submitted_key() != Some(key) {
+                let half = (self.params.sdfgi.volume_extent * 0.5).clamp(2.0, 64.0);
+                let center = compute_sdfgi_volume_center(
+                    &self.params,
+                    &self.gpu_custom_meshes,
+                    self.last_sdfgi_volume_center,
+                );
+                self.last_sdfgi_volume_center = Some(center);
+                let bounds_min =
+                    Vec3::new(center.x - half, center.y - half * 0.5, center.z - half);
+                let bounds_max = Vec3::new(center.x + half, center.y + half, center.z + half);
+                let (objects, triangle_meshes) =
+                    build_sdfgi_objects_with_meshes(&self.params, &self.gpu_custom_meshes);
+                let local_lights = build_sdfgi_lights(&self.params, exposure);
+                let req = SdfgiBakeRequest {
+                    bounds_min,
+                    bounds_max,
+                    voxel_dims: self.params.sdfgi.effective_voxel_dims(),
+                    probe_dims: self.params.sdfgi.effective_probe_dims(),
+                    objects,
+                    triangle_meshes,
+                    local_lights,
+                    sun_dir: cel.active_light_dir,
+                    sun_color,
+                    sky_zenith,
+                    sky_horizon,
+                    bounces: self.params.sdfgi.bounces.clamp(1, 4),
+                    rays_per_probe: self.params.sdfgi.effective_rays_per_probe(),
+                    bake_cone_steps: self.params.sdfgi.effective_bake_cone_steps(),
+                    params: self.params.sdfgi,
+                };
+                self.sdfgi_baker
+                    .request_bake(key, req, self.params.sdfgi.update_interval_ms);
+            }
+
+            if let Some(upload) = self.sdfgi_baker.poll_ready() {
+                let crossfade = self.upload_sdfgi_textures(&upload)?;
+                self.sdfgi_active_uniform = upload.uniform;
+                self.sdfgi_has_valid_bake = true;
+                self.sdfgi_probe_blend_t = if crossfade { 0.0 } else { 1.0 };
+            }
         }
 
-        if let Some(upload) = self.sdfgi_baker.poll_ready() {
-            self.upload_sdfgi_textures(&upload)?;
-            self.sdfgi_active_uniform = upload.uniform;
-            self.sdfgi_has_valid_bake = true;
+        let target = if self.params.sdfgi.enabled && self.sdfgi_has_valid_bake {
+            1.0
+        } else {
+            0.0
+        };
+        self.sdfgi_fade_weight += (target - self.sdfgi_fade_weight) * (1.0 - (-dt / 0.14).exp());
+        if self.sdfgi_fade_weight < 0.002 && target == 0.0 {
+            self.sdfgi_fade_weight = 0.0;
+        } else if self.sdfgi_fade_weight > 0.998 && target == 1.0 {
+            self.sdfgi_fade_weight = 1.0;
         }
 
-        let uniform = if self.sdfgi_has_valid_bake {
+        let uniform = if self.sdfgi_has_valid_bake && self.sdfgi_fade_weight > 0.0 {
             self.sdfgi_active_uniform
                 .with_live_params(&self.params.sdfgi)
+                .with_temporal(self.sdfgi_fade_weight, self.sdfgi_probe_blend_t)
         } else {
             SdfgiGpuUniform::disabled()
         };
@@ -6466,19 +6531,25 @@ impl VulkanLiveRenderer {
         Ok(())
     }
 
-    fn upload_sdfgi_textures(&mut self, upload: &SdfgiGpuUpload) -> Result<(), RenderError> {
+    fn upload_sdfgi_textures(&mut self, upload: &SdfgiGpuUpload) -> Result<bool, RenderError> {
         let atlas_extent = [
             upload.probe_dims[0],
             upload.probe_dims[1],
             upload.probe_dims[2] * 4,
         ];
+        let same_probe_dims = self.probe_atlas_3d.extent == atlas_extent
+            && self.probe_atlas_prev_3d.extent == atlas_extent;
         let needs_recreate = self.sdf_3d.extent != upload.voxel_dims
             || self.radiance_3d.extent != upload.voxel_dims
-            || self.probe_atlas_3d.extent != atlas_extent;
-        if needs_recreate {
-            unsafe {
+            || !same_probe_dims;
+        unsafe {
+            if needs_recreate {
                 self.device
                     .queue_wait_idle(self.graphics_queue)
+                    .map_err(RenderError::Vulkan)?;
+            } else {
+                self.device
+                    .wait_for_fences(&self.in_flight, true, u64::MAX)
                     .map_err(RenderError::Vulkan)?;
             }
         }
@@ -6512,20 +6583,42 @@ impl VulkanLiveRenderer {
             self.radiance_3d = new_img;
             views_changed = true;
         }
-        if self.probe_atlas_3d.extent != atlas_extent {
-            let new_img = create_image_3d(
-                &self.instance,
-                self.physical_device,
-                &self.device,
-                atlas_extent,
-                vk::Format::R16G16B16A16_SFLOAT,
-            )?;
-            unsafe {
-                destroy_image_3d(&self.device, &self.probe_atlas_3d);
-            }
-            self.probe_atlas_3d = new_img;
+
+        let crossfade = if same_probe_dims && self.sdfgi_has_valid_bake {
+            std::mem::swap(&mut self.probe_atlas_prev_3d, &mut self.probe_atlas_3d);
             views_changed = true;
-        }
+            true
+        } else {
+            if self.probe_atlas_3d.extent != atlas_extent {
+                let new_img = create_image_3d(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    atlas_extent,
+                    vk::Format::R16G16B16A16_SFLOAT,
+                )?;
+                unsafe {
+                    destroy_image_3d(&self.device, &self.probe_atlas_3d);
+                }
+                self.probe_atlas_3d = new_img;
+                views_changed = true;
+            }
+            if self.probe_atlas_prev_3d.extent != atlas_extent {
+                let new_prev = create_image_3d(
+                    &self.instance,
+                    self.physical_device,
+                    &self.device,
+                    atlas_extent,
+                    vk::Format::R16G16B16A16_SFLOAT,
+                )?;
+                unsafe {
+                    destroy_image_3d(&self.device, &self.probe_atlas_prev_3d);
+                }
+                self.probe_atlas_prev_3d = new_prev;
+                views_changed = true;
+            }
+            false
+        };
 
         let sdf_bytes: &[u8] = unsafe {
             std::slice::from_raw_parts(upload.sdf_r8.as_ptr() as *const u8, upload.sdf_r8.len())
@@ -6542,18 +6635,34 @@ impl VulkanLiveRenderer {
                 upload.probe_atlas_rgba16f.len() * 2,
             )
         };
-        upload_images_3d_batch(
-            &self.instance,
-            self.physical_device,
-            &self.device,
-            self.graphics_queue,
-            self.command_pool,
-            &[
-                (&self.sdf_3d, sdf_bytes),
-                (&self.radiance_3d, rad_bytes),
-                (&self.probe_atlas_3d, probe_bytes),
-            ],
-        )?;
+        if crossfade {
+            upload_images_3d_batch(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.graphics_queue,
+                self.command_pool,
+                &[
+                    (&self.sdf_3d, sdf_bytes),
+                    (&self.radiance_3d, rad_bytes),
+                    (&self.probe_atlas_3d, probe_bytes),
+                ],
+            )?;
+        } else {
+            upload_images_3d_batch(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.graphics_queue,
+                self.command_pool,
+                &[
+                    (&self.sdf_3d, sdf_bytes),
+                    (&self.radiance_3d, rad_bytes),
+                    (&self.probe_atlas_3d, probe_bytes),
+                    (&self.probe_atlas_prev_3d, probe_bytes),
+                ],
+            )?;
+        }
 
         if views_changed {
             for i in 0..FRAMES_IN_FLIGHT {
@@ -6565,6 +6674,9 @@ impl VulkanLiveRenderer {
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let probe_img_info = [vk::DescriptorImageInfo::default()
                     .image_view(self.probe_atlas_3d.view)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let probe_prev_img_info = [vk::DescriptorImageInfo::default()
+                    .image_view(self.probe_atlas_prev_3d.view)
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let writes = [
                     vk::WriteDescriptorSet::default()
@@ -6582,13 +6694,18 @@ impl VulkanLiveRenderer {
                         .dst_binding(10)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .image_info(&probe_img_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.pbr_sets[i])
+                        .dst_binding(12)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&probe_prev_img_info),
                 ];
                 unsafe {
                     self.device.update_descriptor_sets(&writes, &[]);
                 }
             }
         }
-        Ok(())
+        Ok(crossfade)
     }
 
     fn flush_deferred_custom_meshes(&mut self) {
@@ -6663,7 +6780,7 @@ impl VulkanLiveRenderer {
         if let Some(wp) = self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe) {
             return wp;
         }
-        let use_gi = self.sdfgi_has_valid_bake && self.params.sdfgi.enabled;
+        let use_gi = self.sdfgi_fade_weight > 0.002;
         if use_gi {
             if blend {
                 match cull_mode {
@@ -7375,6 +7492,7 @@ fn upload_gpu_custom_mesh(
         vk::BufferUsageFlags::INDEX_BUFFER,
     )?;
     let (bounds_min, bounds_max) = compute_mesh_bounds(arc_mesh);
+    let (sdf_positions, sdf_indices) = extract_sdf_triangles(arc_mesh);
     Ok(GpuCachedCustomMesh {
         pos_buf,
         attr_buf,
@@ -7386,7 +7504,61 @@ fn upload_gpu_custom_mesh(
         mesh_ptr: Arc::as_ptr(arc_mesh) as usize,
         bounds_min,
         bounds_max,
+        sdf_positions,
+        sdf_indices,
     })
+}
+
+fn extract_sdf_triangles(mesh: &CpuMesh) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    const MAX_SDF_TRIS: usize = 1500;
+    let vert_count = mesh.positions.len();
+    let tri_count = mesh.indices.len() / 3;
+    if vert_count == 0 || tri_count == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let stride = if tri_count > MAX_SDF_TRIS {
+        (tri_count + MAX_SDF_TRIS - 1) / MAX_SDF_TRIS
+    } else {
+        1
+    };
+    let mut raw_tris = Vec::with_capacity(tri_count.min(MAX_SDF_TRIS));
+    for t in (0..tri_count).step_by(stride) {
+        let base = t * 3;
+        let i0 = mesh.indices[base] as usize;
+        let i1 = mesh.indices[base + 1] as usize;
+        let i2 = mesh.indices[base + 2] as usize;
+        if i0 < vert_count && i1 < vert_count && i2 < vert_count {
+            raw_tris.push([i0, i1, i2]);
+        }
+    }
+    if stride == 1 && raw_tris.len() == tri_count {
+        let indices = raw_tris
+            .into_iter()
+            .map(|[a, b, c]| [a as u32, b as u32, c as u32])
+            .collect();
+        return (mesh.positions.clone(), indices);
+    }
+    let mut remap = vec![u32::MAX; vert_count];
+    let mut positions = Vec::new();
+    let mut indices = Vec::with_capacity(raw_tris.len());
+    for [a, b, c] in raw_tris {
+        let mut map_v = |old: usize| -> u32 {
+            let existing = remap[old];
+            if existing != u32::MAX {
+                existing
+            } else {
+                let next = positions.len() as u32;
+                positions.push(mesh.positions[old]);
+                remap[old] = next;
+                next
+            }
+        };
+        let na = map_v(a);
+        let nb = map_v(b);
+        let nc = map_v(c);
+        indices.push([na, nb, nc]);
+    }
+    (positions, indices)
 }
 
 unsafe fn destroy_gpu_custom_mesh(device: &ash::Device, mesh: &GpuCachedCustomMesh) {
@@ -9661,13 +9833,13 @@ fn upload_images_3d_batch(
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .image(img.image)
                     .subresource_range(subresource_range)
-                    .src_access_mask(vk::AccessFlags::empty())
+                    .src_access_mask(vk::AccessFlags::SHADER_READ)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
             })
             .collect();
         device.cmd_pipeline_barrier(
             cmd,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::FRAGMENT_SHADER,
             vk::PipelineStageFlags::TRANSFER,
             vk::DependencyFlags::empty(),
             &[],
@@ -9769,9 +9941,23 @@ fn transformed_mesh_aabb(
     (center, half_extents)
 }
 
+fn object_world_matrix(obj: &LiveSceneObject) -> Mat4 {
+    if let Some(m) = obj.world_matrix {
+        Mat4::from_cols_array_2d(&m)
+    } else {
+        let r = euler_deg_to_quat_yxz(obj.rotation_deg);
+        Mat4::from_scale_rotation_translation(
+            Vec3::from_array(obj.scale),
+            r,
+            Vec3::from_array(obj.position),
+        )
+    }
+}
+
 fn compute_sdfgi_volume_center(
     params: &LiveSceneParams,
     custom_meshes: &HashMap<String, GpuCachedCustomMesh>,
+    last_center: Option<Vec3>,
 ) -> Vec3 {
     let mut sum = Vec3::ZERO;
     let mut count = 0_u32;
@@ -9793,21 +9979,26 @@ fn compute_sdfgi_volume_center(
             count += 1;
         }
     }
-    if count == 0 {
-        return Vec3::ZERO;
+    let quantized = if count == 0 {
+        Vec3::ZERO
+    } else {
+        let avg = sum / count as f32;
+        Vec3::new(avg.x.round(), avg.y.round().clamp(-4.0, 8.0), avg.z.round())
+    };
+    if let Some(prev) = last_center {
+        if (quantized - prev).length() < 2.0 {
+            return prev;
+        }
     }
-    let avg = sum / count as f32;
-    Vec3::new(avg.x.round(), avg.y.round().clamp(-4.0, 8.0), avg.z.round())
+    quantized
 }
 
 fn build_sdfgi_objects_with_meshes(
     params: &LiveSceneParams,
     custom_meshes: &HashMap<String, GpuCachedCustomMesh>,
-    bounds_min: Vec3,
-    bounds_max: Vec3,
-) -> Vec<SdfObject> {
-    let vol_size = (bounds_max - bounds_min).max(Vec3::splat(1.0));
-    let mut out = Vec::with_capacity(params.objects.len());
+) -> (Vec<SdfObject>, Vec<SdfTriangleMesh>) {
+    let mut objects = Vec::with_capacity(params.objects.len());
+    let mut meshes = Vec::new();
     for obj in &params.objects {
         if obj.is_fully_transparent() {
             continue;
@@ -9816,14 +10007,29 @@ fn build_sdfgi_objects_with_meshes(
             let Some(cached) = custom_meshes.get(path) else {
                 continue;
             };
-            let (center, half_extents) =
-                transformed_mesh_aabb(obj, cached.bounds_min, cached.bounds_max);
-            let full = half_extents * 2.0;
-            if full.x > vol_size.x * 0.55 && full.y > vol_size.y * 0.55 && full.z > vol_size.z * 0.55
-            {
+            if !cached.sdf_indices.is_empty() && !cached.sdf_positions.is_empty() {
+                let mat = object_world_matrix(obj);
+                let mut wmin = Vec3::splat(f32::INFINITY);
+                let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+                let mut vertices = Vec::with_capacity(cached.sdf_positions.len());
+                for p in &cached.sdf_positions {
+                    let wp = mat.transform_point3(Vec3::from_array(*p));
+                    wmin = wmin.min(wp);
+                    wmax = wmax.max(wp);
+                    vertices.push(wp);
+                }
+                meshes.push(SdfTriangleMesh {
+                    vertices,
+                    indices: cached.sdf_indices.clone(),
+                    bounds_min: wmin,
+                    bounds_max: wmax,
+                    material: object_sdf_material(params, obj),
+                });
                 continue;
             }
-            out.push(SdfObject {
+            let (center, half_extents) =
+                transformed_mesh_aabb(obj, cached.bounds_min, cached.bounds_max);
+            objects.push(SdfObject {
                 center,
                 kind: SdfPrimitiveKind::Box { half_extents },
                 material: object_sdf_material(params, obj),
@@ -9850,10 +10056,40 @@ fn build_sdfgi_objects_with_meshes(
                 half_extents: (scale * 0.5).max(Vec3::splat(0.05)),
             },
         };
-        out.push(SdfObject {
+        objects.push(SdfObject {
             center,
             kind,
             material: object_sdf_material(params, obj),
+        });
+    }
+    (objects, meshes)
+}
+
+fn build_sdfgi_lights(params: &LiveSceneParams, exposure: f32) -> Vec<SdfLight> {
+    let mut out = Vec::with_capacity(params.lights.len().min(MAX_LIGHTS));
+    for light in params.lights.iter().take(MAX_LIGHTS) {
+        if light.intensity <= 0.001 || light.range <= 0.05 {
+            continue;
+        }
+        let raw_dir = Vec3::from_array(light.direction);
+        let direction = if raw_dir.length_squared() > 1e-6 {
+            raw_dir.normalize()
+        } else {
+            Vec3::NEG_Y
+        };
+        let spot_cos_outer = if light.spot_angle_deg > 0.0 {
+            light.spot_angle_deg.clamp(1.0, 89.0).to_radians().cos()
+        } else {
+            -1.0
+        };
+        let intensity_exp = light.intensity.max(0.0) * exposure;
+        let color = Vec3::from_array(light.color).max(Vec3::ZERO) * intensity_exp;
+        out.push(SdfLight {
+            position: Vec3::from_array(light.position),
+            color,
+            range: light.range.max(0.05),
+            direction,
+            spot_cos_outer,
         });
     }
     out
@@ -9861,12 +10097,7 @@ fn build_sdfgi_objects_with_meshes(
 
 pub fn build_sdfgi_objects(params: &LiveSceneParams) -> Vec<SdfObject> {
     let empty = HashMap::new();
-    build_sdfgi_objects_with_meshes(
-        params,
-        &empty,
-        Vec3::splat(-32.0),
-        Vec3::splat(32.0),
-    )
+    build_sdfgi_objects_with_meshes(params, &empty).0
 }
 
 pub fn hash_sdfgi_scene(
@@ -9882,6 +10113,8 @@ pub fn hash_sdfgi_scene(
     fnv1a_u32(&mut h, params.sdfgi.voxel_resolution);
     fnv1a_u32(&mut h, params.sdfgi.probe_density);
     fnv1a_f32(&mut h, params.sdfgi.volume_extent);
+    fnv1a_u32(&mut h, params.custom_meshes_version as u32);
+    fnv1a_u32(&mut h, (params.custom_meshes_version >> 32) as u32);
     fnv1a_f32(&mut h, sun_dir.x);
     fnv1a_f32(&mut h, sun_dir.y);
     fnv1a_f32(&mut h, sun_dir.z);
@@ -9907,6 +10140,9 @@ pub fn hash_sdfgi_scene(
         fnv1a_f32(&mut h, scale.x);
         fnv1a_f32(&mut h, scale.y);
         fnv1a_f32(&mut h, scale.z);
+        fnv1a_f32(&mut h, obj.rotation_deg[0]);
+        fnv1a_f32(&mut h, obj.rotation_deg[1]);
+        fnv1a_f32(&mut h, obj.rotation_deg[2]);
         let mat = object_sdf_material(params, obj);
         fnv1a_f32(&mut h, mat.albedo.x);
         fnv1a_f32(&mut h, mat.albedo.y);
@@ -9915,6 +10151,25 @@ pub fn hash_sdfgi_scene(
         fnv1a_f32(&mut h, mat.emissive.y);
         fnv1a_f32(&mut h, mat.emissive.z);
         fnv1a_f32(&mut h, mat.metallic);
+    }
+    fnv1a_u32(&mut h, params.lights.len() as u32);
+    for light in params.lights.iter().take(MAX_LIGHTS) {
+        if light.intensity <= 0.001 || light.range <= 0.05 {
+            continue;
+        }
+        fnv1a_f32(&mut h, light.position[0]);
+        fnv1a_f32(&mut h, light.position[1]);
+        fnv1a_f32(&mut h, light.position[2]);
+        fnv1a_f32(&mut h, light.color[0]);
+        fnv1a_f32(&mut h, light.color[1]);
+        fnv1a_f32(&mut h, light.color[2]);
+        fnv1a_f32(&mut h, light.intensity);
+        fnv1a_f32(&mut h, light.range);
+        fnv1a_f32(&mut h, light.direction[0]);
+        fnv1a_f32(&mut h, light.direction[1]);
+        fnv1a_f32(&mut h, light.direction[2]);
+        fnv1a_f32(&mut h, light.spot_angle_deg);
+        fnv1a_f32(&mut h, light.inner_cone_cos);
     }
     h
 }
