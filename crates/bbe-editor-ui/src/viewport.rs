@@ -542,15 +542,6 @@ pub fn render_3d_viewport_overlay(
             i.pointer.any_released(),
         )
     });
-    let press_in_vp_id = Id::new("bbe_vp_press_in_vp");
-    if any_pressed {
-        let origin_ok = press_origin.map_or(false, |p| vp_rect.contains(p));
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(press_in_vp_id, origin_ok));
-    }
-    let saved_press_in_vp = ui
-        .ctx()
-        .data(|d| d.get_temp::<bool>(press_in_vp_id).unwrap_or(false));
 
     let point_on_overlay = |p: Pos2| {
         tool_rect.contains(p)
@@ -560,41 +551,53 @@ pub fn render_3d_viewport_overlay(
             || bottom_pill_rect.is_some_and(|r| r.contains(p))
     };
 
-    let pointer_on_overlay = ui.rect_contains_pointer(tool_rect)
-        || snap_pop_rect.is_some_and(|r| ui.rect_contains_pointer(r))
-        || bar_rect.is_some_and(|r| ui.rect_contains_pointer(r))
-        || cube_rect.is_some_and(|r| ui.rect_contains_pointer(r))
-        || bottom_pill_rect.is_some_and(|r| ui.rect_contains_pointer(r))
-        || bg_resp.interact_pointer_pos().is_some_and(point_on_overlay)
-        || press_origin.is_some_and(point_on_overlay);
+    let press_in_vp_id = Id::new("bbe_vp_press_in_vp");
+    if any_pressed {
+        let origin_ok = press_origin
+            .map_or(false, |p| vp_rect.contains(p) && !point_on_overlay(p))
+            && !overlay_consumed;
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(press_in_vp_id, origin_ok));
+    }
+    let saved_press_in_vp = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(press_in_vp_id).unwrap_or(false));
+
+    let press_owned_vp = saved_press_in_vp
+        && press_origin.map_or(true, |p| vp_rect.contains(p) && !point_on_overlay(p));
+    let active_vp_drag = bg_resp.dragged() && press_owned_vp;
+    let latest_in_vp = latest_pos.map_or(false, |p| vp_rect.contains(p));
+    let latest_on_overlay = latest_pos.is_some_and(point_on_overlay);
 
     let pointer_free_for_vp = !ui.ctx().is_using_pointer()
         || bg_resp.dragged()
         || bg_resp.is_pointer_button_down_on();
 
-    let allow_vp_input = !overlay_consumed
-        && !pointer_on_overlay
-        && pointer_free_for_vp
-        && !studio.any_modal_open()
-        && studio.panel_layout.active_splitter.is_none()
-        && studio.ui_drag_state.is_none();
+    let blocked_by_ui = studio.any_modal_open()
+        || studio.panel_layout.active_splitter.is_some()
+        || studio.ui_drag_state.is_none() == false;
 
-    let press_in_vp = press_origin.map_or(saved_press_in_vp, |p| vp_rect.contains(p));
-    let latest_in_vp = latest_pos.map_or(false, |p| vp_rect.contains(p));
+    let allow_vp_input = !blocked_by_ui
+        && pointer_free_for_vp
+        && (active_vp_drag || (!overlay_consumed && !press_origin.is_some_and(point_on_overlay)));
 
     if !allow_vp_input {
         studio.gizmo_drag_start = None;
     } else {
         let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
-        if bg_resp.hovered() && latest_in_vp && scroll_y.abs() > 0.1 {
+        if !overlay_consumed
+            && !latest_on_overlay
+            && bg_resp.hovered()
+            && latest_in_vp
+            && scroll_y.abs() > 0.1
+        {
             actions.push(StudioAction::ZoomCamera(-scroll_y * 0.015));
         }
 
         if bg_resp.drag_started_by(egui::PointerButton::Primary) {
-            if press_in_vp {
-                if let Some(pos) = bg_resp.interact_pointer_pos() {
-                    if vp_rect.contains(pos)
-                        && has_selection
+            if press_owned_vp {
+                if let Some(pos) = press_origin.or_else(|| bg_resp.interact_pointer_pos()) {
+                    if has_selection
                         && !selected_is_locked
                         && studio.gizmo_mode != GizmoMode::Select
                     {
@@ -610,22 +613,20 @@ pub fn render_3d_viewport_overlay(
             }
         }
         if bg_resp.dragged_by(egui::PointerButton::Primary) {
-            if press_in_vp {
+            if press_owned_vp {
                 if let Some([sx, sy]) = studio.gizmo_drag_start {
                     if let Some(pos) = bg_resp.interact_pointer_pos().or(latest_pos) {
-                        if vp_rect.contains(pos) {
-                            let ex = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
-                            let ey = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
-                            actions.push(StudioAction::DragGizmo3D {
-                                start_nx: sx,
-                                start_ny: sy,
-                                end_nx: ex,
-                                end_ny: ey,
-                            });
-                            studio.gizmo_drag_start = Some([ex, ey]);
-                        }
+                        let ex = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
+                        let ey = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
+                        actions.push(StudioAction::DragGizmo3D {
+                            start_nx: sx,
+                            start_ny: sy,
+                            end_nx: ex,
+                            end_ny: ey,
+                        });
+                        studio.gizmo_drag_start = Some([ex, ey]);
                     }
-                } else if latest_in_vp {
+                } else {
                     let d = bg_resp.drag_delta();
                     if d.length_sq() > 0.01 {
                         actions.push(StudioAction::OrbitCamera(-d.x * 0.008, -d.y * 0.008));
@@ -641,7 +642,7 @@ pub fn render_3d_viewport_overlay(
         if bg_resp.dragged_by(egui::PointerButton::Middle)
             || bg_resp.dragged_by(egui::PointerButton::Secondary)
         {
-            if press_in_vp && latest_in_vp {
+            if press_owned_vp {
                 let d = bg_resp.drag_delta();
                 if d.length_sq() > 0.01 {
                     set_camera_focus_lock(ui.ctx(), false);
@@ -650,9 +651,9 @@ pub fn render_3d_viewport_overlay(
                 }
             }
         }
-        if bg_resp.clicked_by(egui::PointerButton::Primary) && press_in_vp {
+        if bg_resp.clicked_by(egui::PointerButton::Primary) && press_owned_vp && !overlay_consumed {
             if let Some(pos) = bg_resp.interact_pointer_pos() {
-                if vp_rect.contains(pos) {
+                if vp_rect.contains(pos) && !point_on_overlay(pos) {
                     let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
                     let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
                     actions.push(StudioAction::TapPick3D(nx, ny));
@@ -2478,6 +2479,141 @@ mod tests {
         let (dx, dy) = orbit.expect("in-bounds drag emits raw OrbitCamera");
         assert!((dx - (-25.0 * 0.008)).abs() < 1e-4);
         assert!((dy - (-15.0 * 0.008)).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn viewport_drag_survives_crossing_toolbar_and_leaving_vp_rect() {
+        let root = temp_dir("drag_across_overlay_and_outside");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(260.0, 44.0), vec2(600.0, 460.0));
+        let _ = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+
+        let start = vp_rect.center();
+        let over_toolbar = pos2(vp_rect.left() + 26.0, vp_rect.top() + 90.0);
+        let outside_right = pos2(vp_rect.right() + 140.0, vp_rect.center().y + 30.0);
+        let outside_further = pos2(vp_rect.right() + 210.0, vp_rect.center().y + 50.0);
+
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (a1, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(over_toolbar)],
+        );
+        assert!(
+            a1.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))),
+            "orbit drag must continue when crossing left gizmo toolbar"
+        );
+        let (a2, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(outside_right)],
+        );
+        assert!(
+            a2.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))),
+            "orbit drag must continue when moving outside vp_rect"
+        );
+        let (a3, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(outside_further)],
+        );
+        assert!(
+            a3.iter().any(|a| matches!(a, StudioAction::OrbitCamera(_, _))),
+            "orbit drag must keep emitting actions outside vp_rect until release"
+        );
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerButton {
+                pos: outside_further,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (pan_out, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(outside_right)],
+        );
+        assert!(
+            pan_out.iter().any(|a| matches!(a, StudioAction::PanCamera(_, _))),
+            "pan drag must continue outside vp_rect"
+        );
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerButton {
+                pos: outside_right,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+
+        let _ = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![
+                egui::Event::PointerMoved(over_toolbar),
+                egui::Event::PointerButton {
+                    pos: over_toolbar,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let (from_overlay, _) = run_vp_frame(
+            &mut studio,
+            &ctx,
+            vp_rect,
+            vec![egui::Event::PointerMoved(start)],
+        );
+        assert!(
+            !from_overlay
+                .iter()
+                .any(|a| matches!(a, StudioAction::OrbitCamera(_, _))),
+            "drag starting on overlay must not orbit camera"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
