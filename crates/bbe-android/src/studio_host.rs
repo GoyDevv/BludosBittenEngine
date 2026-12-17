@@ -2637,6 +2637,8 @@ impl StudioHost {
         dst.gizmo_rotation_deg = src.gizmo_rotation_deg;
         dst.active_gizmo_axis = src.active_gizmo_axis;
         dst.snap_enabled = src.snap_enabled;
+        dst.shadow_resolution = src.shadow_resolution;
+        dst.soft_shadows = src.soft_shadows;
         dst.selected_node_id = src.selected_node_id;
         dst.selected_origin = src.selected_origin;
         dst.selected_ids.clear();
@@ -2685,17 +2687,19 @@ impl StudioHost {
             params.sun_enabled = self.ui.scene.is_effectively_visible(sun.id) && sun.light.enabled;
             params.sun_intensity = sun.light.intensity;
             params.sun_color = sun.light.color;
-            params.cast_shadows = sun.light.cast_shadows;
+            params.cast_shadows = sun.light.cast_shadows && self.ui.project_settings.shadows_enabled;
             params.shadow_bias = sun.light.shadow_bias.clamp(0.00005, 0.05);
             params.shadow_distance = sun.light.shadow_distance.clamp(12.0, 120.0);
         } else {
             params.sun_enabled = true;
             params.sun_intensity = 1.0;
             params.sun_color = [1.0, 0.96, 0.88];
-            params.cast_shadows = true;
-            params.shadow_bias = 0.0005;
-            params.shadow_distance = 36.0;
+            params.cast_shadows = self.ui.project_settings.shadows_enabled;
+            params.shadow_bias = self.ui.project_settings.shadow_bias.clamp(0.0001, 0.02);
+            params.shadow_distance = self.ui.project_settings.shadow_distance.clamp(12.0, 120.0);
         }
+        params.shadow_resolution = self.ui.project_settings.shadow_resolution.clamp(256, 4096);
+        params.soft_shadows = self.ui.project_settings.soft_shadows;
 
         let pp = &self.ui.scene.post_process;
         params.tonemap_mode = pp.tonemap_mode.min(4);
@@ -4689,10 +4693,51 @@ impl StudioHost {
 
     fn render_frame(&mut self) -> bool {
         let now = Instant::now();
+        if let Ok(mut q) = pending_pointer_events().lock() {
+            if !q.is_empty() {
+                let drained: Vec<(i32, f32, f32)> = std::mem::take(&mut *q);
+                drop(q);
+                for (action, x_px, y_px) in drained {
+                    self.push_pointer_event(action, x_px, y_px);
+                }
+            }
+        }
+        if PENDING_PINCH_END.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.end_pinch_gesture();
+        }
         self.poll_pending_model_imports();
         self.sync_import_progress_from_bridge();
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
         self.last_frame = now;
+        let ppp_joy = self.effective_ppp();
+        let (joy_active, joy_ox, joy_oy, joy_dx, joy_dy) = editor_joystick_state()
+            .lock()
+            .map(|g| *g)
+            .unwrap_or((false, 0.0, 0.0, 0.0, 0.0));
+        if joy_active && !self.ui.playtest_running && self.ui.workspace_mode == WorkspaceMode::Mode3D {
+            self.ui.editor_joystick_active = true;
+            self.ui.editor_joystick_origin_logical = [joy_ox / ppp_joy, joy_oy / ppp_joy];
+            self.ui.editor_joystick_axis = [joy_dx, joy_dy];
+            if joy_dx.abs() > 0.03 || joy_dy.abs() > 0.03 {
+                if let Ok(mut scene) = super::scene_state().lock() {
+                    let eye = scene.params.camera_position();
+                    let target = scene.params.camera_target();
+                    let forward = (target - eye).normalize_or_zero();
+                    let right = forward.cross(Vec3::Y).normalize_or_zero();
+                    let speed = (scene.params.camera_dist * 0.65).clamp(3.0, 28.0);
+                    let delta = (forward * (-joy_dy) + right * joy_dx) * (speed * dt);
+                    scene.params.camera_target[0] += delta.x;
+                    scene.params.camera_target[1] += delta.y;
+                    scene.params.camera_target[2] += delta.z;
+                    scene.params.focus_target_goal = None;
+                    scene.params.camera_locked_to_selection = false;
+                }
+                self.ui.camera_locked_to_selection = false;
+            }
+        } else {
+            self.ui.editor_joystick_active = false;
+            self.ui.editor_joystick_axis = [0.0, 0.0];
+        }
         let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
         self.smoothed_fps = self.smoothed_fps * 0.9 + inst_fps * 0.1;
         if now.duration_since(self.last_fps_display_update).as_secs_f32() >= 0.25 {
@@ -4796,6 +4841,39 @@ impl StudioHost {
             } else {
                 self.last_viewport_rect_logical = egui::Rect::NOTHING;
                 scene.aspect = screen_w as f32 / screen_h as f32;
+            }
+            PLAYTEST_RUNNING_ATOMIC.store(
+                self.ui.playtest_running,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            WANTS_MULTILINE_IME_ATOMIC.store(
+                self.ui.wants_multiline_ime(),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            let joy_allowed = !self.ui.playtest_running
+                && self.ui.workspace_mode == WorkspaceMode::Mode3D
+                && !self.ui.settings_modal
+                && !self.ui.project_settings_open
+                && !self.ui.save_prefab_modal
+                && self.ui.active_project.is_some();
+            if let Ok(mut z) = editor_joystick_zone().lock() {
+                if joy_allowed {
+                    if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
+                        if vw > 150.0 * ppp && vh > 120.0 * ppp {
+                            let min_x = vx + 48.0 * ppp;
+                            let max_x = vx + (vw * 0.40).clamp(115.0 * ppp, 220.0 * ppp);
+                            let min_y = vy + vh - (vh * 0.42).clamp(115.0 * ppp, 195.0 * ppp);
+                            let max_y = vy + vh - 6.0 * ppp;
+                            *z = (true, min_x, min_y, max_x, max_y);
+                        } else {
+                            *z = (false, 0.0, 0.0, 0.0, 0.0);
+                        }
+                    } else {
+                        *z = (false, 0.0, 0.0, 0.0, 0.0);
+                    }
+                } else {
+                    *z = (false, 0.0, 0.0, 0.0, 0.0);
+                }
             }
 
             scene.objects_in_world_space = true;
@@ -4991,6 +5069,28 @@ static STUDIO_HOST: OnceLock<Mutex<StudioHost>> = OnceLock::new();
 
 fn studio_host() -> &'static Mutex<StudioHost> {
     STUDIO_HOST.get_or_init(|| Mutex::new(StudioHost::new()))
+}
+
+static PLAYTEST_RUNNING_ATOMIC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WANTS_MULTILINE_IME_ATOMIC: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PENDING_PINCH_END: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static PENDING_POINTER_EVENTS: OnceLock<Mutex<Vec<(i32, f32, f32)>>> = OnceLock::new();
+static EDITOR_JOYSTICK_ZONE: OnceLock<Mutex<(bool, f32, f32, f32, f32)>> = OnceLock::new();
+static EDITOR_JOYSTICK_STATE: OnceLock<Mutex<(bool, f32, f32, f32, f32)>> = OnceLock::new();
+
+fn pending_pointer_events() -> &'static Mutex<Vec<(i32, f32, f32)>> {
+    PENDING_POINTER_EVENTS.get_or_init(|| Mutex::new(Vec::with_capacity(32)))
+}
+
+fn editor_joystick_zone() -> &'static Mutex<(bool, f32, f32, f32, f32)> {
+    EDITOR_JOYSTICK_ZONE.get_or_init(|| Mutex::new((false, 0.0, 0.0, 0.0, 0.0)))
+}
+
+fn editor_joystick_state() -> &'static Mutex<(bool, f32, f32, f32, f32)> {
+    EDITOR_JOYSTICK_STATE.get_or_init(|| Mutex::new((false, 0.0, 0.0, 0.0, 0.0)))
 }
 
 pub(crate) fn studio_set_config_dir(dir: PathBuf) {
@@ -5190,8 +5290,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPointerEve
     _pointer_id: jint,
 ) {
     crate::crash_guard::run_guarded("studioOnPointerEvent", (), || {
-        if let Ok(mut host) = studio_host().lock() {
-            host.push_pointer_event(action, x_px, y_px);
+        if let Ok(mut q) = pending_pointer_events().lock() {
+            q.push((action, x_px, y_px));
         }
     });
 }
@@ -5235,11 +5335,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchEnd<'
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) {
-    crate::crash_guard::run_guarded("studioOnPinchEnd", (), || {
-        if let Ok(mut host) = studio_host().lock() {
-            host.end_pinch_gesture();
-        }
-    });
+    PENDING_PINCH_END.store(true, std::sync::atomic::Ordering::Release);
 }
 
 #[unsafe(no_mangle)]
@@ -5359,10 +5455,42 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioIsPlaytestRu
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    if let Ok(host) = studio_host().lock() {
-        return host.ui.playtest_running;
+    PLAYTEST_RUNNING_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioIsPointInEditorJoystickZone<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    x_px: jfloat,
+    y_px: jfloat,
+) -> jboolean {
+    if let Ok(z) = editor_joystick_zone().lock() {
+        let (allowed, min_x, min_y, max_x, max_y) = *z;
+        return allowed && x_px >= min_x && x_px <= max_x && y_px >= min_y && y_px <= max_y;
     }
     false
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetEditorJoystick<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    active: jboolean,
+    origin_x_px: jfloat,
+    origin_y_px: jfloat,
+    dx: jfloat,
+    dy: jfloat,
+) {
+    if let Ok(mut st) = editor_joystick_state().lock() {
+        *st = (
+            active,
+            origin_x_px,
+            origin_y_px,
+            dx.clamp(-1.0, 1.0),
+            dy.clamp(-1.0, 1.0),
+        );
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -5411,10 +5539,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioWantsMultili
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    if let Ok(host) = studio_host().lock() {
-        return host.ui.wants_multiline_ime();
-    }
-    false
+    WANTS_MULTILINE_IME_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[unsafe(no_mangle)]

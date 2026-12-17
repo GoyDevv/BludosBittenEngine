@@ -192,7 +192,7 @@ impl Default for StudioSettings {
 
             render_scale: 1.0,
             shadow_enabled: true,
-            shadow_bias: 0.0018,
+            shadow_bias: 0.0001,
             bloom_enabled: true,
             bloom_intensity: 0.35,
             tonemap_mode: 0,
@@ -408,6 +408,11 @@ pub fn project_category_is_modified(ps: &ProjectSettings, category: SettingsCate
             ps.orientation != d.orientation
                 || ps.renderer_preference != d.renderer_preference
                 || ps.target_fps != d.target_fps
+                || ps.shadows_enabled != d.shadows_enabled
+                || ps.shadow_resolution != d.shadow_resolution
+                || f32_differs(ps.shadow_distance, d.shadow_distance)
+                || f32_differs(ps.shadow_bias, d.shadow_bias)
+                || ps.soft_shadows != d.soft_shadows
         }
         SettingsCategory::Physics => {
             f32_differs(ps.gravity_y, d.gravity_y)
@@ -430,6 +435,11 @@ pub fn reset_project_category(ps: &mut ProjectSettings, category: SettingsCatego
             ps.orientation = d.orientation;
             ps.renderer_preference = d.renderer_preference;
             ps.target_fps = d.target_fps;
+            ps.shadows_enabled = d.shadows_enabled;
+            ps.shadow_resolution = d.shadow_resolution;
+            ps.shadow_distance = d.shadow_distance;
+            ps.shadow_bias = d.shadow_bias;
+            ps.soft_shadows = d.soft_shadows;
         }
         SettingsCategory::Physics => {
             ps.gravity_y = d.gravity_y;
@@ -1139,6 +1149,60 @@ fn render_project_category_content(
                 d.target_fps,
                 30..=240,
                 " fps",
+            );
+            render_section_header(ui, "Shadows");
+            changed |= setting_bool_row(
+                ui,
+                "Cast Shadows",
+                &mut project_settings.shadows_enabled,
+                d.shadows_enabled,
+            );
+            let mut res_label = match project_settings.shadow_resolution {
+                512 => "512".to_string(),
+                2048 => "2048".to_string(),
+                4096 => "4096".to_string(),
+                _ => "1024".to_string(),
+            };
+            let def_res_label = match d.shadow_resolution {
+                512 => "512",
+                2048 => "2048",
+                4096 => "4096",
+                _ => "1024",
+            };
+            if setting_string_combo_row(
+                ui,
+                "bbe_proj_shadow_res",
+                "Shadow Resolution",
+                &mut res_label,
+                def_res_label,
+                &["512", "1024", "2048", "4096"],
+            ) {
+                project_settings.shadow_resolution = res_label.parse::<u32>().unwrap_or(1024);
+                changed = true;
+            }
+            changed |= setting_slider_row(
+                ui,
+                "Shadow Distance",
+                &mut project_settings.shadow_distance,
+                d.shadow_distance,
+                12.0..=120.0,
+                1.0,
+                " m",
+            );
+            changed |= setting_slider_row(
+                ui,
+                "Shadow Bias",
+                &mut project_settings.shadow_bias,
+                d.shadow_bias,
+                0.0001..=0.01,
+                0.0001,
+                "",
+            );
+            changed |= setting_bool_row(
+                ui,
+                "Soft Shadows",
+                &mut project_settings.soft_shadows,
+                d.soft_shadows,
             );
             ui.add_space(6.0);
             let display_path = if project_path.trim().is_empty() {

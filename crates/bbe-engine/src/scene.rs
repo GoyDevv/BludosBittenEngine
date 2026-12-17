@@ -118,7 +118,7 @@ impl Default for SunLightNode {
             color_override: None,
             cast_shadows: true,
             shadow_distance: 80.0,
-            shadow_bias: 0.0006,
+            shadow_bias: 0.0001,
         }
     }
 }

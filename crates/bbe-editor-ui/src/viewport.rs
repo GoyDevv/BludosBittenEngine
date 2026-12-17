@@ -785,8 +785,54 @@ pub fn render_3d_viewport_overlay(
         ui.ctx().data_mut(|d| d.insert_temp(press_in_vp_id, false));
     }
 
+    render_editor_fly_joystick(studio, ui, vp_rect);
+
     if studio.show_stats {
         render_profiler_card(studio, ui, vp_rect, fps, backend_label);
+    }
+}
+
+fn render_editor_fly_joystick(studio: &BbeStudioUi, ui: &egui::Ui, vp_rect: Rect) {
+    if studio.playtest_running || vp_rect.width() < 150.0 || vp_rect.height() < 120.0 {
+        return;
+    }
+    let painter = ui.painter_at(vp_rect);
+    if studio.editor_joystick_active {
+        let origin = pos2(
+            studio.editor_joystick_origin_logical[0].clamp(vp_rect.left() + 44.0, vp_rect.right() - 44.0),
+            studio.editor_joystick_origin_logical[1].clamp(vp_rect.top() + 44.0, vp_rect.bottom() - 44.0),
+        );
+        let dx = studio.editor_joystick_axis[0].clamp(-1.0, 1.0);
+        let dy = studio.editor_joystick_axis[1].clamp(-1.0, 1.0);
+        let knob = origin + vec2(dx * 30.0, dy * 30.0);
+        painter.circle(
+            origin,
+            42.0,
+            Color32::from_rgba_unmultiplied(0, 0, 0, 72),
+            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 165)),
+        );
+        painter.circle(
+            knob,
+            18.0,
+            Color32::from_rgba_unmultiplied(10, 10, 12, 235),
+            Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 255)),
+        );
+    } else {
+        let rest_center = pos2(vp_rect.left() + 86.0, vp_rect.bottom() - 52.0);
+        if vp_rect.contains(rest_center) {
+            painter.circle(
+                rest_center,
+                32.0,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 36),
+                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 90)),
+            );
+            painter.circle(
+                rest_center,
+                14.0,
+                Color32::from_rgba_unmultiplied(10, 10, 12, 130),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 180)),
+            );
+        }
     }
 }
 

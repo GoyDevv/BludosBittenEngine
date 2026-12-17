@@ -780,7 +780,7 @@ impl Default for Physics3DProps {
 }
 
 fn default_shadow_bias() -> f32 {
-    0.0018
+    0.0001
 }
 
 fn default_shadow_distance() -> f32 {
@@ -1442,6 +1442,18 @@ impl Default for PostProcessSettings {
     }
 }
 
+fn default_shadows_enabled() -> bool {
+    true
+}
+
+fn default_shadow_resolution() -> u32 {
+    1024
+}
+
+fn default_soft_shadows() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
@@ -1450,6 +1462,16 @@ pub struct ProjectSettings {
     pub target_fps: u32,
     pub orientation: String,
     pub renderer_preference: String,
+    #[serde(default = "default_shadows_enabled")]
+    pub shadows_enabled: bool,
+    #[serde(default = "default_shadow_resolution")]
+    pub shadow_resolution: u32,
+    #[serde(default = "default_shadow_distance")]
+    pub shadow_distance: f32,
+    #[serde(default = "default_shadow_bias")]
+    pub shadow_bias: f32,
+    #[serde(default = "default_soft_shadows")]
+    pub soft_shadows: bool,
     #[serde(default)]
     pub gravity_y: f32,
     #[serde(default)]
@@ -1470,6 +1492,11 @@ impl Default for ProjectSettings {
             target_fps: 60,
             orientation: "Landscape".to_string(),
             renderer_preference: "Vulkan".to_string(),
+            shadows_enabled: default_shadows_enabled(),
+            shadow_resolution: default_shadow_resolution(),
+            shadow_distance: default_shadow_distance(),
+            shadow_bias: default_shadow_bias(),
+            soft_shadows: default_soft_shadows(),
             gravity_y: -9.81,
             solver_iterations: 8,
             fixed_timestep_hz: 60,

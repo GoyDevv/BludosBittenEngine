@@ -285,6 +285,9 @@ pub struct BbeStudioUi {
     pub gizmo_mode: GizmoMode,
     pub gizmo_space_local: bool,
     pub snap_enabled: bool,
+    pub editor_joystick_active: bool,
+    pub editor_joystick_origin_logical: [f32; 2],
+    pub editor_joystick_axis: [f32; 2],
     pub snap_popover_open: bool,
     pub camera_dist: f32,
     pub show_grid: bool,
@@ -421,6 +424,9 @@ impl BbeStudioUi {
             gizmo_mode: GizmoMode::Select,
             gizmo_space_local: false,
             snap_enabled: false,
+            editor_joystick_active: false,
+            editor_joystick_origin_logical: [0.0, 0.0],
+            editor_joystick_axis: [0.0, 0.0],
             snap_popover_open: false,
             camera_dist: 8.0,
             show_grid: true,
@@ -1759,16 +1765,18 @@ impl BbeStudioUi {
                 params.sun_angle_deg = az_deg;
                 params.time_of_day_hours = tod;
             }
-            params.cast_shadows = sun.light.cast_shadows && self.settings.shadow_enabled;
+            params.cast_shadows = sun.light.cast_shadows
+                && self.settings.shadow_enabled
+                && self.project_settings.shadows_enabled;
             params.shadow_bias = sun.light.shadow_bias.clamp(0.00005, 0.05);
             params.shadow_distance = sun.light.shadow_distance.clamp(4.0, 500.0);
         } else {
             params.sun_enabled = true;
             params.sun_intensity = 1.0;
             params.sun_color = [1.0, 0.96, 0.90];
-            params.cast_shadows = self.settings.shadow_enabled;
-            params.shadow_bias = 0.002;
-            params.shadow_distance = 40.0;
+            params.cast_shadows = self.settings.shadow_enabled && self.project_settings.shadows_enabled;
+            params.shadow_bias = self.project_settings.shadow_bias.clamp(0.0001, 0.02);
+            params.shadow_distance = self.project_settings.shadow_distance.clamp(12.0, 120.0);
         }
 
         let pp = &self.scene.post_process;
@@ -1830,6 +1838,8 @@ impl BbeStudioUi {
         params.shading_mode = if self.wireframe { 1 } else { 0 };
         params.is_ortho = self.is_ortho;
         params.snap_enabled = self.snap_enabled;
+        params.shadow_resolution = self.project_settings.shadow_resolution.clamp(256, 4096);
+        params.soft_shadows = self.project_settings.soft_shadows;
         params.show_collider_wireframes =
             self.settings.show_collider_wireframes && !self.playtest_running;
         params.custom_postfx = self.custom_postfx.clone();
@@ -4866,6 +4876,13 @@ impl BbeStudioUi {
                 &mut export_requested,
             );
             if changed {
+                for node in &mut self.scene.nodes {
+                    if matches!(node.kind, NodeKind::SunLight | NodeKind::DirectionalLight) {
+                        node.light.cast_shadows = self.project_settings.shadows_enabled;
+                        node.light.shadow_bias = self.project_settings.shadow_bias.clamp(0.0001, 0.02);
+                        node.light.shadow_distance = self.project_settings.shadow_distance.clamp(12.0, 120.0);
+                    }
+                }
                 if let Err(e) = self
                     .storage
                     .save_project_settings(&proj_name, &self.project_settings)

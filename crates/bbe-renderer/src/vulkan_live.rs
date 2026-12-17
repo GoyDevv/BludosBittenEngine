@@ -483,6 +483,8 @@ pub struct LiveSceneParams {
     pub render_scale: f32,
     pub shadow_bias: f32,
     pub shadow_distance: f32,
+    pub shadow_resolution: u32,
+    pub soft_shadows: bool,
     pub gizmo_rotation_deg: [f32; 3],
     pub particles: Vec<LiveParticle>,
     pub particle_additive: bool,
@@ -568,6 +570,8 @@ impl PartialEq for LiveSceneParams {
             && self.render_scale == other.render_scale
             && self.shadow_bias == other.shadow_bias
             && self.shadow_distance == other.shadow_distance
+            && self.shadow_resolution == other.shadow_resolution
+            && self.soft_shadows == other.soft_shadows
             && self.gizmo_rotation_deg == other.gizmo_rotation_deg
             && self.particles == other.particles
             && self.particle_additive == other.particle_additive
@@ -649,8 +653,10 @@ impl Default for LiveSceneParams {
             camera_locked_to_selection: false,
             focus_lerp_speed: 10.0,
             render_scale: 1.0,
-            shadow_bias: 0.0018,
+            shadow_bias: 0.0001,
             shadow_distance: 36.0,
+            shadow_resolution: SHADOW_SIZE,
+            soft_shadows: true,
             gizmo_rotation_deg: [0.0, 0.0, 0.0],
             particles: Vec::new(),
             particle_additive: false,
@@ -1279,6 +1285,8 @@ pub struct VulkanLiveRenderer {
     shadow_img: ImageAlloc,
     shadow_rp: vk::RenderPass,
     shadow_fb: vk::Framebuffer,
+    shadow_depth_format: vk::Format,
+    shadow_size: u32,
     swapchain_rp: vk::RenderPass,
     pbr_ds_layout: vk::DescriptorSetLayout,
     material_ds_layout: vk::DescriptorSetLayout,
@@ -1670,12 +1678,13 @@ impl VulkanLiveRenderer {
             depth_format,
         )?;
 
+        let shadow_size = initial_params.shadow_resolution.clamp(256, 4096);
         let shadow_img = create_image(
             &instance,
             physical_device,
             &device,
-            SHADOW_SIZE,
-            SHADOW_SIZE,
+            shadow_size,
+            shadow_size,
             shadow_depth_format,
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::DEPTH,
@@ -1684,8 +1693,8 @@ impl VulkanLiveRenderer {
             &device,
             shadow_rp,
             &[shadow_img.view],
-            SHADOW_SIZE,
-            SHADOW_SIZE,
+            shadow_size,
+            shadow_size,
         )?;
 
         let mut gpu_custom_meshes: HashMap<String, GpuCachedCustomMesh> = HashMap::new();
@@ -3083,6 +3092,8 @@ impl VulkanLiveRenderer {
             shadow_img,
             shadow_rp,
             shadow_fb,
+            shadow_depth_format,
+            shadow_size,
             swapchain_rp,
             pbr_ds_layout,
             material_ds_layout,
@@ -3344,6 +3355,8 @@ impl VulkanLiveRenderer {
             self.params.render_scale = params.render_scale;
             self.params.shadow_bias = params.shadow_bias;
             self.params.shadow_distance = params.shadow_distance;
+            self.params.shadow_resolution = params.shadow_resolution;
+            self.params.soft_shadows = params.soft_shadows;
             self.params.gizmo_rotation_deg = params.gizmo_rotation_deg;
             if !self.params.particles.is_empty() || !params.particles.is_empty() {
                 self.params.particles.clone_from(&params.particles);
@@ -3369,6 +3382,10 @@ impl VulkanLiveRenderer {
         foreground_egui_start: Option<usize>,
     ) -> Result<(), String> {
         self.set_params_ref(params);
+        let desired_shadow_size = self.params.shadow_resolution.clamp(256, 4096);
+        if desired_shadow_size != self.shadow_size {
+            let _ = self.recreate_shadow_target(desired_shadow_size);
+        }
         self.render_frame_internal(
             pixels_per_point,
             textures_delta,
@@ -3376,6 +3393,54 @@ impl VulkanLiveRenderer {
             foreground_egui_start,
         )
         .map_err(|e| format!("{:?}", e))
+    }
+
+    fn recreate_shadow_target(&mut self, new_size: u32) -> Result<(), RenderError> {
+        let size = new_size.clamp(256, 4096);
+        if size == self.shadow_size {
+            return Ok(());
+        }
+        unsafe {
+            let _ = self.device.device_wait_idle();
+        }
+        let new_img = create_image(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            size,
+            size,
+            self.shadow_depth_format,
+            vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+            vk::ImageAspectFlags::DEPTH,
+        )?;
+        let new_fb = create_framebuffer(
+            &self.device,
+            self.shadow_rp,
+            &[new_img.view],
+            size,
+            size,
+        )?;
+        let old_fb = std::mem::replace(&mut self.shadow_fb, new_fb);
+        let old_img = std::mem::replace(&mut self.shadow_img, new_img);
+        unsafe {
+            self.device.destroy_framebuffer(old_fb, None);
+            destroy_image(&self.device, &old_img);
+            let shadow_img_info = [vk::DescriptorImageInfo::default()
+                .image_view(self.shadow_img.view)
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+            for i in 0..FRAMES_IN_FLIGHT {
+                let writes = [vk::WriteDescriptorSet::default()
+                    .dst_set(self.pbr_sets[i])
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&shadow_img_info)];
+                self.device.update_descriptor_sets(&writes, &[]);
+            }
+        }
+        self.shadow_size = size;
+        self.shadow_dirty = true;
+        self.last_shadow_key = None;
+        Ok(())
     }
 
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
@@ -4168,14 +4233,15 @@ impl VulkanLiveRenderer {
                             stencil: 0,
                         },
                     }];
+                    let cur_shadow_size = self.shadow_size;
                     let shadow_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(self.shadow_rp)
                         .framebuffer(self.shadow_fb)
                         .render_area(vk::Rect2D {
                             offset: vk::Offset2D { x: 0, y: 0 },
                             extent: vk::Extent2D {
-                                width: SHADOW_SIZE,
-                                height: SHADOW_SIZE,
+                                width: cur_shadow_size,
+                                height: cur_shadow_size,
                             },
                         })
                         .clear_values(&shadow_clear);
@@ -4188,6 +4254,23 @@ impl VulkanLiveRenderer {
                     let has_shadow_geo =
                         self.index_count > 0 || !custom_draw_indices.is_empty();
                     if self.params.cast_shadows && self.params.sun_enabled && has_shadow_geo {
+                        let s_vp = [vk::Viewport {
+                            x: 0.0,
+                            y: 0.0,
+                            width: cur_shadow_size as f32,
+                            height: cur_shadow_size as f32,
+                            min_depth: 0.0,
+                            max_depth: 1.0,
+                        }];
+                        let s_sc = [vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: cur_shadow_size,
+                                height: cur_shadow_size,
+                            },
+                        }];
+                        self.device.cmd_set_viewport(cmd, 0, &s_vp);
+                        self.device.cmd_set_scissor(cmd, 0, &s_sc);
                         self.device.cmd_bind_pipeline(
                             cmd,
                             vk::PipelineBindPoint::GRAPHICS,
@@ -6794,11 +6877,12 @@ fn build_uniforms(
         focus_center
     };
     let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
+    let shadow_res = params.shadow_resolution.clamp(256, 4096);
     let light_view_proj = compute_camera_following_shadow_matrix(
         shadow_focus,
         shadow_dir,
         shadow_dist,
-        SHADOW_SIZE,
+        shadow_res,
     );
 
     let exposure = params.exposure.max(0.05);
@@ -6909,7 +6993,12 @@ fn build_uniforms(
         light_view_proj: light_view_proj.to_cols_array_2d(),
         inv_view_proj: inv_view_proj_arr,
         camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
-        sun_dir: [light_dir.x, light_dir.y, light_dir.z, 1.0 / SHADOW_SIZE as f32],
+        sun_dir: [
+            light_dir.x,
+            light_dir.y,
+            light_dir.z,
+            if params.soft_shadows { 1.0 / shadow_res as f32 } else { 1.0e-5 },
+        ],
         sun_color: [
             sun_col.x,
             sun_col.y,
@@ -8316,6 +8405,9 @@ fn create_shadow_pipeline(
         .depth_write_enable(true)
         .depth_compare_op(vk::CompareOp::LESS);
     let blend = vk::PipelineColorBlendStateCreateInfo::default();
+    let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
+    let dynamic_state =
+        vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
     let info = [vk::GraphicsPipelineCreateInfo::default()
         .stages(&stages)
         .vertex_input_state(&vertex_input)
@@ -8325,6 +8417,7 @@ fn create_shadow_pipeline(
         .multisample_state(&multisample)
         .depth_stencil_state(&depth)
         .color_blend_state(&blend)
+        .dynamic_state(&dynamic_state)
         .layout(layout)
         .render_pass(render_pass)
         .subpass(0)];

@@ -290,15 +290,18 @@ pub fn pick_gizmo_axis_oriented(
             let mut best_t = f32::INFINITY;
 
             for (axis, dir) in axes {
-                let seg_start = orig + dir * (0.12 * gizmo_scale);
-                let seg_end = orig + dir * gizmo_scale;
-                let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, seg_start, seg_end);
-                if dist <= hit_radius
-                    && (dist < best_dist - 1e-5 || ((dist - best_dist).abs() <= 1e-5 && t < best_t))
-                {
-                    best_dist = dist;
-                    best_t = t;
-                    best_axis = axis;
+                for sign in [1.0_f32, -1.0_f32] {
+                    let seg_start = orig + dir * (sign * 0.10 * gizmo_scale);
+                    let seg_end = orig + dir * (sign * 1.06 * gizmo_scale);
+                    let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, seg_start, seg_end);
+                    if dist <= hit_radius
+                        && (dist < best_dist - 1e-5
+                            || ((dist - best_dist).abs() <= 1e-5 && t < best_t))
+                    {
+                        best_dist = dist;
+                        best_t = t;
+                        best_axis = axis;
+                    }
                 }
             }
 
@@ -347,15 +350,18 @@ pub fn pick_gizmo_axis_oriented(
             let mut best_t = f32::INFINITY;
 
             for (axis, dir) in axes {
-                let seg_start = orig + dir * (0.15 * gizmo_scale);
-                let seg_end = orig + dir * gizmo_scale;
-                let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, seg_start, seg_end);
-                if dist <= hit_radius
-                    && (dist < best_dist - 1e-5 || ((dist - best_dist).abs() <= 1e-5 && t < best_t))
-                {
-                    best_dist = dist;
-                    best_t = t;
-                    best_axis = axis;
+                for sign in [1.0_f32, -1.0_f32] {
+                    let seg_start = orig + dir * (sign * 0.12 * gizmo_scale);
+                    let seg_end = orig + dir * (sign * 1.02 * gizmo_scale);
+                    let (dist, t) = ray_segment_closest_distance(ray_o, ray_d, seg_start, seg_end);
+                    if dist <= hit_radius
+                        && (dist < best_dist - 1e-5
+                            || ((dist - best_dist).abs() <= 1e-5 && t < best_t))
+                    {
+                        best_dist = dist;
+                        best_t = t;
+                        best_axis = axis;
+                    }
                 }
             }
 
@@ -406,6 +412,28 @@ pub fn pick_gizmo_axis_oriented(
                         best_score = score;
                         best_t = ring_min_t;
                         best_axis = axis;
+                    }
+                }
+            }
+            if best_axis == GizmoAxis::None {
+                let dot_hit_radius = 0.11 * gizmo_scale;
+                for (axis, normal) in axes {
+                    let align = view_dir.dot(normal).abs();
+                    if align < 0.14 || align > 0.92 {
+                        continue;
+                    }
+                    for sign in [1.0_f32, -1.0_f32] {
+                        let dot_center = orig + normal * (sign * 1.08 * gizmo_scale);
+                        let (dist, t) =
+                            ray_segment_closest_distance(ray_o, ray_d, dot_center, dot_center);
+                        if dist <= dot_hit_radius
+                            && (dist < best_score - 1e-5
+                                || ((dist - best_score).abs() <= 1e-5 && t < best_t))
+                        {
+                            best_score = dist;
+                            best_t = t;
+                            best_axis = axis;
+                        }
                     }
                 }
             }

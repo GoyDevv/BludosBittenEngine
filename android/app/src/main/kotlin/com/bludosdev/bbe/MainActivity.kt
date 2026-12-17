@@ -76,6 +76,8 @@ object BbeNativeBridge {
     external fun studioOnPinchEnd()
     external fun studioTakePendingCrashReport(): String
     external fun studioGetActiveProjectName(): String
+    external fun studioIsPointInEditorJoystickZone(xPx: Float, yPx: Float): Boolean
+    external fun studioSetEditorJoystick(active: Boolean, originXPx: Float, originYPx: Float, dx: Float, dy: Float)
 }
 
 private sealed class ImportReadResult {
@@ -93,6 +95,9 @@ private class StudioSurfaceView(
     private var pinchId0 = MotionEvent.INVALID_POINTER_ID
     private var pinchId1 = MotionEvent.INVALID_POINTER_ID
     private var lastPinchSpan = 0f
+    private var editorJoyPointerId = MotionEvent.INVALID_POINTER_ID
+    private var editorJoyOriginX = 0f
+    private var editorJoyOriginY = 0f
     private var lastPinchCx = 0f
     private var lastPinchCy = 0f
     private var composingLength = 0
@@ -282,7 +287,38 @@ private class StudioSurfaceView(
         }
     }
 
+    private fun releaseEditorJoystick() {
+        if (editorJoyPointerId != MotionEvent.INVALID_POINTER_ID) {
+            editorJoyPointerId = MotionEvent.INVALID_POINTER_ID
+            BbeNativeBridge.studioSetEditorJoystick(false, 0f, 0f, 0f, 0f)
+        }
+    }
+
+    private fun updateEditorJoystick(px: Float, py: Float) {
+        val maxR = (42f * resources.displayMetrics.density).coerceAtLeast(36f)
+        val rawDx = px - editorJoyOriginX
+        val rawDy = py - editorJoyOriginY
+        val dist = hypot(rawDx, rawDy)
+        val clampedDx: Float
+        val clampedDy: Float
+        if (dist > maxR && dist > 1e-4f) {
+            clampedDx = rawDx / dist
+            clampedDy = rawDy / dist
+        } else {
+            clampedDx = rawDx / maxR
+            clampedDy = rawDy / maxR
+        }
+        BbeNativeBridge.studioSetEditorJoystick(
+            true,
+            editorJoyOriginX,
+            editorJoyOriginY,
+            clampedDx,
+            clampedDy
+        )
+    }
+
     private fun resetGestureState() {
+        releaseEditorJoystick()
         multiTouchActive = false
         suppressUntilAllUp = false
         primaryPointerId = MotionEvent.INVALID_POINTER_ID
@@ -310,6 +346,7 @@ private class StudioSurfaceView(
         }
         val playtestActive = BbeNativeBridge.studioIsPlaytestRunning()
         if (playtestActive) {
+            releaseEditorJoystick()
             if (multiTouchActive) {
                 BbeNativeBridge.studioOnPinchEnd()
             }
@@ -425,12 +462,40 @@ private class StudioSurfaceView(
             val pid = event.getPointerId(idx)
             val px = event.getX(idx)
             val py = event.getY(idx)
-            primaryPointerId = pid
-            BbeNativeBridge.studioOnPointerEvent(0, px, py, pid)
+            if (BbeNativeBridge.studioIsPointInEditorJoystickZone(px, py)) {
+                editorJoyPointerId = pid
+                editorJoyOriginX = px
+                editorJoyOriginY = py
+                BbeNativeBridge.studioSetEditorJoystick(true, px, py, 0f, 0f)
+            } else {
+                primaryPointerId = pid
+                BbeNativeBridge.studioOnPointerEvent(0, px, py, pid)
+            }
             return true
         }
 
         if (!multiTouchActive && masked == MotionEvent.ACTION_POINTER_DOWN && event.pointerCount >= 2) {
+            val newIdx = event.actionIndex
+            val newPid = event.getPointerId(newIdx)
+            val newPx = event.getX(newIdx)
+            val newPy = event.getY(newIdx)
+            if (editorJoyPointerId != MotionEvent.INVALID_POINTER_ID) {
+                if (primaryPointerId == MotionEvent.INVALID_POINTER_ID) {
+                    primaryPointerId = newPid
+                    BbeNativeBridge.studioOnPointerEvent(0, newPx, newPy, newPid)
+                }
+                return true
+            }
+            if (primaryPointerId != MotionEvent.INVALID_POINTER_ID
+                && BbeNativeBridge.studioIsPointInEditorJoystickZone(newPx, newPy)
+            ) {
+                editorJoyPointerId = newPid
+                editorJoyOriginX = newPx
+                editorJoyOriginY = newPy
+                BbeNativeBridge.studioSetEditorJoystick(true, newPx, newPy, 0f, 0f)
+                return true
+            }
+            releaseEditorJoystick()
             if (!suppressUntilAllUp) {
                 val cancelPid = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
                     primaryPointerId
@@ -547,36 +612,49 @@ private class StudioSurfaceView(
 
         when (masked) {
             MotionEvent.ACTION_MOVE -> {
-                val idx = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    event.findPointerIndex(primaryPointerId)
-                } else {
-                    0
+                if (editorJoyPointerId != MotionEvent.INVALID_POINTER_ID) {
+                    val joyIdx = event.findPointerIndex(editorJoyPointerId)
+                    if (joyIdx >= 0) {
+                        updateEditorJoystick(event.getX(joyIdx), event.getY(joyIdx))
+                    }
                 }
-                if (idx >= 0) {
-                    BbeNativeBridge.studioOnPointerEvent(
-                        2,
-                        event.getX(idx),
-                        event.getY(idx),
-                        event.getPointerId(idx)
-                    )
+                if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
+                    val idx = event.findPointerIndex(primaryPointerId)
+                    if (idx >= 0) {
+                        BbeNativeBridge.studioOnPointerEvent(
+                            2,
+                            event.getX(idx),
+                            event.getY(idx),
+                            primaryPointerId
+                        )
+                    }
                 }
             }
             MotionEvent.ACTION_UP -> {
-                val idx = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
-                    event.findPointerIndex(primaryPointerId)
-                } else {
-                    event.actionIndex
-                }
-                val pid = if (idx >= 0) event.getPointerId(idx) else primaryPointerId
+                val upPid = event.getPointerId(event.actionIndex)
+                val upX = event.getX(event.actionIndex)
+                val upY = event.getY(event.actionIndex)
+                val hadPrimary = primaryPointerId != MotionEvent.INVALID_POINTER_ID
+                val primaryUpIdx = if (hadPrimary) event.findPointerIndex(primaryPointerId) else -1
+                val primaryPid = primaryPointerId
                 resetGestureState()
-                if (idx >= 0) {
-                    BbeNativeBridge.studioOnPointerEvent(1, event.getX(idx), event.getY(idx), pid)
+                if (hadPrimary && primaryUpIdx >= 0) {
+                    BbeNativeBridge.studioOnPointerEvent(
+                        1,
+                        event.getX(primaryUpIdx),
+                        event.getY(primaryUpIdx),
+                        primaryPid
+                    )
+                } else if (hadPrimary && upPid == primaryPid) {
+                    BbeNativeBridge.studioOnPointerEvent(1, upX, upY, upPid)
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val idx = event.actionIndex
                 val pid = event.getPointerId(idx)
-                if (pid == primaryPointerId) {
+                if (pid == editorJoyPointerId) {
+                    releaseEditorJoystick()
+                } else if (pid == primaryPointerId) {
                     primaryPointerId = MotionEvent.INVALID_POINTER_ID
                     BbeNativeBridge.studioOnPointerEvent(1, event.getX(idx), event.getY(idx), pid)
                 }
