@@ -4,7 +4,8 @@ pub mod file_manager;
 pub mod mesh_import;
 
 pub use mesh_import::{
-    ExtractedTexture, ImportedLight, ImportedLightKind, ImportedMaterial, ImportedMesh,
+    ExtractedTexture, ImportedFilterMode, ImportedLight, ImportedLightKind, ImportedMaterial,
+    ImportedMesh, ImportedWrapMode,
     ImportedScene, ImportedSceneNode, ImportedSubMesh, load_glb_scene_bytes, load_gltf_scene_str,
     load_model_file, load_model_scene, load_model_scene_with_progress,
     load_obj_scene_str_with_base,

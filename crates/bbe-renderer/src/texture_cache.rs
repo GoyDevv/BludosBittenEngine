@@ -22,6 +22,68 @@ impl TextureColorSpace {
     }
 }
 
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum SamplerWrap {
+    #[default]
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat,
+}
+
+impl SamplerWrap {
+    pub fn vk_address_mode(self) -> vk::SamplerAddressMode {
+        match self {
+            Self::Repeat => vk::SamplerAddressMode::REPEAT,
+            Self::ClampToEdge => vk::SamplerAddressMode::CLAMP_TO_EDGE,
+            Self::MirroredRepeat => vk::SamplerAddressMode::MIRRORED_REPEAT,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub enum SamplerFilter {
+    #[default]
+    Linear,
+    Nearest,
+}
+
+impl SamplerFilter {
+    pub fn vk_filter(self) -> vk::Filter {
+        match self {
+            Self::Linear => vk::Filter::LINEAR,
+            Self::Nearest => vk::Filter::NEAREST,
+        }
+    }
+
+    pub fn vk_mipmap_mode(self) -> vk::SamplerMipmapMode {
+        match self {
+            Self::Linear => vk::SamplerMipmapMode::LINEAR,
+            Self::Nearest => vk::SamplerMipmapMode::NEAREST,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
+pub struct SamplerKey {
+    pub wrap_u: SamplerWrap,
+    pub wrap_v: SamplerWrap,
+    pub filter: SamplerFilter,
+}
+
+impl SamplerKey {
+    pub fn new(wrap_u: SamplerWrap, wrap_v: SamplerWrap, filter: SamplerFilter) -> Self {
+        Self {
+            wrap_u,
+            wrap_v,
+            filter,
+        }
+    }
+
+    pub fn anisotropy_enabled(self, max_anisotropy: f32) -> bool {
+        self.filter == SamplerFilter::Linear && max_anisotropy > 1.0
+    }
+}
+
 pub fn compute_mip_levels(width: u32, height: u32) -> u32 {
     let max_dim = width.max(height).max(1);
     (max_dim as f32).log2().floor() as u32 + 1
@@ -92,6 +154,8 @@ pub struct GpuTextureCache {
     flat_normal_default: GpuTexture,
     white_linear_default: GpuTexture,
     sampler: vk::Sampler,
+    samplers: HashMap<SamplerKey, vk::Sampler>,
+    max_anisotropy: f32,
     entries: HashMap<(String, TextureColorSpace), CachedTextureEntry>,
     failed_paths: HashSet<(String, TextureColorSpace)>,
     deferred_destroy: Vec<DeferredDestroyItem>,
@@ -215,12 +279,17 @@ impl GpuTextureCache {
             }
         };
 
+        let mut samplers = HashMap::new();
+        samplers.insert(SamplerKey::default(), sampler);
+
         Ok(Self {
             white_default,
             black_default,
             flat_normal_default,
             white_linear_default,
             sampler,
+            samplers,
+            max_anisotropy: clamped_anisotropy,
             entries: HashMap::new(),
             failed_paths: HashSet::new(),
             deferred_destroy: Vec::new(),
@@ -231,6 +300,31 @@ impl GpuTextureCache {
 
     pub fn sampler(&self) -> vk::Sampler {
         self.sampler
+    }
+
+    pub fn get_or_create_sampler(&mut self, device: &ash::Device, key: SamplerKey) -> vk::Sampler {
+        if let Some(&existing) = self.samplers.get(&key) {
+            return existing;
+        }
+        let use_aniso = key.anisotropy_enabled(self.max_anisotropy);
+        let sampler_ci = vk::SamplerCreateInfo::default()
+            .mag_filter(key.filter.vk_filter())
+            .min_filter(key.filter.vk_filter())
+            .mipmap_mode(key.filter.vk_mipmap_mode())
+            .address_mode_u(key.wrap_u.vk_address_mode())
+            .address_mode_v(key.wrap_v.vk_address_mode())
+            .address_mode_w(vk::SamplerAddressMode::REPEAT)
+            .anisotropy_enable(use_aniso)
+            .max_anisotropy(if use_aniso { self.max_anisotropy } else { 1.0 })
+            .min_lod(0.0)
+            .max_lod(vk::LOD_CLAMP_NONE);
+        match unsafe { device.create_sampler(&sampler_ci, None) } {
+            Ok(created) => {
+                self.samplers.insert(key, created);
+                created
+            }
+            Err(_) => self.sampler,
+        }
     }
 
     pub fn white_view(&self) -> vk::ImageView {
@@ -465,7 +559,9 @@ impl GpuTextureCache {
             destroy_gpu_texture(device, &self.flat_normal_default);
             destroy_gpu_texture(device, &self.black_default);
             destroy_gpu_texture(device, &self.white_default);
-            device.destroy_sampler(self.sampler, None);
+            for (_, smp) in self.samplers.drain() {
+                device.destroy_sampler(smp, None);
+            }
         }
     }
 }
@@ -1018,5 +1114,63 @@ mod tests {
             assert_eq!(r.buffer_offset % 4, 0);
         }
         assert_eq!(odd_buf.len(), (5 * 3 + 2 * 1 + 1 * 1) * 4);
+    }
+
+    #[test]
+    fn sampler_key_maps_wrap_filter_and_anisotropy_distinctly() {
+        use super::{SamplerFilter, SamplerKey, SamplerWrap};
+        use std::collections::HashSet;
+
+        assert_eq!(SamplerWrap::Repeat.vk_address_mode(), vk::SamplerAddressMode::REPEAT);
+        assert_eq!(
+            SamplerWrap::ClampToEdge.vk_address_mode(),
+            vk::SamplerAddressMode::CLAMP_TO_EDGE
+        );
+        assert_eq!(
+            SamplerWrap::MirroredRepeat.vk_address_mode(),
+            vk::SamplerAddressMode::MIRRORED_REPEAT
+        );
+        assert_eq!(SamplerFilter::Linear.vk_filter(), vk::Filter::LINEAR);
+        assert_eq!(SamplerFilter::Nearest.vk_filter(), vk::Filter::NEAREST);
+        assert_eq!(
+            SamplerFilter::Linear.vk_mipmap_mode(),
+            vk::SamplerMipmapMode::LINEAR
+        );
+        assert_eq!(
+            SamplerFilter::Nearest.vk_mipmap_mode(),
+            vk::SamplerMipmapMode::NEAREST
+        );
+
+        let linear_key = SamplerKey::new(
+            SamplerWrap::Repeat,
+            SamplerWrap::ClampToEdge,
+            SamplerFilter::Linear,
+        );
+        let nearest_key = SamplerKey::new(
+            SamplerWrap::Repeat,
+            SamplerWrap::ClampToEdge,
+            SamplerFilter::Nearest,
+        );
+        assert!(linear_key.anisotropy_enabled(8.0));
+        assert!(!linear_key.anisotropy_enabled(1.0));
+        assert!(!nearest_key.anisotropy_enabled(8.0));
+
+        let mut keys = HashSet::new();
+        for wu in [
+            SamplerWrap::Repeat,
+            SamplerWrap::ClampToEdge,
+            SamplerWrap::MirroredRepeat,
+        ] {
+            for wv in [
+                SamplerWrap::Repeat,
+                SamplerWrap::ClampToEdge,
+                SamplerWrap::MirroredRepeat,
+            ] {
+                for f in [SamplerFilter::Linear, SamplerFilter::Nearest] {
+                    keys.insert(SamplerKey::new(wu, wv, f));
+                }
+            }
+        }
+        assert_eq!(keys.len(), 18);
     }
 }

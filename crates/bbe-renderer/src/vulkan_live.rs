@@ -12,7 +12,7 @@ use crate::mesh::{
 use crate::pbr_shader::{
     DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_WGSL,
 };
-use crate::texture_cache::{GpuTextureCache, TextureColorSpace};
+use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
     POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, is_srgb_format, select_ao_format,
@@ -61,6 +61,8 @@ pub struct SceneObjectMaterial {
     pub emission_tex_path: Option<String>,
     pub normal_path: Option<String>,
     pub orm_path: Option<String>,
+    pub ao_path: Option<String>,
+    pub ao_strength: f32,
     pub opacity: f32,
     pub alpha_mode: u32,
     pub alpha_cutoff: f32,
@@ -68,6 +70,9 @@ pub struct SceneObjectMaterial {
     pub cast_shadows: bool,
     pub receive_shadows: bool,
     pub has_packed_ao: bool,
+    pub texture_wrap_u: SamplerWrap,
+    pub texture_wrap_v: SamplerWrap,
+    pub texture_filter: SamplerFilter,
 }
 
 impl Default for SceneObjectMaterial {
@@ -79,6 +84,8 @@ impl Default for SceneObjectMaterial {
             emission_tex_path: None,
             normal_path: None,
             orm_path: None,
+            ao_path: None,
+            ao_strength: 1.0,
             opacity: 1.0,
             alpha_mode: 0,
             alpha_cutoff: 0.5,
@@ -86,6 +93,9 @@ impl Default for SceneObjectMaterial {
             cast_shadows: true,
             receive_shadows: true,
             has_packed_ao: false,
+            texture_wrap_u: SamplerWrap::Repeat,
+            texture_wrap_v: SamplerWrap::Repeat,
+            texture_filter: SamplerFilter::Linear,
         }
     }
 }
@@ -97,6 +107,7 @@ pub struct PbrMaterialUniform {
     pub emission_color_strength: [f32; 4],
     pub tex_flags: [f32; 4],
     pub alpha_params: [f32; 4],
+    pub ao_params: [f32; 4],
 }
 
 impl Default for PbrMaterialUniform {
@@ -106,6 +117,7 @@ impl Default for PbrMaterialUniform {
             emission_color_strength: [0.0, 0.0, 0.0, 0.0],
             tex_flags: [0.0, 0.0, 0.0, 0.0],
             alpha_params: [1.0, 0.0, 0.5, 0.0],
+            ao_params: [0.0, 1.0, 0.0, 0.0],
         }
     }
 }
@@ -116,7 +128,7 @@ impl PbrMaterialUniform {
         has_albedo_tex: bool,
         has_emission_tex: bool,
     ) -> Self {
-        Self::from_material_full(mat, has_albedo_tex, has_emission_tex, false, false)
+        Self::from_material_with_ao(mat, has_albedo_tex, has_emission_tex, false, false, false)
     }
 
     pub fn from_material_full(
@@ -125,6 +137,24 @@ impl PbrMaterialUniform {
         has_emission_tex: bool,
         has_normal_tex: bool,
         has_orm_tex: bool,
+    ) -> Self {
+        Self::from_material_with_ao(
+            mat,
+            has_albedo_tex,
+            has_emission_tex,
+            has_normal_tex,
+            has_orm_tex,
+            false,
+        )
+    }
+
+    pub fn from_material_with_ao(
+        mat: &SceneObjectMaterial,
+        has_albedo_tex: bool,
+        has_emission_tex: bool,
+        has_normal_tex: bool,
+        has_orm_tex: bool,
+        has_ao_tex: bool,
     ) -> Self {
         Self {
             albedo_tint: [1.0, 1.0, 1.0, 1.0],
@@ -145,6 +175,12 @@ impl PbrMaterialUniform {
                 mat.alpha_mode.min(2) as f32,
                 mat.alpha_cutoff.clamp(0.0, 1.0),
                 if mat.has_packed_ao { 1.0 } else { 0.0 },
+            ],
+            ao_params: [
+                if has_ao_tex { 1.0 } else { 0.0 },
+                mat.ao_strength.clamp(0.0, 1.0),
+                0.0,
+                0.0,
             ],
         }
     }
@@ -837,10 +873,12 @@ struct SceneDrawBatch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MaterialSlotViews {
+    sampler: vk::Sampler,
     albedo: vk::ImageView,
     emission: vk::ImageView,
     normal: vk::ImageView,
     orm: vk::ImageView,
+    ao: vk::ImageView,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -851,10 +889,15 @@ struct MaterialDedupKey {
     emission_tex_path: Option<String>,
     normal_path: Option<String>,
     orm_path: Option<String>,
+    ao_path: Option<String>,
+    ao_strength: u32,
     opacity: u32,
     alpha_mode: u32,
     alpha_cutoff: u32,
     has_packed_ao: bool,
+    texture_wrap_u: SamplerWrap,
+    texture_wrap_v: SamplerWrap,
+    texture_filter: SamplerFilter,
 }
 
 impl MaterialDedupKey {
@@ -870,10 +913,15 @@ impl MaterialDedupKey {
             emission_tex_path: mat.emission_tex_path.clone(),
             normal_path: mat.normal_path.clone(),
             orm_path: mat.orm_path.clone(),
+            ao_path: mat.ao_path.clone(),
+            ao_strength: mat.ao_strength.to_bits(),
             opacity: mat.opacity.to_bits(),
             alpha_mode: mat.alpha_mode,
             alpha_cutoff: mat.alpha_cutoff.to_bits(),
             has_packed_ao: mat.has_packed_ao,
+            texture_wrap_u: mat.texture_wrap_u,
+            texture_wrap_v: mat.texture_wrap_v,
+            texture_filter: mat.texture_filter,
         }
     }
 }
@@ -1878,6 +1926,11 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let material_ds_layout = unsafe {
             device
@@ -1899,7 +1952,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: total_mat_sets * 4,
+                descriptor_count: total_mat_sets * 5,
             },
         ];
         let material_ds_pool = unsafe {
@@ -1926,10 +1979,12 @@ impl VulkanLiveRenderer {
         let mut material_slot_views =
             [[None; MAX_MATERIAL_SLOTS]; FRAMES_IN_FLIGHT];
         let default_views = MaterialSlotViews {
+            sampler: texture_cache.sampler(),
             albedo: texture_cache.white_view(),
             emission: texture_cache.black_view(),
             normal: texture_cache.flat_normal_view(),
             orm: texture_cache.white_linear_view(),
+            ao: texture_cache.white_linear_view(),
         };
         for fi in 0..FRAMES_IN_FLIGHT {
             for slot in 0..MAX_MATERIAL_SLOTS {
@@ -1941,7 +1996,7 @@ impl VulkanLiveRenderer {
                     .offset((slot * MATERIAL_UBO_STRIDE) as u64)
                     .range(std::mem::size_of::<PbrMaterialUniform>() as u64)];
                 let smp_info =
-                    [vk::DescriptorImageInfo::default().sampler(texture_cache.sampler())];
+                    [vk::DescriptorImageInfo::default().sampler(default_views.sampler)];
                 let albedo_info = [vk::DescriptorImageInfo::default()
                     .image_view(default_views.albedo)
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -1953,6 +2008,9 @@ impl VulkanLiveRenderer {
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let orm_info = [vk::DescriptorImageInfo::default()
                     .image_view(default_views.orm)
+                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                let ao_info = [vk::DescriptorImageInfo::default()
+                    .image_view(default_views.ao)
                     .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
                 let mat_writes = [
                     vk::WriteDescriptorSet::default()
@@ -1985,6 +2043,11 @@ impl VulkanLiveRenderer {
                         .dst_binding(5)
                         .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                         .image_info(&orm_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(ds)
+                        .dst_binding(6)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&ao_info),
                 ];
                 unsafe { device.update_descriptor_sets(&mat_writes, &[]) };
             }
@@ -5002,10 +5065,15 @@ impl VulkanLiveRenderer {
                 || mat.emission_tex_path.is_some()
                 || mat.normal_path.is_some()
                 || mat.orm_path.is_some()
+                || mat.ao_path.is_some()
+                || (mat.ao_strength - 1.0).abs() > 1e-4
                 || mat.emission_strength > 0.0
                 || mat.alpha_mode != 0
                 || (mat.opacity - 1.0).abs() > 1e-4
                 || mat.has_packed_ao
+                || mat.texture_wrap_u != SamplerWrap::Repeat
+                || mat.texture_wrap_v != SamplerWrap::Repeat
+                || mat.texture_filter != SamplerFilter::Linear
         });
         if !needs_custom {
             return 0;
@@ -5080,12 +5148,32 @@ impl VulkanLiveRenderer {
             },
             None => (self.texture_cache.white_linear_view(), false),
         };
-        let mat_u = PbrMaterialUniform::from_material_full(
+        let (ao_view, has_ao) = match mat.ao_path.as_deref() {
+            Some(p) => match self.texture_cache.get_or_load_with_space(
+                &self.instance,
+                self.physical_device,
+                &self.device,
+                self.graphics_queue,
+                self.command_pool,
+                p,
+                TextureColorSpace::Linear,
+            ) {
+                Some(v) => (v, true),
+                None => (self.texture_cache.white_linear_view(), false),
+            },
+            None => (self.texture_cache.white_linear_view(), false),
+        };
+        let sampler = self.texture_cache.get_or_create_sampler(
+            &self.device,
+            SamplerKey::new(mat.texture_wrap_u, mat.texture_wrap_v, mat.texture_filter),
+        );
+        let mat_u = PbrMaterialUniform::from_material_with_ao(
             &mat,
             has_albedo,
             has_emission,
             has_normal,
             has_orm,
+            has_ao,
         );
         unsafe {
             let dst = self.material_ubos[fi]
@@ -5098,13 +5186,16 @@ impl VulkanLiveRenderer {
             );
         }
         let desired = MaterialSlotViews {
+            sampler,
             albedo: albedo_view,
             emission: emission_view,
             normal: normal_view,
             orm: orm_view,
+            ao: ao_view,
         };
         if self.material_slot_views[fi][slot] != Some(desired) {
             let ds = self.material_sets[fi][slot];
+            let smp_info = [vk::DescriptorImageInfo::default().sampler(desired.sampler)];
             let albedo_info = [vk::DescriptorImageInfo::default()
                 .image_view(desired.albedo)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -5117,7 +5208,15 @@ impl VulkanLiveRenderer {
             let orm_info = [vk::DescriptorImageInfo::default()
                 .image_view(desired.orm)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let ao_info = [vk::DescriptorImageInfo::default()
+                .image_view(desired.ao)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&smp_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(ds)
                     .dst_binding(2)
@@ -5138,6 +5237,11 @@ impl VulkanLiveRenderer {
                     .dst_binding(5)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&orm_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(ds)
+                    .dst_binding(6)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&ao_info),
             ];
             unsafe { self.device.update_descriptor_sets(&writes, &[]) };
             self.material_slot_views[fi][slot] = Some(desired);
@@ -6203,10 +6307,15 @@ fn should_use_object_batches(params: &LiveSceneParams) -> bool {
             || mat.emission_tex_path.is_some()
             || mat.normal_path.is_some()
             || mat.orm_path.is_some()
+            || mat.ao_path.is_some()
+            || mat.has_packed_ao
             || mat.emission_strength > 0.0
             || mat.alpha_mode != 0
             || mat.double_sided
             || (mat.opacity - 1.0).abs() > 1e-4
+            || mat.texture_wrap_u != SamplerWrap::Repeat
+            || mat.texture_wrap_v != SamplerWrap::Repeat
+            || mat.texture_filter != SamplerFilter::Linear
     })
 }
 
@@ -8581,7 +8690,7 @@ mod tests {
 
     #[test]
     fn material_uniform_alignment_and_scene_draw_batches_match_objects() {
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 64);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 80);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
 
         let def_mat = super::SceneObjectMaterial::default();
@@ -8894,7 +9003,7 @@ mod tests {
         assert!(std::mem::size_of::<super::ObjectPushConstants>() <= 128);
         assert_eq!(std::mem::size_of::<super::OutlinePushConstants>(), 64);
         assert_eq!(std::mem::size_of::<super::ParticleUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 64);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 80);
         assert_eq!(super::DEBUG_LINE_MAX_VERTICES, 32768);
 
         let mat_default = super::SceneObjectMaterial::default();
@@ -9050,5 +9159,37 @@ mod tests {
             target + bbe_core::Vec3::new(0.0, 5000.0, 0.0),
             0.5
         ));
+    }
+
+    #[test]
+    fn separate_ao_uniform_and_sampler_dedup_key_behave_as_expected() {
+        use crate::texture_cache::{SamplerFilter, SamplerWrap};
+
+        let mut mat = super::SceneObjectMaterial::default();
+        mat.ao_path = Some("textures/ao.png".to_string());
+        mat.ao_strength = 0.65;
+        mat.texture_wrap_u = SamplerWrap::ClampToEdge;
+        mat.texture_wrap_v = SamplerWrap::MirroredRepeat;
+        mat.texture_filter = SamplerFilter::Nearest;
+
+        let u = super::PbrMaterialUniform::from_material_with_ao(
+            &mat, true, false, false, false, true,
+        );
+        assert!((u.ao_params[0] - 1.0).abs() < 1e-6);
+        assert!((u.ao_params[1] - 0.65).abs() < 1e-6);
+
+        let key_a = super::MaterialDedupKey::from_material(&mat);
+        let mut mat_b = mat.clone();
+        mat_b.texture_filter = SamplerFilter::Linear;
+        let key_b = super::MaterialDedupKey::from_material(&mat_b);
+        assert_ne!(key_a, key_b);
+
+        let mut mat_c = mat.clone();
+        mat_c.ao_strength = 0.25;
+        assert_ne!(key_a, super::MaterialDedupKey::from_material(&mat_c));
+
+        let mut params = LiveSceneParams::default();
+        params.object_materials.insert(1, mat);
+        assert!(super::should_use_object_batches(&params));
     }
 }

@@ -63,6 +63,21 @@ impl Default for TextureTransform {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ImportedWrapMode {
+    #[default]
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum ImportedFilterMode {
+    #[default]
+    Linear,
+    Nearest,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedMaterial {
     pub name: String,
@@ -89,6 +104,9 @@ pub struct ImportedMaterial {
     pub has_packed_ao: bool,
     pub uv_transform: Option<TextureTransform>,
     pub uv_tex_coord: usize,
+    pub wrap_u: ImportedWrapMode,
+    pub wrap_v: ImportedWrapMode,
+    pub filter: ImportedFilterMode,
     pub custom_properties: BTreeMap<String, String>,
 }
 
@@ -119,6 +137,9 @@ impl Default for ImportedMaterial {
             has_packed_ao: false,
             uv_transform: None,
             uv_tex_coord: 0,
+            wrap_u: ImportedWrapMode::Repeat,
+            wrap_v: ImportedWrapMode::Repeat,
+            filter: ImportedFilterMode::Linear,
             custom_properties: BTreeMap::new(),
         }
     }
@@ -2160,10 +2181,28 @@ fn extract_gltf_all_materials_and_textures(
     }
 
     let textures_arr = root.get_array("textures").unwrap_or(&[]);
+    let samplers_arr = root.get_array("samplers").unwrap_or(&[]);
     let materials_arr = root.get_array("materials").unwrap_or(&[]);
     if materials_arr.is_empty() {
         return (Vec::new(), embedded_textures);
     }
+
+    let resolve_sampler =
+        |tex_info: Option<&JsonValue>| -> Option<(ImportedWrapMode, ImportedWrapMode, ImportedFilterMode)> {
+            let info = tex_info?;
+            let tex_idx = info.get_usize("index")?;
+            let tex_obj = textures_arr.get(tex_idx)?;
+            let sampler_idx = tex_obj.get_usize("sampler")?;
+            let sampler_obj = samplers_arr.get(sampler_idx)?;
+            Some((
+                parse_gltf_wrap_mode(sampler_obj.get_usize("wrapS")),
+                parse_gltf_wrap_mode(sampler_obj.get_usize("wrapT")),
+                parse_gltf_filter_mode(
+                    sampler_obj.get_usize("magFilter"),
+                    sampler_obj.get_usize("minFilter"),
+                ),
+            ))
+        };
 
     let resolve_tex =
         |tex_info: Option<&JsonValue>| -> (Option<usize>, Option<String>, Option<usize>) {
@@ -2206,6 +2245,11 @@ fn extract_gltf_all_materials_and_textures(
         let mut base_color_tc: Option<usize> = None;
         let mut fallback_tf: Option<TextureTransform> = None;
         let mut fallback_tc: Option<usize> = None;
+        let mut has_albedo_tex_obj = false;
+        let mut albedo_sampler: Option<(ImportedWrapMode, ImportedWrapMode, ImportedFilterMode)> =
+            None;
+        let mut fallback_sampler: Option<(ImportedWrapMode, ImportedWrapMode, ImportedFilterMode)> =
+            None;
 
         let mut record_tex_info =
             |tex_info: Option<&JsonValue>, is_base_color: bool| {
@@ -2245,12 +2289,19 @@ fn extract_gltf_all_materials_and_textures(
             }
             let base_tex_obj = pbr.get_object("baseColorTexture");
             record_tex_info(base_tex_obj, true);
+            if base_tex_obj.is_some() {
+                has_albedo_tex_obj = true;
+                albedo_sampler = resolve_sampler(base_tex_obj);
+            }
             let (albedo_idx, albedo_rel, _) = resolve_tex(base_tex_obj);
             mat.albedo_tex_index = albedo_idx;
             mat.albedo_rel_path = albedo_rel;
 
             let mr_tex_obj = pbr.get_object("metallicRoughnessTexture");
             record_tex_info(mr_tex_obj, false);
+            if fallback_sampler.is_none() {
+                fallback_sampler = resolve_sampler(mr_tex_obj);
+            }
             let (orm_idx, orm_rel, orm_img) = resolve_tex(mr_tex_obj);
             mat.orm_tex_index = orm_idx;
             mat.orm_rel_path = orm_rel;
@@ -2264,14 +2315,74 @@ fn extract_gltf_all_materials_and_textures(
             mat.roughness = pbr.get_f32("roughnessFactor").unwrap_or(1.0).clamp(0.0, 1.0);
         }
 
+        if let Some(sg) = mat_json
+            .get_object("extensions")
+            .and_then(|e| e.get_object("KHR_materials_pbrSpecularGlossiness"))
+        {
+            if let Some(df) = sg.get_array("diffuseFactor") {
+                if df.len() >= 4 {
+                    if let (Some(r), Some(g), Some(b), Some(a)) = (
+                        df[0].as_f32(),
+                        df[1].as_f32(),
+                        df[2].as_f32(),
+                        df[3].as_f32(),
+                    ) {
+                        mat.base_color = [r, g, b, a];
+                        mat.opacity = a.clamp(0.0, 1.0);
+                    }
+                }
+            }
+            let diff_tex_obj = sg.get_object("diffuseTexture");
+            if diff_tex_obj.is_some() {
+                record_tex_info(diff_tex_obj, true);
+                let (diff_idx, diff_rel, _) = resolve_tex(diff_tex_obj);
+                mat.albedo_tex_index = diff_idx;
+                mat.albedo_rel_path = diff_rel;
+                has_albedo_tex_obj = true;
+                albedo_sampler = resolve_sampler(diff_tex_obj);
+            }
+            let glossiness = sg.get_f32("glossinessFactor").unwrap_or(1.0).clamp(0.0, 1.0);
+            mat.roughness = (1.0 - glossiness).clamp(0.04, 1.0);
+            let mut sg_metallic = 0.0f32;
+            if let Some(sf) = sg.get_array("specularFactor") {
+                if sf.len() >= 3 {
+                    if let (Some(sr), Some(sg_c), Some(sb)) =
+                        (sf[0].as_f32(), sf[1].as_f32(), sf[2].as_f32())
+                    {
+                        let sr = sr.clamp(0.0, 1.0);
+                        let sg_c = sg_c.clamp(0.0, 1.0);
+                        let sb = sb.clamp(0.0, 1.0);
+                        mat.custom_properties.insert(
+                            "khr_specular_factor".to_string(),
+                            format!("{sr:.3},{sg_c:.3},{sb:.3}"),
+                        );
+                        let max_spec = sr.max(sg_c).max(sb);
+                        let diff_lum = 0.299 * mat.base_color[0]
+                            + 0.587 * mat.base_color[1]
+                            + 0.114 * mat.base_color[2];
+                        if max_spec > 0.5 && diff_lum < 0.3 {
+                            sg_metallic = ((max_spec - 0.5) * 2.0).clamp(0.0, 1.0);
+                        }
+                    }
+                }
+            }
+            mat.metallic = sg_metallic;
+        }
+
         let normal_tex_obj = mat_json.get_object("normalTexture");
         record_tex_info(normal_tex_obj, false);
+        if fallback_sampler.is_none() {
+            fallback_sampler = resolve_sampler(normal_tex_obj);
+        }
         let (normal_idx, normal_rel, _) = resolve_tex(normal_tex_obj);
         mat.normal_tex_index = normal_idx;
         mat.normal_rel_path = normal_rel;
 
         if let Some(occ_obj) = mat_json.get_object("occlusionTexture") {
             record_tex_info(Some(occ_obj), false);
+            if fallback_sampler.is_none() {
+                fallback_sampler = resolve_sampler(Some(occ_obj));
+            }
             let (occ_idx, occ_rel, occ_img) = resolve_tex(Some(occ_obj));
             mat.occlusion_tex_index = occ_idx;
             mat.occlusion_rel_path = occ_rel;
@@ -2284,9 +2395,23 @@ fn extract_gltf_all_materials_and_textures(
 
         let emissive_tex_obj = mat_json.get_object("emissiveTexture");
         record_tex_info(emissive_tex_obj, false);
+        if fallback_sampler.is_none() {
+            fallback_sampler = resolve_sampler(emissive_tex_obj);
+        }
         let (emissive_idx, emissive_rel, _) = resolve_tex(emissive_tex_obj);
         mat.emissive_tex_index = emissive_idx;
         mat.emissive_rel_path = emissive_rel;
+
+        let chosen_sampler = if has_albedo_tex_obj {
+            albedo_sampler
+        } else {
+            fallback_sampler
+        };
+        if let Some((wu, wv, flt)) = chosen_sampler {
+            mat.wrap_u = wu;
+            mat.wrap_v = wv;
+            mat.filter = flt;
+        }
 
         mat.uv_transform = base_color_tf.or(fallback_tf);
         mat.uv_tex_coord = base_color_tc
@@ -2326,6 +2451,27 @@ fn extract_gltf_all_materials_and_textures(
     }
 
     (materials, embedded_textures)
+}
+
+fn parse_gltf_wrap_mode(val: Option<usize>) -> ImportedWrapMode {
+    match val {
+        Some(33071) => ImportedWrapMode::ClampToEdge,
+        Some(33648) => ImportedWrapMode::MirroredRepeat,
+        _ => ImportedWrapMode::Repeat,
+    }
+}
+
+fn parse_gltf_filter_mode(mag: Option<usize>, min: Option<usize>) -> ImportedFilterMode {
+    if let Some(m) = mag {
+        return match m {
+            9728 => ImportedFilterMode::Nearest,
+            _ => ImportedFilterMode::Linear,
+        };
+    }
+    match min {
+        Some(9728 | 9984 | 9986) => ImportedFilterMode::Nearest,
+        _ => ImportedFilterMode::Linear,
+    }
 }
 
 fn extract_gltf_material_and_textures(
@@ -8109,6 +8255,168 @@ f 2/2 4/4 3/3
             }
         }
         out
+    }
+
+    #[test]
+    fn gltf_spec_gloss_separate_occlusion_and_sampler_modes() {
+        let mut bin = Vec::new();
+        let verts: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        for v in &verts {
+            for &f in v {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let uv0_off = bin.len();
+        let uvs0: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        for u in &uvs0 {
+            for &f in u {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let uv1_off = bin.len();
+        let uvs1: [[f32; 2]; 3] = [[0.5, 0.5], [1.0, 0.5], [0.5, 1.0]];
+        for u in &uvs1 {
+            for &f in u {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let idx_off = bin.len();
+        for idx in [0u16, 1, 2] {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let tex0_off = bin.len();
+        let png0: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bin.extend_from_slice(&png0);
+        let tex1_off = bin.len();
+        let png1: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0B];
+        bin.extend_from_slice(&png1);
+        let tex2_off = bin.len();
+        let png2: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0C];
+        bin.extend_from_slice(&png2);
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":6}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":8}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"}},
+                    {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}},
+                    {{"bufferView":3,"componentType":5123,"count":3,"type":"SCALAR"}}
+                ],
+                "images":[
+                    {{"bufferView":4,"mimeType":"image/png","name":"diff"}},
+                    {{"bufferView":5,"mimeType":"image/png","name":"mr"}},
+                    {{"bufferView":6,"mimeType":"image/png","name":"ao_only"}}
+                ],
+                "samplers":[
+                    {{"wrapS":33071,"wrapT":33648,"magFilter":9728,"minFilter":9984}},
+                    {{"wrapS":10497,"wrapT":10497,"magFilter":9729,"minFilter":9987}}
+                ],
+                "textures":[
+                    {{"source":0,"sampler":0}},
+                    {{"source":1,"sampler":1}},
+                    {{"source":2,"sampler":1}}
+                ],
+                "materials":[
+                    {{
+                        "name":"SpecGlossMat",
+                        "extensions":{{
+                            "KHR_materials_pbrSpecularGlossiness":{{
+                                "diffuseFactor":[0.8,0.4,0.2,0.75],
+                                "glossinessFactor":0.6,
+                                "specularFactor":[0.1,0.1,0.1],
+                                "diffuseTexture":{{
+                                    "index":0,
+                                    "texCoord":1,
+                                    "extensions":{{
+                                        "KHR_texture_transform":{{"offset":[0.25,0.5],"scale":[2.0,2.0]}}
+                                    }}
+                                }}
+                            }}
+                        }}
+                    }},
+                    {{
+                        "name":"SeparateAoMat",
+                        "pbrMetallicRoughness":{{
+                            "baseColorFactor":[0.9,0.9,0.9,1.0],
+                            "metallicRoughnessTexture":{{"index":1}}
+                        }},
+                        "occlusionTexture":{{"index":2,"strength":0.65}}
+                    }},
+                    {{
+                        "name":"SpecGlossMetal",
+                        "extensions":{{
+                            "KHR_materials_pbrSpecularGlossiness":{{
+                                "diffuseFactor":[0.05,0.05,0.05,1.0],
+                                "glossinessFactor":0.9,
+                                "specularFactor":[0.95,0.85,0.6]
+                            }}
+                        }}
+                    }}
+                ],
+                "meshes":[
+                    {{"name":"M0","primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2}},"indices":3,"material":0}}]}},
+                    {{"name":"M1","primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"indices":3,"material":1}}]}},
+                    {{"name":"M2","primitives":[{{"attributes":{{"POSITION":0,"TEXCOORD_0":1}},"indices":3,"material":2}}]}}
+                ]
+            }}"#,
+            bin.len(),
+            uv0_off,
+            uv1_off,
+            idx_off,
+            tex0_off,
+            tex1_off,
+            tex2_off,
+        );
+
+        let glb = wrap_glb(json, bin);
+        let scene = load_glb_scene_bytes(&glb, "SpecGlossAoSampler").unwrap();
+        assert_eq!(scene.materials.len(), 3);
+
+        let m0 = &scene.materials[0];
+        assert!((m0.base_color[0] - 0.8).abs() < 1e-5);
+        assert!((m0.base_color[1] - 0.4).abs() < 1e-5);
+        assert!((m0.base_color[2] - 0.2).abs() < 1e-5);
+        assert!((m0.opacity - 0.75).abs() < 1e-5);
+        assert!((m0.roughness - 0.4).abs() < 1e-5);
+        assert!((m0.metallic - 0.0).abs() < 1e-5);
+        assert_eq!(m0.albedo_tex_index, Some(0));
+        assert_eq!(m0.uv_tex_coord, 1);
+        assert!(m0.uv_transform.is_some());
+        assert_eq!(m0.wrap_u, ImportedWrapMode::ClampToEdge);
+        assert_eq!(m0.wrap_v, ImportedWrapMode::MirroredRepeat);
+        assert_eq!(m0.filter, ImportedFilterMode::Nearest);
+        let uv0_m0 = scene.submeshes[0].mesh.uvs[0];
+        assert!((uv0_m0[0] - (0.5 * 2.0 + 0.25)).abs() < 1e-5);
+        assert!((uv0_m0[1] - (0.5 * 2.0 + 0.5)).abs() < 1e-5);
+
+        let m1 = &scene.materials[1];
+        assert_eq!(m1.orm_tex_index, Some(1));
+        assert_eq!(m1.occlusion_tex_index, Some(2));
+        assert_ne!(m1.occlusion_tex_index, m1.orm_tex_index);
+        assert!(!m1.has_packed_ao);
+        assert!((m1.occlusion_strength - 0.65).abs() < 1e-5);
+        assert_eq!(m1.wrap_u, ImportedWrapMode::Repeat);
+        assert_eq!(m1.wrap_v, ImportedWrapMode::Repeat);
+        assert_eq!(m1.filter, ImportedFilterMode::Linear);
+
+        let m2 = &scene.materials[2];
+        assert!((m2.roughness - 0.1).abs() < 1e-5);
+        assert!(m2.metallic > 0.8);
+        assert!(m2.custom_properties.contains_key("khr_specular_factor"));
     }
 }
 

@@ -42,7 +42,8 @@ pub use skybox::{
 };
 pub use texture_cache::{
     DecodedTexture, GpuTexture, GpuTextureCache, MAX_CACHED_TEXTURES, MAX_TEXTURE_DIM,
-    TextureColorSpace, decode_image_bytes, decode_image_file,
+    SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace, decode_image_bytes,
+    decode_image_file,
 };
 pub use vulkan_live::{
     CustomPostFxPassSpec, DebugWireframeCollider, LiveParticle, LiveSceneParams, OutlineVertex,

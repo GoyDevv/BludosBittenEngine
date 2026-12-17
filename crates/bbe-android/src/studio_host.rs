@@ -1,16 +1,17 @@
 use bbe_assets::AssetKind;
 use bbe_assets::file_manager::{AssetFileKind, ClipboardMode, FileEntry, ProjectFileManager};
 use bbe_assets::mesh_import::{
-    ImportedLight, ImportedLightKind, ImportedMaterial, ImportedMesh, ImportedScene,
-    is_supported_model_extension, load_model_file, load_model_scene,
-    load_model_scene_with_progress,
+    ImportedFilterMode, ImportedLight, ImportedLightKind, ImportedMaterial, ImportedMesh,
+    ImportedScene, ImportedWrapMode, is_supported_model_extension, load_model_file,
+    load_model_scene, load_model_scene_with_progress,
 };
 use bbe_core::Vec3;
 use bbe_editor_ui::file_browser::{FileBrowserAction, FileBrowserEntry};
 use bbe_editor_ui::settings::StudioSettings;
 use bbe_editor_ui::{
     BbeStudioUi, BodyType3D, ColliderShapeKind, ImportProgressState, ImportRequestKind, NodeKind,
-    SceneDocument, ScriptTab, StudioAction, StudioFrameOutput, WorkspaceMode,
+    SceneDocument, SceneNode, ScriptTab, StudioAction, StudioFrameOutput, TextureFilterMode,
+    TextureWrapMode, WorkspaceMode,
 };
 use bbe_engine::export::{ExportManifestOptions, ExtraPakAsset};
 use bbe_engine::gizmo::{
@@ -20,7 +21,7 @@ use bbe_engine::gizmo::{
 use bbe_engine::playtest::{ChildColliderPayload, ModelColliderPayload, TriggerZoneConfig};
 use bbe_renderer::{
     CpuMesh, DebugWireframeCollider, LiveLight, LiveParticle, LiveSceneObject, LiveSceneParams,
-    SceneObjectMaterial,
+    SamplerFilter, SamplerWrap, SceneObjectMaterial,
 };
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
@@ -33,6 +34,117 @@ use std::time::Instant;
 
 static IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
 const MAX_CACHED_CUSTOM_MESHES: usize = 256;
+
+fn imported_wrap_to_editor(wrap: ImportedWrapMode) -> TextureWrapMode {
+    match wrap {
+        ImportedWrapMode::Repeat => TextureWrapMode::Repeat,
+        ImportedWrapMode::ClampToEdge => TextureWrapMode::ClampToEdge,
+        ImportedWrapMode::MirroredRepeat => TextureWrapMode::MirroredRepeat,
+    }
+}
+
+fn imported_filter_to_editor(filter: ImportedFilterMode) -> TextureFilterMode {
+    match filter {
+        ImportedFilterMode::Linear => TextureFilterMode::Linear,
+        ImportedFilterMode::Nearest => TextureFilterMode::Nearest,
+    }
+}
+
+fn editor_wrap_to_sampler(wrap: TextureWrapMode) -> SamplerWrap {
+    match wrap {
+        TextureWrapMode::Repeat => SamplerWrap::Repeat,
+        TextureWrapMode::ClampToEdge => SamplerWrap::ClampToEdge,
+        TextureWrapMode::MirroredRepeat => SamplerWrap::MirroredRepeat,
+    }
+}
+
+fn editor_filter_to_sampler(filter: TextureFilterMode) -> SamplerFilter {
+    match filter {
+        TextureFilterMode::Linear => SamplerFilter::Linear,
+        TextureFilterMode::Nearest => SamplerFilter::Nearest,
+    }
+}
+
+fn apply_imported_material_fields(
+    node: &mut SceneNode,
+    mat: &ImportedMaterial,
+    model_rel: &str,
+    extracted_tex_rels: &[String],
+) -> (usize, usize) {
+    let pick_tex = |idx_opt: Option<usize>, rel_opt: Option<&String>| -> Option<String> {
+        if let Some(idx) = idx_opt {
+            if let Some(p) = extracted_tex_rels.get(idx) {
+                if !p.is_empty() {
+                    return Some(p.clone());
+                }
+            }
+        }
+        rel_opt
+            .map(|r| resolve_rel_to_model(model_rel, r))
+            .filter(|s| !s.is_empty())
+    };
+    let albedo_tex = pick_tex(mat.albedo_tex_index, mat.albedo_rel_path.as_ref());
+    let normal_tex = pick_tex(mat.normal_tex_index, mat.normal_rel_path.as_ref());
+    let orm_tex = pick_tex(mat.orm_tex_index, mat.orm_rel_path.as_ref());
+    let ao_tex = if mat.has_packed_ao {
+        None
+    } else {
+        pick_tex(mat.occlusion_tex_index, mat.occlusion_rel_path.as_ref())
+    };
+    let emissive_tex = pick_tex(mat.emissive_tex_index, mat.emissive_rel_path.as_ref());
+
+    node.material.base_color = [
+        mat.base_color[0].clamp(0.0, 1.0),
+        mat.base_color[1].clamp(0.0, 1.0),
+        mat.base_color[2].clamp(0.0, 1.0),
+    ];
+    node.material.opacity = mat.opacity.clamp(0.0, 1.0);
+    node.material.alpha_mode = mat.alpha_mode.min(2);
+    node.material.alpha_cutoff = mat.alpha_cutoff.clamp(0.0, 1.0);
+    node.material.metallic = mat.metallic.clamp(0.0, 1.0);
+    node.material.roughness = mat.roughness.clamp(0.04, 1.0);
+    node.material.has_packed_ao = mat.has_packed_ao;
+    node.material.ao_strength = mat.occlusion_strength.clamp(0.0, 1.0);
+    node.material.texture_wrap_u = imported_wrap_to_editor(mat.wrap_u);
+    node.material.texture_wrap_v = imported_wrap_to_editor(mat.wrap_v);
+    node.material.texture_filter = imported_filter_to_editor(mat.filter);
+    node.mesh.double_sided = mat.double_sided;
+
+    let em_sum = mat.emissive[0] + mat.emissive[1] + mat.emissive[2];
+    if em_sum > 1e-4 {
+        node.material.emission_color = mat.emissive;
+        node.material.emission_strength = mat.emissive_strength.max(1.0);
+    }
+
+    let mut textures_applied = 0usize;
+    if albedo_tex.is_some() {
+        node.material.albedo_texture = albedo_tex;
+        textures_applied += 1;
+    }
+    if normal_tex.is_some() {
+        node.material.normal_texture = normal_tex;
+        textures_applied += 1;
+    }
+    if orm_tex.is_some() {
+        node.material.orm_texture = orm_tex;
+        textures_applied += 1;
+    }
+    if ao_tex.is_some() {
+        node.material.ao_map = ao_tex;
+        textures_applied += 1;
+    }
+    if emissive_tex.is_some() {
+        node.material.emission_texture = emissive_tex;
+        textures_applied += 1;
+    }
+
+    let mut custom_props_imported = 0usize;
+    for (k, v) in &mat.custom_properties {
+        node.custom_properties.insert(k.clone(), v.clone());
+        custom_props_imported += 1;
+    }
+    (textures_applied, custom_props_imported)
+}
 
 fn asset_kind_tag(kind: AssetFileKind) -> &'static str {
     match kind {
@@ -853,60 +965,11 @@ impl StudioHost {
         textures_applied: &mut usize,
         custom_props_imported: &mut usize,
     ) {
-        let pick_tex = |idx_opt: Option<usize>, rel_opt: Option<&String>| -> Option<String> {
-            if let Some(idx) = idx_opt {
-                if let Some(p) = extracted_tex_rels.get(idx) {
-                    if !p.is_empty() {
-                        return Some(p.clone());
-                    }
-                }
-            }
-            rel_opt
-                .map(|r| resolve_rel_to_model(model_rel, r))
-                .filter(|s| !s.is_empty())
-        };
-        let albedo_tex = pick_tex(mat.albedo_tex_index, mat.albedo_rel_path.as_ref());
-        let normal_tex = pick_tex(mat.normal_tex_index, mat.normal_rel_path.as_ref());
-        let orm_tex = pick_tex(mat.orm_tex_index, mat.orm_rel_path.as_ref());
-        let emissive_tex = pick_tex(mat.emissive_tex_index, mat.emissive_rel_path.as_ref());
         if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
-            node.material.base_color = [
-                mat.base_color[0].clamp(0.0, 1.0),
-                mat.base_color[1].clamp(0.0, 1.0),
-                mat.base_color[2].clamp(0.0, 1.0),
-            ];
-            node.material.opacity = mat.opacity.clamp(0.0, 1.0);
-            node.material.alpha_mode = mat.alpha_mode.min(2);
-            node.material.alpha_cutoff = mat.alpha_cutoff.clamp(0.0, 1.0);
-            node.material.metallic = mat.metallic.clamp(0.0, 1.0);
-            node.material.roughness = mat.roughness.clamp(0.04, 1.0);
-            node.material.has_packed_ao = mat.has_packed_ao;
-            node.mesh.double_sided = mat.double_sided;
-            let em_sum = mat.emissive[0] + mat.emissive[1] + mat.emissive[2];
-            if em_sum > 1e-4 {
-                node.material.emission_color = mat.emissive;
-                node.material.emission_strength = mat.emissive_strength.max(1.0);
-            }
-            if albedo_tex.is_some() {
-                node.material.albedo_texture = albedo_tex;
-                *textures_applied += 1;
-            }
-            if normal_tex.is_some() {
-                node.material.normal_texture = normal_tex;
-                *textures_applied += 1;
-            }
-            if orm_tex.is_some() {
-                node.material.orm_texture = orm_tex;
-                *textures_applied += 1;
-            }
-            if emissive_tex.is_some() {
-                node.material.emission_texture = emissive_tex;
-                *textures_applied += 1;
-            }
-            for (k, v) in &mat.custom_properties {
-                node.custom_properties.insert(k.clone(), v.clone());
-                *custom_props_imported += 1;
-            }
+            let (tex_count, prop_count) =
+                apply_imported_material_fields(node, mat, model_rel, extracted_tex_rels);
+            *textures_applied += tex_count;
+            *custom_props_imported += prop_count;
             *materials_applied += 1;
         }
     }
@@ -1439,48 +1502,8 @@ impl StudioHost {
             self.sync_file_browser();
         }
         if let Some(mat) = imported.material.as_ref() {
-            let pick_tex = |idx_opt: Option<usize>, rel_opt: Option<&String>| -> Option<String> {
-                if let Some(idx) = idx_opt {
-                    if let Some(p) = extracted_paths.get(idx) {
-                        if !p.is_empty() {
-                            return Some(p.clone());
-                        }
-                    }
-                }
-                rel_opt
-                    .map(|r| resolve_rel_to_model(dst_rel, r))
-                    .filter(|s| !s.is_empty())
-            };
-            let albedo_tex = pick_tex(mat.albedo_tex_index, mat.albedo_rel_path.as_ref());
-            let normal_tex = pick_tex(mat.normal_tex_index, mat.normal_rel_path.as_ref());
-            let orm_tex = pick_tex(mat.orm_tex_index, mat.orm_rel_path.as_ref());
-            let emissive_tex = pick_tex(mat.emissive_tex_index, mat.emissive_rel_path.as_ref());
             if let Some(node) = self.ui.scene.node_by_id_mut(node_id) {
-                node.material.base_color = [
-                    mat.base_color[0].clamp(0.0, 1.0),
-                    mat.base_color[1].clamp(0.0, 1.0),
-                    mat.base_color[2].clamp(0.0, 1.0),
-                ];
-                node.material.metallic = mat.metallic.clamp(0.0, 1.0);
-                node.material.roughness = mat.roughness.clamp(0.04, 1.0);
-                node.mesh.double_sided = mat.double_sided;
-                if albedo_tex.is_some() {
-                    node.material.albedo_texture = albedo_tex;
-                }
-                if normal_tex.is_some() {
-                    node.material.normal_texture = normal_tex;
-                }
-                if orm_tex.is_some() {
-                    node.material.orm_texture = orm_tex;
-                }
-                if emissive_tex.is_some() {
-                    node.material.emission_texture = emissive_tex;
-                }
-                let em_sum = mat.emissive[0] + mat.emissive[1] + mat.emissive[2];
-                if em_sum > 1e-4 {
-                    node.material.emission_color = mat.emissive;
-                    node.material.emission_strength = node.material.emission_strength.max(1.0);
-                }
+                let _ = apply_imported_material_fields(node, mat, dst_rel, &extracted_paths);
             }
         }
     }
@@ -2051,11 +2074,19 @@ impl StudioHost {
                 .orm_texture
                 .as_deref()
                 .and_then(resolve_tex);
+            let ao_path = node
+                .material
+                .ao_map
+                .as_deref()
+                .and_then(resolve_tex);
+            let ao_strength = node.material.ao_strength.clamp(0.0, 1.0);
             let emission_strength = node.material.emission_strength.max(0.0);
             if albedo_tex_path.is_some()
                 || emission_tex_path.is_some()
                 || normal_path.is_some()
                 || orm_path.is_some()
+                || ao_path.is_some()
+                || (ao_strength - 1.0).abs() > 1e-4
                 || emission_strength > 0.0
                 || node.mesh.double_sided
                 || !node.mesh.cast_shadow
@@ -2063,6 +2094,9 @@ impl StudioHost {
                 || node.material.has_packed_ao
                 || node.material.alpha_mode != 0
                 || node.material.opacity < 0.999
+                || node.material.texture_wrap_u != TextureWrapMode::Repeat
+                || node.material.texture_wrap_v != TextureWrapMode::Repeat
+                || node.material.texture_filter != TextureFilterMode::Linear
             {
                 params.object_materials.insert(
                     node.id as u64,
@@ -2073,6 +2107,8 @@ impl StudioHost {
                         emission_tex_path,
                         normal_path,
                         orm_path,
+                        ao_path,
+                        ao_strength,
                         opacity: node.material.opacity.clamp(0.0, 1.0),
                         alpha_mode: node.material.alpha_mode.min(2) as u32,
                         alpha_cutoff: node.material.alpha_cutoff.clamp(0.0, 1.0),
@@ -2080,6 +2116,9 @@ impl StudioHost {
                         cast_shadows: node.mesh.cast_shadow,
                         receive_shadows: node.mesh.receive_shadows,
                         has_packed_ao: node.material.has_packed_ao,
+                        texture_wrap_u: editor_wrap_to_sampler(node.material.texture_wrap_u),
+                        texture_wrap_v: editor_wrap_to_sampler(node.material.texture_wrap_v),
+                        texture_filter: editor_filter_to_sampler(node.material.texture_filter),
                     },
                 );
             }
@@ -5992,5 +6031,106 @@ f 5 7 8
         let _ = host.render_frame();
         assert_eq!(host.last_viewport_rect_logical, egui::Rect::NOTHING);
         assert!(host.egui_ctx.pointer_latest_pos().is_none());
+    }
+
+    #[test]
+    fn unified_material_application_and_sampler_ao_sync_match_across_import_paths() {
+        use super::{
+            ImportedFilterMode, ImportedMaterial, ImportedMesh, ImportedWrapMode,
+            ProjectFileManager, SamplerFilter, SamplerWrap, TextureFilterMode, TextureWrapMode,
+        };
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_task3_mat_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        host.file_manager = Some(ProjectFileManager::new(&tmp).expect("fm"));
+
+        let mut mat = ImportedMaterial {
+            name: "UnifiedMat".to_string(),
+            base_color: [0.4, 0.6, 0.8, 0.7],
+            opacity: 0.7,
+            alpha_mode: 2,
+            alpha_cutoff: 0.35,
+            metallic: 0.25,
+            roughness: 0.55,
+            emissive: [0.1, 0.5, 0.9],
+            emissive_strength: 2.5,
+            double_sided: true,
+            albedo_rel_path: Some("albedo.png".to_string()),
+            normal_rel_path: Some("normal.png".to_string()),
+            orm_rel_path: Some("orm.png".to_string()),
+            occlusion_rel_path: Some("ao.png".to_string()),
+            emissive_rel_path: Some("emit.png".to_string()),
+            occlusion_strength: 0.65,
+            has_packed_ao: false,
+            wrap_u: ImportedWrapMode::ClampToEdge,
+            wrap_v: ImportedWrapMode::MirroredRepeat,
+            filter: ImportedFilterMode::Nearest,
+            ..ImportedMaterial::default()
+        };
+        mat.custom_properties
+            .insert("khr_specular_factor".to_string(), "0.200,0.200,0.200".to_string());
+
+        let node_a = host.ui.scene.add_node(NodeKind::Mesh3D, None);
+        let node_b = host.ui.scene.add_node(NodeKind::Mesh3D, None);
+
+        let mut mats_applied = 0usize;
+        let mut tex_applied = 0usize;
+        let mut props_imported = 0usize;
+        host.apply_imported_material_to_node(
+            node_a,
+            &mat,
+            "models/prop.glb",
+            &[],
+            &mut mats_applied,
+            &mut tex_applied,
+            &mut props_imported,
+        );
+        assert_eq!(mats_applied, 1);
+        assert_eq!(tex_applied, 5);
+        assert_eq!(props_imported, 1);
+
+        let imported_mesh = ImportedMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0]; 3],
+            indices: vec![0, 1, 2],
+            bounds_min: [0.0; 3],
+            bounds_max: [1.0, 1.0, 0.0],
+            material: Some(mat),
+            embedded_textures: Vec::new(),
+        };
+        host.extract_and_apply_model_material("models/prop.glb", &imported_mesh, node_b);
+
+        let na = host.ui.scene.node_by_id(node_a).unwrap().clone();
+        let nb = host.ui.scene.node_by_id(node_b).unwrap().clone();
+        assert_eq!(na.material, nb.material);
+        assert_eq!(na.mesh.double_sided, nb.mesh.double_sided);
+        assert_eq!(na.custom_properties, nb.custom_properties);
+        assert_eq!(na.material.ao_map.as_deref(), Some("models/ao.png"));
+        assert!((na.material.ao_strength - 0.65).abs() < 1e-6);
+        assert_eq!(na.material.texture_wrap_u, TextureWrapMode::ClampToEdge);
+        assert_eq!(na.material.texture_wrap_v, TextureWrapMode::MirroredRepeat);
+        assert_eq!(na.material.texture_filter, TextureFilterMode::Nearest);
+
+        host.sync_object_materials(&mut scene.params);
+        let synced = scene
+            .params
+            .object_materials
+            .get(&(node_a as u64))
+            .expect("synced object material");
+        assert!(synced.ao_path.as_deref().is_some_and(|p| p.ends_with("models/ao.png")));
+        assert!((synced.ao_strength - 0.65).abs() < 1e-6);
+        assert_eq!(synced.texture_wrap_u, SamplerWrap::ClampToEdge);
+        assert_eq!(synced.texture_wrap_v, SamplerWrap::MirroredRepeat);
+        assert_eq!(synced.texture_filter, SamplerFilter::Nearest);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

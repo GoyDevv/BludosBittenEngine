@@ -518,6 +518,7 @@ struct MaterialUniform {
     emission_color_strength: vec4<f32>,
     tex_flags: vec4<f32>,
     alpha_params: vec4<f32>,
+    ao_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -552,6 +553,9 @@ var normal_tex: texture_2d<f32>;
 
 @group(1) @binding(5)
 var orm_tex: texture_2d<f32>;
+
+@group(1) @binding(6)
+var ao_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -790,13 +794,18 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     var rough = clamp(in.roughness, 0.045, 1.0);
     var metal = clamp(in.metallic, 0.0, 1.0);
     var mat_ao = 1.0;
+    let ao_strength = clamp(material.ao_params.y, 0.0, 1.0);
     if (material.tex_flags.w > 0.5) {
         let orm = textureSample(orm_tex, mat_sampler, mat_uv);
-        if (material.alpha_params.w > 0.5) {
-            mat_ao = orm.r;
+        if (material.alpha_params.w > 0.5 && material.ao_params.x <= 0.5) {
+            mat_ao = mix(1.0, orm.r, ao_strength);
         }
         rough = clamp(rough * orm.g, 0.045, 1.0);
         metal = clamp(metal * orm.b, 0.0, 1.0);
+    }
+    if (material.ao_params.x > 0.5) {
+        let ao_sample = textureSample(ao_tex, mat_sampler, mat_uv).r;
+        mat_ao = mix(1.0, ao_sample, ao_strength);
     }
 
     let mat_emit_strength = max(material.emission_color_strength.w, 0.0);
@@ -1080,6 +1089,9 @@ mod tests {
         assert!(PBR_TEXTURED_WGSL.contains("textureSample(albedo_tex"));
         assert!(PBR_TEXTURED_WGSL.contains("textureSample(normal_tex"));
         assert!(PBR_TEXTURED_WGSL.contains("textureSample(orm_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSample(ao_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("material.ao_params"));
+        assert!(PBR_TEXTURED_WGSL.contains("mix(1.0, ao_sample, ao_strength)"));
         assert!(PBR_TEXTURED_WGSL.contains("perturb_normal"));
     }
 

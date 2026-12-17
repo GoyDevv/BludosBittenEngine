@@ -199,6 +199,35 @@ fn default_alpha_cutoff() -> f32 {
     0.5
 }
 
+fn default_ao_strength() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextureWrapMode {
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat,
+}
+
+impl Default for TextureWrapMode {
+    fn default() -> Self {
+        Self::Repeat
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TextureFilterMode {
+    Linear,
+    Nearest,
+}
+
+impl Default for TextureFilterMode {
+    fn default() -> Self {
+        Self::Linear
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MaterialProps {
@@ -213,6 +242,10 @@ pub struct MaterialProps {
     #[serde(default)]
     pub orm_texture: Option<String>,
     #[serde(default)]
+    pub ao_map: Option<String>,
+    #[serde(default = "default_ao_strength")]
+    pub ao_strength: f32,
+    #[serde(default)]
     pub emission_texture: Option<String>,
     #[serde(default)]
     pub emission_color: [f32; 3],
@@ -226,6 +259,12 @@ pub struct MaterialProps {
     pub alpha_cutoff: f32,
     #[serde(default)]
     pub has_packed_ao: bool,
+    #[serde(default)]
+    pub texture_wrap_u: TextureWrapMode,
+    #[serde(default)]
+    pub texture_wrap_v: TextureWrapMode,
+    #[serde(default)]
+    pub texture_filter: TextureFilterMode,
 }
 
 impl Default for MaterialProps {
@@ -238,6 +277,8 @@ impl Default for MaterialProps {
             albedo_texture: None,
             normal_texture: None,
             orm_texture: None,
+            ao_map: None,
+            ao_strength: default_ao_strength(),
             emission_texture: None,
             emission_color: [0.0, 0.0, 0.0],
             emission_strength: 0.0,
@@ -245,6 +286,9 @@ impl Default for MaterialProps {
             alpha_mode: 0,
             alpha_cutoff: default_alpha_cutoff(),
             has_packed_ao: false,
+            texture_wrap_u: TextureWrapMode::Repeat,
+            texture_wrap_v: TextureWrapMode::Repeat,
+            texture_filter: TextureFilterMode::Linear,
         }
     }
 }
@@ -2660,6 +2704,11 @@ mod model_tests {
         assert_eq!(parsed.albedo_texture, None);
         assert_eq!(parsed.normal_texture, None);
         assert_eq!(parsed.orm_texture, None);
+        assert_eq!(parsed.ao_map, None);
+        assert!((parsed.ao_strength - 1.0).abs() < 1e-6);
+        assert_eq!(parsed.texture_wrap_u, TextureWrapMode::Repeat);
+        assert_eq!(parsed.texture_wrap_v, TextureWrapMode::Repeat);
+        assert_eq!(parsed.texture_filter, TextureFilterMode::Linear);
         assert_eq!(parsed.emission_texture, None);
         assert_eq!(parsed.emission_color, [0.0, 0.0, 0.0]);
         assert_eq!(parsed.emission_strength, 0.0);
@@ -2668,6 +2717,11 @@ mod model_tests {
         full.albedo_texture = Some("textures/brick_albedo.png".to_string());
         full.normal_texture = Some("textures/brick_normal.png".to_string());
         full.orm_texture = Some("textures/brick_orm.png".to_string());
+        full.ao_map = Some("textures/brick_ao.png".to_string());
+        full.ao_strength = 0.6;
+        full.texture_wrap_u = TextureWrapMode::ClampToEdge;
+        full.texture_wrap_v = TextureWrapMode::MirroredRepeat;
+        full.texture_filter = TextureFilterMode::Nearest;
         full.emission_texture = Some("textures/brick_emit.png".to_string());
         full.emission_color = [1.0, 0.5, 0.1];
         full.emission_strength = 4.25;
