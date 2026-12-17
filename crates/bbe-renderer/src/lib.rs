@@ -32,9 +32,10 @@ pub use mesh::{
 };
 pub use pbr::VulkanPbrOffscreenRenderer;
 pub use pbr_shader::{
-    DEBUG_LINE_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_WGSL,
+    DEBUG_LINE_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL,
+    PBR_TEXTURED_WGSL,
 };
-pub use postfx_pass::{POSTFX_WGSL, PostFxUniform};
+pub use postfx_pass::{POSTFX_WGSL, PostFxUniform, VolumetricUniform};
 pub use quirks::{DeviceQuirks, DeviceTier};
 pub use sdfgi::{
     AsyncSdfgiBaker, LiveSdfgiParams, SDFGI_SAMPLE_WGSL, SdfMaterial, SdfObject, SdfPrimitiveKind,
@@ -53,7 +54,8 @@ pub use texture_cache::{
     decode_image_file,
 };
 pub use vulkan_live::{
-    CustomPostFxPassSpec, DebugWireframeCollider, LiveParticle, LiveSceneParams, OutlineVertex,
+    CustomPostFxPassSpec, DebugWireframeCollider, LiveParticle, LiveSceneParams,
+    LiveVolumetricFogParams, OutlineVertex,
     PbrMaterialUniform, PlaytestCameraOverride, SceneObjectMaterial, VulkanLiveRenderer,
     build_selection_outline_mesh, format_material_diag_line, validate_custom_postfx_wgsl,
 };

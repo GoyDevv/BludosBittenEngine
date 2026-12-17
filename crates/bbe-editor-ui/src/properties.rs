@@ -258,7 +258,9 @@ pub fn render_properties_card_with_all_assets(
             .inner_margin(Margin::same(pad))
             .show(ui, |ui| {
                 if compact {
-                    ui.spacing_mut().item_spacing.y = 1.5;
+                    ui.spacing_mut().item_spacing.y = 3.5;
+                } else {
+                    ui.spacing_mut().item_spacing.y = 5.0;
                 }
                 ui.set_min_size(vec2(
                     (rect.width() - pad_f).max(40.0),
@@ -386,7 +388,7 @@ pub fn render_properties_card_with_all_assets(
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width());
-                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.spacing_mut().item_spacing.y = if compact { 3.5 } else { 5.0 };
                         let split_x = compute_inspector_split_x(ui);
                         match kind {
                             NodeKind::Environment => {
@@ -3936,6 +3938,170 @@ fn render_environment_properties(
         t
     }));
 
+    let vol_matches = matches_filter(filter, "Volumetric Fog")
+        || matches_filter(filter, "God Rays")
+        || matches_filter(filter, "Enable Volumetric")
+        || matches_filter(filter, "Preset")
+        || matches_filter(filter, "Density")
+        || matches_filter(filter, "Shaft Intensity")
+        || matches_filter(filter, "Anisotropy")
+        || matches_filter(filter, "Max Distance")
+        || matches_filter(filter, "Height Falloff")
+        || matches_filter(filter, "Fog Color");
+
+    if vol_matches {
+        track.merge(section_bar(
+            ui,
+            "prop_sec_volumetric_fog",
+            "Volumetric Fog",
+            true,
+            |ui| {
+                let mut t = EditTrack::default();
+                let vol_section_hit = matches_filter(filter, "Volumetric Fog")
+                    || matches_filter(filter, "God Rays");
+
+                if vol_section_hit || matches_filter(filter, "Enable Volumetric") {
+                    if kv_checkbox_row(
+                        ui,
+                        split_x,
+                        "Enable Volumetric",
+                        &mut env.volumetric_fog.enabled,
+                    ) {
+                        t.mark_discrete();
+                    }
+                }
+
+                if env.volumetric_fog.enabled {
+                    if vol_section_hit || matches_filter(filter, "Preset") {
+                        kv_row(ui, split_x, "Preset", |ui| {
+                            let preset_label = match env.volumetric_fog.preset {
+                                0 => "Performance",
+                                1 => "Balanced",
+                                2 => "High",
+                                3 => "Ultra",
+                                _ => "Custom",
+                            };
+                            let mut chosen = env.volumetric_fog.preset.min(4);
+                            ComboBox::from_id_salt("env_vol_fog_preset")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(preset_label)
+                                .show_ui(ui, |ui| {
+                                    for (idx, label) in [
+                                        (0_u32, "Performance"),
+                                        (1_u32, "Balanced"),
+                                        (2_u32, "High"),
+                                        (3_u32, "Ultra"),
+                                        (4_u32, "Custom"),
+                                    ] {
+                                        if ui.selectable_value(&mut chosen, idx, label).changed() {
+                                            env.volumetric_fog.apply_preset(chosen);
+                                            t.mark_discrete();
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    if vol_section_hit || matches_filter(filter, "Density") {
+                        let before = env.volumetric_fog.density;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Density",
+                            &mut env.volumetric_fog.density,
+                            0.002..=0.25,
+                            0.002,
+                            3,
+                            "",
+                        ));
+                        if (env.volumetric_fog.density - before).abs() > 1e-6 {
+                            env.volumetric_fog.preset = 4;
+                        }
+                    }
+
+                    if vol_section_hit || matches_filter(filter, "Shaft Intensity") {
+                        let before = env.volumetric_fog.shaft_intensity;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Shaft Intensity",
+                            &mut env.volumetric_fog.shaft_intensity,
+                            0.1..=4.0,
+                            0.05,
+                            2,
+                            "",
+                        ));
+                        if (env.volumetric_fog.shaft_intensity - before).abs() > 1e-6 {
+                            env.volumetric_fog.preset = 4;
+                        }
+                    }
+
+                    if vol_section_hit || matches_filter(filter, "Anisotropy") {
+                        let before = env.volumetric_fog.anisotropy;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Anisotropy",
+                            &mut env.volumetric_fog.anisotropy,
+                            0.0..=0.90,
+                            0.02,
+                            2,
+                            "",
+                        ));
+                        if (env.volumetric_fog.anisotropy - before).abs() > 1e-6 {
+                            env.volumetric_fog.preset = 4;
+                        }
+                    }
+
+                    if vol_section_hit || matches_filter(filter, "Max Distance") {
+                        let before = env.volumetric_fog.max_distance;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Max Distance",
+                            &mut env.volumetric_fog.max_distance,
+                            6.0..=150.0,
+                            1.0,
+                            0,
+                            "m",
+                        ));
+                        if (env.volumetric_fog.max_distance - before).abs() > 1e-6 {
+                            env.volumetric_fog.preset = 4;
+                        }
+                    }
+
+                    if vol_section_hit || matches_filter(filter, "Height Falloff") {
+                        let before = env.volumetric_fog.height_falloff;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Height Falloff",
+                            &mut env.volumetric_fog.height_falloff,
+                            0.0..=1.0,
+                            0.01,
+                            2,
+                            "",
+                        ));
+                        if (env.volumetric_fog.height_falloff - before).abs() > 1e-6 {
+                            env.volumetric_fog.preset = 4;
+                        }
+                    }
+
+                    if vol_section_hit || matches_filter(filter, "Fog Color") {
+                        if kv_color_row(ui, split_x, "Fog Color", env.volumetric_fog.color) {
+                            *pending_color_picker = Some((
+                                "Volumetric Fog Color".to_string(),
+                                ColorTarget::EnvVolumetricFogColor,
+                                env.volumetric_fog.color,
+                            ));
+                        }
+                    }
+                }
+                t
+            },
+        ));
+    }
+
     let sdfgi_matches = matches_filter(filter, "SDFGI")
         || matches_filter(filter, "Global Illumination")
         || matches_filter(filter, "Enable SDFGI")
@@ -3955,7 +4121,7 @@ fn render_environment_properties(
         track.merge(section_bar(
             ui,
             "prop_sec_sdfgi",
-            "SDFGI (Global Illumination)",
+            "Global Illumination (GI)",
             true,
             |ui| {
                 let mut t = EditTrack::default();
@@ -3963,7 +4129,7 @@ fn render_environment_properties(
                     || matches_filter(filter, "Global Illumination");
 
                 if sdfgi_section_hit || matches_filter(filter, "Enable SDFGI") {
-                    if kv_checkbox_row(ui, split_x, "Enable SDFGI", &mut env.sdfgi.enabled) {
+                    if kv_checkbox_row(ui, split_x, "Enable GI", &mut env.sdfgi.enabled) {
                         t.mark_discrete();
                     }
                 }
@@ -3972,7 +4138,7 @@ fn render_environment_properties(
                     if sdfgi_section_hit || matches_filter(filter, "Preset") {
                         kv_row(ui, split_x, "Preset", |ui| {
                             let preset_label = match env.sdfgi.preset {
-                                0 => "Ultra-Lite (Mali-G52)",
+                                0 => "Performance",
                                 1 => "Balanced",
                                 2 => "High",
                                 _ => "Custom",
@@ -3983,7 +4149,7 @@ fn render_environment_properties(
                                 .selected_text(preset_label)
                                 .show_ui(ui, |ui| {
                                     for (idx, label) in [
-                                        (0_u32, "Ultra-Lite (Mali-G52)"),
+                                        (0_u32, "Performance"),
                                         (1_u32, "Balanced"),
                                         (2_u32, "High"),
                                         (3_u32, "Custom"),
@@ -4062,7 +4228,7 @@ fn render_environment_properties(
                         kv_row(ui, split_x, "Voxel Grid", |ui| {
                             let voxel_label = match env.sdfgi.voxel_resolution {
                                 24 => "24 (Fast)".to_string(),
-                                32 => "32 (Ultra-Lite)".to_string(),
+                                32 => "32 (Performance)".to_string(),
                                 48 => "48 (Balanced)".to_string(),
                                 64 => "64 (High)".to_string(),
                                 other => format!("{other}"),
@@ -4073,7 +4239,7 @@ fn render_environment_properties(
                                 .show_ui(ui, |ui| {
                                     for (res, label) in [
                                         (24_u32, "24 (Fast)"),
-                                        (32_u32, "32 (Ultra-Lite)"),
+                                        (32_u32, "32 (Performance)"),
                                         (48_u32, "48 (Balanced)"),
                                         (64_u32, "64 (High)"),
                                     ] {
@@ -6014,8 +6180,10 @@ mod properties_tests {
             });
         });
         let texts_off = collect_texts(&out_off);
-        assert!(texts_off.iter().any(|t| t.contains("SDFGI (Global Illumination)")));
-        assert!(texts_off.iter().any(|t| t == "Enable SDFGI"));
+        assert!(texts_off.iter().any(|t| t.contains("Global Illumination (GI)")));
+        assert!(texts_off.iter().any(|t| t == "Enable GI"));
+        assert!(texts_off.iter().any(|t| t.contains("Volumetric Fog")));
+        assert!(texts_off.iter().any(|t| t == "Enable Volumetric"));
         assert!(!texts_off.iter().any(|t| t == "Preset"));
 
         studio.scene.environment.sdfgi.enabled = true;

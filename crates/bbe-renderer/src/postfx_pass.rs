@@ -79,6 +79,42 @@ impl Default for AoUniform {
     }
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct VolumetricUniform {
+    pub inv_view_proj: [[f32; 4]; 4],
+    pub light_view_proj: [[f32; 4]; 4],
+    pub camera_pos_steps: [f32; 4],
+    pub sun_dir_density: [f32; 4],
+    pub sun_color_g: [f32; 4],
+    pub fog_color_maxdist: [f32; 4],
+    pub height_params: [f32; 4],
+}
+
+impl Default for VolumetricUniform {
+    fn default() -> Self {
+        Self {
+            inv_view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            light_view_proj: [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ],
+            camera_pos_steps: [0.0, 2.0, 5.0, 16.0],
+            sun_dir_density: [0.4, 0.8, 0.4, 0.035],
+            sun_color_g: [1.0, 0.94, 0.82, 0.72],
+            fog_color_maxdist: [0.85, 0.90, 0.96, 48.0],
+            height_params: [0.0, 0.12, 0.0, 1.0],
+        }
+    }
+}
+
 pub fn is_srgb_format(format: vk::Format) -> bool {
     matches!(
         format,
@@ -855,6 +891,25 @@ var t_bloom: texture_2d<f32>;
 @group(0) @binding(5)
 var t_ao: texture_2d<f32>;
 
+struct VolumetricUniform {
+    inv_view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    camera_pos_steps: vec4<f32>,
+    sun_dir_density: vec4<f32>,
+    sun_color_g: vec4<f32>,
+    fog_color_maxdist: vec4<f32>,
+    height_params: vec4<f32>,
+};
+
+@group(0) @binding(6)
+var<uniform> vol: VolumetricUniform;
+
+@group(0) @binding(7)
+var t_shadow: texture_depth_2d;
+
+@group(0) @binding(8)
+var s_shadow: sampler;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local_uv: vec2<f32>,
@@ -1041,6 +1096,79 @@ fn hash12(p: vec2<f32>) -> f32 {
     return fract((p3.x + p3.y) * p3.z + d);
 }
 
+fn hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = max(1.0 + g2 - 2.0 * g * cos_theta, 0.02);
+    return (1.0 - g2) / (12.5663706 * denom * sqrt(denom));
+}
+
+fn sample_volumetric_shadow(world_pos: vec3<f32>) -> f32 {
+    let lclip = vol.light_view_proj * vec4<f32>(world_pos, 1.0);
+    if (lclip.w <= 1e-4) {
+        return 1.0;
+    }
+    let ndc = lclip.xyz / lclip.w;
+    let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    let s_depth = textureSampleLevel(t_shadow, s_shadow, suv, 0);
+    return select(0.0, 1.0, ndc.z - 0.0025 <= s_depth);
+}
+
+fn evaluate_volumetric_fog(local_uv: vec2<f32>, raw_depth: f32, frag_xy: vec2<f32>) -> vec4<f32> {
+    let cam_pos = vol.camera_pos_steps.xyz;
+    let max_steps = clamp(i32(vol.camera_pos_steps.w + 0.5), 8, 32);
+    let base_density = max(vol.sun_dir_density.w, 0.0);
+    let sun_dir = normalize(vol.sun_dir_density.xyz);
+    let g = clamp(vol.sun_color_g.w, -0.85, 0.92);
+    let max_dist = max(vol.fog_color_maxdist.w, 1.0);
+    let height_falloff = max(vol.height_params.y, 0.0);
+    let base_height = vol.height_params.z;
+    let sun_vis_fade = clamp(vol.height_params.w, 0.0, 1.0);
+
+    let ndc_xy = vec2<f32>(local_uv.x * 2.0 - 1.0, 1.0 - local_uv.y * 2.0);
+    let sample_z = clamp(raw_depth, 0.0001, 0.9999);
+    let world_h = vol.inv_view_proj * vec4<f32>(ndc_xy, sample_z, 1.0);
+    let world_p = world_h.xyz / max(abs(world_h.w), 1e-5);
+    let ray_vec = world_p - cam_pos;
+    let hit_dist = length(ray_vec);
+    let rd = ray_vec / max(hit_dist, 1e-4);
+    let march_dist = min(select(hit_dist, max_dist, raw_depth >= 0.9998), max_dist);
+    if (march_dist <= 0.05) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
+
+    let cos_theta = dot(rd, sun_dir);
+    let phase_sun = mix(0.0795775, hg_phase(cos_theta, g), 0.85) * 4.0 * 3.14159265;
+    let step_len = march_dist / f32(max_steps);
+    let jitter = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+
+    var transmittance = 1.0;
+    var scattered = vec3<f32>(0.0);
+    let sun_col = vol.sun_color_g.rgb * sun_vis_fade;
+    let amb_col = vol.fog_color_maxdist.rgb * 0.14;
+
+    for (var i = 0; i < 32; i = i + 1) {
+        if (i >= max_steps || transmittance < 0.015) {
+            break;
+        }
+        let t = (f32(i) + jitter) * step_len;
+        let p = cam_pos + rd * t;
+        let h_above = max(p.y - base_height, 0.0);
+        let rho = base_density * exp(-h_above * height_falloff);
+        if (rho > 1e-5) {
+            let vis = sample_volumetric_shadow(p);
+            let in_scatter = (sun_col * (phase_sun * vis) + amb_col) * rho;
+            let step_ext = exp(-rho * step_len);
+            let integ = (1.0 - step_ext) / max(rho, 1e-5);
+            scattered = scattered + transmittance * in_scatter * integ;
+            transmittance = transmittance * step_ext;
+        }
+    }
+    return vec4<f32>(scattered, clamp(transmittance, 0.0, 1.0));
+}
+
 @fragment
 fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
     let tonemap_mode = postfx.post_params_a.x;
@@ -1146,6 +1274,12 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         hdr = hdr * mix(1.0, ao_val, ao_weight);
     }
 
+    if (vol.height_params.x > 0.5 && vol.sun_dir_density.w > 0.0001) {
+        let vol_depth = sample_depth_raw(tex_uv);
+        let vol_res = evaluate_volumetric_fog(in.local_uv, vol_depth, in.pos.xy);
+        hdr = hdr * vol_res.a + vol_res.rgb;
+    }
+
     var bloom_add = vec3<f32>(0.0);
     if (bloom_int > 0.001) {
         bloom_add = textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb * bloom_int;
@@ -1209,7 +1343,7 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
 mod tests {
     use super::{
         AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
-        POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, is_srgb_format,
+        POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, VolumetricUniform, is_srgb_format,
     };
     use crate::shader::compile_wgsl;
     use ash::vk;
@@ -1242,6 +1376,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<BloomPassUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<AoUniform>(), 80);
         assert_eq!(std::mem::size_of::<AoUniform>() % 16, 0);
+        assert_eq!(std::mem::size_of::<VolumetricUniform>(), 208);
+        assert_eq!(std::mem::size_of::<VolumetricUniform>() % 16, 0);
         assert!(is_srgb_format(vk::Format::R8G8B8A8_SRGB));
         assert!(is_srgb_format(vk::Format::B8G8R8A8_SRGB));
         assert!(!is_srgb_format(vk::Format::R8G8B8A8_UNORM));

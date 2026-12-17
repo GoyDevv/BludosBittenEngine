@@ -78,6 +78,20 @@ fn build_gallery_scene() -> Vec<SdfObject> {
             material: aegean_teal,
         },
         SdfObject {
+            center: Vec3::new(4.10, 2.40, -0.30),
+            kind: SdfPrimitiveKind::Box {
+                half_extents: Vec3::new(0.14, 1.80, 0.08),
+            },
+            material: bronze_trim,
+        },
+        SdfObject {
+            center: Vec3::new(4.10, 2.55, -0.30),
+            kind: SdfPrimitiveKind::Box {
+                half_extents: Vec3::new(0.14, 0.08, 1.70),
+            },
+            material: bronze_trim,
+        },
+        SdfObject {
             center: Vec3::new(0.0, 4.95, -3.15),
             kind: SdfPrimitiveKind::Box {
                 half_extents: Vec3::new(4.6, 0.25, 1.65),
@@ -279,12 +293,84 @@ fn procedural_material(obj_idx: usize, base: SdfMaterial, p: Vec3) -> SdfMateria
     m
 }
 
+fn fast_volumetric_vis(objects: &[SdfObject], origin: Vec3, dir: Vec3, max_t: f32) -> f32 {
+    let mut t = 0.04_f32;
+    for _ in 0..24 {
+        let h = evaluate_scene_sdf(objects, origin + dir * t).0;
+        if h < 0.004 {
+            return 0.0;
+        }
+        t += h.max(0.08);
+        if t >= max_t {
+            return 1.0;
+        }
+    }
+    1.0
+}
+
+fn hg_phase(cos_theta: f32, g: f32) -> f32 {
+    let g2 = g * g;
+    let denom = (1.0 + g2 - 2.0 * g * cos_theta).max(0.02);
+    (1.0 - g2) / (4.0 * PI * denom * denom.sqrt())
+}
+
+fn eval_volumetric_fog(
+    objects: &[SdfObject],
+    ro: Vec3,
+    rd: Vec3,
+    hit_t: f32,
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    px: f32,
+    py: f32,
+    steps: u32,
+    density: f32,
+    shaft_intensity: f32,
+    anisotropy: f32,
+) -> (Vec3, f32) {
+    let max_dist = hit_t.min(18.0);
+    if max_dist <= 0.05 {
+        return (Vec3::ZERO, 1.0);
+    }
+    let step_len = max_dist / steps as f32;
+    let ign = (52.9829189_f32 * (px * 0.06711056 + py * 0.00583715).fract()).fract();
+    let cos_theta = rd.dot(sun_dir);
+    let phase_sun = (0.15 * (1.0 / (4.0 * PI)) + 0.85 * hg_phase(cos_theta, anisotropy)) * 4.0 * PI;
+    let fog_tint = Vec3::new(0.95, 0.86, 0.72);
+    let sun_col = sun_color * (shaft_intensity * 0.14);
+    let amb_col = fog_tint * 0.045;
+
+    let mut transmittance = 1.0_f32;
+    let mut scattered = Vec3::ZERO;
+    for i in 0..steps {
+        if transmittance < 0.015 {
+            break;
+        }
+        let t = (i as f32 + ign) * step_len;
+        let p = ro + rd * t;
+        let h_above = p.y.max(0.0);
+        let rho = density * (-h_above * 0.12).exp();
+        if rho > 1e-5 {
+            let vis = fast_volumetric_vis(objects, p, sun_dir, 14.0);
+            let in_scatter = (sun_col * (phase_sun * vis) + amb_col) * rho;
+            let step_ext = (-rho * step_len).exp();
+            let integ = (1.0 - step_ext) / rho.max(1e-5);
+            scattered += transmittance * in_scatter * integ;
+            transmittance *= step_ext;
+        }
+    }
+    (scattered, transmittance.clamp(0.0, 1.0))
+}
+
 fn shade_pixel(
     objects: &[SdfObject],
     sdfgi: &SdfgiVolume,
     ro: Vec3,
     rd: Vec3,
     enable_sdfgi: bool,
+    enable_volumetric: bool,
+    px: f32,
+    py: f32,
 ) -> Vec3 {
     let sky = |d: Vec3| {
         evaluate_sky_gradient(
@@ -296,8 +382,27 @@ fn shade_pixel(
         )
     };
 
-    let Some((t, obj_idx)) = raymarch(objects, ro, rd) else {
-        return sky(rd);
+    let hit = raymarch(objects, ro, rd);
+    let Some((t, obj_idx)) = hit else {
+        let mut sky_col = sky(rd);
+        if enable_volumetric {
+            let (scat, trans) = eval_volumetric_fog(
+                objects,
+                ro,
+                rd,
+                18.0,
+                sdfgi.sun_dir,
+                sdfgi.sun_color,
+                px,
+                py,
+                24,
+                0.068,
+                1.95,
+                0.76,
+            );
+            sky_col = sky_col * trans + scat;
+        }
+        return sky_col;
     };
 
     let p = ro + rd * t;
@@ -346,6 +451,24 @@ fn shade_pixel(
         let spec_energy = (1.0 - mat.roughness * 0.40).clamp(0.25, 1.0);
         color += kd_env * mat.albedo * (diffuse_gi / PI);
         color += f_env * specular_gi * spec_energy;
+    }
+
+    if enable_volumetric {
+        let (scat, trans) = eval_volumetric_fog(
+            objects,
+            ro,
+            rd,
+            t,
+            sdfgi.sun_dir,
+            sdfgi.sun_color,
+            px,
+            py,
+            24,
+            0.068,
+            1.95,
+            0.76,
+        );
+        color = color * trans + scat;
     }
 
     color
@@ -440,7 +563,12 @@ fn tonemap_to_rgba_image(hdr: &[Vec3], width: usize, height: usize, divider_x: O
     img
 }
 
-fn render_buffer(objects: &[SdfObject], sdfgi: &SdfgiVolume, split_x: Option<usize>) -> Vec<Vec3> {
+fn render_buffer(
+    objects: &[SdfObject],
+    sdfgi: &SdfgiVolume,
+    enable_gi: bool,
+    enable_volumetric: bool,
+) -> Vec<Vec3> {
     let cam_pos = Vec3::new(0.16, 2.12, 4.55);
     let cam_target = Vec3::new(-0.04, 1.48, -1.05);
     let forward = (cam_target - cam_pos).normalize();
@@ -472,10 +600,6 @@ fn render_buffer(objects: &[SdfObject], sdfgi: &SdfgiVolume, split_x: Option<usi
                     let y = start_y + local_y;
                     let row_offset = local_y * WIDTH;
                     for x in 0..WIDTH {
-                        let enable_gi = match split_x {
-                            Some(sx) => x >= sx,
-                            None => true,
-                        };
                         let mut accum = Vec3::ZERO;
                         for &(ox, oy) in &sub_offsets {
                             let u = ((x as f32 + 0.5 + ox) / WIDTH as f32) * 2.0 - 1.0;
@@ -484,7 +608,16 @@ fn render_buffer(objects: &[SdfObject], sdfgi: &SdfgiVolume, split_x: Option<usi
                                 + right * (u * aspect * fov_scale)
                                 + up * (v * fov_scale))
                                 .normalize();
-                            accum += shade_pixel(objects, sdfgi, cam_pos, rd, enable_gi);
+                            accum += shade_pixel(
+                                objects,
+                                sdfgi,
+                                cam_pos,
+                                rd,
+                                enable_gi,
+                                enable_volumetric,
+                                x as f32 + ox,
+                                y as f32 + oy,
+                            );
                         }
                         slice[row_offset + x] = accum * 0.25;
                     }
@@ -526,29 +659,29 @@ fn main() {
     let out_dir = PathBuf::from("/working_dir/c_faf722887b3feb68/artifacts/file_generation/ttl=63d/output");
     fs::create_dir_all(&out_dir).expect("failed to create output directory");
 
-    let hero_start = Instant::now();
-    let hero_hdr = render_buffer(&objects, &sdfgi, None);
-    let hero_img = tonemap_to_rgba_image(&hero_hdr, WIDTH, HEIGHT, None);
-    let hero_path = out_dir.join("bbe_sdfgi_showcase_v5.png");
-    hero_img.save(&hero_path).expect("failed to save hero showcase PNG");
-    let hero_ms = hero_start.elapsed().as_secs_f64() * 1000.0;
-
-    let cmp_start = Instant::now();
-    let cmp_hdr = render_buffer(&objects, &sdfgi, Some(WIDTH / 2));
-    let cmp_img = tonemap_to_rgba_image(&cmp_hdr, WIDTH, HEIGHT, Some(WIDTH / 2 - 1));
-    let cmp_path = out_dir.join("bbe_sdfgi_comparison_v5.png");
-    cmp_img.save(&cmp_path).expect("failed to save comparison PNG");
-    let cmp_ms = cmp_start.elapsed().as_secs_f64() * 1000.0;
+    let modes = [
+        ("01_before_no_gi.png", false, false),
+        ("02_after_gi_optimized.png", true, false),
+        ("03_volumetric_fog_godrays.png", false, true),
+        ("04_max_gi_plus_volumetric_fog.png", true, true),
+    ];
 
     let voxel_count = (voxel_dims[0] * voxel_dims[1] * voxel_dims[2]) as usize;
     let probe_count = (probe_dims[0] * probe_dims[1] * probe_dims[2]) as usize;
     let vram_bytes = sdfgi.gpu_memory_bytes();
-
-    println!("BBE Mobile SDFGI Showcase v5 Complete");
+    println!("BBE GI + Volumetric Fog Showcase");
     println!("  Voxel Grid: {}x{}x{} ({} voxels)", voxel_dims[0], voxel_dims[1], voxel_dims[2], voxel_count);
     println!("  Probe Cascade: {}x{}x{} ({} L1 SH probes, 3 bounces)", probe_dims[0], probe_dims[1], probe_dims[2], probe_count);
     println!("  Mali-G52 GPU VRAM Footprint: {} bytes ({:.2} KB)", vram_bytes, vram_bytes as f64 / 1024.0);
-    println!("  SDFGI Bake Time: {:.1} ms", bake_ms);
-    println!("  Hero Render (1280x720, 4x SSAA): {:.1} ms -> {}", hero_ms, hero_path.display());
-    println!("  Comparison Render (1280x720, 4x SSAA): {:.1} ms -> {}", cmp_ms, cmp_path.display());
+    println!("  GI Bake Time: {:.1} ms", bake_ms);
+
+    for (fname, gi_on, vol_on) in modes {
+        let t0 = Instant::now();
+        let hdr = render_buffer(&objects, &sdfgi, gi_on, vol_on);
+        let img = tonemap_to_rgba_image(&hdr, WIDTH, HEIGHT, None);
+        let out_path = out_dir.join(fname);
+        img.save(&out_path).expect("failed to save showcase PNG");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!("  Rendered {} (GI={}, Vol={}) in {:.1} ms", out_path.display(), gi_on, vol_on, ms);
+    }
 }

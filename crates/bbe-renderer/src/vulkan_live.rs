@@ -10,12 +10,14 @@ use crate::mesh::{
     PrimitiveShape, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
 };
 use crate::pbr_shader::{
-    DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_WGSL,
+    DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL,
+    PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL,
 };
 use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
-    POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, is_srgb_format, select_ao_format,
+    POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, VolumetricUniform, is_srgb_format,
+    select_ao_format,
     select_hdr_format, select_sampled_depth_format,
 };
 use crate::quirks::{DeviceQuirks, DeviceTier};
@@ -423,6 +425,45 @@ pub struct PlaytestCameraOverride {
     pub cull_mask: u32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveVolumetricFogParams {
+    pub enabled: bool,
+    pub preset: u32,
+    pub density: f32,
+    pub anisotropy: f32,
+    pub shaft_intensity: f32,
+    pub max_distance: f32,
+    pub height_falloff: f32,
+    pub color: [f32; 3],
+}
+
+impl Default for LiveVolumetricFogParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: 1,
+            density: 0.042,
+            anisotropy: 0.74,
+            shaft_intensity: 1.35,
+            max_distance: 42.0,
+            height_falloff: 0.10,
+            color: [0.88, 0.92, 0.98],
+        }
+    }
+}
+
+impl LiveVolumetricFogParams {
+    pub fn step_count(&self) -> u32 {
+        match self.preset {
+            0 => 12,
+            1 => 16,
+            2 => 24,
+            3 => 32,
+            _ => 20,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LiveSceneParams {
     pub time_of_day_hours: f32,
@@ -505,6 +546,7 @@ pub struct LiveSceneParams {
     pub playtest_foreground: bool,
     pub scene_revision: u64,
     pub sdfgi: LiveSdfgiParams,
+    pub volumetric_fog: LiveVolumetricFogParams,
 }
 
 impl PartialEq for LiveSceneParams {
@@ -593,6 +635,7 @@ impl PartialEq for LiveSceneParams {
             && self.playtest_foreground == other.playtest_foreground
             && self.scene_revision == other.scene_revision
             && self.sdfgi == other.sdfgi
+            && self.volumetric_fog == other.volumetric_fog
     }
 }
 
@@ -679,6 +722,7 @@ impl Default for LiveSceneParams {
             playtest_foreground: false,
             scene_revision: 0,
             sdfgi: LiveSdfgiParams::default(),
+            volumetric_fog: LiveVolumetricFogParams::default(),
         }
     }
 }
@@ -1409,6 +1453,12 @@ pub struct VulkanLiveRenderer {
     pbr_blend_back_pipeline: vk::Pipeline,
     pbr_blend_front_pipeline: vk::Pipeline,
     pbr_blend_pipeline: vk::Pipeline,
+    pbr_gi_pipeline: vk::Pipeline,
+    pbr_gi_front_cull_pipeline: vk::Pipeline,
+    pbr_gi_double_sided_pipeline: vk::Pipeline,
+    pbr_gi_blend_back_pipeline: vk::Pipeline,
+    pbr_gi_blend_front_pipeline: vk::Pipeline,
+    pbr_gi_blend_pipeline: vk::Pipeline,
     pbr_wireframe_pipeline: Option<vk::Pipeline>,
     supports_wireframe: bool,
     grid_pipeline: vk::Pipeline,
@@ -1444,6 +1494,7 @@ pub struct VulkanLiveRenderer {
     bloom_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     ao_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     postfx_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
+    volumetric_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
     gizmo_ibs: [BufferAlloc; FRAMES_IN_FLIGHT],
     particle_vbs: [BufferAlloc; FRAMES_IN_FLIGHT],
@@ -1568,6 +1619,7 @@ impl VulkanLiveRenderer {
         let shadow_spv = compile_wgsl(LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow")?;
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
         let pbr_spv = compile_wgsl(PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr")?;
+        let pbr_gi_spv = compile_wgsl(PBR_TEXTURED_GI_WGSL, "vs_pbr", "fs_pbr")?;
         let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
         let outline_spv = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline")?;
         let particle_spv = compile_wgsl(PARTICLE_WGSL, "vs_particle", "fs_particle")?;
@@ -2034,6 +2086,23 @@ impl VulkanLiveRenderer {
                 physical_device,
                 &device,
                 std::slice::from_ref(&init_postfx),
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+        ];
+        let init_vol = VolumetricUniform::default();
+        let volumetric_ubos = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                std::slice::from_ref(&init_vol),
+                vk::BufferUsageFlags::UNIFORM_BUFFER,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                std::slice::from_ref(&init_vol),
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
             )?,
         ];
@@ -2736,6 +2805,21 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(6)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(8)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let postfx_ds_layout = unsafe {
             device
@@ -2750,15 +2834,15 @@ impl VulkanLiveRenderer {
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: (FRAMES_IN_FLIGHT * (sets_per_frame + 2)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (sets_per_frame + 4)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (4 + 4 + BLOOM_PASS_SLOTS + (BLOOM_MIP_COUNT - 1) + 6)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (4 + 4 + BLOOM_PASS_SLOTS + (BLOOM_MIP_COUNT - 1) + 8)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: (FRAMES_IN_FLIGHT * (3 + 1 + BLOOM_PASS_SLOTS + 1)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (3 + 1 + BLOOM_PASS_SLOTS + 3)) as u32,
             },
         ];
         let ds_pool = unsafe {
@@ -3008,6 +3092,9 @@ impl VulkanLiveRenderer {
             &bloom_ubos,
             &ao_ubos,
             &postfx_ubos,
+            &volumetric_ubos,
+            shadow_img.view,
+            shadow_sampler,
         );
 
         let pbr_layouts = [pbr_ds_layout, material_ds_layout];
@@ -3118,6 +3205,7 @@ impl VulkanLiveRenderer {
         let shadow_mod = create_shader_module(&device, &shadow_spv.spirv)?;
         let sky_mod = create_shader_module(&device, &sky_spv.spirv)?;
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
+        let pbr_gi_mod = create_shader_module(&device, &pbr_gi_spv.spirv)?;
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
         let outline_mod = create_shader_module(&device, &outline_spv.spirv)?;
         let particle_mod = create_shader_module(&device, &particle_spv.spirv)?;
@@ -3186,6 +3274,60 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             pbr_pipeline_layout,
             pbr_mod,
+            vk::CullModeFlags::NONE,
+            true,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_mod,
+            vk::CullModeFlags::BACK,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_front_cull_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_mod,
+            vk::CullModeFlags::FRONT,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_double_sided_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_mod,
+            vk::CullModeFlags::NONE,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_blend_back_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_mod,
+            vk::CullModeFlags::BACK,
+            true,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_blend_front_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_mod,
+            vk::CullModeFlags::FRONT,
+            true,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_blend_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_mod,
             vk::CullModeFlags::NONE,
             true,
             vk::PolygonMode::FILL,
@@ -3293,6 +3435,7 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(shadow_mod, None);
             device.destroy_shader_module(sky_mod, None);
             device.destroy_shader_module(pbr_mod, None);
+            device.destroy_shader_module(pbr_gi_mod, None);
             device.destroy_shader_module(grid_mod, None);
             device.destroy_shader_module(outline_mod, None);
             device.destroy_shader_module(particle_mod, None);
@@ -3417,6 +3560,12 @@ impl VulkanLiveRenderer {
             pbr_blend_back_pipeline,
             pbr_blend_front_pipeline,
             pbr_blend_pipeline,
+            pbr_gi_pipeline,
+            pbr_gi_front_cull_pipeline,
+            pbr_gi_double_sided_pipeline,
+            pbr_gi_blend_back_pipeline,
+            pbr_gi_blend_front_pipeline,
+            pbr_gi_blend_pipeline,
             pbr_wireframe_pipeline,
             supports_wireframe,
             grid_pipeline,
@@ -3452,6 +3601,7 @@ impl VulkanLiveRenderer {
             bloom_ubos,
             ao_ubos,
             postfx_ubos,
+            volumetric_ubos,
             gizmo_vbs,
             gizmo_ibs,
             particle_vbs,
@@ -3726,11 +3876,18 @@ impl VulkanLiveRenderer {
                 .image_view(self.shadow_img.view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
             for i in 0..FRAMES_IN_FLIGHT {
-                let writes = [vk::WriteDescriptorSet::default()
-                    .dst_set(self.pbr_sets[i])
-                    .dst_binding(1)
-                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                    .image_info(&shadow_img_info)];
+                let writes = [
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.pbr_sets[i])
+                        .dst_binding(1)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&shadow_img_info),
+                    vk::WriteDescriptorSet::default()
+                        .dst_set(self.postfx_sets[i])
+                        .dst_binding(7)
+                        .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                        .image_info(&shadow_img_info),
+                ];
                 self.device.update_descriptor_sets(&writes, &[]);
             }
         }
@@ -3902,6 +4059,9 @@ impl VulkanLiveRenderer {
             &self.bloom_ubos,
             &self.ao_ubos,
             &self.postfx_ubos,
+            &self.volumetric_ubos,
+            self.shadow_img.view,
+            self.shadow_sampler,
         );
         Ok(())
     }
@@ -4165,17 +4325,33 @@ impl VulkanLiveRenderer {
             &self.atmo_ubos[fi],
             std::slice::from_ref(&atmo_u),
         )?;
+        let gi_ao_active = self.sdfgi_has_valid_bake
+            && self.params.sdfgi.enabled
+            && self.params.sdfgi.ao_strength > 0.05;
+        let mut postfx_u = postfx_u;
+        if gi_ao_active {
+            postfx_u.post_params_c[0] = 0.0;
+        }
         write_buffer_data(
             &self.device,
             &self.postfx_ubos[fi],
             std::slice::from_ref(&postfx_u),
         )?;
+        let vol_u = build_volumetric_uniform(&self.params, &scene_u);
+        write_buffer_data(
+            &self.device,
+            &self.volumetric_ubos[fi],
+            std::slice::from_ref(&vol_u),
+        )?;
 
-        let run_ao = self.params.ao_intensity > 0.001;
+        let run_ao = self.params.ao_intensity > 0.001 && !gi_ao_active;
         let run_dof = self.params.dof_focus_dist > 0.0 && self.params.dof_aperture > 0.001;
-        let need_depth_read = run_ao || run_dof;
+        let run_volumetric =
+            self.params.volumetric_fog.enabled && self.params.volumetric_fog.density > 0.0001;
+        let need_depth_read = run_ao || run_dof || run_volumetric;
         let run_bloom = self.params.bloom_intensity > 0.005;
         let use_full_postfx = run_dof
+            || run_volumetric
             || self.params.motion_blur_intensity > 0.001
             || self.params.chromatic_intensity > 0.001
             || self.params.sharpen_strength > 0.001;
@@ -5036,13 +5212,11 @@ impl VulkanLiveRenderer {
                         vk::IndexType::UINT32,
                     );
                     if batch_slots.is_empty() {
-                        let pipe = if let Some(wp) =
-                            self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe)
-                        {
-                            wp
-                        } else {
-                            self.pbr_pipeline
-                        };
+                        let pipe = self.select_pbr_pipeline(
+                            MaterialCullMode::Back,
+                            false,
+                            use_hw_wireframe,
+                        );
                         self.device
                             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
                         self.device.cmd_bind_descriptor_sets(
@@ -6019,6 +6193,12 @@ impl Drop for VulkanLiveRenderer {
             if let Some(wp) = self.pbr_wireframe_pipeline {
                 self.device.destroy_pipeline(wp, None);
             }
+            self.device.destroy_pipeline(self.pbr_gi_blend_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_blend_front_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_blend_back_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_double_sided_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_front_cull_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_pipeline, None);
             self.device.destroy_pipeline(self.pbr_blend_pipeline, None);
             self.device.destroy_pipeline(self.pbr_blend_front_pipeline, None);
             self.device.destroy_pipeline(self.pbr_blend_back_pipeline, None);
@@ -6105,6 +6285,9 @@ impl Drop for VulkanLiveRenderer {
             destroy_image_3d(&self.device, &self.radiance_3d);
             destroy_image_3d(&self.device, &self.sdf_3d);
             self.texture_cache.destroy(&self.device);
+            for b in &self.volumetric_ubos {
+                destroy_buffer(&self.device, b);
+            }
             for b in &self.postfx_ubos {
                 destroy_buffer(&self.device, b);
             }
@@ -6451,7 +6634,22 @@ impl VulkanLiveRenderer {
         if let Some(wp) = self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe) {
             return wp;
         }
-        if blend {
+        let use_gi = self.sdfgi_has_valid_bake && self.params.sdfgi.enabled;
+        if use_gi {
+            if blend {
+                match cull_mode {
+                    MaterialCullMode::Back => self.pbr_gi_blend_back_pipeline,
+                    MaterialCullMode::Front => self.pbr_gi_blend_front_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_gi_blend_pipeline,
+                }
+            } else {
+                match cull_mode {
+                    MaterialCullMode::Back => self.pbr_gi_pipeline,
+                    MaterialCullMode::Front => self.pbr_gi_front_cull_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_gi_double_sided_pipeline,
+                }
+            }
+        } else if blend {
             match cull_mode {
                 MaterialCullMode::Back => self.pbr_blend_back_pipeline,
                 MaterialCullMode::Front => self.pbr_blend_front_pipeline,
@@ -7977,6 +8175,52 @@ fn build_uniforms_with_local_shadows(
     (scene_u, atmo_u, local_shadow_u, local_shadow_jobs)
 }
 
+fn build_volumetric_uniform(params: &LiveSceneParams, scene_u: &SceneUniform) -> VolumetricUniform {
+    let vf = &params.volumetric_fog;
+    let enabled = if vf.enabled && vf.density > 0.0001 { 1.0 } else { 0.0 };
+    let sun_dir = Vec3::new(scene_u.sun_dir[0], scene_u.sun_dir[1], scene_u.sun_dir[2]).normalize_or_zero();
+    let sun_vis_fade = if params.sun_enabled {
+        ((sun_dir.y - 0.02) / 0.16).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let shaft = vf.shaft_intensity.clamp(0.0, 5.0);
+    VolumetricUniform {
+        inv_view_proj: scene_u.inv_view_proj,
+        light_view_proj: scene_u.light_view_proj,
+        camera_pos_steps: [
+            scene_u.camera_pos[0],
+            scene_u.camera_pos[1],
+            scene_u.camera_pos[2],
+            vf.step_count() as f32,
+        ],
+        sun_dir_density: [
+            sun_dir.x,
+            sun_dir.y,
+            sun_dir.z,
+            vf.density.clamp(0.0, 0.5),
+        ],
+        sun_color_g: [
+            scene_u.sun_color[0] * shaft,
+            scene_u.sun_color[1] * shaft,
+            scene_u.sun_color[2] * shaft,
+            vf.anisotropy.clamp(-0.85, 0.92),
+        ],
+        fog_color_maxdist: [
+            vf.color[0].clamp(0.0, 1.0),
+            vf.color[1].clamp(0.0, 1.0),
+            vf.color[2].clamp(0.0, 1.0),
+            vf.max_distance.clamp(4.0, 200.0),
+        ],
+        height_params: [
+            enabled,
+            vf.height_falloff.clamp(0.0, 2.0),
+            0.0,
+            sun_vis_fade,
+        ],
+    }
+}
+
 fn build_postfx_uniform(
     params: &LiveSceneParams,
     extent: vk::Extent2D,
@@ -8207,8 +8451,15 @@ fn update_multipass_descriptor_sets(
     bloom_ubos: &[BufferAlloc; FRAMES_IN_FLIGHT],
     ao_ubos: &[BufferAlloc; FRAMES_IN_FLIGHT],
     postfx_ubos: &[BufferAlloc; FRAMES_IN_FLIGHT],
+    volumetric_ubos: &[BufferAlloc; FRAMES_IN_FLIGHT],
+    shadow_view: vk::ImageView,
+    shadow_sampler: vk::Sampler,
 ) {
     let smp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
+    let shadow_smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_sampler)];
+    let shadow_img_info = [vk::DescriptorImageInfo::default()
+        .image_view(shadow_view)
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
     let hdr_info = [vk::DescriptorImageInfo::default()
         .image_view(hdr_view)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -8246,6 +8497,10 @@ fn update_multipass_descriptor_sets(
             .buffer(postfx_ubos[i].buffer)
             .offset(0)
             .range(std::mem::size_of::<PostFxUniform>() as u64)];
+        let vol_ubo_info = [vk::DescriptorBufferInfo::default()
+            .buffer(volumetric_ubos[i].buffer)
+            .offset(0)
+            .range(std::mem::size_of::<VolumetricUniform>() as u64)];
         let ao_ubo_info = [vk::DescriptorBufferInfo::default()
             .buffer(ao_ubos[i].buffer)
             .offset(0)
@@ -8282,6 +8537,21 @@ fn update_multipass_descriptor_sets(
                 .dst_binding(5)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&ao_blur_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(6)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&vol_ubo_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(7)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&shadow_img_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(8)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .image_info(&shadow_smp_info),
             vk::WriteDescriptorSet::default()
                 .dst_set(gtao_sets[i])
                 .dst_binding(0)

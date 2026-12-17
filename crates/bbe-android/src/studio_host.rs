@@ -609,6 +609,7 @@ struct StudioHost {
     last_import_progress_version: u64,
     fps_look_drag_active: bool,
     was_editor_joystick_active: bool,
+    applied_ui_scale: f32,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -665,6 +666,7 @@ impl StudioHost {
             last_import_progress_version: super::import_progress_version(),
             fps_look_drag_active: false,
             was_editor_joystick_active: false,
+            applied_ui_scale: 1.0,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -681,8 +683,12 @@ impl StudioHost {
     }
 
     fn effective_ppp(&self) -> f32 {
-        (self.pixels_per_point.clamp(1.0, 3.5) * self.ui.settings.ui_scale.clamp(0.80, 1.25))
-            .clamp(1.0, 4.5)
+        let scale = if self.egui_ctx.input(|i| i.pointer.any_down()) {
+            self.applied_ui_scale
+        } else {
+            self.ui.settings.ui_scale
+        };
+        (self.pixels_per_point.clamp(1.0, 3.5) * scale.clamp(0.80, 1.25)).clamp(1.0, 4.5)
     }
 
     fn push_text_input(&mut self, text: &str) {
@@ -2709,6 +2715,16 @@ impl StudioHost {
             volume_extent: env.sdfgi.volume_extent.clamp(6.0, 64.0),
             update_interval_ms: env.sdfgi.update_interval_ms.clamp(50, 1000),
         };
+        params.volumetric_fog = bbe_renderer::LiveVolumetricFogParams {
+            enabled: env.volumetric_fog.enabled,
+            preset: env.volumetric_fog.preset,
+            density: env.volumetric_fog.density.clamp(0.0, 0.5),
+            anisotropy: env.volumetric_fog.anisotropy.clamp(-0.85, 0.92),
+            shaft_intensity: env.volumetric_fog.shaft_intensity.clamp(0.0, 5.0),
+            max_distance: env.volumetric_fog.max_distance.clamp(4.0, 200.0),
+            height_falloff: env.volumetric_fog.height_falloff.clamp(0.0, 2.0),
+            color: env.volumetric_fog.color,
+        };
 
         if let Some(sun) = self
             .ui
@@ -2819,7 +2835,13 @@ impl StudioHost {
         if !x_px.is_finite() || !y_px.is_finite() {
             return;
         }
+        let pointer_down = self.egui_ctx.input(|i| i.pointer.any_down());
+        let desired_scale = self.ui.settings.ui_scale.clamp(0.80, 1.25);
+        if !pointer_down && (self.applied_ui_scale - desired_scale).abs() > 1e-4 {
+            self.applied_ui_scale = desired_scale;
+        }
         let ppp = self.effective_ppp();
+        self.egui_ctx.set_pixels_per_point(ppp);
         let pos = egui::pos2(x_px / ppp, y_px / ppp);
         match action {
             0 => {
@@ -4775,14 +4797,18 @@ impl StudioHost {
             self.ui.editor_joystick_active = true;
             self.ui.editor_joystick_origin_logical = [joy_ox / ppp_joy, joy_oy / ppp_joy];
             self.ui.editor_joystick_axis = [joy_dx, joy_dy];
-            if joy_dx.abs() > 0.03 || joy_dy.abs() > 0.03 {
+            let mag = (joy_dx * joy_dx + joy_dy * joy_dy).sqrt().min(1.0);
+            if mag > 0.03 {
                 if let Ok(mut scene) = super::scene_state().lock() {
-                    let eye = scene.params.camera_position();
-                    let target = scene.params.camera_target();
-                    let forward = (target - eye).normalize_or_zero();
-                    let right = forward.cross(Vec3::Y).normalize_or_zero();
-                    let speed = (scene.params.camera_dist * 0.65).clamp(3.0, 28.0);
-                    let delta = (forward * (-joy_dy) + right * joy_dx) * (speed * dt);
+                    let yaw = scene.params.camera_yaw;
+                    let pitch = scene.params.camera_pitch.clamp(-1.553, 1.553);
+                    let cp = pitch.cos();
+                    let sp = pitch.sin();
+                    let forward = Vec3::new(-cp * yaw.sin(), -sp, -cp * yaw.cos()).normalize_or_zero();
+                    let right = Vec3::new(yaw.cos(), 0.0, -yaw.sin());
+                    let speed = 9.0 * (0.25 + 0.75 * mag);
+                    let move_dir = forward * (-joy_dy) + right * joy_dx;
+                    let delta = move_dir * (speed * dt);
                     scene.params.camera_target[0] += delta.x;
                     scene.params.camera_target[1] += delta.y;
                     scene.params.camera_target[2] += delta.z;
@@ -4795,18 +4821,6 @@ impl StudioHost {
                 }
             }
         } else {
-            if self.was_editor_joystick_active {
-                if let Ok(mut scene) = super::scene_state().lock() {
-                    let eye = scene.params.camera_position();
-                    let forward = (scene.params.camera_target() - eye).normalize_or_zero();
-                    if forward.length_squared() > 1e-6 {
-                        let new_dist = scene.params.camera_dist.clamp(2.5, 12.0);
-                        scene.params.camera_dist = new_dist;
-                        scene.params.camera_target = (eye + forward * new_dist).to_array();
-                        scene.params.focus_target_goal = None;
-                    }
-                }
-            }
             self.ui.editor_joystick_active = false;
             self.ui.editor_joystick_axis = [0.0, 0.0];
         }

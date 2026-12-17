@@ -416,7 +416,7 @@ impl SdfgiVoxelGrid {
             let gap = ((t - d) / t).clamp(0.0, 1.0);
             occlusion += weights[i] * gap * gap;
         }
-        (1.0 - occlusion * 0.58).clamp(0.48, 1.0)
+        (1.0 - occlusion * 0.76).clamp(0.28, 1.0)
     }
 
     pub fn trace_cone_with_alpha(
@@ -649,7 +649,8 @@ impl SdfgiProbeGrid {
                                     let diffuse_albedo =
                                         voxels.albedos[idx] * (1.0 - voxels.metallics[idx]);
                                     voxels.total_radiance[idx] =
-                                        voxels.direct_radiance[idx] + diffuse_albedo * (irrad / PI);
+                                        voxels.direct_radiance[idx]
+                                            + diffuse_albedo * (irrad * (1.16 / PI));
                                 }
                             }
                         }

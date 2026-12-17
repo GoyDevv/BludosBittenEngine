@@ -1644,6 +1644,112 @@ impl SdfgiSettings {
     }
 }
 
+fn default_vol_density() -> f32 {
+    0.042
+}
+
+fn default_vol_anisotropy() -> f32 {
+    0.74
+}
+
+fn default_vol_shaft_intensity() -> f32 {
+    1.35
+}
+
+fn default_vol_max_distance() -> f32 {
+    42.0
+}
+
+fn default_vol_height_falloff() -> f32 {
+    0.10
+}
+
+fn default_vol_color() -> [f32; 3] {
+    [0.88, 0.92, 0.98]
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VolumetricFogSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_vol_preset")]
+    pub preset: u32,
+    #[serde(default = "default_vol_density")]
+    pub density: f32,
+    #[serde(default = "default_vol_anisotropy")]
+    pub anisotropy: f32,
+    #[serde(default = "default_vol_shaft_intensity")]
+    pub shaft_intensity: f32,
+    #[serde(default = "default_vol_max_distance")]
+    pub max_distance: f32,
+    #[serde(default = "default_vol_height_falloff")]
+    pub height_falloff: f32,
+    #[serde(default = "default_vol_color")]
+    pub color: [f32; 3],
+}
+
+fn default_vol_preset() -> u32 {
+    1
+}
+
+impl Default for VolumetricFogSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: default_vol_preset(),
+            density: default_vol_density(),
+            anisotropy: default_vol_anisotropy(),
+            shaft_intensity: default_vol_shaft_intensity(),
+            max_distance: default_vol_max_distance(),
+            height_falloff: default_vol_height_falloff(),
+            color: default_vol_color(),
+        }
+    }
+}
+
+impl VolumetricFogSettings {
+    pub fn apply_preset(&mut self, preset: u32) {
+        match preset {
+            0 => {
+                self.preset = 0;
+                self.density = 0.032;
+                self.anisotropy = 0.72;
+                self.shaft_intensity = 1.25;
+                self.max_distance = 32.0;
+                self.height_falloff = 0.12;
+            }
+            1 => {
+                self.preset = 1;
+                self.density = 0.042;
+                self.anisotropy = 0.74;
+                self.shaft_intensity = 1.35;
+                self.max_distance = 42.0;
+                self.height_falloff = 0.10;
+            }
+            2 => {
+                self.preset = 2;
+                self.density = 0.052;
+                self.anisotropy = 0.78;
+                self.shaft_intensity = 1.55;
+                self.max_distance = 56.0;
+                self.height_falloff = 0.08;
+            }
+            3 => {
+                self.preset = 3;
+                self.density = 0.062;
+                self.anisotropy = 0.80;
+                self.shaft_intensity = 1.75;
+                self.max_distance = 72.0;
+                self.height_falloff = 0.06;
+            }
+            _ => {
+                self.preset = 4;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EnvironmentSettings {
@@ -1662,6 +1768,8 @@ pub struct EnvironmentSettings {
     pub fog_density: f32,
     #[serde(default)]
     pub sdfgi: SdfgiSettings,
+    #[serde(default)]
+    pub volumetric_fog: VolumetricFogSettings,
 }
 
 impl Default for EnvironmentSettings {
@@ -1678,6 +1786,7 @@ impl Default for EnvironmentSettings {
             fog_color: default_fog_color(),
             fog_density: default_fog_density(),
             sdfgi: SdfgiSettings::default(),
+            volumetric_fog: VolumetricFogSettings::default(),
         }
     }
 }

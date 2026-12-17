@@ -595,6 +595,735 @@ var<uniform> local_shadows: LocalShadowUniform;
 @group(0) @binding(6)
 var local_shadow_atlas: texture_depth_2d;
 
+@group(1) @binding(0)
+var<uniform> material: MaterialUniform;
+
+@group(1) @binding(1)
+var mat_sampler: sampler;
+
+@group(1) @binding(2)
+var albedo_tex: texture_2d<f32>;
+
+@group(1) @binding(3)
+var emission_tex: texture_2d<f32>;
+
+@group(1) @binding(4)
+var normal_tex: texture_2d<f32>;
+
+@group(1) @binding(5)
+var orm_tex: texture_2d<f32>;
+
+@group(1) @binding(6)
+var ao_tex: texture_2d<f32>;
+
+@group(1) @binding(7)
+var metallic_tex: texture_2d<f32>;
+
+@group(1) @binding(8)
+var roughness_tex: texture_2d<f32>;
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) base_color: vec3<f32>,
+    @location(3) metallic: f32,
+    @location(4) roughness: f32,
+    @location(5) emissive: vec3<f32>,
+    @location(6) light_clip: vec4<f32>,
+    @location(7) uv: vec2<f32>,
+    @location(8) flags: f32,
+    @location(9) vertex_color: vec3<f32>,
+};
+
+@vertex
+fn vs_pbr(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) base_color: vec3<f32>,
+    @location(3) metallic: f32,
+    @location(4) roughness: f32,
+    @location(5) emissive: vec3<f32>,
+    @location(6) uv: vec2<f32>,
+    @location(7) flags: f32,
+) -> VsOut {
+    var out: VsOut;
+    let world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    let c0 = pc.model[0].xyz;
+    let c1 = pc.model[1].xyz;
+    let c2 = pc.model[2].xyz;
+    let cof0 = cross(c1, c2);
+    let cof1 = cross(c2, c0);
+    let cof2 = cross(c0, c1);
+    let det = dot(c0, cof0);
+    let adj_n = cof0 * normal.x + cof1 * normal.y + cof2 * normal.z;
+    let raw_n = select(adj_n, -adj_n, det < 0.0);
+    let n_len = length(raw_n);
+    let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
+    let l_vs = normalize(scene.sun_dir.xyz);
+    let ndl_vs = max(dot(n_vs, l_vs), 0.0);
+    let normal_bias = 0.025 * (1.0 - ndl_vs) + 0.006;
+    out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.normal = n_vs;
+    let is_custom_mesh = pc.obj_flags.y > 0.5;
+    out.base_color = select(base_color * pc.base_color_metallic.xyz, pc.base_color_metallic.xyz, is_custom_mesh);
+    out.vertex_color = select(vec3<f32>(1.0, 1.0, 1.0), base_color, is_custom_mesh);
+    out.metallic = metallic * pc.base_color_metallic.w;
+    out.roughness = roughness * pc.emissive_roughness.w;
+    out.emissive = emissive + pc.emissive_roughness.xyz;
+    out.light_clip = scene.light_view_proj * vec4<f32>(world_pos + n_vs * normal_bias, 1.0);
+    out.uv = uv;
+    let raw_flags = u32(max(flags, 0.0) + 0.5);
+    let final_flags = select(raw_flags & (~1u), raw_flags, pc.obj_flags.x > 0.5);
+    out.flags = f32(final_flags);
+    return out;
+}
+
+fn sample_channel(c: vec4<f32>, ch: u32) -> f32 {
+    if (ch == 0u) {
+        return c.r;
+    }
+    if (ch == 1u) {
+        return c.g;
+    }
+    if (ch == 2u) {
+        return c.b;
+    }
+    return c.a;
+}
+
+fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+    let an = abs(n);
+    if (an.y >= an.x && an.y >= an.z) {
+        return world_pos.xz;
+    }
+    if (an.x >= an.z) {
+        return world_pos.zy;
+    }
+    return world_pos.xy;
+}
+
+fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3<f32>) -> vec3<f32> {
+    let raw_dp1 = dpdx(world_pos);
+    let raw_dp2 = dpdy(world_pos);
+    let raw_duv1 = dpdx(uv);
+    let raw_duv2 = dpdy(uv);
+    let dp_max = max(length(raw_dp1), length(raw_dp2));
+    let duv_max = max(length(raw_duv1), length(raw_duv2));
+    let inv_dp = 1.0 / max(dp_max, 1e-12);
+    let inv_duv = 1.0 / max(duv_max, 1e-12);
+    let dp1 = raw_dp1 * inv_dp;
+    let dp2 = raw_dp2 * inv_dp;
+    let duv1 = raw_duv1 * inv_duv;
+    let duv2 = raw_duv2 * inv_duv;
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let t = dp2perp * duv1.x + dp1perp * duv2.x;
+    let b = dp2perp * duv1.y + dp1perp * duv2.y;
+    let max_sq = max(dot(t, t), dot(b, b));
+    if (max_sq < 1e-10 || dp_max < 1e-12 || duv_max < 1e-12) {
+        return n;
+    }
+    let invmax = inverseSqrt(max_sq);
+    let t_norm = t * invmax;
+    let b_norm = b * invmax;
+    let perturbed = t_norm * map_n.x + b_norm * map_n.y + n * map_n.z;
+    let p_len_sq = dot(perturbed, perturbed);
+    if (!(p_len_sq > 1e-8) || !(p_len_sq < 1e8)) {
+        return n;
+    }
+    let out_n = perturbed * inverseSqrt(p_len_sq);
+    return select(n, out_n, dot(out_n, n) > 0.0);
+}
+
+fn d_ggx(n_dot_h: f32, a: f32) -> f32 {
+    let a_safe = max(a, 0.0036);
+    let a2 = a_safe * a_safe;
+    let d = (n_dot_h * a2 - n_dot_h) * n_dot_h + 1.0;
+    return a2 / (3.14159265 * d * d + 1e-5);
+}
+
+fn v_smith_ggx_correlated(n_dot_v: f32, n_dot_l: f32, a: f32) -> f32 {
+    let ggx_v = n_dot_l * (n_dot_v * (1.0 - a) + a);
+    let ggx_l = n_dot_v * (n_dot_l * (1.0 - a) + a);
+    return 0.5 / (ggx_v + ggx_l + 1e-5);
+}
+
+fn f_schlick(v_dot_h: f32, f0: vec3<f32>) -> vec3<f32> {
+    let x = clamp(1.0 - v_dot_h, 0.0, 1.0);
+    let x2 = x * x;
+    let f = x2 * x2 * x;
+    return f0 + (vec3<f32>(1.0) - f0) * f;
+}
+
+fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
+    let x = n.x;
+    let y = n.y;
+    let z = n.z;
+    var result = scene.sh_irradiance[0].xyz * 0.2820948;
+    result = result + scene.sh_irradiance[1].xyz * (0.48860252 * y);
+    result = result + scene.sh_irradiance[2].xyz * (0.48860252 * z);
+    result = result + scene.sh_irradiance[3].xyz * (0.48860252 * x);
+    result = result + scene.sh_irradiance[4].xyz * (1.0925485 * x * y);
+    result = result + scene.sh_irradiance[5].xyz * (1.0925485 * y * z);
+    result = result + scene.sh_irradiance[6].xyz * (0.31539157 * (3.0 * z * z - 1.0));
+    result = result + scene.sh_irradiance[7].xyz * (1.0925485 * x * z);
+    result = result + scene.sh_irradiance[8].xyz * (0.54627424 * (x * x - y * y));
+    return max(result, vec3<f32>(0.0));
+}
+
+fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
+    let y = clamp(dir.y, -1.0, 1.0);
+    let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
+    let horizon_sh = eval_sh_irradiance(horiz_dir);
+    let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
+    let hemi_ambient = eval_sh_irradiance(dir) * 0.48;
+
+    let r = clamp(roughness, 0.04, 1.0);
+    let blur = r * r;
+    let crisp = 1.0 - smoothstep(0.04, 0.45, r);
+    let rough_mix = smoothstep(0.42, 0.88, r);
+
+    let zenith = zenith_sh * mix(0.28, 0.44, crisp);
+    let horizon = horizon_sh * mix(0.32, 0.52, crisp);
+    let ground = ground_sh * mix(0.28, 0.16, crisp);
+
+    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.38, 1.15, blur)));
+    let down_col = mix(horizon * mix(0.22, 0.45, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.32));
+    let band_edge = mix(0.018, 0.42, blur);
+    let blend = smoothstep(-band_edge, band_edge, y);
+    var env = mix(down_col, up_col, blend);
+
+    let horizon_band = exp(-abs(y) * mix(16.0, 2.2, blur)) * crisp;
+    env = env + horizon * horizon_band * 0.65;
+
+    let sun_dot = max(dot(dir, sun_dir), 0.0);
+    let disk_pow = mix(420.0, 10.0, pow(r, 0.72));
+    let halo_pow = mix(34.0, 3.0, r);
+    let sun_disk = pow(sun_dot, disk_pow) * mix(9.5, 0.18, smoothstep(0.04, 0.52, r));
+    let sun_halo = pow(sun_dot, halo_pow) * mix(1.35, 0.16, r);
+    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.42;
+
+    return mix(env, hemi_ambient + scene.sun_color.xyz * sun_halo * 0.22, rough_mix);
+}
+
+fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+    let horizon_fade = smoothstep(0.03, 0.22, l.y);
+    if (horizon_fade <= 0.001) {
+        return 1.0;
+    }
+    let ndl = max(dot(n, l), 0.0);
+    let ndc = light_clip.xyz / light_clip.w;
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+
+    let edge_dist = max(abs(uv.x * 2.0 - 1.0), abs(uv.y * 2.0 - 1.0));
+    if (edge_dist >= 1.0 || depth < 0.0 || depth > 1.0) {
+        return 1.0;
+    }
+    let border_fade = 1.0 - smoothstep(0.85, 1.0, edge_dist);
+
+    let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
+    let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
+    let slope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.05), 0.0, 4.0);
+    let bias = max(base_bias * (0.5 + slope * 0.75), base_bias * 0.5);
+    let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    let s = sin(angle);
+    let c = cos(angle);
+    let radius = texel * 1.45;
+    var offsets = array<vec2<f32>, 4>(
+        vec2<f32>(-0.326212, -0.405810),
+        vec2<f32>(-0.840144, 0.073580),
+        vec2<f32>(0.695914, 0.457137),
+        vec2<f32>(0.203345, -0.620716)
+    );
+    var vis = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let p = offsets[i];
+        let rot = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) * radius;
+        let s_depth = textureSampleLevel(shadow_tex, shadow_sampler, uv + rot, 0);
+        if (depth - bias <= s_depth) {
+            vis = vis + 1.0;
+        }
+    }
+    let raw_vis = vis * 0.25;
+    return mix(1.0, raw_vis, horizon_fade * border_fade);
+}
+
+fn sample_local_shadow(
+    base_tile: u32,
+    kind: u32,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    ndl: f32,
+    frag_xy: vec2<f32>,
+) -> f32 {
+    var tile_idx = min(base_tile, 7u);
+    var local_uv = vec2<f32>(0.5, 0.5);
+    var depth = 0.0;
+    if (kind == 1u) {
+        let params = local_shadows.tile_params[tile_idx];
+        let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * (params.x * 4.0), 1.0);
+        if (clip.w <= 1e-4) {
+            return 1.0;
+        }
+        let ndc = clip.xyz / clip.w;
+        local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        depth = ndc.z;
+        if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
+            return 1.0;
+        }
+    } else {
+        let raw_rel = (local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos, 1.0)).xyz;
+        let hemi = select(-1.0, 1.0, raw_rel.z >= 0.0);
+        tile_idx = select(min(base_tile + 1u, 7u), tile_idx, raw_rel.z >= 0.0);
+        let params = local_shadows.tile_params[tile_idx];
+        let rel = raw_rel + n * (params.x * 4.0);
+        let dist = length(rel);
+        let dir = rel / max(dist, 1e-5);
+        let p_xy = dir.xy / max(dir.z * hemi + 1.0, 1e-4);
+        local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        depth = (dist - params.z) / max(params.w - params.z, 1e-4);
+        if (depth <= 0.0 || depth >= 1.0) {
+            return 1.0;
+        }
+    }
+    let uv_rect = local_shadows.tile_uv_rect[tile_idx];
+    let params = local_shadows.tile_params[tile_idx];
+    let inv_atlas = max(params.y, 1.0 / 2048.0);
+    let half_texel = inv_atlas * 0.5;
+    let uv_min = uv_rect.xy + vec2<f32>(half_texel);
+    let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
+    let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
+    let bias = max(params.x * (1.5 - ndl), params.x * 0.5);
+    let angle = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715)))) * 6.2831853;
+    let s = sin(angle);
+    let c = cos(angle);
+    let radius = inv_atlas * 1.35;
+    var offsets = array<vec2<f32>, 4>(
+        vec2<f32>(-0.326212, -0.405810),
+        vec2<f32>(-0.840144, 0.073580),
+        vec2<f32>(0.695914, 0.457137),
+        vec2<f32>(0.203345, -0.620716)
+    );
+    var vis = 0.0;
+    for (var i = 0; i < 4; i = i + 1) {
+        let p = offsets[i];
+        let rot = vec2<f32>(p.x * c - p.y * s, p.x * s + p.y * c) * radius;
+        let sample_uv = clamp(atlas_uv + rot, uv_min, uv_max);
+        let s_depth = textureSampleLevel(local_shadow_atlas, shadow_sampler, sample_uv, 0);
+        if (depth - bias <= s_depth) {
+            vis = vis + 1.0;
+        }
+    }
+    return vis * 0.25;
+}
+
+fn sample_local_shadow_fast(
+    base_tile: u32,
+    kind: u32,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    ndl: f32,
+) -> f32 {
+    var tile_idx = min(base_tile, 7u);
+    var local_uv = vec2<f32>(0.5, 0.5);
+    var depth = 0.0;
+    if (kind == 1u) {
+        let params = local_shadows.tile_params[tile_idx];
+        let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * (params.x * 4.0), 1.0);
+        if (clip.w <= 1e-4) {
+            return 1.0;
+        }
+        let ndc = clip.xyz / clip.w;
+        local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        depth = ndc.z;
+        if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
+            return 1.0;
+        }
+    } else {
+        let raw_rel = (local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos, 1.0)).xyz;
+        let hemi = select(-1.0, 1.0, raw_rel.z >= 0.0);
+        tile_idx = select(min(base_tile + 1u, 7u), tile_idx, raw_rel.z >= 0.0);
+        let params = local_shadows.tile_params[tile_idx];
+        let rel = raw_rel + n * (params.x * 4.0);
+        let dist = length(rel);
+        let dir = rel / max(dist, 1e-5);
+        let p_xy = dir.xy / max(dir.z * hemi + 1.0, 1e-4);
+        local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+        depth = (dist - params.z) / max(params.w - params.z, 1e-4);
+        if (depth <= 0.0 || depth >= 1.0) {
+            return 1.0;
+        }
+    }
+    let uv_rect = local_shadows.tile_uv_rect[tile_idx];
+    let params = local_shadows.tile_params[tile_idx];
+    let half_texel = max(params.y, 1.0 / 2048.0) * 0.5;
+    let uv_min = uv_rect.xy + vec2<f32>(half_texel);
+    let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
+    let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
+    let bias = max(params.x * (1.5 - ndl), params.x * 0.5);
+    let s_depth = textureSampleLevel(local_shadow_atlas, shadow_sampler, atlas_uv, 0);
+    return select(0.0, 1.0, depth - bias <= s_depth);
+}
+
+@fragment
+fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+    let n_geom = select(-normalize(in.normal), normalize(in.normal), front_facing);
+    let flag_bits = u32(max(in.flags, 0.0) + 0.5);
+    let receive_shadows = (flag_bits & 1u) != 0u;
+    let has_uv = (flag_bits & 2u) != 0u;
+    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
+    let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
+
+    var n = n_geom;
+    if (material.tex_flags.z > 0.5) {
+        let normal_scale = clamp(material.pbr_params.x, 0.0, 4.0);
+        let raw_n = textureSampleBias(normal_tex, mat_sampler, mat_uv, lod_bias_offset).xy * 2.0 - vec2<f32>(1.0);
+        let scaled_xy = raw_n * normal_scale;
+        let xy_len_sq = dot(scaled_xy, scaled_xy);
+        let clamped_xy = select(scaled_xy, scaled_xy * inverseSqrt(xy_len_sq) * 0.995, xy_len_sq > 0.99);
+        let map_z = sqrt(max(1.0 - dot(clamped_xy, clamped_xy), 1e-4));
+        let map_n = vec3<f32>(clamped_xy, map_z);
+        n = perturb_normal(n_geom, in.world_pos, mat_uv, map_n);
+    }
+
+    var albedo = in.base_color * material.albedo_tint.rgb;
+    if (material.pbr_params.w > 0.5) {
+        albedo = albedo * in.vertex_color;
+    }
+    var albedo_alpha = material.albedo_tint.a * material.alpha_params.x;
+    if (material.tex_flags.x > 0.5) {
+        let albedo_sample = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset);
+        albedo = albedo * albedo_sample.rgb;
+        albedo_alpha = albedo_alpha * albedo_sample.a;
+    }
+
+    let alpha_mode = material.alpha_params.y;
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (albedo_alpha < material.alpha_params.z) {
+            discard;
+        }
+    }
+    let out_alpha = select(1.0, clamp(albedo_alpha, 0.0, 1.0), alpha_mode > 1.5);
+
+    var emissive_sample = vec3<f32>(1.0);
+    if (material.tex_flags.y > 0.5) {
+        emissive_sample = textureSampleBias(emission_tex, mat_sampler, mat_uv, lod_bias_offset).rgb;
+    }
+
+    var rough = clamp(in.roughness, 0.045, 1.0);
+    var metal = clamp(in.metallic, 0.0, 1.0);
+    var mat_ao = 1.0;
+    let ao_strength = clamp(material.ao_params.y, 0.0, 1.0);
+    let metal_ch = u32(clamp(material.channel_params.x, 0.0, 3.0) + 0.5);
+    let rough_ch = u32(clamp(material.channel_params.y, 0.0, 3.0) + 0.5);
+    let has_metal_tex = material.ao_params.z > 0.5;
+    let has_rough_tex = material.ao_params.w > 0.5;
+    if (material.tex_flags.w > 0.5) {
+        let orm = textureSampleBias(orm_tex, mat_sampler, mat_uv, lod_bias_offset);
+        if (material.alpha_params.w > 0.5 && material.ao_params.x <= 0.5) {
+            mat_ao = mix(1.0, orm.r, ao_strength);
+        }
+        if (!has_rough_tex) {
+            rough = clamp(rough * sample_channel(orm, rough_ch), 0.045, 1.0);
+        }
+        if (!has_metal_tex) {
+            metal = clamp(metal * sample_channel(orm, metal_ch), 0.0, 1.0);
+        }
+    }
+    if (has_rough_tex) {
+        let r_sample = textureSampleBias(roughness_tex, mat_sampler, mat_uv, lod_bias_offset);
+        rough = clamp(rough * sample_channel(r_sample, rough_ch), 0.045, 1.0);
+    }
+    if (has_metal_tex) {
+        let m_sample = textureSampleBias(metallic_tex, mat_sampler, mat_uv, lod_bias_offset);
+        metal = clamp(metal * sample_channel(m_sample, metal_ch), 0.0, 1.0);
+    }
+    if (material.ao_params.x > 0.5) {
+        let ao_sample = textureSampleBias(ao_tex, mat_sampler, mat_uv, lod_bias_offset).r;
+        mat_ao = mix(1.0, ao_sample, ao_strength);
+    }
+
+    let mat_emit_strength = max(material.emission_color_strength.w, 0.0);
+    var emission = vec3<f32>(0.0);
+    if (mat_emit_strength > 0.0) {
+        let raw_emit_rgb = max(material.emission_color_strength.rgb, vec3<f32>(0.0));
+        let emit_peak = max(raw_emit_rgb.r, max(raw_emit_rgb.g, raw_emit_rgb.b));
+        let fallback_rgb = select(albedo, vec3<f32>(1.0), material.tex_flags.y > 0.5);
+        let emit_rgb = select(raw_emit_rgb, fallback_rgb, emit_peak <= 1e-4);
+        emission = emit_rgb * mat_emit_strength * emissive_sample;
+    } else if (material.tex_flags.y > 0.5) {
+        emission = max(in.emissive, vec3<f32>(0.0)) * emissive_sample;
+    } else {
+        emission = max(in.emissive, vec3<f32>(0.0));
+    }
+
+    let shading_mode = scene.post_params_d.z;
+    let mat_unshaded = material.pbr_params.z > 0.5;
+    if (shading_mode > 1.5 || mat_unshaded) {
+        return vec4<f32>(max(albedo + emission, vec3<f32>(0.0)), out_alpha);
+    }
+
+    let to_cam = scene.camera_pos.xyz - in.world_pos;
+    let cam_dist = length(to_cam);
+    let v = to_cam / max(cam_dist, 1e-4);
+    let l = normalize(scene.sun_dir.xyz);
+
+    let a = rough * rough;
+    let n_dot_v = max(dot(n, v), 1e-4);
+    let n_dot_l = max(dot(n, l), 0.0);
+
+    let dielectric_f0 = vec3<f32>(0.08 * clamp(material.pbr_params.y, 0.0, 1.0));
+    let f0 = mix(dielectric_f0, albedo, metal);
+    let dfg_uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0));
+    let dfg = textureSample(dfg_lut_tex, dfg_lut_sampler, dfg_uv).rg;
+    let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
+
+    let diff_base = albedo * ((1.0 - metal) * 0.31830989);
+    var direct = vec3<f32>(0.0);
+    if (n_dot_l > 0.0 && max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
+        let h = normalize(v + l);
+        let n_dot_h = max(dot(n, h), 0.0);
+        let v_dot_h = max(dot(v, h), 0.0);
+        let d = d_ggx(n_dot_h, a);
+        let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
+        let f = f_schlick(v_dot_h, f0);
+        let spec_direct = (d * vis) * f * energy_comp;
+        let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
+        var shadow = 1.0;
+        if (receive_shadows) {
+            shadow = sample_shadow(in.light_clip, n_geom, l, in.clip_pos.xy);
+        }
+        let sun_radiance = scene.sun_color.xyz * 4.2;
+        direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * shadow));
+    }
+
+    let full_count = min(scene.point_light_count.x, 16u);
+    let total_count = min(scene.point_light_count.y, 16u);
+    if (full_count > 0u) {
+        for (var li: u32 = 0u; li < full_count; li = li + 1u) {
+            let pos_inv_r2 = scene.point_lights_pos_range[li];
+            let inv_range_sq = pos_inv_r2.w;
+            if (inv_range_sq <= 0.0) {
+                continue;
+            }
+            let to_light = pos_inv_r2.xyz - in.world_pos;
+            let dist_sq = dot(to_light, to_light);
+            let r2 = dist_sq * inv_range_sq;
+            if (r2 >= 1.0 || dist_sq <= 1e-8) {
+                continue;
+            }
+            let n_dot_to = dot(n, to_light);
+            if (n_dot_to <= 0.0) {
+                continue;
+            }
+            let inv_dist = inverseSqrt(dist_sq);
+            let pl = to_light * inv_dist;
+            let pn_dot_l = n_dot_to * inv_dist;
+            let col_flags = scene.point_lights_color_int[li];
+            let flags = bitcast<u32>(col_flags.w);
+            let kind = flags & 3u;
+            let shadow_slot = (flags >> 2u) & 15u;
+            let dir_scale = scene.point_lights_dir_cos_outer[li];
+            var spot_atten = 1.0;
+            if (kind == 1u && dir_scale.w > 0.0) {
+                let cos_theta = dot(-pl, dir_scale.xyz);
+                let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
+                if (spot_t <= 0.0) {
+                    continue;
+                }
+                spot_atten = spot_t * spot_t * (3.0 - 2.0 * spot_t);
+            }
+            let window = max(1.0 - r2 * r2, 0.0);
+            let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
+            var l_shadow = 1.0;
+            if (receive_shadows && shadow_slot > 0u) {
+                l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l, in.clip_pos.xy);
+            }
+            if (l_shadow <= 1e-4) {
+                continue;
+            }
+            let ph = normalize(v + pl);
+            let pn_dot_h = max(dot(n, ph), 0.0);
+            let pv_dot_h = max(dot(v, ph), 0.0);
+            let pd = d_ggx(pn_dot_h, a);
+            let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
+            let pf = f_schlick(pv_dot_h, f0);
+            let pspec = (pd * pvis) * pf * energy_comp;
+            let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
+            direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
+        }
+    }
+
+    if (total_count > full_count) {
+        let gloss = clamp(1.0 - rough, 0.0, 1.0);
+        let lite_spec_gain = f0 * (0.25 + 0.75 * gloss);
+        for (var li: u32 = full_count; li < total_count; li = li + 1u) {
+            let pos_inv_r2 = scene.point_lights_pos_range[li];
+            let inv_range_sq = pos_inv_r2.w;
+            if (inv_range_sq <= 0.0) {
+                continue;
+            }
+            let to_light = pos_inv_r2.xyz - in.world_pos;
+            let dist_sq = dot(to_light, to_light);
+            let r2 = dist_sq * inv_range_sq;
+            if (r2 >= 1.0 || dist_sq <= 1e-8) {
+                continue;
+            }
+            let n_dot_to = dot(n, to_light);
+            if (n_dot_to <= 0.0) {
+                continue;
+            }
+            let inv_dist = inverseSqrt(dist_sq);
+            let pl = to_light * inv_dist;
+            let pn_dot_l = n_dot_to * inv_dist;
+            let col_flags = scene.point_lights_color_int[li];
+            let flags = bitcast<u32>(col_flags.w);
+            let kind = flags & 3u;
+            let shadow_slot = (flags >> 2u) & 15u;
+            let dir_scale = scene.point_lights_dir_cos_outer[li];
+            var spot_atten = 1.0;
+            if (kind == 1u && dir_scale.w > 0.0) {
+                let cos_theta = dot(-pl, dir_scale.xyz);
+                let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
+                if (spot_t <= 0.0) {
+                    continue;
+                }
+                spot_atten = spot_t * spot_t;
+            }
+            let w = 1.0 - r2;
+            let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
+            var l_shadow = 1.0;
+            if (receive_shadows && shadow_slot > 0u) {
+                l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l);
+            }
+            if (l_shadow <= 1e-4) {
+                continue;
+            }
+            let ph = normalize(v + pl);
+            let nh = max(dot(n, ph), 0.0);
+            let nh2 = nh * nh;
+            let nh4 = nh2 * nh2;
+            let lite_spec = mix(nh4, nh4 * nh4, gloss) * lite_spec_gain;
+            direct = direct + (diff_base + lite_spec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
+        }
+    }
+
+    let r_dir = reflect(-v, n);
+    let prefiltered = sample_sky_ibl(r_dir, rough, l);
+    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
+    let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
+    let gf_x2 = gf_x * gf_x;
+    let grazing_fresnel = gf_x2 * gf_x2 * gf_x;
+    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
+    let f_env = clamp(
+        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0)
+    );
+    var spec_ibl = prefiltered * f_env * energy_comp;
+
+    var irradiance = eval_sh_irradiance(n) * 0.62;
+    let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
+    let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
+
+    let ibl = (diff_ibl + spec_ibl) * mat_ao;
+    var color = (direct + ibl) * 0.95 + emission;
+    if (scene.fog_color_density.w > 0.00001) {
+        let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
+        color = mix(color, scene.fog_color_density.xyz, fog_t);
+    }
+    if (shading_mode > 0.5) {
+        if (scene.point_light_count.z != 0u) {
+            color = mix(color * 0.35, vec3<f32>(0.35, 0.80, 1.0), 0.85);
+        } else {
+            let edge_n = length(fwidth(n_geom));
+            let edge_p = length(fwidth(in.world_pos)) / max(cam_dist * 0.06, 0.05);
+            let wire = clamp(smoothstep(0.18, 0.55, edge_n) + smoothstep(0.45, 1.2, edge_p), 0.0, 1.0);
+            color = mix(color * 0.22, vec3<f32>(0.35, 0.80, 1.0), wire);
+        }
+    }
+
+    let safe_color = select(vec3<f32>(0.0), clamp(color, vec3<f32>(0.0), vec3<f32>(64.0)), color == color);
+    return vec4<f32>(safe_color, out_alpha);
+}
+"#;
+
+pub const PBR_TEXTURED_GI_WGSL: &str = r#"
+struct SceneUniform {
+    view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    point_lights_pos_range: array<vec4<f32>, 16>,
+    point_lights_color_int: array<vec4<f32>, 16>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 16>,
+    point_lights_spot_params: array<vec4<f32>, 16>,
+    point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
+    screen_size: vec4<f32>,
+};
+
+struct ObjectPushConstants {
+    model: mat4x4<f32>,
+    base_color_metallic: vec4<f32>,
+    emissive_roughness: vec4<f32>,
+    obj_flags: vec4<f32>,
+};
+
+var<immediate> pc: ObjectPushConstants;
+
+struct MaterialUniform {
+    albedo_tint: vec4<f32>,
+    emission_color_strength: vec4<f32>,
+    tex_flags: vec4<f32>,
+    alpha_params: vec4<f32>,
+    ao_params: vec4<f32>,
+    uv_transform: vec4<f32>,
+    pbr_params: vec4<f32>,
+    channel_params: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> scene: SceneUniform;
+
+@group(0) @binding(1)
+var shadow_tex: texture_depth_2d;
+
+@group(0) @binding(2)
+var shadow_sampler: sampler;
+
+@group(0) @binding(3)
+var dfg_lut_tex: texture_2d<f32>;
+
+@group(0) @binding(4)
+var dfg_lut_sampler: sampler;
+
+struct LocalShadowUniform {
+    tile_mat: array<mat4x4<f32>, 8>,
+    tile_uv_rect: array<vec4<f32>, 8>,
+    tile_params: array<vec4<f32>, 8>,
+};
+
+@group(0) @binding(5)
+var<uniform> local_shadows: LocalShadowUniform;
+
+@group(0) @binding(6)
+var local_shadow_atlas: texture_depth_2d;
+
 struct SdfgiGpuUniform {
     bounds_min: vec4<f32>,
     bounds_max: vec4<f32>,
@@ -1035,15 +1764,15 @@ fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
         return 1.0;
     }
     let min_v = max(sdfgi.bounds_max.w, 0.06);
-    let t0 = min_v * 0.55;
+    let t0 = min_v * 0.50;
     let g0 = clamp((t0 - sdfgi_sample_distance(world_pos + normal * t0)) / t0, 0.0, 1.0);
     var occlusion: f32 = g0 * g0;
-    if (ao_str > 0.40) {
-        let t1 = min_v * 1.45;
+    if (ao_str > 0.30) {
+        let t1 = min_v * 1.35;
         let g1 = clamp((t1 - sdfgi_sample_distance(world_pos + normal * t1)) / t1, 0.0, 1.0);
-        occlusion = 0.62 * occlusion + 0.38 * g1 * g1;
+        occlusion = 0.58 * occlusion + 0.42 * g1 * g1;
     }
-    return clamp(1.0 - occlusion * ao_str, 0.52, 1.0);
+    return clamp(1.0 - occlusion * ao_str * 0.88, 0.28, 1.0);
 }
 
 fn sdfgi_trace_glossy(
@@ -1554,7 +2283,7 @@ fn fs_debug_line(in: DebugLineVsOut) -> @location(0) vec4<f32> {
 mod tests {
     use super::{
         DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL,
-        PBR_TEXTURED_WGSL, PBR_WGSL, SHADOW_WGSL,
+        PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL, PBR_WGSL, SHADOW_WGSL,
     };
     use crate::compile_wgsl;
 
@@ -1589,11 +2318,16 @@ mod tests {
         assert!(PBR_TEXTURED_WGSL.contains("sample_local_shadow"));
         assert!(PBR_TEXTURED_WGSL.contains("sample_local_shadow_fast"));
         assert!(PBR_TEXTURED_WGSL.contains("lite_spec_gain"));
-        assert!(PBR_TEXTURED_WGSL.contains("SdfgiGpuUniform"));
-        assert!(PBR_TEXTURED_WGSL.contains("probe_atlas_tex"));
-        assert!(PBR_TEXTURED_WGSL.contains("sdfgi_sample_probe_band"));
-        assert!(PBR_TEXTURED_WGSL.contains("sdfgi_evaluate"));
-        assert!(PBR_TEXTURED_WGSL.contains("sdfgi_trace_glossy"));
+        assert!(!PBR_TEXTURED_WGSL.contains("SdfgiGpuUniform"));
+        let compiled_gi = compile_wgsl(PBR_TEXTURED_GI_WGSL, "vs_pbr", "fs_pbr").unwrap();
+        assert_eq!(compiled_gi.spirv.first().copied(), Some(0x0723_0203));
+        assert!(compiled_gi.glsl_vs.contains("#version 300 es"));
+        assert!(compiled_gi.glsl_fs.contains("#version 300 es"));
+        assert!(PBR_TEXTURED_GI_WGSL.contains("SdfgiGpuUniform"));
+        assert!(PBR_TEXTURED_GI_WGSL.contains("probe_atlas_tex"));
+        assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_sample_probe_band"));
+        assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_evaluate"));
+        assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_trace_glossy"));
     }
 
     #[test]

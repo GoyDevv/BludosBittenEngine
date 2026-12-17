@@ -1761,6 +1761,16 @@ impl BbeStudioUi {
             volume_extent: env.sdfgi.volume_extent.clamp(6.0, 64.0),
             update_interval_ms: env.sdfgi.update_interval_ms.clamp(50, 1000),
         };
+        params.volumetric_fog = bbe_renderer::LiveVolumetricFogParams {
+            enabled: env.volumetric_fog.enabled,
+            preset: env.volumetric_fog.preset,
+            density: env.volumetric_fog.density.clamp(0.0, 0.5),
+            anisotropy: env.volumetric_fog.anisotropy.clamp(-0.85, 0.92),
+            shaft_intensity: env.volumetric_fog.shaft_intensity.clamp(0.0, 5.0),
+            max_distance: env.volumetric_fog.max_distance.clamp(4.0, 200.0),
+            height_falloff: env.volumetric_fog.height_falloff.clamp(0.0, 2.0),
+            color: env.volumetric_fog.color,
+        };
 
         if let Some(sun) = self
             .scene
@@ -4661,6 +4671,9 @@ impl BbeStudioUi {
             }
             ColorTarget::EnvFogColor => {
                 self.scene.environment.fog_color = rgb;
+            }
+            ColorTarget::EnvVolumetricFogColor => {
+                self.scene.environment.volumetric_fog.color = rgb;
             }
             ColorTarget::NodeUiColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {
