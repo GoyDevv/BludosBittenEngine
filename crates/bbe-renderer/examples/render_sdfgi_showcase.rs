@@ -12,6 +12,8 @@ use std::time::Instant;
 
 const PANEL_W: usize = 640;
 const PANEL_H: usize = 540;
+const GRID_COLS: usize = 4;
+const GRID_ROWS: usize = 2;
 const SPLIT_W: usize = 1280;
 const SPLIT_H: usize = 720;
 
@@ -206,6 +208,14 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits(out)
 }
 
+fn format_vram(vram_kb: f64) -> String {
+    if vram_kb < 1024.0 {
+        format!("{:.0} KB", vram_kb)
+    } else {
+        format!("{:.2} MB", vram_kb / 1024.0)
+    }
+}
+
 struct GpuQuantizedSdfgi {
     bounds_min: Vec3,
     bounds_inv_extent: Vec3,
@@ -269,7 +279,7 @@ impl GpuQuantizedSdfgi {
             rad_rgba8,
             probe_atlas,
             ao_strength: u.params0[2],
-            cone_steps: params.effective_cone_steps(),
+            cone_steps: params.effective_cone_steps().min(24),
             glossy_cutoff: u.params1[1],
             gi_intensity: u.params0[1],
             normal_bias: u.params1[3].max(min_voxel * 0.65),
@@ -393,24 +403,40 @@ impl GpuQuantizedSdfgi {
         if ao_str <= 0.001 {
             return 1.0;
         }
-        let s1 = self.min_voxel * 0.55;
-        let d1 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s1));
-        let g1 = ((s1 - d1) / s1).clamp(0.0, 1.0);
-        let occ = if ao_str <= 0.35 {
-            g1 * g1
-        } else if ao_str <= 0.63 {
-            let s2 = self.min_voxel * 1.45;
+        let occ = if ao_str > 0.68 {
+            let s1 = self.min_voxel * 0.45;
+            let d1 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s1));
+            let g1 = ((s1 - d1) / s1).clamp(0.0, 1.0);
+            let s2 = self.min_voxel * 0.95;
             let d2 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s2));
             let g2 = ((s2 - d2) / s2).clamp(0.0, 1.0);
-            0.62 * g1 * g1 + 0.38 * g2 * g2
-        } else {
-            let s2 = self.min_voxel * 1.30;
-            let d2 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s2));
-            let g2 = ((s2 - d2) / s2).clamp(0.0, 1.0);
-            let s3 = self.min_voxel * 2.40;
+            let s3 = self.min_voxel * 1.65;
             let d3 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s3));
             let g3 = ((s3 - d3) / s3).clamp(0.0, 1.0);
-            0.50 * g1 * g1 + 0.32 * g2 * g2 + 0.18 * g3 * g3
+            let s4 = self.min_voxel * 2.55;
+            let d4 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s4));
+            let g4 = ((s4 - d4) / s4).clamp(0.0, 1.0);
+            0.44 * g1 * g1 + 0.28 * g2 * g2 + 0.17 * g3 * g3 + 0.11 * g4 * g4
+        } else {
+            let s1 = self.min_voxel * 0.55;
+            let d1 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s1));
+            let g1 = ((s1 - d1) / s1).clamp(0.0, 1.0);
+            if ao_str <= 0.35 {
+                g1 * g1
+            } else if ao_str <= 0.63 {
+                let s2 = self.min_voxel * 1.45;
+                let d2 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s2));
+                let g2 = ((s2 - d2) / s2).clamp(0.0, 1.0);
+                0.62 * g1 * g1 + 0.38 * g2 * g2
+            } else {
+                let s2 = self.min_voxel * 1.30;
+                let d2 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s2));
+                let g2 = ((s2 - d2) / s2).clamp(0.0, 1.0);
+                let s3 = self.min_voxel * 2.40;
+                let d3 = self.sample_sdf_uvw(self.world_to_uvw(world_pos + n * s3));
+                let g3 = ((s3 - d3) / s3).clamp(0.0, 1.0);
+                0.50 * g1 * g1 + 0.32 * g2 * g2 + 0.18 * g3 * g3
+            }
         };
         (1.0 - occ * ao_str).clamp(0.22, 1.0)
     }
@@ -447,7 +473,8 @@ impl GpuQuantizedSdfgi {
         let mut t = self.min_voxel * 0.65;
         let mut accum_rad = Vec3::ZERO;
         let mut accum_alpha = 0.0_f32;
-        for _ in 0..self.cone_steps {
+        let max_steps = self.cone_steps.min(24);
+        for _ in 0..max_steps {
             if accum_alpha > 0.96 {
                 break;
             }
@@ -457,16 +484,16 @@ impl GpuQuantizedSdfgi {
                 break;
             }
             let dist = self.sample_sdf_uvw(p_uvw);
-            let cone_r = (t * cone_tan).max(self.min_voxel * 0.30);
+            let cone_r = (t * cone_tan).max(self.min_voxel * 0.28);
             if dist < cone_r {
-                let cov = ((cone_r - dist) / cone_r.max(1e-4)).clamp(0.0, 1.0);
+                let cov = ((cone_r - dist) / (cone_r * 1.45).max(0.001)).clamp(0.0, 1.0);
                 let sample_p = p - r * dist.clamp(-cone_r, cone_r);
                 let rad = self.sample_radiance_uvw(self.world_to_uvw(sample_p));
                 let contrib = (1.0 - accum_alpha) * cov;
                 accum_rad += rad * contrib;
                 accum_alpha += contrib;
             }
-            t += dist.max(self.min_voxel * 0.45);
+            t += dist.max((cone_r * 0.42).max(self.min_voxel * 0.25));
         }
         if accum_alpha < 0.99 {
             let sky_base = evaluate_sky_gradient(
@@ -789,6 +816,125 @@ fn shade_from_gbuffer(gbuf: &[PrimaryHit], gpu_gi: Option<&GpuQuantizedSdfgi>) -
     hdr
 }
 
+fn downsample_2x2(src: &[Vec3], dst_w: usize, dst_h: usize) -> Vec<Vec3> {
+    let src_w = dst_w * 2;
+    let mut dst = vec![Vec3::ZERO; dst_w * dst_h];
+    for y in 0..dst_h {
+        let sy = y * 2;
+        for x in 0..dst_w {
+            let sx = x * 2;
+            let c00 = src[sy * src_w + sx];
+            let c10 = src[sy * src_w + sx + 1];
+            let c01 = src[(sy + 1) * src_w + sx];
+            let c11 = src[(sy + 1) * src_w + sx + 1];
+            dst[y * dst_w + x] = (c00 + c10 + c01 + c11) * 0.25;
+        }
+    }
+    dst
+}
+
+fn gaussian_blur_separable(src: &[Vec3], width: usize, height: usize, radius: usize, sigma: f32) -> Vec<Vec3> {
+    let mut weights = Vec::with_capacity(radius + 1);
+    let inv_two_sigma2 = 1.0 / (2.0 * sigma * sigma);
+    let mut sum = 0.0_f32;
+    for i in 0..=radius {
+        let w = (-(i as f32 * i as f32) * inv_two_sigma2).exp();
+        weights.push(w);
+        sum += if i == 0 { w } else { 2.0 * w };
+    }
+    for w in &mut weights {
+        *w /= sum;
+    }
+
+    let mut temp = vec![Vec3::ZERO; width * height];
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            let mut acc = src[row + x] * weights[0];
+            for r in 1..=radius {
+                let lx = x.saturating_sub(r);
+                let rx = (x + r).min(width - 1);
+                acc += (src[row + lx] + src[row + rx]) * weights[r];
+            }
+            temp[row + x] = acc;
+        }
+    }
+
+    let mut out = vec![Vec3::ZERO; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = temp[y * width + x] * weights[0];
+            for r in 1..=radius {
+                let uy = y.saturating_sub(r);
+                let dy = (y + r).min(height - 1);
+                acc += (temp[uy * width + x] + temp[dy * width + x]) * weights[r];
+            }
+            out[y * width + x] = acc;
+        }
+    }
+    out
+}
+
+fn sample_bilinear(buf: &[Vec3], w: usize, h: usize, u: f32, v: f32) -> Vec3 {
+    let fx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+    let fy = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+    let x0 = fx.floor() as usize;
+    let y0 = fy.floor() as usize;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let c00 = buf[y0 * w + x0];
+    let c10 = buf[y0 * w + x1];
+    let c01 = buf[y1 * w + x0];
+    let c11 = buf[y1 * w + x1];
+    let c0 = c00.lerp(c10, tx);
+    let c1 = c01.lerp(c11, tx);
+    c0.lerp(c1, ty)
+}
+
+fn apply_subtle_hdr_bloom(hdr: &[Vec3], width: usize, height: usize) -> Vec<Vec3> {
+    let threshold = 1.15_f32;
+    let knee = 0.55_f32;
+    let bright: Vec<Vec3> = hdr
+        .iter()
+        .map(|&c| {
+            let luma = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
+            let soft = (luma - threshold + knee).clamp(0.0, 2.0 * knee);
+            let soft_contrib = (soft * soft) / (4.0 * knee + 1e-5);
+            let contrib = (luma - threshold).max(soft_contrib);
+            let scale = if luma > 1e-4 {
+                (contrib / luma).min(1.0)
+            } else {
+                0.0
+            };
+            (c * scale).min(Vec3::splat(12.0))
+        })
+        .collect();
+
+    let w2 = width / 2;
+    let h2 = height / 2;
+    let half_bright = downsample_2x2(&bright, w2, h2);
+    let tight = gaussian_blur_separable(&half_bright, w2, h2, 6, 3.0);
+
+    let w4 = w2 / 2;
+    let h4 = h2 / 2;
+    let quarter_bright = downsample_2x2(&tight, w4, h4);
+    let wide = gaussian_blur_separable(&quarter_bright, w4, h4, 8, 4.0);
+
+    let mut out = vec![Vec3::ZERO; width * height];
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / height as f32;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width as f32;
+            let b_tight = sample_bilinear(&tight, w2, h2, u, v);
+            let b_wide = sample_bilinear(&wide, w4, h4, u, v);
+            out[y * width + x] = hdr[y * width + x] + b_tight * 0.065 + b_wide * 0.045;
+        }
+    }
+    out
+}
+
 fn aces_filmic(x: Vec3) -> Vec3 {
     let a = 2.51_f32;
     let b = 0.03_f32;
@@ -952,21 +1098,25 @@ fn main() {
         "3: MEDIUM",
         "4: HIGH",
         "5: ULTRA",
+        "6: HIGH DEFINITION",
+        "7: DEVICE EATER",
     ];
     let preset_taps = [
         "5 TAPS/PX (1-TAP AO)",
         "6 TAPS/PX (2-TAP AO)",
         "6 TAPS/PX (2-TAP AO)",
-        "6 / 14 TAPS/PX (4-STEP GLOSS)",
-        "6 / 18 TAPS/PX (6-STEP GLOSS)",
-        "6 / 22 TAPS/PX (8-STEP GLOSS)",
+        "6/14 TAPS/PX (4-STEP GLOSS)",
+        "6/18 TAPS/PX (6-STEP GLOSS)",
+        "6/26 TAPS/PX (10-STEP GLOSS)",
+        "8/40 TAPS/PX (16-STEP GLOSS, 4-TAP AO)",
+        "8/56 TAPS/PX (24-STEP GLOSS, 4-TAP AO)",
     ];
 
-    let mut grid_img = RgbaImage::new((PANEL_W * 3) as u32, (PANEL_H * 2) as u32);
-    let mut ultra_gpu: Option<GpuQuantizedSdfgi> = None;
+    let mut grid_img = RgbaImage::new((PANEL_W * GRID_COLS) as u32, (PANEL_H * GRID_ROWS) as u32);
+    let mut device_eater_gpu: Option<GpuQuantizedSdfgi> = None;
 
-    println!("BBE Real Live GPU-Quantized Triangle-Mesh GI 6-Preset Benchmark");
-    for preset in 0..6u32 {
+    println!("BBE Real Live GPU-Quantized Triangle-Mesh GI 8-Preset Benchmark");
+    for preset in 0..8u32 {
         let mut params = LiveSdfgiParams::from_preset(preset);
         params.enabled = true;
         params.intensity = 1.0;
@@ -993,8 +1143,9 @@ fn main() {
             bake_steps,
         );
         let bake_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        let dual_vram_kb = (vol.voxels.gpu_memory_bytes() + vol.probes.gpu_memory_bytes() * 2) as f64
-            / 1024.0;
+        let dual_vram_kb =
+            (vol.voxels.gpu_memory_bytes() + vol.probes.gpu_memory_bytes() * 2) as f64 / 1024.0;
+        let vram_label = format_vram(dual_vram_kb);
         let gpu_gi = GpuQuantizedSdfgi::from_volume(&vol, &params);
         let hdr = shade_from_gbuffer(&gbuf_panel, Some(&gpu_gi));
         let mut panel = tonemap_to_rgba(&hdr, PANEL_W, PANEL_H);
@@ -1007,14 +1158,14 @@ fn main() {
             bake_steps
         );
         let line2 = format!(
-            "VRAM {:.0} KB | {} | BAKE {:.1} MS",
-            dual_vram_kb, preset_taps[preset as usize], bake_ms
+            "VRAM {} | {} | BAKE {:.1} MS",
+            vram_label, preset_taps[preset as usize], bake_ms
         );
         draw_text(&mut panel, 12, 32, &line1, 1, [225, 232, 240]);
         draw_text(&mut panel, 12, 48, &line2, 1, [145, 225, 195]);
 
-        let gx = (preset as usize % 3) * PANEL_W;
-        let gy = (preset as usize / 3) * PANEL_H;
+        let gx = (preset as usize % GRID_COLS) * PANEL_W;
+        let gy = (preset as usize / GRID_COLS) * PANEL_H;
         for y in 0..PANEL_H {
             for x in 0..PANEL_W {
                 let p = *panel.get_pixel(x as u32, y as u32);
@@ -1023,7 +1174,7 @@ fn main() {
         }
 
         println!(
-            "  {} | Vox {}x{}x{} | Prb {}x{}x{} | {}B {}R {}S | VRAM {:.1} KB | Bake {:.1} ms",
+            "  {} | Vox {}x{}x{} | Prb {}x{}x{} | {}B {}R {}S | VRAM {} | {} | Bake {:.1} ms",
             preset_names[preset as usize],
             v_dims[0],
             v_dims[1],
@@ -1034,59 +1185,93 @@ fn main() {
             params.bounces,
             rays,
             bake_steps,
-            dual_vram_kb,
+            vram_label,
+            preset_taps[preset as usize],
             bake_ms
         );
 
-        if preset == 5 {
-            ultra_gpu = Some(gpu_gi);
+        if preset == 7 {
+            device_eater_gpu = Some(gpu_gi);
         }
     }
 
-    for col in 1..3 {
+    for col in 1..GRID_COLS {
         let bx = (col * PANEL_W) as u32;
-        fill_rect_alpha(&mut grid_img, bx.saturating_sub(1), 0, 2, (PANEL_H * 2) as u32, [255, 255, 255, 180]);
+        fill_rect_alpha(
+            &mut grid_img,
+            bx.saturating_sub(1),
+            0,
+            2,
+            (PANEL_H * GRID_ROWS) as u32,
+            [255, 255, 255, 180],
+        );
     }
-    fill_rect_alpha(&mut grid_img, 0, PANEL_H as u32 - 1, (PANEL_W * 3) as u32, 2, [255, 255, 255, 180]);
+    fill_rect_alpha(
+        &mut grid_img,
+        0,
+        PANEL_H as u32 - 1,
+        (PANEL_W * GRID_COLS) as u32,
+        2,
+        [255, 255, 255, 180],
+    );
 
-    let grid_path = out_dir.join("01_gi_6_presets_comparison.png");
-    grid_img.save(&grid_path).expect("failed to save 6-preset grid");
+    let grid_path = out_dir.join("01_gi_8_presets_comparison.png");
+    grid_img.save(&grid_path).expect("failed to save 8-preset grid");
 
-    let gbuf_split = trace_primary_gbuffer(
+    let gbuf_hi = trace_primary_gbuffer(
         &all_objects,
         &lights,
         sun_dir,
         sun_color,
         sky_zenith,
         sky_horizon,
-        SPLIT_W,
-        SPLIT_H,
+        SPLIT_W * 2,
+        SPLIT_H * 2,
     );
-    let hdr_off = shade_from_gbuffer(&gbuf_split, None);
-    let hdr_ultra = shade_from_gbuffer(&gbuf_split, ultra_gpu.as_ref());
+    let hdr_off_hi = shade_from_gbuffer(&gbuf_hi, None);
+    let hdr_de_hi = shade_from_gbuffer(&gbuf_hi, device_eater_gpu.as_ref());
+    let hdr_off_ssaa = downsample_2x2(&hdr_off_hi, SPLIT_W, SPLIT_H);
+    let hdr_de_ssaa = downsample_2x2(&hdr_de_hi, SPLIT_W, SPLIT_H);
+    let hdr_off_bloom = apply_subtle_hdr_bloom(&hdr_off_ssaa, SPLIT_W, SPLIT_H);
+    let hdr_de_bloom = apply_subtle_hdr_bloom(&hdr_de_ssaa, SPLIT_W, SPLIT_H);
+
     let mut split_hdr = vec![Vec3::ZERO; SPLIT_W * SPLIT_H];
     let mid = SPLIT_W / 2;
     for y in 0..SPLIT_H {
         for x in 0..SPLIT_W {
             let idx = y * SPLIT_W + x;
-            split_hdr[idx] = if x < mid { hdr_off[idx] } else { hdr_ultra[idx] };
+            split_hdr[idx] = if x < mid {
+                hdr_off_bloom[idx]
+            } else {
+                hdr_de_bloom[idx]
+            };
         }
     }
     let mut split_img = tonemap_to_rgba(&split_hdr, SPLIT_W, SPLIT_H);
     fill_rect_alpha(&mut split_img, mid as u32 - 1, 0, 2, SPLIT_H as u32, [255, 255, 255, 235]);
-    fill_rect_alpha(&mut split_img, 16, 16, 290, 44, [10, 14, 20, 200]);
+    fill_rect_alpha(&mut split_img, 16, 16, 268, 44, [10, 14, 20, 200]);
     draw_text(&mut split_img, 28, 30, "GI OFF (DIRECT ONLY)", 2, [235, 235, 240]);
-    fill_rect_alpha(&mut split_img, mid as u32 + 16, 16, 470, 44, [10, 14, 20, 200]);
+    fill_rect_alpha(&mut split_img, mid as u32 + 16, 16, 484, 44, [10, 14, 20, 200]);
     draw_text(
         &mut split_img,
         mid as u32 + 28,
         30,
-        "ULTRA TRIANGLE-MESH GI (GPU-QUANTIZED)",
+        "7: DEVICE EATER GI (96X72X96, 24-STEP)",
         2,
         [255, 224, 130],
     );
 
-    let split_path = out_dir.join("02_gi_off_vs_ultra_split.png");
+    let split_path = out_dir.join("02_gi_off_vs_device_eater_split.png");
     split_img.save(&split_path).expect("failed to save split comparison");
-    println!("Saved {} and {}", grid_path.display(), split_path.display());
+
+    let full_img = tonemap_to_rgba(&hdr_de_bloom, SPLIT_W, SPLIT_H);
+    let full_path = out_dir.join("03_gi_device_eater_full.png");
+    full_img.save(&full_path).expect("failed to save full device eater render");
+
+    println!(
+        "Saved {}, {}, and {}",
+        grid_path.display(),
+        split_path.display(),
+        full_path.display()
+    );
 }

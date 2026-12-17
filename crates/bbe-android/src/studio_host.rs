@@ -2757,14 +2757,14 @@ impl StudioHost {
         params.fog_density = env.fog_density;
         params.sdfgi = bbe_renderer::LiveSdfgiParams {
             enabled: env.sdfgi.enabled,
-            preset: env.sdfgi.preset.min(6),
+            preset: env.sdfgi.preset.min(8),
             intensity: env.sdfgi.intensity.clamp(0.0, 3.0),
             ao_strength: env.sdfgi.ao_strength.clamp(0.0, 1.5),
             bounces: env.sdfgi.bounces.clamp(1, 4),
-            voxel_resolution: env.sdfgi.voxel_resolution.clamp(16, 64),
-            probe_density: env.sdfgi.probe_density.clamp(4, 16),
+            voxel_resolution: env.sdfgi.voxel_resolution.clamp(16, 96),
+            probe_density: env.sdfgi.probe_density.clamp(4, 20),
             glossy_reflections: env.sdfgi.glossy_reflections,
-            roughness_cutoff: env.sdfgi.roughness_cutoff.clamp(0.10, 0.80),
+            roughness_cutoff: env.sdfgi.roughness_cutoff.clamp(0.10, 0.90),
             volume_extent: env.sdfgi.volume_extent.clamp(6.0, 64.0),
             update_interval_ms: env.sdfgi.update_interval_ms.clamp(50, 1000),
         };
@@ -2984,6 +2984,9 @@ impl StudioHost {
                 self.ui.surface_hold_start_time = None;
                 self.ui.surface_hold_origin = None;
                 self.ui.surface_hold_aborted = false;
+                self.surface_drag_node_id = None;
+                self.surface_drag_half_extents = bbe_core::Vec3::ZERO;
+                self.surface_drag_center_offset = bbe_core::Vec3::ZERO;
             }
             _ => {}
         }
@@ -4775,14 +4778,14 @@ impl StudioHost {
         zoom_sens: f32,
         pan_sens: f32,
     ) {
+        scene.params.focus_yaw_goal = None;
+        scene.params.focus_pitch_goal = None;
         let locked = scene.params.camera_locked_to_selection;
         if scale_factor.is_finite() && scale_factor > 0.0 {
             let sf = scale_factor.clamp(0.5, 2.0);
             if (sf - 1.0).abs() > 1e-4 {
                 let adjusted_sf = sf.powf(zoom_sens).clamp(0.5, 2.0);
                 let old_dist = scene.params.camera_dist;
-                scene.params.focus_yaw_goal = None;
-                scene.params.focus_pitch_goal = None;
                 scene.params.zoom_infinite(adjusted_sf);
                 if !locked {
                     let new_dist = scene.params.camera_dist;
@@ -4969,6 +4972,7 @@ impl StudioHost {
         } else {
             self.ui.editor_joystick_active = false;
             self.ui.editor_joystick_axis = [0.0, 0.0];
+            self.fps_look_drag_active = false;
         }
         self.was_editor_joystick_active = joy_allowed_now;
         if PENDING_CLEAR_TEXT_FOCUS.swap(false, Ordering::AcqRel) {

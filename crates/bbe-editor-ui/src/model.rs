@@ -1659,24 +1659,44 @@ impl SdfgiSettings {
                 self.preset = 5;
                 self.voxel_resolution = 64;
                 self.probe_density = 16;
-                self.bounces = 4;
+                self.bounces = 3;
                 self.ao_strength = 0.65;
                 self.glossy_reflections = true;
                 self.roughness_cutoff = 0.60;
                 self.update_interval_ms = 80;
             }
-            _ => {
+            6 => {
                 self.preset = 6;
+                self.voxel_resolution = 80;
+                self.probe_density = 16;
+                self.bounces = 3;
+                self.ao_strength = 0.72;
+                self.glossy_reflections = true;
+                self.roughness_cutoff = 0.72;
+                self.update_interval_ms = 66;
+            }
+            7 => {
+                self.preset = 7;
+                self.voxel_resolution = 96;
+                self.probe_density = 20;
+                self.bounces = 4;
+                self.ao_strength = 0.78;
+                self.glossy_reflections = true;
+                self.roughness_cutoff = 0.85;
+                self.update_interval_ms = 50;
+            }
+            _ => {
+                self.preset = 8;
             }
         }
     }
 
     pub fn estimated_vram_kb(&self) -> f32 {
-        let vx = self.voxel_resolution.clamp(12, 64) as u64;
-        let vy = (((vx as u32) * 3) / 4).clamp(10, 48) as u64;
+        let vx = self.voxel_resolution.clamp(12, 96) as u64;
+        let vy = (((vx as u32) * 3) / 4).clamp(10, 72) as u64;
         let vz = vx;
-        let px = self.probe_density.clamp(4, 16) as u64;
-        let py = (((px as u32) * 3) / 4).clamp(4, 12) as u64;
+        let px = self.probe_density.clamp(4, 20) as u64;
+        let py = (((px as u32) * 3) / 4).clamp(4, 15) as u64;
         let pz = px;
         let bytes = vx * vy * vz * 5 + 2 * px * py * pz * 32;
         (bytes as f32) / 1024.0
@@ -4960,24 +4980,46 @@ mod wave1d_tests {
         assert_eq!(s.preset, 5);
         assert_eq!(s.voxel_resolution, 64);
         assert_eq!(s.probe_density, 16);
-        assert_eq!(s.bounces, 4);
+        assert_eq!(s.bounces, 3);
         assert!((s.ao_strength - 0.65).abs() < 1e-6);
         assert!(s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.60).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 80);
         assert!((s.estimated_vram_kb() - 1152.0).abs() < 1e-3);
 
-        s.voxel_resolution = 20;
-        s.probe_density = 5;
         s.apply_preset(6);
         assert_eq!(s.preset, 6);
+        assert_eq!(s.voxel_resolution, 80);
+        assert_eq!(s.probe_density, 16);
+        assert_eq!(s.bounces, 3);
+        assert!((s.ao_strength - 0.72).abs() < 1e-6);
+        assert!(s.glossy_reflections);
+        assert!((s.roughness_cutoff - 0.72).abs() < 1e-6);
+        assert_eq!(s.update_interval_ms, 66);
+        assert!((s.estimated_vram_kb() - 2067.0).abs() < 1e-3);
+
+        s.apply_preset(7);
+        assert_eq!(s.preset, 7);
+        assert_eq!(s.voxel_resolution, 96);
+        assert_eq!(s.probe_density, 20);
+        assert_eq!(s.bounces, 4);
+        assert!((s.ao_strength - 0.78).abs() < 1e-6);
+        assert!(s.glossy_reflections);
+        assert!((s.roughness_cutoff - 0.85).abs() < 1e-6);
+        assert_eq!(s.update_interval_ms, 50);
+        assert!((s.estimated_vram_kb() - 3615.0).abs() < 1e-3);
+
+        s.voxel_resolution = 20;
+        s.probe_density = 5;
+        s.apply_preset(8);
+        assert_eq!(s.preset, 8);
         assert_eq!(s.voxel_resolution, 20);
         assert_eq!(s.probe_density, 5);
         let expected_custom = ((20_u64 * 15 * 20 * 5 + 2 * 5 * 4 * 5 * 32) as f32) / 1024.0;
         assert!((s.estimated_vram_kb() - expected_custom).abs() < 1e-3);
 
         s.apply_preset(99);
-        assert_eq!(s.preset, 6);
+        assert_eq!(s.preset, 8);
         assert_eq!(s.voxel_resolution, 20);
         assert_eq!(s.probe_density, 5);
     }

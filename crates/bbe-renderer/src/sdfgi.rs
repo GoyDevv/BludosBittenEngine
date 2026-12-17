@@ -670,7 +670,7 @@ impl SdfgiVoxelGrid {
                 return 0.0;
             }
             vis = vis.min((k * d / t).clamp(0.0, 1.0));
-            t += d.clamp(min_v * 0.35, min_v * 1.5);
+            t += d.max(min_v * 0.35);
         }
         vis.clamp(0.0, 1.0)
     }
@@ -1069,7 +1069,7 @@ impl SdfgiProbeGrid {
                                         voxels.albedos[idx] * (1.0 - voxels.metallics[idx]);
                                     voxels.total_radiance[idx] =
                                         voxels.direct_radiance[idx]
-                                            + diffuse_albedo * (irrad * (1.16 / PI));
+                                            + diffuse_albedo * (irrad * (0.72 / PI));
                                 }
                             }
                         }
@@ -1578,16 +1578,16 @@ impl Default for LiveSdfgiParams {
     fn default() -> Self {
         Self {
             enabled: false,
-            preset: 0,
+            preset: 2,
             intensity: 1.0,
-            ao_strength: 0.58,
+            ao_strength: 0.50,
             bounces: 2,
             voxel_resolution: 32,
             probe_density: 8,
             glossy_reflections: false,
-            roughness_cutoff: 0.40,
-            volume_extent: 16.0,
-            update_interval_ms: 150,
+            roughness_cutoff: 0.35,
+            volume_extent: 28.0,
+            update_interval_ms: 200,
         }
     }
 }
@@ -1603,7 +1603,7 @@ impl LiveSdfgiParams {
                 probe_density: 4,
                 ao_strength: 0.28,
                 glossy_reflections: false,
-                roughness_cutoff: 0.0,
+                roughness_cutoff: 0.25,
                 update_interval_ms: 350,
                 ..Self::default()
             },
@@ -1615,7 +1615,7 @@ impl LiveSdfgiParams {
                 probe_density: 6,
                 ao_strength: 0.42,
                 glossy_reflections: false,
-                roughness_cutoff: 0.0,
+                roughness_cutoff: 0.30,
                 update_interval_ms: 250,
                 ..Self::default()
             },
@@ -1627,7 +1627,7 @@ impl LiveSdfgiParams {
                 probe_density: 8,
                 ao_strength: 0.50,
                 glossy_reflections: false,
-                roughness_cutoff: 0.0,
+                roughness_cutoff: 0.35,
                 update_interval_ms: 200,
                 ..Self::default()
             },
@@ -1658,7 +1658,7 @@ impl LiveSdfgiParams {
             5 => Self {
                 enabled: true,
                 preset: 5,
-                bounces: 4,
+                bounces: 3,
                 voxel_resolution: 64,
                 probe_density: 16,
                 ao_strength: 0.65,
@@ -1667,23 +1667,47 @@ impl LiveSdfgiParams {
                 update_interval_ms: 80,
                 ..Self::default()
             },
-            _ => Self {
+            6 => Self {
                 enabled: true,
                 preset: 6,
+                bounces: 3,
+                voxel_resolution: 80,
+                probe_density: 16,
+                ao_strength: 0.72,
+                glossy_reflections: true,
+                roughness_cutoff: 0.72,
+                update_interval_ms: 66,
+                ..Self::default()
+            },
+            7 => Self {
+                enabled: true,
+                preset: 7,
+                bounces: 4,
+                voxel_resolution: 96,
+                probe_density: 20,
+                ao_strength: 0.78,
+                glossy_reflections: true,
+                roughness_cutoff: 0.85,
+                update_interval_ms: 50,
+                ..Self::default()
+            },
+            _ => Self {
+                enabled: true,
+                preset: 8,
                 ..Self::default()
             },
         }
     }
 
     pub fn effective_voxel_dims(&self) -> [u32; 3] {
-        let xz = self.voxel_resolution.clamp(12, 64);
-        let y = ((xz * 3) / 4).clamp(10, 48);
+        let xz = self.voxel_resolution.clamp(12, 96);
+        let y = ((xz * 3) / 4).clamp(10, 72);
         [xz, y, xz]
     }
 
     pub fn effective_probe_dims(&self) -> [u32; 3] {
-        let xz = self.probe_density.clamp(4, 16);
-        let y = ((xz * 3) / 4).clamp(4, 12);
+        let xz = self.probe_density.clamp(4, 20);
+        let y = ((xz * 3) / 4).clamp(4, 15);
         [xz, y, xz]
     }
 
@@ -1695,19 +1719,26 @@ impl LiveSdfgiParams {
             3 => 32,
             4 => 40,
             5 => 56,
-            _ => 32,
+            6 => 72,
+            7 => 96,
+            _ => 40,
         }
     }
 
     pub fn effective_cone_steps(&self) -> u32 {
+        if !self.glossy_reflections {
+            return 0;
+        }
         match self.preset {
             0 => 0,
             1 => 0,
             2 => 0,
             3 => 4,
             4 => 6,
-            5 => 8,
-            _ => 5,
+            5 => 10,
+            6 => 16,
+            7 => 24,
+            _ => 8,
         }
     }
 
@@ -1719,7 +1750,9 @@ impl LiveSdfgiParams {
             3 => 20,
             4 => 22,
             5 => 26,
-            _ => 20,
+            6 => 32,
+            7 => 42,
+            _ => 22,
         }
     }
 }
@@ -2653,7 +2686,7 @@ mod tests {
 
     #[test]
     fn six_presets_produce_distinct_grid_ray_and_step_counts() {
-        let presets: Vec<LiveSdfgiParams> = (0..6).map(LiveSdfgiParams::from_preset).collect();
+        let presets: Vec<LiveSdfgiParams> = (0..8).map(LiveSdfgiParams::from_preset).collect();
         let rays: Vec<u32> = presets.iter().map(|p| p.effective_rays_per_probe()).collect();
         let cone_steps: Vec<u32> = presets.iter().map(|p| p.effective_cone_steps()).collect();
         let bake_steps: Vec<u32> = presets
@@ -2663,20 +2696,27 @@ mod tests {
         let voxel_dims: Vec<[u32; 3]> = presets.iter().map(|p| p.effective_voxel_dims()).collect();
         let probe_dims: Vec<[u32; 3]> = presets.iter().map(|p| p.effective_probe_dims()).collect();
 
-        assert_eq!(rays, vec![12, 16, 24, 32, 40, 56]);
-        assert_eq!(cone_steps, vec![0, 0, 0, 4, 6, 8]);
-        assert_eq!(bake_steps, vec![12, 16, 18, 20, 22, 26]);
-        for i in 1..6 {
+        assert_eq!(rays, vec![12, 16, 24, 32, 40, 56, 72, 96]);
+        assert_eq!(cone_steps, vec![0, 0, 0, 4, 6, 10, 16, 24]);
+        assert_eq!(bake_steps, vec![12, 16, 18, 20, 22, 26, 32, 42]);
+        for i in 1..8 {
             assert!(voxel_dims[i][0] > voxel_dims[i - 1][0]);
-            assert!(probe_dims[i][0] > probe_dims[i - 1][0]);
+            assert!(probe_dims[i][0] >= probe_dims[i - 1][0]);
             assert!(rays[i] > rays[i - 1]);
             assert!(bake_steps[i] > bake_steps[i - 1]);
         }
+        assert!(probe_dims[7][0] > probe_dims[5][0]);
+        for i in 4..8 {
+            assert!(cone_steps[i] > cone_steps[i - 1]);
+        }
 
-        let custom = LiveSdfgiParams::from_preset(6);
-        assert_eq!(custom.effective_rays_per_probe(), 32);
-        assert_eq!(custom.effective_cone_steps(), 5);
-        assert_eq!(custom.effective_bake_cone_steps(), 20);
+        let mut custom = LiveSdfgiParams::from_preset(8);
+        assert_eq!(custom.preset, 8);
+        assert_eq!(custom.effective_rays_per_probe(), 40);
+        assert_eq!(custom.effective_cone_steps(), 0);
+        custom.glossy_reflections = true;
+        assert_eq!(custom.effective_cone_steps(), 8);
+        assert_eq!(custom.effective_bake_cone_steps(), 22);
 
         let base = SdfgiGpuUniform::disabled();
         let temp = base.with_temporal(0.65, 0.42);

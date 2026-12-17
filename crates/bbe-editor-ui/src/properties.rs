@@ -4115,6 +4115,8 @@ fn render_environment_properties(
         || matches_filter(filter, "Preset")
         || matches_filter(filter, "Super Light")
         || matches_filter(filter, "Ultra")
+        || matches_filter(filter, "High Definition")
+        || matches_filter(filter, "Device Eater")
         || matches_filter(filter, "VRAM")
         || matches_filter(filter, "Bounce Intensity")
         || matches_filter(filter, "Contact AO")
@@ -4151,6 +4153,8 @@ fn render_environment_properties(
                         || matches_filter(filter, "Preset")
                         || matches_filter(filter, "Super Light")
                         || matches_filter(filter, "Ultra")
+                        || matches_filter(filter, "High Definition")
+                        || matches_filter(filter, "Device Eater")
                     {
                         kv_row(ui, split_x, "Preset", |ui| {
                             let preset_label = match env.sdfgi.preset {
@@ -4160,9 +4164,11 @@ fn render_environment_properties(
                                 3 => "Medium",
                                 4 => "High",
                                 5 => "Ultra",
+                                6 => "High Definition",
+                                7 => "Device Eater",
                                 _ => "Custom",
                             };
-                            let mut chosen = env.sdfgi.preset.min(6);
+                            let mut chosen = env.sdfgi.preset.min(8);
                             ComboBox::from_id_salt("env_sdfgi_preset")
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(preset_label)
@@ -4174,7 +4180,9 @@ fn render_environment_properties(
                                         (3_u32, "Medium"),
                                         (4_u32, "High"),
                                         (5_u32, "Ultra"),
-                                        (6_u32, "Custom"),
+                                        (6_u32, "High Definition"),
+                                        (7_u32, "Device Eater"),
+                                        (8_u32, "Custom"),
                                     ] {
                                         if ui.selectable_value(&mut chosen, idx, label).changed() {
                                             env.sdfgi.apply_preset(chosen);
@@ -4188,9 +4196,14 @@ fn render_environment_properties(
                     if sdfgi_section_hit || matches_filter(filter, "VRAM") {
                         kv_row(ui, split_x, "Est. VRAM", |ui| {
                             let vram_kb = env.sdfgi.estimated_vram_kb();
+                            let vram_text = if vram_kb < 1024.0 {
+                                format!("{vram_kb:.0} KB")
+                            } else {
+                                format!("{:.2} MB", vram_kb / 1024.0)
+                            };
                             ui.add(
                                 Label::new(
-                                    RichText::new(format!("{vram_kb:.0} KB"))
+                                    RichText::new(vram_text)
                                         .size(10.0)
                                         .color(Palette::TEXT_MUTED),
                                 )
@@ -4225,7 +4238,7 @@ fn render_environment_properties(
                             "",
                         );
                         if edit.changed {
-                            env.sdfgi.preset = 6;
+                            env.sdfgi.preset = 8;
                         }
                         t.merge(edit);
                     }
@@ -4243,7 +4256,7 @@ fn render_environment_properties(
                                             b,
                                             format!("{b}"),
                                         )) {
-                                            env.sdfgi.preset = 6;
+                                            env.sdfgi.preset = 8;
                                         }
                                     }
                                 });
@@ -4254,6 +4267,8 @@ fn render_environment_properties(
                         || matches_filter(filter, "Voxel Grid")
                         || matches_filter(filter, "Super Light")
                         || matches_filter(filter, "Ultra")
+                        || matches_filter(filter, "High Definition")
+                        || matches_filter(filter, "Device Eater")
                     {
                         kv_row(ui, split_x, "Voxel Grid", |ui| {
                             let voxel_label = match env.sdfgi.voxel_resolution {
@@ -4263,6 +4278,8 @@ fn render_environment_properties(
                                 40 => "40 (Medium)".to_string(),
                                 48 => "48 (High)".to_string(),
                                 64 => "64 (Ultra)".to_string(),
+                                80 => "80 (High Definition)".to_string(),
+                                96 => "96 (Device Eater)".to_string(),
                                 other => format!("{other}"),
                             };
                             ComboBox::from_id_salt("env_sdfgi_voxel_grid")
@@ -4276,13 +4293,15 @@ fn render_environment_properties(
                                         (40_u32, "40 (Medium)"),
                                         (48_u32, "48 (High)"),
                                         (64_u32, "64 (Ultra)"),
+                                        (80_u32, "80 (High Definition)"),
+                                        (96_u32, "96 (Device Eater)"),
                                     ] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.voxel_resolution,
                                             res,
                                             label,
                                         )) {
-                                            env.sdfgi.preset = 6;
+                                            env.sdfgi.preset = 8;
                                         }
                                     }
                                 });
@@ -4296,13 +4315,13 @@ fn render_environment_properties(
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(probe_label)
                                 .show_ui(ui, |ui| {
-                                    for p in [4_u32, 6, 8, 10, 12, 16] {
+                                    for p in [4_u32, 6, 8, 10, 12, 16, 20] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.probe_density,
                                             p,
                                             format!("{p}"),
                                         )) {
-                                            env.sdfgi.preset = 6;
+                                            env.sdfgi.preset = 8;
                                         }
                                     }
                                 });
@@ -4316,7 +4335,7 @@ fn render_environment_properties(
                             "Glossy GI",
                             &mut env.sdfgi.glossy_reflections,
                         ) {
-                            env.sdfgi.preset = 6;
+                            env.sdfgi.preset = 8;
                             t.mark_discrete();
                         }
                     }
@@ -4329,13 +4348,13 @@ fn render_environment_properties(
                             split_x,
                             "Glossy Cutoff",
                             &mut env.sdfgi.roughness_cutoff,
-                            0.10..=0.80,
+                            0.10..=0.90,
                             0.02,
                             2,
                             "",
                         );
                         if edit.changed {
-                            env.sdfgi.preset = 6;
+                            env.sdfgi.preset = 8;
                         }
                         t.merge(edit);
                     }
@@ -4360,13 +4379,13 @@ fn render_environment_properties(
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(debounce_label)
                                 .show_ui(ui, |ui| {
-                                    for ms in [80_u32, 120, 160, 200, 250, 350] {
+                                    for ms in [50_u32, 66, 80, 120, 160, 200, 250, 350] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.update_interval_ms,
                                             ms,
                                             format!("{ms} ms"),
                                         )) {
-                                            env.sdfgi.preset = 6;
+                                            env.sdfgi.preset = 8;
                                         }
                                     }
                                 });
