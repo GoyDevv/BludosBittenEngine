@@ -3,7 +3,7 @@ use bbe_renderer::sdfgi::{
     SdfMaterial, SdfObject, SdfPrimitiveKind, SdfgiVolume, evaluate_scene_normal,
     evaluate_scene_sdf, evaluate_sky_gradient,
 };
-use image::{Rgb, RgbImage};
+use image::{Rgba, RgbaImage};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::PathBuf;
@@ -14,18 +14,18 @@ const WIDTH: usize = 1280;
 const HEIGHT: usize = 720;
 
 fn build_gallery_scene() -> Vec<SdfObject> {
-    let travertine = SdfMaterial::diffuse(Vec3::new(0.80, 0.74, 0.65), 0.48);
+    let travertine = SdfMaterial::diffuse(Vec3::new(0.80, 0.75, 0.67), 0.46);
     let plaster = SdfMaterial::diffuse(Vec3::new(0.88, 0.85, 0.80), 0.86);
-    let terracotta = SdfMaterial::diffuse(Vec3::new(0.86, 0.22, 0.11), 0.80);
-    let aegean_teal = SdfMaterial::diffuse(Vec3::new(0.09, 0.46, 0.56), 0.78);
-    let beam_stone = SdfMaterial::diffuse(Vec3::new(0.76, 0.70, 0.62), 0.72);
-    let plinth_stone = SdfMaterial::diffuse(Vec3::new(0.83, 0.79, 0.72), 0.56);
-    let alabaster = SdfMaterial::diffuse(Vec3::new(0.94, 0.92, 0.89), 0.76);
-    let brushed_gold = SdfMaterial::metallic(Vec3::new(0.98, 0.78, 0.36), 0.14, 0.95);
-    let sage_monolith = SdfMaterial::metallic(Vec3::new(0.48, 0.65, 0.56), 0.36, 0.05);
-    let warm_amber_bar = SdfMaterial::emissive(Vec3::new(13.5, 6.8, 2.2));
-    let bronze_trim = SdfMaterial::metallic(Vec3::new(0.22, 0.18, 0.15), 0.42, 0.75);
-    let vessel_clay = SdfMaterial::metallic(Vec3::new(0.76, 0.34, 0.22), 0.34, 0.04);
+    let terracotta = SdfMaterial::diffuse(Vec3::new(0.84, 0.24, 0.13), 0.80);
+    let aegean_teal = SdfMaterial::diffuse(Vec3::new(0.09, 0.47, 0.56), 0.78);
+    let beam_stone = SdfMaterial::diffuse(Vec3::new(0.76, 0.71, 0.63), 0.72);
+    let plinth_stone = SdfMaterial::diffuse(Vec3::new(0.84, 0.80, 0.74), 0.52);
+    let alabaster = SdfMaterial::diffuse(Vec3::new(0.94, 0.92, 0.89), 0.72);
+    let brushed_gold = SdfMaterial::metallic(Vec3::new(0.98, 0.78, 0.36), 0.14, 0.96);
+    let sage_monolith = SdfMaterial::metallic(Vec3::new(0.46, 0.64, 0.55), 0.38, 0.04);
+    let warm_amber_bar = SdfMaterial::emissive(Vec3::new(11.0, 5.8, 2.0));
+    let bronze_trim = SdfMaterial::metallic(Vec3::new(0.20, 0.17, 0.14), 0.42, 0.75);
+    let vessel_clay = SdfMaterial::metallic(Vec3::new(0.74, 0.35, 0.23), 0.36, 0.04);
 
     vec![
         SdfObject {
@@ -179,10 +179,10 @@ fn build_gallery_scene() -> Vec<SdfObject> {
 fn raymarch(objects: &[SdfObject], ro: Vec3, rd: Vec3) -> Option<(f32, usize)> {
     let mut t = 0.01_f32;
     let max_t = 32.0_f32;
-    for _ in 0..140 {
+    for _ in 0..160 {
         let p = ro + rd * t;
         let (d, idx) = evaluate_scene_sdf(objects, p);
-        if d < 0.0012 {
+        if d < 0.0008 {
             return idx.map(|i| (t, i));
         }
         t += d;
@@ -193,17 +193,20 @@ fn raymarch(objects: &[SdfObject], ro: Vec3, rd: Vec3) -> Option<(f32, usize)> {
     None
 }
 
-fn soft_shadow(objects: &[SdfObject], origin: Vec3, dir: Vec3, max_t: f32) -> f32 {
-    let mut t = 0.04_f32;
+fn soft_shadow(objects: &[SdfObject], origin: Vec3, dir: Vec3, max_t: f32, softness: f32) -> f32 {
+    let mut t = 0.018_f32;
     let mut res = 1.0_f32;
-    let k = 10.0_f32;
-    for _ in 0..56 {
+    let mut ph = 1e10_f32;
+    for _ in 0..120 {
         let h = evaluate_scene_sdf(objects, origin + dir * t).0;
-        if h < 0.001 {
+        if h < 0.0005 {
             return 0.0;
         }
-        res = res.min(k * h / t);
-        t += h.clamp(0.02, 0.40);
+        let y = (h * h) / (2.0 * ph);
+        let d = (h * h - y * y).max(0.0).sqrt();
+        res = res.min(d / (softness * (t - y).max(1e-4)));
+        ph = h;
+        t += h.clamp(0.006, 0.16);
         if t >= max_t {
             break;
         }
@@ -237,16 +240,41 @@ fn fresnel_schlick_roughness(cos_theta: f32, f0: Vec3, roughness: f32) -> Vec3 {
     f0 + (max_f - f0) * factor
 }
 
+fn eval_direct_brdf(
+    n: Vec3,
+    v: Vec3,
+    l: Vec3,
+    ndotv: f32,
+    mat: SdfMaterial,
+    f0: Vec3,
+    radiance: Vec3,
+) -> Vec3 {
+    let ndotl = n.dot(l).max(0.0);
+    if ndotl <= 0.0005 {
+        return Vec3::ZERO;
+    }
+    let h = (v + l).normalize_or_zero();
+    let ndoth = n.dot(h).max(0.0);
+    let hdotv = h.dot(v).max(0.0);
+    let d = ggx_distribution(ndoth, mat.roughness);
+    let g = smith_geometry(ndotv, ndotl, mat.roughness);
+    let f = fresnel_schlick(hdotv, f0);
+    let spec = (d * g * f) / (4.0 * ndotv * ndotl).max(1e-4);
+    let kd = (Vec3::ONE - f) * (1.0 - mat.metallic);
+    let diff = kd * mat.albedo / PI;
+    (diff + spec) * radiance * ndotl
+}
+
 fn procedural_material(obj_idx: usize, base: SdfMaterial, p: Vec3) -> SdfMaterial {
     let mut m = base;
     if obj_idx == 0 {
         let tx = (p.x * 1.15).fract().abs();
         let tz = (p.z * 1.15).fract().abs();
-        let seam = if tx < 0.018 || tz < 0.018 { 0.88 } else { 1.0 };
+        let seam = if tx < 0.016 || tz < 0.016 { 0.90 } else { 1.0 };
         let tile_id = ((p.x * 1.15).floor() as i32 * 73 ^ (p.z * 1.15).floor() as i32 * 137) & 15;
-        let variation = 0.96 + (tile_id as f32 / 15.0) * 0.07;
+        let variation = 0.97 + (tile_id as f32 / 15.0) * 0.05;
         m.albedo = base.albedo * seam * variation;
-        m.roughness = (base.roughness + if seam < 1.0 { 0.25 } else { 0.0 }).clamp(0.08, 0.98);
+        m.roughness = (base.roughness + if seam < 1.0 { 0.22 } else { 0.0 }).clamp(0.08, 0.98);
     }
     m
 }
@@ -273,7 +301,7 @@ fn shade_pixel(
     };
 
     let p = ro + rd * t;
-    let n = evaluate_scene_normal(objects, p, 0.0015);
+    let n = evaluate_scene_normal(objects, p, 0.0012);
     let v = (-rd).normalize_or_zero();
     let mat = procedural_material(obj_idx, objects[obj_idx].material, p);
 
@@ -285,18 +313,28 @@ fn shade_pixel(
     let mut color = mat.emissive;
 
     if ndotl > 0.0005 {
-        let shadow = soft_shadow(objects, p + n * 0.012, l, 18.0);
+        let shadow = soft_shadow(objects, p + n * 0.008, l, 18.0, 0.026);
         if shadow > 0.0005 {
-            let h = (v + l).normalize_or_zero();
-            let ndoth = n.dot(h).max(0.0);
-            let hdotv = h.dot(v).max(0.0);
-            let d = ggx_distribution(ndoth, mat.roughness);
-            let g = smith_geometry(ndotv, ndotl, mat.roughness);
-            let f = fresnel_schlick(hdotv, f0);
-            let spec = (d * g * f) / (4.0 * ndotv * ndotl).max(1e-4);
-            let kd = (Vec3::ONE - f) * (1.0 - mat.metallic);
-            let diff = kd * mat.albedo / PI;
-            color += (diff + spec) * sdfgi.sun_color * (ndotl * shadow);
+            color += eval_direct_brdf(n, v, l, ndotv, mat, f0, sdfgi.sun_color * shadow);
+        }
+    }
+
+    let bar_xs = [-1.45_f32, -0.48, 0.48, 1.45];
+    let bar_rad = Vec3::new(1.55, 0.82, 0.28);
+    for &bx in &bar_xs {
+        let lp = Vec3::new(bx, 3.16, -3.86);
+        let to_l = lp - p;
+        let dist2 = to_l.length_squared();
+        let dist = dist2.sqrt();
+        if dist > 0.14 && dist < 9.0 {
+            let ld = to_l / dist;
+            if n.dot(ld) > 0.001 {
+                let vis = soft_shadow(objects, p + n * 0.012, ld, (dist - 0.14).max(0.02), 0.12);
+                if vis > 0.001 {
+                    let atten = 1.0 / (dist2 + 0.35);
+                    color += eval_direct_brdf(n, v, ld, ndotv, mat, f0, bar_rad * (atten * vis));
+                }
+            }
         }
     }
 
@@ -305,14 +343,9 @@ fn shade_pixel(
         let kd_env = (Vec3::ONE - f_env) * (1.0 - mat.metallic);
         let diffuse_gi = sdfgi.sample_diffuse_gi(p, n);
         let specular_gi = sdfgi.sample_specular_gi(p, n, v, mat.roughness);
-        let ao = sdfgi.compute_ao(p, n);
-        let spec_ao = (ao * 0.65 + 0.35).clamp(0.0, 1.0);
-        let spec_energy = (1.0 - mat.roughness * 0.45).clamp(0.25, 1.0);
-        color += kd_env * mat.albedo * (diffuse_gi / PI) * 1.22;
-        color += f_env * specular_gi * (spec_ao * spec_energy);
-    } else {
-        let flat_ambient = Vec3::new(0.018, 0.020, 0.025);
-        color += mat.albedo * (1.0 - mat.metallic) * flat_ambient;
+        let spec_energy = (1.0 - mat.roughness * 0.40).clamp(0.25, 1.0);
+        color += kd_env * mat.albedo * (diffuse_gi / PI);
+        color += f_env * specular_gi * spec_energy;
     }
 
     color
@@ -333,8 +366,8 @@ fn apply_bloom(hdr: &[Vec3], width: usize, height: usize) -> Vec<Vec3> {
     for i in 0..hdr.len() {
         let c = hdr[i];
         let lum = c.x * 0.2126 + c.y * 0.7152 + c.z * 0.0722;
-        if lum > 1.25 {
-            let excess = (lum - 1.25) / lum;
+        if lum > 1.35 {
+            let excess = (lum - 1.35) / lum;
             bright[i] = c * excess;
         }
     }
@@ -365,27 +398,27 @@ fn apply_bloom(hdr: &[Vec3], width: usize, height: usize) -> Vec<Vec3> {
                 let sy = (y as isize + dy).clamp(0, height as isize - 1) as usize;
                 sum += temp[sy * width + x] * w;
             }
-            out[y * width + x] += sum * 0.16;
+            out[y * width + x] += sum * 0.14;
         }
     }
     out
 }
 
-fn tonemap_to_rgb_image(hdr: &[Vec3], width: usize, height: usize, divider_x: Option<usize>) -> RgbImage {
+fn tonemap_to_rgba_image(hdr: &[Vec3], width: usize, height: usize, divider_x: Option<usize>) -> RgbaImage {
     let bloomed = apply_bloom(hdr, width, height);
-    let mut img = RgbImage::new(width as u32, height as u32);
-    let exposure = 0.88_f32;
+    let mut img = RgbaImage::new(width as u32, height as u32);
+    let exposure = 0.92_f32;
     for y in 0..height {
         let vy = (y as f32 / height as f32) * 2.0 - 1.0;
         for x in 0..width {
             if let Some(dx) = divider_x
                 && (x == dx || x == dx + 1)
             {
-                img.put_pixel(x as u32, y as u32, Rgb([250, 250, 250]));
+                img.put_pixel(x as u32, y as u32, Rgba([250, 250, 250, 255]));
                 continue;
             }
             let vx = (x as f32 / width as f32) * 2.0 - 1.0;
-            let vignette = 1.0 - (vx * vx * 0.10 + vy * vy * 0.14);
+            let vignette = 1.0 - (vx * vx * 0.07 + vy * vy * 0.09);
             let mapped = aces_filmic(bloomed[y * width + x] * (exposure * vignette));
             let srgb = Vec3::new(
                 mapped.x.powf(1.0 / 2.2),
@@ -395,10 +428,11 @@ fn tonemap_to_rgb_image(hdr: &[Vec3], width: usize, height: usize, divider_x: Op
             img.put_pixel(
                 x as u32,
                 y as u32,
-                Rgb([
+                Rgba([
                     (srgb.x.clamp(0.0, 1.0) * 255.0).round() as u8,
                     (srgb.y.clamp(0.0, 1.0) * 255.0).round() as u8,
                     (srgb.z.clamp(0.0, 1.0) * 255.0).round() as u8,
+                    255,
                 ]),
             );
         }
@@ -466,8 +500,8 @@ fn main() {
     let objects = build_gallery_scene();
     let bounds_min = Vec3::new(-4.4, -0.5, -4.6);
     let bounds_max = Vec3::new(4.4, 5.2, 5.0);
-    let voxel_dims = [32, 24, 32];
-    let probe_dims = [8, 6, 8];
+    let voxel_dims = [48, 32, 48];
+    let probe_dims = [12, 8, 12];
     let sun_dir = Vec3::new(0.62, 0.72, 0.30).normalize();
     let sun_color = Vec3::new(9.5, 7.6, 5.2);
     let sky_zenith = Vec3::new(0.22, 0.44, 0.88);
@@ -484,8 +518,8 @@ fn main() {
         sun_color,
         sky_zenith,
         sky_horizon,
-        2,
-        64,
+        3,
+        96,
     );
     let bake_ms = bake_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -494,15 +528,15 @@ fn main() {
 
     let hero_start = Instant::now();
     let hero_hdr = render_buffer(&objects, &sdfgi, None);
-    let hero_img = tonemap_to_rgb_image(&hero_hdr, WIDTH, HEIGHT, None);
-    let hero_path = out_dir.join("bbe_sdfgi_showcase.png");
+    let hero_img = tonemap_to_rgba_image(&hero_hdr, WIDTH, HEIGHT, None);
+    let hero_path = out_dir.join("bbe_sdfgi_showcase_v5.png");
     hero_img.save(&hero_path).expect("failed to save hero showcase PNG");
     let hero_ms = hero_start.elapsed().as_secs_f64() * 1000.0;
 
     let cmp_start = Instant::now();
     let cmp_hdr = render_buffer(&objects, &sdfgi, Some(WIDTH / 2));
-    let cmp_img = tonemap_to_rgb_image(&cmp_hdr, WIDTH, HEIGHT, Some(WIDTH / 2 - 1));
-    let cmp_path = out_dir.join("bbe_sdfgi_comparison.png");
+    let cmp_img = tonemap_to_rgba_image(&cmp_hdr, WIDTH, HEIGHT, Some(WIDTH / 2 - 1));
+    let cmp_path = out_dir.join("bbe_sdfgi_comparison_v5.png");
     cmp_img.save(&cmp_path).expect("failed to save comparison PNG");
     let cmp_ms = cmp_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -510,9 +544,9 @@ fn main() {
     let probe_count = (probe_dims[0] * probe_dims[1] * probe_dims[2]) as usize;
     let vram_bytes = sdfgi.gpu_memory_bytes();
 
-    println!("BBE Mobile SDFGI Showcase Complete");
+    println!("BBE Mobile SDFGI Showcase v5 Complete");
     println!("  Voxel Grid: {}x{}x{} ({} voxels)", voxel_dims[0], voxel_dims[1], voxel_dims[2], voxel_count);
-    println!("  Probe Cascade: {}x{}x{} ({} L1 SH probes, 2 bounces)", probe_dims[0], probe_dims[1], probe_dims[2], probe_count);
+    println!("  Probe Cascade: {}x{}x{} ({} L1 SH probes, 3 bounces)", probe_dims[0], probe_dims[1], probe_dims[2], probe_count);
     println!("  Mali-G52 GPU VRAM Footprint: {} bytes ({:.2} KB)", vram_bytes, vram_bytes as f64 / 1024.0);
     println!("  SDFGI Bake Time: {:.1} ms", bake_ms);
     println!("  Hero Render (1280x720, 4x SSAA): {:.1} ms -> {}", hero_ms, hero_path.display());

@@ -1748,6 +1748,19 @@ impl BbeStudioUi {
         params.fog_enabled = env.fog_enabled;
         params.fog_color = env.fog_color;
         params.fog_density = env.fog_density.max(0.0);
+        params.sdfgi = bbe_renderer::LiveSdfgiParams {
+            enabled: env.sdfgi.enabled,
+            preset: env.sdfgi.preset,
+            intensity: env.sdfgi.intensity.clamp(0.0, 3.0),
+            ao_strength: env.sdfgi.ao_strength.clamp(0.0, 1.5),
+            bounces: env.sdfgi.bounces.clamp(1, 3),
+            voxel_resolution: env.sdfgi.voxel_resolution.clamp(16, 64),
+            probe_density: env.sdfgi.probe_density.clamp(4, 16),
+            glossy_reflections: env.sdfgi.glossy_reflections,
+            roughness_cutoff: env.sdfgi.roughness_cutoff.clamp(0.10, 0.80),
+            volume_extent: env.sdfgi.volume_extent.clamp(6.0, 64.0),
+            update_interval_ms: env.sdfgi.update_interval_ms.clamp(50, 1000),
+        };
 
         if let Some(sun) = self
             .scene

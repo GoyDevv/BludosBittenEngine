@@ -1516,6 +1516,134 @@ fn default_fog_density() -> f32 {
     0.025
 }
 
+fn default_sdfgi_intensity() -> f32 {
+    1.0
+}
+
+fn default_sdfgi_ao_strength() -> f32 {
+    0.58
+}
+
+fn default_sdfgi_bounces() -> u32 {
+    2
+}
+
+fn default_sdfgi_voxel_resolution() -> u32 {
+    32
+}
+
+fn default_sdfgi_probe_density() -> u32 {
+    8
+}
+
+fn default_sdfgi_roughness_cutoff() -> f32 {
+    0.40
+}
+
+fn default_sdfgi_volume_extent() -> f32 {
+    16.0
+}
+
+fn default_sdfgi_update_interval_ms() -> u32 {
+    150
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SdfgiSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub preset: u32,
+    #[serde(default = "default_sdfgi_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_sdfgi_ao_strength")]
+    pub ao_strength: f32,
+    #[serde(default = "default_sdfgi_bounces")]
+    pub bounces: u32,
+    #[serde(default = "default_sdfgi_voxel_resolution")]
+    pub voxel_resolution: u32,
+    #[serde(default = "default_sdfgi_probe_density")]
+    pub probe_density: u32,
+    #[serde(default)]
+    pub glossy_reflections: bool,
+    #[serde(default = "default_sdfgi_roughness_cutoff")]
+    pub roughness_cutoff: f32,
+    #[serde(default = "default_sdfgi_volume_extent")]
+    pub volume_extent: f32,
+    #[serde(default = "default_sdfgi_update_interval_ms")]
+    pub update_interval_ms: u32,
+}
+
+impl Default for SdfgiSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: 0,
+            intensity: default_sdfgi_intensity(),
+            ao_strength: default_sdfgi_ao_strength(),
+            bounces: default_sdfgi_bounces(),
+            voxel_resolution: default_sdfgi_voxel_resolution(),
+            probe_density: default_sdfgi_probe_density(),
+            glossy_reflections: false,
+            roughness_cutoff: default_sdfgi_roughness_cutoff(),
+            volume_extent: default_sdfgi_volume_extent(),
+            update_interval_ms: default_sdfgi_update_interval_ms(),
+        }
+    }
+}
+
+impl SdfgiSettings {
+    pub fn apply_preset(&mut self, preset: u32) {
+        match preset {
+            0 => {
+                self.preset = 0;
+                self.voxel_resolution = 32;
+                self.probe_density = 8;
+                self.bounces = 2;
+                self.ao_strength = 0.52;
+                self.glossy_reflections = false;
+                self.roughness_cutoff = 0.35;
+                self.update_interval_ms = 180;
+            }
+            1 => {
+                self.preset = 1;
+                self.voxel_resolution = 48;
+                self.probe_density = 12;
+                self.bounces = 3;
+                self.ao_strength = 0.58;
+                self.glossy_reflections = true;
+                self.roughness_cutoff = 0.40;
+                self.update_interval_ms = 150;
+            }
+            2 => {
+                self.preset = 2;
+                self.voxel_resolution = 64;
+                self.probe_density = 16;
+                self.bounces = 3;
+                self.ao_strength = 0.62;
+                self.glossy_reflections = true;
+                self.roughness_cutoff = 0.55;
+                self.update_interval_ms = 120;
+            }
+            _ => {
+                self.preset = 3;
+            }
+        }
+    }
+
+    pub fn estimated_vram_kb(&self) -> f32 {
+        let vx = self.voxel_resolution as u64;
+        let vy = ((self.voxel_resolution * 2) / 3).max(16) as u64;
+        let vz = vx;
+        let px = self.probe_density as u64;
+        let py = ((self.probe_density * 2) / 3).max(4) as u64;
+        let pz = px;
+        let bytes = vx * vy * vz * 5 + px * py * pz * 32;
+        (bytes as f32) / 1024.0
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EnvironmentSettings {
@@ -1532,6 +1660,8 @@ pub struct EnvironmentSettings {
     pub fog_color: [f32; 3],
     #[serde(default = "default_fog_density")]
     pub fog_density: f32,
+    #[serde(default)]
+    pub sdfgi: SdfgiSettings,
 }
 
 impl Default for EnvironmentSettings {
@@ -1547,6 +1677,7 @@ impl Default for EnvironmentSettings {
             fog_enabled: default_fog_enabled(),
             fog_color: default_fog_color(),
             fog_density: default_fog_density(),
+            sdfgi: SdfgiSettings::default(),
         }
     }
 }
@@ -4540,5 +4671,81 @@ mod wave1d_tests {
         let rcb = restored.node_by_id(cube_id).unwrap();
         assert_eq!(rcb.physics.freeze_position, [true, false, true]);
         assert_eq!(rcb.physics.freeze_rotation, [false, true, true]);
+    }
+
+    #[test]
+    fn legacy_environment_settings_without_sdfgi_deserializes_cleanly() {
+        let legacy_json = r#"{
+            "sky_mode": 1,
+            "time_of_day": 14.0,
+            "turbidity": 2.5,
+            "atmosphere": 0.5,
+            "sun_angle": 45.0,
+            "gi_intensity": 1.2,
+            "exposure": 1.0,
+            "fog_enabled": true,
+            "fog_color": [0.5, 0.6, 0.7],
+            "fog_density": 0.03
+        }"#;
+        let env: EnvironmentSettings = serde_json::from_str(legacy_json).unwrap();
+        assert!(env.fog_enabled);
+        assert_eq!(env.sdfgi, SdfgiSettings::default());
+        assert!(!env.sdfgi.enabled);
+        assert_eq!(env.sdfgi.preset, 0);
+        assert!((env.sdfgi.intensity - 1.0).abs() < 1e-6);
+        assert!((env.sdfgi.ao_strength - 0.58).abs() < 1e-6);
+        assert_eq!(env.sdfgi.bounces, 2);
+        assert_eq!(env.sdfgi.voxel_resolution, 32);
+        assert_eq!(env.sdfgi.probe_density, 8);
+        assert!(!env.sdfgi.glossy_reflections);
+        assert!((env.sdfgi.roughness_cutoff - 0.40).abs() < 1e-6);
+        assert!((env.sdfgi.volume_extent - 16.0).abs() < 1e-6);
+        assert_eq!(env.sdfgi.update_interval_ms, 150);
+    }
+
+    #[test]
+    fn sdfgi_presets_and_vram_estimation_match_spec() {
+        let mut s = SdfgiSettings::default();
+        s.apply_preset(0);
+        assert_eq!(s.preset, 0);
+        assert_eq!(s.voxel_resolution, 32);
+        assert_eq!(s.probe_density, 8);
+        assert_eq!(s.bounces, 2);
+        assert!((s.ao_strength - 0.52).abs() < 1e-6);
+        assert!(!s.glossy_reflections);
+        assert!((s.roughness_cutoff - 0.35).abs() < 1e-6);
+        assert_eq!(s.update_interval_ms, 180);
+        assert!((s.estimated_vram_kb() - 115.0).abs() < 1e-3);
+
+        s.apply_preset(1);
+        assert_eq!(s.preset, 1);
+        assert_eq!(s.voxel_resolution, 48);
+        assert_eq!(s.probe_density, 12);
+        assert_eq!(s.bounces, 3);
+        assert!((s.ao_strength - 0.58).abs() < 1e-6);
+        assert!(s.glossy_reflections);
+        assert!((s.roughness_cutoff - 0.40).abs() < 1e-6);
+        assert_eq!(s.update_interval_ms, 150);
+        assert!((s.estimated_vram_kb() - 396.0).abs() < 1e-3);
+
+        s.apply_preset(2);
+        assert_eq!(s.preset, 2);
+        assert_eq!(s.voxel_resolution, 64);
+        assert_eq!(s.probe_density, 16);
+        assert_eq!(s.bounces, 3);
+        assert!((s.ao_strength - 0.62).abs() < 1e-6);
+        assert!(s.glossy_reflections);
+        assert!((s.roughness_cutoff - 0.55).abs() < 1e-6);
+        assert_eq!(s.update_interval_ms, 120);
+        assert!((s.estimated_vram_kb() - 920.0).abs() < 1e-3);
+
+        s.voxel_resolution = 24;
+        s.probe_density = 6;
+        s.apply_preset(3);
+        assert_eq!(s.preset, 3);
+        assert_eq!(s.voxel_resolution, 24);
+        assert_eq!(s.probe_density, 6);
+        let expected_24 = ((24_u64 * 16 * 24 * 5 + 6 * 4 * 6 * 32) as f32) / 1024.0;
+        assert!((s.estimated_vram_kb() - expected_24).abs() < 1e-3);
     }
 }

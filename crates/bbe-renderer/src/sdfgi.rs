@@ -1,5 +1,8 @@
 use bbe_core::Vec3;
 use std::f32::consts::PI;
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 const SH_L1_C0: f32 = 0.282_094_8;
 const SH_L1_C1: f32 = 0.488_602_52;
@@ -121,10 +124,10 @@ pub fn evaluate_sky_gradient(
     let mut sky = sky_zenith.lerp(sky_horizon, horizon_mix);
     if d.y < 0.0 {
         let ground_fade = (-d.y).clamp(0.0, 1.0);
-        sky = sky.lerp(sky_horizon * 0.25, ground_fade);
+        sky = sky.lerp(sky_horizon * 0.28, ground_fade);
     }
     let sun_dot = d.dot(s).max(0.0);
-    let sun_glow = sun_dot.powf(24.0) * 0.35 + sun_dot.powf(256.0) * 1.4;
+    let sun_glow = sun_dot.powf(24.0) * 0.30 + sun_dot.powf(256.0) * 1.25;
     sky + sun_color * sun_glow
 }
 
@@ -135,17 +138,21 @@ fn trace_scene_sun_visibility(
     max_dist: f32,
     steps: u32,
 ) -> f32 {
-    let mut t = 0.08;
+    let mut t = 0.03_f32;
     let mut vis = 1.0_f32;
-    let k = 6.0_f32;
+    let mut ph = 1e10_f32;
+    let w = 0.032_f32;
     for _ in 0..steps {
         let p = origin + sun_dir * t;
-        let d = evaluate_scene_sdf(objects, p).0;
-        if d < 0.002 {
+        let h = evaluate_scene_sdf(objects, p).0;
+        if h < 0.001 {
             return 0.0;
         }
-        vis = vis.min((k * d / t).clamp(0.0, 1.0));
-        t += d.max(0.06);
+        let y = (h * h) / (2.0 * ph);
+        let d = (h * h - y * y).max(0.0).sqrt();
+        vis = vis.min(d / (w * (t - y).max(1e-4)));
+        ph = h;
+        t += h.clamp(0.02, 0.40);
         if t >= max_dist {
             break;
         }
@@ -175,8 +182,8 @@ impl SdfgiVoxelGrid {
         objects: &[SdfObject],
         sun_dir: Vec3,
         sun_color: Vec3,
-        sky_zenith: Vec3,
-        sky_horizon: Vec3,
+        _sky_zenith: Vec3,
+        _sky_horizon: Vec3,
     ) -> Self {
         assert!(dims[0] >= 2 && dims[1] >= 2 && dims[2] >= 2);
         let nx = dims[0] as usize;
@@ -200,8 +207,7 @@ impl SdfgiVoxelGrid {
         let mut metallics = vec![0.0_f32; count];
         let mut direct_radiance = vec![Vec3::ZERO; count];
 
-        let surface_band = cell_diag * 2.2;
-        let sky_hemi = (sky_zenith * 0.45 + sky_horizon * 0.55) * 0.12;
+        let surface_band = cell_diag * 1.85;
 
         for iz in 0..nz {
             for iy in 0..ny {
@@ -222,24 +228,24 @@ impl SdfgiVoxelGrid {
                         metallics[idx] = mat.metallic;
 
                         if dist.abs() <= surface_band {
-                            let n = evaluate_scene_normal(objects, p, (cell_diag * 0.15).max(0.01));
+                            let n =
+                                evaluate_scene_normal(objects, p, (cell_diag * 0.12).max(0.008));
                             let surface_p = p - n * dist;
                             let ndotl = n.dot(sun_n).max(0.0);
                             let sun_vis = if ndotl > 0.001 {
                                 trace_scene_sun_visibility(
                                     objects,
-                                    surface_p + n * 0.05,
+                                    surface_p + n * 0.03,
                                     sun_n,
                                     max_shadow_dist,
-                                    12,
+                                    24,
                                 )
                             } else {
                                 0.0
                             };
                             let diffuse_albedo = mat.albedo * (1.0 - mat.metallic);
                             let direct_sun = diffuse_albedo * sun_color * (ndotl * sun_vis / PI);
-                            let sky_ambient = diffuse_albedo * sky_hemi * (0.5 + 0.5 * n.y);
-                            direct_radiance[idx] = direct_sun + sky_ambient + mat.emissive;
+                            direct_radiance[idx] = direct_sun + mat.emissive;
                         }
                     }
                 }
@@ -400,18 +406,58 @@ impl SdfgiVoxelGrid {
 
     pub fn compute_sdf_ao(&self, pos: Vec3, normal: Vec3) -> f32 {
         let n = normal.normalize_or_zero();
-        let base_step = self.voxel_size().min_element().max(0.08);
+        let min_v = self.voxel_size().min_element().max(0.06);
+        let steps = [min_v * 0.45, min_v * 0.95, min_v * 1.65, min_v * 2.55];
+        let weights = [0.44_f32, 0.28, 0.17, 0.11];
         let mut occlusion = 0.0_f32;
-        let mut weight = 0.52_f32;
-        for i in 1..=5 {
-            let t = base_step * (i as f32 * 0.85);
-            let sample_p = pos + n * t;
-            let d = self.sample_distance(sample_p);
-            let gap = (t - d).max(0.0);
-            occlusion += weight * (gap / t).clamp(0.0, 1.0);
-            weight *= 0.58;
+        for i in 0..4 {
+            let t = steps[i];
+            let d = self.sample_distance(pos + n * t);
+            let gap = ((t - d) / t).clamp(0.0, 1.0);
+            occlusion += weights[i] * gap * gap;
         }
-        (1.0 - occlusion * 1.15).clamp(0.12, 1.0)
+        (1.0 - occlusion * 0.58).clamp(0.48, 1.0)
+    }
+
+    pub fn trace_cone_with_alpha(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        cone_tan: f32,
+        max_dist: f32,
+        max_steps: u32,
+    ) -> (Vec3, f32) {
+        let d_norm = dir.normalize_or_zero();
+        let min_voxel = self.voxel_size().min_element().max(0.06);
+        let mut t = min_voxel * 0.45;
+        let mut accum_rad = Vec3::ZERO;
+        let mut accum_alpha = 0.0_f32;
+
+        for _ in 0..max_steps {
+            if t > max_dist || accum_alpha > 0.97 {
+                break;
+            }
+            let p = origin + d_norm * t;
+            if !self.contains(p) {
+                break;
+            }
+            let dist = self.sample_distance(p);
+            let cone_r = (t * cone_tan).max(min_voxel * 0.26);
+
+            if dist < cone_r {
+                let coverage = ((cone_r - dist) / (cone_r * 2.15)).clamp(0.0, 1.0);
+                let sample_pos = p - d_norm * dist.clamp(-cone_r, cone_r);
+                let rad = self.sample_radiance(sample_pos);
+                let contrib = (1.0 - accum_alpha) * coverage;
+                accum_rad += rad * contrib;
+                accum_alpha += contrib;
+            }
+
+            let step = dist.max(cone_r * 0.48).max(min_voxel * 0.30);
+            t += step;
+        }
+
+        (accum_rad, accum_alpha.clamp(0.0, 1.0))
     }
 
     pub fn trace_cone<F>(
@@ -427,35 +473,8 @@ impl SdfgiVoxelGrid {
         F: Fn(Vec3) -> Vec3,
     {
         let d_norm = dir.normalize_or_zero();
-        let min_voxel = self.voxel_size().min_element().max(0.08);
-        let mut t = min_voxel * 0.75;
-        let mut accum_rad = Vec3::ZERO;
-        let mut accum_alpha = 0.0_f32;
-
-        for _ in 0..max_steps {
-            if t > max_dist || accum_alpha > 0.96 {
-                break;
-            }
-            let p = origin + d_norm * t;
-            if !self.contains(p) {
-                break;
-            }
-            let dist = self.sample_distance(p);
-            let cone_r = (t * cone_tan).max(min_voxel * 0.35);
-
-            if dist < cone_r {
-                let coverage = ((cone_r - dist) / (cone_r * 1.65)).clamp(0.0, 1.0);
-                let sample_pos = p - d_norm * dist.clamp(-cone_r, cone_r);
-                let rad = self.sample_radiance(sample_pos);
-                let contrib = (1.0 - accum_alpha) * coverage;
-                accum_rad += rad * contrib;
-                accum_alpha += contrib;
-            }
-
-            let step = dist.max(cone_r * 0.72).max(min_voxel * 0.45);
-            t += step;
-        }
-
+        let (mut accum_rad, accum_alpha) =
+            self.trace_cone_with_alpha(origin, d_norm, cone_tan, max_dist, max_steps);
         if accum_alpha < 0.99 {
             accum_rad += sky_fn(d_norm) * (1.0 - accum_alpha);
         }
@@ -490,6 +509,12 @@ impl SdfgiShL1 {
         let dc = self.c0 * (LAMBERT_A0 * SH_L1_C0);
         let linear = (self.cx * n.x + self.cy * n.y + self.cz * n.z) * (LAMBERT_A1 * SH_L1_C1);
         (dc + linear).max(Vec3::ZERO)
+    }
+
+    pub fn evaluate_radiance(&self, dir: Vec3) -> Vec3 {
+        let d = dir.normalize_or_zero();
+        let val = self.c0 * SH_L1_C0 + (self.cx * d.x + self.cy * d.y + self.cz * d.z) * SH_L1_C1;
+        val.max(Vec3::ZERO)
     }
 }
 
@@ -572,8 +597,8 @@ impl SdfgiProbeGrid {
         let max_dist = (voxels.bounds_max - voxels.bounds_min).length();
         let vs = voxels.voxel_size();
         let cell_diag = vs.length();
-        let surface_band = cell_diag * 2.2;
-        let min_voxel = vs.min_element().max(0.08);
+        let surface_band = cell_diag * 1.85;
+        let min_voxel = vs.min_element().max(0.06);
 
         let mut dirs = Vec::with_capacity(rays as usize);
         for i in 0..rays {
@@ -588,15 +613,15 @@ impl SdfgiProbeGrid {
         for i in 0..probe_count {
             let mut p = self.probe_positions[i];
             let d = voxels.sample_distance(p);
-            if d < min_voxel * 0.35 {
+            if d < min_voxel * 0.45 {
                 let grad = voxels.sample_gradient(p);
-                if grad.length_squared() > 0.01 && d > -cell_diag * 1.25 {
-                    p += grad * (min_voxel * 0.45 - d);
+                if grad.length_squared() > 0.01 && d > -cell_diag * 1.35 {
+                    p += grad * (min_voxel * 0.55 - d);
                 }
             }
             let d_after = voxels.sample_distance(p);
             adjusted_positions[i] = p;
-            self.probe_validity[i] = if d_after < -min_voxel * 0.15 {
+            self.probe_validity[i] = if d_after < -min_voxel * 0.12 {
                 0.0
             } else {
                 1.0
@@ -640,7 +665,7 @@ impl SdfgiProbeGrid {
                 let origin = self.probe_positions[i];
                 let mut sh = SdfgiShL1::zero();
                 for &dir in &dirs {
-                    let rad = voxels.trace_cone(origin, dir, cone_tan, max_dist, 18, sky_fn);
+                    let rad = voxels.trace_cone(origin, dir, cone_tan, max_dist, 22, sky_fn);
                     sh.add_sample(dir, rad, solid_angle);
                 }
                 next_probes[i] = sh;
@@ -649,11 +674,18 @@ impl SdfgiProbeGrid {
         }
     }
 
-    pub fn sample_irradiance(&self, pos: Vec3, normal: Vec3, voxels: &SdfgiVoxelGrid) -> Vec3 {
+    pub fn sample_sh_blended(&self, pos: Vec3, normal: Vec3, voxels: &SdfgiVoxelGrid) -> SdfgiShL1 {
         let n = normal.normalize_or_zero();
         let spacing = self.probe_spacing();
-        let bias = spacing.min_element() * 0.22;
-        let biased = pos + n * bias;
+        let max_bias = spacing.min_element() * 0.16;
+        let d_ahead = voxels.sample_distance(pos + n * max_bias);
+        let safe_bias = if d_ahead < 0.0 {
+            let d_near = voxels.sample_distance(pos + n * 0.04);
+            if d_near > 0.0 { 0.04 } else { 0.015 }
+        } else {
+            max_bias
+        };
+        let biased = pos + n * safe_bias;
 
         let extent = (self.bounds_max - self.bounds_min).max(Vec3::splat(1e-5));
         let uvw = ((biased - self.bounds_min) / extent).clamp(Vec3::ZERO, Vec3::ONE);
@@ -679,10 +711,19 @@ impl SdfgiProbeGrid {
         let wy = [1.0 - ty, ty];
         let wz = [1.0 - tz, tz];
 
-        let mut accum = Vec3::ZERO;
+        let mut acc_c0 = Vec3::ZERO;
+        let mut acc_cx = Vec3::ZERO;
+        let mut acc_cy = Vec3::ZERO;
+        let mut acc_cz = Vec3::ZERO;
         let mut weight_sum = 0.0_f32;
-        let mut fallback_accum = Vec3::ZERO;
-        let mut fallback_weight = 0.0_f32;
+
+        let mut fb_c0 = Vec3::ZERO;
+        let mut fb_cx = Vec3::ZERO;
+        let mut fb_cy = Vec3::ZERO;
+        let mut fb_cz = Vec3::ZERO;
+        let mut fb_weight = 0.0_f32;
+
+        let vis_scale = spacing.min_element() * 0.25;
 
         for iz in 0..2 {
             for iy in 0..2 {
@@ -696,42 +737,62 @@ impl SdfgiProbeGrid {
                     let probe_pos = self.probe_positions[p_idx];
                     let to_probe = probe_pos - pos;
                     let dist = to_probe.length();
-                    let dir_to_probe = if dist > 1e-4 {
-                        to_probe / dist
-                    } else {
-                        n
-                    };
+                    let dir_to_probe = if dist > 1e-4 { to_probe / dist } else { n };
 
-                    let wrap = ((dir_to_probe.dot(n) + 1.0) * 0.5).clamp(0.05, 1.0);
+                    let wrap = ((dir_to_probe.dot(n) + 1.0) * 0.5).clamp(0.08, 1.0);
                     let backface_w = wrap * wrap;
 
-                    let mid = biased.lerp(probe_pos, 0.5);
-                    let mid_d = voxels.sample_distance(mid);
-                    let vis_w = if mid_d < 0.0 {
-                        0.03
+                    let m1 = voxels.sample_distance(biased.lerp(probe_pos, 0.35));
+                    let m2 = voxels.sample_distance(biased.lerp(probe_pos, 0.68));
+                    let min_m = m1.min(m2);
+                    let vis_w = if min_m < -0.02 {
+                        0.02
                     } else {
-                        (mid_d / (spacing.min_element() * 0.35)).clamp(0.15, 1.0)
+                        ((min_m + 0.02) / vis_scale.max(0.05)).clamp(0.15, 1.0)
                     };
 
-                    let irrad = self.probes[p_idx].evaluate_irradiance(n);
+                    let sh = self.probes[p_idx];
                     let w = trilinear * backface_w * vis_w * validity;
-                    accum += irrad * w;
+                    acc_c0 += sh.c0 * w;
+                    acc_cx += sh.cx * w;
+                    acc_cy += sh.cy * w;
+                    acc_cz += sh.cz * w;
                     weight_sum += w;
 
                     let fw = trilinear * validity;
-                    fallback_accum += irrad * fw;
-                    fallback_weight += fw;
+                    fb_c0 += sh.c0 * fw;
+                    fb_cx += sh.cx * fw;
+                    fb_cy += sh.cy * fw;
+                    fb_cz += sh.cz * fw;
+                    fb_weight += fw;
                 }
             }
         }
 
         if weight_sum > 1e-5 {
-            accum / weight_sum
-        } else if fallback_weight > 1e-5 {
-            fallback_accum / fallback_weight
+            let inv = 1.0 / weight_sum;
+            SdfgiShL1 {
+                c0: acc_c0 * inv,
+                cx: acc_cx * inv,
+                cy: acc_cy * inv,
+                cz: acc_cz * inv,
+            }
+        } else if fb_weight > 1e-5 {
+            let inv = 1.0 / fb_weight;
+            SdfgiShL1 {
+                c0: fb_c0 * inv,
+                cx: fb_cx * inv,
+                cy: fb_cy * inv,
+                cz: fb_cz * inv,
+            }
         } else {
-            Vec3::ZERO
+            SdfgiShL1::zero()
         }
+    }
+
+    pub fn sample_irradiance(&self, pos: Vec3, normal: Vec3, voxels: &SdfgiVoxelGrid) -> Vec3 {
+        self.sample_sh_blended(pos, normal, voxels)
+            .evaluate_irradiance(normal)
     }
 }
 
@@ -791,9 +852,10 @@ impl SdfgiVolume {
     }
 
     pub fn sample_diffuse_gi(&self, pos: Vec3, normal: Vec3) -> Vec3 {
-        let irrad = self.probes.sample_irradiance(pos, normal, &self.voxels);
-        let ao = self.voxels.compute_sdf_ao(pos, normal);
-        irrad * ao
+        let n = normal.normalize_or_zero();
+        let irrad = self.probes.sample_irradiance(pos, n, &self.voxels);
+        let ao = self.voxels.compute_sdf_ao(pos, n);
+        (irrad * ao).max(Vec3::ZERO)
     }
 
     pub fn sample_specular_gi(
@@ -807,9 +869,9 @@ impl SdfgiVolume {
         let v = view_dir.normalize_or_zero();
         let refl = (-v - n * 2.0 * (-v).dot(n)).normalize_or_zero();
         let rough = roughness.clamp(0.04, 1.0);
-        let cone_tan = (rough * rough * 1.15).max(0.035);
+        let cone_tan = (rough * rough * 1.10).max(0.025);
         let max_dist = (self.voxels.bounds_max - self.voxels.bounds_min).length();
-        let origin = pos + n * (self.voxels.voxel_size().min_element() * 0.55);
+        let origin = pos + n * (self.voxels.voxel_size().min_element() * 0.45);
         let sky_fn = |dir: Vec3| {
             evaluate_sky_gradient(
                 dir,
@@ -821,14 +883,425 @@ impl SdfgiVolume {
         };
         let cone_rad = self
             .voxels
-            .trace_cone(origin, refl, cone_tan, max_dist, 14, &sky_fn);
+            .trace_cone(origin, refl, cone_tan, max_dist, 24, &sky_fn);
         let diffuse_fallback = self.probes.sample_irradiance(pos, refl, &self.voxels) / PI;
         let rough_blend = ((rough - 0.55) / 0.45).clamp(0.0, 1.0);
-        cone_rad.lerp(diffuse_fallback, rough_blend * 0.65)
+        cone_rad.lerp(diffuse_fallback, rough_blend * 0.60)
     }
 
     pub fn gpu_memory_bytes(&self) -> usize {
         self.voxels.gpu_memory_bytes() + self.probes.gpu_memory_bytes()
+    }
+
+    pub fn pack_probes_atlas_rgba16f(&self) -> Vec<u16> {
+        let nx = self.probes.dims[0] as usize;
+        let ny = self.probes.dims[1] as usize;
+        let nz = self.probes.dims[2] as usize;
+        let mut out = Vec::with_capacity(nx * ny * nz * 4 * 4);
+        for band in 0..4 {
+            for iz in 0..nz {
+                for iy in 0..ny {
+                    for ix in 0..nx {
+                        let idx = (iz * ny + iy) * nx + ix;
+                        let sh = self.probes.probes[idx];
+                        let v = match band {
+                            0 => sh.c0,
+                            1 => sh.cx,
+                            2 => sh.cy,
+                            _ => sh.cz,
+                        };
+                        let a = if band == 0 {
+                            self.probes.probe_validity[idx]
+                        } else {
+                            0.0
+                        };
+                        out.push(f32_to_f16_bits(v.x));
+                        out.push(f32_to_f16_bits(v.y));
+                        out.push(f32_to_f16_bits(v.z));
+                        out.push(f32_to_f16_bits(a));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn build_gpu_uniform(&self, params: &LiveSdfgiParams) -> SdfgiGpuUniform {
+        let min_voxel = self.voxels.voxel_size().min_element().max(0.06);
+        let probe_bias = (self.probes.probe_spacing().min_element() * 0.16).max(0.03);
+        let max_trace_dist = (self.voxels.bounds_max - self.voxels.bounds_min).length();
+        let max_cone_steps = params.effective_cone_steps();
+        SdfgiGpuUniform {
+            bounds_min: [
+                self.voxels.bounds_min.x,
+                self.voxels.bounds_min.y,
+                self.voxels.bounds_min.z,
+                self.voxels.max_encoded_distance,
+            ],
+            bounds_max: [
+                self.voxels.bounds_max.x,
+                self.voxels.bounds_max.y,
+                self.voxels.bounds_max.z,
+                min_voxel,
+            ],
+            params0: [
+                if params.enabled { 1.0 } else { 0.0 },
+                params.intensity.max(0.0),
+                params.ao_strength.clamp(0.0, 1.5),
+                self.probes.dims[2] as f32,
+            ],
+            params1: [
+                if params.glossy_reflections { 1.0 } else { 0.0 },
+                params.roughness_cutoff.clamp(0.04, 1.0),
+                max_cone_steps as f32,
+                probe_bias,
+            ],
+            sky_zenith: [
+                self.sky_zenith.x,
+                self.sky_zenith.y,
+                self.sky_zenith.z,
+                max_trace_dist,
+            ],
+            sky_horizon: [
+                self.sky_horizon.x,
+                self.sky_horizon.y,
+                self.sky_horizon.z,
+                0.0,
+            ],
+        }
+    }
+}
+
+pub fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        if mant != 0 {
+            return sign | 0x7E00 | ((mant >> 13) as u16).max(1);
+        }
+        return sign | 0x7C00;
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased < -14 {
+        if unbiased < -24 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let half_mant = full_mant >> shift;
+        let round_bit = 1u32 << (shift - 1);
+        let remainder = full_mant & ((1u32 << shift) - 1);
+        let rounded = if remainder > round_bit || (remainder == round_bit && (half_mant & 1) != 0) {
+            half_mant + 1
+        } else {
+            half_mant
+        };
+        return sign | (rounded as u16);
+    }
+    let h_exp = ((unbiased + 15) as u16) << 10;
+    let h_mant = (mant >> 13) as u16;
+    let remainder = mant & 0x1FFF;
+    let mut out = sign | h_exp | h_mant;
+    if remainder > 0x1000 || (remainder == 0x1000 && (h_mant & 1) != 0) {
+        out = out.wrapping_add(1);
+    }
+    out
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveSdfgiParams {
+    pub enabled: bool,
+    pub preset: u32,
+    pub intensity: f32,
+    pub ao_strength: f32,
+    pub bounces: u32,
+    pub voxel_resolution: u32,
+    pub probe_density: u32,
+    pub glossy_reflections: bool,
+    pub roughness_cutoff: f32,
+    pub volume_extent: f32,
+    pub update_interval_ms: u32,
+}
+
+impl Default for LiveSdfgiParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: 0,
+            intensity: 1.0,
+            ao_strength: 0.58,
+            bounces: 2,
+            voxel_resolution: 32,
+            probe_density: 8,
+            glossy_reflections: false,
+            roughness_cutoff: 0.40,
+            volume_extent: 16.0,
+            update_interval_ms: 150,
+        }
+    }
+}
+
+impl LiveSdfgiParams {
+    pub fn effective_voxel_dims(&self) -> [u32; 3] {
+        let xz = self.voxel_resolution.clamp(12, 64);
+        let y = ((xz * 3) / 4).clamp(10, 48);
+        [xz, y, xz]
+    }
+
+    pub fn effective_probe_dims(&self) -> [u32; 3] {
+        let xz = self.probe_density.clamp(4, 16);
+        let y = ((xz * 3) / 4).clamp(4, 12);
+        [xz, y, xz]
+    }
+
+    pub fn effective_rays_per_probe(&self) -> u32 {
+        match self.preset {
+            0 => 24,
+            1 => 36,
+            2 => 48,
+            _ => 32,
+        }
+    }
+
+    pub fn effective_cone_steps(&self) -> u32 {
+        match self.preset {
+            0 => 6,
+            1 => 8,
+            2 => 10,
+            _ => 8,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct SdfgiGpuUniform {
+    pub bounds_min: [f32; 4],
+    pub bounds_max: [f32; 4],
+    pub params0: [f32; 4],
+    pub params1: [f32; 4],
+    pub sky_zenith: [f32; 4],
+    pub sky_horizon: [f32; 4],
+}
+
+impl SdfgiGpuUniform {
+    pub fn disabled() -> Self {
+        Self {
+            bounds_min: [-8.0, -4.0, -8.0, 1.0],
+            bounds_max: [8.0, 8.0, 8.0, 0.5],
+            params0: [0.0, 1.0, 0.58, 2.0],
+            params1: [0.0, 0.40, 6.0, 0.15],
+            sky_zenith: [0.2, 0.4, 0.8, 16.0],
+            sky_horizon: [0.7, 0.8, 0.9, 0.0],
+        }
+    }
+
+    pub fn with_live_params(mut self, params: &LiveSdfgiParams) -> Self {
+        self.params0[0] = if params.enabled { 1.0 } else { 0.0 };
+        self.params0[1] = params.intensity.max(0.0);
+        self.params0[2] = params.ao_strength.clamp(0.0, 1.5);
+        self.params1[0] = if params.glossy_reflections { 1.0 } else { 0.0 };
+        self.params1[1] = params.roughness_cutoff.clamp(0.04, 1.0);
+        self.params1[2] = params.effective_cone_steps() as f32;
+        self
+    }
+}
+
+impl Default for SdfgiGpuUniform {
+    fn default() -> Self {
+        Self::disabled()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SdfgiBakeRequest {
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+    pub voxel_dims: [u32; 3],
+    pub probe_dims: [u32; 3],
+    pub objects: Vec<SdfObject>,
+    pub sun_dir: Vec3,
+    pub sun_color: Vec3,
+    pub sky_zenith: Vec3,
+    pub sky_horizon: Vec3,
+    pub bounces: u32,
+    pub rays_per_probe: u32,
+    pub params: LiveSdfgiParams,
+}
+
+#[derive(Clone, Debug)]
+pub struct SdfgiGpuUpload {
+    pub key: u64,
+    pub sdf_r8: Vec<i8>,
+    pub radiance_rgba8: Vec<[u8; 4]>,
+    pub probe_atlas_rgba16f: Vec<u16>,
+    pub voxel_dims: [u32; 3],
+    pub probe_dims: [u32; 3],
+    pub uniform: SdfgiGpuUniform,
+}
+
+struct BakerShared {
+    pending: Option<(u64, SdfgiBakeRequest, Instant)>,
+    ready: Option<SdfgiGpuUpload>,
+    shutdown: bool,
+}
+
+pub struct AsyncSdfgiBaker {
+    shared: Arc<(Mutex<BakerShared>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+    last_submitted_key: Option<u64>,
+    has_baked_once: bool,
+}
+
+impl AsyncSdfgiBaker {
+    pub fn new() -> Self {
+        let shared = Arc::new((
+            Mutex::new(BakerShared {
+                pending: None,
+                ready: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("bbe-sdfgi-baker".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_shared;
+                loop {
+                    let (key, req) = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        loop {
+                            if guard.shutdown {
+                                return;
+                            }
+                            if let Some((_, _, ready_at)) = guard.pending {
+                                let now = Instant::now();
+                                if now < ready_at {
+                                    let wait_dur = ready_at.saturating_duration_since(now);
+                                    guard = match cvar.wait_timeout(guard, wait_dur) {
+                                        Ok((g, _)) => g,
+                                        Err(poisoned) => poisoned.into_inner().0,
+                                    };
+                                    continue;
+                                }
+                                let (k, r, _) = guard.pending.take().unwrap();
+                                break (k, r);
+                            }
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                        }
+                    };
+
+                    let volume = SdfgiVolume::build(
+                        req.bounds_min,
+                        req.bounds_max,
+                        req.voxel_dims,
+                        req.probe_dims,
+                        &req.objects,
+                        req.sun_dir,
+                        req.sun_color,
+                        req.sky_zenith,
+                        req.sky_horizon,
+                        req.bounces.clamp(1, 4),
+                        req.rays_per_probe.max(16),
+                    );
+                    let upload = SdfgiGpuUpload {
+                        key,
+                        sdf_r8: volume.voxels.pack_sdf_r8_snorm(),
+                        radiance_rgba8: volume.voxels.pack_radiance_rgba8(),
+                        probe_atlas_rgba16f: volume.pack_probes_atlas_rgba16f(),
+                        voxel_dims: req.voxel_dims,
+                        probe_dims: req.probe_dims,
+                        uniform: volume.build_gpu_uniform(&req.params),
+                    };
+
+                    let mut guard = match lock.lock() {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    if guard.shutdown {
+                        return;
+                    }
+                    guard.ready = Some(upload);
+                }
+            })
+            .ok();
+
+        Self {
+            shared,
+            worker,
+            last_submitted_key: None,
+            has_baked_once: false,
+        }
+    }
+
+    pub fn last_submitted_key(&self) -> Option<u64> {
+        self.last_submitted_key
+    }
+
+    pub fn request_bake(&mut self, key: u64, request: SdfgiBakeRequest, debounce_ms: u32) {
+        if self.last_submitted_key == Some(key) {
+            return;
+        }
+        self.last_submitted_key = Some(key);
+        let ready_at = if self.has_baked_once && debounce_ms > 0 {
+            Instant::now() + Duration::from_millis(debounce_ms as u64)
+        } else {
+            Instant::now()
+        };
+        let (lock, cvar) = &*self.shared;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.pending = Some((key, request, ready_at));
+        cvar.notify_one();
+    }
+
+    pub fn poll_ready(&mut self) -> Option<SdfgiGpuUpload> {
+        let (lock, _) = &*self.shared;
+        if let Ok(mut guard) = lock.try_lock() {
+            if let Some(upload) = guard.ready.take() {
+                self.has_baked_once = true;
+                return Some(upload);
+            }
+        }
+        None
+    }
+}
+
+impl Default for AsyncSdfgiBaker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AsyncSdfgiBaker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.shutdown = true;
+            guard.pending = None;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -868,22 +1341,32 @@ fn sdfgi_sample_radiance(world_pos: vec3<f32>) -> vec3<f32> {
 }
 
 fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
-    let base_step = max(sdfgi.voxel_meta.y, 0.08);
+    let min_v = max(sdfgi.voxel_meta.y, 0.06);
     var occlusion: f32 = 0.0;
-    var weight: f32 = 0.52;
-    for (var i: i32 = 1; i <= 5; i = i + 1) {
-        let t = base_step * (f32(i) * 0.85);
-        let d = sdfgi_sample_distance(world_pos + normal * t);
-        let gap = max(t - d, 0.0);
-        occlusion = occlusion + weight * clamp(gap / t, 0.0, 1.0);
-        weight = weight * 0.58;
-    }
-    return clamp(1.0 - occlusion * 1.15, 0.12, 1.0);
+    let t0 = min_v * 0.45;
+    let g0 = clamp((t0 - sdfgi_sample_distance(world_pos + normal * t0)) / t0, 0.0, 1.0);
+    occlusion = occlusion + 0.44 * g0 * g0;
+    let t1 = min_v * 0.95;
+    let g1 = clamp((t1 - sdfgi_sample_distance(world_pos + normal * t1)) / t1, 0.0, 1.0);
+    occlusion = occlusion + 0.28 * g1 * g1;
+    let t2 = min_v * 1.65;
+    let g2 = clamp((t2 - sdfgi_sample_distance(world_pos + normal * t2)) / t2, 0.0, 1.0);
+    occlusion = occlusion + 0.17 * g2 * g2;
+    let t3 = min_v * 2.55;
+    let g3 = clamp((t3 - sdfgi_sample_distance(world_pos + normal * t3)) / t3, 0.0, 1.0);
+    occlusion = occlusion + 0.11 * g3 * g3;
+    return clamp(1.0 - occlusion * 0.58, 0.48, 1.0);
 }
 
 fn sdfgi_sample_diffuse(world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {
     let n = normalize(normal);
-    let biased = world_pos + n * sdfgi.voxel_meta.z;
+    let max_bias = sdfgi.voxel_meta.z;
+    let d_ahead = sdfgi_sample_distance(world_pos + n * max_bias);
+    var safe_bias: f32 = max_bias;
+    if (d_ahead < 0.0) {
+        safe_bias = 0.03;
+    }
+    let biased = world_pos + n * safe_bias;
     let uvw = sdfgi_world_to_uvw(biased);
     let c0 = textureSampleLevel(probe_c0_tex, sdfgi_sampler, uvw, 0.0).rgb;
     let cx = textureSampleLevel(probe_cx_tex, sdfgi_sampler, uvw, 0.0).rgb;
@@ -905,27 +1388,27 @@ fn sdfgi_sample_specular(
     let n = normalize(normal);
     let refl = reflect(-normalize(view_dir), n);
     let rough = clamp(roughness, 0.04, 1.0);
-    let cone_tan = max(rough * rough * 1.15, 0.035);
-    let min_step = max(sdfgi.voxel_meta.y, 0.08);
-    var t: f32 = min_step * 0.8;
+    let cone_tan = max(rough * rough * 1.10, 0.025);
+    let min_step = max(sdfgi.voxel_meta.y, 0.06);
+    var t: f32 = min_step * 0.55;
     var accum_rad: vec3<f32> = vec3<f32>(0.0);
     var accum_alpha: f32 = 0.0;
     let max_dist = sdfgi.voxel_meta.w;
-    for (var step: i32 = 0; step < 8; step = step + 1) {
+    for (var step: i32 = 0; step < 12; step = step + 1) {
         if (t > max_dist || accum_alpha > 0.96) {
             break;
         }
-        let p = world_pos + n * (min_step * 0.5) + refl * t;
+        let p = world_pos + n * (min_step * 0.45) + refl * t;
         let dist = sdfgi_sample_distance(p);
-        let cone_r = max(t * cone_tan, min_step * 0.35);
+        let cone_r = max(t * cone_tan, min_step * 0.28);
         if (dist < cone_r) {
-            let coverage = clamp((cone_r - dist) / (cone_r * 1.65), 0.0, 1.0);
+            let coverage = clamp((cone_r - dist) / (cone_r * 1.85), 0.0, 1.0);
             let rad = sdfgi_sample_radiance(p);
             let contrib = (1.0 - accum_alpha) * coverage;
             accum_rad = accum_rad + rad * contrib;
             accum_alpha = accum_alpha + contrib;
         }
-        t = t + max(max(dist, cone_r * 0.72), min_step * 0.5);
+        t = t + max(max(dist, cone_r * 0.55), min_step * 0.35);
     }
     let up = clamp(refl.y, 0.0, 1.0);
     let sky = mix(sdfgi.sky_zenith.rgb, sdfgi.sky_horizon.rgb, pow(1.0 - up, 2.2));
@@ -1029,7 +1512,7 @@ mod tests {
         let ao_corner = grid.compute_sdf_ao(Vec3::new(-2.45, 0.05, -2.45), Vec3::Y);
         let ao_open = grid.compute_sdf_ao(Vec3::new(1.2, 0.05, 1.2), Vec3::Y);
         assert!(
-            ao_corner < ao_open - 0.1,
+            ao_corner < ao_open - 0.05,
             "expected corner AO ({ao_corner}) < open AO ({ao_open})"
         );
     }
@@ -1136,5 +1619,168 @@ mod tests {
         validator
             .validate(&module)
             .expect("SDFGI_SAMPLE_WGSL validation failed");
+    }
+
+    #[test]
+    fn f32_to_f16_bits_matches_ieee754_reference() {
+        assert_eq!(f32_to_f16_bits(0.0), 0x0000);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
+        assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
+        assert_eq!(f32_to_f16_bits(-1.0), 0xBC00);
+        assert_eq!(f32_to_f16_bits(0.5), 0x3800);
+        assert_eq!(f32_to_f16_bits(2.0), 0x4000);
+        assert_eq!(f32_to_f16_bits(65504.0), 0x7BFF);
+        assert_eq!(f32_to_f16_bits(f32::INFINITY), 0x7C00);
+        assert_eq!(f32_to_f16_bits(f32::NEG_INFINITY), 0xFC00);
+        assert_ne!(f32_to_f16_bits(f32::NAN) & 0x03FF, 0);
+        assert_eq!(f32_to_f16_bits(f32::NAN) & 0x7C00, 0x7C00);
+    }
+
+    #[test]
+    fn pack_probes_atlas_rgba16f_dimensions_and_bands() {
+        let objects = build_cornell_test_objects();
+        let mut volume = SdfgiVolume::build(
+            Vec3::new(-3.0, -0.5, -3.0),
+            Vec3::new(3.0, 4.0, 3.0),
+            [12, 10, 12],
+            [4, 3, 5],
+            &objects,
+            Vec3::new(0.6, 0.8, 0.3).normalize(),
+            Vec3::new(4.0, 3.8, 3.4),
+            Vec3::new(0.2, 0.4, 0.8),
+            Vec3::new(0.7, 0.8, 0.9),
+            1,
+            16,
+        );
+        let target_idx = (2 * 3 + 1) * 4 + 3;
+        volume.probes.probes[target_idx] = SdfgiShL1 {
+            c0: Vec3::new(1.0, 0.5, 2.0),
+            cx: Vec3::new(-1.0, 0.0, 0.5),
+            cy: Vec3::new(0.0, 2.0, -0.5),
+            cz: Vec3::new(0.5, -1.0, 1.0),
+        };
+        volume.probes.probe_validity[target_idx] = 1.0;
+
+        let packed = volume.pack_probes_atlas_rgba16f();
+        assert_eq!(packed.len(), 4 * 3 * (5 * 4) * 4);
+
+        let slice_stride = 4 * 3 * 5;
+        let read_texel = |band: usize| -> [u16; 4] {
+            let base = (band * slice_stride + target_idx) * 4;
+            [
+                packed[base],
+                packed[base + 1],
+                packed[base + 2],
+                packed[base + 3],
+            ]
+        };
+
+        assert_eq!(
+            read_texel(0),
+            [
+                f32_to_f16_bits(1.0),
+                f32_to_f16_bits(0.5),
+                f32_to_f16_bits(2.0),
+                f32_to_f16_bits(1.0),
+            ]
+        );
+        assert_eq!(
+            read_texel(1),
+            [
+                f32_to_f16_bits(-1.0),
+                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(0.5),
+                f32_to_f16_bits(0.0),
+            ]
+        );
+        assert_eq!(
+            read_texel(2),
+            [
+                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(2.0),
+                f32_to_f16_bits(-0.5),
+                f32_to_f16_bits(0.0),
+            ]
+        );
+        assert_eq!(
+            read_texel(3),
+            [
+                f32_to_f16_bits(0.5),
+                f32_to_f16_bits(-1.0),
+                f32_to_f16_bits(1.0),
+                f32_to_f16_bits(0.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn sdfgi_gpu_uniform_is_96_bytes_std140() {
+        assert_eq!(std::mem::size_of::<SdfgiGpuUniform>(), 96);
+        assert_eq!(std::mem::align_of::<SdfgiGpuUniform>(), 4);
+        let disabled = SdfgiGpuUniform::disabled();
+        assert_eq!(disabled.params0[0], 0.0);
+    }
+
+    #[test]
+    fn async_sdfgi_baker_coalesces_and_completes_nonblocking() {
+        let mut baker = AsyncSdfgiBaker::new();
+        assert!(baker.poll_ready().is_none());
+
+        let make_req = |intensity: f32| SdfgiBakeRequest {
+            bounds_min: Vec3::new(-3.0, -0.5, -3.0),
+            bounds_max: Vec3::new(3.0, 4.0, 3.0),
+            voxel_dims: [12, 10, 12],
+            probe_dims: [4, 4, 4],
+            objects: build_cornell_test_objects(),
+            sun_dir: Vec3::new(0.6, 0.8, 0.3).normalize(),
+            sun_color: Vec3::new(4.0, 3.8, 3.4),
+            sky_zenith: Vec3::new(0.2, 0.4, 0.8),
+            sky_horizon: Vec3::new(0.7, 0.8, 0.9),
+            bounces: 1,
+            rays_per_probe: 16,
+            params: LiveSdfgiParams {
+                enabled: true,
+                intensity,
+                ..LiveSdfgiParams::default()
+            },
+        };
+
+        baker.request_bake(1, make_req(1.0), 40);
+        let mut first_upload = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if let Some(up) = baker.poll_ready() {
+                first_upload = Some(up);
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let first = first_upload.expect("first async bake did not complete");
+        assert_eq!(first.key, 1);
+        assert_eq!(first.voxel_dims, [12, 10, 12]);
+        assert_eq!(first.probe_dims, [4, 4, 4]);
+        assert_eq!(first.sdf_r8.len(), 12 * 10 * 12);
+        assert_eq!(first.radiance_rgba8.len(), 12 * 10 * 12);
+        assert_eq!(first.probe_atlas_rgba16f.len(), 4 * 4 * 16 * 4);
+        assert_eq!(first.uniform.params0[0], 1.0);
+
+        baker.request_bake(2, make_req(1.2), 60);
+        baker.request_bake(3, make_req(1.4), 60);
+        baker.request_bake(4, make_req(1.8), 60);
+
+        let mut latest = None;
+        let deadline2 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline2 {
+            if let Some(up) = baker.poll_ready() {
+                latest = Some(up);
+                if latest.as_ref().is_some_and(|u| u.key == 4) {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let coalesced = latest.expect("coalesced async bake did not complete");
+        assert_eq!(coalesced.key, 4);
+        assert!((coalesced.uniform.params0[1] - 1.8).abs() < 1e-5);
     }
 }

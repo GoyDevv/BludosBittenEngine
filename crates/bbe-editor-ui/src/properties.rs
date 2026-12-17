@@ -3936,6 +3936,253 @@ fn render_environment_properties(
         t
     }));
 
+    let sdfgi_matches = matches_filter(filter, "SDFGI")
+        || matches_filter(filter, "Global Illumination")
+        || matches_filter(filter, "Enable SDFGI")
+        || matches_filter(filter, "Preset")
+        || matches_filter(filter, "VRAM")
+        || matches_filter(filter, "Bounce Intensity")
+        || matches_filter(filter, "Contact AO")
+        || matches_filter(filter, "Bounces")
+        || matches_filter(filter, "Voxel Grid")
+        || matches_filter(filter, "Probe Density")
+        || matches_filter(filter, "Glossy Reflections")
+        || matches_filter(filter, "Roughness Cutoff")
+        || matches_filter(filter, "Volume Extent")
+        || matches_filter(filter, "Dynamic Debounce");
+
+    if sdfgi_matches {
+        track.merge(section_bar(
+            ui,
+            "prop_sec_sdfgi",
+            "SDFGI (Global Illumination)",
+            true,
+            |ui| {
+                let mut t = EditTrack::default();
+                let sdfgi_section_hit = matches_filter(filter, "SDFGI")
+                    || matches_filter(filter, "Global Illumination");
+
+                if sdfgi_section_hit || matches_filter(filter, "Enable SDFGI") {
+                    if kv_checkbox_row(ui, split_x, "Enable SDFGI", &mut env.sdfgi.enabled) {
+                        t.mark_discrete();
+                    }
+                }
+
+                if env.sdfgi.enabled {
+                    if sdfgi_section_hit || matches_filter(filter, "Preset") {
+                        kv_row(ui, split_x, "Preset", |ui| {
+                            let preset_label = match env.sdfgi.preset {
+                                0 => "Ultra-Lite (Mali-G52)",
+                                1 => "Balanced",
+                                2 => "High",
+                                _ => "Custom",
+                            };
+                            let mut chosen = env.sdfgi.preset.min(3);
+                            ComboBox::from_id_salt("env_sdfgi_preset")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(preset_label)
+                                .show_ui(ui, |ui| {
+                                    for (idx, label) in [
+                                        (0_u32, "Ultra-Lite (Mali-G52)"),
+                                        (1_u32, "Balanced"),
+                                        (2_u32, "High"),
+                                        (3_u32, "Custom"),
+                                    ] {
+                                        if ui.selectable_value(&mut chosen, idx, label).changed() {
+                                            env.sdfgi.apply_preset(chosen);
+                                            t.mark_discrete();
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "VRAM") {
+                        kv_row(ui, split_x, "Est. VRAM", |ui| {
+                            let vram_kb = env.sdfgi.estimated_vram_kb();
+                            ui.add(
+                                Label::new(
+                                    RichText::new(format!("{vram_kb:.0} KB"))
+                                        .size(10.0)
+                                        .color(Palette::TEXT_MUTED),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        });
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Bounce Intensity") {
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Bounce Intensity",
+                            &mut env.sdfgi.intensity,
+                            0.0..=3.0,
+                            0.05,
+                            2,
+                            "",
+                        ));
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Contact AO") {
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Contact AO",
+                            &mut env.sdfgi.ao_strength,
+                            0.0..=1.2,
+                            0.02,
+                            2,
+                            "",
+                        ));
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Bounces") {
+                        kv_row(ui, split_x, "Bounces", |ui| {
+                            let bounces_label = format!("{}", env.sdfgi.bounces);
+                            ComboBox::from_id_salt("env_sdfgi_bounces")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(bounces_label)
+                                .show_ui(ui, |ui| {
+                                    for b in [1_u32, 2, 3] {
+                                        if t.discrete(ui.selectable_value(
+                                            &mut env.sdfgi.bounces,
+                                            b,
+                                            format!("{b}"),
+                                        )) {
+                                            env.sdfgi.preset = 3;
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Voxel Grid") {
+                        kv_row(ui, split_x, "Voxel Grid", |ui| {
+                            let voxel_label = match env.sdfgi.voxel_resolution {
+                                24 => "24 (Fast)".to_string(),
+                                32 => "32 (Ultra-Lite)".to_string(),
+                                48 => "48 (Balanced)".to_string(),
+                                64 => "64 (High)".to_string(),
+                                other => format!("{other}"),
+                            };
+                            ComboBox::from_id_salt("env_sdfgi_voxel_grid")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(voxel_label)
+                                .show_ui(ui, |ui| {
+                                    for (res, label) in [
+                                        (24_u32, "24 (Fast)"),
+                                        (32_u32, "32 (Ultra-Lite)"),
+                                        (48_u32, "48 (Balanced)"),
+                                        (64_u32, "64 (High)"),
+                                    ] {
+                                        if t.discrete(ui.selectable_value(
+                                            &mut env.sdfgi.voxel_resolution,
+                                            res,
+                                            label,
+                                        )) {
+                                            env.sdfgi.preset = 3;
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Probe Density") {
+                        kv_row(ui, split_x, "Probe Density", |ui| {
+                            let probe_label = format!("{}", env.sdfgi.probe_density);
+                            ComboBox::from_id_salt("env_sdfgi_probe_density")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(probe_label)
+                                .show_ui(ui, |ui| {
+                                    for p in [6_u32, 8, 12, 16] {
+                                        if t.discrete(ui.selectable_value(
+                                            &mut env.sdfgi.probe_density,
+                                            p,
+                                            format!("{p}"),
+                                        )) {
+                                            env.sdfgi.preset = 3;
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Glossy Reflections") {
+                        if kv_checkbox_row(
+                            ui,
+                            split_x,
+                            "Glossy Reflections",
+                            &mut env.sdfgi.glossy_reflections,
+                        ) {
+                            env.sdfgi.preset = 3;
+                            t.mark_discrete();
+                        }
+                    }
+
+                    if env.sdfgi.glossy_reflections
+                        && (sdfgi_section_hit || matches_filter(filter, "Roughness Cutoff"))
+                    {
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Roughness Cutoff",
+                            &mut env.sdfgi.roughness_cutoff,
+                            0.10..=0.80,
+                            0.02,
+                            2,
+                            "",
+                        ));
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Volume Extent") {
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Volume Extent",
+                            &mut env.sdfgi.volume_extent,
+                            6.0..=64.0,
+                            0.5,
+                            1,
+                            "m",
+                        ));
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Dynamic Debounce") {
+                        kv_row(ui, split_x, "Dynamic Debounce", |ui| {
+                            let debounce_label = match env.sdfgi.update_interval_ms {
+                                80 => "80 ms (Responsive)".to_string(),
+                                150 => "150 ms (Smooth)".to_string(),
+                                300 => "300 ms (Battery)".to_string(),
+                                other => format!("{other} ms"),
+                            };
+                            ComboBox::from_id_salt("env_sdfgi_debounce")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(debounce_label)
+                                .show_ui(ui, |ui| {
+                                    for (ms, label) in [
+                                        (80_u32, "80 ms (Responsive)"),
+                                        (150_u32, "150 ms (Smooth)"),
+                                        (300_u32, "300 ms (Battery)"),
+                                    ] {
+                                        if t.discrete(ui.selectable_value(
+                                            &mut env.sdfgi.update_interval_ms,
+                                            ms,
+                                            label,
+                                        )) {
+                                            env.sdfgi.preset = 3;
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                }
+                t
+            },
+        ));
+    }
+
     let pp = &mut studio.scene.post_process;
     track.merge(section_bar(
         ui,
@@ -5727,6 +5974,72 @@ mod properties_tests {
                 });
             });
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn environment_inspector_renders_sdfgi_disabled_and_enabled_cleanly() {
+        let (mut studio, dir) = test_studio("sdfgi_env");
+        let env_id = studio.scene.environment_id().expect("env");
+        studio.selected_node_id = Some(env_id);
+        studio.scene.selected_ids = vec![env_id];
+
+        let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
+                    match shape {
+                        egui::Shape::Text(t) => acc.push(t.galley.job.text.clone()),
+                        egui::Shape::Vec(v) => {
+                            for s in v {
+                                walk(s, acc);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                walk(&clipped.shape, &mut texts);
+            }
+            texts
+        };
+
+        studio.scene.environment.sdfgi.enabled = false;
+        let ctx = egui::Context::default();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 1200.0)));
+        let out_off = ctx.run(raw.clone(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 1160.0));
+                render_properties_card_with_all_assets(&mut studio, ui, rect, &[], &[], &[]);
+            });
+        });
+        let texts_off = collect_texts(&out_off);
+        assert!(texts_off.iter().any(|t| t.contains("SDFGI (Global Illumination)")));
+        assert!(texts_off.iter().any(|t| t == "Enable SDFGI"));
+        assert!(!texts_off.iter().any(|t| t == "Preset"));
+
+        studio.scene.environment.sdfgi.enabled = true;
+        studio.scene.environment.sdfgi.apply_preset(1);
+        let out_on = ctx.run(raw, |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 1160.0));
+                render_properties_card_with_all_assets(&mut studio, ui, rect, &[], &[], &[]);
+            });
+        });
+        let texts_on = collect_texts(&out_on);
+        assert!(texts_on.iter().any(|t| t == "Preset"));
+        assert!(texts_on.iter().any(|t| t == "Est. VRAM"));
+        assert!(texts_on.iter().any(|t| t == "396 KB"));
+        assert!(texts_on.iter().any(|t| t == "Bounce Intensity"));
+        assert!(texts_on.iter().any(|t| t == "Contact AO"));
+        assert!(texts_on.iter().any(|t| t == "Bounces"));
+        assert!(texts_on.iter().any(|t| t == "Voxel Grid"));
+        assert!(texts_on.iter().any(|t| t == "Probe Density"));
+        assert!(texts_on.iter().any(|t| t == "Glossy Reflections"));
+        assert!(texts_on.iter().any(|t| t == "Roughness Cutoff"));
+        assert!(texts_on.iter().any(|t| t == "Volume Extent"));
+        assert!(texts_on.iter().any(|t| t == "Dynamic Debounce"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
