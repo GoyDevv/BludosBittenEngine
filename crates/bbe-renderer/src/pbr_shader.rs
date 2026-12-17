@@ -1380,7 +1380,9 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let gi = sdfgi_evaluate(in.world_pos, n, v, rough);
             let blend_w = vol_w * clamp(gi.validity, 0.0, 1.0);
             irradiance = mix(irradiance, gi.diffuse * gi_scale, blend_w);
-            spec_ibl = mix(spec_ibl, gi.specular * gi_scale * f_env * energy_comp, blend_w);
+            let glossy_active = sdfgi.params1.x >= 0.5 && rough <= sdfgi.params1.y;
+            let spec_blend = select(blend_w * 0.28, blend_w, glossy_active);
+            spec_ibl = mix(spec_ibl, gi.specular * gi_scale * f_env * energy_comp, spec_blend);
         }
     }
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);

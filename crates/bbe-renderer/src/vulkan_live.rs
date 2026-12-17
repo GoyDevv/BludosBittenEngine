@@ -6190,9 +6190,15 @@ impl VulkanLiveRenderer {
 
         let cel = self.params.evaluate_celestial();
         let atmo = self.params.atmosphere_params();
-        let sky_zenith = evaluate_sky_radiance(Vec3::Y, &atmo);
-        let sky_horizon = evaluate_sky_radiance(Vec3::X, &atmo);
-        let sun_color = cel.active_light_color * 4.2;
+        let exposure = self.params.exposure.max(0.05);
+        let env_scale = self.params.gi_intensity.max(0.0) * exposure * 0.62;
+        let sky_zenith = evaluate_sky_radiance(Vec3::Y, &atmo) * env_scale;
+        let sky_horizon = (evaluate_sky_radiance(Vec3::X, &atmo)
+            + evaluate_sky_radiance(Vec3::NEG_X, &atmo)
+            + evaluate_sky_radiance(Vec3::Z, &atmo)
+            + evaluate_sky_radiance(Vec3::NEG_Z, &atmo))
+            * (0.25 * env_scale);
+        let sun_color = cel.active_light_color * exposure;
         let key = hash_sdfgi_scene(
             &self.params,
             cel.active_light_dir,
