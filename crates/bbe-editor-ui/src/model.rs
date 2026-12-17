@@ -207,6 +207,8 @@ pub struct Transform3DProps {
     pub position: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
+    #[serde(default)]
+    pub uniform_scale: bool,
 }
 
 impl Default for Transform3DProps {
@@ -215,6 +217,7 @@ impl Default for Transform3DProps {
             position: [0.0, 0.5, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
+            uniform_scale: false,
         }
     }
 }
@@ -787,6 +790,10 @@ pub struct Physics3DProps {
     pub angular_damping: f32,
     pub ccd_enabled: bool,
     pub lock_rotation: bool,
+    #[serde(default)]
+    pub freeze_position: [bool; 3],
+    #[serde(default)]
+    pub freeze_rotation: [bool; 3],
 }
 
 impl Default for Physics3DProps {
@@ -802,6 +809,8 @@ impl Default for Physics3DProps {
             angular_damping: 0.05,
             ccd_enabled: false,
             lock_rotation: false,
+            freeze_position: [false, false, false],
+            freeze_rotation: [false, false, false],
         }
     }
 }
@@ -858,6 +867,14 @@ impl Default for LightProps {
     }
 }
 
+fn default_ortho_size() -> f32 {
+    5.0
+}
+
+fn default_clear_color() -> [f32; 3] {
+    [0.08, 0.10, 0.14]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CameraProps {
@@ -867,6 +884,14 @@ pub struct CameraProps {
     pub is_active: bool,
     #[serde(default = "default_cull_mask")]
     pub cull_mask: u32,
+    #[serde(default)]
+    pub orthographic: bool,
+    #[serde(default = "default_ortho_size")]
+    pub ortho_size: f32,
+    #[serde(default = "default_clear_color")]
+    pub clear_color: [f32; 3],
+    #[serde(default)]
+    pub priority: i32,
 }
 
 impl Default for CameraProps {
@@ -877,6 +902,10 @@ impl Default for CameraProps {
             far_clip: 500.0,
             is_active: true,
             cull_mask: default_cull_mask(),
+            orthographic: false,
+            ortho_size: default_ortho_size(),
+            clear_color: default_clear_color(),
+            priority: 0,
         }
     }
 }
@@ -910,6 +939,12 @@ pub struct AudioSourceProps {
     pub max_distance: f32,
     #[serde(default)]
     pub play_on_start: bool,
+    #[serde(default = "default_one")]
+    pub min_distance: f32,
+    #[serde(default)]
+    pub rolloff_mode: u8,
+    #[serde(default = "default_one")]
+    pub spatial_blend: f32,
 }
 
 impl Default for AudioSourceProps {
@@ -922,6 +957,9 @@ impl Default for AudioSourceProps {
             spatial: true,
             max_distance: 25.0,
             play_on_start: false,
+            min_distance: default_one(),
+            rolloff_mode: 0,
+            spatial_blend: default_one(),
         }
     }
 }
@@ -982,6 +1020,10 @@ impl Default for Tilemap2DProps {
     }
 }
 
+fn default_max_particles() -> u32 {
+    256
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParticleEmitterProps {
@@ -1000,6 +1042,14 @@ pub struct ParticleEmitterProps {
     pub flipbook_rows: u32,
     pub flipbook_fps: f32,
     pub flipbook_loop: bool,
+    #[serde(default)]
+    pub emitter_shape: u8,
+    #[serde(default)]
+    pub local_space: bool,
+    #[serde(default)]
+    pub blend_mode: u8,
+    #[serde(default = "default_max_particles")]
+    pub max_particles: u32,
 }
 
 impl Default for ParticleEmitterProps {
@@ -1020,6 +1070,100 @@ impl Default for ParticleEmitterProps {
             flipbook_rows: 4,
             flipbook_fps: 12.0,
             flipbook_loop: true,
+            emitter_shape: 0,
+            local_space: false,
+            blend_mode: 0,
+            max_particles: default_max_particles(),
+        }
+    }
+}
+
+fn default_decal_color() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_decal_size() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_decal_fade_angle() -> f32 {
+    45.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecalProps {
+    #[serde(default)]
+    pub albedo_map: Option<String>,
+    #[serde(default)]
+    pub normal_map: Option<String>,
+    #[serde(default = "default_decal_color")]
+    pub color: [f32; 3],
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default = "default_decal_size")]
+    pub size: [f32; 3],
+    #[serde(default = "default_decal_fade_angle")]
+    pub fade_angle_deg: f32,
+    #[serde(default = "default_cull_mask")]
+    pub cull_mask: u32,
+}
+
+impl Default for DecalProps {
+    fn default() -> Self {
+        Self {
+            albedo_map: None,
+            normal_map: None,
+            color: default_decal_color(),
+            opacity: default_opacity(),
+            size: default_decal_size(),
+            fade_angle_deg: default_decal_fade_angle(),
+            cull_mask: default_cull_mask(),
+        }
+    }
+}
+
+fn default_probe_box_size() -> [f32; 3] {
+    [8.0, 8.0, 8.0]
+}
+
+fn default_probe_resolution() -> u16 {
+    256
+}
+
+fn default_probe_blend_distance() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReflectionProbeProps {
+    #[serde(default = "default_probe_box_size")]
+    pub box_size: [f32; 3],
+    #[serde(default = "default_one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub box_projection: bool,
+    #[serde(default)]
+    pub interior: bool,
+    #[serde(default)]
+    pub update_mode: u8,
+    #[serde(default = "default_probe_resolution")]
+    pub resolution: u16,
+    #[serde(default = "default_probe_blend_distance")]
+    pub blend_distance: f32,
+}
+
+impl Default for ReflectionProbeProps {
+    fn default() -> Self {
+        Self {
+            box_size: default_probe_box_size(),
+            intensity: default_one(),
+            box_projection: false,
+            interior: false,
+            update_mode: 0,
+            resolution: default_probe_resolution(),
+            blend_distance: default_probe_blend_distance(),
         }
     }
 }
@@ -1174,6 +1318,10 @@ pub struct SceneNode {
     pub node_2d: Node2DProps,
     pub tilemap_2d: Tilemap2DProps,
     pub particles: ParticleEmitterProps,
+    #[serde(default)]
+    pub decal: DecalProps,
+    #[serde(default)]
+    pub reflection_probe: ReflectionProbeProps,
     pub ui: UiControlProps,
     #[serde(default)]
     pub custom_properties: std::collections::BTreeMap<String, String>,
@@ -1228,6 +1376,8 @@ impl SceneNode {
             node_2d: Node2DProps::default(),
             tilemap_2d: Tilemap2DProps::default(),
             particles: ParticleEmitterProps::default(),
+            decal: DecalProps::default(),
+            reflection_probe: ReflectionProbeProps::default(),
             ui: UiControlProps::default(),
             custom_properties: std::collections::BTreeMap::new(),
         };
@@ -1958,6 +2108,7 @@ impl SceneDocument {
                 position: [0.0, 0.0, 0.0],
                 rotation_deg: [0.0, 0.0, 0.0],
                 scale: [1.0, 1.0, 1.0],
+                uniform_scale: false,
             },
         }
     }
@@ -2294,6 +2445,7 @@ impl SceneDocument {
             position: centroid,
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
+            uniform_scale: false,
         };
         let parent_world = self.parent_world_transform(target_parent);
 
@@ -3730,6 +3882,7 @@ fn decompose_world_matrix(mat: Mat4) -> Transform3DProps {
         position: pos.to_array(),
         rotation_deg: rot_deg,
         scale: [sx, sy, sz],
+        uniform_scale: false,
     }
 }
 
@@ -3835,6 +3988,7 @@ fn world_to_local_transform(
         position: local_pos,
         rotation_deg: local_rot,
         scale: local_scale,
+        uniform_scale: world.uniform_scale,
     }
 }
 
@@ -4201,5 +4355,190 @@ mod wave1d_tests {
         let parsed: LightProps = serde_json::from_str(legacy_json).unwrap();
         assert!(!parsed.is_lite);
         assert_eq!(parsed.shadow_resolution, 512);
+    }
+
+    #[test]
+    fn parity_pass_legacy_json_deserializes_with_defaults() {
+        let legacy_scene_json = r#"{
+            "name": "LegacyScene",
+            "next_node_id": 6,
+            "main_script": "",
+            "nodes": [
+                {
+                    "id": 1,
+                    "parent_id": null,
+                    "name": "Environment",
+                    "kind": "Environment",
+                    "visible": true,
+                    "script_source": "",
+                    "transform": { "position": [0.0, 0.0, 0.0], "rotation_deg": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] }
+                },
+                {
+                    "id": 2,
+                    "parent_id": 1,
+                    "name": "LegacyCam",
+                    "kind": "Camera",
+                    "visible": true,
+                    "script_source": "",
+                    "transform": { "position": [0.0, 2.0, 5.0], "rotation_deg": [0.0, 0.0, 0.0], "scale": [1.0, 1.0, 1.0] },
+                    "camera": { "fov_deg": 75.0, "near_clip": 0.2, "far_clip": 400.0, "is_active": true }
+                },
+                {
+                    "id": 3,
+                    "parent_id": 1,
+                    "name": "LegacyAudio",
+                    "kind": "AudioSource",
+                    "visible": true,
+                    "script_source": "",
+                    "audio": { "clip_name": "boom.wav", "volume": 0.9, "pitch": 1.1, "looping": true, "spatial": true, "max_distance": 30.0 }
+                },
+                {
+                    "id": 4,
+                    "parent_id": 1,
+                    "name": "LegacyParticles",
+                    "kind": "ParticleEmitter",
+                    "visible": true,
+                    "script_source": "",
+                    "particles": { "emission_rate": 40.0, "lifetime": 2.0, "speed": 4.0, "size": 0.3, "spread_deg": 30.0, "gravity": -9.8, "color": [1.0, 0.5, 0.0, 1.0], "burst_count": 20, "playing": true }
+                },
+                {
+                    "id": 5,
+                    "parent_id": 1,
+                    "name": "LegacyCube",
+                    "kind": "Cube",
+                    "visible": true,
+                    "script_source": "",
+                    "physics": { "enabled": true, "is_static": false, "body_type": "Dynamic", "mass": 2.0, "restitution": 0.4, "gravity_scale": 1.0, "linear_damping": 0.1, "angular_damping": 0.1, "ccd_enabled": false, "lock_rotation": false }
+                }
+            ]
+        }"#;
+
+        let doc: SceneDocument = serde_json::from_str(legacy_scene_json).unwrap();
+        assert_eq!(doc.nodes.len(), 5);
+
+        let cam = doc.node_by_id(2).unwrap();
+        assert!(!cam.transform.uniform_scale);
+        assert!(!cam.camera.orthographic);
+        assert!((cam.camera.ortho_size - 5.0).abs() < 1e-5);
+        assert_eq!(cam.camera.clear_color, [0.08, 0.10, 0.14]);
+        assert_eq!(cam.camera.priority, 0);
+        assert_eq!(cam.decal, DecalProps::default());
+        assert_eq!(cam.reflection_probe, ReflectionProbeProps::default());
+
+        let aud = doc.node_by_id(3).unwrap();
+        assert!((aud.audio.min_distance - 1.0).abs() < 1e-5);
+        assert_eq!(aud.audio.rolloff_mode, 0);
+        assert!((aud.audio.spatial_blend - 1.0).abs() < 1e-5);
+
+        let vfx = doc.node_by_id(4).unwrap();
+        assert_eq!(vfx.particles.emitter_shape, 0);
+        assert!(!vfx.particles.local_space);
+        assert_eq!(vfx.particles.blend_mode, 0);
+        assert_eq!(vfx.particles.max_particles, 256);
+
+        let cube = doc.node_by_id(5).unwrap();
+        assert_eq!(cube.physics.freeze_position, [false, false, false]);
+        assert_eq!(cube.physics.freeze_rotation, [false, false, false]);
+    }
+
+    #[test]
+    fn parity_pass_new_fields_serde_roundtrip() {
+        let mut doc = SceneDocument::default_3d();
+        let env_id = doc.environment_id().unwrap();
+
+        let decal_id = doc.add_node(NodeKind::Decal, Some(env_id));
+        if let Some(n) = doc.node_by_id_mut(decal_id) {
+            n.transform.uniform_scale = true;
+            n.decal.albedo_map = Some("textures/graffiti.png".to_string());
+            n.decal.normal_map = Some("textures/graffiti_n.png".to_string());
+            n.decal.color = [0.9, 0.4, 0.2];
+            n.decal.opacity = 0.75;
+            n.decal.size = [2.5, 0.5, 2.5];
+            n.decal.fade_angle_deg = 60.0;
+            n.decal.cull_mask = 0b10101;
+        }
+
+        let probe_id = doc.add_node(NodeKind::ReflectionProbe, Some(env_id));
+        if let Some(n) = doc.node_by_id_mut(probe_id) {
+            n.reflection_probe.box_size = [12.0, 6.0, 10.0];
+            n.reflection_probe.intensity = 1.75;
+            n.reflection_probe.box_projection = true;
+            n.reflection_probe.interior = true;
+            n.reflection_probe.update_mode = 1;
+            n.reflection_probe.resolution = 512;
+            n.reflection_probe.blend_distance = 2.5;
+        }
+
+        let cam_id = doc.add_node(NodeKind::Camera, Some(env_id));
+        if let Some(n) = doc.node_by_id_mut(cam_id) {
+            n.camera.orthographic = true;
+            n.camera.ortho_size = 12.5;
+            n.camera.clear_color = [0.2, 0.3, 0.4];
+            n.camera.priority = 7;
+        }
+
+        let aud_id = doc.add_node(NodeKind::AudioSource, Some(env_id));
+        if let Some(n) = doc.node_by_id_mut(aud_id) {
+            n.audio.min_distance = 3.5;
+            n.audio.rolloff_mode = 2;
+            n.audio.spatial_blend = 0.45;
+        }
+
+        let vfx_id = doc.add_node(NodeKind::ParticleEmitter, Some(env_id));
+        if let Some(n) = doc.node_by_id_mut(vfx_id) {
+            n.particles.emitter_shape = 3;
+            n.particles.local_space = true;
+            n.particles.blend_mode = 1;
+            n.particles.max_particles = 1024;
+        }
+
+        let cube_id = doc.add_node(NodeKind::Cube, Some(env_id));
+        if let Some(n) = doc.node_by_id_mut(cube_id) {
+            n.physics.freeze_position = [true, false, true];
+            n.physics.freeze_rotation = [false, true, true];
+        }
+
+        let json = serde_json::to_string_pretty(&doc).unwrap();
+        let restored: SceneDocument = serde_json::from_str(&json).unwrap();
+
+        let rd = restored.node_by_id(decal_id).unwrap();
+        assert!(rd.transform.uniform_scale);
+        assert_eq!(rd.decal.albedo_map.as_deref(), Some("textures/graffiti.png"));
+        assert_eq!(rd.decal.normal_map.as_deref(), Some("textures/graffiti_n.png"));
+        assert_eq!(rd.decal.color, [0.9, 0.4, 0.2]);
+        assert!((rd.decal.opacity - 0.75).abs() < 1e-5);
+        assert_eq!(rd.decal.size, [2.5, 0.5, 2.5]);
+        assert!((rd.decal.fade_angle_deg - 60.0).abs() < 1e-5);
+        assert_eq!(rd.decal.cull_mask, 0b10101);
+
+        let rp = restored.node_by_id(probe_id).unwrap();
+        assert_eq!(rp.reflection_probe.box_size, [12.0, 6.0, 10.0]);
+        assert!((rp.reflection_probe.intensity - 1.75).abs() < 1e-5);
+        assert!(rp.reflection_probe.box_projection);
+        assert!(rp.reflection_probe.interior);
+        assert_eq!(rp.reflection_probe.update_mode, 1);
+        assert_eq!(rp.reflection_probe.resolution, 512);
+        assert!((rp.reflection_probe.blend_distance - 2.5).abs() < 1e-5);
+
+        let rc = restored.node_by_id(cam_id).unwrap();
+        assert!(rc.camera.orthographic);
+        assert!((rc.camera.ortho_size - 12.5).abs() < 1e-5);
+        assert_eq!(rc.camera.clear_color, [0.2, 0.3, 0.4]);
+        assert_eq!(rc.camera.priority, 7);
+
+        let ra = restored.node_by_id(aud_id).unwrap();
+        assert!((ra.audio.min_distance - 3.5).abs() < 1e-5);
+        assert_eq!(ra.audio.rolloff_mode, 2);
+        assert!((ra.audio.spatial_blend - 0.45).abs() < 1e-5);
+
+        let rv = restored.node_by_id(vfx_id).unwrap();
+        assert_eq!(rv.particles.emitter_shape, 3);
+        assert!(rv.particles.local_space);
+        assert_eq!(rv.particles.blend_mode, 1);
+        assert_eq!(rv.particles.max_particles, 1024);
+
+        let rcb = restored.node_by_id(cube_id).unwrap();
+        assert_eq!(rcb.physics.freeze_position, [true, false, true]);
+        assert_eq!(rcb.physics.freeze_rotation, [false, true, true]);
     }
 }

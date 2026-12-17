@@ -1534,6 +1534,7 @@ pub fn render_properties_card_with_all_assets(
                                                 ));
                                             }
                                             if matches_filter(&filter, "Scale") {
+                                                let prev_scale = node.transform.scale;
                                                 let sc = kv_vec3_row(
                                                     ui,
                                                     split_x,
@@ -1542,11 +1543,85 @@ pub fn render_properties_card_with_all_assets(
                                                     0.05,
                                                 );
                                                 if sc.changed {
+                                                    if node.transform.uniform_scale {
+                                                        let mut changed_idx = 0usize;
+                                                        let mut max_delta = -1.0_f32;
+                                                        for i in 0..3 {
+                                                            let d = (node.transform.scale[i]
+                                                                - prev_scale[i])
+                                                                .abs();
+                                                            if d > max_delta {
+                                                                max_delta = d;
+                                                                changed_idx = i;
+                                                            }
+                                                        }
+                                                        let new_val =
+                                                            node.transform.scale[changed_idx];
+                                                        let old_val = prev_scale[changed_idx];
+                                                        if old_val.abs() > 1e-4 {
+                                                            let ratio = new_val / old_val;
+                                                            for j in 0..3 {
+                                                                if j != changed_idx {
+                                                                    node.transform.scale[j] =
+                                                                        prev_scale[j] * ratio;
+                                                                }
+                                                            }
+                                                        } else {
+                                                            node.transform.scale =
+                                                                [new_val, new_val, new_val];
+                                                        }
+                                                    }
                                                     for c in &mut node.transform.scale {
                                                         sanitize_scale_component(c);
                                                     }
                                                 }
                                                 t.merge(sc);
+                                            }
+                                            if matches_filter(&filter, "Lock Scale")
+                                                || matches_filter(&filter, "Uniform Scale")
+                                                || matches_filter(&filter, "Scale")
+                                            {
+                                                if kv_checkbox_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Lock Scale",
+                                                    &mut node.transform.uniform_scale,
+                                                ) {
+                                                    t.mark_discrete();
+                                                }
+                                            }
+                                            if matches_filter(&filter, "Reset Transform")
+                                                || matches_filter(&filter, "Transform")
+                                            {
+                                                ui.add_space(3.0);
+                                                if ui
+                                                    .add(
+                                                        Button::new(
+                                                            RichText::new(format!(
+                                                                "{} Reset Transform",
+                                                                icons::ROTATE_CCW
+                                                            ))
+                                                            .size(9.5)
+                                                            .color(Palette::TEXT_PRIMARY),
+                                                        )
+                                                        .fill(Palette::BG_SURFACE)
+                                                        .stroke(Stroke::new(
+                                                            1.0_f32,
+                                                            Palette::BORDER,
+                                                        ))
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .min_size(vec2(
+                                                            ui.available_width(),
+                                                            20.0,
+                                                        )),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    node.transform.position = [0.0, 0.0, 0.0];
+                                                    node.transform.rotation_deg = [0.0, 0.0, 0.0];
+                                                    node.transform.scale = [1.0, 1.0, 1.0];
+                                                    t.mark_discrete();
+                                                }
                                             }
                                             t
                                         },
@@ -2025,6 +2100,28 @@ pub fn render_properties_card_with_all_assets(
                                                         t.mark_discrete();
                                                     }
                                                 }
+                                                if matches_filter(&filter, "Freeze Position")
+                                                    || matches_filter(&filter, "Freeze")
+                                                {
+                                                    t.merge(kv_axis_toggle_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Freeze Position",
+                                                        ("phys_freeze_pos", sel_id),
+                                                        &mut node.physics.freeze_position,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Freeze Rotation")
+                                                    || matches_filter(&filter, "Freeze")
+                                                {
+                                                    t.merge(kv_axis_toggle_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Freeze Rotation",
+                                                        ("phys_freeze_rot", sel_id),
+                                                        &mut node.physics.freeze_rotation,
+                                                    ));
+                                                }
                                                 t
                                             },
                                         ));
@@ -2225,18 +2322,13 @@ pub fn render_properties_card_with_all_assets(
                                                 if matches_filter(&filter, "Collision Mask")
                                                     || matches_filter(&filter, "Mask")
                                                 {
-                                                    kv_row(ui, split_x, "Collision Mask", |ui| {
-                                                        t.drag(ui.add_sized(
-                                                            vec2(
-                                                                ui.available_width().max(44.0),
-                                                                19.0,
-                                                            ),
-                                                            DragValue::new(
-                                                                &mut node.collider.collision_mask,
-                                                            )
-                                                            .range(0..=u32::MAX),
-                                                        ));
-                                                    });
+                                                    t.merge(render_layer_mask_grid(
+                                                        ui,
+                                                        split_x,
+                                                        "Collision Mask",
+                                                        ("collider_collision_mask", sel_id),
+                                                        &mut node.collider.collision_mask,
+                                                    ));
                                                 }
                                                 t
                                             },
@@ -2466,7 +2558,62 @@ pub fn render_properties_card_with_all_assets(
                                                         t.mark_discrete();
                                                     }
                                                 }
-                                                if matches_filter(&filter, "FOV") {
+                                                if matches_filter(&filter, "Projection")
+                                                    || matches_filter(&filter, "Orthographic")
+                                                    || matches_filter(&filter, "Perspective")
+                                                {
+                                                    kv_row(ui, split_x, "Projection", |ui| {
+                                                        let proj_label = if node.camera.orthographic {
+                                                            "Orthographic"
+                                                        } else {
+                                                            "Perspective"
+                                                        };
+                                                        ComboBox::from_id_salt((
+                                                            "cam_projection",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(proj_label)
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            if ui
+                                                                .selectable_value(
+                                                                    &mut node.camera.orthographic,
+                                                                    false,
+                                                                    "Perspective",
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                t.mark_discrete();
+                                                            }
+                                                            if ui
+                                                                .selectable_value(
+                                                                    &mut node.camera.orthographic,
+                                                                    true,
+                                                                    "Orthographic",
+                                                                )
+                                                                .changed()
+                                                            {
+                                                                t.mark_discrete();
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if node.camera.orthographic {
+                                                    if matches_filter(&filter, "Ortho Size")
+                                                        || matches_filter(&filter, "Size")
+                                                    {
+                                                        t.merge(kv_drag_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Ortho Size",
+                                                            &mut node.camera.ortho_size,
+                                                            0.1..=200.0,
+                                                            0.1,
+                                                            2,
+                                                            "",
+                                                        ));
+                                                    }
+                                                } else if matches_filter(&filter, "FOV") {
                                                     t.merge(kv_drag_row(
                                                         ui,
                                                         split_x,
@@ -2518,6 +2665,24 @@ pub fn render_properties_card_with_all_assets(
                                                             node.camera.near_clip + 0.1;
                                                     }
                                                     t.merge(fr);
+                                                }
+                                                if matches_filter(&filter, "Clear Color")
+                                                    || matches_filter(&filter, "Color")
+                                                {
+                                                    t.merge(kv_inline_color_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Clear Color",
+                                                        &mut node.camera.clear_color,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Priority") {
+                                                    t.merge(kv_drag_i32_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Priority",
+                                                        &mut node.camera.priority,
+                                                    ));
                                                 }
                                                 if matches_filter(&filter, "Cull Mask")
                                                     || matches_filter(&filter, "Layers")
@@ -2685,6 +2850,39 @@ pub fn render_properties_card_with_all_assets(
                                                         t.mark_discrete();
                                                     }
                                                 }
+                                                if matches_filter(&filter, "Spatial Blend")
+                                                    || matches_filter(&filter, "Spatial")
+                                                {
+                                                    t.merge(fx_slider(
+                                                        ui,
+                                                        split_x,
+                                                        "Spatial Blend",
+                                                        &mut node.audio.spatial_blend,
+                                                        0.0..=1.0,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Min Distance")
+                                                    || matches_filter(&filter, "Distance")
+                                                {
+                                                    let md = kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Min Distance",
+                                                        &mut node.audio.min_distance,
+                                                        0.1..=100.0,
+                                                        0.1,
+                                                        1,
+                                                        "m",
+                                                    );
+                                                    if md.changed
+                                                        && node.audio.min_distance
+                                                            > node.audio.max_distance
+                                                    {
+                                                        node.audio.max_distance =
+                                                            node.audio.min_distance;
+                                                    }
+                                                    t.merge(md);
+                                                }
                                                 if matches_filter(&filter, "Max Distance")
                                                     || matches_filter(&filter, "Distance")
                                                 {
@@ -2698,6 +2896,40 @@ pub fn render_properties_card_with_all_assets(
                                                         1,
                                                         "m",
                                                     ));
+                                                }
+                                                if matches_filter(&filter, "Rolloff") {
+                                                    kv_row(ui, split_x, "Rolloff", |ui| {
+                                                        let rolloff_label =
+                                                            match node.audio.rolloff_mode {
+                                                                1 => "Linear",
+                                                                2 => "Inverse",
+                                                                _ => "Logarithmic",
+                                                            };
+                                                        ComboBox::from_id_salt((
+                                                            "audio_rolloff_mode",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(rolloff_label)
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for (val, lbl) in [
+                                                                (0u8, "Logarithmic"),
+                                                                (1u8, "Linear"),
+                                                                (2u8, "Inverse"),
+                                                            ] {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node.audio.rolloff_mode,
+                                                                        val,
+                                                                        lbl,
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
                                                 }
                                                 t
                                             },
@@ -2817,6 +3049,101 @@ pub fn render_properties_card_with_all_assets(
                                                         1..=500,
                                                     ));
                                                 }
+                                                if matches_filter(&filter, "Shape") {
+                                                    kv_row(ui, split_x, "Shape", |ui| {
+                                                        let shape_label =
+                                                            match node.particles.emitter_shape {
+                                                                1 => "Sphere",
+                                                                2 => "Box",
+                                                                3 => "Cone",
+                                                                _ => "Point",
+                                                            };
+                                                        ComboBox::from_id_salt((
+                                                            "vfx_emitter_shape",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(shape_label)
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for (val, lbl) in [
+                                                                (0u8, "Point"),
+                                                                (1u8, "Sphere"),
+                                                                (2u8, "Box"),
+                                                                (3u8, "Cone"),
+                                                            ] {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .particles
+                                                                            .emitter_shape,
+                                                                        val,
+                                                                        lbl,
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Local Space") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Local Space",
+                                                        &mut node.particles.local_space,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Blend Mode")
+                                                    || matches_filter(&filter, "Blend")
+                                                {
+                                                    kv_row(ui, split_x, "Blend Mode", |ui| {
+                                                        let blend_label =
+                                                            match node.particles.blend_mode {
+                                                                1 => "Additive",
+                                                                _ => "Alpha",
+                                                            };
+                                                        ComboBox::from_id_salt((
+                                                            "vfx_blend_mode",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(blend_label)
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for (val, lbl) in [
+                                                                (0u8, "Alpha"),
+                                                                (1u8, "Additive"),
+                                                            ] {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .particles
+                                                                            .blend_mode,
+                                                                        val,
+                                                                        lbl,
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Max Particles")
+                                                    || matches_filter(&filter, "Particles")
+                                                {
+                                                    t.merge(kv_drag_u32_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Max Particles",
+                                                        &mut node.particles.max_particles,
+                                                        1..=10000,
+                                                    ));
+                                                }
                                                 t.merge(section_bar(
                                                     ui,
                                                     "prop_sec_vfx_flipbook",
@@ -2926,6 +3253,252 @@ pub fn render_properties_card_with_all_assets(
                                                     .clicked()
                                                 {
                                                     trigger_burst = true;
+                                                }
+                                                t
+                                            },
+                                        ));
+                                    }
+
+                                    if kind == NodeKind::Decal {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_decal",
+                                            "Decal",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                if matches_filter(&filter, "Albedo Map")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_asset_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Albedo Map",
+                                                        ("decal_albedo_map", sel_id),
+                                                        &mut node.decal.albedo_map,
+                                                        available_textures,
+                                                        "No textures",
+                                                        "Clear albedo map",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Normal Map")
+                                                    || matches_filter(&filter, "Texture")
+                                                {
+                                                    t.merge(kv_asset_slot_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Normal Map",
+                                                        ("decal_normal_map", sel_id),
+                                                        &mut node.decal.normal_map,
+                                                        available_textures,
+                                                        "No textures",
+                                                        "Clear normal map",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Color") {
+                                                    t.merge(kv_inline_color_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Color",
+                                                        &mut node.decal.color,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Opacity") {
+                                                    t.merge(fx_slider(
+                                                        ui,
+                                                        split_x,
+                                                        "Opacity",
+                                                        &mut node.decal.opacity,
+                                                        0.0..=1.0,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Size") {
+                                                    let sz = kv_vec3_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Size",
+                                                        &mut node.decal.size,
+                                                        0.05,
+                                                    );
+                                                    if sz.changed {
+                                                        for c in &mut node.decal.size {
+                                                            if !c.is_finite() || *c < 0.01 {
+                                                                *c = 0.01;
+                                                            }
+                                                        }
+                                                    }
+                                                    t.merge(sz);
+                                                }
+                                                if matches_filter(&filter, "Fade Angle")
+                                                    || matches_filter(&filter, "Angle")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Fade Angle",
+                                                        &mut node.decal.fade_angle_deg,
+                                                        0.0..=90.0,
+                                                        0.5,
+                                                        1,
+                                                        "°",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Cull Mask")
+                                                    || matches_filter(&filter, "Layers")
+                                                {
+                                                    t.merge(render_layer_mask_grid(
+                                                        ui,
+                                                        split_x,
+                                                        "Cull Mask",
+                                                        ("decal_cull_mask", sel_id),
+                                                        &mut node.decal.cull_mask,
+                                                    ));
+                                                }
+                                                t
+                                            },
+                                        ));
+                                    }
+
+                                    if kind == NodeKind::ReflectionProbe {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_reflection_probe",
+                                            "Reflection Probe",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                if matches_filter(&filter, "Box Size")
+                                                    || matches_filter(&filter, "Size")
+                                                {
+                                                    let bs = kv_vec3_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Box Size",
+                                                        &mut node.reflection_probe.box_size,
+                                                        0.1,
+                                                    );
+                                                    if bs.changed {
+                                                        for c in
+                                                            &mut node.reflection_probe.box_size
+                                                        {
+                                                            if !c.is_finite() || *c < 0.1 {
+                                                                *c = 0.1;
+                                                            }
+                                                        }
+                                                    }
+                                                    t.merge(bs);
+                                                }
+                                                if matches_filter(&filter, "Intensity") {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Intensity",
+                                                        &mut node.reflection_probe.intensity,
+                                                        0.0..=8.0,
+                                                        0.05,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Box Projection") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Box Projection",
+                                                        &mut node.reflection_probe.box_projection,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Interior") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Interior",
+                                                        &mut node.reflection_probe.interior,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Update Mode") {
+                                                    kv_row(ui, split_x, "Update Mode", |ui| {
+                                                        let mode_label = match node
+                                                            .reflection_probe
+                                                            .update_mode
+                                                        {
+                                                            1 => "Realtime",
+                                                            _ => "Once",
+                                                        };
+                                                        ComboBox::from_id_salt((
+                                                            "probe_update_mode",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(mode_label)
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for (val, lbl) in [
+                                                                (0u8, "Once"),
+                                                                (1u8, "Realtime"),
+                                                            ] {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .reflection_probe
+                                                                            .update_mode,
+                                                                        val,
+                                                                        lbl,
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Resolution") {
+                                                    kv_row(ui, split_x, "Resolution", |ui| {
+                                                        let res_label = format!(
+                                                            "{}",
+                                                            node.reflection_probe.resolution
+                                                        );
+                                                        ComboBox::from_id_salt((
+                                                            "probe_resolution",
+                                                            sel_id,
+                                                        ))
+                                                        .selected_text(res_label)
+                                                        .width(ui.available_width().max(48.0))
+                                                        .show_ui(ui, |ui| {
+                                                            for res in [128u16, 256u16, 512u16] {
+                                                                if ui
+                                                                    .selectable_value(
+                                                                        &mut node
+                                                                            .reflection_probe
+                                                                            .resolution,
+                                                                        res,
+                                                                        format!("{res}"),
+                                                                    )
+                                                                    .changed()
+                                                                {
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Blend Distance")
+                                                    || matches_filter(&filter, "Blend")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Blend Distance",
+                                                        &mut node.reflection_probe.blend_distance,
+                                                        0.0..=20.0,
+                                                        0.05,
+                                                        2,
+                                                        "m",
+                                                    ));
                                                 }
                                                 t
                                             },
@@ -5117,6 +5690,45 @@ mod properties_tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn parity_pass_sections_render_cleanly_for_all_upgraded_node_kinds() {
+        let (mut studio, dir) = test_studio("parity_sections");
+        let env_id = studio.scene.environment_id().expect("env");
+        let decal_id = studio.scene.add_node(NodeKind::Decal, Some(env_id));
+        let probe_id = studio.scene.add_node(NodeKind::ReflectionProbe, Some(env_id));
+        let cam_id = studio.scene.add_node(NodeKind::Camera, Some(env_id));
+        let aud_id = studio.scene.add_node(NodeKind::AudioSource, Some(env_id));
+        let vfx_id = studio.scene.add_node(NodeKind::ParticleEmitter, Some(env_id));
+        let cube_id = studio.scene.add_node(NodeKind::Cube, Some(env_id));
+        if let Some(cam) = studio.scene.node_by_id_mut(cam_id) {
+            cam.camera.orthographic = true;
+        }
+
+        let textures = vec!["textures/decal.png".to_string()];
+        let audio = vec!["audio/hit.wav".to_string()];
+        let ctx = egui::Context::default();
+        for node_id in [decal_id, probe_id, cam_id, aud_id, vfx_id, cube_id] {
+            studio.selected_node_id = Some(node_id);
+            studio.scene.selected_ids = vec![node_id];
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 900.0)));
+            let _ = ctx.run(raw, |c| {
+                egui::CentralPanel::default().show(c, |ui| {
+                    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 860.0));
+                    render_properties_card_with_all_assets(
+                        &mut studio,
+                        ui,
+                        rect,
+                        &textures,
+                        &[],
+                        &audio,
+                    );
+                });
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 fn default_overlay_material() -> MaterialProps {
@@ -5127,6 +5739,56 @@ fn default_overlay_material() -> MaterialProps {
     mat.emission_strength = 0.4;
     mat.emission_color = [1.0, 1.0, 1.0];
     mat
+}
+
+fn kv_axis_toggle_row(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    key: &str,
+    id_salt: impl std::hash::Hash,
+    axes: &mut [bool; 3],
+) -> EditTrack {
+    let mut track = EditTrack::default();
+    ui.push_id(id_salt, |ui| {
+        kv_row(ui, split_x, key, |ui| {
+            let gap = 4.0_f32;
+            let pill_w = ((ui.available_width() - gap * 2.0) / 3.0).clamp(24.0, 44.0);
+            ui.spacing_mut().item_spacing.x = gap;
+            let specs = [
+                ("X", Palette::AXIS_X),
+                ("Y", Palette::AXIS_Y),
+                ("Z", Palette::AXIS_Z),
+            ];
+            for (idx, (label, accent)) in specs.into_iter().enumerate() {
+                let active = axes[idx];
+                let fill = if active { accent } else { Palette::BG_SURFACE };
+                let fg = if active {
+                    Palette::BG_DEEP
+                } else {
+                    Palette::TEXT_MUTED
+                };
+                let stroke = if active {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(1.0_f32, Palette::BORDER)
+                };
+                if ui
+                    .add_sized(
+                        vec2(pill_w, 17.0),
+                        Button::new(RichText::new(label).size(9.5).strong().color(fg))
+                            .fill(fill)
+                            .stroke(stroke)
+                            .corner_radius(CornerRadius::same(4)),
+                    )
+                    .clicked()
+                {
+                    axes[idx] = !axes[idx];
+                    track.mark_discrete();
+                }
+            }
+        });
+    });
+    track
 }
 
 fn render_layer_mask_grid(

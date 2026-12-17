@@ -765,6 +765,16 @@ pub fn render_explorer_context_menu(
     ctx: &egui::Context,
     state: &mut ExplorerInteractionState,
 ) -> Option<ExplorerContextAction> {
+    let mut unpack_prefab_id = None;
+    render_explorer_context_menu_inner(studio, ctx, state, &mut unpack_prefab_id)
+}
+
+fn render_explorer_context_menu_inner(
+    studio: &BbeStudioUi,
+    ctx: &egui::Context,
+    state: &mut ExplorerInteractionState,
+    unpack_prefab_id: &mut Option<u32>,
+) -> Option<ExplorerContextAction> {
     let menu = state.context_menu?;
     let Some(node) = studio.scene.node_by_id(menu.node_id) else {
         state.close_context_menu();
@@ -796,6 +806,7 @@ pub fn render_explorer_context_menu(
             .is_some_and(|n| n.kind != NodeKind::Environment)
     };
     let can_ungroup = !is_env && !studio.scene.children_of(Some(node_id)).is_empty();
+    let is_prefab = node.prefab_source.is_some();
     let has_clipboard = state.clipboard_has_node;
     let (node_ic, node_ic_col) = node_icon_and_color(node.kind);
     let vis_icon = if node.visible {
@@ -831,6 +842,7 @@ pub fn render_explorer_context_menu(
         });
 
     let mut emitted: Option<ExplorerContextAction> = None;
+    let mut unpack_clicked = false;
 
     let area_resp = Area::new(Id::new("bbe_explorer_context_menu"))
         .order(Order::Foreground)
@@ -1076,8 +1088,19 @@ pub fn render_explorer_context_menu(
                                     "Save Branch as Prefab",
                                     !is_env,
                                     false,
-                            ) {
+                                ) {
                                     emitted = Some(ExplorerContextAction::SaveBranchAsPrefab(node_id));
+                                }
+                                if is_prefab
+                                    && render_context_menu_item(
+                                        ui,
+                                        icons::PACKAGE,
+                                        "Unpack Prefab",
+                                        true,
+                                        false,
+                                    )
+                                {
+                                    unpack_clicked = true;
                                 }
                                 if render_context_menu_item(
                                     ui,
@@ -1093,6 +1116,11 @@ pub fn render_explorer_context_menu(
                 });
         });
 
+    if unpack_clicked {
+        *unpack_prefab_id = Some(node_id);
+        state.close_context_menu();
+        return None;
+    }
     if emitted.is_some() {
         state.close_context_menu();
         return emitted;
@@ -1839,8 +1867,26 @@ pub fn render_explorer_card_with_state(
             });
     });
 
-    if let Some(ctx_action) = render_explorer_context_menu(studio, ui.ctx(), state) {
+    let mut unpack_prefab_id = None;
+    if let Some(ctx_action) =
+        render_explorer_context_menu_inner(studio, ui.ctx(), state, &mut unpack_prefab_id)
+    {
         emitted_context_actions.push(ctx_action);
+    }
+    if let Some(id) = unpack_prefab_id {
+        if studio
+            .scene
+            .node_by_id(id)
+            .is_some_and(|n| n.prefab_source.is_some())
+        {
+            studio.push_undo();
+            if let Some(node) = studio.scene.node_by_id_mut(id) {
+                node.prefab_source = None;
+            }
+            studio.dirty = true;
+            studio.bump_scene_revision();
+            studio.log_info(format!("Unpacked prefab on node #{id}"));
+        }
     }
 
     emitted_context_actions
@@ -1967,6 +2013,8 @@ fn render_tree_node(
         }
     }
 
+    let is_prefab = node.prefab_source.is_some();
+    let prefab_accent = Color32::from_rgb(0x5E, 0xC2, 0xD6);
     let drop_onto = drop_zone == Some(1);
     let row_fill = if drop_onto {
         Palette::BG_ACTIVE
@@ -1976,6 +2024,8 @@ fn render_tree_node(
         Palette::BG_ELEVATED
     } else if row_resp.hovered() {
         Palette::BG_SURFACE
+    } else if is_prefab {
+        Color32::from_rgba_unmultiplied(0x5E, 0xC2, 0xD6, 18)
     } else {
         Color32::TRANSPARENT
     };
@@ -2082,6 +2132,9 @@ fn render_tree_node(
                 if is_selected && !multi_mode && node.kind != NodeKind::Environment {
                     w += 24.0;
                 }
+                if is_prefab {
+                    w += 14.0;
+                }
                 if node.locked && node.kind != NodeKind::Environment {
                     w += 14.0;
                 }
@@ -2115,6 +2168,8 @@ fn render_tree_node(
             } else {
                 let name_col = if !node.visible {
                     Palette::TEXT_MUTED
+                } else if is_prefab && !is_selected && !is_multi_selected {
+                    Color32::from_rgb(0x8E, 0xD8, 0xE8)
                 } else if is_selected || is_multi_selected {
                     Palette::TEXT_PRIMARY
                 } else {
@@ -2134,6 +2189,7 @@ fn render_tree_node(
             }
 
             if (is_selected && !multi_mode && node.kind != NodeKind::Environment)
+                || is_prefab
                 || (node.locked && node.kind != NodeKind::Environment)
                 || !node.visible
             {
@@ -2160,6 +2216,23 @@ fn render_tree_node(
                             action_clicked = true;
                         }
                         grip_resp.on_hover_text("Drag to reparent");
+                    }
+                    if is_prefab {
+                        let pf_col = if node.visible {
+                            prefab_accent
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        let pf_tip = node
+                            .prefab_source
+                            .as_deref()
+                            .map(|src| format!("Prefab: {src}"))
+                            .unwrap_or_else(|| "Prefab".to_string());
+                        ui.add(
+                            Label::new(RichText::new(icons::PACKAGE).size(9.5).color(pf_col))
+                                .selectable(false),
+                        )
+                        .on_hover_text(pf_tip);
                     }
                     if node.locked && node.kind != NodeKind::Environment {
                         ui.add(

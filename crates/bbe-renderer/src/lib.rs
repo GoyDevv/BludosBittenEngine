@@ -10,6 +10,7 @@ pub mod pbr;
 pub mod pbr_shader;
 pub mod postfx_pass;
 pub mod quirks;
+pub mod sdfgi;
 pub mod shader;
 pub mod skybox;
 pub mod texture_cache;
@@ -35,6 +36,10 @@ pub use pbr_shader::{
 };
 pub use postfx_pass::{POSTFX_WGSL, PostFxUniform};
 pub use quirks::{DeviceQuirks, DeviceTier};
+pub use sdfgi::{
+    SDFGI_SAMPLE_WGSL, SdfMaterial, SdfObject, SdfPrimitiveKind, SdfgiProbeGrid, SdfgiShL1,
+    SdfgiVolume, SdfgiVoxelGrid, evaluate_scene_normal, evaluate_scene_sdf, evaluate_sky_gradient,
+};
 pub use shader::{CompiledShader, compile_wgsl};
 pub use skybox::{
     ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT, SKY_LUT_WIDTH,
