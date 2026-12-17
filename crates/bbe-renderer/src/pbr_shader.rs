@@ -789,11 +789,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let has_uv = (flag_bits & 2u) != 0u;
     let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
+    let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
 
     var n = n_geom;
     if (material.tex_flags.z > 0.5) {
         let normal_scale = clamp(material.pbr_params.x, 0.0, 4.0);
-        var map_n = textureSample(normal_tex, mat_sampler, mat_uv).xyz * 2.0 - vec3<f32>(1.0);
+        var map_n = textureSampleBias(normal_tex, mat_sampler, mat_uv, lod_bias_offset).xyz * 2.0 - vec3<f32>(1.0);
         map_n.x = map_n.x * normal_scale;
         map_n.y = map_n.y * normal_scale;
         n = perturb_normal(n_geom, in.world_pos, mat_uv, map_n);
@@ -805,7 +806,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
     var albedo_alpha = material.albedo_tint.a * material.alpha_params.x;
     if (material.tex_flags.x > 0.5) {
-        let albedo_sample = textureSample(albedo_tex, mat_sampler, mat_uv);
+        let albedo_sample = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset);
         albedo = albedo * albedo_sample.rgb;
         albedo_alpha = albedo_alpha * albedo_sample.a;
     }
@@ -820,7 +821,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     var emissive_sample = vec3<f32>(1.0);
     if (material.tex_flags.y > 0.5) {
-        emissive_sample = textureSample(emission_tex, mat_sampler, mat_uv).rgb;
+        emissive_sample = textureSampleBias(emission_tex, mat_sampler, mat_uv, lod_bias_offset).rgb;
     }
 
     var rough = clamp(in.roughness, 0.045, 1.0);
@@ -832,7 +833,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let has_metal_tex = material.ao_params.z > 0.5;
     let has_rough_tex = material.ao_params.w > 0.5;
     if (material.tex_flags.w > 0.5) {
-        let orm = textureSample(orm_tex, mat_sampler, mat_uv);
+        let orm = textureSampleBias(orm_tex, mat_sampler, mat_uv, lod_bias_offset);
         if (material.alpha_params.w > 0.5 && material.ao_params.x <= 0.5) {
             mat_ao = mix(1.0, orm.r, ao_strength);
         }
@@ -844,15 +845,15 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
     if (has_rough_tex) {
-        let r_sample = textureSample(roughness_tex, mat_sampler, mat_uv);
+        let r_sample = textureSampleBias(roughness_tex, mat_sampler, mat_uv, lod_bias_offset);
         rough = clamp(rough * sample_channel(r_sample, rough_ch), 0.045, 1.0);
     }
     if (has_metal_tex) {
-        let m_sample = textureSample(metallic_tex, mat_sampler, mat_uv);
+        let m_sample = textureSampleBias(metallic_tex, mat_sampler, mat_uv, lod_bias_offset);
         metal = clamp(metal * sample_channel(m_sample, metal_ch), 0.0, 1.0);
     }
     if (material.ao_params.x > 0.5) {
-        let ao_sample = textureSample(ao_tex, mat_sampler, mat_uv).r;
+        let ao_sample = textureSampleBias(ao_tex, mat_sampler, mat_uv, lod_bias_offset).r;
         mat_ao = mix(1.0, ao_sample, ao_strength);
     }
 
@@ -1136,18 +1137,20 @@ mod tests {
         assert!(compiled.glsl_fs.contains("#version 300 es"));
         assert!(PBR_TEXTURED_WGSL.contains("material.tex_flags.z"));
         assert!(PBR_TEXTURED_WGSL.contains("material.tex_flags.w"));
-        assert!(PBR_TEXTURED_WGSL.contains("textureSample(albedo_tex"));
-        assert!(PBR_TEXTURED_WGSL.contains("textureSample(normal_tex"));
-        assert!(PBR_TEXTURED_WGSL.contains("textureSample(orm_tex"));
-        assert!(PBR_TEXTURED_WGSL.contains("textureSample(ao_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleBias(albedo_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleBias(normal_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleBias(orm_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleBias(ao_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("lod_bias_offset"));
+        assert!(PBR_TEXTURED_WGSL.contains("material.channel_params.z"));
         assert!(PBR_TEXTURED_WGSL.contains("material.ao_params"));
         assert!(PBR_TEXTURED_WGSL.contains("mix(1.0, ao_sample, ao_strength)"));
         assert!(PBR_TEXTURED_WGSL.contains("perturb_normal"));
         assert!(PBR_TEXTURED_WGSL.contains("material.uv_transform"));
         assert!(PBR_TEXTURED_WGSL.contains("material.pbr_params"));
         assert!(PBR_TEXTURED_WGSL.contains("material.channel_params"));
-        assert!(PBR_TEXTURED_WGSL.contains("textureSample(metallic_tex"));
-        assert!(PBR_TEXTURED_WGSL.contains("textureSample(roughness_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleBias(metallic_tex"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleBias(roughness_tex"));
         assert!(PBR_TEXTURED_WGSL.contains("sample_channel"));
         assert!(PBR_TEXTURED_WGSL.contains("dielectric_f0"));
         assert!(PBR_TEXTURED_WGSL.contains("mat_unshaded"));

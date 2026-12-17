@@ -2046,6 +2046,7 @@ impl StudioHost {
 
     fn sync_object_materials(&self, params: &mut LiveSceneParams) {
         params.object_materials.clear();
+        params.object_overlay_materials.clear();
         let project_root = self
             .file_manager
             .as_ref()
@@ -2071,56 +2072,41 @@ impl StudioHost {
                 Some(trimmed.to_string())
             }
         };
-        for node in &self.ui.scene.nodes {
-            if !self.ui.scene.is_effectively_visible(node.id)
-                || node.kind.primitive_shape().is_none()
-            {
-                continue;
-            }
-            let albedo_tex_path = node
-                .material
-                .albedo_texture
-                .as_deref()
-                .and_then(resolve_tex);
-            let emission_tex_path = node
-                .material
-                .emission_texture
-                .as_deref()
-                .and_then(resolve_tex);
-            let normal_path = node
-                .material
-                .normal_texture
-                .as_deref()
-                .and_then(resolve_tex);
-            let orm_path = node
-                .material
-                .orm_texture
-                .as_deref()
-                .and_then(resolve_tex);
-            let ao_path = node
-                .material
-                .ao_map
-                .as_deref()
-                .and_then(resolve_tex);
-            let metallic_path = node
-                .material
-                .metallic_map
-                .as_deref()
-                .and_then(resolve_tex);
-            let roughness_path = node
-                .material
-                .roughness_map
-                .as_deref()
-                .and_then(resolve_tex);
-            let ao_strength = node.material.ao_strength.clamp(0.0, 1.0);
-            let emission_strength = node.material.emission_strength.max(0.0);
-            let cull_mode = editor_cull_to_renderer(node.material.cull_mode, node.mesh.double_sided);
-            let normal_scale = node.material.normal_scale.clamp(0.0, 4.0);
-            let specular = node.material.specular.clamp(0.0, 1.0);
-            let unshaded = node.material.shading_mode == ShadingMode::Unshaded;
-            let metallic_channel = node.material.metallic_channel.index();
-            let roughness_channel = node.material.roughness_channel.index();
-            if albedo_tex_path.is_some()
+        let build_mat = |mat: &bbe_editor_ui::MaterialProps,
+                         mesh: &bbe_editor_ui::MeshProps,
+                         transparency: f32,
+                         lod_bias: f32,
+                         is_overlay: bool|
+         -> (SceneObjectMaterial, bool) {
+            let albedo_tex_path = mat.albedo_texture.as_deref().and_then(resolve_tex);
+            let emission_tex_path = mat.emission_texture.as_deref().and_then(resolve_tex);
+            let normal_path = mat.normal_texture.as_deref().and_then(resolve_tex);
+            let orm_path = mat.orm_texture.as_deref().and_then(resolve_tex);
+            let ao_path = mat.ao_map.as_deref().and_then(resolve_tex);
+            let metallic_path = mat.metallic_map.as_deref().and_then(resolve_tex);
+            let roughness_path = mat.roughness_map.as_deref().and_then(resolve_tex);
+            let ao_strength = mat.ao_strength.clamp(0.0, 1.0);
+            let emission_strength = mat.emission_strength.max(0.0);
+            let cull_mode = editor_cull_to_renderer(mat.cull_mode, !is_overlay && mesh.double_sided);
+            let normal_scale = mat.normal_scale.clamp(0.0, 4.0);
+            let specular = mat.specular.clamp(0.0, 1.0);
+            let unshaded = mat.shading_mode == ShadingMode::Unshaded;
+            let metallic_channel = mat.metallic_channel.index();
+            let roughness_channel = mat.roughness_channel.index();
+            let base_alpha_mode = if is_overlay && mat.alpha_mode == 0 {
+                2
+            } else {
+                mat.alpha_mode.min(2) as u32
+            };
+            let (eff_opacity, eff_alpha_mode) =
+                bbe_renderer::vulkan_live::effective_alpha_and_opacity(
+                    mat.opacity,
+                    base_alpha_mode,
+                    transparency,
+                );
+            let clamped_lod_bias = lod_bias.clamp(0.001, 128.0);
+            let needs_insert = is_overlay
+                || albedo_tex_path.is_some()
                 || emission_tex_path.is_some()
                 || normal_path.is_some()
                 || orm_path.is_some()
@@ -2132,57 +2118,90 @@ impl StudioHost {
                 || (ao_strength - 1.0).abs() > 1e-4
                 || emission_strength > 0.0
                 || cull_mode != MaterialCullMode::Back
-                || !node.mesh.cast_shadow
-                || !node.mesh.receive_shadows
-                || node.material.has_packed_ao
-                || node.material.alpha_mode != 0
-                || node.material.opacity < 0.999
-                || node.material.texture_wrap_u != TextureWrapMode::Repeat
-                || node.material.texture_wrap_v != TextureWrapMode::Repeat
-                || node.material.texture_filter != TextureFilterMode::Linear
-                || (node.material.uv_scale[0] - 1.0).abs() > 1e-4
-                || (node.material.uv_scale[1] - 1.0).abs() > 1e-4
-                || node.material.uv_offset[0].abs() > 1e-4
-                || node.material.uv_offset[1].abs() > 1e-4
+                || !mesh.cast_shadow
+                || !mesh.receive_shadows
+                || mat.has_packed_ao
+                || eff_alpha_mode != 0
+                || eff_opacity < 0.999
+                || mat.texture_wrap_u != TextureWrapMode::Repeat
+                || mat.texture_wrap_v != TextureWrapMode::Repeat
+                || mat.texture_filter != TextureFilterMode::Linear
+                || (mat.uv_scale[0] - 1.0).abs() > 1e-4
+                || (mat.uv_scale[1] - 1.0).abs() > 1e-4
+                || mat.uv_offset[0].abs() > 1e-4
+                || mat.uv_offset[1].abs() > 1e-4
                 || (normal_scale - 1.0).abs() > 1e-4
                 || (specular - 0.5).abs() > 1e-4
                 || unshaded
-                || node.material.vertex_color_use_as_albedo
+                || mat.vertex_color_use_as_albedo
+                || (clamped_lod_bias - 1.0).abs() > 1e-4;
+            let built = SceneObjectMaterial {
+                emission_color: mat.emission_color,
+                emission_strength,
+                albedo_tex_path,
+                emission_tex_path,
+                normal_path,
+                orm_path,
+                ao_path,
+                ao_strength,
+                metallic_path,
+                metallic_channel,
+                roughness_path,
+                roughness_channel,
+                opacity: eff_opacity,
+                alpha_mode: eff_alpha_mode,
+                alpha_cutoff: mat.alpha_cutoff.clamp(0.0, 1.0),
+                cull_mode,
+                double_sided: cull_mode == MaterialCullMode::Disabled,
+                cast_shadows: mesh.cast_shadow,
+                receive_shadows: mesh.receive_shadows,
+                has_packed_ao: mat.has_packed_ao,
+                texture_wrap_u: editor_wrap_to_sampler(mat.texture_wrap_u),
+                texture_wrap_v: editor_wrap_to_sampler(mat.texture_wrap_v),
+                texture_filter: editor_filter_to_sampler(mat.texture_filter),
+                uv_scale: mat.uv_scale,
+                uv_offset: mat.uv_offset,
+                normal_scale,
+                specular,
+                unshaded,
+                vertex_color_use_as_albedo: mat.vertex_color_use_as_albedo,
+                base_color: mat.base_color,
+                metallic: mat.metallic,
+                roughness: mat.roughness,
+                lod_bias: clamped_lod_bias,
+            };
+            (built, needs_insert)
+        };
+        for node in &self.ui.scene.nodes {
+            if !self.ui.scene.is_effectively_visible(node.id)
+                || node.kind.primitive_shape().is_none()
             {
-                params.object_materials.insert(
-                    node.id as u64,
-                    SceneObjectMaterial {
-                        emission_color: node.material.emission_color,
-                        emission_strength,
-                        albedo_tex_path,
-                        emission_tex_path,
-                        normal_path,
-                        orm_path,
-                        ao_path,
-                        ao_strength,
-                        metallic_path,
-                        metallic_channel,
-                        roughness_path,
-                        roughness_channel,
-                        opacity: node.material.opacity.clamp(0.0, 1.0),
-                        alpha_mode: node.material.alpha_mode.min(2) as u32,
-                        alpha_cutoff: node.material.alpha_cutoff.clamp(0.0, 1.0),
-                        cull_mode,
-                        double_sided: cull_mode == MaterialCullMode::Disabled,
-                        cast_shadows: node.mesh.cast_shadow,
-                        receive_shadows: node.mesh.receive_shadows,
-                        has_packed_ao: node.material.has_packed_ao,
-                        texture_wrap_u: editor_wrap_to_sampler(node.material.texture_wrap_u),
-                        texture_wrap_v: editor_wrap_to_sampler(node.material.texture_wrap_v),
-                        texture_filter: editor_filter_to_sampler(node.material.texture_filter),
-                        uv_scale: node.material.uv_scale,
-                        uv_offset: node.material.uv_offset,
-                        normal_scale,
-                        specular,
-                        unshaded,
-                        vertex_color_use_as_albedo: node.material.vertex_color_use_as_albedo,
-                    },
+                continue;
+            }
+            let eff_mat = node
+                .geometry
+                .material_override
+                .as_ref()
+                .unwrap_or(&node.material);
+            let (base_som, needs_base) = build_mat(
+                eff_mat,
+                &node.mesh,
+                node.geometry.transparency,
+                node.geometry.lod_bias,
+                false,
+            );
+            if needs_base {
+                params.object_materials.insert(node.id as u64, base_som);
+            }
+            if let Some(ref ov_mat) = node.geometry.material_overlay {
+                let (ov_som, _) = build_mat(
+                    ov_mat,
+                    &node.mesh,
+                    node.geometry.transparency,
+                    node.geometry.lod_bias,
+                    true,
                 );
+                params.object_overlay_materials.insert(node.id as u64, ov_som);
             }
         }
         params.particle_flipbook_texture = self
@@ -3306,6 +3325,7 @@ impl StudioHost {
                         fov_deg: node.camera.fov_deg,
                         near_clip: node.camera.near_clip,
                         far_clip: node.camera.far_clip,
+                        cull_mask: node.camera.cull_mask,
                         is_main: node.camera.is_active,
                         enabled: self.ui.scene.is_effectively_visible(node.id),
                     });
@@ -3870,31 +3890,51 @@ impl StudioHost {
             } else if !scene.params.objects.iter().any(|o| o.id == u64::from(nid)) {
                 if let Some(node) = self.ui.scene.node_by_id(nid) {
                     if let Some(shape) = node.kind.primitive_shape() {
-                        let emissive_scale = node.material.emissive.max(0.0);
+                        let eff_mat = node
+                            .geometry
+                            .material_override
+                            .as_ref()
+                            .unwrap_or(&node.material);
+                        let emissive_scale = eff_mat.emissive.max(0.0);
+                        let transparency = node.geometry.transparency.clamp(0.0, 1.0);
+                        let (eff_opacity, eff_alpha_mode) =
+                            bbe_renderer::vulkan_live::effective_alpha_and_opacity(
+                                eff_mat.opacity,
+                                eff_mat.alpha_mode as u32,
+                                transparency,
+                            );
                         scene.params.objects.push(LiveSceneObject {
                             id: u64::from(nid),
                             shape,
                             position: node.transform.position,
                             rotation_deg: node.transform.rotation_deg,
                             scale: node.transform.scale,
-                            base_color: node.material.base_color,
-                            metallic: node.material.metallic,
-                            roughness: node.material.roughness,
+                            base_color: eff_mat.base_color,
+                            metallic: eff_mat.metallic,
+                            roughness: eff_mat.roughness,
                             emissive: [
-                                node.material.base_color[0] * emissive_scale,
-                                node.material.base_color[1] * emissive_scale,
-                                node.material.base_color[2] * emissive_scale,
+                                eff_mat.base_color[0] * emissive_scale,
+                                eff_mat.base_color[1] * emissive_scale,
+                                eff_mat.base_color[2] * emissive_scale,
                             ],
                             mesh_path: node.mesh.mesh_path.clone(),
+                            opacity: eff_opacity,
+                            alpha_mode: eff_alpha_mode,
+                            alpha_cutoff: eff_mat.alpha_cutoff.clamp(0.0, 1.0),
                             cull_mode: editor_cull_to_renderer(
-                                node.material.cull_mode,
+                                eff_mat.cull_mode,
                                 node.mesh.double_sided,
                             ),
-                            double_sided: node.material.cull_mode == CullMode::Disabled
+                            double_sided: eff_mat.cull_mode == CullMode::Disabled
                                 || node.mesh.double_sided,
                             cast_shadows: node.mesh.cast_shadow,
                             receive_shadows: node.mesh.receive_shadows,
-                            ..LiveSceneObject::default()
+                            transparency,
+                            visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                            visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                            lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                            extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                            render_layers: node.geometry.render_layers,
                         });
                     }
                 }
@@ -6206,6 +6246,53 @@ f 5 7 8
         assert_eq!(synced.cull_mode, super::MaterialCullMode::Disabled);
         assert!((synced.normal_scale - 2.25).abs() < 1e-6);
         assert!(synced.unshaded);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn task5_studio_host_syncs_material_override_overlay_transparency_and_lod_bias() {
+        let tmp = std::env::temp_dir().join("bbe_task5_host_geom");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut host = StudioHost::new();
+        let cube_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(node) = host.ui.scene.node_by_id_mut(cube_id) {
+            let mut ov = bbe_editor_ui::MaterialProps::default();
+            ov.base_color = [0.2, 0.5, 0.9];
+            ov.emission_strength = 1.2;
+            ov.shading_mode = bbe_editor_ui::ShadingMode::Unshaded;
+            let mut ol = bbe_editor_ui::MaterialProps::default();
+            ol.alpha_mode = 2;
+            ol.opacity = 0.4;
+            ol.shading_mode = bbe_editor_ui::ShadingMode::Unshaded;
+            ol.emission_strength = 0.5;
+            node.geometry.material_override = Some(ov);
+            node.geometry.material_overlay = Some(ol);
+            node.geometry.transparency = 0.5;
+            node.geometry.lod_bias = 2.0;
+        }
+        let mut params = super::LiveSceneParams::default();
+        host.sync_object_materials(&mut params);
+        let base_mat = params
+            .object_materials
+            .get(&(cube_id as u64))
+            .expect("base override material synced");
+        assert!(base_mat.unshaded);
+        assert!((base_mat.emission_strength - 1.2).abs() < 1e-6);
+        assert_eq!(base_mat.alpha_mode, 2);
+        assert!((base_mat.opacity - 0.5).abs() < 1e-6);
+        assert!((base_mat.lod_bias - 2.0).abs() < 1e-6);
+
+        let ol_mat = params
+            .object_overlay_materials
+            .get(&(cube_id as u64))
+            .expect("overlay material synced");
+        assert!(ol_mat.unshaded);
+        assert_eq!(ol_mat.alpha_mode, 2);
+        assert!((ol_mat.opacity - 0.2).abs() < 1e-6);
+        assert!((ol_mat.emission_strength - 0.5).abs() < 1e-6);
+        assert!((ol_mat.lod_bias - 2.0).abs() < 1e-6);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

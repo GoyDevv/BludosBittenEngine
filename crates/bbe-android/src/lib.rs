@@ -214,6 +214,7 @@ struct CameraNodeConfig {
     fov_deg: f32,
     near_clip: f32,
     far_clip: f32,
+    cull_mask: u32,
     is_main: bool,
     enabled: bool,
 }
@@ -1122,6 +1123,7 @@ impl SharedEditorScene {
                     fov_deg: cam.fov_deg,
                     near_clip: cam.near_clip,
                     far_clip: cam.far_clip,
+                    cull_mask: cam.cull_mask,
                 });
             } else {
                 out.active_camera_override = None;
@@ -2682,6 +2684,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertCameraNode<'
             fov_deg,
             near_clip,
             far_clip,
+            cull_mask: bbe_renderer::vulkan_live::DEFAULT_CULL_MASK,
             is_main,
             enabled,
         });
@@ -3537,6 +3540,7 @@ on repeat(dt) {
             fov_deg: 65.0,
             near_clip: 0.1,
             far_clip: 200.0,
+            cull_mask: bbe_renderer::vulkan_live::DEFAULT_CULL_MASK,
             is_main: true,
             enabled: true,
         });

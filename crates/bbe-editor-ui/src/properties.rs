@@ -1,8 +1,8 @@
 use crate::color_picker::{ColorTarget, rgb_to_color32};
 use crate::icons;
 use crate::model::{
-    BodyType3D, ColliderShapeKind, CullMode, NodeKind, PostProcessSettings, ShadingMode,
-    TextureChannel, TextureFilterMode, TextureWrapMode, UiAnchor,
+    BodyType3D, ColliderShapeKind, CullMode, MaterialProps, NodeKind, PostProcessSettings,
+    ShadingMode, TextureChannel, TextureFilterMode, TextureWrapMode, UiAnchor,
 };
 use crate::studio::{BbeStudioUi, BottomTab, ScriptTab};
 use crate::theme::{Palette, apply_input_visuals};
@@ -1645,6 +1645,226 @@ pub fn render_properties_card_with_all_assets(
                                         ));
                                     }
 
+                                    if kind.is_3d_mesh() {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_geometry",
+                                            "Geometry",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                if matches_filter(&filter, "Material Override")
+                                                    || matches_filter(&filter, "Override")
+                                                    || matches_filter(&filter, "Geometry")
+                                                {
+                                                    kv_row(ui, split_x, "Material Override", |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                                            let active = node.geometry.material_override.is_some();
+                                                            let label = if active { "Active" } else { "None" };
+                                                            let fill = if active {
+                                                                Palette::TEXT_PRIMARY
+                                                            } else {
+                                                                Palette::BG_SURFACE
+                                                            };
+                                                            let fg = if active {
+                                                                Palette::BG_DEEP
+                                                            } else {
+                                                                Palette::TEXT_MUTED
+                                                            };
+                                                            if ui
+                                                                .add(
+                                                                    Button::new(
+                                                                        RichText::new(label)
+                                                                            .size(9.5)
+                                                                            .color(fg),
+                                                                    )
+                                                                    .fill(fill)
+                                                                    .stroke(Stroke::new(
+                                                                        1.0_f32,
+                                                                        Palette::BORDER,
+                                                                    ))
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(4),
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                if active {
+                                                                    node.geometry.material_override = None;
+                                                                } else {
+                                                                    node.geometry.material_override =
+                                                                        Some(MaterialProps::default());
+                                                                }
+                                                                t.mark_discrete();
+                                                            }
+                                                        });
+                                                    });
+                                                    if let Some(ref mut ov) =
+                                                        node.geometry.material_override
+                                                    {
+                                                        ui.indent(("geom_mat_ov", sel_id), |ui| {
+                                                            t.merge(render_inline_material_editor(
+                                                                ui,
+                                                                split_x,
+                                                                "mat_override",
+                                                                sel_id,
+                                                                ov,
+                                                                available_textures,
+                                                            ));
+                                                        });
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Material Overlay")
+                                                    || matches_filter(&filter, "Overlay")
+                                                    || matches_filter(&filter, "Geometry")
+                                                {
+                                                    kv_row(ui, split_x, "Material Overlay", |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                                            let active = node.geometry.material_overlay.is_some();
+                                                            let label = if active { "Active" } else { "None" };
+                                                            let fill = if active {
+                                                                Palette::TEXT_PRIMARY
+                                                            } else {
+                                                                Palette::BG_SURFACE
+                                                            };
+                                                            let fg = if active {
+                                                                Palette::BG_DEEP
+                                                            } else {
+                                                                Palette::TEXT_MUTED
+                                                            };
+                                                            if ui
+                                                                .add(
+                                                                    Button::new(
+                                                                        RichText::new(label)
+                                                                            .size(9.5)
+                                                                            .color(fg),
+                                                                    )
+                                                                    .fill(fill)
+                                                                    .stroke(Stroke::new(
+                                                                        1.0_f32,
+                                                                        Palette::BORDER,
+                                                                    ))
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(4),
+                                                                    ),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                if active {
+                                                                    node.geometry.material_overlay = None;
+                                                                } else {
+                                                                    node.geometry.material_overlay =
+                                                                        Some(default_overlay_material());
+                                                                }
+                                                                t.mark_discrete();
+                                                            }
+                                                        });
+                                                    });
+                                                    if let Some(ref mut ov) =
+                                                        node.geometry.material_overlay
+                                                    {
+                                                        ui.indent(("geom_mat_ol", sel_id), |ui| {
+                                                            t.merge(render_inline_material_editor(
+                                                                ui,
+                                                                split_x,
+                                                                "mat_overlay",
+                                                                sel_id,
+                                                                ov,
+                                                                available_textures,
+                                                            ));
+                                                        });
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Transparency")
+                                                    || matches_filter(&filter, "Geometry")
+                                                {
+                                                    t.merge(fx_slider(
+                                                        ui,
+                                                        split_x,
+                                                        "Transparency",
+                                                        &mut node.geometry.transparency,
+                                                        0.0..=1.0,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Visibility Range Begin")
+                                                    || matches_filter(&filter, "Visibility")
+                                                    || matches_filter(&filter, "Geometry")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Visibility Range Begin",
+                                                        &mut node.geometry.visibility_range_begin,
+                                                        0.0..=10000.0,
+                                                        0.25,
+                                                        2,
+                                                        " m",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Visibility Range End")
+                                                    || matches_filter(&filter, "Visibility")
+                                                    || matches_filter(&filter, "Geometry")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Visibility Range End",
+                                                        &mut node.geometry.visibility_range_end,
+                                                        0.0..=10000.0,
+                                                        0.25,
+                                                        2,
+                                                        " m",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "LOD Bias")
+                                                    || matches_filter(&filter, "LOD")
+                                                    || matches_filter(&filter, "Geometry")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "LOD Bias",
+                                                        &mut node.geometry.lod_bias,
+                                                        0.01..=16.0,
+                                                        0.05,
+                                                        2,
+                                                        "",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Extra Cull Margin")
+                                                    || matches_filter(&filter, "Cull")
+                                                    || matches_filter(&filter, "Geometry")
+                                                {
+                                                    t.merge(kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Extra Cull Margin",
+                                                        &mut node.geometry.extra_cull_margin,
+                                                        0.0..=16384.0,
+                                                        0.1,
+                                                        2,
+                                                        " m",
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Render Layers")
+                                                    || matches_filter(&filter, "Layers")
+                                                    || matches_filter(&filter, "Geometry")
+                                                {
+                                                    t.merge(render_layer_mask_grid(
+                                                        ui,
+                                                        split_x,
+                                                        "Render Layers",
+                                                        ("geom_render_layers", sel_id),
+                                                        &mut node.geometry.render_layers,
+                                                    ));
+                                                }
+                                                t
+                                            },
+                                        ));
+                                    }
+
                                     if kind.is_3d_mesh() || kind == NodeKind::Node3D {
                                         track.merge(section_bar(
                                             ui,
@@ -2220,6 +2440,17 @@ pub fn render_properties_card_with_all_assets(
                                                             node.camera.near_clip + 0.1;
                                                     }
                                                     t.merge(fr);
+                                                }
+                                                if matches_filter(&filter, "Cull Mask")
+                                                    || matches_filter(&filter, "Layers")
+                                                {
+                                                    t.merge(render_layer_mask_grid(
+                                                        ui,
+                                                        split_x,
+                                                        "Cull Mask",
+                                                        ("cam_cull_mask", sel_id),
+                                                        &mut node.camera.cull_mask,
+                                                    ));
                                                 }
                                                 t
                                             },
@@ -4790,4 +5021,314 @@ mod properties_tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+fn default_overlay_material() -> MaterialProps {
+    let mut mat = MaterialProps::default();
+    mat.alpha_mode = 2;
+    mat.opacity = 0.35;
+    mat.shading_mode = ShadingMode::Unshaded;
+    mat.emission_strength = 0.4;
+    mat.emission_color = [1.0, 1.0, 1.0];
+    mat
+}
+
+fn render_layer_mask_grid(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    key: &str,
+    id_salt: impl std::hash::Hash,
+    mask: &mut u32,
+) -> EditTrack {
+    let mut t = EditTrack::default();
+    ui.push_id(id_salt, |ui| {
+        kv_row(ui, split_x, key, |ui| {
+            ui.vertical(|ui| {
+                let avail_w = ui.available_width().max(118.0);
+                let cell_w = ((avail_w - 9.0 * 2.0) / 10.0).clamp(11.0, 18.0);
+                let cell_h = 16.0;
+                ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                ui.spacing_mut().button_padding = vec2(0.0, 0.0);
+                ui.spacing_mut().interact_size = vec2(cell_w, cell_h);
+                for row in 0..2u32 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        for col in 0..10u32 {
+                            let bit_idx = row * 10 + col;
+                            let bit = 1u32 << bit_idx;
+                            let active = (*mask & bit) != 0;
+                            let fill = if active {
+                                Palette::TEXT_PRIMARY
+                            } else {
+                                Palette::BG_SURFACE
+                            };
+                            let fg = if active {
+                                Palette::BG_DEEP
+                            } else {
+                                Palette::TEXT_MUTED
+                            };
+                            let resp = ui.add_sized(
+                                vec2(cell_w, cell_h),
+                                Button::new(
+                                    RichText::new(format!("{}", bit_idx + 1))
+                                        .size(8.0)
+                                        .color(fg),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(3)),
+                            );
+                            if resp.clicked() {
+                                *mask ^= bit;
+                                t.mark_discrete();
+                            }
+                        }
+                    });
+                }
+            });
+        });
+    });
+    t
+}
+
+fn render_inline_material_editor(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    id_prefix: &str,
+    sel_id: u32,
+    mat: &mut MaterialProps,
+    available_textures: &[String],
+) -> EditTrack {
+    let mut t = EditTrack::default();
+    t.merge(kv_inline_color_row(ui, split_x, "Base Color", &mut mat.base_color));
+    t.merge(kv_drag_row(
+        ui,
+        split_x,
+        "Roughness",
+        &mut mat.roughness,
+        0.04..=1.0,
+        0.01,
+        2,
+        "",
+    ));
+    t.merge(kv_drag_row(
+        ui,
+        split_x,
+        "Metallic",
+        &mut mat.metallic,
+        0.0..=1.0,
+        0.01,
+        2,
+        "",
+    ));
+    t.merge(kv_inline_color_row(
+        ui,
+        split_x,
+        "Emission Color",
+        &mut mat.emission_color,
+    ));
+    let estr = fx_slider(
+        ui,
+        split_x,
+        "Emission Strength",
+        &mut mat.emission_strength,
+        0.0..=10.0,
+    );
+    if estr.changed {
+        mat.emissive = mat.emission_strength;
+        if mat.emission_strength > 0.0 && mat.emission_color == [0.0, 0.0, 0.0] {
+            mat.emission_color = [1.0, 1.0, 1.0];
+        }
+    }
+    t.merge(estr);
+    t.merge(kv_drag_row(
+        ui,
+        split_x,
+        "Opacity",
+        &mut mat.opacity,
+        0.0..=1.0,
+        0.01,
+        2,
+        "",
+    ));
+    kv_row(ui, split_x, "Alpha Mode", |ui| {
+        let alpha_label = match mat.alpha_mode {
+            1 => "Mask",
+            2 => "Blend",
+            _ => "Opaque",
+        };
+        ComboBox::from_id_salt((id_prefix, "alpha_mode", sel_id))
+            .selected_text(alpha_label)
+            .width(ui.available_width().max(48.0))
+            .show_ui(ui, |ui| {
+                for (mode, lbl) in [(0u8, "Opaque"), (1u8, "Mask"), (2u8, "Blend")] {
+                    if ui.selectable_value(&mut mat.alpha_mode, mode, lbl).changed() {
+                        t.mark_discrete();
+                    }
+                }
+            });
+    });
+    if mat.alpha_mode == 1 {
+        t.merge(kv_drag_row(
+            ui,
+            split_x,
+            "Alpha Cutoff",
+            &mut mat.alpha_cutoff,
+            0.0..=1.0,
+            0.01,
+            2,
+            "",
+        ));
+    }
+    kv_row(ui, split_x, "Shading Mode", |ui| {
+        ComboBox::from_id_salt((id_prefix, "shading_mode", sel_id))
+            .selected_text(mat.shading_mode.label())
+            .width(ui.available_width().max(48.0))
+            .show_ui(ui, |ui| {
+                for sm in ShadingMode::ALL {
+                    if ui
+                        .selectable_value(&mut mat.shading_mode, sm, sm.label())
+                        .changed()
+                    {
+                        t.mark_discrete();
+                    }
+                }
+            });
+    });
+    kv_row(ui, split_x, "Cull Mode", |ui| {
+        ComboBox::from_id_salt((id_prefix, "cull_mode", sel_id))
+            .selected_text(mat.cull_mode.label())
+            .width(ui.available_width().max(48.0))
+            .show_ui(ui, |ui| {
+                for cm in CullMode::ALL {
+                    if ui
+                        .selectable_value(&mut mat.cull_mode, cm, cm.label())
+                        .changed()
+                    {
+                        mat.double_sided = mat.cull_mode == CullMode::Disabled;
+                        t.mark_discrete();
+                    }
+                }
+            });
+    });
+    t.merge(kv_drag_row(
+        ui,
+        split_x,
+        "Specular",
+        &mut mat.specular,
+        0.0..=1.0,
+        0.01,
+        2,
+        "",
+    ));
+    t.merge(kv_asset_slot_row(
+        ui,
+        split_x,
+        "Albedo Map",
+        (id_prefix, "albedo", sel_id),
+        &mut mat.albedo_texture,
+        available_textures,
+        "No textures",
+        "Clear texture",
+    ));
+    t.merge(kv_asset_slot_row(
+        ui,
+        split_x,
+        "Emission Map",
+        (id_prefix, "emission", sel_id),
+        &mut mat.emission_texture,
+        available_textures,
+        "No textures",
+        "Clear texture",
+    ));
+    t.merge(kv_asset_slot_row(
+        ui,
+        split_x,
+        "Normal Map",
+        (id_prefix, "normal", sel_id),
+        &mut mat.normal_texture,
+        available_textures,
+        "No textures",
+        "Clear texture",
+    ));
+    t.merge(kv_drag_row(
+        ui,
+        split_x,
+        "Normal Scale",
+        &mut mat.normal_scale,
+        0.0..=4.0,
+        0.05,
+        2,
+        "",
+    ));
+    t.merge(kv_asset_slot_row(
+        ui,
+        split_x,
+        "ORM Map",
+        (id_prefix, "orm", sel_id),
+        &mut mat.orm_texture,
+        available_textures,
+        "No textures",
+        "Clear texture",
+    ));
+    t.merge(kv_asset_slot_row(
+        ui,
+        split_x,
+        "AO Map",
+        (id_prefix, "ao", sel_id),
+        &mut mat.ao_map,
+        available_textures,
+        "No textures",
+        "Clear texture",
+    ));
+    t.merge(fx_slider(
+        ui,
+        split_x,
+        "AO Strength",
+        &mut mat.ao_strength,
+        0.0..=1.0,
+    ));
+    t.merge(kv_asset_slot_row(
+        ui,
+        split_x,
+        "Metallic Map",
+        (id_prefix, "metallic", sel_id),
+        &mut mat.metallic_map,
+        available_textures,
+        "No textures",
+        "Clear texture",
+    ));
+    t.merge(kv_asset_slot_row(
+        ui,
+        split_x,
+        "Roughness Map",
+        (id_prefix, "roughness", sel_id),
+        &mut mat.roughness_map,
+        available_textures,
+        "No textures",
+        "Clear texture",
+    ));
+    t.merge(kv_vec2_row(
+        ui,
+        split_x,
+        "UV Scale",
+        &mut mat.uv_scale,
+        0.05,
+    ));
+    t.merge(kv_vec2_row(
+        ui,
+        split_x,
+        "UV Offset",
+        &mut mat.uv_offset,
+        0.02,
+    ));
+    if kv_checkbox_row(
+        ui,
+        split_x,
+        "Vertex Color As Albedo",
+        &mut mat.vertex_color_use_as_albedo,
+    ) {
+        t.mark_discrete();
+    }
+    t
 }

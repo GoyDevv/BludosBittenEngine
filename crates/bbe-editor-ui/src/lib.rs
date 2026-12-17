@@ -1608,4 +1608,154 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn task5_geometry_props_serde_roundtrip_and_legacy_defaults() {
+        let mut geom = GeometryProps::default();
+        assert_eq!(geom.material_override, None);
+        assert_eq!(geom.material_overlay, None);
+        assert_eq!(geom.transparency, 0.0);
+        assert_eq!(geom.visibility_range_begin, 0.0);
+        assert_eq!(geom.visibility_range_end, 0.0);
+        assert_eq!(geom.lod_bias, 1.0);
+        assert_eq!(geom.extra_cull_margin, 0.0);
+        assert_eq!(geom.render_layers, 1);
+
+        let mut ov = MaterialProps::default();
+        ov.base_color = [0.2, 0.8, 0.3];
+        ov.roughness = 0.25;
+        let mut ol = MaterialProps::default();
+        ol.alpha_mode = 2;
+        ol.opacity = 0.35;
+        ol.shading_mode = ShadingMode::Unshaded;
+        ol.emission_strength = 0.4;
+        geom.material_override = Some(ov);
+        geom.material_overlay = Some(ol);
+        geom.transparency = 0.3;
+        geom.visibility_range_begin = 2.5;
+        geom.visibility_range_end = 150.0;
+        geom.lod_bias = 2.0;
+        geom.extra_cull_margin = 4.5;
+        geom.render_layers = (1 << 0) | (1 << 4);
+
+        let json = serde_json::to_string(&geom).unwrap();
+        let parsed: GeometryProps = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, geom);
+
+        let legacy_node_json = r#"{"id":7,"parent_id":null,"name":"LegacyBox","kind":"Cube","visible":true,"script_source":""}"#;
+        let legacy_node: SceneNode = serde_json::from_str(legacy_node_json).unwrap();
+        assert_eq!(legacy_node.geometry.transparency, 0.0);
+        assert_eq!(legacy_node.geometry.lod_bias, 1.0);
+        assert_eq!(legacy_node.geometry.render_layers, 1);
+        assert_eq!(legacy_node.geometry.material_override, None);
+        assert_eq!(legacy_node.geometry.material_overlay, None);
+        assert_eq!(legacy_node.camera.cull_mask, 0x000F_FFFF);
+    }
+
+    #[test]
+    fn task5_geometry_properties_ui_and_sync_end_to_end() {
+        let root = temp_storage_dir("task5_geom_ui");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let project_name = "Task5GeomProj";
+        let _ = studio.storage.create_project(project_name, "empty_3d");
+        studio.open_project(project_name);
+        let cube_id = studio.scene.add_node(NodeKind::Cube, None);
+        let cam_id = studio.scene.add_node(NodeKind::Camera, None);
+
+        if let Some(node) = studio.scene.node_by_id_mut(cube_id) {
+            let mut ov = MaterialProps::default();
+            ov.base_color = [0.9, 0.1, 0.2];
+            ov.roughness = 0.15;
+            ov.metallic = 0.85;
+            ov.cull_mode = CullMode::Front;
+            let mut ol = MaterialProps::default();
+            ol.alpha_mode = 2;
+            ol.opacity = 0.35;
+            ol.shading_mode = ShadingMode::Unshaded;
+            ol.emission_strength = 0.4;
+            node.geometry.material_override = Some(ov);
+            node.geometry.material_overlay = Some(ol);
+            node.geometry.transparency = 0.25;
+            node.geometry.visibility_range_begin = 1.5;
+            node.geometry.visibility_range_end = 80.0;
+            node.geometry.lod_bias = 2.0;
+            node.geometry.extra_cull_margin = 3.0;
+            node.geometry.render_layers = (1 << 0) | (1 << 3);
+        }
+        if let Some(cam) = studio.scene.node_by_id_mut(cam_id) {
+            cam.camera.is_active = true;
+            cam.camera.cull_mask = (1 << 0) | (1 << 3);
+        }
+
+        studio.playtest_running = true;
+        let mut params = bbe_renderer::LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        let obj = params
+            .objects
+            .iter()
+            .find(|o| o.id == cube_id as u64)
+            .expect("cube object");
+        assert_eq!(obj.base_color, [0.9, 0.1, 0.2]);
+        assert!((obj.roughness - 0.15).abs() < 1e-6);
+        assert!((obj.metallic - 0.85).abs() < 1e-6);
+        assert_eq!(obj.cull_mode, bbe_renderer::MaterialCullMode::Front);
+        assert_eq!(obj.alpha_mode, 2);
+        assert!((obj.opacity - 0.75).abs() < 1e-6);
+        assert!((obj.transparency - 0.25).abs() < 1e-6);
+        assert!((obj.visibility_range_begin - 1.5).abs() < 1e-6);
+        assert!((obj.visibility_range_end - 80.0).abs() < 1e-6);
+        assert!((obj.lod_bias - 2.0).abs() < 1e-6);
+        assert!((obj.extra_cull_margin - 3.0).abs() < 1e-6);
+        assert_eq!(obj.render_layers, (1 << 0) | (1 << 3));
+        assert_eq!(
+            params.active_camera_override.unwrap().cull_mask,
+            (1 << 0) | (1 << 3)
+        );
+        studio.playtest_running = false;
+
+        studio.scene.select_node(Some(cube_id));
+        studio.selected_node_id = Some(cube_id);
+        let ctx = egui::Context::default();
+        let _ = run_headless_frame(&mut studio, &ctx, [1280, 3200], 1.0);
+        let (_, full) =
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 3200], 1.0, Vec::new());
+        let mut texts = Vec::new();
+        collect_shape_texts(&full.shapes, &mut texts);
+        for expected in [
+            "Geometry",
+            "Material Override",
+            "Material Overlay",
+            "Transparency",
+            "Visibility Range Begin",
+            "Visibility Range End",
+            "LOD Bias",
+            "Extra Cull Margin",
+            "Render Layers",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected || t.ends_with(expected)),
+                "expected '{expected}' in Geometry properties UI: {:?}",
+                texts
+            );
+        }
+        assert!(
+            texts.iter().any(|t| t == "1") && texts.iter().any(|t| t == "20"),
+            "expected layer toggle buttons 1..=20 in Geometry properties UI: {:?}",
+            texts
+        );
+
+        studio.scene.select_node(Some(cam_id));
+        studio.selected_node_id = Some(cam_id);
+        let (_, cam_full) =
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 2400], 1.0, Vec::new());
+        let mut cam_texts = Vec::new();
+        collect_shape_texts(&cam_full.shapes, &mut cam_texts);
+        assert!(
+            cam_texts.iter().any(|t| t == "Cull Mask"),
+            "expected 'Cull Mask' in Camera3D properties UI: {:?}",
+            cam_texts
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -78,6 +78,12 @@ pub struct LiveSceneObject {
     pub double_sided: bool,
     pub cast_shadows: bool,
     pub receive_shadows: bool,
+    pub transparency: f32,
+    pub visibility_range_begin: f32,
+    pub visibility_range_end: f32,
+    pub lod_bias: f32,
+    pub extra_cull_margin: f32,
+    pub render_layers: u32,
 }
 
 impl LiveSceneObject {
@@ -88,6 +94,23 @@ impl LiveSceneObject {
             MaterialCullMode::Disabled
         } else {
             MaterialCullMode::Back
+        }
+    }
+
+    pub fn effective_opacity(&self) -> f32 {
+        self.opacity.clamp(0.0, 1.0) * (1.0 - self.transparency.clamp(0.0, 1.0))
+    }
+
+    pub fn is_fully_transparent(&self) -> bool {
+        self.transparency >= 0.999
+    }
+
+    pub fn effective_alpha_mode(&self) -> u32 {
+        let base = self.alpha_mode.min(2);
+        if self.transparency > 0.001 && base == 0 {
+            2
+        } else {
+            base
         }
     }
 }
@@ -112,6 +135,12 @@ impl Default for LiveSceneObject {
             double_sided: false,
             cast_shadows: true,
             receive_shadows: true,
+            transparency: 0.0,
+            visibility_range_begin: 0.0,
+            visibility_range_end: 0.0,
+            lod_bias: 1.0,
+            extra_cull_margin: 0.0,
+            render_layers: 1,
         }
     }
 }

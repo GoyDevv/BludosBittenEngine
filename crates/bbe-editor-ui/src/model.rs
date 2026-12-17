@@ -596,6 +596,54 @@ impl Default for MeshProps {
     }
 }
 
+fn default_one() -> f32 {
+    1.0
+}
+
+fn default_render_layers() -> u32 {
+    1
+}
+
+fn default_cull_mask() -> u32 {
+    0x000F_FFFF
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeometryProps {
+    #[serde(default)]
+    pub material_override: Option<MaterialProps>,
+    #[serde(default)]
+    pub material_overlay: Option<MaterialProps>,
+    #[serde(default)]
+    pub transparency: f32,
+    #[serde(default)]
+    pub visibility_range_begin: f32,
+    #[serde(default)]
+    pub visibility_range_end: f32,
+    #[serde(default = "default_one")]
+    pub lod_bias: f32,
+    #[serde(default)]
+    pub extra_cull_margin: f32,
+    #[serde(default = "default_render_layers")]
+    pub render_layers: u32,
+}
+
+impl Default for GeometryProps {
+    fn default() -> Self {
+        Self {
+            material_override: None,
+            material_overlay: None,
+            transparency: 0.0,
+            visibility_range_begin: 0.0,
+            visibility_range_end: 0.0,
+            lod_bias: default_one(),
+            extra_cull_margin: 0.0,
+            render_layers: default_render_layers(),
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColliderShapeKind {
     None,
@@ -775,6 +823,8 @@ pub struct CameraProps {
     pub near_clip: f32,
     pub far_clip: f32,
     pub is_active: bool,
+    #[serde(default = "default_cull_mask")]
+    pub cull_mask: u32,
 }
 
 impl Default for CameraProps {
@@ -784,6 +834,7 @@ impl Default for CameraProps {
             near_clip: 0.1,
             far_clip: 500.0,
             is_active: true,
+            cull_mask: default_cull_mask(),
         }
     }
 }
@@ -1068,6 +1119,8 @@ pub struct SceneNode {
     pub transform: Transform3DProps,
     #[serde(default)]
     pub mesh: MeshProps,
+    #[serde(default)]
+    pub geometry: GeometryProps,
     pub material: MaterialProps,
     #[serde(default)]
     pub collider: ColliderProps,
@@ -1122,6 +1175,7 @@ impl SceneNode {
             script_source: String::new(),
             transform: Transform3DProps::default(),
             mesh: MeshProps::default(),
+            geometry: GeometryProps::default(),
             material: MaterialProps::default(),
             collider: ColliderProps::default(),
             physics: Physics3DProps::default(),

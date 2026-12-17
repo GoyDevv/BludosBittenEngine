@@ -84,6 +84,10 @@ pub struct SceneObjectMaterial {
     pub specular: f32,
     pub unshaded: bool,
     pub vertex_color_use_as_albedo: bool,
+    pub base_color: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
+    pub lod_bias: f32,
 }
 
 impl Default for SceneObjectMaterial {
@@ -118,8 +122,35 @@ impl Default for SceneObjectMaterial {
             specular: 0.5,
             unshaded: false,
             vertex_color_use_as_albedo: false,
+            base_color: [1.0, 1.0, 1.0],
+            metallic: 0.05,
+            roughness: 0.45,
+            lod_bias: 1.0,
         }
     }
+}
+
+pub const DEFAULT_CULL_MASK: u32 = 0x000F_FFFF;
+
+pub fn compute_lod_bias_offset(lod_bias: f32) -> f32 {
+    let clamped = lod_bias.clamp(0.001, 128.0);
+    if (clamped - 1.0).abs() < 1e-6 {
+        0.0
+    } else {
+        -clamped.log2()
+    }
+}
+
+pub fn effective_alpha_and_opacity(
+    base_opacity: f32,
+    base_alpha_mode: u32,
+    transparency: f32,
+) -> (f32, u32) {
+    let t = transparency.clamp(0.0, 1.0);
+    let eff_opacity = (base_opacity.clamp(0.0, 1.0) * (1.0 - t)).clamp(0.0, 1.0);
+    let mode = base_alpha_mode.min(2);
+    let eff_mode = if t > 0.001 && mode == 0 { 2 } else { mode };
+    (eff_opacity, eff_mode)
 }
 
 #[repr(C)]
@@ -259,7 +290,7 @@ impl PbrMaterialUniform {
             channel_params: [
                 mat.metallic_channel.min(3) as f32,
                 mat.roughness_channel.min(3) as f32,
-                0.0,
+                compute_lod_bias_offset(mat.lod_bias),
                 0.0,
             ],
         }
@@ -358,6 +389,7 @@ pub struct PlaytestCameraOverride {
     pub fov_deg: f32,
     pub near_clip: f32,
     pub far_clip: f32,
+    pub cull_mask: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -414,10 +446,12 @@ pub struct LiveSceneParams {
     pub custom_meshes: HashMap<String, Arc<CpuMesh>>,
     pub custom_meshes_version: u64,
     pub object_materials: HashMap<u64, SceneObjectMaterial>,
+    pub object_overlay_materials: HashMap<u64, SceneObjectMaterial>,
     pub lights: Vec<LiveLight>,
     pub camera_fov_deg: f32,
     pub camera_near: f32,
     pub camera_far: f32,
+    pub camera_cull_mask: u32,
     pub focus_target_goal: Option<[f32; 3]>,
     pub focus_distance_goal: Option<f32>,
     pub focus_yaw_goal: Option<f32>,
@@ -497,10 +531,12 @@ impl PartialEq for LiveSceneParams {
                 .iter()
                 .all(|(k, v)| other.custom_meshes.get(k).is_some_and(|ov| Arc::ptr_eq(v, ov)))
             && self.object_materials == other.object_materials
+            && self.object_overlay_materials == other.object_overlay_materials
             && self.lights == other.lights
             && self.camera_fov_deg == other.camera_fov_deg
             && self.camera_near == other.camera_near
             && self.camera_far == other.camera_far
+            && self.camera_cull_mask == other.camera_cull_mask
             && self.focus_target_goal == other.focus_target_goal
             && self.focus_distance_goal == other.focus_distance_goal
             && self.focus_yaw_goal == other.focus_yaw_goal
@@ -578,10 +614,12 @@ impl Default for LiveSceneParams {
             custom_meshes: HashMap::new(),
             custom_meshes_version: 0,
             object_materials: HashMap::new(),
+            object_overlay_materials: HashMap::new(),
             lights: Vec::new(),
             camera_fov_deg: 42.0,
             camera_near: 0.1,
             camera_far: 400.0,
+            camera_cull_mask: DEFAULT_CULL_MASK,
             focus_target_goal: None,
             focus_distance_goal: None,
             focus_yaw_goal: None,
@@ -615,6 +653,12 @@ pub struct CelestialLight {
 }
 
 impl LiveSceneParams {
+    pub fn active_cull_mask(&self) -> u32 {
+        self.active_camera_override
+            .map(|cam| cam.cull_mask)
+            .unwrap_or(self.camera_cull_mask)
+    }
+
     pub fn evaluate_celestial(&self) -> CelestialLight {
         let day_fraction = self.time_of_day_hours.rem_euclid(24.0) / 24.0;
         let elevation = (day_fraction - 0.25) * TAU;
@@ -949,6 +993,23 @@ struct SceneDrawBatch {
     cull_mode: MaterialCullMode,
     alpha_mode: u32,
     center: [f32; 3],
+    radius: f32,
+    transparency: f32,
+    visibility_range_begin: f32,
+    visibility_range_end: f32,
+    lod_bias: f32,
+    extra_cull_margin: f32,
+    render_layers: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BlendDrawItem {
+    is_custom: bool,
+    idx: usize,
+    slot: usize,
+    cull_mode: MaterialCullMode,
+    dist_sq: f32,
+    is_overlay: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -990,6 +1051,7 @@ struct MaterialDedupKey {
     specular: u32,
     unshaded: bool,
     vertex_color_use_as_albedo: bool,
+    lod_bias: u32,
 }
 
 impl MaterialDedupKey {
@@ -1024,6 +1086,7 @@ impl MaterialDedupKey {
             specular: mat.specular.to_bits(),
             unshaded: mat.unshaded,
             vertex_color_use_as_albedo: mat.vertex_color_use_as_albedo,
+            lod_bias: mat.lod_bias.to_bits(),
         }
     }
 }
@@ -1064,6 +1127,30 @@ impl ObjectPushConstants {
                 obj.roughness,
             ],
             obj_flags: [if obj.receive_shadows { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+        }
+    }
+
+    pub fn for_custom_object_with_overlay(obj: &LiveSceneObject, ov: &SceneObjectMaterial) -> Self {
+        let (model, _, _) = object_transform_matrices(obj);
+        Self {
+            model: model.to_cols_array_2d(),
+            base_color_metallic: [
+                ov.base_color[0],
+                ov.base_color[1],
+                ov.base_color[2],
+                ov.metallic,
+            ],
+            emissive_roughness: [0.0, 0.0, 0.0, ov.roughness],
+            obj_flags: [if ov.receive_shadows { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+        }
+    }
+
+    pub fn for_primitive_overlay(ov: &SceneObjectMaterial) -> Self {
+        Self {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            base_color_metallic: [ov.base_color[0], ov.base_color[1], ov.base_color[2], 1.0],
+            emissive_roughness: [0.0, 0.0, 0.0, 1.0],
+            obj_flags: [if ov.receive_shadows { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
         }
     }
 }
@@ -1289,11 +1376,11 @@ pub struct VulkanLiveRenderer {
     last_gizmo_time: Option<Instant>,
     last_scene_revision: u64,
     scratch_material_dedup: HashMap<MaterialDedupKey, usize>,
-    scratch_custom_draw_indices: Vec<(usize, usize)>,
+    scratch_custom_draw_indices: Vec<(usize, usize, Option<usize>)>,
     scratch_visible_custom_draws: Vec<(u32, u8, usize, usize, usize)>,
-    scratch_batch_slots: Vec<usize>,
+    scratch_batch_slots: Vec<(usize, Option<usize>)>,
     scratch_opaque_order: Vec<usize>,
-    scratch_blend_indices: Vec<(bool, usize, usize, MaterialCullMode, f32)>,
+    scratch_blend_indices: Vec<BlendDrawItem>,
     scratch_selected_custom_outlines: Vec<(String, [[f32; 4]; 4])>,
     pub quirks: DeviceQuirks,
 }
@@ -3633,17 +3720,32 @@ impl VulkanLiveRenderer {
                     &mut next_slot,
                     &mut dedup_map,
                 );
-                custom_draw_indices.push((obj_idx, slot));
+                let ov_slot = self.resolve_overlay_material_slot(
+                    fi,
+                    obj_id,
+                    &mut next_slot,
+                    &mut dedup_map,
+                );
+                custom_draw_indices.push((obj_idx, slot, ov_slot));
             }
         }
 
         let mut batch_slots = std::mem::take(&mut self.scratch_batch_slots);
         batch_slots.clear();
+        let active_cull_mask = self.params.active_cull_mask();
         let needs_per_batch_draw = should_use_object_batches(&self.params)
-            || self
-                .draw_batches
-                .iter()
-                .any(|b| b.cull_mode != MaterialCullMode::Back || b.alpha_mode == 2);
+            || active_cull_mask != DEFAULT_CULL_MASK
+            || !self.params.object_overlay_materials.is_empty()
+            || self.draw_batches.iter().any(|b| {
+                b.cull_mode != MaterialCullMode::Back
+                    || b.alpha_mode == 2
+                    || b.transparency > 0.001
+                    || b.visibility_range_begin > 0.0
+                    || b.visibility_range_end > 0.0
+                    || b.extra_cull_margin > 0.0
+                    || b.render_layers != 1
+                    || (b.lod_bias - 1.0).abs() > 1e-4
+            });
         if needs_per_batch_draw && !self.draw_batches.is_empty() {
             for batch_idx in 0..self.draw_batches.len() {
                 let obj_id = self.draw_batches[batch_idx].object_id;
@@ -3653,7 +3755,13 @@ impl VulkanLiveRenderer {
                     &mut next_slot,
                     &mut dedup_map,
                 );
-                batch_slots.push(slot);
+                let ov_slot = self.resolve_overlay_material_slot(
+                    fi,
+                    obj_id,
+                    &mut next_slot,
+                    &mut dedup_map,
+                );
+                batch_slots.push((slot, ov_slot));
             }
         }
         self.scratch_material_dedup = dedup_map;
@@ -3998,6 +4106,8 @@ impl VulkanLiveRenderer {
                                     if batch.index_count > 0
                                         && batch.cast_shadows
                                         && batch.alpha_mode != 2
+                                        && batch.transparency < 0.999
+                                        && (batch.render_layers & active_cull_mask) != 0
                                     {
                                         self.device.cmd_draw_indexed(
                                             cmd,
@@ -4011,9 +4121,13 @@ impl VulkanLiveRenderer {
                                 }
                             }
                         }
-                        for &(obj_idx, _) in &custom_draw_indices {
+                        for &(obj_idx, _, _) in &custom_draw_indices {
                             let obj = &self.params.objects[obj_idx];
-                            if !obj.cast_shadows || obj.alpha_mode == 2 {
+                            if !obj.cast_shadows
+                                || obj.effective_alpha_mode() == 2
+                                || obj.is_fully_transparent()
+                                || (obj.render_layers & active_cull_mask) == 0
+                            {
                                 continue;
                             }
                             if let Some(ref mp) = obj.mesh_path {
@@ -4170,28 +4284,69 @@ impl VulkanLiveRenderer {
                             if batch.index_count == 0 {
                                 continue;
                             }
-                            if batch.alpha_mode == 2 && !use_hw_wireframe {
-                                let d2 = (Vec3::from_array(batch.center) - cam_pos)
-                                    .length_squared();
-                                self.scratch_blend_indices.push((
-                                    false,
+                            let center = Vec3::from_array(batch.center);
+                            if should_cull_geometry(
+                                &frustum_planes,
+                                cam_pos,
+                                active_cull_mask,
+                                center,
+                                batch.radius,
+                                batch.transparency,
+                                batch.visibility_range_begin,
+                                batch.visibility_range_end,
+                                batch.lod_bias,
+                                batch.extra_cull_margin,
+                                batch.render_layers,
+                            ) {
+                                continue;
+                            }
+                            let (base_slot, ov_slot) = batch_slots[idx];
+                            let (_, eff_alpha_mode) = effective_alpha_and_opacity(
+                                1.0,
+                                batch.alpha_mode,
+                                batch.transparency,
+                            );
+                            let d2 = (center - cam_pos).length_squared();
+                            if eff_alpha_mode == 2 && !use_hw_wireframe {
+                                self.scratch_blend_indices.push(BlendDrawItem {
+                                    is_custom: false,
                                     idx,
-                                    batch_slots[idx],
-                                    batch.cull_mode,
-                                    d2,
-                                ));
+                                    slot: base_slot,
+                                    cull_mode: batch.cull_mode,
+                                    dist_sq: d2,
+                                    is_overlay: false,
+                                });
                             } else {
                                 self.scratch_opaque_order.push(idx);
                             }
+                            if let Some(overlay_slot) = ov_slot.filter(|_| !use_hw_wireframe) {
+                                let ov_cull = self
+                                    .params
+                                    .object_overlay_materials
+                                    .get(&batch.object_id)
+                                    .map(|m| m.cull_mode)
+                                    .unwrap_or(batch.cull_mode);
+                                self.scratch_blend_indices.push(BlendDrawItem {
+                                    is_custom: false,
+                                    idx,
+                                    slot: overlay_slot,
+                                    cull_mode: ov_cull,
+                                    dist_sq: d2,
+                                    is_overlay: true,
+                                });
+                            }
                         }
                         self.scratch_opaque_order.sort_by_key(|&idx| {
-                            (self.draw_batches[idx].cull_mode.sort_key(), batch_slots[idx])
+                            (
+                                self.draw_batches[idx].cull_mode.sort_key(),
+                                batch_slots[idx].0,
+                            )
                         });
                         let mut bound_pipe: Option<vk::Pipeline> = None;
                         let mut bound_slot: Option<usize> = None;
                         for &idx in &self.scratch_opaque_order {
                             let batch = self.draw_batches[idx];
-                            let slot = batch_slots[idx];
+                            let slot = batch_slots[idx].0;
                             let pipe = self.select_pbr_pipeline(
                                 batch.cull_mode,
                                 false,
@@ -4230,7 +4385,7 @@ impl VulkanLiveRenderer {
 
                 if !custom_draw_indices.is_empty() {
                     self.scratch_visible_custom_draws.clear();
-                    for &(obj_idx, slot) in &custom_draw_indices {
+                    for &(obj_idx, slot, ov_slot) in &custom_draw_indices {
                         let obj = &self.params.objects[obj_idx];
                         let Some(ref mp) = obj.mesh_path else {
                             continue;
@@ -4247,7 +4402,19 @@ impl VulkanLiveRenderer {
                             cached.bounds_min,
                             cached.bounds_max,
                         );
-                        if !sphere_in_frustum(&frustum_planes, center, radius) {
+                        if should_cull_geometry(
+                            &frustum_planes,
+                            cam_pos,
+                            active_cull_mask,
+                            center,
+                            radius,
+                            obj.transparency,
+                            obj.visibility_range_begin,
+                            obj.visibility_range_end,
+                            obj.lod_bias,
+                            obj.extra_cull_margin,
+                            obj.render_layers,
+                        ) {
                             continue;
                         }
                         let base_cull = obj.effective_cull_mode();
@@ -4256,13 +4423,42 @@ impl VulkanLiveRenderer {
                         } else {
                             base_cull
                         };
-                        if obj.alpha_mode == 2 && !use_hw_wireframe {
-                            let d2 = (center - cam_pos).length_squared();
-                            self.scratch_blend_indices.push((true, obj_idx, slot, eff_cull, d2));
+                        let eff_alpha_mode = obj.effective_alpha_mode();
+                        let d2 = (center - cam_pos).length_squared();
+                        if let Some(overlay_slot) = ov_slot.filter(|_| !use_hw_wireframe) {
+                            let ov_base_cull = self
+                                .params
+                                .object_overlay_materials
+                                .get(&obj.id)
+                                .map(|m| m.cull_mode)
+                                .unwrap_or(base_cull);
+                            let ov_eff_cull = if flip_winding {
+                                ov_base_cull.flipped_for_negative_scale()
+                            } else {
+                                ov_base_cull
+                            };
+                            self.scratch_blend_indices.push(BlendDrawItem {
+                                is_custom: true,
+                                idx: obj_idx,
+                                slot: overlay_slot,
+                                cull_mode: ov_eff_cull,
+                                dist_sq: d2,
+                                is_overlay: true,
+                            });
+                        }
+                        if eff_alpha_mode == 2 && !use_hw_wireframe {
+                            self.scratch_blend_indices.push(BlendDrawItem {
+                                is_custom: true,
+                                idx: obj_idx,
+                                slot,
+                                cull_mode: eff_cull,
+                                dist_sq: d2,
+                                is_overlay: false,
+                            });
                             continue;
                         }
                         self.scratch_visible_custom_draws.push((
-                            obj.alpha_mode,
+                            eff_alpha_mode,
                             eff_cull.sort_key(),
                             slot,
                             cached.mesh_ptr,
@@ -4365,7 +4561,10 @@ impl VulkanLiveRenderer {
 
                 if !self.scratch_blend_indices.is_empty() {
                     self.scratch_blend_indices.sort_by(|a, b| {
-                        b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal)
+                        b.dist_sq
+                            .partial_cmp(&a.dist_sq)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.is_overlay.cmp(&b.is_overlay))
                     });
                     self.device.cmd_bind_descriptor_sets(
                         cmd,
@@ -4377,8 +4576,8 @@ impl VulkanLiveRenderer {
                     );
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
-                    for &(is_custom, idx, slot, cull_mode, _) in &self.scratch_blend_indices {
-                        let pipe = self.select_pbr_pipeline(cull_mode, true, false);
+                    for &item in &self.scratch_blend_indices {
+                        let pipe = self.select_pbr_pipeline(item.cull_mode, true, false);
                         if bound_pipe != Some(pipe) {
                             self.device.cmd_bind_pipeline(
                                 cmd,
@@ -4387,24 +4586,37 @@ impl VulkanLiveRenderer {
                             );
                             bound_pipe = Some(pipe);
                         }
-                        if bound_slot != Some(slot) {
+                        if bound_slot != Some(item.slot) {
                             self.device.cmd_bind_descriptor_sets(
                                 cmd,
                                 vk::PipelineBindPoint::GRAPHICS,
                                 self.pbr_pipeline_layout,
                                 1,
-                                &[self.material_sets[fi][slot]],
+                                &[self.material_sets[fi][item.slot]],
                                 &[],
                             );
-                            bound_slot = Some(slot);
+                            bound_slot = Some(item.slot);
                         }
-                        if is_custom {
-                            let obj = &self.params.objects[idx];
+                        if item.is_custom {
+                            let obj = &self.params.objects[item.idx];
                             if let Some(ref mp) = obj.mesh_path {
                                 if let Some(cached) = self.gpu_custom_meshes.get(mp) {
                                     if cached.index_count > 0 {
-                                        let obj_pc =
-                                            ObjectPushConstants::for_custom_object(obj);
+                                        let obj_pc = if item.is_overlay {
+                                            self.params
+                                                .object_overlay_materials
+                                                .get(&obj.id)
+                                                .map(|ov| {
+                                                    ObjectPushConstants::for_custom_object_with_overlay(
+                                                        obj, ov,
+                                                    )
+                                                })
+                                                .unwrap_or_else(|| {
+                                                    ObjectPushConstants::for_custom_object(obj)
+                                                })
+                                        } else {
+                                            ObjectPushConstants::for_custom_object(obj)
+                                        };
                                         self.device.cmd_push_constants(
                                             cmd,
                                             self.pbr_pipeline_layout,
@@ -4436,14 +4648,22 @@ impl VulkanLiveRenderer {
                                 }
                             }
                         } else {
-                            let batch = self.draw_batches[idx];
-                            let id_pc = ObjectPushConstants::identity();
+                            let batch = self.draw_batches[item.idx];
+                            let pc = if item.is_overlay {
+                                self.params
+                                    .object_overlay_materials
+                                    .get(&batch.object_id)
+                                    .map(ObjectPushConstants::for_primitive_overlay)
+                                    .unwrap_or_else(ObjectPushConstants::identity)
+                            } else {
+                                ObjectPushConstants::identity()
+                            };
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
                                 vk::ShaderStageFlags::VERTEX,
                                 0,
-                                push_constants_bytes(&id_pc),
+                                push_constants_bytes(&pc),
                             );
                             self.device.cmd_bind_vertex_buffers(
                                 cmd,
@@ -5255,6 +5475,20 @@ impl VulkanLiveRenderer {
         }
     }
 
+    fn resolve_overlay_material_slot(
+        &mut self,
+        fi: usize,
+        object_id: u64,
+        next_slot: &mut usize,
+        dedup_map: &mut HashMap<MaterialDedupKey, usize>,
+    ) -> Option<usize> {
+        let mut mat = self.params.object_overlay_materials.get(&object_id)?.clone();
+        if mat.alpha_mode == 0 {
+            mat.alpha_mode = 2;
+        }
+        Some(self.resolve_material_slot_for_mat(fi, &mat, next_slot, dedup_map))
+    }
+
     fn resolve_material_slot(
         &mut self,
         fi: usize,
@@ -5289,12 +5523,23 @@ impl VulkanLiveRenderer {
                 || (mat.specular - 0.5).abs() > 1e-4
                 || mat.unshaded
                 || mat.vertex_color_use_as_albedo
+                || (mat.lod_bias - 1.0).abs() > 1e-4
         });
         if !needs_custom {
             return 0;
         }
         let mat = mat_opt.unwrap().clone();
-        let key = MaterialDedupKey::from_material(&mat);
+        self.resolve_material_slot_for_mat(fi, &mat, next_slot, dedup_map)
+    }
+
+    fn resolve_material_slot_for_mat(
+        &mut self,
+        fi: usize,
+        mat: &SceneObjectMaterial,
+        next_slot: &mut usize,
+        dedup_map: &mut HashMap<MaterialDedupKey, usize>,
+    ) -> usize {
+        let key = MaterialDedupKey::from_material(mat);
         if let Some(&existing_slot) = dedup_map.get(&key) {
             return existing_slot;
         }
@@ -5413,7 +5658,7 @@ impl VulkanLiveRenderer {
             SamplerKey::new(mat.texture_wrap_u, mat.texture_wrap_v, mat.texture_filter),
         );
         let mat_u = PbrMaterialUniform::from_material_complete(
-            &mat,
+            mat,
             has_albedo,
             has_emission,
             has_normal,
@@ -5742,6 +5987,101 @@ fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: Vec3, radius: f32) -> bool 
     true
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn should_cull_geometry(
+    frustum_planes: &[[f32; 4]; 6],
+    cam_pos: Vec3,
+    active_cull_mask: u32,
+    center: Vec3,
+    radius: f32,
+    transparency: f32,
+    visibility_range_begin: f32,
+    visibility_range_end: f32,
+    lod_bias: f32,
+    extra_cull_margin: f32,
+    render_layers: u32,
+) -> bool {
+    if transparency >= 0.999 {
+        return true;
+    }
+    if (render_layers & active_cull_mask) == 0 {
+        return true;
+    }
+    let eff_dist = (center - cam_pos).length() / lod_bias.max(0.001);
+    if visibility_range_begin > 0.0 && eff_dist < visibility_range_begin {
+        return true;
+    }
+    if visibility_range_end > 0.0 && eff_dist > visibility_range_end {
+        return true;
+    }
+    !sphere_in_frustum(frustum_planes, center, radius + extra_cull_margin.max(0.0))
+}
+
+#[cfg(test)]
+fn plan_batch_draws(
+    params: &LiveSceneParams,
+    batches: &[SceneDrawBatch],
+    frustum_planes: &[[f32; 4]; 6],
+    cam_pos: Vec3,
+) -> (Vec<usize>, Vec<BlendDrawItem>) {
+    let active_cull_mask = params.active_cull_mask();
+    let mut opaque = Vec::new();
+    let mut blend = Vec::new();
+    for (idx, batch) in batches.iter().enumerate() {
+        if batch.index_count == 0 {
+            continue;
+        }
+        let center = Vec3::from_array(batch.center);
+        if should_cull_geometry(
+            frustum_planes,
+            cam_pos,
+            active_cull_mask,
+            center,
+            batch.radius,
+            batch.transparency,
+            batch.visibility_range_begin,
+            batch.visibility_range_end,
+            batch.lod_bias,
+            batch.extra_cull_margin,
+            batch.render_layers,
+        ) {
+            continue;
+        }
+        let (_, eff_alpha_mode) =
+            effective_alpha_and_opacity(1.0, batch.alpha_mode, batch.transparency);
+        let d2 = (center - cam_pos).length_squared();
+        if eff_alpha_mode == 2 {
+            blend.push(BlendDrawItem {
+                is_custom: false,
+                idx,
+                slot: 0,
+                cull_mode: batch.cull_mode,
+                dist_sq: d2,
+                is_overlay: false,
+            });
+        } else {
+            opaque.push(idx);
+        }
+        if let Some(ov) = params.object_overlay_materials.get(&batch.object_id) {
+            blend.push(BlendDrawItem {
+                is_custom: false,
+                idx,
+                slot: 1,
+                cull_mode: ov.cull_mode,
+                dist_sq: d2,
+                is_overlay: true,
+            });
+        }
+    }
+    blend.sort_by(|a, b| {
+        b.dist_sq
+            .partial_cmp(&a.dist_sq)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.is_overlay.cmp(&b.is_overlay))
+    });
+    (opaque, blend)
+}
+
 fn upload_gpu_custom_mesh(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
@@ -5825,14 +6165,26 @@ fn build_scene_mesh_batches(
         let first_index = combined.indices.len() as u32;
         combined.append_object_with_meshes(obj, custom_meshes);
         let index_count = combined.indices.len() as u32 - first_index;
+        let local_half = match obj.shape {
+            crate::mesh::PrimitiveShape::Capsule => Vec3::new(0.5, 1.0, 0.5),
+            _ => Vec3::splat(0.5),
+        };
+        let radius = (local_half * Vec3::from_array(obj.scale).abs()).length().max(0.5);
         batches.push(SceneDrawBatch {
             object_id: obj.id,
             first_index,
             index_count,
             cast_shadows: obj.cast_shadows,
             cull_mode: obj.effective_cull_mode(),
-            alpha_mode: obj.alpha_mode,
+            alpha_mode: obj.effective_alpha_mode(),
             center: obj.position,
+            radius,
+            transparency: obj.transparency,
+            visibility_range_begin: obj.visibility_range_begin,
+            visibility_range_end: obj.visibility_range_end,
+            lod_bias: obj.lod_bias,
+            extra_cull_margin: obj.extra_cull_margin,
+            render_layers: obj.render_layers,
         });
     }
     (combined, batches)
@@ -6595,7 +6947,8 @@ fn should_use_object_batches(params: &LiveSceneParams) -> bool {
             || (mat.specular - 0.5).abs() > 1e-4
             || mat.unshaded
             || mat.vertex_color_use_as_albedo
-    })
+            || (mat.lod_bias - 1.0).abs() > 1e-4
+    }) || !params.object_overlay_materials.is_empty()
 }
 
 #[cfg(test)]
@@ -8686,6 +9039,7 @@ mod tests {
             fov_deg: 65.0,
             near_clip: 0.1,
             far_clip: 250.0,
+            cull_mask: super::DEFAULT_CULL_MASK,
         });
         assert_eq!(params.camera_position(), bbe_core::Vec3::new(0.0, 3.0, 10.0));
         let play_vp = params.view_proj_matrix(16.0 / 9.0);
@@ -8779,6 +9133,7 @@ mod tests {
             fov_deg: 60.0,
             near_clip: 0.25,
             far_clip: 250.0,
+            cull_mask: super::DEFAULT_CULL_MASK,
         });
         let sub_vp = super::resolve_viewport_3d(params.viewport_rect_px, extent);
         let sub_pfx = super::build_postfx_uniform(
@@ -9524,6 +9879,180 @@ mod tests {
         let (_mesh, batches) = super::build_scene_mesh_batches(&[obj], &std::collections::HashMap::new());
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].cull_mode, crate::MaterialCullMode::Front);
+    }
+
+    #[test]
+    fn task5_geometry_culling_visibility_layers_transparency_lod_and_overlay() {
+        let mut params = LiveSceneParams::default();
+        params.camera_dist = 10.0;
+        params.camera_yaw = 0.0;
+        params.camera_pitch = 0.0;
+        params.camera_target = [0.0, 0.0, 0.0];
+        let cam_pos = params.camera_position();
+        let vp = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let planes = super::extract_frustum_planes(&vp);
+
+        let offscreen = bbe_core::Vec3::new(12.0, 0.0, 0.0);
+        assert!(super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            super::DEFAULT_CULL_MASK,
+            offscreen,
+            0.5,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        ));
+        assert!(!super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            super::DEFAULT_CULL_MASK,
+            offscreen,
+            0.5,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            12.0,
+            1,
+        ));
+
+        let origin = bbe_core::Vec3::ZERO;
+        assert!(super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            super::DEFAULT_CULL_MASK,
+            origin,
+            0.5,
+            0.0,
+            15.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        ));
+        assert!(!super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            super::DEFAULT_CULL_MASK,
+            origin,
+            0.5,
+            0.0,
+            15.0,
+            0.0,
+            0.5,
+            0.0,
+            1,
+        ));
+        assert!(super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            super::DEFAULT_CULL_MASK,
+            origin,
+            0.5,
+            0.0,
+            0.0,
+            8.0,
+            1.0,
+            0.0,
+            1,
+        ));
+        assert!(!super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            super::DEFAULT_CULL_MASK,
+            origin,
+            0.5,
+            0.0,
+            0.0,
+            8.0,
+            2.0,
+            0.0,
+            1,
+        ));
+
+        assert!(super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            1 << 2,
+            origin,
+            0.5,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1 << 0,
+        ));
+        assert!(!super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            (1 << 0) | (1 << 2),
+            origin,
+            0.5,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1 << 2,
+        ));
+
+        assert!(super::should_cull_geometry(
+            &planes,
+            cam_pos,
+            super::DEFAULT_CULL_MASK,
+            origin,
+            0.5,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1,
+        ));
+
+        let (eff_op, eff_mode) = super::effective_alpha_and_opacity(0.8, 0, 0.5);
+        assert!((eff_op - 0.4).abs() < 1e-6);
+        assert_eq!(eff_mode, 2);
+
+        let mut lod_mat = super::SceneObjectMaterial::default();
+        lod_mat.lod_bias = 4.0;
+        let lod_u = super::PbrMaterialUniform::from_material(&lod_mat, true, false);
+        assert!((lod_u.channel_params[2] - (-2.0)).abs() < 1e-5);
+
+        let mut obj_opaque_with_overlay = crate::LiveSceneObject::default();
+        obj_opaque_with_overlay.id = 10;
+        obj_opaque_with_overlay.position = [0.0, 0.0, 0.0];
+
+        let mut obj_semi_trans = crate::LiveSceneObject::default();
+        obj_semi_trans.id = 11;
+        obj_semi_trans.position = [0.0, 0.0, 0.0];
+        obj_semi_trans.transparency = 0.4;
+
+        let mut obj_full_trans = crate::LiveSceneObject::default();
+        obj_full_trans.id = 12;
+        obj_full_trans.position = [0.0, 0.0, 0.0];
+        obj_full_trans.transparency = 1.0;
+
+        let mut ov = super::SceneObjectMaterial::default();
+        ov.alpha_mode = 2;
+        ov.opacity = 0.35;
+        ov.unshaded = true;
+        params.object_overlay_materials.insert(10, ov);
+
+        let objs = [obj_opaque_with_overlay, obj_semi_trans, obj_full_trans];
+        let (_mesh, batches) =
+            super::build_scene_mesh_batches(&objs, &std::collections::HashMap::new());
+        let (opaque, blend) = super::plan_batch_draws(&params, &batches, &planes, cam_pos);
+        assert_eq!(opaque, vec![0]);
+        assert_eq!(blend.len(), 2);
+        assert!(blend.iter().any(|b| b.idx == 0 && b.is_overlay));
+        assert!(blend.iter().any(|b| b.idx == 1 && !b.is_overlay));
+        assert!(!blend.iter().any(|b| b.idx == 2));
     }
 }
 

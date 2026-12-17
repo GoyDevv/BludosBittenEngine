@@ -1885,6 +1885,7 @@ impl BbeStudioUi {
                     fov_deg: cam.camera.fov_deg,
                     near_clip: cam.camera.near_clip,
                     far_clip: cam.camera.far_clip,
+                    cull_mask: cam.camera.cull_mask,
                 }
             })
         } else {
@@ -1900,15 +1901,27 @@ impl BbeStudioUi {
             }
             if let Some(shape) = node.kind.primitive_shape() {
                 let wt = self.scene.world_transform(node.id);
-                let em = node.material.emissive.max(0.0);
-                let c = node.material.base_color;
-                let es = node.material.emission_strength.max(0.0);
-                let ec = node.material.emission_color;
+                let eff_mat = node
+                    .geometry
+                    .material_override
+                    .as_ref()
+                    .unwrap_or(&node.material);
+                let em = eff_mat.emissive.max(0.0);
+                let c = eff_mat.base_color;
+                let es = eff_mat.emission_strength.max(0.0);
+                let ec = eff_mat.emission_color;
                 let emissive = [
                     c[0] * em + ec[0] * es,
                     c[1] * em + ec[1] * es,
                     c[2] * em + ec[2] * es,
                 ];
+                let transparency = node.geometry.transparency.clamp(0.0, 1.0);
+                let (eff_opacity, eff_alpha_mode) =
+                    bbe_renderer::vulkan_live::effective_alpha_and_opacity(
+                        eff_mat.opacity,
+                        eff_mat.alpha_mode as u32,
+                        transparency,
+                    );
                 params.objects.push(LiveSceneObject {
                     id: node.id as u64,
                     shape,
@@ -1916,14 +1929,14 @@ impl BbeStudioUi {
                     rotation_deg: wt.rotation_deg,
                     scale: wt.scale,
                     base_color: c,
-                    metallic: node.material.metallic,
-                    roughness: node.material.roughness,
+                    metallic: eff_mat.metallic,
+                    roughness: eff_mat.roughness,
                     emissive,
                     mesh_path: node.mesh.mesh_path.clone(),
-                    opacity: node.material.opacity.clamp(0.0, 1.0),
-                    alpha_mode: node.material.alpha_mode.min(2) as u32,
-                    alpha_cutoff: node.material.alpha_cutoff.clamp(0.0, 1.0),
-                    cull_mode: match node.material.cull_mode {
+                    opacity: eff_opacity,
+                    alpha_mode: eff_alpha_mode,
+                    alpha_cutoff: eff_mat.alpha_cutoff.clamp(0.0, 1.0),
+                    cull_mode: match eff_mat.cull_mode {
                         CullMode::Back if node.mesh.double_sided => {
                             bbe_renderer::MaterialCullMode::Disabled
                         }
@@ -1931,10 +1944,16 @@ impl BbeStudioUi {
                         CullMode::Front => bbe_renderer::MaterialCullMode::Front,
                         CullMode::Disabled => bbe_renderer::MaterialCullMode::Disabled,
                     },
-                    double_sided: node.material.cull_mode == CullMode::Disabled
+                    double_sided: eff_mat.cull_mode == CullMode::Disabled
                         || node.mesh.double_sided,
                     cast_shadows: node.mesh.cast_shadow,
                     receive_shadows: node.mesh.receive_shadows,
+                    transparency,
+                    visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                    visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                    lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                    extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                    render_layers: node.geometry.render_layers,
                 });
             } else if matches!(node.kind, NodeKind::PointLight | NodeKind::SpotLight)
                 && node.light.enabled
