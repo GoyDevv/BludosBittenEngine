@@ -12,6 +12,7 @@ pub mod postfx_pass;
 pub mod profiler;
 pub mod quirks;
 pub mod sdf;
+pub mod spatial_bvh;
 pub mod sdfgi;
 pub mod shader;
 pub mod skybox;

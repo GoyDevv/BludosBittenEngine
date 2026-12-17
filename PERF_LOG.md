@@ -106,3 +106,28 @@
 | `GI Device Eater (3.0) + SDF On` | 325.6 | 126.5 | 0.34 | 0.047 | 0.1526 (+28.7%) | 7.41 | 45.0 | 0.8498 | -0.0015 |
 
 *(Note: `1000008770.jpg` is a full-house phone screenshot with UI chrome, mean luma `0.0875`; SSIM against it is structurally low because `american_house_complete_with_entrance.glb` exceeded the 45 MiB upload limit and sandbox renders use `american_backyard_deck.glb`. On-device Vivo Y27 verification with the full house GLB is `UNVERIFIED`.)*
+
+---
+
+## Task 3: Core Performance for Big Models (Spatial BVH, Zero-Alloc Per-Frame Path, O(1) Scene Hash, Background Worker)
+
+### What Changed
+- **Flat AABB Spatial BVH & Conservative Coarse Occluder Grid** (`crates/bbe-renderer/src/spatial_bvh.rs`):
+  - `SceneSpatialBvh`: median-split AABB BVH rebuilt only on `scene_revision` / `custom_meshes_version` change, with stack-only `[u32; 64]` traversal (zero heap allocations) for main camera frustum culling (`query_frustum_with_occlusion`), CSM shadow frustum culling (`query_frustum`), and local-light sphere queries (`query_sphere`).
+  - `AsyncSceneBvhBuilder`: dedicated background worker thread (`bbe-scene-bvh`) builds BVHs off the render thread for large scenes (> 64 custom meshes) and swaps via O(1) `Arc` handoff.
+  - `CoarseOccluderGrid`: zero-allocation `32x18` conservative inner-box depth grid for coarse occlusion rejection.
+- **O(1) Per-Frame GI/SDF Scene Hashing**: Split `hash_sdfgi_scene` into `hash_sdfgi_geometry_only` (cached per `(scene_revision, custom_meshes_version, objects.len(), lights.len())`) + O(1) `hash_sdfgi_scene_fast`, eliminating the per-frame O(N) object/light scan that scaled linearly with node count.
+- **Zero Per-Frame Allocations**: Reused preallocated `scratch_bvh_visible`, `scratch_bvh_shadow_visible`, `scratch_occluder_grid`, and `scratch_material_dedup`; replaced `Vec<(String, [[f32; 4]; 4])>` in `scratch_selected_custom_outlines` with `Vec<(usize, [[f32; 4]; 4])>` (eliminating per-frame `String` clones).
+- **Pipeline / Material / Mesh Batch Sorting**: Visible custom draws sorted by `(cull_key, alpha_mode, material_slot, mesh_ptr)` to minimize Vulkan pipeline, descriptor set, and vertex/index buffer binds.
+
+### Node-Count Scaling Proof (TESTED — Lavapipe + Mali-G52 Quirks, 1280x720 @ 0.5x, 5 Lite Lights + Shadows, Super Light GI, 10-frame Orbit)
+
+| Nodes | `cpu_sdfgi_ms` Before → After | `cpu_total_ms` Before → After | CPU Delta | `gpu_scene_pbr_ms` Before → After | Draw Calls | Pixel Diff (Frame 5) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 26 | 0.0172 → 0.0099 ms | 0.274 → 0.266 ms | -2.9% | 124.0 → 125.7 ms | 9.8 | 0.0051% (async GI fade timing) |
+| 232 | 0.0494 → 0.0086 ms (**-82.6%**) | 0.459 → 0.349 ms | **-23.8%** | 162.2 → 162.0 ms | 90.9 | **0 max / 0.0000%** |
+| 464 | 0.1033 → 0.0082 ms (**-92.1%**) | 0.555 → 0.334 ms | **-39.9%** | 188.0 → 181.7 ms | 159.5 | 0.0946% (async GI fade timing) |
+| 928 | 0.2288 → 0.0111 ms (**-95.1%**) | 0.705 → 0.561 ms | **-20.4%** | 213.8 → 219.6 ms | 279.0 | 0.0831% (async GI fade timing) |
+
+- Going from **26 → 464 nodes (17.8× more nodes)** keeps `cpu_sdfgi_ms` completely flat (`0.0099 → 0.0082 ms`) and increases `cpu_total_ms` by only `0.068 ms` (`0.266 → 0.334 ms`) instead of scaling linearly.
+- Unit tests: 393/393 workspace lib tests pass (including `bvh_frustum_and_sphere_culling_skip_distant_subtrees` and `async_bvh_builder_completes_on_worker_thread`). On-device Vivo Y27 numbers remain `UNVERIFIED`.

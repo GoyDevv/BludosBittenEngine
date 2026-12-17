@@ -24,6 +24,7 @@ use crate::postfx_pass::{
 use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandwidth_bytes};
 use crate::quirks::{DeviceQuirks, DeviceTier};
 pub use crate::sdf::LiveSdfParams;
+use crate::spatial_bvh::{AsyncSceneBvhBuilder, BvhEntry, CoarseOccluderGrid, SceneSpatialBvh};
 pub use crate::sdfgi::LiveSdfgiParams;
 use crate::sdfgi::{
     AsyncSdfgiBaker, SdfLight, SdfMaterial, SdfObject, SdfPrimitiveKind, SdfTriangleMesh,
@@ -1652,7 +1653,15 @@ pub struct VulkanLiveRenderer {
     scratch_batch_slots: Vec<(usize, Option<usize>)>,
     scratch_opaque_order: Vec<usize>,
     scratch_blend_indices: Vec<BlendDrawItem>,
-    scratch_selected_custom_outlines: Vec<(String, [[f32; 4]; 4])>,
+    scratch_selected_custom_outlines: Vec<(usize, [[f32; 4]; 4])>,
+    custom_bvh: Arc<SceneSpatialBvh>,
+    custom_bvh_rev: Option<(u64, u64, usize)>,
+    custom_bvh_builder: AsyncSceneBvhBuilder,
+    custom_bvh_next_key: u64,
+    scratch_bvh_visible: Vec<u32>,
+    scratch_bvh_shadow_visible: Vec<u32>,
+    scratch_occluder_grid: CoarseOccluderGrid,
+    cached_sdfgi_obj_hash: Option<((u64, u64, usize, usize), u64)>,
     scratch_selected_alpha_custom_outlines: Vec<(usize, usize)>,
     scratch_selected_alpha_batch_outlines: Vec<(usize, usize)>,
     material_slots_cached_rev: [Option<(u64, u64, usize)>; FRAMES_IN_FLIGHT],
@@ -4137,6 +4146,14 @@ impl VulkanLiveRenderer {
             scratch_opaque_order: Vec::new(),
             scratch_blend_indices: Vec::new(),
             scratch_selected_custom_outlines: Vec::new(),
+            custom_bvh: Arc::new(SceneSpatialBvh::default()),
+            custom_bvh_rev: None,
+            custom_bvh_builder: AsyncSceneBvhBuilder::new(),
+            custom_bvh_next_key: 1,
+            scratch_bvh_visible: Vec::with_capacity(256),
+            scratch_bvh_shadow_visible: Vec::with_capacity(256),
+            scratch_occluder_grid: CoarseOccluderGrid::default(),
+            cached_sdfgi_obj_hash: None,
             scratch_selected_alpha_custom_outlines: Vec::new(),
             scratch_selected_alpha_batch_outlines: Vec::new(),
             material_slots_cached_rev: [None; FRAMES_IN_FLIGHT],
@@ -5209,6 +5226,33 @@ impl VulkanLiveRenderer {
             } else {
                 None
             };
+            let mut bvh_entries = Vec::with_capacity(custom_draw_indices.len());
+            for (ci, &(obj_idx, _, _)) in custom_draw_indices.iter().enumerate() {
+                if let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) {
+                    let margin = self.params.objects[obj_idx].extra_cull_margin.max(0.0);
+                    let r = meta.radius + margin;
+                    let half = Vec3::splat(r);
+                    bvh_entries.push(BvhEntry {
+                        aabb_min: meta.center - half,
+                        aabb_max: meta.center + half,
+                        center: meta.center,
+                        radius: r,
+                        item_index: ci as u32,
+                    });
+                }
+            }
+            if self.custom_bvh.is_empty() || bvh_entries.len() <= 64 {
+                self.custom_bvh = Arc::new(SceneSpatialBvh::build(&bvh_entries));
+                self.custom_bvh_rev = self.cached_custom_meta_rev;
+            } else {
+                let bvh_key = self.custom_bvh_next_key;
+                self.custom_bvh_next_key = self.custom_bvh_next_key.wrapping_add(1);
+                self.custom_bvh_builder.submit(bvh_key, bvh_entries);
+                self.custom_bvh_rev = self.cached_custom_meta_rev;
+            }
+        }
+        if let Some((_k, new_bvh)) = self.custom_bvh_builder.try_take() {
+            self.custom_bvh = new_bvh;
         }
 
         self.scratch_selected_custom_outlines.clear();
@@ -5231,7 +5275,7 @@ impl VulkanLiveRenderer {
                         if cached.outline_index_count > 0 {
                             let (model, _, _) = object_transform_matrices(obj);
                             self.scratch_selected_custom_outlines
-                                .push((mp.clone(), model.to_cols_array_2d()));
+                                .push((obj_idx, model.to_cols_array_2d()));
                         }
                     }
                 }
@@ -5633,7 +5677,26 @@ impl VulkanLiveRenderer {
                         let shadow_frustum_planes = extract_frustum_planes(&light_vp_mat);
                         self.scratch_shadow_custom_draws.clear();
                         self.scratch_shadow_alpha_custom_draws.clear();
-                        for &(obj_idx, slot, _) in &custom_draw_indices {
+                        let use_bvh_csm = !self.custom_bvh.is_empty()
+                            && self.custom_bvh.item_count() == custom_draw_indices.len();
+                        if use_bvh_csm {
+                            self.custom_bvh.query_frustum(
+                                &shadow_frustum_planes,
+                                &mut self.scratch_bvh_shadow_visible,
+                            );
+                        }
+                        let csm_iter_len = if use_bvh_csm {
+                            self.scratch_bvh_shadow_visible.len()
+                        } else {
+                            custom_draw_indices.len()
+                        };
+                        for ci_i in 0..csm_iter_len {
+                            let idx_in_list = if use_bvh_csm {
+                                self.scratch_bvh_shadow_visible[ci_i] as usize
+                            } else {
+                                ci_i
+                            };
+                            let (obj_idx, slot, _) = custom_draw_indices[idx_in_list];
                             let obj = &self.params.objects[obj_idx];
                             let am = obj.effective_alpha_mode();
                             if !obj.cast_shadows
@@ -6497,7 +6560,29 @@ impl VulkanLiveRenderer {
 
                 if !custom_draw_indices.is_empty() {
                     self.scratch_visible_custom_draws.clear();
-                    for &(obj_idx, slot, ov_slot) in &custom_draw_indices {
+                    let use_bvh_main = !self.custom_bvh.is_empty()
+                        && self.custom_bvh.item_count() == custom_draw_indices.len();
+                    if use_bvh_main {
+                        self.scratch_occluder_grid.clear();
+                        self.custom_bvh.query_frustum_with_occlusion(
+                            &frustum_planes,
+                            &Mat4::from_cols_array_2d(&scene_u.view_proj),
+                            &self.scratch_occluder_grid,
+                            &mut self.scratch_bvh_visible,
+                        );
+                    }
+                    let main_iter_len = if use_bvh_main {
+                        self.scratch_bvh_visible.len()
+                    } else {
+                        custom_draw_indices.len()
+                    };
+                    for ci_i in 0..main_iter_len {
+                        let idx_in_list = if use_bvh_main {
+                            self.scratch_bvh_visible[ci_i] as usize
+                        } else {
+                            ci_i
+                        };
+                        let (obj_idx, slot, ov_slot) = custom_draw_indices[idx_in_list];
                         let obj = &self.params.objects[obj_idx];
                         let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
                             continue;
@@ -6988,10 +7073,13 @@ impl VulkanLiveRenderer {
                         self.device
                             .cmd_draw_indexed(cmd, self.outline_index_count, 1, 0, 0, 0);
                     }
-                    for (mp, model_cols) in &self.scratch_selected_custom_outlines {
+                    for &(obj_idx, model_cols) in &self.scratch_selected_custom_outlines {
+                        let Some(mp) = self.params.objects.get(obj_idx).and_then(|o| o.mesh_path.as_deref()) else {
+                            continue;
+                        };
                         if let Some(cached) = self.gpu_custom_meshes.get(mp) {
                             if cached.outline_index_count > 0 {
-                                let obj_pc = OutlinePushConstants { model: *model_cols };
+                                let obj_pc = OutlinePushConstants { model: model_cols };
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.outline_pipeline_layout,
@@ -7986,8 +8074,32 @@ impl VulkanLiveRenderer {
                 + evaluate_sky_radiance(Vec3::NEG_Z, &atmo))
                 * (0.25 * env_scale);
             let sun_color = cel.active_light_color * exposure * 4.2;
-            let key = hash_sdfgi_scene(
+            let obj_rev_key = (
+                self.params.scene_revision,
+                self.params.custom_meshes_version,
+                self.params.objects.len(),
+                self.params.lights.len(),
+            );
+            let geom_hash = if self.params.scene_revision != 0 {
+                if let Some((cached_k, cached_h)) = self.cached_sdfgi_obj_hash {
+                    if cached_k == obj_rev_key {
+                        cached_h
+                    } else {
+                        let h = hash_sdfgi_geometry_only(&self.params);
+                        self.cached_sdfgi_obj_hash = Some((obj_rev_key, h));
+                        h
+                    }
+                } else {
+                    let h = hash_sdfgi_geometry_only(&self.params);
+                    self.cached_sdfgi_obj_hash = Some((obj_rev_key, h));
+                    h
+                }
+            } else {
+                hash_sdfgi_geometry_only(&self.params)
+            };
+            let key = hash_sdfgi_scene_fast(
                 &self.params,
+                geom_hash,
                 cel.active_light_dir,
                 sun_color,
                 sky_zenith,
@@ -11902,6 +12014,77 @@ fn build_sdfgi_lights(params: &LiveSceneParams, exposure: f32) -> Vec<SdfLight> 
 pub fn build_sdfgi_objects(params: &LiveSceneParams) -> Vec<SdfObject> {
     let empty = HashMap::new();
     build_sdfgi_objects_with_meshes(params, &empty).0
+}
+
+fn hash_sdfgi_geometry_only(params: &LiveSceneParams) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    fnv1a_u32(&mut h, params.custom_meshes_version as u32);
+    fnv1a_u32(&mut h, (params.custom_meshes_version >> 32) as u32);
+    fnv1a_u32(&mut h, params.objects.len() as u32);
+    for obj in &params.objects {
+        if obj.is_fully_transparent() {
+            continue;
+        }
+        fnv1a_u32(&mut h, obj.shape as u32);
+        let (center, scale) = object_center_and_scale(obj);
+        fnv1a_f32(&mut h, center.x);
+        fnv1a_f32(&mut h, center.y);
+        fnv1a_f32(&mut h, center.z);
+        fnv1a_f32(&mut h, scale.x);
+        fnv1a_f32(&mut h, scale.y);
+        fnv1a_f32(&mut h, scale.z);
+        fnv1a_f32(&mut h, obj.base_color[0]);
+        fnv1a_f32(&mut h, obj.base_color[1]);
+        fnv1a_f32(&mut h, obj.base_color[2]);
+    }
+    fnv1a_u32(&mut h, params.lights.len() as u32);
+    for l in &params.lights {
+        if l.intensity <= 0.001 || l.range <= 0.01 {
+            continue;
+        }
+        fnv1a_f32(&mut h, l.position[0]);
+        fnv1a_f32(&mut h, l.position[1]);
+        fnv1a_f32(&mut h, l.position[2]);
+        fnv1a_f32(&mut h, l.color[0]);
+        fnv1a_f32(&mut h, l.color[1]);
+        fnv1a_f32(&mut h, l.color[2]);
+        fnv1a_f32(&mut h, l.intensity);
+        fnv1a_f32(&mut h, l.range);
+    }
+    h
+}
+
+fn hash_sdfgi_scene_fast(
+    params: &LiveSceneParams,
+    geom_hash: u64,
+    sun_dir: Vec3,
+    sun_color: Vec3,
+    sky_zenith: Vec3,
+    sky_horizon: Vec3,
+) -> u64 {
+    let mut h: u64 = geom_hash;
+    fnv1a_u32(&mut h, params.sdfgi.preset);
+    fnv1a_u32(&mut h, params.sdfgi.bounces);
+    fnv1a_u32(&mut h, params.sdfgi.voxel_resolution);
+    fnv1a_u32(&mut h, params.sdfgi.probe_density);
+    fnv1a_f32(&mut h, params.sdfgi.volume_extent);
+    fnv1a_u32(&mut h, params.sdfgi.enabled as u32);
+    fnv1a_u32(&mut h, params.sdf.enabled as u32);
+    fnv1a_u32(&mut h, params.sdf.resolution);
+    fnv1a_f32(&mut h, params.sdf.volume_extent);
+    fnv1a_f32(&mut h, sun_dir.x);
+    fnv1a_f32(&mut h, sun_dir.y);
+    fnv1a_f32(&mut h, sun_dir.z);
+    fnv1a_f32(&mut h, sun_color.x);
+    fnv1a_f32(&mut h, sun_color.y);
+    fnv1a_f32(&mut h, sun_color.z);
+    fnv1a_f32(&mut h, sky_zenith.x);
+    fnv1a_f32(&mut h, sky_zenith.y);
+    fnv1a_f32(&mut h, sky_zenith.z);
+    fnv1a_f32(&mut h, sky_horizon.x);
+    fnv1a_f32(&mut h, sky_horizon.y);
+    fnv1a_f32(&mut h, sky_horizon.z);
+    h
 }
 
 pub fn hash_sdfgi_scene(
