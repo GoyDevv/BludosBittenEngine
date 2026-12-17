@@ -120,7 +120,7 @@ fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
     }
     let vc = d1 * d4 - d3 * d2;
     if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        let v = d1 / (d1 - d3);
+        let v = d1 / (d1 - d3).max(1e-12);
         let q = a + ab * v;
         return (p - q).length_squared();
     }
@@ -132,13 +132,13 @@ fn point_triangle_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> f32 {
     }
     let vb = d5 * d2 - d1 * d6;
     if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        let w = d2 / (d2 - d6);
+        let w = d2 / (d2 - d6).max(1e-12);
         let q = a + ac * w;
         return (p - q).length_squared();
     }
     let va = d3 * d6 - d5 * d4;
     if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6)).max(1e-12);
         let q = b + (c - b) * w;
         return (p - q).length_squared();
     }
@@ -2765,5 +2765,102 @@ mod tests {
             dec.z
         );
         assert_eq!(packed[1], [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn spotlight_cone_falloff_illuminates_target_side_only() {
+        let room = build_hollow_room_mesh(
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(2.0, 4.0, 2.0),
+            SdfMaterial::diffuse(Vec3::new(0.85, 0.85, 0.85), 0.85),
+        );
+        let spotlight = SdfLight {
+            position: Vec3::new(0.0, 2.0, 0.0),
+            color: Vec3::new(18.0, 18.0, 18.0),
+            range: 6.0,
+            direction: Vec3::NEG_Y,
+            spot_cos_outer: 0.7,
+        };
+        let volume = SdfgiVolume::build_with_meshes_and_lights(
+            Vec3::new(-3.0, -0.5, -3.0),
+            Vec3::new(3.0, 4.5, 3.0),
+            [24, 20, 24],
+            [6, 6, 6],
+            &[],
+            &[room],
+            &[spotlight],
+            Vec3::Y,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            1,
+            32,
+            20,
+        );
+
+        let inside_cone_gi = volume.sample_diffuse_gi(Vec3::new(0.0, 0.7, 0.0), Vec3::NEG_Y);
+        let behind_cone_gi = volume.sample_diffuse_gi(Vec3::new(0.0, 3.3, 0.0), Vec3::Y);
+        let inside_sum = inside_cone_gi.x + inside_cone_gi.y + inside_cone_gi.z;
+        let behind_sum = behind_cone_gi.x + behind_cone_gi.y + behind_cone_gi.z;
+        assert!(
+            inside_sum > 0.05,
+            "expected spotlight cone indirect radiance > 0.05, got {inside_sum}"
+        );
+        assert!(
+            inside_sum > behind_sum * 3.0,
+            "expected spotlight cone radiance ({inside_sum}) >> behind-cone radiance ({behind_sum})"
+        );
+    }
+
+    #[test]
+    fn local_light_sdf_shadow_blocks_through_wall() {
+        let room = build_hollow_room_mesh(
+            Vec3::new(-3.0, 0.0, -2.0),
+            Vec3::new(3.0, 3.0, 2.0),
+            SdfMaterial::diffuse(Vec3::new(0.85, 0.85, 0.85), 0.85),
+        );
+        let partition_wall = SdfObject {
+            center: Vec3::new(0.0, 1.5, 0.0),
+            kind: SdfPrimitiveKind::Box {
+                half_extents: Vec3::new(0.35, 1.6, 2.1),
+            },
+            material: SdfMaterial::diffuse(Vec3::new(0.8, 0.8, 0.8), 0.85),
+        };
+        let lamp = SdfLight {
+            position: Vec3::new(-1.6, 1.5, 0.0),
+            color: Vec3::new(16.0, 12.0, 8.0),
+            range: 8.0,
+            direction: Vec3::NEG_Y,
+            spot_cos_outer: -1.0,
+        };
+        let volume = SdfgiVolume::build_with_meshes_and_lights(
+            Vec3::new(-4.0, -0.5, -3.0),
+            Vec3::new(4.0, 3.5, 3.0),
+            [32, 16, 20],
+            [8, 5, 6],
+            &[partition_wall],
+            &[room],
+            &[lamp],
+            Vec3::Y,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            2,
+            32,
+            20,
+        );
+
+        let lit_gi = volume.sample_diffuse_gi(Vec3::new(-1.6, 0.8, 0.0), Vec3::Y);
+        let occluded_gi = volume.sample_diffuse_gi(Vec3::new(1.6, 0.8, 0.0), Vec3::Y);
+        let lit_sum = lit_gi.x + lit_gi.y + lit_gi.z;
+        let occluded_sum = occluded_gi.x + occluded_gi.y + occluded_gi.z;
+        assert!(
+            lit_sum > 0.05,
+            "expected lit-side bounce radiance > 0.05, got {lit_sum}"
+        );
+        assert!(
+            lit_sum > occluded_sum * 4.0,
+            "expected lit-side bounce radiance ({lit_sum}) >> occluded-side ({occluded_sum})"
+        );
     }
 }

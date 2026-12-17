@@ -3949,6 +3949,7 @@ fn render_environment_properties(
         || matches_filter(filter, "God Rays")
         || matches_filter(filter, "Enable Volumetric")
         || matches_filter(filter, "Preset")
+        || matches_filter(filter, "Resolution")
         || matches_filter(filter, "Density")
         || matches_filter(filter, "Shaft Intensity")
         || matches_filter(filter, "Anisotropy")
@@ -4006,6 +4007,27 @@ fn render_environment_properties(
                                         }
                                     }
                                 });
+                        });
+                    }
+
+                    if vol_section_hit || matches_filter(filter, "Resolution") {
+                        kv_row(ui, split_x, "Resolution", |ui| {
+                            let res_text = match env.volumetric_fog.preset {
+                                0 => "1/4 Res · 12 steps",
+                                1 => "1/2 Res · 16 steps",
+                                2 => "1/2 Res · 24 steps",
+                                3 => "1/2 Res · 32 steps",
+                                _ => "1/2 Res · 20 steps",
+                            };
+                            ui.add(
+                                Label::new(
+                                    RichText::new(res_text)
+                                        .size(10.0)
+                                        .color(Palette::TEXT_MUTED),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
                         });
                     }
 

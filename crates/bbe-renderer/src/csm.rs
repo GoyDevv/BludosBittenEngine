@@ -337,11 +337,48 @@ pub fn project_world_to_shadow_ndc(view_proj: Mat4, world_pos: Vec3) -> Vec3 {
     Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w)
 }
 
+pub fn extract_view_proj_frustum_planes(vp: &[[f32; 4]; 4]) -> [[f32; 4]; 6] {
+    let r0 = [vp[0][0], vp[1][0], vp[2][0], vp[3][0]];
+    let r1 = [vp[0][1], vp[1][1], vp[2][1], vp[3][1]];
+    let r2 = [vp[0][2], vp[1][2], vp[2][2], vp[3][2]];
+    let r3 = [vp[0][3], vp[1][3], vp[2][3], vp[3][3]];
+    let norm = |p: [f32; 4]| -> [f32; 4] {
+        let len = (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt();
+        if len > 1e-6 {
+            [p[0] / len, p[1] / len, p[2] / len, p[3] / len]
+        } else {
+            [0.0, 0.0, 0.0, 1.0]
+        }
+    };
+    let add = |a: [f32; 4], b: [f32; 4]| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let sub = |a: [f32; 4], b: [f32; 4]| [a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]];
+    [
+        norm(add(r3, r0)),
+        norm(sub(r3, r0)),
+        norm(add(r3, r1)),
+        norm(sub(r3, r1)),
+        norm(r2),
+        norm(sub(r3, r2)),
+    ]
+}
+
+pub fn sphere_in_frustum(planes: &[[f32; 4]; 6], center: Vec3, radius: f32) -> bool {
+    let r = radius.max(0.0);
+    for p in planes {
+        let dist = p[0] * center.x + p[1] * center.y + p[2] * center.z + p[3];
+        if dist < -r {
+            return false;
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         CASCADE_COUNT, CsmConfig, CsmData, compute_camera_following_shadow_matrix,
-        compute_practical_splits, project_world_to_shadow_ndc, view_space_frustum_corners,
+        compute_practical_splits, extract_view_proj_frustum_planes, project_world_to_shadow_ndc,
+        sphere_in_frustum, standard_z_orthographic_rh, view_space_frustum_corners,
     };
     use bbe_core::{Mat4, Vec3};
 
@@ -612,5 +649,66 @@ mod tests {
         let ndc_tight = project_world_to_shadow_ndc(mat_tight, probe);
         let ndc_wide = project_world_to_shadow_ndc(mat_wide, probe);
         assert!(ndc_tight.x.abs() > ndc_wide.x.abs());
+    }
+
+    #[test]
+    fn ortho_shadow_frustum_culls_outside_spheres_and_keeps_inside() {
+        let ortho = standard_z_orthographic_rh(-10.0, 10.0, -10.0, 10.0, 1.0, 50.0);
+        let planes = extract_view_proj_frustum_planes(&ortho.to_cols_array_2d());
+
+        assert!(sphere_in_frustum(&planes, Vec3::new(0.0, 0.0, -25.0), 1.0));
+        assert!(sphere_in_frustum(&planes, Vec3::new(8.5, -8.5, -3.0), 1.0));
+        assert!(sphere_in_frustum(&planes, Vec3::new(10.5, 0.0, -25.0), 1.0));
+        assert!(!sphere_in_frustum(&planes, Vec3::new(10.5, 0.0, -25.0), 0.25));
+
+        assert!(!sphere_in_frustum(&planes, Vec3::new(-12.0, 0.0, -25.0), 1.0));
+        assert!(!sphere_in_frustum(&planes, Vec3::new(12.0, 0.0, -25.0), 1.0));
+        assert!(!sphere_in_frustum(&planes, Vec3::new(0.0, -12.0, -25.0), 1.0));
+        assert!(!sphere_in_frustum(&planes, Vec3::new(0.0, 12.0, -25.0), 1.0));
+        assert!(!sphere_in_frustum(&planes, Vec3::new(0.0, 0.0, 0.5), 1.0));
+        assert!(!sphere_in_frustum(&planes, Vec3::new(0.0, 0.0, -52.0), 1.0));
+
+        let sun_dir = Vec3::new(0.45, 0.78, 0.42).normalize();
+        let focus = Vec3::new(5.0, 1.0, -3.0);
+        let shadow_vp = compute_camera_following_shadow_matrix(focus, sun_dir, 40.0, 1024);
+        let shadow_planes = extract_view_proj_frustum_planes(&shadow_vp.to_cols_array_2d());
+        let inv_shadow_vp = shadow_vp.inverse();
+
+        assert!(sphere_in_frustum(&shadow_planes, focus, 1.0));
+        assert!(sphere_in_frustum(
+            &shadow_planes,
+            inv_shadow_vp.project_point3(Vec3::new(0.5, -0.5, 0.5)),
+            1.0,
+        ));
+        assert!(!sphere_in_frustum(
+            &shadow_planes,
+            inv_shadow_vp.project_point3(Vec3::new(-1.5, 0.0, 0.5)),
+            1.0,
+        ));
+        assert!(!sphere_in_frustum(
+            &shadow_planes,
+            inv_shadow_vp.project_point3(Vec3::new(1.5, 0.0, 0.5)),
+            1.0,
+        ));
+        assert!(!sphere_in_frustum(
+            &shadow_planes,
+            inv_shadow_vp.project_point3(Vec3::new(0.0, -1.5, 0.5)),
+            1.0,
+        ));
+        assert!(!sphere_in_frustum(
+            &shadow_planes,
+            inv_shadow_vp.project_point3(Vec3::new(0.0, 1.5, 0.5)),
+            1.0,
+        ));
+        assert!(!sphere_in_frustum(
+            &shadow_planes,
+            inv_shadow_vp.project_point3(Vec3::new(0.0, 0.0, -0.25)),
+            1.0,
+        ));
+        assert!(!sphere_in_frustum(
+            &shadow_planes,
+            inv_shadow_vp.project_point3(Vec3::new(0.0, 0.0, 1.25)),
+            1.0,
+        ));
     }
 }

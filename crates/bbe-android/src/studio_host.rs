@@ -4787,6 +4787,10 @@ impl StudioHost {
                 let adjusted_sf = sf.powf(zoom_sens).clamp(0.5, 2.0);
                 let old_dist = scene.params.camera_dist;
                 scene.params.zoom_infinite(adjusted_sf);
+                scene.params.camera_far = scene
+                    .params
+                    .camera_far
+                    .max((scene.params.camera_dist * 2.0).min(5000.0));
                 if !locked {
                     let new_dist = scene.params.camera_dist;
                     let fov_half_tan =
@@ -5130,7 +5134,11 @@ impl StudioHost {
             scene.scale_snap = self.ui.settings.scale_snap;
             scene.params.camera_fov_deg = self.ui.settings.fov_deg;
             scene.params.camera_near = self.ui.settings.near_clip;
-            scene.params.camera_far = self.ui.settings.far_clip;
+            scene.params.camera_far = self
+                .ui
+                .settings
+                .far_clip
+                .max((scene.params.camera_dist * 2.0).min(5000.0));
             scene.environment_id = self.ui.scene.environment_id().map(|id| id as u64);
             scene.locked_ids.clear();
             for n in &self.ui.scene.nodes {
@@ -5146,6 +5154,11 @@ impl StudioHost {
             self.sync_selection_highlight(&mut scene.params);
             self.sync_camera_lock_and_tick(&mut scene, dt);
             self.ui.camera_dist = scene.params.camera_dist;
+            scene.params.camera_far = self
+                .ui
+                .settings
+                .far_clip
+                .max((scene.params.camera_dist * 2.0).min(5000.0));
             scene.params.particles = self.particle_sim.to_live_particles();
 
             if self.ui.playtest_running {
@@ -7463,5 +7476,83 @@ f 5 7 8
         host.ui.settings.shadow_enabled = true;
         host.sync_playtest_live_edits(&mut scene);
         assert!(scene.params.cast_shadows);
+    }
+
+    #[test]
+    fn wave2_pinch_zoom_out_and_action_cancel_cleanup() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        scene.params.camera_dist = 8.0;
+        scene.params.camera_yaw = 0.75;
+        scene.params.camera_pitch = 0.35;
+        scene.params.camera_far = 5000.0;
+
+        let initial_yaw = scene.params.camera_yaw;
+        let initial_pitch = scene.params.camera_pitch;
+        let mut prev_dist = scene.params.camera_dist;
+        for _ in 0..16 {
+            StudioHost::apply_pinch_to_scene(
+                &mut scene,
+                0.5,
+                0.0,
+                0.0,
+                1.0,
+                [0.2, -0.15],
+                1.0,
+                1.0,
+            );
+            assert!(scene.params.camera_dist.is_finite());
+            assert!(scene.params.camera_dist >= prev_dist);
+            assert!(scene.params.camera_dist <= 2500.0);
+            assert!(scene.params.camera_yaw.is_finite());
+            assert!(scene.params.camera_pitch.is_finite());
+            assert!((scene.params.camera_yaw - initial_yaw).abs() < 1e-6);
+            assert!((scene.params.camera_pitch - initial_pitch).abs() < 1e-6);
+            assert!(scene.params.camera_target.iter().all(|v| v.is_finite()));
+            assert!(scene.params.camera_far >= 5000.0);
+            prev_dist = scene.params.camera_dist;
+        }
+        assert!((scene.params.camera_dist - 2500.0).abs() < 1e-4);
+        assert!(scene.params.camera_far >= 5000.0);
+
+        scene.params.focus_yaw_goal = Some(1.25);
+        scene.params.focus_pitch_goal = Some(0.45);
+        StudioHost::apply_pinch_to_scene(
+            &mut scene,
+            1.0,
+            12.0,
+            -8.0,
+            1.0,
+            [0.0, 0.0],
+            1.0,
+            1.0,
+        );
+        assert!(scene.params.focus_yaw_goal.is_none());
+        assert!(scene.params.focus_pitch_goal.is_none());
+        assert!((scene.params.camera_yaw - initial_yaw).abs() < 1e-6);
+        assert!((scene.params.camera_pitch - initial_pitch).abs() < 1e-6);
+        assert!(scene.params.camera_target.iter().all(|v| v.is_finite()));
+
+        host.ui.settings.far_clip = 5000.0;
+        host.ui.is_ortho = true;
+        host.ui.sync_to_live_params(&mut scene.params);
+        assert!(scene.params.is_ortho);
+        assert!(scene.params.camera_far >= 5000.0);
+        host.ui.is_ortho = false;
+        host.ui.sync_to_live_params(&mut scene.params);
+        assert!(!scene.params.is_ortho);
+        assert!(scene.params.camera_far >= 5000.0);
+        host.update_cached_render_params_fast(&scene.params, None);
+        assert!(host.cached_render_params.camera_far >= 5000.0);
+
+        host.ui.surface_drag_active = true;
+        host.surface_drag_node_id = Some(42);
+        host.surface_drag_half_extents = super::Vec3::new(1.0, 2.0, 3.0);
+        host.surface_drag_center_offset = super::Vec3::new(0.25, 0.5, 0.75);
+        host.push_pointer_event(3, 300.0, 200.0);
+        assert!(!host.ui.surface_drag_active);
+        assert!(host.surface_drag_node_id.is_none());
+        assert_eq!(host.surface_drag_half_extents, super::Vec3::ZERO);
+        assert_eq!(host.surface_drag_center_offset, super::Vec3::ZERO);
     }
 }

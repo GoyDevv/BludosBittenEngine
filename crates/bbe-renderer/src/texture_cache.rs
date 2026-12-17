@@ -102,6 +102,124 @@ pub fn decode_image_file(path: &Path) -> Result<DecodedTexture, String> {
     decode_image_bytes(&bytes)
 }
 
+pub fn resize_rgba8_alpha_weighted(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dw: u32,
+    dh: u32,
+) -> Vec<u8> {
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        return Vec::new();
+    }
+    let sw_usize = sw as usize;
+    let sh_usize = sh as usize;
+    let dw_usize = dw as usize;
+    let dh_usize = dh as usize;
+    let expected_src = sw_usize.saturating_mul(sh_usize).saturating_mul(4);
+    let mut dst = vec![0u8; dw_usize.saturating_mul(dh_usize).saturating_mul(4)];
+    if src.len() < expected_src {
+        return dst;
+    }
+
+    let mut x_spans = Vec::with_capacity(dw_usize);
+    for dx in 0..dw_usize {
+        let x0 = ((dx as f64) * (sw as f64) / (dw as f64)) as f32;
+        let x1 = (((dx + 1) as f64) * (sw as f64) / (dw as f64)) as f32;
+        let sx_start = (x0.floor() as usize).min(sw_usize - 1);
+        let sx_end = (x1.ceil() as usize).clamp(sx_start + 1, sw_usize);
+        x_spans.push((x0, x1, sx_start, sx_end));
+    }
+
+    for dy in 0..dh_usize {
+        let y0 = ((dy as f64) * (sh as f64) / (dh as f64)) as f32;
+        let y1 = (((dy + 1) as f64) * (sh as f64) / (dh as f64)) as f32;
+        let sy_start = (y0.floor() as usize).min(sh_usize - 1);
+        let sy_end = (y1.ceil() as usize).clamp(sy_start + 1, sh_usize);
+
+        for (dx, &(x0, x1, sx_start, sx_end)) in x_spans.iter().enumerate() {
+            let mut r_acc = 0.0f32;
+            let mut g_acc = 0.0f32;
+            let mut b_acc = 0.0f32;
+            let mut aw_acc = 0.0f32;
+            let mut area_acc = 0.0f32;
+
+            for sy in sy_start..sy_end {
+                let py0 = sy as f32;
+                let py1 = (sy + 1) as f32;
+                let wy = (y1.min(py1) - y0.max(py0)).max(0.0);
+                if wy <= 0.0 {
+                    continue;
+                }
+                let row = sy * sw_usize;
+                for sx in sx_start..sx_end {
+                    let px0 = sx as f32;
+                    let px1 = (sx + 1) as f32;
+                    let wx = (x1.min(px1) - x0.max(px0)).max(0.0);
+                    let area_w = wx * wy;
+                    if area_w <= 0.0 {
+                        continue;
+                    }
+                    let idx = (row + sx) * 4;
+                    let a = src[idx + 3] as f32;
+                    let aw = area_w * a;
+                    r_acc += (src[idx] as f32) * aw;
+                    g_acc += (src[idx + 1] as f32) * aw;
+                    b_acc += (src[idx + 2] as f32) * aw;
+                    aw_acc += aw;
+                    area_acc += area_w;
+                }
+            }
+
+            let out_idx = (dy * dw_usize + dx) * 4;
+            if aw_acc > 1e-6 {
+                let inv_aw = 1.0 / aw_acc;
+                dst[out_idx] = (r_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 1] = (g_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 2] = (b_acc * inv_aw).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 3] = if area_acc > 1e-6 {
+                    (aw_acc / area_acc).round().clamp(0.0, 255.0) as u8
+                } else {
+                    0
+                };
+            } else if area_acc > 1e-6 {
+                let mut ur = 0.0f32;
+                let mut ug = 0.0f32;
+                let mut ub = 0.0f32;
+                for sy in sy_start..sy_end {
+                    let py0 = sy as f32;
+                    let py1 = (sy + 1) as f32;
+                    let wy = (y1.min(py1) - y0.max(py0)).max(0.0);
+                    if wy <= 0.0 {
+                        continue;
+                    }
+                    let row = sy * sw_usize;
+                    for sx in sx_start..sx_end {
+                        let px0 = sx as f32;
+                        let px1 = (sx + 1) as f32;
+                        let wx = (x1.min(px1) - x0.max(px0)).max(0.0);
+                        let area_w = wx * wy;
+                        if area_w <= 0.0 {
+                            continue;
+                        }
+                        let idx = (row + sx) * 4;
+                        ur += (src[idx] as f32) * area_w;
+                        ug += (src[idx + 1] as f32) * area_w;
+                        ub += (src[idx + 2] as f32) * area_w;
+                    }
+                }
+                let inv_area = 1.0 / area_acc;
+                dst[out_idx] = (ur * inv_area).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 1] = (ug * inv_area).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 2] = (ub * inv_area).round().clamp(0.0, 255.0) as u8;
+                dst[out_idx + 3] = 0;
+            }
+        }
+    }
+
+    dst
+}
+
 pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedTexture, String> {
     if bytes.is_empty() {
         return Err("empty image buffer".to_string());
@@ -112,15 +230,36 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedTexture, String> {
     if w == 0 || h == 0 {
         return Err("decoded image has zero dimension".to_string());
     }
-    let resized = if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
+    if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
         let scale = (MAX_TEXTURE_DIM as f32 / w as f32).min(MAX_TEXTURE_DIM as f32 / h as f32);
         let target_w = ((w as f32 * scale).round() as u32).clamp(1, MAX_TEXTURE_DIM);
         let target_h = ((h as f32 * scale).round() as u32).clamp(1, MAX_TEXTURE_DIM);
-        dyn_img.resize_exact(target_w, target_h, FilterType::Triangle)
-    } else {
-        dyn_img
-    };
-    let rgba_img = resized.to_rgba8();
+        if !dyn_img.color().has_alpha() {
+            let rgba_img = dyn_img
+                .resize_exact(target_w, target_h, FilterType::Triangle)
+                .to_rgba8();
+            let (out_w, out_h) = rgba_img.dimensions();
+            return Ok(DecodedTexture {
+                width: out_w,
+                height: out_h,
+                rgba: rgba_img.into_raw(),
+            });
+        }
+        let rgba_img = dyn_img.to_rgba8();
+        let raw = rgba_img.as_raw();
+        let has_transparency = raw.chunks_exact(4).any(|px| px[3] < 255);
+        let out_rgba = if has_transparency {
+            resize_rgba8_alpha_weighted(raw, w, h, target_w, target_h)
+        } else {
+            image::imageops::resize(&rgba_img, target_w, target_h, FilterType::Triangle).into_raw()
+        };
+        return Ok(DecodedTexture {
+            width: target_w,
+            height: target_h,
+            rgba: out_rgba,
+        });
+    }
+    let rgba_img = dyn_img.to_rgba8();
     let (out_w, out_h) = rgba_img.dimensions();
     Ok(DecodedTexture {
         width: out_w,
@@ -1263,5 +1402,83 @@ mod tests {
         assert_eq!(fallback[0], fallback[1]);
         assert_eq!(fallback[1], fallback[2]);
         assert_eq!(fallback[3], 0);
+    }
+
+    #[test]
+    fn decode_image_bytes_downscale_alpha_weighted_prevents_bleed() {
+        let w = 2048u32;
+        let h = 64u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                if x < 1024 && (x % 2 == 0) && (y % 2 == 0) {
+                    pixels[idx] = 16;
+                    pixels[idx + 1] = 180;
+                    pixels[idx + 2] = 24;
+                    pixels[idx + 3] = 255;
+                } else {
+                    pixels[idx] = 255;
+                    pixels[idx + 1] = 255;
+                    pixels[idx + 2] = 255;
+                    pixels[idx + 3] = 0;
+                }
+            }
+        }
+        let png = encode_test_png(w, h, &pixels);
+        let decoded = decode_image_bytes(&png).unwrap();
+        assert_eq!(decoded.width, MAX_TEXTURE_DIM);
+        assert_eq!(decoded.height, 32);
+
+        for y in 0..decoded.height {
+            for x in 0..decoded.width {
+                let idx = ((y * decoded.width + x) * 4) as usize;
+                let px = &decoded.rgba[idx..idx + 4];
+                if x < 512 {
+                    assert_eq!(px[0], 16);
+                    assert_eq!(px[1], 180);
+                    assert_eq!(px[2], 24);
+                    assert!((px[3] as i32 - 64).abs() <= 1);
+                } else {
+                    assert_eq!(px, &[255, 255, 255, 0]);
+                }
+            }
+        }
+
+        let nw = 1040u32;
+        let nh = 4u32;
+        let mut npixels = vec![0u8; (nw * nh * 4) as usize];
+        for y in 0..nh {
+            for x in 0..nw {
+                let idx = ((y * nw + x) * 4) as usize;
+                if x < 500 {
+                    npixels[idx] = 16;
+                    npixels[idx + 1] = 180;
+                    npixels[idx + 2] = 24;
+                    npixels[idx + 3] = 255;
+                } else {
+                    npixels[idx] = 255;
+                    npixels[idx + 1] = 255;
+                    npixels[idx + 2] = 255;
+                    npixels[idx + 3] = 0;
+                }
+            }
+        }
+        let npng = encode_test_png(nw, nh, &npixels);
+        let ndecoded = decode_image_bytes(&npng).unwrap();
+        assert!(ndecoded.width <= MAX_TEXTURE_DIM);
+        assert!(ndecoded.height <= MAX_TEXTURE_DIM);
+        let mut saw_boundary_partial = false;
+        for px in ndecoded.rgba.chunks_exact(4) {
+            if px[3] > 0 {
+                assert_eq!(px[0], 16);
+                assert_eq!(px[1], 180);
+                assert_eq!(px[2], 24);
+                if px[3] < 255 {
+                    saw_boundary_partial = true;
+                }
+            }
+        }
+        assert!(saw_boundary_partial);
     }
 }

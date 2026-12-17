@@ -111,6 +111,153 @@ fn fs_shadow() -> @location(0) vec4<f32> {
 }
 "#;
 
+pub const LIVE_SHADOW_ALPHA_WGSL: &str = r#"
+struct SceneUniform {
+    view_proj: mat4x4<f32>,
+    light_view_proj: mat4x4<f32>,
+    inv_view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    sun_dir: vec4<f32>,
+    sun_color: vec4<f32>,
+    sh_irradiance: array<vec4<f32>, 9>,
+    point_lights_pos_range: array<vec4<f32>, 16>,
+    point_lights_color_int: array<vec4<f32>, 16>,
+    point_lights_dir_cos_outer: array<vec4<f32>, 16>,
+    point_lights_spot_params: array<vec4<f32>, 16>,
+    point_light_count: vec4<u32>,
+    fog_color_density: vec4<f32>,
+    post_params_a: vec4<f32>,
+    post_params_b: vec4<f32>,
+    post_params_c: vec4<f32>,
+    post_params_d: vec4<f32>,
+    post_params_e: vec4<f32>,
+    camera_velocity: vec4<f32>,
+    screen_size: vec4<f32>,
+};
+
+struct LocalShadowUniform {
+    tile_mat: array<mat4x4<f32>, 8>,
+    tile_uv_rect: array<vec4<f32>, 8>,
+    tile_params: array<vec4<f32>, 8>,
+};
+
+struct ObjectPushConstants {
+    model: mat4x4<f32>,
+    base_color_metallic: vec4<f32>,
+    emissive_roughness: vec4<f32>,
+    obj_flags: vec4<f32>,
+};
+
+struct MaterialUniform {
+    albedo_tint: vec4<f32>,
+    emission_color_strength: vec4<f32>,
+    tex_flags: vec4<f32>,
+    alpha_params: vec4<f32>,
+    ao_params: vec4<f32>,
+    uv_transform: vec4<f32>,
+    pbr_params: vec4<f32>,
+    channel_params: vec4<f32>,
+};
+
+var<immediate> pc: ObjectPushConstants;
+
+@group(0) @binding(0)
+var<uniform> scene: SceneUniform;
+
+@group(0) @binding(5)
+var<uniform> local_shadows: LocalShadowUniform;
+
+@group(1) @binding(0)
+var<uniform> material: MaterialUniform;
+
+@group(1) @binding(1)
+var mat_sampler: sampler;
+
+@group(1) @binding(2)
+var albedo_tex: texture_2d<f32>;
+
+struct ShadowAlphaVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) flags: f32,
+};
+
+@vertex
+fn vs_shadow_alpha(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(6) uv: vec2<f32>,
+    @location(7) flags: f32,
+) -> ShadowAlphaVsOut {
+    var out: ShadowAlphaVsOut;
+    let world_pos = pc.model * vec4<f32>(pos, 1.0);
+    let c0 = pc.model[0].xyz;
+    let c1 = pc.model[1].xyz;
+    let c2 = pc.model[2].xyz;
+    let cof0 = cross(c1, c2);
+    let cof1 = cross(c2, c0);
+    let cof2 = cross(c0, c1);
+    let det = dot(c0, cof0);
+    let adj_n = cof0 * normal.x + cof1 * normal.y + cof2 * normal.z;
+    let raw_n = select(adj_n, -adj_n, det < 0.0);
+    let n_len = length(raw_n);
+    out.world_pos = world_pos.xyz;
+    out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
+    out.uv = uv;
+    out.flags = flags;
+    let shadow_mode = pc.obj_flags.w;
+    if (shadow_mode < 0.5) {
+        out.clip_pos = scene.light_view_proj * world_pos;
+    } else {
+        let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 7u);
+        if (shadow_mode < 1.5) {
+            out.clip_pos = local_shadows.tile_mat[tile_idx] * world_pos;
+        } else {
+            let hemi = select(-1.0, 1.0, shadow_mode < 2.5);
+            let rel = (local_shadows.tile_mat[tile_idx] * world_pos).xyz;
+            let dist = length(rel);
+            let dir = rel / max(dist, 1e-5);
+            let dir_z = dir.z * hemi;
+            let denom = max(dir_z + 1.0, 0.1);
+            let p_xy = dir.xy / denom;
+            let params = local_shadows.tile_params[tile_idx];
+            let lin_depth = clamp((dist - params.z) / max(params.w - params.z, 1e-4), 0.0, 1.0);
+            let out_z = select(lin_depth, -2.0, dir_z < -0.15);
+            out.clip_pos = vec4<f32>(p_xy.x, p_xy.y, out_z, 1.0);
+        }
+    }
+    return out;
+}
+
+fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+    let an = abs(n);
+    if (an.y >= an.x && an.y >= an.z) {
+        return world_pos.xz;
+    }
+    if (an.x >= an.z) {
+        return world_pos.zy;
+    }
+    return world_pos.xy;
+}
+
+@fragment
+fn fs_shadow_alpha(in: ShadowAlphaVsOut) {
+    let flag_bits = u32(max(in.flags, 0.0) + 0.5);
+    let has_uv = (flag_bits & 2u) != 0u;
+    let n_geom = normalize(in.world_normal);
+    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
+    let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
+    let sampled_a = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset).a;
+    let alpha = material.albedo_tint.a * material.alpha_params.x * select(1.0, sampled_a, material.tex_flags.x > 0.5);
+    if (alpha < material.alpha_params.z) {
+        discard;
+    }
+}
+"#;
+
 pub const GRID_WGSL: &str = r#"
 struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -2284,6 +2431,122 @@ fn fs_outline() -> @location(0) vec4<f32> {
 }
 "#;
 
+pub const OUTLINE_ALPHA_WGSL: &str = r#"
+struct OutlinePushConstants {
+    model: mat4x4<f32>,
+};
+
+var<immediate> pc: OutlinePushConstants;
+
+struct OutlineUniform {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    outline_color: vec4<f32>,
+    screen_params: vec4<f32>,
+};
+
+struct MaterialUniform {
+    albedo_tint: vec4<f32>,
+    emission_color_strength: vec4<f32>,
+    tex_flags: vec4<f32>,
+    alpha_params: vec4<f32>,
+    ao_params: vec4<f32>,
+    uv_transform: vec4<f32>,
+    pbr_params: vec4<f32>,
+    channel_params: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> outline: OutlineUniform;
+
+@group(1) @binding(0)
+var<uniform> material: MaterialUniform;
+
+@group(1) @binding(1)
+var mat_sampler: sampler;
+
+@group(1) @binding(2)
+var albedo_tex: texture_2d<f32>;
+
+struct OutlineAlphaVsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) flags: f32,
+};
+
+@vertex
+fn vs_outline_alpha(
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(6) uv: vec2<f32>,
+    @location(7) flags: f32,
+) -> OutlineAlphaVsOut {
+    var out: OutlineAlphaVsOut;
+    let world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    let c0 = pc.model[0].xyz;
+    let c1 = pc.model[1].xyz;
+    let c2 = pc.model[2].xyz;
+    let cof0 = cross(c1, c2);
+    let cof1 = cross(c2, c0);
+    let cof2 = cross(c0, c1);
+    let det = dot(c0, cof0);
+    let adj_n = cof0 * normal.x + cof1 * normal.y + cof2 * normal.z;
+    let raw_n = select(adj_n, -adj_n, det < 0.0);
+    let n_len = length(raw_n);
+    var clip_pos = outline.view_proj * vec4<f32>(world_pos, 1.0);
+    clip_pos.z = clip_pos.z - 0.00015 * clip_pos.w;
+    out.clip_pos = clip_pos;
+    out.world_pos = world_pos;
+    out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
+    out.uv = uv;
+    out.flags = flags;
+    return out;
+}
+
+fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+    let an = abs(n);
+    if (an.y >= an.x && an.y >= an.z) {
+        return world_pos.xz;
+    }
+    if (an.x >= an.z) {
+        return world_pos.zy;
+    }
+    return world_pos.xy;
+}
+
+@fragment
+fn fs_outline_alpha(in: OutlineAlphaVsOut) -> @location(0) vec4<f32> {
+    let flag_bits = u32(max(in.flags, 0.0) + 0.5);
+    let has_uv = (flag_bits & 2u) != 0u;
+    let n_geom = normalize(in.world_normal);
+    let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
+    let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
+    let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
+    let alpha_scale = material.albedo_tint.a * material.alpha_params.x;
+    let has_albedo_tex = material.tex_flags.x > 0.5;
+    let center_a = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset).a;
+    let alpha = alpha_scale * select(1.0, center_a, has_albedo_tex);
+    let cutoff = material.alpha_params.z;
+    let duv = max(fwidth(mat_uv) * 2.0, vec2<f32>(0.002));
+    let a_px = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), lod_bias_offset).a;
+    let a_nx = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), lod_bias_offset).a;
+    let a_py = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), lod_bias_offset).a;
+    let a_ny = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), lod_bias_offset).a;
+    if (alpha < cutoff) {
+        discard;
+    }
+    let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
+    let uv_border = mat_uv.x < 0.015 || mat_uv.x > 0.985 || mat_uv.y < 0.015 || mat_uv.y > 0.985;
+    let is_edge = !has_albedo_tex || neighbor_min < cutoff || uv_border;
+    if (!is_edge) {
+        discard;
+    }
+    return outline.outline_color;
+}
+"#;
+
 pub const PARTICLE_WGSL: &str = r#"
 struct ParticleUniform {
     view_proj: mat4x4<f32>,
@@ -2369,8 +2632,9 @@ fn fs_debug_line(in: DebugLineVsOut) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL,
-        PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL, PBR_WGSL, SHADOW_WGSL,
+        DEBUG_LINE_WGSL, GRID_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL, OUTLINE_ALPHA_WGSL,
+        OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL, PBR_WGSL,
+        SHADOW_WGSL,
     };
     use crate::compile_wgsl;
 
@@ -2425,9 +2689,11 @@ mod tests {
         let cases = [
             (SHADOW_WGSL, "vs_shadow", "fs_shadow"),
             (LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow"),
+            (LIVE_SHADOW_ALPHA_WGSL, "vs_shadow_alpha", "fs_shadow_alpha"),
             (GRID_WGSL, "vs_grid", "fs_grid"),
             (PBR_WGSL, "vs_pbr", "fs_pbr"),
             (OUTLINE_WGSL, "vs_outline", "fs_outline"),
+            (OUTLINE_ALPHA_WGSL, "vs_outline_alpha", "fs_outline_alpha"),
             (PARTICLE_WGSL, "vs_particle", "fs_particle"),
             (DEBUG_LINE_WGSL, "vs_debug_line", "fs_debug_line"),
         ];

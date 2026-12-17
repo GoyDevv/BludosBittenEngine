@@ -176,21 +176,46 @@ impl ExplorerTreeCache {
                 stack.push((root_id, true, false));
             }
         }
-        while let Some((id, parent_visible, parent_locked)) = stack.pop() {
-            if effectively_visible.contains_key(&id) {
-                continue;
+        let drain_stack = |stack: &mut Vec<(u32, bool, bool)>,
+                           effectively_visible: &mut HashMap<u32, bool>,
+                           effectively_locked: &mut HashMap<u32, bool>| {
+            while let Some((id, parent_visible, parent_locked)) = stack.pop() {
+                if effectively_visible.contains_key(&id) {
+                    continue;
+                }
+                let Some(&idx) = index_by_id.get(&id) else {
+                    continue;
+                };
+                let node = &scene.nodes[idx];
+                let eff_vis = parent_visible && node.visible;
+                let eff_lock = parent_locked || node.locked;
+                effectively_visible.insert(id, eff_vis);
+                effectively_locked.insert(id, eff_lock);
+                if let Some(children) = children_by_parent.get(&Some(id)) {
+                    for &child_id in children.iter().rev() {
+                        stack.push((child_id, eff_vis, eff_lock));
+                    }
+                }
             }
-            let Some(&idx) = index_by_id.get(&id) else {
-                continue;
-            };
-            let node = &scene.nodes[idx];
-            let eff_vis = parent_visible && node.visible;
-            let eff_lock = parent_locked || node.locked;
-            effectively_visible.insert(id, eff_vis);
-            effectively_locked.insert(id, eff_lock);
-            if let Some(children) = children_by_parent.get(&Some(id)) {
-                for &child_id in children.iter().rev() {
-                    stack.push((child_id, eff_vis, eff_lock));
+        };
+        drain_stack(&mut stack, &mut effectively_visible, &mut effectively_locked);
+        if effectively_visible.len() < len {
+            for node in &scene.nodes {
+                if !effectively_visible.contains_key(&node.id)
+                    && node
+                        .parent_id
+                        .map_or(true, |pid| !index_by_id.contains_key(&pid))
+                {
+                    stack.push((node.id, true, false));
+                }
+            }
+            drain_stack(&mut stack, &mut effectively_visible, &mut effectively_locked);
+            if effectively_visible.len() < len {
+                for node in &scene.nodes {
+                    if !effectively_visible.contains_key(&node.id) {
+                        effectively_visible.insert(node.id, node.visible);
+                        effectively_locked.insert(node.id, node.locked);
+                    }
                 }
             }
         }
@@ -1679,6 +1704,7 @@ pub fn render_explorer_card_with_state(
                     pointer_pos: i.pointer.interact_pos(),
                     pointer_released: i.pointer.primary_released(),
                 });
+                let mut rendered_renaming_row = false;
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
                     ScrollArea::vertical()
@@ -1689,6 +1715,9 @@ pub fn render_explorer_card_with_state(
                             ui.set_max_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
                             for row in &flat_rows[row_range] {
+                                if renaming_id == Some(row.id) {
+                                    rendered_renaming_row = true;
+                                }
                                 ui.push_id(row.id, |ui| {
                                     render_tree_node(
                                         studio,
@@ -1708,6 +1737,11 @@ pub fn render_explorer_card_with_state(
                 });
 
                 studio.rename_node_buf = rename_buf;
+                if let Some(rename_id) = renaming_id {
+                    if !rendered_renaming_row || !cache.contains(rename_id) {
+                        studio.renaming_node_id = None;
+                    }
+                }
 
                 if let Some((node_id, anchor_pos, opened_at)) = actions.open_context_menu {
                     state.context_menu = Some(ExplorerContextMenuState {
@@ -2869,6 +2903,42 @@ mod tests {
         let (_, out) = run_explorer_frame(&mut studio, &mut state, &ctx, 1.0, vec![]);
         let rendered_parts = count_text_shapes(&out.shapes, "House");
         assert!(rendered_parts > 0 && rendered_parts < 40);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explorer_tree_cache_seeds_orphan_node_visibility_and_lock() {
+        let root = temp_dir("cache_orphan");
+        let mut studio = BbeStudioUi::new(root.clone());
+
+        let orphan_vis = studio.scene.add_node(NodeKind::Mesh3D, None);
+        if let Some(n) = studio.scene.node_by_id_mut(orphan_vis) {
+            n.parent_id = Some(999_991);
+            n.visible = true;
+            n.locked = false;
+        }
+
+        let orphan_locked = studio.scene.add_node(NodeKind::Node3D, None);
+        if let Some(n) = studio.scene.node_by_id_mut(orphan_locked) {
+            n.parent_id = Some(999_992);
+            n.visible = false;
+            n.locked = true;
+        }
+
+        let orphan_child = studio.scene.add_node(NodeKind::Mesh3D, Some(orphan_locked));
+        if let Some(n) = studio.scene.node_by_id_mut(orphan_child) {
+            n.visible = true;
+            n.locked = false;
+        }
+
+        let cache = ExplorerTreeCache::build(&studio.scene);
+        assert!(cache.is_effectively_visible(orphan_vis));
+        assert!(!cache.is_effectively_locked(orphan_vis));
+        assert!(!cache.is_effectively_visible(orphan_locked));
+        assert!(cache.is_effectively_locked(orphan_locked));
+        assert!(!cache.is_effectively_visible(orphan_child));
+        assert!(cache.is_effectively_locked(orphan_child));
 
         let _ = std::fs::remove_dir_all(&root);
     }
