@@ -8,6 +8,7 @@ use bbe_assets::mesh_import::{
 use bbe_core::Vec3;
 use bbe_editor_ui::file_browser::{FileBrowserAction, FileBrowserEntry};
 use bbe_editor_ui::settings::StudioSettings;
+use bbe_editor_ui::model::UndoStack;
 use bbe_editor_ui::{
     BbeStudioUi, BodyType3D, ColliderShapeKind, CullMode, ImportProgressState, ImportRequestKind,
     NodeKind, SceneDocument, SceneNode, ScriptTab, ShadingMode, StudioAction, StudioFrameOutput,
@@ -315,6 +316,35 @@ struct SendBackend(super::LiveBackend);
 #[cfg(target_os = "android")]
 unsafe impl Send for SendBackend {}
 
+fn world_to_local_trs(
+    world_pos: [f32; 3],
+    world_rot_deg: [f32; 3],
+    world_scale: [f32; 3],
+    parent_pos: [f32; 3],
+    parent_rot_deg: [f32; 3],
+    parent_scale: [f32; 3],
+) -> ([f32; 3], [f32; 3], [f32; 3]) {
+    let pq = euler_yxz_deg_to_quat(parent_rot_deg);
+    let pq_inv = pq.conjugate();
+    let dp = Vec3::from_array(world_pos) - Vec3::from_array(parent_pos);
+    let unrot = pq_inv * dp;
+    let safe_div = |a: f32, b: f32| if b.abs() > 1e-6 { a / b } else { a };
+    let local_pos = [
+        safe_div(unrot.x, parent_scale[0]),
+        safe_div(unrot.y, parent_scale[1]),
+        safe_div(unrot.z, parent_scale[2]),
+    ];
+    let wq = euler_yxz_deg_to_quat(world_rot_deg);
+    let lq = (pq_inv * wq).normalize();
+    let local_rot = quat_to_euler_yxz_deg(lq);
+    let local_scale = [
+        safe_div(world_scale[0], parent_scale[0]),
+        safe_div(world_scale[1], parent_scale[1]),
+        safe_div(world_scale[2], parent_scale[2]),
+    ];
+    (local_pos, local_rot, local_scale)
+}
+
 fn spot_direction_from_euler(rot_deg: [f32; 3]) -> [f32; 3] {
     let (sp, cp) = rot_deg[0].to_radians().sin_cos();
     let (sy, cy) = rot_deg[1].to_radians().sin_cos();
@@ -583,6 +613,10 @@ struct StudioHost {
     saved_playtest_doc: Option<SceneDocument>,
     saved_playtest_scene_name: Option<String>,
     saved_playtest_dirty: bool,
+    saved_playtest_undo_stack: Option<UndoStack>,
+    saved_playtest_multi_selected: Option<HashSet<u32>>,
+    saved_playtest_collapsed_nodes: Option<HashSet<u32>>,
+    saved_playtest_script_tab: Option<ScriptTab>,
     pending_storage_root: Option<PathBuf>,
     stop_audio_requested: bool,
     playtest_pointers: HashMap<i32, (f32, f32)>,
@@ -640,6 +674,10 @@ impl StudioHost {
             saved_playtest_doc: None,
             saved_playtest_scene_name: None,
             saved_playtest_dirty: false,
+            saved_playtest_undo_stack: None,
+            saved_playtest_multi_selected: None,
+            saved_playtest_collapsed_nodes: None,
+            saved_playtest_script_tab: None,
             pending_storage_root: None,
             stop_audio_requested: false,
             playtest_pointers: HashMap::new(),
@@ -1867,6 +1905,7 @@ impl StudioHost {
                             std::fs::read_to_string(&p).map_err(|e| e.to_string())
                         }) {
                             Ok(contents) => {
+                                self.ui.push_undo();
                                 self.ui.script_mode_active = true;
                                 self.ui.active_script_tab = ScriptTab::Main;
                                 self.ui.scene.main_script = contents;
@@ -1912,7 +1951,7 @@ impl StudioHost {
                     self.spawn_background_model_import(rel_path, abs_path);
                 }
                 FileBrowserAction::AssignMeshToSelected(rel_path) => {
-                    let target_ids: Vec<u32> = self
+                    let mesh_selected: Vec<u32> = self
                         .ui
                         .scene
                         .effective_selected_ids()
@@ -1924,10 +1963,22 @@ impl StudioHost {
                                 .is_some_and(|n| n.kind.is_3d_mesh())
                         })
                         .collect();
-                    if target_ids.is_empty() {
+                    if mesh_selected.is_empty() {
                         self.ui
                             .file_browser
                             .set_status_toast("Select a 3D node first", toast_exp);
+                        continue;
+                    }
+                    let target_ids: Vec<u32> = mesh_selected
+                        .into_iter()
+                        .filter(|&id| !self.ui.scene.is_effectively_locked(id))
+                        .collect();
+                    if target_ids.is_empty() {
+                        self.ui
+                            .file_browser
+                            .set_status_toast("Selected node is locked", toast_exp);
+                        self.ui
+                            .log_warn("Cannot assign mesh: selected node is locked");
                         continue;
                     }
                     let abs_res = self
@@ -2731,19 +2782,48 @@ impl StudioHost {
             .scene
             .nodes
             .iter()
-            .find(|n| matches!(n.kind, NodeKind::SunLight | NodeKind::DirectionalLight))
+            .find(|n| {
+                matches!(n.kind, NodeKind::SunLight | NodeKind::DirectionalLight)
+                    && self.ui.scene.is_effectively_visible(n.id)
+                    && n.light.enabled
+            })
+            .or_else(|| {
+                self.ui
+                    .scene
+                    .nodes
+                    .iter()
+                    .find(|n| matches!(n.kind, NodeKind::SunLight | NodeKind::DirectionalLight))
+            })
         {
-            params.sun_enabled = self.ui.scene.is_effectively_visible(sun.id) && sun.light.enabled;
+            let sun_vis = self.ui.scene.is_effectively_visible(sun.id) && sun.light.enabled;
+            params.sun_enabled = sun_vis;
             params.sun_intensity = sun.light.intensity;
-            params.sun_color = sun.light.color;
-            params.cast_shadows = sun.light.cast_shadows && self.ui.project_settings.shadows_enabled;
+            params.sun_color = if sun_vis {
+                sun.light.color
+            } else {
+                [1.0, 0.96, 0.90]
+            };
+            if sun.kind == NodeKind::DirectionalLight {
+                let wt = self.ui.scene.world_transform(sun.id);
+                let ray = spot_direction_from_euler(wt.rotation_deg);
+                let to_sun = [-ray[0], -ray[1], -ray[2]];
+                let az_deg = to_sun[2].atan2(to_sun[0]).to_degrees().rem_euclid(360.0);
+                let elev = to_sun[1].clamp(-1.0, 1.0).asin();
+                let tod = ((elev / std::f32::consts::TAU + 0.25) * 24.0).rem_euclid(24.0);
+                params.sun_angle_deg = az_deg;
+                params.time_of_day_hours = tod;
+            }
+            params.cast_shadows = sun.light.cast_shadows
+                && self.ui.settings.shadow_enabled
+                && self.ui.project_settings.shadows_enabled;
             params.shadow_bias = sun.light.shadow_bias.clamp(0.00005, 0.05);
-            params.shadow_distance = sun.light.shadow_distance.clamp(12.0, 120.0);
+            params.shadow_distance = sun.light.shadow_distance.clamp(4.0, 500.0);
         } else {
             params.sun_enabled = true;
             params.sun_intensity = 1.0;
-            params.sun_color = [1.0, 0.96, 0.88];
-            params.cast_shadows = self.ui.project_settings.shadows_enabled;
+            params.sun_color = [1.0, 0.96, 0.90];
+            params.cast_shadows =
+                self.ui.settings.shadow_enabled && self.ui.project_settings.shadows_enabled;
             params.shadow_bias = self.ui.project_settings.shadow_bias.clamp(0.0001, 0.02);
             params.shadow_distance = self.ui.project_settings.shadow_distance.clamp(12.0, 120.0);
         }
@@ -2822,7 +2902,9 @@ impl StudioHost {
                     spot_angle_deg,
                     inner_cone_cos,
                     is_lite: node.light.is_lite || node.kind.is_lite_light(),
-                    cast_shadows: node.light.cast_shadows && self.ui.project_settings.shadows_enabled,
+                    cast_shadows: node.light.cast_shadows
+                        && self.ui.settings.shadow_enabled
+                        && self.ui.project_settings.shadows_enabled,
                     shadow_bias: node.light.shadow_bias,
                     shadow_range: node.light.shadow_distance.min(node.light.range),
                     shadow_resolution: node.light.shadow_resolution,
@@ -3650,10 +3732,10 @@ impl StudioHost {
                 if node.kind == NodeKind::Script {
                     if self.ui.scene.is_effectively_visible(node.id) {
                         let target_id = node.parent_id.map(u64::from).unwrap_or(nid);
-                        scene.node_scripts.insert(target_id, node.script_source.clone());
+                        scene.node_scripts.push((target_id, node.script_source.clone()));
                     }
                 } else {
-                    scene.node_scripts.insert(nid, node.script_source.clone());
+                    scene.node_scripts.push((nid, node.script_source.clone()));
                 }
             }
             if node.kind == NodeKind::Node3D
@@ -3763,6 +3845,8 @@ impl StudioHost {
                         angular_damping: node.physics.angular_damping,
                         ccd_enabled: node.physics.ccd_enabled,
                         lock_rotation: node.physics.lock_rotation,
+                        freeze_position: node.physics.freeze_position,
+                        freeze_rotation: node.physics.freeze_rotation,
                         collider_enabled: node.collider.enabled,
                         collider_shape,
                         collider_size: node.collider.size,
@@ -3838,6 +3922,8 @@ impl StudioHost {
                         angular_damping: node.physics.angular_damping,
                         ccd_enabled: node.physics.ccd_enabled,
                         lock_rotation: node.physics.lock_rotation,
+                        freeze_position: node.physics.freeze_position,
+                        freeze_rotation: node.physics.freeze_rotation,
                         collider_enabled: node.collider.enabled,
                         collider_shape,
                         collider_size: node.collider.size,
@@ -3863,6 +3949,10 @@ impl StudioHost {
                         near_clip: node.camera.near_clip,
                         far_clip: node.camera.far_clip,
                         cull_mask: node.camera.cull_mask,
+                        orthographic: node.camera.orthographic,
+                        ortho_size: node.camera.ortho_size,
+                        clear_color: node.camera.clear_color,
+                        priority: node.camera.priority,
                         is_main: node.camera.is_active,
                         enabled: self.ui.scene.is_effectively_visible(node.id),
                     });
@@ -4244,9 +4334,7 @@ impl StudioHost {
                         self.ui.playtest_paused = false;
                         continue;
                     }
-                    self.saved_playtest_doc = Some(self.ui.scene.clone());
-                    self.saved_playtest_scene_name = Some(self.ui.active_scene_name.clone());
-                    self.saved_playtest_dirty = self.ui.dirty;
+                    self.snapshot_playtest_editor_state();
                     self.sync_scene_metadata_for_playtest(scene);
                     let script = self.ui.scene.main_script.clone();
                     let msg = scene.set_playtest_mode(true, &script);
@@ -4255,15 +4343,7 @@ impl StudioHost {
                         self.ui.playtest_running = false;
                         self.ui.playtest_paused = false;
                         self.clear_playtest_runtime_state(scene);
-                        if let Some(doc) = self.saved_playtest_doc.take() {
-                            self.ui.scene = doc;
-                        }
-                        if let Some(name) = self.saved_playtest_scene_name.take() {
-                            self.ui.active_scene_name = name;
-                        }
-                        self.ui.dirty = self.saved_playtest_dirty;
-                        self.saved_playtest_dirty = false;
-                        self.revalidate_selected_node();
+                        self.restore_playtest_editor_state();
                     }
                 }
                 StudioAction::PausePlaytest => {
@@ -4272,15 +4352,7 @@ impl StudioHost {
                 StudioAction::StopPlaytest => {
                     let _ = scene.set_playtest_mode(false, "");
                     self.clear_playtest_runtime_state(scene);
-                    if let Some(doc) = self.saved_playtest_doc.take() {
-                        self.ui.scene = doc;
-                    }
-                    if let Some(name) = self.saved_playtest_scene_name.take() {
-                        self.ui.active_scene_name = name;
-                    }
-                    self.ui.dirty = self.saved_playtest_dirty;
-                    self.saved_playtest_dirty = false;
-                    self.revalidate_selected_node();
+                    self.restore_playtest_editor_state();
                 }
                 StudioAction::UiInputAxis(ax, ay) => {
                     scene.input_x = if ax.is_finite() {
@@ -4532,10 +4604,17 @@ impl StudioHost {
         let mut updated_roots: Vec<u32> = Vec::new();
         for (&nid, &(pos, rot, scale)) in &scene.non_mesh_physics_transforms {
             let uid = nid as u32;
+            let parent_id = self.ui.scene.node_by_id(uid).and_then(|n| n.parent_id);
+            let (lpos, lrot, lscale) = if let Some(pid) = parent_id {
+                let pwt = self.ui.scene.world_transform(pid);
+                world_to_local_trs(pos, rot, scale, pwt.position, pwt.rotation_deg, pwt.scale)
+            } else {
+                (pos, rot, scale)
+            };
             if let Some(node) = self.ui.scene.node_by_id_mut(uid) {
-                node.transform.position = pos;
-                node.transform.rotation_deg = rot;
-                node.transform.scale = scale;
+                node.transform.position = lpos;
+                node.transform.rotation_deg = lrot;
+                node.transform.scale = lscale;
                 updated_roots.push(uid);
             }
         }
@@ -4554,14 +4633,63 @@ impl StudioHost {
         for obj in &scene.params.objects {
             let uid = obj.id as u32;
             if !self.has_ancestor_with_enabled_model_collider(uid) {
+                let parent_id = self.ui.scene.node_by_id(uid).and_then(|n| n.parent_id);
+                let (lpos, lrot, lscale) = if let Some(pid) = parent_id {
+                    let pwt = self.ui.scene.world_transform(pid);
+                    world_to_local_trs(
+                        obj.position,
+                        obj.rotation_deg,
+                        obj.scale,
+                        pwt.position,
+                        pwt.rotation_deg,
+                        pwt.scale,
+                    )
+                } else {
+                    (obj.position, obj.rotation_deg, obj.scale)
+                };
                 if let Some(node) = self.ui.scene.node_by_id_mut(uid) {
-                    node.transform.position = obj.position;
-                    node.transform.rotation_deg = obj.rotation_deg;
-                    node.transform.scale = obj.scale;
+                    node.transform.position = lpos;
+                    node.transform.rotation_deg = lrot;
+                    node.transform.scale = lscale;
                 }
             }
         }
         self.ui.scene.environment.time_of_day = scene.params.time_of_day_hours;
+    }
+
+    fn snapshot_playtest_editor_state(&mut self) {
+        self.saved_playtest_doc = Some(self.ui.scene.clone());
+        self.saved_playtest_scene_name = Some(self.ui.active_scene_name.clone());
+        self.saved_playtest_dirty = self.ui.dirty;
+        self.saved_playtest_undo_stack = Some(self.ui.undo_stack.clone());
+        self.saved_playtest_multi_selected =
+            Some(self.ui.explorer_state.multi_selected_ids.clone());
+        self.saved_playtest_collapsed_nodes = Some(self.ui.collapsed_nodes.clone());
+        self.saved_playtest_script_tab = Some(self.ui.active_script_tab);
+    }
+
+    fn restore_playtest_editor_state(&mut self) {
+        if let Some(doc) = self.saved_playtest_doc.take() {
+            self.ui.scene = doc;
+        }
+        if let Some(name) = self.saved_playtest_scene_name.take() {
+            self.ui.active_scene_name = name;
+        }
+        if let Some(undo_stack) = self.saved_playtest_undo_stack.take() {
+            self.ui.undo_stack = undo_stack;
+        }
+        if let Some(multi) = self.saved_playtest_multi_selected.take() {
+            self.ui.explorer_state.multi_selected_ids = multi;
+        }
+        if let Some(collapsed) = self.saved_playtest_collapsed_nodes.take() {
+            self.ui.collapsed_nodes = collapsed;
+        }
+        if let Some(tab) = self.saved_playtest_script_tab.take() {
+            self.ui.active_script_tab = tab;
+        }
+        self.ui.dirty = self.saved_playtest_dirty;
+        self.saved_playtest_dirty = false;
+        self.revalidate_selected_node();
     }
 
     fn consume_stop_audio_requested(&mut self) -> bool {
@@ -4979,7 +5107,7 @@ impl StudioHost {
             scene.environment_id = self.ui.scene.environment_id().map(|id| id as u64);
             scene.locked_ids.clear();
             for n in &self.ui.scene.nodes {
-                if n.locked {
+                if self.ui.scene.is_effectively_locked(n.id) {
                     scene.locked_ids.insert(n.id as u64);
                 }
             }
@@ -5019,15 +5147,7 @@ impl StudioHost {
                     self.ui.playtest_running = false;
                     self.ui.playtest_paused = false;
                     self.clear_playtest_runtime_state(&mut scene);
-                    if let Some(doc) = self.saved_playtest_doc.take() {
-                        self.ui.scene = doc;
-                    }
-                    if let Some(name) = self.saved_playtest_scene_name.take() {
-                        self.ui.active_scene_name = name;
-                    }
-                    self.ui.dirty = self.saved_playtest_dirty;
-                    self.saved_playtest_dirty = false;
-                    self.revalidate_selected_node();
+                    self.restore_playtest_editor_state();
                     self.ui.bump_scene_revision();
                     self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_gizmo_selection_state(&mut scene.params);
@@ -5617,6 +5737,10 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioAutoSave<'lo
                         if host.ui.storage.save_scene(&proj, &scene_name, &doc).is_ok() {
                             host.saved_playtest_dirty = false;
                             host.ui.dirty = false;
+                            host.ui.undo_stack.mark_saved();
+                            if let Some(saved_undo) = host.saved_playtest_undo_stack.as_mut() {
+                                saved_undo.mark_saved();
+                            }
                         }
                     }
                 }
@@ -6123,9 +6247,9 @@ mod tests {
         assert!(scene.params.focus_target_goal.is_none());
 
         host.sync_scene_metadata_for_playtest(&mut scene);
-        assert!(scene.node_scripts.contains_key(&u64::from(cube_id)));
-        assert!(!scene.node_scripts.contains_key(&u64::from(script_id)));
-        assert!(!scene.node_scripts.contains_key(&u64::from(hidden_script_id)));
+        assert!(scene.node_scripts.iter().any(|(nid, _)| *nid == u64::from(cube_id)));
+        assert!(!scene.node_scripts.iter().any(|(nid, _)| *nid == u64::from(script_id)));
+        assert!(!scene.node_scripts.iter().any(|(nid, _)| *nid == u64::from(hidden_script_id)));
     }
 
     #[test]
@@ -7211,5 +7335,105 @@ f 5 7 8
         assert!(scene.materials.len() >= 9);
         assert!(scene.textures.len() >= 12);
         assert!(scene.root_scale > 0.5 && scene.root_scale <= 2.0);
+    }
+
+    #[test]
+    fn wave2a_freeze_camera_undo_restore_local_writeback_and_locks() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+
+        let parent_id = host.ui.scene.add_node(NodeKind::Node3D, None);
+        if let Some(p) = host.ui.scene.node_by_id_mut(parent_id) {
+            p.transform.position = [10.0, 0.0, 0.0];
+            p.transform.scale = [2.0, 2.0, 2.0];
+            p.locked = true;
+        }
+        let child_id = host.ui.scene.add_node(NodeKind::Cube, Some(parent_id));
+        if let Some(c) = host.ui.scene.node_by_id_mut(child_id) {
+            c.physics.enabled = true;
+            c.physics.freeze_position = [true, false, true];
+            c.physics.freeze_rotation = [false, true, false];
+        }
+        let s1 = host.ui.scene.add_node(NodeKind::Script, Some(child_id));
+        if let Some(n) = host.ui.scene.node_by_id_mut(s1) {
+            n.script_source = "on once { set_ui_value(1, 1.0) }".to_string();
+        }
+        let s2 = host.ui.scene.add_node(NodeKind::Script, Some(child_id));
+        if let Some(n) = host.ui.scene.node_by_id_mut(s2) {
+            n.script_source = "on once { set_ui_value(2, 2.0) }".to_string();
+        }
+        let cam_id = host.ui.scene.add_node(NodeKind::Camera, None);
+        if let Some(cam) = host.ui.scene.node_by_id_mut(cam_id) {
+            cam.camera.orthographic = true;
+            cam.camera.ortho_size = 7.5;
+            cam.camera.clear_color = [0.1, 0.2, 0.3];
+            cam.camera.priority = 5;
+        }
+
+        host.sync_scene_metadata_for_playtest(&mut scene);
+        let phys = scene.physics_configs.get(&(child_id as u64)).expect("physics config");
+        assert_eq!(phys.freeze_position, [true, false, true]);
+        assert_eq!(phys.freeze_rotation, [false, true, false]);
+        let child_scripts: Vec<&String> = scene
+            .node_scripts
+            .iter()
+            .filter(|(nid, _)| *nid == child_id as u64)
+            .map(|(_, s)| s)
+            .collect();
+        assert_eq!(child_scripts.len(), 2);
+        let cam_cfg = scene.camera_nodes.get(&(cam_id as u64)).expect("camera config");
+        assert!(cam_cfg.orthographic);
+        assert!((cam_cfg.ortho_size - 7.5).abs() < 1e-5);
+        assert_eq!(cam_cfg.clear_color, [0.1, 0.2, 0.3]);
+        assert_eq!(cam_cfg.priority, 5);
+
+        let mut obj = super::LiveSceneObject::default();
+        obj.id = child_id as u64;
+        obj.position = [14.0, 2.0, 0.0];
+        obj.rotation_deg = [0.0, 0.0, 0.0];
+        obj.scale = [4.0, 2.0, 2.0];
+        scene.params.objects = vec![obj];
+        host.apply_playtest_outputs(&mut scene);
+        let child_local = host.ui.scene.node_by_id(child_id).unwrap().transform.clone();
+        assert!((child_local.position[0] - 2.0).abs() < 1e-4);
+        assert!((child_local.position[1] - 1.0).abs() < 1e-4);
+        assert!((child_local.scale[0] - 2.0).abs() < 1e-4);
+
+        host.ui.push_undo();
+        host.ui.explorer_state.multi_selected_ids.insert(child_id);
+        host.ui.collapsed_nodes.insert(parent_id);
+        host.ui.active_script_tab = super::ScriptTab::Node(s1);
+        host.snapshot_playtest_editor_state();
+        host.ui.undo_stack.clear();
+        host.ui.explorer_state.multi_selected_ids.clear();
+        host.ui.collapsed_nodes.clear();
+        host.ui.active_script_tab = super::ScriptTab::Main;
+        host.restore_playtest_editor_state();
+        assert!(host.ui.undo_stack.can_undo());
+        assert!(host.ui.explorer_state.multi_selected_ids.contains(&child_id));
+        assert!(host.ui.collapsed_nodes.contains(&parent_id));
+        assert_eq!(host.ui.active_script_tab, super::ScriptTab::Node(s1));
+
+        host.ui.selected_node_id = Some(child_id);
+        host.ui.scene.selected_id = Some(child_id);
+        host.ui
+            .pending_file_actions
+            .push(super::FileBrowserAction::AssignMeshToSelected("models/locked.glb".to_string()));
+        host.process_file_browser_actions();
+        assert!(host.ui.scene.node_by_id(child_id).unwrap().mesh.mesh_path.is_none());
+
+        host.ui.scene.nodes.retain(|n| n.kind != NodeKind::SunLight);
+        let dl_id = host.ui.scene.add_node(NodeKind::DirectionalLight, None);
+        if let Some(dl) = host.ui.scene.node_by_id_mut(dl_id) {
+            dl.transform.rotation_deg = [35.0, 45.0, 0.0];
+            dl.light.cast_shadows = true;
+        }
+        host.ui.settings.shadow_enabled = false;
+        host.ui.project_settings.shadows_enabled = true;
+        host.sync_playtest_live_edits(&mut scene);
+        assert!(!scene.params.cast_shadows);
+        host.ui.settings.shadow_enabled = true;
+        host.sync_playtest_live_edits(&mut scene);
+        assert!(scene.params.cast_shadows);
     }
 }

@@ -669,9 +669,9 @@ fn vs_pbr(
     let is_custom_mesh = pc.obj_flags.y > 0.5;
     out.base_color = select(base_color * pc.base_color_metallic.xyz, pc.base_color_metallic.xyz, is_custom_mesh);
     out.vertex_color = select(vec3<f32>(1.0, 1.0, 1.0), base_color, is_custom_mesh);
-    out.metallic = metallic * pc.base_color_metallic.w;
-    out.roughness = roughness * pc.emissive_roughness.w;
-    out.emissive = emissive + pc.emissive_roughness.xyz;
+    out.metallic = select(metallic * pc.base_color_metallic.w, pc.base_color_metallic.w, is_custom_mesh);
+    out.roughness = select(roughness * pc.emissive_roughness.w, pc.emissive_roughness.w, is_custom_mesh);
+    out.emissive = select(emissive + pc.emissive_roughness.xyz, pc.emissive_roughness.xyz, is_custom_mesh);
     out.light_clip = scene.light_view_proj * vec4<f32>(world_pos + n_vs * normal_bias, 1.0);
     out.uv = uv;
     let raw_flags = u32(max(flags, 0.0) + 0.5);
@@ -1419,9 +1419,9 @@ fn vs_pbr(
     let is_custom_mesh = pc.obj_flags.y > 0.5;
     out.base_color = select(base_color * pc.base_color_metallic.xyz, pc.base_color_metallic.xyz, is_custom_mesh);
     out.vertex_color = select(vec3<f32>(1.0, 1.0, 1.0), base_color, is_custom_mesh);
-    out.metallic = metallic * pc.base_color_metallic.w;
-    out.roughness = roughness * pc.emissive_roughness.w;
-    out.emissive = emissive + pc.emissive_roughness.xyz;
+    out.metallic = select(metallic * pc.base_color_metallic.w, pc.base_color_metallic.w, is_custom_mesh);
+    out.roughness = select(roughness * pc.emissive_roughness.w, pc.emissive_roughness.w, is_custom_mesh);
+    out.emissive = select(emissive + pc.emissive_roughness.xyz, pc.emissive_roughness.xyz, is_custom_mesh);
     out.light_clip = scene.light_view_proj * vec4<f32>(world_pos + n_vs * normal_bias, 1.0);
     out.uv = uv;
     let raw_flags = u32(max(flags, 0.0) + 0.5);

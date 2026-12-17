@@ -42,6 +42,8 @@ pub struct PhysicsBodyConfig {
     pub angular_damping: f32,
     pub ccd_enabled: bool,
     pub lock_rotation: bool,
+    pub freeze_position: [bool; 3],
+    pub freeze_rotation: [bool; 3],
     pub collider_enabled: bool,
     pub collider_shape: u8,
     pub collider_size: [f32; 3],
@@ -70,6 +72,8 @@ impl Default for PhysicsBodyConfig {
             angular_damping: 0.08,
             ccd_enabled: false,
             lock_rotation: false,
+            freeze_position: [false; 3],
+            freeze_rotation: [false; 3],
             collider_enabled: true,
             collider_shape: 0,
             collider_size: [0.0, 0.0, 0.0],
@@ -156,6 +160,7 @@ struct NodeScriptRuntime {
     on_repeat_arity: Option<u8>,
     on_update_arity: Option<u8>,
     on_trigger_arity: Option<u8>,
+    on_trigger_exit_arity: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +186,7 @@ pub struct PlaytestSession {
     on_repeat_arity: Option<u8>,
     on_update_arity: Option<u8>,
     on_trigger_arity: Option<u8>,
+    on_trigger_exit_arity: Option<u8>,
     main_arity: Option<u8>,
     pending_commands: Vec<HostCommand>,
     node_positions: HashMap<u64, [f32; 3]>,
@@ -214,6 +220,10 @@ impl PlaytestSession {
         let on_trigger_arity = module
             .fn_lookup
             .get("on_trigger")
+            .map(|&id| module.functions[id as usize].arity);
+        let on_trigger_exit_arity = module
+            .fn_lookup
+            .get("on_trigger_exit")
             .map(|&id| module.functions[id as usize].arity);
         let main_arity = module
             .fn_lookup
@@ -290,6 +300,8 @@ impl PlaytestSession {
                     d.angular_damping = snap.physics.angular_damping.clamp(0.0, 100.0);
                     d.ccd_enabled = snap.physics.ccd_enabled;
                     d.lock_rotations = snap.physics.lock_rotation;
+                    d.freeze_position = snap.physics.freeze_position;
+                    d.freeze_rotation = snap.physics.freeze_rotation;
                     d
                 }
             };
@@ -322,6 +334,7 @@ impl PlaytestSession {
             on_repeat_arity,
             on_update_arity,
             on_trigger_arity,
+            on_trigger_exit_arity,
             main_arity,
             pending_commands,
             node_positions,
@@ -365,6 +378,7 @@ impl PlaytestSession {
             let on_repeat_arity = module.fn_lookup.get("on_repeat").map(|&id| module.functions[id as usize].arity);
             let on_update_arity = module.fn_lookup.get("on_update").map(|&id| module.functions[id as usize].arity);
             let on_trigger_arity = module.fn_lookup.get("on_trigger").map(|&id| module.functions[id as usize].arity);
+            let on_trigger_exit_arity = module.fn_lookup.get("on_trigger_exit").map(|&id| module.functions[id as usize].arity);
             let mut vm = Vm::new(module);
             vm.set_elapsed_secs(self.elapsed_secs);
             for (&nid, &pos) in &self.node_positions {
@@ -386,6 +400,7 @@ impl PlaytestSession {
                 on_repeat_arity,
                 on_update_arity,
                 on_trigger_arity,
+                on_trigger_exit_arity,
             });
         }
         Ok(())
@@ -624,6 +639,7 @@ impl PlaytestSession {
         self.apply_commands_to_state_and_physics(&host_commands);
 
         let mut trigger_events = Vec::new();
+        let mut trigger_exit_events = Vec::new();
         let mut body_updates = Vec::with_capacity(self.physics_bodies.len());
         if !self.physics_bodies.is_empty() && clamped_dt > 0.0 {
             self.physics.step(clamped_dt);
@@ -642,13 +658,17 @@ impl PlaytestSession {
                 }
             }
             for (sensor_node_id, other_node_id, started) in self.physics.drain_sensor_events() {
-                if started && sensor_node_id != 0 && other_node_id != 0 && sensor_node_id != other_node_id {
+                if sensor_node_id != 0 && other_node_id != 0 && sensor_node_id != other_node_id {
                     let ev = TriggerEvent {
                         zone_node_id: sensor_node_id,
                         entered_node_id: other_node_id,
                     };
-                    if !trigger_events.contains(&ev) {
-                        trigger_events.push(ev);
+                    if started {
+                        if !trigger_events.contains(&ev) {
+                            trigger_events.push(ev);
+                        }
+                    } else if !trigger_exit_events.contains(&ev) {
+                        trigger_exit_events.push(ev);
                     }
                 }
             }
@@ -864,6 +884,93 @@ impl PlaytestSession {
                 }
             }
         }
+        if let Some(arity) = self.on_trigger_exit_arity {
+            for ev in &trigger_exit_events {
+                match arity {
+                    0 => {
+                        self.vm
+                            .call("on_trigger_exit", &[])
+                            .map_err(|err| format_vm_error("on_trigger_exit", err))?;
+                    }
+                    1 => {
+                        self.vm
+                            .call("on_trigger_exit", &[Value::from_f64(ev.entered_node_id as f64)])
+                            .map_err(|err| format_vm_error("on_trigger_exit", err))?;
+                    }
+                    2 => {
+                        self.vm
+                            .call(
+                                "on_trigger_exit",
+                                &[
+                                    Value::from_f64(ev.zone_node_id as f64),
+                                    Value::from_f64(ev.entered_node_id as f64),
+                                ],
+                            )
+                            .map_err(|err| format_vm_error("on_trigger_exit", err))?;
+                    }
+                    _ => {}
+                }
+            }
+            if !trigger_exit_events.is_empty() {
+                host_commands.extend(self.vm.drain_host_commands());
+            }
+        }
+        if !trigger_exit_events.is_empty() {
+            for ns in &mut self.node_scripts {
+                if let Some(arity) = ns.on_trigger_exit_arity {
+                    for ev in &trigger_exit_events {
+                        match arity {
+                            0 => {
+                                ns.vm
+                                    .call("on_trigger_exit", &[])
+                                    .map_err(|err| {
+                                        format!(
+                                            "Node #{}: {}",
+                                            ns.node_id,
+                                            format_vm_error("on_trigger_exit", err)
+                                        )
+                                    })?;
+                            }
+                            1 => {
+                                ns.vm
+                                    .call(
+                                        "on_trigger_exit",
+                                        &[Value::from_f64(ev.entered_node_id as f64)],
+                                    )
+                                    .map_err(|err| {
+                                        format!(
+                                            "Node #{}: {}",
+                                            ns.node_id,
+                                            format_vm_error("on_trigger_exit", err)
+                                        )
+                                    })?;
+                            }
+                            2 => {
+                                ns.vm
+                                    .call(
+                                        "on_trigger_exit",
+                                        &[
+                                            Value::from_f64(ev.zone_node_id as f64),
+                                            Value::from_f64(ev.entered_node_id as f64),
+                                        ],
+                                    )
+                                    .map_err(|err| {
+                                        format!(
+                                            "Node #{}: {}",
+                                            ns.node_id,
+                                            format_vm_error("on_trigger_exit", err)
+                                        )
+                                    })?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    for cmd in ns.vm.drain_host_commands() {
+                        host_commands.push(retarget_node_cmd(cmd, ns.node_id));
+                    }
+                }
+            }
+        }
         if trigger_cmd_start < host_commands.len() {
             let new_cmds = host_commands[trigger_cmd_start..].to_vec();
             self.apply_commands_to_state_and_physics(&new_cmds);
@@ -1063,16 +1170,20 @@ fn build_collider_desc(snap: &TransformSnapshot) -> ColliderDesc {
 
     let volume = (sx * sy * sz).max(0.01);
     collider.density = (snap.physics.mass.max(0.05) / volume).clamp(0.05, 500.0);
-    if snap.physics.collider_shape == 8 && snap.physics.effective_body_type() != 1 {
+    if snap.physics.effective_body_type() == 0 {
         collider.mass_override = Some(snap.physics.mass.max(0.01));
     }
     collider.restitution = snap.physics.restitution.clamp(0.0, 1.0);
     collider.friction = snap.physics.friction.clamp(0.0, 10.0);
     collider.is_sensor = snap.physics.is_sensor;
     collider.local_offset = Vec3::from_array(snap.physics.collider_offset);
-    collider.collision_layer = snap.physics.collision_layer;
+    collider.collision_layer = layer_index_to_mask(snap.physics.collision_layer);
     collider.collision_mask = snap.physics.collision_mask;
     collider
+}
+
+pub fn layer_index_to_mask(layer: u32) -> u32 {
+    1u32 << layer.clamp(1, 32).saturating_sub(1)
 }
 
 pub fn euler_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
@@ -1980,5 +2091,146 @@ on repeat(dt) {
             super::build_collider_desc(&cap_snap).shape,
             ColliderShape::CapsuleY { .. }
         ));
+    }
+
+    #[test]
+    fn layer_index_to_mask_and_dynamic_primitive_mass_override_work() {
+        assert_eq!(layer_index_to_mask(0), 1);
+        assert_eq!(layer_index_to_mask(1), 1);
+        assert_eq!(layer_index_to_mask(2), 1 << 1);
+        assert_eq!(layer_index_to_mask(5), 1 << 4);
+        assert_eq!(layer_index_to_mask(32), 1u32 << 31);
+        assert_eq!(layer_index_to_mask(99), 1u32 << 31);
+
+        let sphere_snap = TransformSnapshot {
+            id: 30,
+            position: [0.0, 2.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                body_type: 0,
+                mass: 6.25,
+                collider_shape: 2,
+                collision_layer: 3,
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        let col = super::build_collider_desc(&sphere_snap);
+        assert_eq!(col.mass_override, Some(6.25));
+        assert_eq!(col.collision_layer, 1 << 2);
+
+        let static_sphere = TransformSnapshot {
+            physics: PhysicsBodyConfig {
+                body_type: 1,
+                ..sphere_snap.physics.clone()
+            },
+            ..sphere_snap
+        };
+        assert!(super::build_collider_desc(&static_sphere).mass_override.is_none());
+    }
+
+    #[test]
+    fn sensor_collider_dispatches_on_trigger_exit_when_body_leaves() {
+        let src = r#"
+on trigger(zone, other) {
+    play_sound(11)
+}
+on trigger_exit(zone, other) {
+    play_sound(22)
+    log(other)
+}
+"#;
+        let snaps = vec![
+            TransformSnapshot {
+                id: 10,
+                position: [0.0, 2.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [2.0, 1.0, 2.0],
+                physics: PhysicsBodyConfig {
+                    enabled: true,
+                    is_static: true,
+                    body_type: 1,
+                    is_sensor: true,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+            TransformSnapshot {
+                id: 20,
+                position: [0.0, 5.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [0.5, 0.5, 0.5],
+                physics: PhysicsBodyConfig {
+                    enabled: true,
+                    is_static: false,
+                    body_type: 0,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+            TransformSnapshot {
+                id: 30,
+                position: [0.0, -5.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [20.0, 1.0, 20.0],
+                physics: PhysicsBodyConfig {
+                    enabled: true,
+                    is_static: true,
+                    body_type: 1,
+                    shape_kind: 2,
+                    ..PhysicsBodyConfig::default()
+                },
+            },
+        ];
+        let mut session = PlaytestSession::start(src, snaps).expect("start");
+        let mut saw_enter = false;
+        let mut saw_exit = false;
+        for _ in 0..120 {
+            let tick = session.step(1.0 / 60.0).expect("step");
+            if tick
+                .host_commands
+                .iter()
+                .any(|c| matches!(c, HostCommand::PlaySound { id: 11 }))
+            {
+                saw_enter = true;
+            }
+            if tick
+                .host_commands
+                .iter()
+                .any(|c| matches!(c, HostCommand::PlaySound { id: 22 }))
+            {
+                saw_exit = true;
+            }
+        }
+        assert!(saw_enter, "expected on_trigger on sensor enter");
+        assert!(saw_exit, "expected on_trigger_exit on sensor exit");
+    }
+
+    #[test]
+    fn playtest_forwards_freeze_position_and_rotation_axes() {
+        let snaps = vec![TransformSnapshot {
+            id: 40,
+            position: [0.0, 3.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                body_type: 0,
+                freeze_position: [false, true, false],
+                freeze_rotation: [true, true, true],
+                ..PhysicsBodyConfig::default()
+            },
+        }];
+        let mut session = PlaytestSession::start("on once { }", snaps).expect("start");
+        let mut last_y = 3.0f32;
+        for _ in 0..30 {
+            let tick = session.step(1.0 / 60.0).expect("step");
+            if let Some(u) = tick.body_updates.iter().find(|b| b.id == 40) {
+                last_y = u.position[1];
+            }
+        }
+        assert!(
+            (last_y - 3.0).abs() < 1e-3,
+            "expected frozen Y axis to hold body at y=3.0, got {last_y}"
+        );
     }
 }

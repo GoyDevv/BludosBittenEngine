@@ -473,6 +473,7 @@ pub fn render_3d_viewport_overlay(
                             )
                             .changed()
                         {
+                            studio.settings_dirty = true;
                             studio.bump_scene_revision();
                         }
                     });
@@ -1976,6 +1977,7 @@ pub fn render_screen_gui_overlay(
         props.clamp_to_viewport();
         let rect = ui_control_rect(vp_rect, &props);
         let fill = rgba_to_color32(props.color);
+        let alpha_factor = props.color[3].clamp(0.0, 1.0);
 
         match kind {
             NodeKind::UiPanel => {
@@ -2007,12 +2009,24 @@ pub fn render_screen_gui_overlay(
             }
             NodeKind::UiButton => {
                 let pressed = interactive_playtest && studio.pressed_ui_buttons.contains(&node_id);
-                let btn_fill = if pressed { Palette::ACCENT } else { fill };
+                let btn_fill = if pressed {
+                    Color32::from_rgba_unmultiplied(
+                        Palette::ACCENT.r(),
+                        Palette::ACCENT.g(),
+                        Palette::ACCENT.b(),
+                        (alpha_factor * 255.0).round() as u8,
+                    )
+                } else {
+                    fill
+                };
                 painter.rect_filled(rect, CornerRadius::same(5), btn_fill);
                 painter.rect_stroke(
                     rect,
                     CornerRadius::same(5),
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(80)),
+                    Stroke::new(
+                        1.0_f32,
+                        Color32::from_white_alpha((80.0 * alpha_factor).round() as u8),
+                    ),
                     egui::StrokeKind::Inside,
                 );
                 painter.text(
@@ -2027,7 +2041,12 @@ pub fn render_screen_gui_overlay(
                 painter.rect_filled(
                     rect,
                     CornerRadius::same(3),
-                    Color32::from_rgba_unmultiplied(0x11, 0x13, 0x18, 210),
+                    Color32::from_rgba_unmultiplied(
+                        0x11,
+                        0x13,
+                        0x18,
+                        (210.0 * alpha_factor).round() as u8,
+                    ),
                 );
                 let frac = props.value.clamp(0.0, 1.0);
                 let bar_w = rect.width() * frac;
@@ -2052,10 +2071,11 @@ pub fn render_screen_gui_overlay(
             NodeKind::UiJoystick => {
                 let radius = (rect.width().min(rect.height()) * 0.45).max(16.0);
                 let center = rect.center();
+                let bg_alpha = (165.0 * alpha_factor).round() as u8;
                 painter.circle(
                     center,
                     radius,
-                    Color32::from_rgba_unmultiplied(0x17, 0x1A, 0x22, 165),
+                    Color32::from_rgba_unmultiplied(0x17, 0x1A, 0x22, bg_alpha),
                     Stroke::new(1.5_f32, fill),
                 );
                 let knob_offset = if interactive_playtest {

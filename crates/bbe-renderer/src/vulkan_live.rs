@@ -423,6 +423,9 @@ pub struct PlaytestCameraOverride {
     pub near_clip: f32,
     pub far_clip: f32,
     pub cull_mask: u32,
+    pub orthographic: bool,
+    pub ortho_size: f32,
+    pub clear_color: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -977,10 +980,16 @@ impl LiveSceneParams {
             let target = pos + rot * Vec3::NEG_Z;
             let up = (rot * Vec3::Y).normalize_or_zero();
             let view = Mat4::look_at_rh(pos, target, if up.length_squared() > 1e-4 { up } else { Vec3::Y });
-            let near = cam.near_clip.clamp(0.05, 10.0);
-            let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
-            let fov = cam.fov_deg.clamp(20.0, 120.0).to_radians();
-            let proj = Mat4::perspective_rh(fov, asp, near, far);
+            let near = cam.near_clip.clamp(0.01, 10.0);
+            let far = cam.far_clip.clamp(0.5, 5000.0).max(near + 0.1);
+            let proj = if cam.orthographic {
+                let half_h = cam.ortho_size.clamp(0.1, 200.0);
+                let half_w = half_h * asp;
+                Mat4::orthographic_rh(-half_w, half_w, -half_h, half_h, near, far)
+            } else {
+                let fov = cam.fov_deg.clamp(20.0, 120.0).to_radians();
+                Mat4::perspective_rh(fov, asp, near, far)
+            };
             return (proj * view).to_cols_array_2d();
         }
         let camera_pos = self.camera_position();
@@ -1277,8 +1286,13 @@ impl ObjectPushConstants {
     pub fn for_primitive_overlay(ov: &SceneObjectMaterial) -> Self {
         Self {
             model: Mat4::IDENTITY.to_cols_array_2d(),
-            base_color_metallic: [ov.base_color[0], ov.base_color[1], ov.base_color[2], 1.0],
-            emissive_roughness: [0.0, 0.0, 0.0, 1.0],
+            base_color_metallic: [
+                ov.base_color[0],
+                ov.base_color[1],
+                ov.base_color[2],
+                ov.metallic,
+            ],
+            emissive_roughness: [0.0, 0.0, 0.0, ov.roughness],
             obj_flags: [if ov.receive_shadows { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
         }
     }
@@ -3787,7 +3801,7 @@ impl VulkanLiveRenderer {
             self.params.motion_blur_intensity = params.motion_blur_intensity;
             self.params.motion_blur_shutter = params.motion_blur_shutter;
             self.params.show_grid = params.show_grid;
-            self.params.active_camera_override = params.active_camera_override.clone();
+            self.params.active_camera_override = params.active_camera_override;
             self.params.viewport_rect_px = params.viewport_rect_px;
             self.params.camera_fov_deg = params.camera_fov_deg;
             self.params.camera_near = params.camera_near;
@@ -3815,6 +3829,12 @@ impl VulkanLiveRenderer {
             self.params.show_collider_wireframes = params.show_collider_wireframes;
             self.params.ui_pixels_per_point = params.ui_pixels_per_point;
             self.params.playtest_foreground = params.playtest_foreground;
+            if self.params.lights != params.lights {
+                self.params.lights.clone_from(&params.lights);
+                self.local_shadow_dirty = true;
+            }
+            self.params.sdfgi = params.sdfgi.clone();
+            self.params.volumetric_fog = params.volumetric_fog.clone();
             return;
         }
         self.set_params(params.clone());
@@ -5140,10 +5160,17 @@ impl VulkanLiveRenderer {
                     min_depth: 0.0,
                     max_depth: 1.0,
                 };
+                let clear_rgb = self
+                    .params
+                    .active_camera_override
+                    .and_then(|c| c.clear_color);
                 let scene_clears = [
                     vk::ClearValue {
                         color: vk::ClearColorValue {
-                            float32: [0.0, 0.0, 0.0, 1.0],
+                            float32: match clear_rgb {
+                                Some(rgb) => [rgb[0], rgb[1], rgb[2], 1.0],
+                                None => [0.0, 0.0, 0.0, 1.0],
+                            },
                         },
                     },
                     vk::ClearValue {
@@ -5491,20 +5518,22 @@ impl VulkanLiveRenderer {
                     }
                 }
 
-                self.device.cmd_bind_pipeline(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.sky_pipeline,
-                );
-                self.device.cmd_bind_descriptor_sets(
-                    cmd,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.sky_pipeline_layout,
-                    0,
-                    &[self.sky_sets[fi]],
-                    &[],
-                );
-                self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                if clear_rgb.is_none() {
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.sky_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.sky_pipeline_layout,
+                        0,
+                        &[self.sky_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                }
 
                 if !self.scratch_blend_indices.is_empty() {
                     self.scratch_blend_indices.sort_by(|a, b| {
@@ -8242,9 +8271,9 @@ fn build_postfx_uniform(
         None => [0.0, 0.0, 1.0, 1.0],
     };
     let (near_plane, far_plane, is_ortho) = if let Some(cam) = params.active_camera_override {
-        let near = cam.near_clip.clamp(0.05, 10.0);
-        let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
-        (near, far, 0.0)
+        let near = cam.near_clip.clamp(0.01, 10.0);
+        let far = cam.far_clip.clamp(0.5, 5000.0).max(near + 0.1);
+        (near, far, if cam.orthographic { 1.0 } else { 0.0 })
     } else if params.is_ortho {
         (-200.0, 400.0, 1.0)
     } else {
@@ -8317,10 +8346,15 @@ fn build_ao_uniform(
     let aspect = (vp_w / vp_h).max(1e-4);
     let (near_p, far_p, proj_x, proj_y, is_ortho) = if let Some(cam) = params.active_camera_override
     {
-        let near = cam.near_clip.clamp(0.05, 10.0);
-        let far = cam.far_clip.max(near + 1.0).clamp(10.0, 1000.0);
-        let tan_y = (cam.fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
-        (near, far, tan_y * aspect, tan_y, 0.0)
+        let near = cam.near_clip.clamp(0.01, 10.0);
+        let far = cam.far_clip.clamp(0.5, 5000.0).max(near + 0.1);
+        if cam.orthographic {
+            let half_h = cam.ortho_size.clamp(0.1, 200.0);
+            (near, far, half_h * aspect, half_h, 1.0)
+        } else {
+            let tan_y = (cam.fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
+            (near, far, tan_y * aspect, tan_y, 0.0)
+        }
     } else if params.is_ortho {
         let half_h = (params.camera_dist * 0.42).clamp(0.5, 80.0);
         (-200.0, 400.0, half_h * aspect, half_h, 1.0)
@@ -9551,9 +9585,9 @@ fn object_sdf_material(params: &LiveSceneParams, obj: &LiveSceneObject) -> SdfMa
                 Vec3::from_array(obj.emissive).max(Vec3::ZERO)
             };
             (
-                Vec3::from_array(obj.base_color) * Vec3::from_array(mat.base_color),
-                (obj.metallic * mat.metallic).clamp(0.0, 1.0),
-                (obj.roughness * mat.roughness).clamp(0.04, 1.0),
+                Vec3::from_array(mat.base_color),
+                mat.metallic.clamp(0.0, 1.0),
+                mat.roughness.clamp(0.04, 1.0),
                 emit,
             )
         } else {
@@ -11064,6 +11098,9 @@ mod tests {
             near_clip: 0.1,
             far_clip: 250.0,
             cull_mask: super::DEFAULT_CULL_MASK,
+            orthographic: false,
+            ortho_size: 5.0,
+            clear_color: None,
         });
         assert_eq!(params.camera_position(), bbe_core::Vec3::new(0.0, 3.0, 10.0));
         let play_vp = params.view_proj_matrix(16.0 / 9.0);
@@ -11158,6 +11195,9 @@ mod tests {
             near_clip: 0.25,
             far_clip: 250.0,
             cull_mask: super::DEFAULT_CULL_MASK,
+            orthographic: false,
+            ortho_size: 5.0,
+            clear_color: None,
         });
         let sub_vp = super::resolve_viewport_3d(params.viewport_rect_px, extent);
         let sub_pfx = super::build_postfx_uniform(
@@ -12186,5 +12226,93 @@ mod tests {
             "[MAT_DIAG] slot=512/512 overflow=true albedo_path=<none> decode_upload=slot_overflow_fallback_0 base_color=[0.200,0.300,0.400] metallic=0.500 roughness=0.300"
         );
     }
+    #[test]
+    fn object_sdf_material_uses_override_directly_without_squaring() {
+        let mut params = LiveSceneParams::default();
+        let mut obj = super::LiveSceneObject::default();
+        obj.id = 42;
+        obj.base_color = [0.5, 0.4, 0.8];
+        obj.metallic = 0.5;
+        obj.roughness = 0.6;
+        let mut mat = super::SceneObjectMaterial::default();
+        mat.base_color = [0.5, 0.4, 0.8];
+        mat.metallic = 0.5;
+        mat.roughness = 0.6;
+        params.object_materials.insert(42, mat);
+
+        let sdf_mat = super::object_sdf_material(&params, &obj);
+        assert!((sdf_mat.albedo.x - 0.5).abs() < 1e-6);
+        assert!((sdf_mat.albedo.y - 0.4).abs() < 1e-6);
+        assert!((sdf_mat.albedo.z - 0.8).abs() < 1e-6);
+        assert!((sdf_mat.metallic - 0.5).abs() < 1e-6);
+        assert!((sdf_mat.roughness - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn primitive_overlay_push_constants_forward_metallic_and_roughness() {
+        let mut ov = super::SceneObjectMaterial::default();
+        ov.base_color = [0.2, 0.7, 0.9];
+        ov.metallic = 0.85;
+        ov.roughness = 0.22;
+        ov.receive_shadows = false;
+
+        let pc = super::ObjectPushConstants::for_primitive_overlay(&ov);
+        assert_eq!(pc.base_color_metallic, [0.2, 0.7, 0.9, 0.85]);
+        assert_eq!(pc.emissive_roughness, [0.0, 0.0, 0.0, 0.22]);
+        assert_eq!(pc.obj_flags[0], 0.0);
+        assert_eq!(pc.obj_flags[1], 1.0);
+    }
+
+    #[test]
+    fn playtest_camera_override_orthographic_and_clip_clamps() {
+        let mut params = LiveSceneParams::default();
+        params.active_camera_override = Some(super::PlaytestCameraOverride {
+            position: [0.0, 5.0, 10.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            fov_deg: 60.0,
+            near_clip: 0.01,
+            far_clip: 5000.0,
+            cull_mask: super::DEFAULT_CULL_MASK,
+            orthographic: false,
+            ortho_size: 8.0,
+            clear_color: Some([0.1, 0.2, 0.3]),
+        });
+        let persp_vp = params.view_proj_matrix(16.0 / 9.0);
+        assert!((persp_vp[2][3] + 1.0).abs() < 1e-5);
+
+        let extent = vk::Extent2D {
+            width: 1920,
+            height: 1080,
+        };
+        let full_vp = super::resolve_viewport_3d(None, extent);
+        let pfx_persp = super::build_postfx_uniform(
+            &params,
+            extent,
+            full_vp,
+            vk::Format::R8G8B8A8_UNORM,
+            0,
+            [0.0; 4],
+        );
+        assert!((pfx_persp.near_plane - 0.01).abs() < 1e-6);
+        assert!((pfx_persp.far_plane - 5000.0).abs() < 1e-3);
+        assert_eq!(pfx_persp.camera_velocity[3], 0.0);
+
+        params.active_camera_override.as_mut().unwrap().orthographic = true;
+        let ortho_vp = params.view_proj_matrix(16.0 / 9.0);
+        assert_ne!(persp_vp, ortho_vp);
+        assert!(ortho_vp[2][3].abs() < 1e-5);
+        assert!((ortho_vp[3][3] - 1.0).abs() < 1e-5);
+
+        let pfx_ortho = super::build_postfx_uniform(
+            &params,
+            extent,
+            full_vp,
+            vk::Format::R8G8B8A8_UNORM,
+            0,
+            [0.0; 4],
+        );
+        assert_eq!(pfx_ortho.camera_velocity[3], 1.0);
+    }
 }
+
 

@@ -6,7 +6,7 @@ use rapier3d::pipeline::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
     CollisionEvent, CollisionEventFlags, Group, InteractionGroups, InteractionTestMode,
-    QueryFilter, Ray, RigidBodyBuilder, RigidBodyHandle, SharedShape,
+    LockedAxes, QueryFilter, Ray, RigidBodyBuilder, RigidBodyHandle, SharedShape,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -37,6 +37,8 @@ pub struct RigidBodyDesc {
     pub gravity_scale: f32,
     pub ccd_enabled: bool,
     pub lock_rotations: bool,
+    pub freeze_position: [bool; 3],
+    pub freeze_rotation: [bool; 3],
 }
 
 impl RigidBodyDesc {
@@ -52,6 +54,8 @@ impl RigidBodyDesc {
             gravity_scale: 1.0,
             ccd_enabled: false,
             lock_rotations: false,
+            freeze_position: [false; 3],
+            freeze_rotation: [false; 3],
         }
     }
 
@@ -67,6 +71,8 @@ impl RigidBodyDesc {
             gravity_scale: 0.0,
             ccd_enabled: false,
             lock_rotations: false,
+            freeze_position: [false; 3],
+            freeze_rotation: [false; 3],
         }
     }
 
@@ -82,6 +88,8 @@ impl RigidBodyDesc {
             gravity_scale: 0.0,
             ccd_enabled: false,
             lock_rotations: false,
+            freeze_position: [false; 3],
+            freeze_rotation: [false; 3],
         }
     }
 
@@ -97,6 +105,8 @@ impl RigidBodyDesc {
             gravity_scale: 0.0,
             ccd_enabled: false,
             lock_rotations: false,
+            freeze_position: [false; 3],
+            freeze_rotation: [false; 3],
         }
     }
 }
@@ -316,16 +326,48 @@ impl PhysicsWorld {
             to_rapier_vec(desc.position),
             to_rapier_rot(desc.rotation),
         );
+        let linvel = Vec3::new(
+            if desc.freeze_position[0] { 0.0 } else { desc.linear_velocity.x },
+            if desc.freeze_position[1] { 0.0 } else { desc.linear_velocity.y },
+            if desc.freeze_position[2] { 0.0 } else { desc.linear_velocity.z },
+        );
+        let angvel = Vec3::new(
+            if desc.lock_rotations || desc.freeze_rotation[0] { 0.0 } else { desc.angular_velocity.x },
+            if desc.lock_rotations || desc.freeze_rotation[1] { 0.0 } else { desc.angular_velocity.y },
+            if desc.lock_rotations || desc.freeze_rotation[2] { 0.0 } else { desc.angular_velocity.z },
+        );
         builder = builder
             .pose(pose)
-            .linvel(to_rapier_vec(desc.linear_velocity))
-            .angvel(to_rapier_vec(desc.angular_velocity))
+            .linvel(to_rapier_vec(linvel))
+            .angvel(to_rapier_vec(angvel))
             .linear_damping(desc.linear_damping)
             .angular_damping(desc.angular_damping)
             .gravity_scale(desc.gravity_scale)
             .ccd_enabled(desc.ccd_enabled);
+        let mut locked = LockedAxes::empty();
         if desc.lock_rotations {
-            builder = builder.lock_rotations();
+            locked |= LockedAxes::ROTATION_LOCKED;
+        }
+        if desc.freeze_position[0] {
+            locked |= LockedAxes::TRANSLATION_LOCKED_X;
+        }
+        if desc.freeze_position[1] {
+            locked |= LockedAxes::TRANSLATION_LOCKED_Y;
+        }
+        if desc.freeze_position[2] {
+            locked |= LockedAxes::TRANSLATION_LOCKED_Z;
+        }
+        if desc.freeze_rotation[0] {
+            locked |= LockedAxes::ROTATION_LOCKED_X;
+        }
+        if desc.freeze_rotation[1] {
+            locked |= LockedAxes::ROTATION_LOCKED_Y;
+        }
+        if desc.freeze_rotation[2] {
+            locked |= LockedAxes::ROTATION_LOCKED_Z;
+        }
+        if !locked.is_empty() {
+            builder = builder.locked_axes(locked);
         }
         let handle = self.inner.bodies.insert(builder.build());
         self.queries_dirty = true;
@@ -1747,5 +1789,65 @@ mod tests {
 
         let capped = extract_wireframe_edges(&verts, &tris, 30.0, 5);
         assert_eq!(capped.len(), 5);
+    }
+
+    #[test]
+    fn freeze_position_and_rotation_axes_are_enforced_in_simulation() {
+        let mut world = PhysicsWorld::default();
+        let mut desc = RigidBodyDesc::dynamic(Vec3::new(1.0, 5.0, -2.0));
+        desc.freeze_position = [true, false, true];
+        desc.freeze_rotation = [true, false, true];
+        let (body, _) = world.add_body_with_collider(desc, ColliderDesc::cuboid(Vec3::splat(0.5)));
+
+        let mut y_locked_desc = RigidBodyDesc::dynamic(Vec3::new(0.0, 4.0, 0.0));
+        y_locked_desc.freeze_position = [false, true, false];
+        let (y_locked_body, _) =
+            world.add_body_with_collider(y_locked_desc, ColliderDesc::cuboid(Vec3::splat(0.5)));
+
+        world.apply_impulse(body, Vec3::new(8.0, 0.0, -6.0));
+        world.apply_impulse(y_locked_body, Vec3::new(4.0, -5.0, 0.0));
+        for _ in 0..30 {
+            world.apply_torque(body, Vec3::new(20.0, 25.0, -20.0));
+            world.step(1.0 / 60.0);
+        }
+
+        let tr = world.body_transform(body).unwrap();
+        assert!(
+            (tr.position.x - 1.0).abs() < 1e-4,
+            "expected frozen X position, got {}",
+            tr.position.x
+        );
+        assert!(
+            (tr.position.z - (-2.0)).abs() < 1e-4,
+            "expected frozen Z position, got {}",
+            tr.position.z
+        );
+        assert!(
+            tr.position.y < 4.0,
+            "expected unfrozen Y position to fall, got {}",
+            tr.position.y
+        );
+        assert!(
+            tr.angular_velocity.x.abs() < 1e-4 && tr.angular_velocity.z.abs() < 1e-4,
+            "expected frozen X/Z angular velocity, got {:?}",
+            tr.angular_velocity
+        );
+        assert!(
+            tr.angular_velocity.y.abs() > 1.0,
+            "expected unfrozen Y angular velocity, got {:?}",
+            tr.angular_velocity
+        );
+
+        let y_tr = world.body_transform(y_locked_body).unwrap();
+        assert!(
+            (y_tr.position.y - 4.0).abs() < 1e-4,
+            "expected frozen Y position under gravity, got {}",
+            y_tr.position.y
+        );
+        assert!(
+            y_tr.position.x > 1.0,
+            "expected unfrozen X position to advance, got {}",
+            y_tr.position.x
+        );
     }
 }

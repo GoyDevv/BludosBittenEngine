@@ -302,6 +302,10 @@ pub fn render_properties_card_with_all_assets(
                             }
                         });
                     });
+                let filter_active = !studio.properties_filter.trim().is_empty();
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(Id::new("bbe_properties_filter_active"), filter_active)
+                });
                 ui.add_space(6.0);
 
                 let valid_multi_ids: Vec<u32> = studio
@@ -315,6 +319,7 @@ pub fn render_properties_card_with_all_assets(
                     render_multi_select_properties(
                         studio,
                         ui,
+                        rect,
                         &valid_multi_ids,
                         available_textures,
                     );
@@ -344,13 +349,7 @@ pub fn render_properties_card_with_all_assets(
                 };
 
                 let filter = studio.properties_filter.trim().to_ascii_lowercase();
-                let has_input = ui.ctx().input(|i| {
-                    i.pointer.any_pressed()
-                        || i.pointer.any_released()
-                        || i.pointer.any_down()
-                        || !i.events.is_empty()
-                });
-                let pre_edit_snapshot = if has_input {
+                let pre_edit_snapshot = if should_capture_pre_edit_snapshot(ui, rect) {
                     Some(studio.scene.clone())
                 } else {
                     None
@@ -364,17 +363,23 @@ pub fn render_properties_card_with_all_assets(
                 let mut pending_color_picker: Option<(String, ColorTarget, [f32; 3])> = None;
                 let mut pending_reparent: Option<u32> = None;
                 let mut activate_camera_id: Option<u32> = None;
-                let parent_candidates: Vec<(u32, String)> = if kind != NodeKind::Environment {
-                    studio
-                        .scene
-                        .nodes
-                        .iter()
-                        .filter(|n| studio.scene.can_reparent(sel_id, n.id))
-                        .map(|n| (n.id, n.name.clone()))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let identity_open = !filter.is_empty()
+                    || ui.ctx().data(|d| {
+                        d.get_temp::<bool>(Id::new(("bbe_prop_sec", "prop_sec_identity")))
+                            .unwrap_or(false)
+                    });
+                let parent_candidates: Vec<(u32, String)> =
+                    if kind != NodeKind::Environment && identity_open {
+                        studio
+                            .scene
+                            .nodes
+                            .iter()
+                            .filter(|n| studio.scene.can_reparent(sel_id, n.id))
+                            .map(|n| (n.id, n.name.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                 let current_parent_label = studio
                     .scene
                     .node_by_id(sel_id)
@@ -1214,6 +1219,21 @@ pub fn render_properties_card_with_all_assets(
                                                         "Clear texture",
                                                     ));
                                                 }
+                                                if node.material.orm_texture.is_some()
+                                                    && (matches_filter(&filter, "Packed ORM AO")
+                                                        || matches_filter(&filter, "ORM")
+                                                        || matches_filter(&filter, "AO")
+                                                        || matches_filter(&filter, "Occlusion"))
+                                                {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Packed ORM AO",
+                                                        &mut node.material.has_packed_ao,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
                                                 if matches_filter(&filter, "AO Map")
                                                     || matches_filter(&filter, "Occlusion")
                                                     || matches_filter(&filter, "Texture")
@@ -1960,7 +1980,11 @@ pub fn render_properties_card_with_all_assets(
                                                         t.mark_discrete();
                                                     }
                                                 }
-                                                if matches_filter(&filter, "Body Type") {
+                                                if matches_filter(&filter, "Body Type")
+                                                    || matches_filter(&filter, "Static")
+                                                    || matches_filter(&filter, "Dynamic")
+                                                    || matches_filter(&filter, "Kinematic")
+                                                {
                                                     kv_row(ui, split_x, "Body Type", |ui| {
                                                         ComboBox::from_id_salt((
                                                             "phys_body_type",
@@ -1987,28 +2011,6 @@ pub fn render_properties_card_with_all_assets(
                                                             }
                                                         });
                                                     });
-                                                }
-                                                if matches_filter(&filter, "Static")
-                                                    || matches_filter(&filter, "Anchored")
-                                                {
-                                                    if kv_checkbox_row(
-                                                        ui,
-                                                        split_x,
-                                                        "Anchored",
-                                                        &mut node.physics.is_static,
-                                                    ) {
-                                                        node.physics.body_type =
-                                                            if node.physics.is_static {
-                                                                BodyType3D::Static
-                                                            } else if node.physics.body_type
-                                                                == BodyType3D::Static
-                                                            {
-                                                                BodyType3D::Dynamic
-                                                            } else {
-                                                                node.physics.body_type
-                                                            };
-                                                        t.mark_discrete();
-                                                    }
                                                 }
                                                 if matches_filter(&filter, "Mass") {
                                                     t.merge(kv_drag_row(
@@ -3526,8 +3528,6 @@ pub fn render_properties_card_with_all_assets(
                 if track.record_undo {
                     if let Some(snap) = pre_edit_snapshot {
                         studio.undo_stack.push(snap);
-                    } else {
-                        studio.push_undo();
                     }
                 }
                 if track.changed {
@@ -3714,6 +3714,13 @@ fn render_identity_section(
                 );
                 t.text_edit(ui, resp);
             });
+        }
+        if !matches!(node.kind, NodeKind::Environment | NodeKind::Script)
+            && matches_filter(filter, "Visible")
+        {
+            if kv_checkbox_row(ui, split_x, "Visible", &mut node.visible) {
+                t.mark_discrete();
+            }
         }
         if node.kind != NodeKind::Environment && matches_filter(filter, "Locked") {
             if kv_checkbox_row(ui, split_x, "Locked", &mut node.locked) {
@@ -4635,6 +4642,32 @@ fn matches_filter(filter: &str, key: &str) -> bool {
     filter.is_empty() || key.to_ascii_lowercase().contains(filter)
 }
 
+fn should_capture_pre_edit_snapshot(ui: &egui::Ui, panel_rect: Rect) -> bool {
+    let popup_open = ui.ctx().memory(|m| m.any_popup_open());
+    let has_focus = ui.ctx().memory(|m| m.focused().is_some());
+    ui.ctx().input(|i| {
+        let pointer_active =
+            i.pointer.any_pressed() || i.pointer.any_released() || i.pointer.any_down();
+        let pointer_in_panel = i
+            .pointer
+            .interact_pos()
+            .or_else(|| i.pointer.hover_pos())
+            .or_else(|| i.pointer.press_origin())
+            .is_some_and(|p| panel_rect.contains(p));
+        let has_key_event = i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Text(_)
+                    | egui::Event::Key { .. }
+                    | egui::Event::Paste(_)
+                    | egui::Event::Cut
+                    | egui::Event::Ime(_)
+            )
+        });
+        (pointer_active && (pointer_in_panel || popup_open)) || (has_focus && has_key_event)
+    })
+}
+
 fn section_bar(
     ui: &mut egui::Ui,
     id_str: &str,
@@ -4643,9 +4676,14 @@ fn section_bar(
     body: impl FnOnce(&mut egui::Ui) -> EditTrack,
 ) -> EditTrack {
     let state_id = Id::new(("bbe_prop_sec", id_str));
-    let mut is_open = ui
+    let filter_active = ui.ctx().data(|d| {
+        d.get_temp::<bool>(Id::new("bbe_properties_filter_active"))
+            .unwrap_or(false)
+    });
+    let mut stored_open = ui
         .ctx()
         .data_mut(|d| *d.get_temp_mut_or(state_id, default_open));
+    let mut is_open = stored_open || filter_active;
 
     let arrow = if is_open {
         icons::CHEVRON_DOWN
@@ -4676,9 +4714,10 @@ fn section_bar(
             Palette::TEXT_PRIMARY,
         );
 
-    if hdr_resp.clicked() {
-        is_open = !is_open;
-        ui.ctx().data_mut(|d| d.insert_temp(state_id, is_open));
+    if hdr_resp.clicked() && !filter_active {
+        stored_open = !stored_open;
+        is_open = stored_open;
+        ui.ctx().data_mut(|d| d.insert_temp(state_id, stored_open));
     }
 
     let mut track = EditTrack::default();
@@ -5083,6 +5122,7 @@ fn fx_slider(
 fn render_multi_select_properties(
     studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
+    panel_rect: Rect,
     selected_ids: &[u32],
     available_textures: &[String],
 ) {
@@ -5142,13 +5182,7 @@ fn render_multi_select_properties(
 
     ui.add_space(4.0);
     let filter = studio.properties_filter.trim().to_ascii_lowercase();
-    let has_input = ui.ctx().input(|i| {
-        i.pointer.any_pressed()
-            || i.pointer.any_released()
-            || i.pointer.any_down()
-            || !i.events.is_empty()
-    });
-    let pre_edit_snapshot = if has_input {
+    let pre_edit_snapshot = if should_capture_pre_edit_snapshot(ui, panel_rect) {
         Some(studio.scene.clone())
     } else {
         None
@@ -5661,38 +5695,41 @@ fn render_multi_select_properties(
                                 t.mark_discrete();
                             }
                         }
-                        if matches_filter(&filter, "Static") || matches_filter(&filter, "Anchored")
+                        if matches_filter(&filter, "Body Type")
+                            || matches_filter(&filter, "Static")
+                            || matches_filter(&filter, "Dynamic")
+                            || matches_filter(&filter, "Kinematic")
                         {
-                            let all_st = mesh_ids.iter().all(|id| {
+                            let mixed = mesh_ids.iter().any(|id| {
                                 studio
                                     .scene
                                     .node_by_id(*id)
-                                    .is_some_and(|n| n.physics.is_static)
+                                    .is_some_and(|n| n.physics.body_type != first_phys.0.body_type)
                             });
-                            let any_st = mesh_ids.iter().any(|id| {
-                                studio
-                                    .scene
-                                    .node_by_id(*id)
-                                    .is_some_and(|n| n.physics.is_static)
+                            let selected_label = if mixed {
+                                "Mixed"
+                            } else {
+                                first_phys.0.body_type.label()
+                            };
+                            let mut chosen: Option<BodyType3D> = None;
+                            kv_row(ui, split_x, "Body Type", |ui| {
+                                ComboBox::from_id_salt("multi_phys_body_type")
+                                    .selected_text(selected_label)
+                                    .width(ui.available_width().max(48.0))
+                                    .show_ui(ui, |ui| {
+                                        for bt in BodyType3D::ALL {
+                                            let is_sel = !mixed && first_phys.0.body_type == bt;
+                                            if ui.selectable_label(is_sel, bt.label()).clicked() {
+                                                chosen = Some(bt);
+                                            }
+                                        }
+                                    });
                             });
-                            let mut is_static = all_st;
-                            if kv_checkbox_row_mixed(
-                                ui,
-                                split_x,
-                                "Anchored",
-                                &mut is_static,
-                                any_st && !all_st,
-                            ) {
+                            if let Some(bt) = chosen {
                                 for id in &mesh_ids {
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
-                                        n.physics.is_static = is_static;
-                                        n.physics.body_type = if is_static {
-                                            BodyType3D::Static
-                                        } else if n.physics.body_type == BodyType3D::Static {
-                                            BodyType3D::Dynamic
-                                        } else {
-                                            n.physics.body_type
-                                        };
+                                        n.physics.body_type = bt;
+                                        n.physics.is_static = bt == BodyType3D::Static;
                                     }
                                 }
                                 t.mark_discrete();
@@ -5910,8 +5947,6 @@ fn render_multi_select_properties(
     if track.record_undo {
         if let Some(snap) = pre_edit_snapshot {
             studio.undo_stack.push(snap);
-        } else {
-            studio.push_undo();
         }
     }
     if track.changed {
@@ -6197,7 +6232,7 @@ mod properties_tests {
         let texts_on = collect_texts(&out_on);
         assert!(texts_on.iter().any(|t| t == "Preset"));
         assert!(texts_on.iter().any(|t| t == "Est. VRAM"));
-        assert!(texts_on.iter().any(|t| t == "396 KB"));
+        assert!(texts_on.iter().any(|t| t == "446 KB"));
         assert!(texts_on.iter().any(|t| t == "Bounce Intensity"));
         assert!(texts_on.iter().any(|t| t == "Contact AO"));
         assert!(texts_on.iter().any(|t| t == "Bounces"));
@@ -6281,8 +6316,15 @@ fn render_layer_mask_grid(
 ) -> EditTrack {
     let mut t = EditTrack::default();
     ui.push_id(id_salt, |ui| {
-        kv_row(ui, split_x, key, |ui| {
-            ui.vertical(|ui| {
+        let right_rect = alloc_inspector_row(ui, split_x, 42.0, key);
+        let inner = right_rect.shrink2(vec2(0.0, 2.0));
+        ui.scope_builder(
+            UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::LEFT)),
+            |ui| {
+                ui.shrink_clip_rect(inner);
+                apply_input_visuals(ui);
                 let avail_w = ui.available_width().max(118.0);
                 let cell_w = ((avail_w - 9.0 * 2.0) / 10.0).clamp(11.0, 18.0);
                 let cell_h = 16.0;
@@ -6324,8 +6366,8 @@ fn render_layer_mask_grid(
                         }
                     });
                 }
-            });
-        });
+            },
+        );
     });
     t
 }

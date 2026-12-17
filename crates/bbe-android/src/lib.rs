@@ -215,6 +215,10 @@ struct CameraNodeConfig {
     near_clip: f32,
     far_clip: f32,
     cull_mask: u32,
+    orthographic: bool,
+    ortho_size: f32,
+    clear_color: [f32; 3],
+    priority: i32,
     is_main: bool,
     enabled: bool,
 }
@@ -308,7 +312,7 @@ struct SharedEditorScene {
     input_x: f32,
     input_y: f32,
     input_pressed_mask: u64,
-    node_scripts: HashMap<u64, String>,
+    node_scripts: Vec<(u64, String)>,
     pending_ui_updates: Vec<UiUpdateEvent>,
     pending_particle_bursts: Vec<(u32, u32)>,
     pending_scene_loads: Vec<u32>,
@@ -349,7 +353,7 @@ impl Default for SharedEditorScene {
             input_x: 0.0,
             input_y: 0.0,
             input_pressed_mask: 0,
-            node_scripts: HashMap::new(),
+            node_scripts: Vec::new(),
             pending_ui_updates: Vec::new(),
             pending_particle_bursts: Vec::new(),
             pending_scene_loads: Vec::new(),
@@ -815,7 +819,7 @@ impl SharedEditorScene {
             self.camera_nodes.remove(&node_id);
             self.trigger_zones.remove(&node_id);
             self.audio_sources.remove(&node_id);
-            self.node_scripts.remove(&node_id);
+            self.node_scripts.retain(|(nid, _)| *nid != node_id);
             self.nodes_2d.remove(&node_id);
             self.tilemaps_2d.remove(&node_id);
         }
@@ -1098,14 +1102,8 @@ impl SharedEditorScene {
             let active_cam = self
                 .camera_nodes
                 .values()
-                .filter(|c| c.enabled && c.is_main)
-                .min_by_key(|c| c.node_id)
-                .or_else(|| {
-                    self.camera_nodes
-                        .values()
-                        .filter(|c| c.enabled)
-                        .min_by_key(|c| c.node_id)
-                });
+                .filter(|c| c.enabled)
+                .min_by_key(|c| (!c.is_main, std::cmp::Reverse(c.priority), c.node_id));
             if let Some(cam) = active_cam {
                 let (wp, wr, _) = if let Some(ref map) = by_id {
                     self.compose_with_parents(
@@ -1118,6 +1116,15 @@ impl SharedEditorScene {
                 } else {
                     (cam.position, cam.rotation_deg, [1.0, 1.0, 1.0])
                 };
+                let default_clear = [0.08_f32, 0.10, 0.14];
+                let clear_color = if (cam.clear_color[0] - default_clear[0]).abs() > 1e-4
+                    || (cam.clear_color[1] - default_clear[1]).abs() > 1e-4
+                    || (cam.clear_color[2] - default_clear[2]).abs() > 1e-4
+                {
+                    Some(cam.clear_color)
+                } else {
+                    None
+                };
                 out.active_camera_override = Some(PlaytestCameraOverride {
                     position: wp,
                     rotation_deg: wr,
@@ -1125,6 +1132,9 @@ impl SharedEditorScene {
                     near_clip: cam.near_clip,
                     far_clip: cam.far_clip,
                     cull_mask: cam.cull_mask,
+                    orthographic: cam.orthographic,
+                    ortho_size: cam.ortho_size,
+                    clear_color,
                 });
             } else {
                 out.active_camera_override = None;
@@ -1194,8 +1204,8 @@ impl SharedEditorScene {
                     let attachments: Vec<NodeScriptAttachment> = self
                         .node_scripts
                         .iter()
-                        .map(|(&nid, src)| NodeScriptAttachment {
-                            node_id: nid,
+                        .map(|(nid, src)| NodeScriptAttachment {
+                            node_id: *nid,
                             source: src.clone(),
                         })
                         .collect();
@@ -2686,6 +2696,10 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertCameraNode<'
             near_clip,
             far_clip,
             cull_mask: bbe_renderer::vulkan_live::DEFAULT_CULL_MASK,
+            orthographic: false,
+            ortho_size: 5.0,
+            clear_color: [0.08, 0.10, 0.14],
+            priority: 0,
             is_main,
             enabled,
         });
@@ -2828,10 +2842,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodeScript<'loc
         .with_env(|env| source.try_to_string(env))
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     if let Ok(mut scene) = scene_state().lock() {
+        scene.node_scripts.retain(|(nid, _)| *nid != node_id as u64);
         if enabled && !src_text.trim().is_empty() {
-            scene.node_scripts.insert(node_id as u64, src_text);
-        } else {
-            scene.node_scripts.remove(&(node_id as u64));
+            scene.node_scripts.push((node_id as u64, src_text));
         }
     }
 }
@@ -3542,6 +3555,10 @@ on repeat(dt) {
             near_clip: 0.1,
             far_clip: 200.0,
             cull_mask: bbe_renderer::vulkan_live::DEFAULT_CULL_MASK,
+            orthographic: false,
+            ortho_size: 5.0,
+            clear_color: [0.08, 0.10, 0.14],
+            priority: 0,
             is_main: true,
             enabled: true,
         });
@@ -3628,7 +3645,7 @@ on repeat(dt) {
     fn playtest_2d_node_scripts_and_ui_updates_work_and_restore() {
         let mut scene = SharedEditorScene::default();
         scene.upsert_node_2d(7, 10.0, 20.0, 0.0, true, 48.0, 48.0);
-        scene.node_scripts.insert(
+        scene.node_scripts.push((
             7,
             r#"
 on repeat(dt) {
@@ -3638,7 +3655,7 @@ on repeat(dt) {
     set_ui_progress(12, 0.4)
 }
 "#.to_owned(),
-        );
+        ));
         assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
         let _ = scene.step_playtest_frame_for_test(0.5).unwrap();
         let n2 = scene.nodes_2d.get(&7).unwrap();
@@ -3726,7 +3743,7 @@ on trigger(other) {
             10.0,
             true,
         );
-        scene.node_scripts.insert(
+        scene.node_scripts.push((
             42,
             r#"
 on once {
@@ -3734,7 +3751,7 @@ on once {
 }
 "#
             .to_owned(),
-        );
+        ));
         assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
         let _ = scene.step_playtest_frame_for_test(1.0 / 60.0).unwrap();
         let drained = scene.drain_particle_bursts();
@@ -3749,7 +3766,7 @@ on once {
     fn playtest_per_node_set_visible_load_scene_and_elapsed_work() {
         let mut scene = SharedEditorScene::default();
         scene.upsert_node_2d(55, 0.0, 0.0, 0.0, true, 48.0, 48.0);
-        scene.node_scripts.insert(
+        scene.node_scripts.push((
             55,
             r#"
 on once {
@@ -3761,7 +3778,7 @@ on repeat(dt) {
 }
 "#
             .to_owned(),
-        );
+        ));
         assert_eq!(scene.set_playtest_mode(true, "on once { }"), "OK: Playing");
 
         let _ = scene.step_playtest_frame_for_test(0.25).unwrap();
@@ -3952,5 +3969,67 @@ on repeat(dt) {
         assert_eq!(scene.input_x, 0.0);
         assert_eq!(scene.input_y, 0.0);
         assert_eq!(scene.input_pressed_mask, 0);
+    }
+
+    #[test]
+    fn wave2a_camera_priority_ortho_clear_color_and_multi_scripts() {
+        let mut scene = SharedEditorScene::default();
+        scene.upsert_camera_node(crate::CameraNodeConfig {
+            node_id: 1,
+            position: [0.0, 2.0, 5.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            fov_deg: 60.0,
+            near_clip: 0.1,
+            far_clip: 200.0,
+            cull_mask: bbe_renderer::vulkan_live::DEFAULT_CULL_MASK,
+            orthographic: false,
+            ortho_size: 5.0,
+            clear_color: [0.08, 0.10, 0.14],
+            priority: 1,
+            is_main: true,
+            enabled: true,
+        });
+        scene.upsert_camera_node(crate::CameraNodeConfig {
+            node_id: 2,
+            position: [1.0, 3.0, 6.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            fov_deg: 55.0,
+            near_clip: 0.2,
+            far_clip: 300.0,
+            cull_mask: bbe_renderer::vulkan_live::DEFAULT_CULL_MASK,
+            orthographic: true,
+            ortho_size: 9.5,
+            clear_color: [0.2, 0.3, 0.4],
+            priority: 10,
+            is_main: true,
+            enabled: true,
+        });
+        scene.upsert_node_2d(77, 0.0, 0.0, 0.0, true, 32.0, 32.0);
+        scene.node_scripts.push((
+            77,
+            "on once { set_ui_value(101, 1.0) }".to_owned(),
+        ));
+        scene.node_scripts.push((
+            77,
+            "on once { set_ui_value(102, 2.0) }".to_owned(),
+        ));
+        assert_eq!(scene.set_playtest_mode(true, ""), "OK: Playing");
+        let rp = scene.render_params();
+        let cam = rp.active_camera_override.expect("active camera override");
+        assert!(cam.orthographic);
+        assert!((cam.ortho_size - 9.5).abs() < 1e-5);
+        assert_eq!(cam.clear_color, Some([0.2, 0.3, 0.4]));
+
+        scene.camera_nodes.remove(&2);
+        let rp2 = scene.render_params();
+        let cam2 = rp2.active_camera_override.expect("fallback camera");
+        assert!(!cam2.orthographic);
+        assert_eq!(cam2.clear_color, None);
+
+        let _ = scene.step_playtest_if_active(0.016);
+        let ui_updates = scene.pending_ui_updates.clone();
+        assert!(ui_updates.iter().any(|u| u.node_id == 101 && (u.value - 1.0).abs() < 1e-5));
+        assert!(ui_updates.iter().any(|u| u.node_id == 102 && (u.value - 2.0).abs() < 1e-5));
+        assert_eq!(scene.set_playtest_mode(false, ""), "OK: Stopped");
     }
 }

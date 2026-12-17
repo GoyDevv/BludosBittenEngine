@@ -93,13 +93,9 @@ const COLOR_Y: [f32; 4] = [0.25, 0.95, 0.30, 1.0];
 const COLOR_Z: [f32; 4] = [0.25, 0.55, 1.0, 1.0];
 const COLOR_ACTIVE: [f32; 4] = [1.0, 0.90, 0.20, 1.0];
 const COLOR_CENTER: [f32; 4] = [0.92, 0.92, 0.95, 1.0];
-#[allow(dead_code)]
 const COLOR_PLANE_XY: [f32; 4] = [0.25, 0.55, 1.0, 0.42];
-#[allow(dead_code)]
 const COLOR_PLANE_XZ: [f32; 4] = [0.25, 0.95, 0.30, 0.42];
-#[allow(dead_code)]
 const COLOR_PLANE_YZ: [f32; 4] = [1.0, 0.25, 0.25, 0.42];
-#[allow(dead_code)]
 const COLOR_PLANE_ACTIVE: [f32; 4] = [1.0, 0.90, 0.20, 0.82];
 
 fn axis_shader_id(axis_id: u32) -> f32 {
@@ -122,7 +118,6 @@ fn axis_color(axis_id: u32, active_axis: u32) -> [f32; 4] {
     }
 }
 
-#[allow(dead_code)]
 fn plane_color(plane_axis_id: u32, active_axis: u32) -> [f32; 4] {
     if active_axis == plane_axis_id {
         return COLOR_PLANE_ACTIVE;
@@ -279,7 +274,6 @@ fn push_oriented_cube(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 fn push_plane_quad(
     verts: &mut Vec<GizmoVertex>,
     indices: &mut Vec<u32>,
@@ -463,6 +457,30 @@ pub fn build_translate_gizmo_oriented(
         }
     }
 
+    let ax = rot * Vec3::X;
+    let ay = rot * Vec3::Y;
+    let az = rot * Vec3::Z;
+    let plane_inner = 0.20 * s;
+    let plane_outer = 0.48 * s;
+    let planes = [
+        (GIZMO_AXIS_XY, ax, ay),
+        (GIZMO_AXIS_XZ, ax, az),
+        (GIZMO_AXIS_YZ, ay, az),
+    ];
+    for (plane_axis_id, u_axis, v_axis) in planes {
+        push_plane_quad(
+            &mut verts,
+            &mut indices,
+            orig,
+            u_axis,
+            v_axis,
+            plane_inner,
+            plane_outer,
+            plane_color(plane_axis_id, active_axis),
+            axis_shader_id(plane_axis_id),
+        );
+    }
+
     (verts, indices)
 }
 
@@ -602,8 +620,9 @@ pub fn build_scale_gizmo(
 #[cfg(test)]
 mod tests {
     use super::{
-        COLOR_ACTIVE, GIZMO_AXIS_ALL, GIZMO_WGSL, GizmoVertex,
-        build_rotate_gizmo, build_rotate_gizmo_oriented, build_scale_gizmo,
+        COLOR_ACTIVE, COLOR_PLANE_ACTIVE, COLOR_PLANE_XY, COLOR_PLANE_XZ, COLOR_PLANE_YZ,
+        GIZMO_AXIS_ALL, GIZMO_AXIS_NONE, GIZMO_AXIS_XY, GIZMO_AXIS_XZ, GIZMO_AXIS_YZ, GIZMO_WGSL,
+        GizmoVertex, build_rotate_gizmo, build_rotate_gizmo_oriented, build_scale_gizmo,
         build_scale_gizmo_oriented, build_translate_gizmo, build_translate_gizmo_oriented,
     };
     use crate::compile_wgsl;
@@ -651,5 +670,50 @@ mod tests {
         assert!(r_verts.iter().any(|v| (v.axis_id - 0.0).abs() < 1e-6));
         assert!(r_verts.iter().any(|v| (v.axis_id - 1.0).abs() < 1e-6));
         assert!(r_verts.iter().any(|v| (v.axis_id - 2.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn translate_gizmo_includes_all_three_plane_quads_and_highlights_active_plane() {
+        let (verts, indices) = build_translate_gizmo([0.0, 0.0, 0.0], 1.0, GIZMO_AXIS_NONE);
+        assert_eq!(indices.len() % 3, 0);
+        let xy_verts: Vec<&GizmoVertex> = verts
+            .iter()
+            .filter(|v| v.color == COLOR_PLANE_XY)
+            .collect();
+        let xz_verts: Vec<&GizmoVertex> = verts
+            .iter()
+            .filter(|v| v.color == COLOR_PLANE_XZ)
+            .collect();
+        let yz_verts: Vec<&GizmoVertex> = verts
+            .iter()
+            .filter(|v| v.color == COLOR_PLANE_YZ)
+            .collect();
+        assert_eq!(xy_verts.len(), 4);
+        assert_eq!(xz_verts.len(), 4);
+        assert_eq!(yz_verts.len(), 4);
+        for v in &xy_verts {
+            assert!(v.position[0] >= 0.199 && v.position[0] <= 0.481);
+            assert!(v.position[1] >= 0.199 && v.position[1] <= 0.481);
+            assert!(v.position[2].abs() < 1e-5);
+        }
+        for v in &xz_verts {
+            assert!(v.position[0] >= 0.199 && v.position[0] <= 0.481);
+            assert!(v.position[1].abs() < 1e-5);
+            assert!(v.position[2] >= 0.199 && v.position[2] <= 0.481);
+        }
+        for v in &yz_verts {
+            assert!(v.position[0].abs() < 1e-5);
+            assert!(v.position[1] >= 0.199 && v.position[1] <= 0.481);
+            assert!(v.position[2] >= 0.199 && v.position[2] <= 0.481);
+        }
+
+        for active_plane in [GIZMO_AXIS_XY, GIZMO_AXIS_XZ, GIZMO_AXIS_YZ] {
+            let (p_verts, _) = build_translate_gizmo([0.0, 0.0, 0.0], 1.0, active_plane);
+            let active_count = p_verts
+                .iter()
+                .filter(|v| v.color == COLOR_PLANE_ACTIVE)
+                .count();
+            assert_eq!(active_count, 4);
+        }
     }
 }

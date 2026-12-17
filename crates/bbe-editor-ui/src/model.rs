@@ -522,10 +522,13 @@ pub struct MaterialProps {
     pub shading_mode: ShadingMode,
     #[serde(default)]
     pub vertex_color_use_as_albedo: bool,
+    #[serde(skip)]
+    pub(crate) cull_mode_unspecified: bool,
 }
 
 impl From<MaterialPropsSerde> for MaterialProps {
     fn from(raw: MaterialPropsSerde) -> Self {
+        let cull_mode_unspecified = raw.cull_mode.is_none();
         let cull_mode = match raw.cull_mode {
             Some(mode) => mode,
             None if raw.double_sided => CullMode::Disabled,
@@ -564,6 +567,7 @@ impl From<MaterialPropsSerde> for MaterialProps {
             specular: raw.specular,
             shading_mode: raw.shading_mode,
             vertex_color_use_as_albedo: raw.vertex_color_use_as_albedo,
+            cull_mode_unspecified,
         }
     }
 }
@@ -602,6 +606,7 @@ impl Default for MaterialProps {
             specular: default_specular(),
             shading_mode: ShadingMode::PerPixel,
             vertex_color_use_as_albedo: false,
+            cull_mode_unspecified: false,
         }
     }
 }
@@ -743,7 +748,7 @@ impl Default for ColliderProps {
             is_trigger: false,
             friction: 0.5,
             collision_layer: 1,
-            collision_mask: 1,
+            collision_mask: 0xFFFF_FFFF,
         }
     }
 }
@@ -1633,11 +1638,11 @@ impl SdfgiSettings {
     }
 
     pub fn estimated_vram_kb(&self) -> f32 {
-        let vx = self.voxel_resolution as u64;
-        let vy = ((self.voxel_resolution * 2) / 3).max(16) as u64;
+        let vx = self.voxel_resolution.clamp(12, 64) as u64;
+        let vy = (((vx as u32) * 3) / 4).clamp(10, 48) as u64;
         let vz = vx;
-        let px = self.probe_density as u64;
-        let py = ((self.probe_density * 2) / 3).max(4) as u64;
+        let px = self.probe_density.clamp(4, 16) as u64;
+        let py = (((px as u32) * 3) / 4).clamp(4, 12) as u64;
         let pz = px;
         let bytes = vx * vy * vz * 5 + px * py * pz * 32;
         (bytes as f32) / 1024.0
@@ -2375,12 +2380,23 @@ impl SceneDocument {
         false
     }
 
-    pub fn reorder_node(&mut self, id: u32, new_parent_id: u32, insert_index: usize) -> bool {
+    pub fn reorder_node(&mut self, id: u32, new_parent_id: u32, mut insert_index: usize) -> bool {
         if !self.can_reparent(id, new_parent_id) {
             return false;
         }
         let current_parent = self.node_by_id(id).and_then(|n| n.parent_id);
-        if current_parent != Some(new_parent_id) && !self.reparent_node(id, new_parent_id) {
+        if current_parent == Some(new_parent_id) {
+            if let Some(cur_idx) = self
+                .nodes
+                .iter()
+                .filter(|n| n.parent_id == Some(new_parent_id))
+                .position(|n| n.id == id)
+            {
+                if cur_idx < insert_index {
+                    insert_index -= 1;
+                }
+            }
+        } else if !self.reparent_node(id, new_parent_id) {
             return false;
         }
         let Some(cur_pos) = self.nodes.iter().position(|n| n.id == id) else {
@@ -2986,6 +3002,25 @@ impl SceneDocument {
             current = node.parent_id;
         }
         true
+    }
+
+    pub fn is_effectively_locked(&self, id: u32) -> bool {
+        let mut current = Some(id);
+        let mut steps = 0usize;
+        while let Some(cur_id) = current {
+            if steps > self.nodes.len() {
+                return false;
+            }
+            steps += 1;
+            let Some(node) = self.node_by_id(cur_id) else {
+                return false;
+            };
+            if node.locked {
+                return true;
+            }
+            current = node.parent_id;
+        }
+        false
     }
 
     pub fn active_camera_3d(&self) -> Option<&SceneNode> {
@@ -3718,10 +3753,14 @@ impl StorageManager {
             doc.main_script = migrated;
         }
         for node in &mut doc.nodes {
-            if node.mesh.double_sided && node.material.cull_mode == CullMode::Back {
+            if node.mesh.double_sided
+                && node.material.cull_mode_unspecified
+                && node.material.cull_mode == CullMode::Back
+            {
                 node.material.cull_mode = CullMode::Disabled;
                 node.material.double_sided = true;
             }
+            node.material.cull_mode_unspecified = false;
         }
         doc.ensure_hierarchy_roots();
         Ok(doc)
@@ -4824,7 +4863,7 @@ mod wave1d_tests {
         assert!(!s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.35).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 180);
-        assert!((s.estimated_vram_kb() - 115.0).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 132.0).abs() < 1e-3);
 
         s.apply_preset(1);
         assert_eq!(s.preset, 1);
@@ -4835,7 +4874,7 @@ mod wave1d_tests {
         assert!(s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.40).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 150);
-        assert!((s.estimated_vram_kb() - 396.0).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 445.5).abs() < 1e-3);
 
         s.apply_preset(2);
         assert_eq!(s.preset, 2);
@@ -4846,7 +4885,7 @@ mod wave1d_tests {
         assert!(s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.55).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 120);
-        assert!((s.estimated_vram_kb() - 920.0).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 1056.0).abs() < 1e-3);
 
         s.voxel_resolution = 24;
         s.probe_density = 6;
@@ -4854,7 +4893,112 @@ mod wave1d_tests {
         assert_eq!(s.preset, 3);
         assert_eq!(s.voxel_resolution, 24);
         assert_eq!(s.probe_density, 6);
-        let expected_24 = ((24_u64 * 16 * 24 * 5 + 6 * 4 * 6 * 32) as f32) / 1024.0;
+        let expected_24 = ((24_u64 * 18 * 24 * 5 + 6 * 4 * 6 * 32) as f32) / 1024.0;
         assert!((s.estimated_vram_kb() - expected_24).abs() < 1e-3);
+    }
+
+    #[test]
+    fn reorder_node_handles_upward_and_downward_sibling_drops() {
+        let mut doc = SceneDocument::from_template("ReorderTest", "empty_3d");
+        let env_id = doc.environment_id().expect("env");
+        let parent = doc.add_node(NodeKind::Node3D, Some(env_id));
+        let a = doc.add_node(NodeKind::Cube, Some(parent));
+        let b = doc.add_node(NodeKind::Sphere, Some(parent));
+        let c = doc.add_node(NodeKind::Cylinder, Some(parent));
+        let d = doc.add_node(NodeKind::Capsule, Some(parent));
+        assert_eq!(doc.children_of(Some(parent)), vec![a, b, c, d]);
+
+        assert!(doc.reorder_node(a, parent, 2));
+        assert_eq!(doc.children_of(Some(parent)), vec![b, a, c, d]);
+
+        assert!(doc.reorder_node(b, parent, 4));
+        assert_eq!(doc.children_of(Some(parent)), vec![a, c, d, b]);
+
+        assert!(doc.reorder_node(a, parent, 1));
+        assert_eq!(doc.children_of(Some(parent)), vec![a, c, d, b]);
+
+        assert!(doc.reorder_node(b, parent, 0));
+        assert_eq!(doc.children_of(Some(parent)), vec![b, a, c, d]);
+
+        assert!(doc.reorder_node(d, parent, 1));
+        assert_eq!(doc.children_of(Some(parent)), vec![b, d, a, c]);
+    }
+
+    #[test]
+    fn is_effectively_locked_walks_ancestors_and_guards_cycles() {
+        let mut doc = SceneDocument::from_template("LockTest", "empty_3d");
+        let env_id = doc.environment_id().expect("env");
+        let grandparent = doc.add_node(NodeKind::Node3D, Some(env_id));
+        let parent = doc.add_node(NodeKind::Node3D, Some(grandparent));
+        let child = doc.add_node(NodeKind::Cube, Some(parent));
+
+        assert!(!doc.is_effectively_locked(grandparent));
+        assert!(!doc.is_effectively_locked(parent));
+        assert!(!doc.is_effectively_locked(child));
+        assert!(!doc.is_effectively_locked(999_999));
+
+        doc.node_by_id_mut(child).unwrap().locked = true;
+        assert!(doc.is_effectively_locked(child));
+        assert!(!doc.is_effectively_locked(parent));
+
+        doc.node_by_id_mut(child).unwrap().locked = false;
+        doc.node_by_id_mut(grandparent).unwrap().locked = true;
+        assert!(doc.is_effectively_locked(grandparent));
+        assert!(doc.is_effectively_locked(parent));
+        assert!(doc.is_effectively_locked(child));
+
+        doc.node_by_id_mut(grandparent).unwrap().locked = false;
+        doc.node_by_id_mut(grandparent).unwrap().parent_id = Some(child);
+        assert!(!doc.is_effectively_locked(child));
+    }
+
+    #[test]
+    fn load_scene_preserves_explicit_back_cull_mode_over_stale_mesh_double_sided() {
+        let unique = format!(
+            "bbe_cull_mode_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let storage = StorageManager::new(root.clone());
+        let proj = "CullProject";
+
+        let mut doc = SceneDocument::from_template("CullScene", "empty_3d");
+        let env_id = doc.environment_id().expect("env");
+        let cube_id = doc.add_node(NodeKind::Cube, Some(env_id));
+        {
+            let cube = doc.node_by_id_mut(cube_id).unwrap();
+            cube.mesh.double_sided = true;
+            cube.material.cull_mode = CullMode::Back;
+            cube.material.double_sided = false;
+        }
+        storage.save_scene(proj, "explicit_back", &doc).unwrap();
+        let loaded = storage.load_scene(proj, "explicit_back").unwrap();
+        let loaded_cube = loaded.node_by_id(cube_id).unwrap();
+        assert_eq!(loaded_cube.material.cull_mode, CullMode::Back);
+        assert!(!loaded_cube.material.double_sided);
+
+        let scene_path = storage.scene_path(proj, "legacy_missing_cull");
+        let mut raw_val: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
+        for node_val in raw_val["nodes"].as_array_mut().unwrap() {
+            if node_val["id"].as_u64() == Some(cube_id as u64) {
+                node_val["material"].as_object_mut().unwrap().remove("cull_mode");
+            }
+        }
+        std::fs::write(&scene_path, serde_json::to_string_pretty(&raw_val).unwrap()).unwrap();
+        let migrated = storage.load_scene(proj, "legacy_missing_cull").unwrap();
+        let migrated_cube = migrated.node_by_id(cube_id).unwrap();
+        assert_eq!(migrated_cube.material.cull_mode, CullMode::Disabled);
+        assert!(migrated_cube.material.double_sided);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collider_props_default_collision_mask_matches_physics() {
+        assert_eq!(ColliderProps::default().collision_mask, 0xFFFF_FFFF);
     }
 }

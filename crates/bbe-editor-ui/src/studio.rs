@@ -413,7 +413,8 @@ pub struct BbeStudioUi {
     hamburger_btn_rect: Option<Rect>,
     hamburger_opened_this_frame: bool,
     autosave_elapsed: f32,
-    color_picker_undo_pushed: bool,
+    color_picker_snapshot: Option<SceneDocument>,
+    color_picker_prev_dirty: bool,
 }
 
 impl BbeStudioUi {
@@ -561,7 +562,8 @@ impl BbeStudioUi {
             hamburger_btn_rect: None,
             hamburger_opened_this_frame: false,
             autosave_elapsed: 0.0,
-            color_picker_undo_pushed: false,
+            color_picker_snapshot: None,
+            color_picker_prev_dirty: false,
         };
         studio.refresh_projects_cache();
         studio.refresh_syntax_check();
@@ -628,8 +630,16 @@ impl BbeStudioUi {
             self.confirm_quit_open = false;
             return true;
         }
-        if self.color_picker.is_some() {
-            self.color_picker = None;
+        if let Some(picker) = self.color_picker.take() {
+            let orig = picker.state.original_rgb;
+            let orig_a = picker.state.original_alpha;
+            self.apply_color_target_rgba_no_undo(
+                &picker.target,
+                [orig[0], orig[1], orig[2], orig_a],
+            );
+            if self.color_picker_snapshot.take().is_some() {
+                self.dirty = self.color_picker_prev_dirty;
+            }
             return true;
         }
         if self.add_node_popup_open {
@@ -728,7 +738,8 @@ impl BbeStudioUi {
         target: ColorTarget,
         rgb: [f32; 3],
     ) {
-        self.color_picker_undo_pushed = false;
+        self.color_picker_snapshot = None;
+        self.color_picker_prev_dirty = self.dirty;
         self.color_picker = Some(ActiveColorPicker {
             title: title.into(),
             target,
@@ -806,6 +817,8 @@ impl BbeStudioUi {
         self.create_project_modal = false;
         self.rename_project_modal = None;
         self.color_picker = None;
+        self.color_picker_snapshot = None;
+        self.color_picker_prev_dirty = false;
         self.add_node_popup_open = false;
         self.renaming_node_id = None;
         self.explorer_drag_node_id = None;
@@ -865,6 +878,8 @@ impl BbeStudioUi {
         self.create_project_modal = false;
         self.rename_project_modal = None;
         self.color_picker = None;
+        self.color_picker_snapshot = None;
+        self.color_picker_prev_dirty = false;
         self.add_node_popup_open = false;
         self.renaming_node_id = None;
         self.explorer_drag_node_id = None;
@@ -1126,8 +1141,16 @@ impl BbeStudioUi {
     }
 
     pub fn duplicate_selected_or(&mut self, id: u32) {
-        self.push_undo();
+        if self
+            .scene
+            .node_by_id(id)
+            .is_none_or(|n| n.kind == NodeKind::Environment)
+        {
+            return;
+        }
+        let snapshot = self.scene.clone();
         if let Some(new_id) = self.scene.duplicate_node(id) {
+            self.undo_stack.push(snapshot);
             self.expand_ancestors(new_id);
             self.selected_node_id = Some(new_id);
             self.scene.select_node(Some(new_id));
@@ -1248,7 +1271,7 @@ impl BbeStudioUi {
             }
             ExplorerContextAction::Rename(id) => {
                 if let Some(node) = self.scene.node_by_id(id) {
-                    if node.kind != NodeKind::Environment && !node.locked {
+                    if node.kind != NodeKind::Environment && !self.scene.is_effectively_locked(id) {
                         self.renaming_node_id = Some(id);
                         self.rename_node_buf = node.name.clone();
                     }
@@ -1290,8 +1313,9 @@ impl BbeStudioUi {
                                     .node_by_id(src_id)
                                     .is_some_and(|n| n.locked);
                                 if !locked && self.scene.node_by_id(src_id).is_some() {
-                                    self.push_undo();
+                                    let snapshot = self.scene.clone();
                                     if self.scene.reparent_node(src_id, target_parent_id) {
+                                        self.undo_stack.push(snapshot);
                                         self.node_clipboard = None;
                                         self.explorer_state.clipboard_has_node = false;
                                         self.selected_node_id = Some(src_id);
@@ -1307,12 +1331,13 @@ impl BbeStudioUi {
                             self.node_clipboard = None;
                             self.explorer_state.clipboard_has_node = false;
                         } else {
-                            self.push_undo();
+                            let snapshot = self.scene.clone();
                             if let Some(new_id) = self.scene.insert_prefab_subtree(
                                 subtree.clone(),
                                 Some(target_parent_id),
                                 None,
                             ) {
+                                self.undo_stack.push(snapshot);
                                 self.selected_node_id = Some(new_id);
                                 self.scene.select_node(Some(new_id));
                                 self.expand_ancestors(new_id);
@@ -1338,17 +1363,23 @@ impl BbeStudioUi {
                 }
             }
             ExplorerContextAction::ToggleVisibility(id) => {
-                self.push_undo();
-                if let Some(node) = self.scene.node_by_id_mut(id) {
-                    node.visible = !node.visible;
-                    self.dirty = true;
-                    self.bump_scene_revision();
+                if self.scene.node_by_id(id).is_some() {
+                    self.push_undo();
+                    if let Some(node) = self.scene.node_by_id_mut(id) {
+                        node.visible = !node.visible;
+                        self.dirty = true;
+                        self.bump_scene_revision();
+                    }
                 }
             }
             ExplorerContextAction::ToggleLock(id) => {
-                self.push_undo();
-                if let Some(node) = self.scene.node_by_id_mut(id) {
-                    if node.kind != NodeKind::Environment {
+                if self
+                    .scene
+                    .node_by_id(id)
+                    .is_some_and(|n| n.kind != NodeKind::Environment)
+                {
+                    self.push_undo();
+                    if let Some(node) = self.scene.node_by_id_mut(id) {
                         node.locked = !node.locked;
                         self.dirty = true;
                         self.bump_scene_revision();
@@ -1361,8 +1392,9 @@ impl BbeStudioUi {
                     return;
                 }
                 if let Some(env_id) = self.scene.environment_id() {
-                    self.push_undo();
+                    let snapshot = self.scene.clone();
                     if self.scene.reparent_node(id, env_id) {
+                        self.undo_stack.push(snapshot);
                         self.expand_ancestors(id);
                         self.dirty = true;
                         self.bump_scene_revision();
@@ -1377,8 +1409,12 @@ impl BbeStudioUi {
                 } else {
                     self.selected_node_id.into_iter().collect::<Vec<_>>()
                 };
-                self.push_undo();
+                if target_ids.is_empty() {
+                    return;
+                }
+                let snapshot = self.scene.clone();
                 if let Some(group_id) = self.scene.group_nodes(&target_ids) {
+                    self.undo_stack.push(snapshot);
                     self.selected_node_id = Some(group_id);
                     self.explorer_state.multi_select_mode = false;
                     self.explorer_state.multi_selected_ids.clear();
@@ -1393,8 +1429,9 @@ impl BbeStudioUi {
                     self.log_warn("Cannot ungroup a locked node.");
                     return;
                 }
-                self.push_undo();
+                let snapshot = self.scene.clone();
                 if self.scene.ungroup_node(id) {
+                    self.undo_stack.push(snapshot);
                     self.selected_node_id = self.scene.selected_id;
                     if self.scene.selected_ids.len() > 1 {
                         self.explorer_state.multi_select_mode = true;
@@ -1425,7 +1462,7 @@ impl BbeStudioUi {
                     })
                     .collect();
                 if !ids.is_empty() {
-                    self.push_undo();
+                    let snapshot = self.scene.clone();
                     let mut removed = 0usize;
                     for id in ids {
                         if self.scene.remove_node(id) {
@@ -1433,6 +1470,7 @@ impl BbeStudioUi {
                         }
                     }
                     if removed > 0 {
+                        self.undo_stack.push(snapshot);
                         self.explorer_state.multi_selected_ids.clear();
                         self.explorer_state.multi_select_mode = false;
                         self.dirty = true;
@@ -1455,7 +1493,7 @@ impl BbeStudioUi {
                     })
                     .collect();
                 if !ids.is_empty() {
-                    self.push_undo();
+                    let snapshot = self.scene.clone();
                     let mut new_ids = Vec::new();
                     for id in ids {
                         if let Some(nid) = self.scene.duplicate_node(id) {
@@ -1464,6 +1502,7 @@ impl BbeStudioUi {
                         }
                     }
                     if let Some(&last) = new_ids.last() {
+                        self.undo_stack.push(snapshot);
                         self.selected_node_id = Some(last);
                         self.explorer_state.multi_selected_ids = new_ids.iter().copied().collect();
                         self.explorer_state.multi_select_mode = new_ids.len() > 1;
@@ -1530,7 +1569,7 @@ impl BbeStudioUi {
                         })
                         .collect();
                     if !ids.is_empty() {
-                        self.push_undo();
+                        let snapshot = self.scene.clone();
                         let mut moved = 0usize;
                         for id in ids {
                             if self.scene.reparent_node(id, env_id) {
@@ -1539,6 +1578,7 @@ impl BbeStudioUi {
                             }
                         }
                         if moved > 0 {
+                            self.undo_stack.push(snapshot);
                             self.dirty = true;
                             self.bump_scene_revision();
                             self.log_info(format!("Unparented {moved} node(s)"));
@@ -1567,8 +1607,12 @@ impl BbeStudioUi {
             self.log_warn("Cannot delete locked or root node.");
             return;
         }
-        self.push_undo();
+        if self.scene.node_by_id(id).is_none() {
+            return;
+        }
+        let snapshot = self.scene.clone();
         if self.scene.remove_node(id) {
+            self.undo_stack.push(snapshot);
             self.dirty = true;
             self.revalidate_selection_and_script();
             self.bump_scene_revision();
@@ -1605,7 +1649,7 @@ impl BbeStudioUi {
     }
 
     pub fn start_playtest(&mut self, actions: &mut Vec<StudioAction>) {
-        if self.workspace_mode == WorkspaceMode::Mode3D && self.scene.active_camera_3d().is_none() {
+        if self.workspace_mode == WorkspaceMode::Mode3D && self.active_camera_3d().is_none() {
             self.missing_camera_modal = true;
             self.log_warn("Playtest requires a Camera3D node in the scene.");
             return;
@@ -1736,6 +1780,14 @@ impl BbeStudioUi {
         }
     }
 
+    pub fn active_camera_3d(&self) -> Option<&crate::model::SceneNode> {
+        self.scene
+            .nodes
+            .iter()
+            .filter(|n| self.scene.is_effectively_visible(n.id) && n.kind == NodeKind::Camera)
+            .min_by_key(|n| (!n.camera.is_active, std::cmp::Reverse(n.camera.priority), n.id))
+    }
+
     pub fn sync_to_live_params(&self, params: &mut LiveSceneParams) {
         let env = &self.scene.environment;
         params.sky_mode = env.sky_mode;
@@ -1796,7 +1848,7 @@ impl BbeStudioUi {
             } else {
                 [1.0, 0.96, 0.90]
             };
-            if sun.kind == NodeKind::DirectionalLight {
+            if sun_vis && sun.kind == NodeKind::DirectionalLight {
                 let wt = self.scene.world_transform(sun.id);
                 let ray = spot_direction_from_euler_deg(wt.rotation_deg);
                 let to_sun = [-ray[0], -ray[1], -ray[2]];
@@ -1943,8 +1995,13 @@ impl BbeStudioUi {
         params.playtest_foreground = self.is_playtest_foreground();
         params.scene_revision = self.scene_revision;
         params.active_camera_override = if self.playtest_running {
-            self.scene.active_camera_3d().map(|cam| {
+            self.active_camera_3d().map(|cam| {
                 let wt = self.scene.world_transform(cam.id);
+                let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
+                    Some(cam.camera.clear_color)
+                } else {
+                    None
+                };
                 PlaytestCameraOverride {
                     position: wt.position,
                     rotation_deg: wt.rotation_deg,
@@ -1952,6 +2009,9 @@ impl BbeStudioUi {
                     near_clip: cam.camera.near_clip,
                     far_clip: cam.camera.far_clip,
                     cull_mask: cam.camera.cull_mask,
+                    orthographic: cam.camera.orthographic,
+                    ortho_size: cam.camera.ortho_size,
+                    clear_color,
                 }
             })
         } else {
@@ -2048,9 +2108,11 @@ impl BbeStudioUi {
                     spot_angle_deg,
                     inner_cone_cos,
                     is_lite: node.light.is_lite || node.kind.is_lite_light(),
-                    cast_shadows: node.light.cast_shadows,
+                    cast_shadows: node.light.cast_shadows
+                        && self.settings.shadow_enabled
+                        && self.project_settings.shadows_enabled,
                     shadow_bias: node.light.shadow_bias,
-                    shadow_range: node.light.shadow_distance,
+                    shadow_range: node.light.shadow_distance.min(node.light.range),
                     shadow_resolution: node.light.shadow_resolution,
                 });
             }
@@ -2129,7 +2191,7 @@ impl BbeStudioUi {
         if ctx.wants_keyboard_input() || self.any_modal_open() || self.playtest_running {
             return;
         }
-        let (q, w, e, r, f, f2, undo, redo, save, dup, del) = ctx.input(|i| {
+        let (q, w, e, r, f, f2, undo, redo, save, copy, cut, paste, dup, del) = ctx.input(|i| {
             let cmd = i.modifiers.command || i.modifiers.ctrl;
             let shift = i.modifiers.shift;
             (
@@ -2142,6 +2204,12 @@ impl BbeStudioUi {
                 cmd && !shift && i.key_pressed(Key::Z),
                 (cmd && shift && i.key_pressed(Key::Z)) || (cmd && i.key_pressed(Key::Y)),
                 cmd && i.key_pressed(Key::S),
+                (cmd && !shift && i.key_pressed(Key::C))
+                    || i.events.iter().any(|ev| matches!(ev, egui::Event::Copy)),
+                (cmd && !shift && i.key_pressed(Key::X))
+                    || i.events.iter().any(|ev| matches!(ev, egui::Event::Cut)),
+                (cmd && !shift && i.key_pressed(Key::V))
+                    || i.events.iter().any(|ev| matches!(ev, egui::Event::Paste(_))),
                 cmd && i.key_pressed(Key::D),
                 !cmd && (i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)),
             )
@@ -2174,7 +2242,7 @@ impl BbeStudioUi {
         if f2 {
             if let Some(id) = self.selected_node_id {
                 if let Some(node) = self.scene.node_by_id(id) {
-                    if node.kind != NodeKind::Environment {
+                    if node.kind != NodeKind::Environment && !self.scene.is_effectively_locked(id) {
                         self.renaming_node_id = Some(id);
                         self.rename_node_buf = node.name.clone();
                     }
@@ -2189,13 +2257,41 @@ impl BbeStudioUi {
         if save {
             self.save_active_scene();
         }
-        if dup {
+        if copy {
             if let Some(id) = self.selected_node_id {
+                self.handle_explorer_context_action(ExplorerContextAction::CopyNode(id), actions);
+            }
+        } else if cut {
+            if let Some(id) = self.selected_node_id {
+                self.handle_explorer_context_action(ExplorerContextAction::CutNode(id), actions);
+            }
+        } else if paste {
+            if let Some(target_id) = self.selected_node_id.or_else(|| self.scene.environment_id()) {
+                self.handle_explorer_context_action(
+                    ExplorerContextAction::PasteNode(target_id),
+                    actions,
+                );
+            }
+        }
+        if dup {
+            if self.explorer_state.multi_selected_ids.len() > 1 {
+                self.explorer_state.multi_select_mode = true;
+                self.handle_explorer_context_action(
+                    ExplorerContextAction::DuplicateSelected,
+                    actions,
+                );
+            } else if let Some(id) = self.selected_node_id {
                 self.duplicate_selected_or(id);
             }
         }
         if del {
-            if let Some(id) = self.selected_node_id {
+            if self.explorer_state.multi_selected_ids.len() > 1 {
+                self.explorer_state.multi_select_mode = true;
+                self.handle_explorer_context_action(
+                    ExplorerContextAction::DeleteSelected,
+                    actions,
+                );
+            } else if let Some(id) = self.selected_node_id {
                 self.delete_node_by_id(id);
             }
         }
@@ -4706,9 +4802,9 @@ impl BbeStudioUi {
                 preview_rgba = Some(rgba);
             });
             if let Some(rgba) = preview_rgba {
-                if !self.color_picker_undo_pushed {
-                    self.push_undo();
-                    self.color_picker_undo_pushed = true;
+                if self.color_picker_snapshot.is_none() {
+                    self.color_picker_snapshot = Some(self.scene.clone());
+                    self.color_picker_prev_dirty = self.dirty;
                 }
                 self.apply_color_target_rgba_no_undo(&picker.target, rgba);
                 self.dirty = true;
@@ -4718,15 +4814,24 @@ impl BbeStudioUi {
                     self.color_picker = Some(picker);
                 }
                 ColorPickerOutcome::Applied(rgb) => {
-                    if !self.color_picker_undo_pushed {
+                    let final_rgba = [rgb[0], rgb[1], rgb[2], picker.state.alpha];
+                    let orig = picker.state.original_rgb;
+                    let orig_rgba = [orig[0], orig[1], orig[2], picker.state.original_alpha];
+                    let changed = (0..4).any(|i| (final_rgba[i] - orig_rgba[i]).abs() > 1e-6);
+                    if let Some(snapshot) = self.color_picker_snapshot.take() {
+                        if changed {
+                            self.undo_stack.push(snapshot);
+                            self.apply_color_target_rgba_no_undo(&picker.target, final_rgba);
+                            self.dirty = true;
+                        } else {
+                            self.apply_color_target_rgba_no_undo(&picker.target, orig_rgba);
+                            self.dirty = self.color_picker_prev_dirty;
+                        }
+                    } else if changed {
                         self.push_undo();
+                        self.apply_color_target_rgba_no_undo(&picker.target, final_rgba);
+                        self.dirty = true;
                     }
-                    self.apply_color_target_rgba_no_undo(
-                        &picker.target,
-                        [rgb[0], rgb[1], rgb[2], picker.state.alpha],
-                    );
-                    self.dirty = true;
-                    self.color_picker_undo_pushed = false;
                 }
                 ColorPickerOutcome::Cancelled => {
                     let orig = picker.state.original_rgb;
@@ -4735,7 +4840,9 @@ impl BbeStudioUi {
                         &picker.target,
                         [orig[0], orig[1], orig[2], orig_a],
                     );
-                    self.color_picker_undo_pushed = false;
+                    if self.color_picker_snapshot.take().is_some() {
+                        self.dirty = self.color_picker_prev_dirty;
+                    }
                 }
             }
         }
@@ -5105,12 +5212,25 @@ impl BbeStudioUi {
                 &mut export_requested,
             );
             if changed {
-                for node in &mut self.scene.nodes {
-                    if matches!(node.kind, NodeKind::SunLight | NodeKind::DirectionalLight) {
-                        node.light.cast_shadows = self.project_settings.shadows_enabled;
-                        node.light.shadow_bias = self.project_settings.shadow_bias.clamp(0.0001, 0.02);
-                        node.light.shadow_distance = self.project_settings.shadow_distance.clamp(12.0, 120.0);
+                let target_cast = self.project_settings.shadows_enabled;
+                let target_bias = self.project_settings.shadow_bias.clamp(0.0001, 0.02);
+                let target_dist = self.project_settings.shadow_distance.clamp(12.0, 120.0);
+                let light_changed = self.scene.nodes.iter().any(|node| {
+                    matches!(node.kind, NodeKind::SunLight | NodeKind::DirectionalLight)
+                        && (node.light.cast_shadows != target_cast
+                            || (node.light.shadow_bias - target_bias).abs() > f32::EPSILON
+                            || (node.light.shadow_distance - target_dist).abs() > f32::EPSILON)
+                });
+                if light_changed {
+                    self.push_undo();
+                    for node in &mut self.scene.nodes {
+                        if matches!(node.kind, NodeKind::SunLight | NodeKind::DirectionalLight) {
+                            node.light.cast_shadows = target_cast;
+                            node.light.shadow_bias = target_bias;
+                            node.light.shadow_distance = target_dist;
+                        }
                     }
+                    self.dirty = true;
                 }
                 if let Err(e) = self
                     .storage
@@ -5202,6 +5322,31 @@ impl BbeStudioUi {
                         .save_prefab_subtree(&proj, &name, &self.scene, sel_id)
                     {
                         Ok(()) => {
+                            let cleaned: String = name
+                                .trim()
+                                .chars()
+                                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' '))
+                                .collect();
+                            let safe = {
+                                let trimmed = cleaned.trim();
+                                if trimmed.is_empty() {
+                                    "Untitled"
+                                } else {
+                                    trimmed
+                                }
+                            };
+                            let rel_path = format!("prefabs/{safe}.json");
+                            let needs_update = self.scene.node_by_id(sel_id).is_some_and(|n| {
+                                n.prefab_source.as_deref() != Some(rel_path.as_str())
+                            });
+                            if needs_update {
+                                self.push_undo();
+                                if let Some(node) = self.scene.node_by_id_mut(sel_id) {
+                                    node.prefab_source = Some(rel_path);
+                                }
+                                self.dirty = true;
+                                self.bump_scene_revision();
+                            }
                             self.refresh_project_assets_cache();
                             self.log_info(format!("Saved prefab '{name}'"));
                         }
@@ -6403,6 +6548,78 @@ mod wave4b_tests {
         let cam_id = studio.add_node_and_select(NodeKind::Camera);
         assert_eq!(studio.selected_node_id, Some(cam_id));
         assert_eq!(studio.scene.selected_id, Some(cam_id));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave2b_camera_priority_override_and_light_shadow_parity() {
+        let (mut studio, dir) = make_studio("wave2b_sync_polish");
+        for n in &mut studio.scene.nodes {
+            if n.kind == NodeKind::Camera {
+                n.visible = false;
+            }
+        }
+
+        let cam_low = studio.scene.add_node(NodeKind::Camera, None);
+        if let Some(c) = studio.scene.node_by_id_mut(cam_low) {
+            c.camera.is_active = true;
+            c.camera.priority = 1;
+            c.camera.orthographic = false;
+            c.camera.ortho_size = 5.0;
+            c.camera.clear_color = [0.08, 0.10, 0.14];
+        }
+        let cam_high = studio.scene.add_node(NodeKind::Camera, None);
+        if let Some(c) = studio.scene.node_by_id_mut(cam_high) {
+            c.camera.is_active = true;
+            c.camera.priority = 10;
+            c.camera.orthographic = true;
+            c.camera.ortho_size = 12.5;
+            c.camera.clear_color = [0.2, 0.3, 0.4];
+        }
+        let cam_tie = studio.scene.add_node(NodeKind::Camera, None);
+        if let Some(c) = studio.scene.node_by_id_mut(cam_tie) {
+            c.camera.is_active = true;
+            c.camera.priority = 10;
+        }
+        let cam_inactive_higher = studio.scene.add_node(NodeKind::Camera, None);
+        if let Some(c) = studio.scene.node_by_id_mut(cam_inactive_higher) {
+            c.camera.is_active = false;
+            c.camera.priority = 99;
+        }
+
+        assert_eq!(studio.active_camera_3d().map(|c| c.id), Some(cam_high));
+
+        studio.playtest_running = true;
+        let pt_id = studio.scene.add_node(NodeKind::PointLight, None);
+        if let Some(pt) = studio.scene.node_by_id_mut(pt_id) {
+            pt.light.enabled = true;
+            pt.light.cast_shadows = true;
+            pt.light.range = 8.0;
+            pt.light.shadow_distance = 25.0;
+        }
+
+        studio.project_settings.shadows_enabled = false;
+        let mut params = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        let ov = params.active_camera_override.expect("active camera override");
+        assert!(ov.orthographic);
+        assert!((ov.ortho_size - 12.5).abs() < 1e-5);
+        assert_eq!(ov.clear_color, Some([0.2, 0.3, 0.4]));
+        let pl = params.lights.iter().find(|l| l.id == pt_id as u64).unwrap();
+        assert!(!pl.cast_shadows);
+        assert!((pl.shadow_range - 8.0).abs() < 1e-5);
+
+        if let Some(c) = studio.scene.node_by_id_mut(cam_high) {
+            c.camera.clear_color = [0.08, 0.10, 0.14];
+        }
+        studio.project_settings.shadows_enabled = true;
+        studio.settings.shadow_enabled = true;
+        studio.sync_to_live_params(&mut params);
+        let ov2 = params.active_camera_override.expect("active camera override");
+        assert_eq!(ov2.clear_color, None);
+        let pl2 = params.lights.iter().find(|l| l.id == pt_id as u64).unwrap();
+        assert!(pl2.cast_shadows);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
