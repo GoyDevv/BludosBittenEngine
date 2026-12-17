@@ -96,12 +96,14 @@ impl EditTrack {
 
 pub fn compute_inspector_split_x(ui: &egui::Ui) -> f32 {
     let panel_left = ui.max_rect().left();
-    let panel_w = ui.available_width().max(120.0);
-    panel_left + (panel_w * 0.40).clamp(72.0, 118.0)
+    let clip_w = (ui.clip_rect().right() - panel_left).max(90.0);
+    let panel_w = ui.available_width().min(clip_w).max(90.0);
+    panel_left + (panel_w * 0.40).clamp(64.0, 114.0)
 }
 
 pub fn alloc_inspector_row(ui: &mut egui::Ui, split_x: f32, height: f32, key: &str) -> Rect {
-    let avail_w = ui.available_width().max(90.0);
+    let clip_w = (ui.clip_rect().right() - ui.cursor().left()).max(90.0);
+    let avail_w = ui.available_width().min(clip_w).max(90.0);
     let (row, _) = ui.allocate_exact_size(vec2(avail_w, height), Sense::hover());
     let clamped_split = split_x
         .min((row.right() - 44.0).max(row.left() + 28.0))
@@ -3083,6 +3085,7 @@ fn render_identity_section(
                 let cur_pid = node.parent_id.unwrap_or(0);
                 ComboBox::from_id_salt(("node_parent_combo", node.id))
                     .width(ui.available_width().max(48.0))
+                    .truncate()
                     .selected_text(current_parent_label)
                     .show_ui(ui, |ui| {
                         for (cid, cname) in parent_candidates {
@@ -3762,11 +3765,10 @@ fn axis_drag_cell(
 ) -> EditTrack {
     let mut track = EditTrack::default();
     let abs_v = val.abs();
-    let is_small_nonzero = abs_v > 0.0 && abs_v < 0.1;
-    let eff_speed = if is_small_nonzero {
-        speed.min(0.001)
+    let eff_speed = if abs_v > 0.0 && abs_v < 0.1 {
+        (speed * 0.15).clamp(0.0005, 0.005)
     } else {
-        speed
+        (speed * 0.35).clamp(0.002, 0.15)
     };
     ui.scope_builder(
         UiBuilder::new()
@@ -3775,14 +3777,10 @@ fn axis_drag_cell(
         |ui| {
             ui.shrink_clip_rect(cell_rect);
             apply_input_visuals(ui);
-            let drag = if is_small_nonzero {
-                DragValue::new(val)
-                    .speed(eff_speed)
-                    .min_decimals(1)
-                    .max_decimals(3)
-            } else {
-                DragValue::new(val).speed(eff_speed).fixed_decimals(1)
-            };
+            let drag = DragValue::new(val)
+                .speed(eff_speed)
+                .min_decimals(1)
+                .max_decimals(3);
             track.drag(ui.add_sized(cell_rect.size(), drag));
         },
     );
@@ -4907,6 +4905,7 @@ fn kv_asset_slot_row(
         let selected_label = slot.as_deref().map(short_texture_label).unwrap_or("None");
         ComboBox::from_id_salt(id_salt)
             .width(combo_w)
+            .truncate()
             .selected_text(selected_label)
             .show_ui(ui, |ui| {
                 if ui.selectable_label(slot.is_none(), "None").clicked() && slot.is_some() {

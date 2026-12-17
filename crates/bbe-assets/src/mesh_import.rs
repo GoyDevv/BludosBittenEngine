@@ -3621,6 +3621,118 @@ fn parse_gltf_skins(
     Ok(out)
 }
 
+fn compute_bind_pose_offset_correction(
+    positions: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    skin: &SkinDef,
+) -> Vec3 {
+    if positions.is_empty() || skin.inverse_bind_matrices.is_empty() {
+        return Vec3::ZERO;
+    }
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for &p in positions {
+        let v = Vec3::from(p);
+        bmin = bmin.min(v);
+        bmax = bmax.max(v);
+    }
+    let diag = (bmax - bmin).length();
+    if !diag.is_finite() || diag < 1e-4 {
+        return Vec3::ZERO;
+    }
+    let bind_positions: Vec<Option<Vec3>> = skin
+        .inverse_bind_matrices
+        .iter()
+        .map(|ibm| {
+            let det = ibm.determinant();
+            if det.is_finite() && det.abs() > 1e-12 {
+                let inv = ibm.inverse();
+                let t = inv.w_axis.truncate();
+                if t.is_finite() {
+                    return Some(t);
+                }
+            }
+            None
+        })
+        .collect();
+    let mut dx = Vec::with_capacity(positions.len());
+    let mut dy = Vec::with_capacity(positions.len());
+    let mut dz = Vec::with_capacity(positions.len());
+    let mut raw_dists = Vec::with_capacity(positions.len());
+    for v in 0..positions.len() {
+        let jv = joints[v];
+        let wv = weights[v];
+        let mut w_acc = 0.0_f32;
+        let mut bp_acc = Vec3::ZERO;
+        for k in 0..4 {
+            let w = wv[k];
+            if w <= 1e-6 {
+                continue;
+            }
+            if let Some(Some(bp)) = bind_positions.get(usize::from(jv[k])) {
+                bp_acc += *bp * w;
+                w_acc += w;
+            }
+        }
+        if w_acc > 0.5 {
+            let bp = bp_acc / w_acc;
+            let diff = bp - Vec3::from(positions[v]);
+            if diff.is_finite() {
+                dx.push(diff.x);
+                dy.push(diff.y);
+                dz.push(diff.z);
+                raw_dists.push(diff.length());
+            }
+        }
+    }
+    if dx.len() < 8 {
+        return Vec3::ZERO;
+    }
+    let mid = dx.len() / 2;
+    dx.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    dy.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    dz.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    raw_dists.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let delta = Vec3::new(dx[mid], dy[mid], dz[mid]);
+    if delta.length() < diag * 0.20 {
+        return Vec3::ZERO;
+    }
+    let raw_med = raw_dists[mid];
+    let mut shifted_dists = Vec::with_capacity(dx.len());
+    for v in 0..positions.len() {
+        let jv = joints[v];
+        let wv = weights[v];
+        let mut w_acc = 0.0_f32;
+        let mut bp_acc = Vec3::ZERO;
+        for k in 0..4 {
+            let w = wv[k];
+            if w <= 1e-6 {
+                continue;
+            }
+            if let Some(Some(bp)) = bind_positions.get(usize::from(jv[k])) {
+                bp_acc += *bp * w;
+                w_acc += w;
+            }
+        }
+        if w_acc > 0.5 {
+            let bp = bp_acc / w_acc;
+            shifted_dists.push((bp - (Vec3::from(positions[v]) + delta)).length());
+        }
+    }
+    if shifted_dists.is_empty() {
+        return Vec3::ZERO;
+    }
+    let smid = shifted_dists.len() / 2;
+    shifted_dists.select_nth_unstable_by(smid, |a, b| a.total_cmp(b));
+    let shifted_med = shifted_dists[smid];
+    if shifted_med < raw_med * 0.65 {
+        delta
+    } else {
+        Vec3::ZERO
+    }
+}
+
 fn apply_gltf_bind_pose_skinning(
     positions: &mut [[f32; 3]],
     mut normals: Option<&mut [[f32; 3]]>,
@@ -3629,6 +3741,7 @@ fn apply_gltf_bind_pose_skinning(
     skin: &SkinDef,
     node_worlds: &[Mat4],
 ) {
+    let bind_offset = compute_bind_pose_offset_correction(positions, joints, weights, skin);
     let joint_matrices: Vec<Mat4> = skin
         .joints
         .iter()
@@ -3671,7 +3784,9 @@ fn apply_gltf_bind_pose_skinning(
             c3 += jm.w_axis * w;
         }
         let m_skin = Mat4::from_cols(c0, c1, c2, c3);
-        positions[v] = m_skin.transform_point3(Vec3::from(positions[v])).to_array();
+        positions[v] = m_skin
+            .transform_point3(Vec3::from(positions[v]) + bind_offset)
+            .to_array();
         if let Some(ref mut norms) = normals {
             let m3 = Mat3::from_mat4(m_skin);
             let det = m3.determinant();

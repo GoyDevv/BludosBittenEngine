@@ -295,26 +295,7 @@ private class StudioSurfaceView(
     }
 
     private fun updateEditorJoystick(px: Float, py: Float) {
-        val maxR = (42f * resources.displayMetrics.density).coerceAtLeast(36f)
-        val rawDx = px - editorJoyOriginX
-        val rawDy = py - editorJoyOriginY
-        val dist = hypot(rawDx, rawDy)
-        val clampedDx: Float
-        val clampedDy: Float
-        if (dist > maxR && dist > 1e-4f) {
-            clampedDx = rawDx / dist
-            clampedDy = rawDy / dist
-        } else {
-            clampedDx = rawDx / maxR
-            clampedDy = rawDy / maxR
-        }
-        BbeNativeBridge.studioSetEditorJoystick(
-            true,
-            editorJoyOriginX,
-            editorJoyOriginY,
-            clampedDx,
-            clampedDy
-        )
+        BbeNativeBridge.studioSetEditorJoystick(true, px, py, 0f, 0f)
     }
 
     private fun resetGestureState() {
@@ -466,7 +447,7 @@ private class StudioSurfaceView(
                 editorJoyPointerId = pid
                 editorJoyOriginX = px
                 editorJoyOriginY = py
-                BbeNativeBridge.studioSetEditorJoystick(true, px, py, 0f, 0f)
+                updateEditorJoystick(px, py)
             } else {
                 primaryPointerId = pid
                 BbeNativeBridge.studioOnPointerEvent(0, px, py, pid)
@@ -492,7 +473,7 @@ private class StudioSurfaceView(
                 editorJoyPointerId = newPid
                 editorJoyOriginX = newPx
                 editorJoyOriginY = newPy
-                BbeNativeBridge.studioSetEditorJoystick(true, newPx, newPy, 0f, 0f)
+                updateEditorJoystick(newPx, newPy)
                 return true
             }
             releaseEditorJoystick()

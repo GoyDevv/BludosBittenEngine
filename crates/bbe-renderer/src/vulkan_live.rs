@@ -1138,8 +1138,7 @@ impl ObjectPushConstants {
         }
     }
 
-    pub fn for_custom_object(obj: &LiveSceneObject) -> Self {
-        let (model, _, _) = object_transform_matrices(obj);
+    pub fn for_custom_object_with_model(obj: &LiveSceneObject, model: &Mat4) -> Self {
         Self {
             model: model.to_cols_array_2d(),
             base_color_metallic: [
@@ -1156,6 +1155,11 @@ impl ObjectPushConstants {
             ],
             obj_flags: [if obj.receive_shadows { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
         }
+    }
+
+    pub fn for_custom_object(obj: &LiveSceneObject) -> Self {
+        let (model, _, _) = object_transform_matrices(obj);
+        Self::for_custom_object_with_model(obj, &model)
     }
 
     pub fn for_custom_object_with_overlay(obj: &LiveSceneObject, ov: &SceneObjectMaterial) -> Self {
@@ -1207,6 +1211,15 @@ struct GpuCachedCustomMesh {
     mesh_ptr: usize,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
+}
+
+#[derive(Clone, Copy)]
+struct CachedCustomDrawMeta {
+    center: Vec3,
+    radius: f32,
+    flip_winding: bool,
+    mesh_ptr: usize,
+    push_const: ObjectPushConstants,
 }
 
 struct DeferredCustomMeshDestroy {
@@ -1412,6 +1425,12 @@ pub struct VulkanLiveRenderer {
     scratch_opaque_order: Vec<usize>,
     scratch_blend_indices: Vec<BlendDrawItem>,
     scratch_selected_custom_outlines: Vec<(String, [[f32; 4]; 4])>,
+    material_slots_cached_rev: [Option<(u64, u64, usize)>; FRAMES_IN_FLIGHT],
+    cached_custom_draw_indices: [Vec<(usize, usize, Option<usize>)>; FRAMES_IN_FLIGHT],
+    cached_batch_slots: [Vec<(usize, Option<usize>)>; FRAMES_IN_FLIGHT],
+    cached_custom_meta_rev: Option<(u64, u64, usize)>,
+    cached_custom_meta: Vec<Option<CachedCustomDrawMeta>>,
+    scratch_shadow_custom_draws: Vec<(usize, usize)>,
     logged_material_diag: HashSet<String>,
     pending_material_diag: Vec<String>,
     pub quirks: DeviceQuirks,
@@ -3219,6 +3238,12 @@ impl VulkanLiveRenderer {
             scratch_opaque_order: Vec::new(),
             scratch_blend_indices: Vec::new(),
             scratch_selected_custom_outlines: Vec::new(),
+            material_slots_cached_rev: [None; FRAMES_IN_FLIGHT],
+            cached_custom_draw_indices: std::array::from_fn(|_| Vec::new()),
+            cached_batch_slots: std::array::from_fn(|_| Vec::new()),
+            cached_custom_meta_rev: None,
+            cached_custom_meta: Vec::new(),
+            scratch_shadow_custom_draws: Vec::new(),
             logged_material_diag: HashSet::new(),
             pending_material_diag: Vec::new(),
             quirks,
@@ -3260,6 +3285,7 @@ impl VulkanLiveRenderer {
 
     pub fn invalidate_texture_path(&mut self, path: &str) {
         self.texture_cache.invalidate_path(path);
+        self.material_slots_cached_rev = [None; FRAMES_IN_FLIGHT];
     }
 
     pub fn params(&self) -> LiveSceneParams {
@@ -3890,37 +3916,7 @@ impl VulkanLiveRenderer {
             write_buffer_data(&self.device, &self.bloom_ubos[fi], &bloom_packed)?;
         }
 
-        let mut next_slot = 1usize;
-        let mut dedup_map = std::mem::take(&mut self.scratch_material_dedup);
-        dedup_map.clear();
-        let mut custom_draw_indices = std::mem::take(&mut self.scratch_custom_draw_indices);
-        custom_draw_indices.clear();
         let obj_count = self.params.objects.len();
-        for obj_idx in 0..obj_count {
-            let obj_id_if_custom = self.params.objects[obj_idx]
-                .mesh_path
-                .as_ref()
-                .filter(|mp| self.gpu_custom_meshes.contains_key(mp.as_str()))
-                .map(|_| self.params.objects[obj_idx].id);
-            if let Some(obj_id) = obj_id_if_custom {
-                let slot = self.resolve_material_slot(
-                    fi,
-                    obj_id,
-                    &mut next_slot,
-                    &mut dedup_map,
-                );
-                let ov_slot = self.resolve_overlay_material_slot(
-                    fi,
-                    obj_id,
-                    &mut next_slot,
-                    &mut dedup_map,
-                );
-                custom_draw_indices.push((obj_idx, slot, ov_slot));
-            }
-        }
-
-        let mut batch_slots = std::mem::take(&mut self.scratch_batch_slots);
-        batch_slots.clear();
         let active_cull_mask = self.params.active_cull_mask();
         let needs_per_batch_draw = should_use_object_batches(&self.params)
             || active_cull_mask != DEFAULT_CULL_MASK
@@ -3935,25 +3931,116 @@ impl VulkanLiveRenderer {
                     || b.render_layers != 1
                     || (b.lod_bias - 1.0).abs() > 1e-4
             });
-        if needs_per_batch_draw && !self.draw_batches.is_empty() {
-            for batch_idx in 0..self.draw_batches.len() {
-                let obj_id = self.draw_batches[batch_idx].object_id;
-                let slot = self.resolve_material_slot(
-                    fi,
-                    obj_id,
-                    &mut next_slot,
-                    &mut dedup_map,
-                );
-                let ov_slot = self.resolve_overlay_material_slot(
-                    fi,
-                    obj_id,
-                    &mut next_slot,
-                    &mut dedup_map,
-                );
-                batch_slots.push((slot, ov_slot));
+        let slot_cache_key = (
+            self.params.scene_revision,
+            self.params.custom_meshes_version,
+            obj_count,
+        );
+        let can_reuse_slots = self.params.scene_revision != 0
+            && self.material_slots_cached_rev[fi] == Some(slot_cache_key)
+            && (!needs_per_batch_draw
+                || self.cached_batch_slots[fi].len() == self.draw_batches.len());
+        let mut custom_draw_indices = std::mem::take(&mut self.scratch_custom_draw_indices);
+        custom_draw_indices.clear();
+        let mut batch_slots = std::mem::take(&mut self.scratch_batch_slots);
+        batch_slots.clear();
+        if can_reuse_slots {
+            custom_draw_indices.extend_from_slice(&self.cached_custom_draw_indices[fi]);
+            if needs_per_batch_draw {
+                batch_slots.extend_from_slice(&self.cached_batch_slots[fi]);
             }
+        } else {
+            let mut next_slot = 1usize;
+            let mut dedup_map = std::mem::take(&mut self.scratch_material_dedup);
+            dedup_map.clear();
+            for obj_idx in 0..obj_count {
+                let obj_id_if_custom = self.params.objects[obj_idx]
+                    .mesh_path
+                    .as_ref()
+                    .filter(|mp| self.gpu_custom_meshes.contains_key(mp.as_str()))
+                    .map(|_| self.params.objects[obj_idx].id);
+                if let Some(obj_id) = obj_id_if_custom {
+                    let slot = self.resolve_material_slot(
+                        fi,
+                        obj_id,
+                        &mut next_slot,
+                        &mut dedup_map,
+                    );
+                    let ov_slot = self.resolve_overlay_material_slot(
+                        fi,
+                        obj_id,
+                        &mut next_slot,
+                        &mut dedup_map,
+                    );
+                    custom_draw_indices.push((obj_idx, slot, ov_slot));
+                }
+            }
+            if needs_per_batch_draw && !self.draw_batches.is_empty() {
+                for batch_idx in 0..self.draw_batches.len() {
+                    let obj_id = self.draw_batches[batch_idx].object_id;
+                    let slot = self.resolve_material_slot(
+                        fi,
+                        obj_id,
+                        &mut next_slot,
+                        &mut dedup_map,
+                    );
+                    let ov_slot = self.resolve_overlay_material_slot(
+                        fi,
+                        obj_id,
+                        &mut next_slot,
+                        &mut dedup_map,
+                    );
+                    batch_slots.push((slot, ov_slot));
+                }
+            }
+            self.scratch_material_dedup = dedup_map;
+            self.cached_custom_draw_indices[fi].clear();
+            self.cached_custom_draw_indices[fi].extend_from_slice(&custom_draw_indices);
+            self.cached_batch_slots[fi].clear();
+            self.cached_batch_slots[fi].extend_from_slice(&batch_slots);
+            self.material_slots_cached_rev[fi] = if self.params.scene_revision != 0 {
+                Some(slot_cache_key)
+            } else {
+                None
+            };
         }
-        self.scratch_material_dedup = dedup_map;
+
+        if self.params.scene_revision == 0
+            || self.cached_custom_meta_rev != Some(slot_cache_key)
+            || self.cached_custom_meta.len() != obj_count
+        {
+            self.cached_custom_meta.clear();
+            self.cached_custom_meta.resize(obj_count, None);
+            for &(obj_idx, _, _) in &custom_draw_indices {
+                let obj = &self.params.objects[obj_idx];
+                if let Some(ref mp) = obj.mesh_path {
+                    if let Some(cached) = self.gpu_custom_meshes.get(mp) {
+                        if cached.index_count > 0 {
+                            let (model, _, flip_winding) = object_transform_matrices(obj);
+                            let (center, radius) = transform_bounds_sphere(
+                                &model,
+                                cached.bounds_min,
+                                cached.bounds_max,
+                            );
+                            let push_const =
+                                ObjectPushConstants::for_custom_object_with_model(obj, &model);
+                            self.cached_custom_meta[obj_idx] = Some(CachedCustomDrawMeta {
+                                center,
+                                radius,
+                                flip_winding,
+                                mesh_ptr: cached.mesh_ptr,
+                                push_const,
+                            });
+                        }
+                    }
+                }
+            }
+            self.cached_custom_meta_rev = if self.params.scene_revision != 0 {
+                Some(slot_cache_key)
+            } else {
+                None
+            };
+        }
 
         self.scratch_selected_custom_outlines.clear();
         if self.params.highlight_selected && !self.params.selected_ids.is_empty() {
@@ -4328,6 +4415,7 @@ impl VulkanLiveRenderer {
                                 }
                             }
                         }
+                        self.scratch_shadow_custom_draws.clear();
                         for &(obj_idx, _, _) in &custom_draw_indices {
                             let obj = &self.params.objects[obj_idx];
                             if !obj.cast_shadows
@@ -4337,29 +4425,43 @@ impl VulkanLiveRenderer {
                             {
                                 continue;
                             }
+                            if let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) {
+                                self.scratch_shadow_custom_draws.push((meta.mesh_ptr, obj_idx));
+                            }
+                        }
+                        self.scratch_shadow_custom_draws
+                            .sort_unstable_by_key(|&(mesh_ptr, _)| mesh_ptr);
+                        let mut bound_shadow_mesh: Option<usize> = None;
+                        for &(mesh_ptr, obj_idx) in &self.scratch_shadow_custom_draws {
+                            let obj = &self.params.objects[obj_idx];
+                            let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
+                                continue;
+                            };
                             if let Some(ref mp) = obj.mesh_path {
                                 if let Some(cached) = self.gpu_custom_meshes.get(mp) {
                                     if cached.index_count > 0 {
-                                        let obj_pc = ObjectPushConstants::for_custom_object(obj);
                                         self.device.cmd_push_constants(
                                             cmd,
                                             self.pbr_pipeline_layout,
                                             vk::ShaderStageFlags::VERTEX,
                                             0,
-                                            push_constants_bytes(&obj_pc),
+                                            push_constants_bytes(&meta.push_const),
                                         );
-                                        self.device.cmd_bind_vertex_buffers(
-                                            cmd,
-                                            0,
-                                            &[cached.pos_buf.buffer],
-                                            &[0],
-                                        );
-                                        self.device.cmd_bind_index_buffer(
-                                            cmd,
-                                            cached.idx_buf.buffer,
-                                            0,
-                                            vk::IndexType::UINT32,
-                                        );
+                                        if bound_shadow_mesh != Some(mesh_ptr) {
+                                            self.device.cmd_bind_vertex_buffers(
+                                                cmd,
+                                                0,
+                                                &[cached.pos_buf.buffer],
+                                                &[0],
+                                            );
+                                            self.device.cmd_bind_index_buffer(
+                                                cmd,
+                                                cached.idx_buf.buffer,
+                                                0,
+                                                vk::IndexType::UINT32,
+                                            );
+                                            bound_shadow_mesh = Some(mesh_ptr);
+                                        }
                                         self.device.cmd_draw_indexed(
                                             cmd,
                                             cached.index_count,
@@ -4594,21 +4696,12 @@ impl VulkanLiveRenderer {
                     self.scratch_visible_custom_draws.clear();
                     for &(obj_idx, slot, ov_slot) in &custom_draw_indices {
                         let obj = &self.params.objects[obj_idx];
-                        let Some(ref mp) = obj.mesh_path else {
+                        let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
                             continue;
                         };
-                        let Some(cached) = self.gpu_custom_meshes.get(mp) else {
-                            continue;
-                        };
-                        if cached.index_count == 0 {
-                            continue;
-                        }
-                        let (model, _, flip_winding) = object_transform_matrices(obj);
-                        let (center, radius) = transform_bounds_sphere(
-                            &model,
-                            cached.bounds_min,
-                            cached.bounds_max,
-                        );
+                        let center = meta.center;
+                        let radius = meta.radius;
+                        let flip_winding = meta.flip_winding;
                         if should_cull_geometry(
                             &frustum_planes,
                             cam_pos,
@@ -4668,7 +4761,7 @@ impl VulkanLiveRenderer {
                             eff_alpha_mode,
                             eff_cull.sort_key(),
                             slot,
-                            cached.mesh_ptr,
+                            meta.mesh_ptr,
                             obj_idx,
                         ));
                     }
@@ -4730,7 +4823,12 @@ impl VulkanLiveRenderer {
                                     );
                                     bound_mesh_ptr = Some(mesh_ptr);
                                 }
-                                let obj_pc = ObjectPushConstants::for_custom_object(obj);
+                                let obj_pc = self
+                                    .cached_custom_meta
+                                    .get(obj_idx)
+                                    .and_then(|m| *m)
+                                    .map(|m| m.push_const)
+                                    .unwrap_or_else(|| ObjectPushConstants::for_custom_object(obj));
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,

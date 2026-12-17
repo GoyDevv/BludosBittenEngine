@@ -1562,8 +1562,11 @@ pub fn render_explorer_card_with_state(
                 let mut rename_buf = studio.rename_node_buf.clone();
                 let dragging_id = studio.explorer_drag_node_id;
 
+                let bottom_bar_h = 62.0;
+                let tree_max_h = (ui.available_height() - bottom_bar_h - 4.0).max(48.0);
                 ScrollArea::vertical()
                     .id_salt("bbe_explorer_tree")
+                    .max_height(tree_max_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width());
@@ -1585,6 +1588,169 @@ pub fn render_explorer_card_with_state(
                     });
 
                 studio.rename_node_buf = rename_buf;
+
+                ui.add_space(4.0);
+                Frame::new()
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(6, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        if let Some(sel_id) = studio.selected_node_id {
+                            if let Some(sel_node) = studio.scene.node_by_id(sel_id) {
+                                let sel_name = sel_node.name.clone();
+                                let sel_kind = sel_node.kind;
+                                let sel_vis = sel_node.visible;
+                                let sel_locked = sel_node.locked;
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&sel_name)
+                                                .size(10.0)
+                                                .strong()
+                                                .color(Palette::TEXT_PRIMARY),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                    let btn_h = 24.0;
+                                    if sel_kind != NodeKind::Environment {
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!("{} Rename", icons::PEN_TOOL))
+                                                        .size(9.5)
+                                                        .color(Palette::TEXT_PRIMARY),
+                                                )
+                                                .fill(Palette::BG_ELEVATED)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(0.0, btn_h)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.start_rename = Some(sel_id);
+                                        }
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!("{} Dup", icons::COPY))
+                                                        .size(9.5)
+                                                        .color(Palette::TEXT_PRIMARY),
+                                                )
+                                                .fill(Palette::BG_ELEVATED)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(0.0, btn_h)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.dup = Some(sel_id);
+                                        }
+                                    }
+                                    let vis_ic = if sel_vis { icons::EYE } else { icons::EYE_OFF };
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(vis_ic)
+                                                    .size(10.5)
+                                                    .color(if sel_vis {
+                                                        Palette::TEXT_PRIMARY
+                                                    } else {
+                                                        Palette::TEXT_MUTED
+                                                    }),
+                                            )
+                                            .fill(Palette::BG_ELEVATED)
+                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(vec2(26.0, btn_h)),
+                                        )
+                                        .on_hover_text(if sel_vis { "Hide" } else { "Show" })
+                                        .clicked()
+                                    {
+                                        actions.toggle_vis = Some(sel_id);
+                                    }
+                                    if sel_kind != NodeKind::Environment {
+                                        let lock_ic = if sel_locked { icons::LOCK } else { icons::UNLOCK };
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(lock_ic)
+                                                        .size(10.5)
+                                                        .color(if sel_locked {
+                                                            Palette::ACCENT
+                                                        } else {
+                                                            Palette::TEXT_MUTED
+                                                        }),
+                                                )
+                                                .fill(Palette::BG_ELEVATED)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(26.0, btn_h)),
+                                            )
+                                            .on_hover_text(if sel_locked { "Unlock" } else { "Lock" })
+                                            .clicked()
+                                        {
+                                            actions.toggle_lock = Some(sel_id);
+                                        }
+                                    }
+                                    if sel_kind.is_script() {
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(format!("{} Edit", icons::CODE_2))
+                                                        .size(9.5)
+                                                        .color(Color32::from_rgb(0x6E, 0xC8, 0x8E)),
+                                                )
+                                                .fill(Palette::BG_ELEVATED)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(0.0, btn_h)),
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.open_script = Some(sel_id);
+                                        }
+                                    }
+                                    if sel_kind.is_deletable() {
+                                        if ui
+                                            .add(
+                                                Button::new(
+                                                    RichText::new(icons::TRASH_2)
+                                                        .size(10.5)
+                                                        .color(Palette::DANGER),
+                                                )
+                                                .fill(Palette::BG_ELEVATED)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(26.0, btn_h)),
+                                            )
+                                            .on_hover_text("Delete Node")
+                                            .clicked()
+                                        {
+                                            actions.delete = Some(sel_id);
+                                        }
+                                    }
+                                });
+                            }
+                        } else {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new("Select a node for actions")
+                                            .size(9.5)
+                                            .color(Palette::TEXT_MUTED),
+                                    )
+                                    .selectable(false),
+                                );
+                            });
+                        }
+                    });
 
                 if let Some((node_id, anchor_pos, opened_at)) = actions.open_context_menu {
                     state.context_menu = Some(ExplorerContextMenuState {
@@ -1802,7 +1968,7 @@ fn render_tree_node(
             i.pointer.primary_released(),
         )
     });
-    let row_h = 22.0;
+    let row_h = 24.0;
     let avail_w = ui.available_width().max(40.0);
     let row_sense = if node.kind != NodeKind::Environment && !is_renaming && !multi_mode {
         Sense::click_and_drag()
@@ -1913,9 +2079,13 @@ fn render_tree_node(
                 };
                 if ui
                     .add_sized(
-                        vec2(12.0, 18.0),
-                        Button::new(RichText::new(chevron).size(9.0).color(Palette::TEXT_MUTED))
-                            .frame(false),
+                        vec2(24.0, 22.0),
+                        Button::new(
+                            RichText::new(chevron)
+                                .size(12.5)
+                                .color(Palette::TEXT_SECONDARY),
+                        )
+                        .frame(false),
                     )
                     .clicked()
                 {
@@ -1923,7 +2093,7 @@ fn render_tree_node(
                     action_clicked = true;
                 }
             } else {
-                ui.add_space(12.0);
+                ui.add_space(24.0);
             }
 
             if multi_mode {
@@ -1959,25 +2129,16 @@ fn render_tree_node(
                 Label::new(RichText::new(icon_glyph).size(11.5).color(icon_col)).selectable(false),
             );
 
-            let trailing_w = if is_selected && !multi_mode {
-                let mut w = 20.0;
-                if node.kind.is_script() {
-                    w += 18.0;
-                }
-                if node.kind != NodeKind::Environment {
-                    w += 36.0;
-                }
-                if node.kind.is_deletable() {
-                    w += 18.0;
-                }
-                w
-            } else {
+            let trailing_w = {
                 let mut w = 0.0;
-                if node.kind.is_script() {
+                if is_selected && !multi_mode && node.kind != NodeKind::Environment {
                     w += 18.0;
                 }
                 if node.locked && node.kind != NodeKind::Environment {
-                    w += 16.0;
+                    w += 14.0;
+                }
+                if !node.visible {
+                    w += 14.0;
                 }
                 w
             };
@@ -2024,30 +2185,15 @@ fn render_tree_node(
                 );
             }
 
-            if (is_selected && !multi_mode)
-                || node.kind.is_script()
+            if (is_selected && !multi_mode && node.kind != NodeKind::Environment)
                 || (node.locked && node.kind != NodeKind::Environment)
+                || !node.visible
             {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    if node.kind != NodeKind::Environment && (node.locked || (is_selected && !multi_mode)) {
-                        let lock_ic = if node.locked { icons::LOCK } else { icons::UNLOCK };
-                        let lock_col = if node.locked { Palette::ACCENT } else { Palette::TEXT_MUTED };
-                        if ui
-                            .add(
-                                Button::new(RichText::new(lock_ic).size(10.0).color(lock_col))
-                                    .frame(false),
-                            )
-                            .on_hover_text(if node.locked { "Unlock Node" } else { "Lock Node" })
-                            .clicked()
-                        {
-                            actions.toggle_lock = Some(node_id);
-                            action_clicked = true;
-                        }
-                    }
-                    if node.kind != NodeKind::Environment {
+                    if is_selected && !multi_mode && node.kind != NodeKind::Environment {
                         let (grip_rect, grip_resp) =
-                            ui.allocate_exact_size(vec2(18.0, 18.0), Sense::drag());
+                            ui.allocate_exact_size(vec2(18.0, 20.0), Sense::drag());
                         let grip_col = if grip_resp.hovered() || grip_resp.dragged() {
                             Palette::TEXT_PRIMARY
                         } else {
@@ -2066,78 +2212,25 @@ fn render_tree_node(
                         }
                         grip_resp.on_hover_text("Drag to reparent");
                     }
-                    if is_selected && !multi_mode && node.kind.is_deletable() {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(icons::TRASH_2)
-                                        .size(10.5)
-                                        .color(Palette::DANGER),
-                                )
-                                .frame(false),
+                    if node.locked && node.kind != NodeKind::Environment {
+                        ui.add(
+                            Label::new(
+                                RichText::new(icons::LOCK)
+                                    .size(9.5)
+                                    .color(Palette::ACCENT),
                             )
-                            .on_hover_text("Delete Node")
-                            .clicked()
-                        {
-                            actions.delete = Some(node_id);
-                            action_clicked = true;
-                        }
+                            .selectable(false),
+                        );
                     }
-                    if is_selected && !multi_mode && node.kind != NodeKind::Environment {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(icons::COPY)
-                                        .size(10.5)
-                                        .color(Palette::TEXT_MUTED),
-                                )
-                                .frame(false),
+                    if !node.visible {
+                        ui.add(
+                            Label::new(
+                                RichText::new(icons::EYE_OFF)
+                                    .size(9.5)
+                                    .color(Palette::TEXT_MUTED),
                             )
-                            .on_hover_text("Duplicate Node")
-                            .clicked()
-                        {
-                            actions.dup = Some(node_id);
-                            action_clicked = true;
-                        }
-                    }
-                    if node.kind.is_script() {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(icons::CODE_2)
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(0x6E, 0xC8, 0x8E)),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Open Script Editor")
-                            .clicked()
-                        {
-                            actions.open_script = Some(node_id);
-                            action_clicked = true;
-                        }
-                    }
-                    if is_selected && !multi_mode {
-                        let vis_icon = if node.visible {
-                            icons::EYE
-                        } else {
-                            icons::EYE_OFF
-                        };
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(vis_icon)
-                                        .size(10.5)
-                                        .color(Palette::TEXT_MUTED),
-                                )
-                                .frame(false),
-                            )
-                            .on_hover_text("Toggle Visibility")
-                            .clicked()
-                        {
-                            actions.toggle_vis = Some(node_id);
-                            action_clicked = true;
-                        }
+                            .selectable(false),
+                        );
                     }
                 });
             }

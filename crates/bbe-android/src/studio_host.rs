@@ -2595,22 +2595,30 @@ impl StudioHost {
     }
 
     fn sync_camera_lock_and_tick(&self, scene: &mut super::SharedEditorScene, dt: f32) {
+        let dragging_object = scene.drag.is_some() || self.ui.surface_drag_active;
         if !self.ui.playtest_running && self.ui.camera_locked_to_selection {
-            let world_pos = self.ui.selected_node_id.and_then(|id| {
-                scene
-                    .selected_world_origin(id as u64)
-                    .or_else(|| self.ui.scene.node_by_id(id).map(|n| n.transform.position))
-            });
-            if let Some(pos) = world_pos {
-                scene.params.set_camera_lock(true, Some(pos));
+            if dragging_object {
+                scene.params.focus_target_goal = None;
+                scene.params.camera_locked_to_selection = true;
             } else {
-                scene.params.set_camera_lock(false, None);
+                let world_pos = self.ui.selected_node_id.and_then(|id| {
+                    scene
+                        .selected_world_origin(id as u64)
+                        .or_else(|| self.ui.scene.node_by_id(id).map(|n| n.transform.position))
+                });
+                if let Some(pos) = world_pos {
+                    scene.params.set_camera_lock(true, Some(pos));
+                } else {
+                    scene.params.set_camera_lock(false, None);
+                }
             }
         } else {
             scene.params.set_camera_lock(false, None);
         }
         scene.params.focus_lerp_speed = self.ui.settings.focus_lerp_speed;
-        scene.params.tick_camera_smooth(dt);
+        if !dragging_object {
+            scene.params.tick_camera_smooth(dt);
+        }
     }
 
     fn update_cached_render_params_fast(
@@ -3880,7 +3888,18 @@ impl StudioHost {
                 StudioAction::OrbitCamera(dx, dy) => {
                     let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
                     let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
-                    scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
+                    if self.ui.editor_joystick_active && !self.ui.camera_locked_to_selection {
+                        let eye = scene.params.camera_position();
+                        let dist = scene.params.camera_dist.max(0.2);
+                        scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
+                        let new_offset = scene.params.camera_position() - scene.params.camera_target();
+                        let new_forward = (-new_offset).normalize_or_zero();
+                        let new_target = eye + new_forward * dist;
+                        scene.params.camera_target = new_target.to_array();
+                        scene.params.focus_target_goal = None;
+                    } else {
+                        scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
+                    }
                 }
                 StudioAction::PanCamera(dx, dy) => {
                     let sens = self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
@@ -4539,14 +4558,6 @@ impl StudioHost {
         };
         let zs = self.ui.settings.zoom_sensitivity.clamp(0.25, 4.0);
         let ps = self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
-        if pan_dx_px.is_finite()
-            && pan_dy_px.is_finite()
-            && (pan_dx_px.abs() > 0.5 || pan_dy_px.abs() > 0.5)
-            && self.ui.camera_locked_to_selection
-        {
-            self.ui.camera_locked_to_selection = false;
-            bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
-        }
         Some((ppp, focus_offset, zs, ps))
     }
 
@@ -4560,26 +4571,29 @@ impl StudioHost {
         zoom_sens: f32,
         pan_sens: f32,
     ) {
+        let locked = scene.params.camera_locked_to_selection;
         if scale_factor.is_finite() && scale_factor > 0.0 {
             let sf = scale_factor.clamp(0.5, 2.0);
             if (sf - 1.0).abs() > 1e-4 {
                 let adjusted_sf = (1.0 + (sf - 1.0) * zoom_sens).max(0.2);
                 let old_dist = scene.params.camera_dist;
                 scene.params.zoom_infinite(adjusted_sf);
-                let new_dist = scene.params.camera_dist;
-                let shift_factor = (old_dist - new_dist) * 0.42;
-                if shift_factor.abs() > 1e-5
-                    && (focus_offset[0].abs() > 1e-3 || focus_offset[1].abs() > 1e-3)
-                {
-                    let aspect = scene.aspect.max(0.2);
-                    scene.params.pan_camera(
-                        focus_offset[0] * shift_factor * aspect,
-                        focus_offset[1] * shift_factor,
-                    );
+                if !locked {
+                    let new_dist = scene.params.camera_dist;
+                    let shift_factor = (old_dist - new_dist) * 0.42;
+                    if shift_factor.abs() > 1e-5
+                        && (focus_offset[0].abs() > 1e-3 || focus_offset[1].abs() > 1e-3)
+                    {
+                        let aspect = scene.aspect.max(0.2);
+                        scene.params.pan_camera(
+                            focus_offset[0] * shift_factor * aspect,
+                            focus_offset[1] * shift_factor,
+                        );
+                    }
                 }
             }
         }
-        if pan_dx_px.is_finite() && pan_dy_px.is_finite() {
+        if !locked && pan_dx_px.is_finite() && pan_dy_px.is_finite() {
             let pan_scale = (scene.params.camera_dist * 0.0018).clamp(0.0005, 5.0) * pan_sens;
             let dx = -(pan_dx_px / ppp) * pan_scale;
             let dy = (pan_dy_px / ppp) * pan_scale;
@@ -4860,11 +4874,11 @@ impl StudioHost {
                 if joy_allowed {
                     if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
                         if vw > 150.0 * ppp && vh > 120.0 * ppp {
-                            let min_x = vx + 48.0 * ppp;
-                            let max_x = vx + (vw * 0.40).clamp(115.0 * ppp, 220.0 * ppp);
-                            let min_y = vy + vh - (vh * 0.42).clamp(115.0 * ppp, 195.0 * ppp);
-                            let max_y = vy + vh - 6.0 * ppp;
-                            *z = (true, min_x, min_y, max_x, max_y);
+                            let cx = vx + 86.0 * ppp;
+                            let cy = vy + vh - 52.0 * ppp;
+                            let hit_r = 46.0 * ppp;
+                            let max_r = 34.0 * ppp;
+                            *z = (true, cx, cy, hit_r, max_r);
                         } else {
                             *z = (false, 0.0, 0.0, 0.0, 0.0);
                         }
@@ -5466,8 +5480,13 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioIsPointInEdi
     y_px: jfloat,
 ) -> jboolean {
     if let Ok(z) = editor_joystick_zone().lock() {
-        let (allowed, min_x, min_y, max_x, max_y) = *z;
-        return allowed && x_px >= min_x && x_px <= max_x && y_px >= min_y && y_px <= max_y;
+        let (allowed, cx, cy, hit_r, _) = *z;
+        if !allowed || hit_r <= 0.0 {
+            return false;
+        }
+        let ddx = x_px - cx;
+        let ddy = y_px - cy;
+        return ddx * ddx + ddy * ddy <= hit_r * hit_r;
     }
     false
 }
@@ -5477,19 +5496,29 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetEditorJoy
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
     active: jboolean,
-    origin_x_px: jfloat,
-    origin_y_px: jfloat,
-    dx: jfloat,
-    dy: jfloat,
+    touch_x_px: jfloat,
+    touch_y_px: jfloat,
+    _dx: jfloat,
+    _dy: jfloat,
 ) {
+    let (cx, cy, max_r) = editor_joystick_zone()
+        .lock()
+        .map(|z| (z.1, z.2, z.4.max(1.0)))
+        .unwrap_or((touch_x_px, touch_y_px, 34.0));
+    let (nx, ny) = if active {
+        let rx = touch_x_px - cx;
+        let ry = touch_y_px - cy;
+        let dist = (rx * rx + ry * ry).sqrt();
+        if dist > max_r && dist > 1e-4 {
+            (rx / dist, ry / dist)
+        } else {
+            (rx / max_r, ry / max_r)
+        }
+    } else {
+        (0.0, 0.0)
+    };
     if let Ok(mut st) = editor_joystick_state().lock() {
-        *st = (
-            active,
-            origin_x_px,
-            origin_y_px,
-            dx.clamp(-1.0, 1.0),
-            dy.clamp(-1.0, 1.0),
-        );
+        *st = (active, cx, cy, nx.clamp(-1.0, 1.0), ny.clamp(-1.0, 1.0));
     }
 }
 

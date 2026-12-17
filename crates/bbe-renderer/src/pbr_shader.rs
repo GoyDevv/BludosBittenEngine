@@ -414,37 +414,50 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     var direct = (diff_direct + spec_direct) * sun_radiance * n_dot_l * shadow;
 
     let light_count = min(scene.point_light_count.x, 4u);
-    for (var li: u32 = 0u; li < light_count; li = li + 1u) {
-        let lpos = scene.point_lights_pos_range[li].xyz;
-        let lrange = scene.point_lights_pos_range[li].w;
-        let lcol = scene.point_lights_color_int[li].xyz;
-        let lint = scene.point_lights_color_int[li].w;
-        let to_light = lpos - in.world_pos;
-        let dist = length(to_light);
-        if (lrange > 0.0 && dist < lrange && dist > 1e-4) {
-            let pl = to_light / dist;
-            let spot_dir = scene.point_lights_dir_cos_outer[li].xyz;
-            let cos_outer = scene.point_lights_dir_cos_outer[li].w;
-            let cos_inner = scene.point_lights_spot_params[li].x;
+    if (light_count > 0u) {
+        let diff_base = albedo * ((1.0 - metal) * 0.31830989);
+        for (var li: u32 = 0u; li < light_count; li = li + 1u) {
+            let pos_range = scene.point_lights_pos_range[li];
+            let lrange = pos_range.w;
+            if (lrange <= 0.0) {
+                continue;
+            }
+            let to_light = pos_range.xyz - in.world_pos;
+            let dist_sq = dot(to_light, to_light);
+            let range_sq = lrange * lrange;
+            if (dist_sq >= range_sq || dist_sq <= 1e-8) {
+                continue;
+            }
+            let n_dot_to = dot(n, to_light);
+            if (n_dot_to <= 0.0) {
+                continue;
+            }
+            let inv_dist = inverseSqrt(dist_sq);
+            let pl = to_light * inv_dist;
+            let pn_dot_l = n_dot_to * inv_dist;
+            let dir_outer = scene.point_lights_dir_cos_outer[li];
+            let cos_outer = dir_outer.w;
             var spot_atten = 1.0;
             if (cos_outer > -0.5) {
-                spot_atten = smoothstep(cos_outer, cos_inner, dot(-pl, spot_dir));
+                let cos_theta = dot(-pl, dir_outer.xyz);
+                if (cos_theta <= cos_outer) {
+                    continue;
+                }
+                spot_atten = smoothstep(cos_outer, scene.point_lights_spot_params[li].x, cos_theta);
             }
+            let r2 = dist_sq / range_sq;
+            let window = max(1.0 - r2 * r2, 0.0);
+            let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
+            let col_int = scene.point_lights_color_int[li];
             let ph = normalize(v + pl);
-            let pn_dot_l = max(dot(n, pl), 0.0);
             let pn_dot_h = max(dot(n, ph), 0.0);
             let pv_dot_h = max(dot(v, ph), 0.0);
-            let ratio = dist / lrange;
-            let r2 = ratio * ratio;
-            let window = max(1.0 - r2 * r2, 0.0);
-            let atten = ((window * window) / (dist * dist + 1.0)) * spot_atten;
             let pd = d_ggx(pn_dot_h, a);
             let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
             let pf = f_schlick(pv_dot_h, f0);
             let pspec = (pd * pvis) * pf * energy_comp;
-            let pkd = (vec3<f32>(1.0) - pf) * (1.0 - metal);
-            let pdiff = pkd * albedo / 3.14159265;
-            direct = direct + (pdiff + pspec) * (lcol * lint * atten) * pn_dot_l;
+            let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
+            direct = direct + (pdiff + pspec) * (col_int.xyz * (col_int.w * atten * pn_dot_l));
         }
     }
 
@@ -930,37 +943,50 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     var direct = (diff_direct + spec_direct) * sun_radiance * n_dot_l * shadow;
 
     let light_count = min(scene.point_light_count.x, 8u);
-    for (var li: u32 = 0u; li < light_count; li = li + 1u) {
-        let lpos = scene.point_lights_pos_range[li].xyz;
-        let lrange = scene.point_lights_pos_range[li].w;
-        let lcol = scene.point_lights_color_int[li].xyz;
-        let lint = scene.point_lights_color_int[li].w;
-        let to_light = lpos - in.world_pos;
-        let dist = length(to_light);
-        if (lrange > 0.0 && dist < lrange && dist > 1e-4) {
-            let pl = to_light / dist;
-            let spot_dir = scene.point_lights_dir_cos_outer[li].xyz;
-            let cos_outer = scene.point_lights_dir_cos_outer[li].w;
-            let cos_inner = scene.point_lights_spot_params[li].x;
+    if (light_count > 0u) {
+        let diff_base = albedo * ((1.0 - metal) * 0.31830989);
+        for (var li: u32 = 0u; li < light_count; li = li + 1u) {
+            let pos_range = scene.point_lights_pos_range[li];
+            let lrange = pos_range.w;
+            if (lrange <= 0.0) {
+                continue;
+            }
+            let to_light = pos_range.xyz - in.world_pos;
+            let dist_sq = dot(to_light, to_light);
+            let range_sq = lrange * lrange;
+            if (dist_sq >= range_sq || dist_sq <= 1e-8) {
+                continue;
+            }
+            let n_dot_to = dot(n, to_light);
+            if (n_dot_to <= 0.0) {
+                continue;
+            }
+            let inv_dist = inverseSqrt(dist_sq);
+            let pl = to_light * inv_dist;
+            let pn_dot_l = n_dot_to * inv_dist;
+            let dir_outer = scene.point_lights_dir_cos_outer[li];
+            let cos_outer = dir_outer.w;
             var spot_atten = 1.0;
             if (cos_outer > -0.5) {
-                spot_atten = smoothstep(cos_outer, cos_inner, dot(-pl, spot_dir));
+                let cos_theta = dot(-pl, dir_outer.xyz);
+                if (cos_theta <= cos_outer) {
+                    continue;
+                }
+                spot_atten = smoothstep(cos_outer, scene.point_lights_spot_params[li].x, cos_theta);
             }
+            let r2 = dist_sq / range_sq;
+            let window = max(1.0 - r2 * r2, 0.0);
+            let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
+            let col_int = scene.point_lights_color_int[li];
             let ph = normalize(v + pl);
-            let pn_dot_l = max(dot(n, pl), 0.0);
             let pn_dot_h = max(dot(n, ph), 0.0);
             let pv_dot_h = max(dot(v, ph), 0.0);
-            let ratio = dist / lrange;
-            let r2 = ratio * ratio;
-            let window = max(1.0 - r2 * r2, 0.0);
-            let atten = ((window * window) / (dist * dist + 1.0)) * spot_atten;
             let pd = d_ggx(pn_dot_h, a);
             let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_l, a);
             let pf = f_schlick(pv_dot_h, f0);
             let pspec = (pd * pvis) * pf * energy_comp;
-            let pkd = (vec3<f32>(1.0) - pf) * (1.0 - metal);
-            let pdiff = pkd * albedo / 3.14159265;
-            direct = direct + (pdiff + pspec) * (lcol * lint * atten) * pn_dot_l;
+            let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
+            direct = direct + (pdiff + pspec) * (col_int.xyz * (col_int.w * atten * pn_dot_l));
         }
     }
 

@@ -4562,55 +4562,9 @@ impl BbeStudioUi {
                             .desired_width(f32::INFINITY)
                             .hint_text("Enter project name..."),
                     );
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new("Dimension")
-                            .size(10.5)
-                            .color(Palette::TEXT_SECONDARY),
-                    );
-                    ui.add_space(4.0);
-                    let is_2d = self.new_project_template == "2d_platformer";
-                    let half_w = ((ui.available_width() - 8.0) * 0.5).max(80.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        for (tpl, icon, label, active) in [
-                            ("empty_3d", icons::BOX, "3D", !is_2d),
-                            ("2d_platformer", icons::LAYERS, "2D", is_2d),
-                        ] {
-                            if ui
-                                .add_sized(
-                                    vec2(half_w, 30.0),
-                                    Button::new(
-                                        RichText::new(format!("{icon}  {label}"))
-                                            .size(11.5)
-                                            .strong()
-                                            .color(if active {
-                                                Palette::TEXT_PRIMARY
-                                            } else {
-                                                Palette::TEXT_MUTED
-                                            }),
-                                    )
-                                    .fill(if active {
-                                        Palette::BG_ACTIVE
-                                    } else {
-                                        Palette::BG_SURFACE
-                                    })
-                                    .stroke(Stroke::new(
-                                        1.0_f32,
-                                        if active {
-                                            Palette::BORDER_BRIGHT
-                                        } else {
-                                            Palette::BORDER
-                                        },
-                                    ))
-                                    .corner_radius(CornerRadius::same(6)),
-                                )
-                                .clicked()
-                            {
-                                self.new_project_template = tpl.to_string();
-                            }
-                        }
-                    });
+                    if self.new_project_template == "2d_platformer" {
+                        self.new_project_template = "empty_3d".to_string();
+                    }
                 },
                 |ui| {
                     if ui
