@@ -593,10 +593,8 @@ impl SdfgiVoxelGrid {
                     } else {
                         0.0
                     };
-                    let sky_hemi_w = 0.5 + 0.5 * n.y;
                     let mut rad =
-                        diffuse_albedo * sun_color * (ndotl * sun_vis * 0.92)
-                            + diffuse_albedo * Vec3::splat(0.14 * sky_hemi_w)
+                        diffuse_albedo * sun_color * (ndotl * sun_vis * (0.92 / PI))
                             + grid.emissives[idx];
 
                     for light in local_lights {
@@ -643,7 +641,7 @@ impl SdfgiVoxelGrid {
                         };
                         rad += diffuse_albedo
                             * light.color
-                            * (ndotl_l * atten * spot_atten * light_vis * 0.95);
+                            * (ndotl_l * atten * spot_atten * light_vis * (0.95 / PI));
                     }
 
                     grid.direct_radiance[idx] = rad;
@@ -1437,7 +1435,7 @@ impl SdfgiVolume {
             }
         }
 
-        let fallback_c0 = (self.sky_zenith * 0.35 + self.sky_horizon * 0.65).max(Vec3::splat(0.06)) * 0.42;
+        let fallback_c0 = (self.sky_zenith * 0.35 + self.sky_horizon * 0.65) * 0.20;
         for idx in 0..count {
             if valid[idx] <= 0.25 {
                 filled[idx] = SdfgiShL1 {
@@ -2853,6 +2851,33 @@ mod tests {
             inside_sum > behind_sum * 3.0,
             "expected spotlight cone radiance ({inside_sum}) >> behind-cone radiance ({behind_sum})"
         );
+    }
+
+    #[test]
+    fn enclosed_dark_room_has_no_unshadowed_ambient_glow() {
+        let room = build_hollow_room_mesh(
+            Vec3::new(-2.0, 0.0, -2.0),
+            Vec3::new(2.0, 3.0, 2.0),
+            SdfMaterial::diffuse(Vec3::new(0.85, 0.85, 0.85), 0.85),
+        );
+        let vol = SdfgiVolume::build_with_meshes_and_lights(
+            Vec3::new(-3.0, -0.5, -3.0),
+            Vec3::new(3.0, 3.5, 3.0),
+            [20, 16, 20],
+            [5, 4, 5],
+            &[],
+            std::slice::from_ref(&room),
+            &[],
+            Vec3::Y,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            2,
+            24,
+            16,
+        );
+        let irrad = vol.probes.sample_irradiance(Vec3::new(0.0, 1.0, 0.0), Vec3::Y, &vol.voxels);
+        assert!(irrad.length() < 1e-4, "expected zero interior ambient glow, got {:?}", irrad);
     }
 
     #[test]

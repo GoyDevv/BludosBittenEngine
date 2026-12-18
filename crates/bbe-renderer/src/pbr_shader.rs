@@ -2093,10 +2093,15 @@ fn sdfgi_evaluate(
     roughness: f32,
 ) -> SdfgiEval {
     let n = normalize(normal);
-    let refl = reflect(-normalize(view_dir), n);
+    let v_dir = normalize(view_dir);
+    let refl = reflect(-v_dir, n);
     let min_voxel = max(sdfgi.bounds_max.w, 0.06);
-    let bias = min_voxel * 0.70;
-    let uvw = sdfgi_world_to_uvw(world_pos + n * bias);
+    let bias_dir = normalize(n * 0.75 + v_dir * 0.25);
+    var bias = min_voxel * 0.85;
+    if (sdfgi_sample_distance(world_pos + bias_dir * bias) < 0.0) {
+        bias = min_voxel * 0.25;
+    }
+    let uvw = sdfgi_world_to_uvw(world_pos + bias_dir * bias);
     let c0_rgba = sdfgi_sample_probe_band_rgba(uvw, 0.0);
     let c0 = c0_rgba.rgb;
     let cx = sdfgi_sample_probe_band_rgba(uvw, 1.0).rgb;
@@ -2105,7 +2110,7 @@ fn sdfgi_evaluate(
 
     let dc = c0 * 0.8862269;
     let linear = (cx * n.x + cy * n.y + cz * n.z) * 1.0233267;
-    let irrad = max(dc + linear, dc * 0.12);
+    let irrad = max(dc + linear, dc * 0.04);
 
     var spec: vec3<f32>;
     if (sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && roughness <= sdfgi.params1.y) {
@@ -2426,7 +2431,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let sky_irrad = eval_sh_irradiance(n) * 0.62;
     if (gi_enable_w > 0.002 && blend_w > 0.001) {
-        let gi_filled = sky_irrad * 0.22 + gi_diff;
+        let gi_filled = gi_diff;
         irradiance = mix(sky_irrad, gi_filled, blend_w) * sdf_ao;
     } else {
         irradiance = sky_irrad * sdf_ao;
