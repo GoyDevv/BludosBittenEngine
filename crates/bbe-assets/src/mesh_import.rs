@@ -1673,6 +1673,7 @@ fn load_gltf_document(
     buffers: &[Vec<u8>],
     base_dir: Option<&Path>,
 ) -> Result<ImportedMesh, String> {
+    validate_gltf_extensions_required(root)?;
     let buffer_views = parse_buffer_views(root)?;
     let accessors = parse_accessors(root)?;
     let meshes = root
@@ -1714,6 +1715,7 @@ fn load_gltf_document(
                 mesh_val,
                 Mat4::IDENTITY,
                 None,
+                &[],
                 &[],
                 &accessors,
                 &buffer_views,
@@ -2571,6 +2573,58 @@ fn extract_gltf_all_materials_and_textures(
             .and_then(|e| e.get_object("KHR_materials_unlit"))
             .is_some();
 
+        if let Some(exts) = mat_json.get_object("extensions") {
+            if let Some(ior_ext) = exts.get_object("KHR_materials_ior") {
+                if let Some(ior) = ior_ext.get_f32("ior") {
+                    mat.custom_properties
+                        .insert("khr_ior".to_string(), format!("{:.3}", ior.clamp(1.0, 3.0)));
+                }
+            }
+            if let Some(spec_ext) = exts.get_object("KHR_materials_specular") {
+                if let Some(sf) = spec_ext.get_f32("specularFactor") {
+                    mat.custom_properties.insert(
+                        "khr_specular_factor_ext".to_string(),
+                        format!("{:.3}", sf.clamp(0.0, 1.0)),
+                    );
+                }
+            }
+            if let Some(cc_ext) = exts.get_object("KHR_materials_clearcoat") {
+                let cc_factor = cc_ext.get_f32("clearcoatFactor").unwrap_or(0.0).clamp(0.0, 1.0);
+                let cc_rough = cc_ext
+                    .get_f32("clearcoatRoughnessFactor")
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                if cc_factor > 0.0 {
+                    mat.custom_properties
+                        .insert("khr_clearcoat_factor".to_string(), format!("{cc_factor:.3}"));
+                    mat.custom_properties.insert(
+                        "khr_clearcoat_roughness".to_string(),
+                        format!("{cc_rough:.3}"),
+                    );
+                    if cc_factor > 0.25 && mat.orm_tex_index.is_none() && mat.orm_rel_path.is_none() {
+                        let blend = (cc_factor * 0.35).clamp(0.0, 0.35);
+                        mat.roughness = (mat.roughness * (1.0 - blend) + cc_rough * blend).clamp(0.04, 1.0);
+                    }
+                }
+            }
+            if let Some(tr_ext) = exts.get_object("KHR_materials_transmission") {
+                let tr_factor = tr_ext
+                    .get_f32("transmissionFactor")
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
+                if tr_factor > 0.0 {
+                    mat.custom_properties.insert(
+                        "khr_transmission_factor".to_string(),
+                        format!("{tr_factor:.3}"),
+                    );
+                    if tr_factor > 0.1 && mat.alpha_mode == 0 {
+                        mat.alpha_mode = 2;
+                        mat.opacity = (mat.opacity * (1.0 - tr_factor * 0.85)).clamp(0.10, 1.0);
+                    }
+                }
+            }
+        }
+
         if let Some(extras) = mat_json.get("extras") {
             flatten_json_extras_prefixed(extras, "", &mut mat.custom_properties, true);
         }
@@ -2628,6 +2682,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
     root_name: &str,
     on_progress: &mut F,
 ) -> Result<ImportedScene, String> {
+    validate_gltf_extensions_required(root)?;
     let buffer_views = parse_buffer_views(root)?;
     let accessors = parse_accessors(root)?;
     let meshes = root.get_array("meshes").unwrap_or(&[]);
@@ -2647,10 +2702,26 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
 
     let skins = parse_gltf_skins(root, &accessors, &buffer_views, buffers)?;
 
+    let mut skin_joint_nodes = HashSet::new();
+    for s in &skins {
+        for &ji in &s.joints {
+            skin_joint_nodes.insert(ji);
+        }
+    }
+    if let Some(skins_arr) = root.get_array("skins") {
+        for s_val in skins_arr {
+            if let Some(skel_idx) = s_val.get_usize("skeleton") {
+                skin_joint_nodes.insert(skel_idx);
+            }
+        }
+    }
+
     on_progress(0.65, "Building scene hierarchy");
     if let Some(nodes_arr) = root.get_array("nodes").filter(|n| !n.is_empty()) {
         let node_worlds = compute_gltf_node_world_matrices(root, nodes_arr);
         let root_indices = collect_gltf_root_nodes(root, nodes_arr);
+        let subtree_has_content =
+            compute_gltf_subtree_has_content(nodes_arr, &light_index_map);
         for root_idx in root_indices {
             traverse_gltf_scene_node(
                 root_idx,
@@ -2659,6 +2730,8 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 nodes_arr,
                 meshes,
                 &skins,
+                &skin_joint_nodes,
+                &subtree_has_content,
                 &node_worlds,
                 &accessors,
                 &buffer_views,
@@ -2671,6 +2744,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 &mut scene_min,
                 &mut scene_max,
                 &mut has_bounds,
+                &mut warnings,
                 0,
             )?;
         }
@@ -2682,12 +2756,14 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 None,
                 None,
                 &[],
+                &[],
                 &accessors,
                 &buffer_views,
                 buffers,
                 &materials,
                 &mut submeshes,
                 &mut mesh_to_submeshes,
+                &mut warnings,
             )?;
             let mut custom_properties = BTreeMap::new();
             if let Some(extras) = mesh_val.get("extras") {
@@ -2749,6 +2825,51 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
     })
 }
 
+fn compute_gltf_subtree_has_content(
+    nodes_arr: &[JsonValue],
+    light_index_map: &[Option<usize>],
+) -> Vec<bool> {
+    fn dfs(
+        idx: usize,
+        nodes_arr: &[JsonValue],
+        light_index_map: &[Option<usize>],
+        memo: &mut [Option<bool>],
+        depth: usize,
+    ) -> bool {
+        if depth > 128 || idx >= nodes_arr.len() {
+            return false;
+        }
+        if let Some(cached) = memo[idx] {
+            return cached;
+        }
+        memo[idx] = Some(false);
+        let node = &nodes_arr[idx];
+        let mut has = node.get_usize("mesh").is_some()
+            || node
+                .get_object("extensions")
+                .and_then(|e| e.get_object("KHR_lights_punctual"))
+                .and_then(|lp| lp.get_usize("light"))
+                .and_then(|raw_idx| light_index_map.get(raw_idx).copied().flatten())
+                .is_some();
+        if let Some(children) = node.get_array("children") {
+            for ch in children {
+                if let Some(ci) = ch.as_usize() {
+                    if dfs(ci, nodes_arr, light_index_map, memo, depth + 1) {
+                        has = true;
+                    }
+                }
+            }
+        }
+        memo[idx] = Some(has);
+        has
+    }
+    let mut memo = vec![None; nodes_arr.len()];
+    for i in 0..nodes_arr.len() {
+        dfs(i, nodes_arr, light_index_map, &mut memo, 0);
+    }
+    memo.into_iter().map(|v| v.unwrap_or(false)).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn traverse_gltf_scene_node(
     gltf_node_idx: usize,
@@ -2757,6 +2878,8 @@ fn traverse_gltf_scene_node(
     nodes_arr: &[JsonValue],
     meshes: &[JsonValue],
     skins: &[SkinDef],
+    skin_joint_nodes: &HashSet<usize>,
+    subtree_has_content: &[bool],
     node_worlds: &[Mat4],
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
@@ -2769,6 +2892,7 @@ fn traverse_gltf_scene_node(
     scene_min: &mut [f32; 3],
     scene_max: &mut [f32; 3],
     has_bounds: &mut bool,
+    warnings: &mut Vec<String>,
     depth: usize,
 ) -> Result<(), String> {
     if depth > 128 {
@@ -2777,6 +2901,11 @@ fn traverse_gltf_scene_node(
     let Some(node) = nodes_arr.get(gltf_node_idx) else {
         return Ok(());
     };
+    if skin_joint_nodes.contains(&gltf_node_idx)
+        && !subtree_has_content.get(gltf_node_idx).copied().unwrap_or(false)
+    {
+        return Ok(());
+    }
 
     let (translation, rotation_deg, scale, local_mat) = gltf_node_trs_and_matrix(node);
     let world = parent_world * local_mat;
@@ -2799,11 +2928,13 @@ fn traverse_gltf_scene_node(
             if let Some(mesh_extras) = mesh_val.get("extras") {
                 flatten_json_extras_prefixed(mesh_extras, "", &mut custom_properties, false);
             }
+            let node_weights = extract_json_f32_array(node, "weights");
             let (subs, applied_skin) = emit_gltf_mesh_submeshes(
                 mesh_idx,
                 mesh_val,
                 Some(&node_name),
                 skin_opt,
+                &node_weights,
                 node_worlds,
                 accessors,
                 buffer_views,
@@ -2811,6 +2942,7 @@ fn traverse_gltf_scene_node(
                 materials,
                 submeshes,
                 mesh_to_submeshes,
+                warnings,
             )?;
             submesh_indices = subs;
             is_skinned = applied_skin;
@@ -2842,11 +2974,19 @@ fn traverse_gltf_scene_node(
         .map(|c| !c.is_empty())
         .unwrap_or(false);
 
+    let skinned_parent = if parent_scene_node.is_some()
+        && mat4_max_abs_diff(parent_world, Mat4::IDENTITY) < 1e-4
+    {
+        parent_scene_node
+    } else {
+        None
+    };
+
     let my_scene_idx = if is_skinned && !has_children && light_index.is_none() {
         let idx = out_nodes.len();
         out_nodes.push(ImportedSceneNode {
             name: node_name,
-            parent: None,
+            parent: skinned_parent,
             translation: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
@@ -2869,7 +3009,7 @@ fn traverse_gltf_scene_node(
         });
         out_nodes.push(ImportedSceneNode {
             name: node_name,
-            parent: None,
+            parent: skinned_parent,
             translation: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
@@ -2903,6 +3043,8 @@ fn traverse_gltf_scene_node(
                     nodes_arr,
                     meshes,
                     skins,
+                    skin_joint_nodes,
+                    subtree_has_content,
                     node_worlds,
                     accessors,
                     buffer_views,
@@ -2915,6 +3057,7 @@ fn traverse_gltf_scene_node(
                     scene_min,
                     scene_max,
                     has_bounds,
+                    warnings,
                     depth + 1,
                 )?;
             }
@@ -2925,11 +3068,123 @@ fn traverse_gltf_scene_node(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn extract_json_f32_array(val: &JsonValue, key: &str) -> Vec<f32> {
+    val.get_array(key)
+        .map(|arr| arr.iter().filter_map(|v| v.as_f32()).collect())
+        .unwrap_or_default()
+}
+
+fn apply_gltf_morph_targets(
+    prim: &JsonValue,
+    mesh_val: &JsonValue,
+    node_weights: &[f32],
+    positions: &mut [[f32; 3]],
+    mut normals: Option<&mut [[f32; 3]]>,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<(), String> {
+    let Some(targets) = prim.get_array("targets") else {
+        return Ok(());
+    };
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let mesh_weights = extract_json_f32_array(mesh_val, "weights");
+    let weights = if !node_weights.is_empty() {
+        node_weights
+    } else {
+        mesh_weights.as_slice()
+    };
+    if weights.is_empty() {
+        return Ok(());
+    }
+    let vert_count = positions.len();
+    let mut morphed_normals = false;
+    for (t_idx, target) in targets.iter().enumerate() {
+        let w = weights.get(t_idx).copied().unwrap_or(0.0);
+        if !w.is_finite() || w.abs() <= 1e-6 {
+            continue;
+        }
+        if let Some(pos_acc) = target.get_usize("POSITION") {
+            let deltas = read_vec3_accessor(pos_acc, accessors, buffer_views, buffers)?;
+            if deltas.len() == vert_count {
+                for v in 0..vert_count {
+                    positions[v][0] += deltas[v][0] * w;
+                    positions[v][1] += deltas[v][1] * w;
+                    positions[v][2] += deltas[v][2] * w;
+                }
+            }
+        }
+        if let Some(ref mut norms) = normals {
+            if let Some(norm_acc) = target.get_usize("NORMAL") {
+                let deltas = read_vec3_accessor(norm_acc, accessors, buffer_views, buffers)?;
+                if deltas.len() == vert_count {
+                    for v in 0..vert_count {
+                        norms[v][0] += deltas[v][0] * w;
+                        norms[v][1] += deltas[v][1] * w;
+                        norms[v][2] += deltas[v][2] * w;
+                    }
+                    morphed_normals = true;
+                }
+            }
+        }
+    }
+    if morphed_normals {
+        if let Some(norms) = normals {
+            for n in norms.iter_mut() {
+                *n = normalize3(*n);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_gltf_extensions_required(root: &JsonValue) -> Result<(), String> {
+    let Some(req) = root.get_array("extensionsRequired") else {
+        return Ok(());
+    };
+    let mut unsupported = Vec::new();
+    for item in req {
+        let JsonValue::String(ext) = item else {
+            continue;
+        };
+        let ext = ext.as_str();
+        let supported = matches!(
+            ext,
+            "KHR_materials_pbrSpecularGlossiness"
+                | "KHR_materials_emissive_strength"
+                | "KHR_materials_unlit"
+                | "KHR_texture_transform"
+                | "KHR_lights_punctual"
+                | "KHR_mesh_quantization"
+                | "KHR_materials_ior"
+                | "KHR_materials_specular"
+                | "KHR_materials_clearcoat"
+                | "KHR_materials_transmission"
+                | "KHR_materials_volume"
+        );
+        if !supported {
+            unsupported.push(ext.to_string());
+        }
+    }
+    if unsupported.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "glTF requires unsupported extension(s): {} (re-export without mesh/texture compression such as Draco, Meshopt, or KTX2)",
+            unsupported.join(", ")
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_gltf_mesh_submeshes(
     mesh_idx: usize,
     mesh_val: &JsonValue,
     fallback_name: Option<&str>,
     skin_opt: Option<&SkinDef>,
+    node_weights: &[f32],
     node_worlds: &[Mat4],
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
@@ -2937,8 +3192,9 @@ fn emit_gltf_mesh_submeshes(
     materials: &[ImportedMaterial],
     submeshes: &mut Vec<ImportedSubMesh>,
     mesh_to_submeshes: &mut HashMap<usize, Vec<usize>>,
+    warnings: &mut Vec<String>,
 ) -> Result<(Vec<usize>, bool), String> {
-    if skin_opt.is_none() {
+    if skin_opt.is_none() && node_weights.is_empty() {
         if let Some(existing) = mesh_to_submeshes.get(&mesh_idx) {
             return Ok((existing.clone(), false));
         }
@@ -2961,6 +3217,7 @@ fn emit_gltf_mesh_submeshes(
     for (prim_idx, prim) in primitives.iter().enumerate() {
         let mode = prim.get_u32("mode").unwrap_or(4);
         if !matches!(mode, 4 | 5 | 6) {
+            warnings.push(format!("skipped non-triangle glTF primitive mode {mode} in {base_name}"));
             continue;
         }
         let attributes = prim
@@ -2979,10 +3236,11 @@ fn emit_gltf_mesh_submeshes(
         let material_index = prim.get_usize("material").filter(|&m| m < materials.len());
         let mat_opt = material_index.and_then(|mi| materials.get(mi));
         let requested_tc = mat_opt.map(|m| m.uv_tex_coord).unwrap_or(0);
-        let uv_attr_key = if requested_tc == 1 && attributes.get_usize("TEXCOORD_1").is_some() {
-            "TEXCOORD_1"
-        } else {
-            "TEXCOORD_0"
+        let uv_attr_key = match requested_tc {
+            1 if attributes.get_usize("TEXCOORD_1").is_some() => "TEXCOORD_1",
+            2 if attributes.get_usize("TEXCOORD_2").is_some() => "TEXCOORD_2",
+            3 if attributes.get_usize("TEXCOORD_3").is_some() => "TEXCOORD_3",
+            _ => "TEXCOORD_0",
         };
 
         let mut prim_uvs = if let Some(uv_acc_idx) = attributes.get_usize(uv_attr_key) {
@@ -3030,6 +3288,17 @@ fn emit_gltf_mesh_submeshes(
             None
         };
 
+        apply_gltf_morph_targets(
+            prim,
+            mesh_val,
+            node_weights,
+            &mut prim_positions,
+            explicit_normals.as_deref_mut(),
+            accessors,
+            buffer_views,
+            buffers,
+        )?;
+
         if let Some(skin) = skin_opt {
             if let (Some(j_acc_idx), Some(w_acc_idx)) = (
                 attributes.get_usize("JOINTS_0"),
@@ -3037,6 +3306,12 @@ fn emit_gltf_mesh_submeshes(
             ) {
                 let joints = read_joints_accessor(j_acc_idx, accessors, buffer_views, buffers)?;
                 let weights = read_weights_accessor(w_acc_idx, accessors, buffer_views, buffers)?;
+                let joints1 = attributes
+                    .get_usize("JOINTS_1")
+                    .and_then(|idx| read_joints_accessor(idx, accessors, buffer_views, buffers).ok());
+                let weights1 = attributes
+                    .get_usize("WEIGHTS_1")
+                    .and_then(|idx| read_weights_accessor(idx, accessors, buffer_views, buffers).ok());
                 if joints.len() == vert_count && weights.len() == vert_count {
                     apply_gltf_bind_pose_skinning(
                         &mut prim_positions,
@@ -3044,6 +3319,8 @@ fn emit_gltf_mesh_submeshes(
                         &mut tri_indices,
                         &joints,
                         &weights,
+                        joints1.as_deref(),
+                        weights1.as_deref(),
                         skin,
                         node_worlds,
                     );
@@ -3092,7 +3369,7 @@ fn emit_gltf_mesh_submeshes(
         indices_out.push(sub_idx);
     }
 
-    if skin_opt.is_none() {
+    if skin_opt.is_none() && node_weights.is_empty() {
         mesh_to_submeshes.insert(mesh_idx, indices_out.clone());
     }
     Ok((indices_out, applied_any_skin))
@@ -3284,12 +3561,14 @@ fn traverse_gltf_node(
     };
     let world = parent_world * gltf_node_local_matrix(node);
     let skin_opt = node.get_usize("skin").and_then(|si| skins.get(si));
+    let node_weights = extract_json_f32_array(node, "weights");
     if let Some(mesh_idx) = node.get_usize("mesh") {
         if let Some(mesh_val) = meshes.get(mesh_idx) {
             emit_gltf_mesh(
                 mesh_val,
                 world,
                 skin_opt,
+                &node_weights,
                 node_worlds,
                 accessors,
                 buffer_views,
@@ -3327,6 +3606,7 @@ fn emit_gltf_mesh(
     mesh_val: &JsonValue,
     world: Mat4,
     skin_opt: Option<&SkinDef>,
+    node_weights: &[f32],
     node_worlds: &[Mat4],
     accessors: &[AccessorDef],
     buffer_views: &[BufferViewDef],
@@ -3402,6 +3682,17 @@ fn emit_gltf_mesh(
             None
         };
 
+        apply_gltf_morph_targets(
+            prim,
+            mesh_val,
+            node_weights,
+            &mut prim_positions,
+            prim_normals.as_deref_mut(),
+            accessors,
+            buffer_views,
+            buffers,
+        )?;
+
         let mut prim_world = world;
         if let Some(skin) = skin_opt {
             if let (Some(j_acc_idx), Some(w_acc_idx)) = (
@@ -3410,6 +3701,12 @@ fn emit_gltf_mesh(
             ) {
                 let joints = read_joints_accessor(j_acc_idx, accessors, buffer_views, buffers)?;
                 let weights = read_weights_accessor(w_acc_idx, accessors, buffer_views, buffers)?;
+                let joints1 = attributes
+                    .get_usize("JOINTS_1")
+                    .and_then(|idx| read_joints_accessor(idx, accessors, buffer_views, buffers).ok());
+                let weights1 = attributes
+                    .get_usize("WEIGHTS_1")
+                    .and_then(|idx| read_weights_accessor(idx, accessors, buffer_views, buffers).ok());
                 if joints.len() == vert_count && weights.len() == vert_count {
                     apply_gltf_bind_pose_skinning(
                         &mut prim_positions,
@@ -3417,6 +3714,8 @@ fn emit_gltf_mesh(
                         &mut tri_indices,
                         &joints,
                         &weights,
+                        joints1.as_deref(),
+                        weights1.as_deref(),
                         skin,
                         node_worlds,
                     );
@@ -3730,6 +4029,60 @@ fn detect_anomalous_ibm_scale(
     }
 }
 
+fn mat4_max_abs_diff(a: Mat4, b: Mat4) -> f32 {
+    let ac = a.to_cols_array();
+    let bc = b.to_cols_array();
+    let mut m = 0.0_f32;
+    for i in 0..16 {
+        let d = (ac[i] - bc[i]).abs();
+        if d > m {
+            m = d;
+        }
+    }
+    m
+}
+
+fn used_joints_match_bind_pose(
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    skin: &SkinDef,
+    node_worlds: &[Mat4],
+) -> bool {
+    if skin.joints.is_empty() || skin.inverse_bind_matrices.is_empty() {
+        return false;
+    }
+    let mut used = vec![false; skin.joints.len()];
+    for v in 0..joints.len() {
+        let jv = joints[v];
+        let wv = weights[v];
+        for k in 0..4 {
+            if wv[k] > 1e-4 {
+                let ji = usize::from(jv[k]);
+                if ji < used.len() {
+                    used[ji] = true;
+                }
+            }
+        }
+    }
+    let mut any_used = false;
+    for (j_idx, &is_used) in used.iter().enumerate() {
+        if !is_used {
+            continue;
+        }
+        any_used = true;
+        let Some(&ibm) = skin.inverse_bind_matrices.get(j_idx) else {
+            return false;
+        };
+        let node_idx = skin.joints[j_idx];
+        let j_world = node_worlds.get(node_idx).copied().unwrap_or(Mat4::IDENTITY);
+        let prod = j_world * ibm;
+        if mat4_max_abs_diff(prod, Mat4::IDENTITY) > 1e-2 {
+            return false;
+        }
+    }
+    any_used
+}
+
 fn compute_bind_pose_offset_correction(
     positions: &[[f32; 3]],
     joints: &[[u16; 4]],
@@ -3738,6 +4091,9 @@ fn compute_bind_pose_offset_correction(
     node_worlds: &[Mat4],
 ) -> (Vec3, Vec3) {
     if positions.is_empty() || skin.inverse_bind_matrices.is_empty() {
+        return (Vec3::ONE, Vec3::ZERO);
+    }
+    if used_joints_match_bind_pose(joints, weights, skin, node_worlds) {
         return (Vec3::ONE, Vec3::ZERO);
     }
     let mut bmin = Vec3::splat(f32::INFINITY);
@@ -3751,6 +4107,9 @@ fn compute_bind_pose_offset_correction(
     if !diag.is_finite() || diag < 1e-4 {
         return (Vec3::ONE, Vec3::ZERO);
     }
+    let mut skel_min = Vec3::splat(f32::INFINITY);
+    let mut skel_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut skel_valid = 0usize;
     let bind_positions: Vec<Option<Vec3>> = skin
         .inverse_bind_matrices
         .iter()
@@ -3760,12 +4119,21 @@ fn compute_bind_pose_offset_correction(
                 let inv = ibm.inverse();
                 let t = inv.w_axis.truncate();
                 if t.is_finite() {
+                    skel_min = skel_min.min(t);
+                    skel_max = skel_max.max(t);
+                    skel_valid += 1;
                     return Some(t);
                 }
             }
             None
         })
         .collect();
+    let skel_diag = if skel_valid >= 2 {
+        (skel_max - skel_min).length()
+    } else {
+        0.0
+    };
+    let ref_diag = diag.max(skel_diag);
     let mut samples: Vec<(Vec3, Vec3)> = Vec::with_capacity(positions.len());
     let mut raw_dists = Vec::with_capacity(positions.len());
     for v in 0..positions.len() {
@@ -3798,7 +4166,7 @@ fn compute_bind_pose_offset_correction(
     }
     let raw_med = median_f32(&mut raw_dists);
     let anomalous_scale = detect_anomalous_ibm_scale(joints, weights, skin, node_worlds);
-    if raw_med < diag * 0.20 && anomalous_scale.is_none() {
+    if raw_med < ref_diag * 0.35 && anomalous_scale.is_none() {
         return (Vec3::ONE, Vec3::ZERO);
     }
 
@@ -3825,7 +4193,7 @@ fn compute_bind_pose_offset_correction(
         if corr_med < raw_med * 0.65 {
             return (scale, offset);
         }
-        if raw_med < diag * 0.20 {
+        if raw_med < ref_diag * 0.35 {
             return (Vec3::ONE, Vec3::ZERO);
         }
     }
@@ -3849,8 +4217,12 @@ fn compute_bind_pose_offset_correction(
         shifted_dists.push((bp - (pos + delta)).length());
     }
     let shifted_med = median_f32(&mut shifted_dists);
-    if delta.length() >= diag * 0.20 && shifted_med < raw_med * 0.65 {
+    if delta.length() >= ref_diag * 0.50 && shifted_med < raw_med * 0.50 {
         return (Vec3::ONE, delta);
+    }
+
+    if anomalous_scale.is_none() && raw_med <= ref_diag * 1.50 {
+        return (Vec3::ONE, Vec3::ZERO);
     }
 
     let mut px = Vec::with_capacity(samples.len());
@@ -3899,12 +4271,15 @@ fn compute_bind_pose_offset_correction(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_gltf_bind_pose_skinning(
     positions: &mut [[f32; 3]],
     mut normals: Option<&mut [[f32; 3]]>,
     indices: &mut [u32],
     joints: &[[u16; 4]],
     weights: &[[f32; 4]],
+    joints1: Option<&[[u16; 4]]>,
+    weights1: Option<&[[f32; 4]]>,
     skin: &SkinDef,
     node_worlds: &[Mat4],
 ) {
@@ -3925,13 +4300,22 @@ fn apply_gltf_bind_pose_skinning(
         })
         .collect();
 
+    let has_second = joints1
+        .zip(weights1)
+        .map(|(j1, w1)| j1.len() == positions.len() && w1.len() == positions.len())
+        .unwrap_or(false);
+
     let bind_scale_mat = Mat3::from_diagonal(bind_scale);
     let mut neg_det_verts = vec![false; positions.len()];
 
     for v in 0..positions.len() {
-        let jv = joints[v];
-        let wv = weights[v];
-        let w_sum = wv[0] + wv[1] + wv[2] + wv[3];
+        let jv0 = joints[v];
+        let wv0 = weights[v];
+        let mut w_sum = wv0[0] + wv0[1] + wv0[2] + wv0[3];
+        if has_second {
+            let wv1 = weights1.unwrap()[v];
+            w_sum += wv1[0] + wv1[1] + wv1[2] + wv1[3];
+        }
         if w_sum <= 1e-6 {
             continue;
         }
@@ -3941,18 +4325,36 @@ fn apply_gltf_bind_pose_skinning(
         let mut c2 = bbe_core::Vec4::ZERO;
         let mut c3 = bbe_core::Vec4::ZERO;
         for k in 0..4 {
-            let w = wv[k] * inv_sum;
+            let w = wv0[k] * inv_sum;
             if w == 0.0 {
                 continue;
             }
             let jm = joint_matrices
-                .get(usize::from(jv[k]))
+                .get(usize::from(jv0[k]))
                 .copied()
                 .unwrap_or(Mat4::IDENTITY);
             c0 += jm.x_axis * w;
             c1 += jm.y_axis * w;
             c2 += jm.z_axis * w;
             c3 += jm.w_axis * w;
+        }
+        if has_second {
+            let jv1 = joints1.unwrap()[v];
+            let wv1 = weights1.unwrap()[v];
+            for k in 0..4 {
+                let w = wv1[k] * inv_sum;
+                if w == 0.0 {
+                    continue;
+                }
+                let jm = joint_matrices
+                    .get(usize::from(jv1[k]))
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                c0 += jm.x_axis * w;
+                c1 += jm.y_axis * w;
+                c2 += jm.z_axis * w;
+                c3 += jm.w_axis * w;
+            }
         }
         let m_skin = Mat4::from_cols(c0, c1, c2, c3);
         positions[v] = m_skin
@@ -10700,6 +11102,8 @@ Connections: {
             &mut indices,
             &joints,
             &weights,
+            None,
+            None,
             &skin,
             &[mirrored_world],
         );
@@ -11024,5 +11428,149 @@ Connections: {
             assert!((skinned_max.y - hat_min_y).abs() < ext.y * 0.10);
             assert!(ext.y > ext.z * 1.2);
         }
+    }
+
+    #[test]
+    fn gltf_valid_bind_pose_small_detached_primitives_are_not_warped_or_crushed() {
+        let mut eye_positions = Vec::new();
+        let mut joints = Vec::new();
+        let mut weights = Vec::new();
+        for i in 0..16 {
+            let a = (i as f32) * 0.39;
+            eye_positions.push([0.04 + a.cos() * 0.012, 1.62 + a.sin() * 0.012, 0.11]);
+            joints.push([1u16, 0, 0, 0]);
+            weights.push([1.0, 0.0, 0.0, 0.0]);
+        }
+        let skin = SkinDef {
+            joints: vec![0, 1],
+            inverse_bind_matrices: vec![
+                Mat4::from_translation(Vec3::new(0.0, -0.90, 0.0)),
+                Mat4::from_translation(Vec3::new(0.0, -1.52, 0.0)),
+            ],
+        };
+        let worlds = vec![
+            Mat4::from_translation(Vec3::new(0.0, 0.90, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, 1.52, 0.0)),
+        ];
+        let (scale, offset) = compute_bind_pose_offset_correction(
+            &eye_positions,
+            &joints,
+            &weights,
+            &skin,
+            &worlds,
+        );
+        assert!((scale - Vec3::ONE).length() < 1e-6);
+        assert!(offset.length() < 1e-6);
+
+        let posed_worlds = vec![
+            Mat4::from_translation(Vec3::new(0.0, 0.90, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, 1.52, 0.0))
+                * Mat4::from_rotation_y(0.35),
+        ];
+        let (scale_p, offset_p) = compute_bind_pose_offset_correction(
+            &eye_positions,
+            &joints,
+            &weights,
+            &skin,
+            &posed_worlds,
+        );
+        assert!((scale_p - Vec3::ONE).length() < 1e-6);
+        assert!(offset_p.length() < 1e-6);
+    }
+
+    #[test]
+    fn gltf_eight_bone_skinning_blends_joints_1_and_weights_1() {
+        let mut positions = vec![[0.0, 0.0, 0.0]; 3];
+        let mut indices = vec![0u32, 1, 2];
+        let joints0 = vec![[0u16, 1, 2, 3]; 3];
+        let weights0 = vec![[0.125f32; 4]; 3];
+        let joints1 = vec![[4u16, 5, 6, 7]; 3];
+        let weights1 = vec![[0.125f32; 4]; 3];
+        let skin = SkinDef {
+            joints: (0..8).collect(),
+            inverse_bind_matrices: vec![Mat4::IDENTITY; 8],
+        };
+        let mut worlds = vec![Mat4::IDENTITY; 8];
+        worlds[7] = Mat4::from_translation(Vec3::new(8.0, 0.0, 0.0));
+        apply_gltf_bind_pose_skinning(
+            &mut positions,
+            None,
+            &mut indices,
+            &joints0,
+            &weights0,
+            Some(&joints1),
+            Some(&weights1),
+            &skin,
+            &worlds,
+        );
+        assert!((positions[0][0] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gltf_morph_targets_and_extensions_required_and_joint_pruning_work() {
+        let mut bin = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let delta_off = bin.len();
+        for f in [0.0f32, 2.0, 0.0, 0.0, 2.0, 0.0, 0.0, 2.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "extensionsRequired":["KHR_materials_transmission","KHR_materials_clearcoat","KHR_materials_ior"],
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}}
+                ],
+                "materials":[{{
+                    "name":"GlassCoat",
+                    "pbrMetallicRoughness":{{"baseColorFactor":[1,1,1,1],"roughnessFactor":0.8}},
+                    "extensions":{{
+                        "KHR_materials_transmission":{{"transmissionFactor":0.8}},
+                        "KHR_materials_clearcoat":{{"clearcoatFactor":1.0,"clearcoatRoughnessFactor":0.05}},
+                        "KHR_materials_ior":{{"ior":1.52}}
+                    }}
+                }}],
+                "meshes":[{{
+                    "name":"MorphTri",
+                    "weights":[0.5],
+                    "primitives":[{{
+                        "attributes":{{"POSITION":0}},
+                        "material":0,
+                        "targets":[{{"POSITION":1}}]
+                    }}]
+                }}],
+                "skins":[{{"joints":[1]}}],
+                "nodes":[
+                    {{"name":"Armature","children":[1,2]}},
+                    {{"name":"Bone_Root"}},
+                    {{"name":"FaceMesh","mesh":0}}
+                ],
+                "scenes":[{{"nodes":[0]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            delta_off
+        );
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin.clone()], None, "Morph", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.nodes.len(), 2);
+        assert!(scene.nodes.iter().all(|n| n.name != "Bone_Root"));
+        assert!((scene.bounds_min[1] - 1.0).abs() < 1e-4);
+        assert_eq!(scene.materials[0].alpha_mode, 2);
+        assert!(scene.materials[0].opacity < 0.5);
+        assert_eq!(scene.materials[0].custom_properties.get("khr_ior").map(String::as_str), Some("1.520"));
+
+        let draco_json = r#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_draco_mesh_compression"]}"#;
+        let draco_root = parse_json(draco_json).unwrap();
+        let err = load_gltf_scene_document(&draco_root, &[], None, "Draco", &mut |_, _| {}).unwrap_err();
+        assert!(err.contains("KHR_draco_mesh_compression"));
     }
 }
