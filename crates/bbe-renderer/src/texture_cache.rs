@@ -280,6 +280,39 @@ pub struct GpuTexture {
 struct CachedTextureEntry {
     texture: GpuTexture,
     last_used: u64,
+    avg_linear_rgb: [f32; 3],
+}
+
+pub fn compute_average_linear_rgb(decoded: &DecodedTexture, color_space: TextureColorSpace) -> [f32; 3] {
+    let pixel_count = decoded.rgba.len() / 4;
+    if pixel_count == 0 {
+        return [1.0, 1.0, 1.0];
+    }
+    let step = (pixel_count / 256).max(1);
+    let mut sum = [0.0f64; 3];
+    let mut weight = 0.0f64;
+    let is_srgb = matches!(color_space, TextureColorSpace::Srgb);
+    let mut p = 0usize;
+    while p < pixel_count {
+        let base = p * 4;
+        let a = decoded.rgba[base + 3] as f64 / 255.0;
+        let w = a.max(0.05);
+        for c in 0..3 {
+            let v = decoded.rgba[base + c] as f64 / 255.0;
+            let lin = if is_srgb { v.powf(2.2) } else { v };
+            sum[c] += lin * w;
+        }
+        weight += w;
+        p += step;
+    }
+    if weight <= 1e-6 {
+        return [1.0, 1.0, 1.0];
+    }
+    [
+        (sum[0] / weight).clamp(0.0, 1.0) as f32,
+        (sum[1] / weight).clamp(0.0, 1.0) as f32,
+        (sum[2] / weight).clamp(0.0, 1.0) as f32,
+    ]
 }
 
 struct DeferredDestroyItem {
@@ -615,11 +648,13 @@ impl GpuTextureCache {
                 );
                 self.evict_if_full();
                 let view = gpu_tex.view;
+                let avg_linear_rgb = compute_average_linear_rgb(&decoded, color_space);
                 self.entries.insert(
                     key,
                     CachedTextureEntry {
                         texture: gpu_tex,
                         last_used: stamp,
+                        avg_linear_rgb,
                     },
                 );
                 Some(view)
@@ -686,14 +721,25 @@ impl GpuTextureCache {
         self.evict_if_full();
         let view = gpu_tex.view;
         self.failed_paths.remove(&full_key);
+        let avg_linear_rgb = compute_average_linear_rgb(decoded, color_space);
         self.entries.insert(
             full_key,
             CachedTextureEntry {
                 texture: gpu_tex,
                 last_used: stamp,
+                avg_linear_rgb,
             },
         );
         Ok(view)
+    }
+
+    pub fn average_linear_rgb(&self, path: &str) -> Option<[f32; 3]> {
+        let key_srgb = (path.to_string(), TextureColorSpace::Srgb);
+        if let Some(entry) = self.entries.get(&key_srgb) {
+            return Some(entry.avg_linear_rgb);
+        }
+        let key_lin = (path.to_string(), TextureColorSpace::Linear);
+        self.entries.get(&key_lin).map(|e| e.avg_linear_rgb)
     }
 
     pub fn invalidate_path(&mut self, path: &str) {

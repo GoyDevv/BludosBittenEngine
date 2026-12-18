@@ -8274,8 +8274,11 @@ impl VulkanLiveRenderer {
                 let bounds_min =
                     Vec3::new(center.x - half, center.y - half * 0.5, center.z - half);
                 let bounds_max = Vec3::new(center.x + half, center.y + half, center.z + half);
-                let (objects, triangle_meshes) =
-                    build_sdfgi_objects_with_meshes(&self.params, &self.gpu_custom_meshes);
+                let (objects, triangle_meshes) = build_sdfgi_objects_with_meshes(
+                    &self.params,
+                    &self.gpu_custom_meshes,
+                    Some(&self.texture_cache),
+                );
                 let local_lights = build_sdfgi_lights(&self.params, exposure);
                 let voxel_dims = if self.params.sdfgi.enabled && self.params.sdf.enabled {
                     let g = self.params.sdfgi.effective_voxel_dims();
@@ -9394,27 +9397,46 @@ fn extract_sdf_triangles(mesh: &CpuMesh) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     if vert_count == 0 || tri_count == 0 {
         return (Vec::new(), Vec::new());
     }
-    let stride = if tri_count > MAX_SDF_TRIS {
-        (tri_count + MAX_SDF_TRIS - 1) / MAX_SDF_TRIS
-    } else {
-        1
-    };
     let mut raw_tris = Vec::with_capacity(tri_count.min(MAX_SDF_TRIS));
-    for t in (0..tri_count).step_by(stride) {
-        let base = t * 3;
-        let i0 = mesh.indices[base] as usize;
-        let i1 = mesh.indices[base + 1] as usize;
-        let i2 = mesh.indices[base + 2] as usize;
-        if i0 < vert_count && i1 < vert_count && i2 < vert_count {
+    if tri_count <= MAX_SDF_TRIS {
+        for t in 0..tri_count {
+            let base = t * 3;
+            let i0 = mesh.indices[base] as usize;
+            let i1 = mesh.indices[base + 1] as usize;
+            let i2 = mesh.indices[base + 2] as usize;
+            if i0 < vert_count && i1 < vert_count && i2 < vert_count {
+                raw_tris.push([i0, i1, i2]);
+            }
+        }
+        if raw_tris.len() == tri_count {
+            let indices = raw_tris
+                .into_iter()
+                .map(|[a, b, c]| [a as u32, b as u32, c as u32])
+                .collect();
+            return (mesh.positions.clone(), indices);
+        }
+    } else {
+        let mut weighted = Vec::with_capacity(tri_count);
+        for t in 0..tri_count {
+            let base = t * 3;
+            let i0 = mesh.indices[base] as usize;
+            let i1 = mesh.indices[base + 1] as usize;
+            let i2 = mesh.indices[base + 2] as usize;
+            if i0 < vert_count && i1 < vert_count && i2 < vert_count {
+                let p0 = Vec3::from_array(mesh.positions[i0]);
+                let p1 = Vec3::from_array(mesh.positions[i1]);
+                let p2 = Vec3::from_array(mesh.positions[i2]);
+                let area_sq = (p1 - p0).cross(p2 - p0).length_squared();
+                weighted.push((i0, i1, i2, area_sq));
+            }
+        }
+        if weighted.len() > MAX_SDF_TRIS {
+            weighted.select_nth_unstable_by(MAX_SDF_TRIS, |a, b| b.3.total_cmp(&a.3));
+            weighted.truncate(MAX_SDF_TRIS);
+        }
+        for (i0, i1, i2, _) in weighted {
             raw_tris.push([i0, i1, i2]);
         }
-    }
-    if stride == 1 && raw_tris.len() == tri_count {
-        let indices = raw_tris
-            .into_iter()
-            .map(|[a, b, c]| [a as u32, b as u32, c as u32])
-            .collect();
-        return (mesh.positions.clone(), indices);
     }
     let mut remap = vec![u32::MAX; vert_count];
     let mut positions = Vec::new();
@@ -11846,15 +11868,29 @@ fn object_center_and_scale(obj: &LiveSceneObject) -> (Vec3, Vec3) {
 }
 
 fn object_sdf_material(params: &LiveSceneParams, obj: &LiveSceneObject) -> SdfMaterial {
-    let (albedo, metallic, roughness, emissive) =
+    object_sdf_material_with_tex(params, obj, None)
+}
+
+fn object_sdf_material_with_tex(
+    params: &LiveSceneParams,
+    obj: &LiveSceneObject,
+    tex_cache: Option<&GpuTextureCache>,
+) -> SdfMaterial {
+    let (mut albedo, metallic, roughness, emissive) =
         if let Some(mat) = params.object_materials.get(&obj.id) {
             let emit = if mat.emission_strength > 0.0 {
                 Vec3::from_array(mat.emission_color).max(Vec3::ZERO) * mat.emission_strength
             } else {
                 Vec3::from_array(obj.emissive).max(Vec3::ZERO)
             };
+            let mut base = Vec3::from_array(mat.base_color);
+            if let (Some(cache), Some(path)) = (tex_cache, mat.albedo_tex_path.as_deref()) {
+                if let Some(avg) = cache.average_linear_rgb(path) {
+                    base *= Vec3::from_array(avg);
+                }
+            }
             (
-                Vec3::from_array(mat.base_color),
+                base,
                 mat.metallic.clamp(0.0, 1.0),
                 mat.roughness.clamp(0.04, 1.0),
                 emit,
@@ -11867,8 +11903,9 @@ fn object_sdf_material(params: &LiveSceneParams, obj: &LiveSceneObject) -> SdfMa
                 Vec3::from_array(obj.emissive).max(Vec3::ZERO),
             )
         };
+    albedo = albedo.clamp(Vec3::ZERO, Vec3::ONE);
     SdfMaterial {
-        albedo: albedo.clamp(Vec3::ZERO, Vec3::ONE),
+        albedo,
         roughness,
         metallic,
         emissive,
@@ -12093,6 +12130,7 @@ fn compute_sdfgi_volume_center(
 fn build_sdfgi_objects_with_meshes(
     params: &LiveSceneParams,
     custom_meshes: &HashMap<String, GpuCachedCustomMesh>,
+    tex_cache: Option<&GpuTextureCache>,
 ) -> (Vec<SdfObject>, Vec<SdfTriangleMesh>) {
     let mut objects = Vec::with_capacity(params.objects.len());
     let mut meshes = Vec::new();
@@ -12120,7 +12158,7 @@ fn build_sdfgi_objects_with_meshes(
                     indices: cached.sdf_indices.clone(),
                     bounds_min: wmin,
                     bounds_max: wmax,
-                    material: object_sdf_material(params, obj),
+                    material: object_sdf_material_with_tex(params, obj, tex_cache),
                 });
                 continue;
             }
@@ -12129,7 +12167,7 @@ fn build_sdfgi_objects_with_meshes(
             objects.push(SdfObject {
                 center,
                 kind: SdfPrimitiveKind::Box { half_extents },
-                material: object_sdf_material(params, obj),
+                material: object_sdf_material_with_tex(params, obj, tex_cache),
             });
             continue;
         }
@@ -12156,7 +12194,7 @@ fn build_sdfgi_objects_with_meshes(
         objects.push(SdfObject {
             center,
             kind,
-            material: object_sdf_material(params, obj),
+            material: object_sdf_material_with_tex(params, obj, tex_cache),
         });
     }
     (objects, meshes)
@@ -12194,7 +12232,7 @@ fn build_sdfgi_lights(params: &LiveSceneParams, exposure: f32) -> Vec<SdfLight> 
 
 pub fn build_sdfgi_objects(params: &LiveSceneParams) -> Vec<SdfObject> {
     let empty = HashMap::new();
-    build_sdfgi_objects_with_meshes(params, &empty).0
+    build_sdfgi_objects_with_meshes(params, &empty, None).0
 }
 
 fn hash_sdfgi_geometry_only(params: &LiveSceneParams) -> u64 {
@@ -14614,6 +14652,41 @@ mod tests {
         let dpsm_neg_count = jobs.iter().filter(|j| j.shadow_mode == 3).count();
         assert_eq!(dpsm_pos_count, dpsm_neg_count);
         assert_eq!(spot_count + dpsm_pos_count, 4);
+    }
+
+    #[test]
+    fn extract_sdf_triangles_keeps_largest_area_faces() {
+        let mut positions = Vec::new();
+        let mut indices = Vec::new();
+        for i in 0..1600u32 {
+            let x = i as f32 * 0.001;
+            let b = positions.len() as u32;
+            positions.push([x, 0.0, 0.0]);
+            positions.push([x + 0.001, 0.0, 0.0]);
+            positions.push([x, 0.001, 0.0]);
+            indices.extend_from_slice(&[b, b + 1, b + 2]);
+        }
+        let wall_base = positions.len() as u32;
+        positions.push([0.0, 0.0, 0.0]);
+        positions.push([10.0, 0.0, 0.0]);
+        positions.push([0.0, 10.0, 0.0]);
+        indices.extend_from_slice(&[wall_base, wall_base + 1, wall_base + 2]);
+        let mesh = crate::mesh::CpuMesh {
+            positions,
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            indices,
+        };
+        let (out_pos, out_idx) = super::extract_sdf_triangles(&mesh);
+        assert_eq!(out_idx.len(), 1500);
+        let has_large_wall = out_idx.iter().any(|&[a, b, c]| {
+            let p0 = super::Vec3::from_array(out_pos[a as usize]);
+            let p1 = super::Vec3::from_array(out_pos[b as usize]);
+            let p2 = super::Vec3::from_array(out_pos[c as usize]);
+            (p1 - p0).cross(p2 - p0).length() > 50.0
+        });
+        assert!(has_large_wall);
     }
 
     #[test]

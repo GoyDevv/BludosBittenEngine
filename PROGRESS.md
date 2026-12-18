@@ -28,6 +28,11 @@
   - Clip-space near-plane edge clipping in `build_light_tile_masks`, per-tile `render_area` + `LOAD_OP_CLEAR` local shadow caching with `SceneSpatialBvh::query_sphere`, guarded spotlight math in `lite` light loop, fixed shift-count UB in 64-light bitmask construction.
   - Closed-form zenith/ground/horizon SH in `sample_sky_ibl`, skipped `sample_sky_ibl` when `gi_glossy_used && vol_w >= 0.999`, branchless `sample_channel`.
 
+- [x] `TESTED` (Phase 2 — Real SDFGI Fix, 398/398 workspace lib tests):
+  - Fixed `set_params_ref` missing `params.sdf` sync, wired GI AO & glossy reflections in `SdfgiGpuUniform::with_live_gi_and_sdf` when `sdf.enabled == false`, and matched GTAO handoff (`gi_ao_blend`) to effective SDF AO strength so AO is neither dropped nor double-applied.
+  - Removed unshadowed `0.14` voxel ambient floor, restored `/ PI` Lambertian energy on direct sun & local light voxel radiance, removed night-glow `0.06` clamp in `pack_probes_atlas_rgba16f`, removed `sky_irrad * 0.22` double-count in `PBR_TEXTURED_GI_WGSL`, and added adaptive normal+view SDF bias with collision pull-back in `sdfgi_evaluate`.
+  - Replaced `.step_by(stride)` mesh decimation in `extract_sdf_triangles` with O(N) largest-area triangle selection (`select_nth_unstable_by`), cached average linear RGB per decoded albedo texture in `GpuTextureCache` for real textured GI color bleeding, and lowered `bbe-sdfgi-baker` thread priority (`nice(10)` on Linux/Android).
+
 ### Unverified / Remaining
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
 - `UNVERIFIED`: Remote GitHub push from sandbox (awaiting `GoyDevv/BludosBittenEngine` in MCP `ALLOWED_REPOS`).

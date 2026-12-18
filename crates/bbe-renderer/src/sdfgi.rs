@@ -1902,6 +1902,15 @@ impl AsyncSdfgiBaker {
         let worker = thread::Builder::new()
             .name("bbe-sdfgi-baker".to_string())
             .spawn(move || {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                {
+                    unsafe extern "C" {
+                        fn nice(inc: i32) -> i32;
+                    }
+                    unsafe {
+                        let _ = nice(10);
+                    }
+                }
                 let (lock, cvar) = &*worker_shared;
                 loop {
                     let (key, req) = {
