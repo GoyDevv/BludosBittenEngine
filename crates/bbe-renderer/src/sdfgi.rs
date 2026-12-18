@@ -970,6 +970,476 @@ impl SdfgiShL1 {
     }
 }
 
+
+#[derive(Copy, Clone, Debug)]
+struct RayHit {
+    t: f32,
+    pos: Vec3,
+    normal: Vec3,
+    front_face: bool,
+    material: SdfMaterial,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct RayTri {
+    v0: Vec3,
+    e1: Vec3,
+    e2: Vec3,
+    normal: Vec3,
+    centroid: Vec3,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    material: SdfMaterial,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct TriBvhNode {
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    left_first: u32,
+    count: u32,
+}
+
+struct SceneRaytracer<'a> {
+    objects: &'a [SdfObject],
+    tris: Vec<RayTri>,
+    tri_indices: Vec<u32>,
+    nodes: Vec<TriBvhNode>,
+}
+
+fn ray_aabb_hit(origin: Vec3, inv_dir: Vec3, bmin: Vec3, bmax: Vec3, t_min: f32, t_max: f32) -> f32 {
+    let t0 = (bmin - origin) * inv_dir;
+    let t1 = (bmax - origin) * inv_dir;
+    let tsmall = t0.min(t1);
+    let tbig = t0.max(t1);
+    let tmin = tsmall.x.max(tsmall.y.max(tsmall.z)).max(t_min);
+    let tmax = tbig.x.min(tbig.y.min(tbig.z)).min(t_max);
+    if tmax >= tmin { tmin } else { f32::INFINITY }
+}
+
+fn intersect_sdf_object(obj: &SdfObject, origin: Vec3, dir: Vec3, t_min: f32, t_max: f32) -> Option<RayHit> {
+    let local_o = origin - obj.center;
+    match obj.kind {
+        SdfPrimitiveKind::Box { half_extents } => {
+            let inv_d = Vec3::new(
+                if dir.x.abs() > 1e-8 { 1.0 / dir.x } else { 1e8_f32.copysign(dir.x) },
+                if dir.y.abs() > 1e-8 { 1.0 / dir.y } else { 1e8_f32.copysign(dir.y) },
+                if dir.z.abs() > 1e-8 { 1.0 / dir.z } else { 1e8_f32.copysign(dir.z) },
+            );
+            let t0 = (-half_extents - local_o) * inv_d;
+            let t1 = (half_extents - local_o) * inv_d;
+            let tsmall = t0.min(t1);
+            let tbig = t0.max(t1);
+            let t_enter = tsmall.x.max(tsmall.y.max(tsmall.z));
+            let t_exit = tbig.x.min(tbig.y.min(tbig.z));
+            if t_exit < t_enter || t_exit < t_min {
+                return None;
+            }
+            let (t, front_face) = if t_enter >= t_min {
+                (t_enter, true)
+            } else {
+                (t_exit, false)
+            };
+            if t > t_max {
+                return None;
+            }
+            let hit_local = local_o + dir * t;
+            let rel = (hit_local / half_extents.max(Vec3::splat(1e-5))).abs();
+            let raw_n = if rel.x >= rel.y && rel.x >= rel.z {
+                Vec3::new(hit_local.x.signum(), 0.0, 0.0)
+            } else if rel.y >= rel.z {
+                Vec3::new(0.0, hit_local.y.signum(), 0.0)
+            } else {
+                Vec3::new(0.0, 0.0, hit_local.z.signum())
+            };
+            let normal = if front_face { raw_n } else { -raw_n };
+            Some(RayHit {
+                t,
+                pos: origin + dir * t,
+                normal,
+                front_face,
+                material: obj.material,
+            })
+        }
+        SdfPrimitiveKind::Sphere { radius } => {
+            let b = local_o.dot(dir);
+            let c = local_o.length_squared() - radius * radius;
+            let disc = b * b - c;
+            if disc < 0.0 {
+                return None;
+            }
+            let s = disc.sqrt();
+            let t0 = -b - s;
+            let t1 = -b + s;
+            let (t, front_face) = if t0 >= t_min {
+                (t0, true)
+            } else if t1 >= t_min {
+                (t1, false)
+            } else {
+                return None;
+            };
+            if t > t_max {
+                return None;
+            }
+            let hit_local = local_o + dir * t;
+            let raw_n = hit_local.normalize_or_zero();
+            let normal = if front_face { raw_n } else { -raw_n };
+            Some(RayHit {
+                t,
+                pos: origin + dir * t,
+                normal,
+                front_face,
+                material: obj.material,
+            })
+        }
+        SdfPrimitiveKind::Cylinder { radius, half_height } => {
+            let mut best_t = t_max;
+            let mut best_n = Vec3::Y;
+            let mut best_front = true;
+            let mut found = false;
+            let a = dir.x * dir.x + dir.z * dir.z;
+            if a > 1e-8 {
+                let b = local_o.x * dir.x + local_o.z * dir.z;
+                let c = local_o.x * local_o.x + local_o.z * local_o.z - radius * radius;
+                let disc = b * b - a * c;
+                if disc >= 0.0 {
+                    let s = disc.sqrt();
+                    for &(cand, is_front) in &[((-b - s) / a, true), ((-b + s) / a, false)] {
+                        if cand >= t_min && cand < best_t {
+                            let y = local_o.y + dir.y * cand;
+                            if y.abs() <= half_height {
+                                best_t = cand;
+                                let hx = local_o.x + dir.x * cand;
+                                let hz = local_o.z + dir.z * cand;
+                                let rn = Vec3::new(hx, 0.0, hz).normalize_or_zero();
+                                best_n = if is_front { rn } else { -rn };
+                                best_front = is_front;
+                                found = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if dir.y.abs() > 1e-8 {
+                for &cap_y in &[half_height, -half_height] {
+                    let cand = (cap_y - local_o.y) / dir.y;
+                    if cand >= t_min && cand < best_t {
+                        let hx = local_o.x + dir.x * cand;
+                        let hz = local_o.z + dir.z * cand;
+                        if hx * hx + hz * hz <= radius * radius {
+                            best_t = cand;
+                            let rn = Vec3::new(0.0, cap_y.signum(), 0.0);
+                            let is_front = rn.dot(dir) < 0.0;
+                            best_n = if is_front { rn } else { -rn };
+                            best_front = is_front;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            if found {
+                Some(RayHit {
+                    t: best_t,
+                    pos: origin + dir * best_t,
+                    normal: best_n,
+                    front_face: best_front,
+                    material: obj.material,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+impl<'a> SceneRaytracer<'a> {
+    fn build(objects: &'a [SdfObject], triangle_meshes: &[SdfTriangleMesh]) -> Self {
+        let total_tris: usize = triangle_meshes.iter().map(|m| m.indices.len()).sum();
+        let mut tris = Vec::with_capacity(total_tris);
+        for mesh in triangle_meshes {
+            for &[i0, i1, i2] in &mesh.indices {
+                let (Some(&v0), Some(&v1), Some(&v2)) = (
+                    mesh.vertices.get(i0 as usize),
+                    mesh.vertices.get(i1 as usize),
+                    mesh.vertices.get(i2 as usize),
+                ) else {
+                    continue;
+                };
+                let e1 = v1 - v0;
+                let e2 = v2 - v0;
+                let cross = e1.cross(e2);
+                let len_sq = cross.length_squared();
+                if !len_sq.is_finite() || len_sq <= 1e-12 {
+                    continue;
+                }
+                let normal = cross / len_sq.sqrt();
+                let aabb_min = v0.min(v1).min(v2);
+                let aabb_max = v0.max(v1).max(v2);
+                let centroid = (v0 + v1 + v2) * (1.0 / 3.0);
+                tris.push(RayTri {
+                    v0,
+                    e1,
+                    e2,
+                    normal,
+                    centroid,
+                    aabb_min,
+                    aabb_max,
+                    material: mesh.material,
+                });
+            }
+        }
+        let tri_count = tris.len();
+        let mut tri_indices: Vec<u32> = (0..tri_count as u32).collect();
+        let mut nodes = Vec::with_capacity((tri_count * 2).max(1));
+        if tri_count > 0 {
+            nodes.push(TriBvhNode {
+                aabb_min: Vec3::splat(f32::INFINITY),
+                aabb_max: Vec3::splat(f32::NEG_INFINITY),
+                left_first: 0,
+                count: tri_count as u32,
+            });
+            Self::build_node(&tris, &mut tri_indices, &mut nodes, 0);
+        }
+        Self {
+            objects,
+            tris,
+            tri_indices,
+            nodes,
+        }
+    }
+
+    fn build_node(tris: &[RayTri], indices: &mut [u32], nodes: &mut Vec<TriBvhNode>, node_idx: usize) {
+        let first = nodes[node_idx].left_first as usize;
+        let count = nodes[node_idx].count as usize;
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        for &ti in &indices[first..first + count] {
+            let tri = &tris[ti as usize];
+            bmin = bmin.min(tri.aabb_min);
+            bmax = bmax.max(tri.aabb_max);
+            cmin = cmin.min(tri.centroid);
+            cmax = cmax.max(tri.centroid);
+        }
+        nodes[node_idx].aabb_min = bmin;
+        nodes[node_idx].aabb_max = bmax;
+        if count <= 4 {
+            return;
+        }
+        let cext = cmax - cmin;
+        let axis = if cext.x >= cext.y && cext.x >= cext.z {
+            0
+        } else if cext.y >= cext.z {
+            1
+        } else {
+            2
+        };
+        let axis_ext = match axis {
+            0 => cext.x,
+            1 => cext.y,
+            _ => cext.z,
+        };
+        if axis_ext <= 1e-6 {
+            return;
+        }
+        let mid = first + count / 2;
+        indices[first..first + count].select_nth_unstable_by(mid - first, |&a, &b| {
+            let ca = match axis {
+                0 => tris[a as usize].centroid.x,
+                1 => tris[a as usize].centroid.y,
+                _ => tris[a as usize].centroid.z,
+            };
+            let cb = match axis {
+                0 => tris[b as usize].centroid.x,
+                1 => tris[b as usize].centroid.y,
+                _ => tris[b as usize].centroid.z,
+            };
+            ca.total_cmp(&cb)
+        });
+        let left_count = mid - first;
+        let right_count = count - left_count;
+        if left_count == 0 || right_count == 0 {
+            return;
+        }
+        let left_idx = nodes.len();
+        nodes.push(TriBvhNode {
+            aabb_min: Vec3::splat(f32::INFINITY),
+            aabb_max: Vec3::splat(f32::NEG_INFINITY),
+            left_first: first as u32,
+            count: left_count as u32,
+        });
+        nodes.push(TriBvhNode {
+            aabb_min: Vec3::splat(f32::INFINITY),
+            aabb_max: Vec3::splat(f32::NEG_INFINITY),
+            left_first: mid as u32,
+            count: right_count as u32,
+        });
+        nodes[node_idx].left_first = left_idx as u32;
+        nodes[node_idx].count = 0;
+        Self::build_node(tris, indices, nodes, left_idx);
+        Self::build_node(tris, indices, nodes, left_idx + 1);
+    }
+
+    fn trace_ray(&self, origin: Vec3, dir: Vec3, t_min: f32, t_max: f32) -> Option<RayHit> {
+        let mut best: Option<RayHit> = None;
+        let mut closest = t_max;
+        for obj in self.objects {
+            if let Some(hit) = intersect_sdf_object(obj, origin, dir, t_min, closest) {
+                closest = hit.t;
+                best = Some(hit);
+            }
+        }
+        if self.nodes.is_empty() {
+            return best;
+        }
+        let inv_dir = Vec3::new(
+            if dir.x.abs() > 1e-8 { 1.0 / dir.x } else { 1e8_f32.copysign(dir.x) },
+            if dir.y.abs() > 1e-8 { 1.0 / dir.y } else { 1e8_f32.copysign(dir.y) },
+            if dir.z.abs() > 1e-8 { 1.0 / dir.z } else { 1e8_f32.copysign(dir.z) },
+        );
+        if ray_aabb_hit(origin, inv_dir, self.nodes[0].aabb_min, self.nodes[0].aabb_max, t_min, closest).is_infinite() {
+            return best;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp] as usize;
+            let node = self.nodes[ni];
+            if node.count > 0 {
+                let start = node.left_first as usize;
+                let end = start + node.count as usize;
+                for &ti in &self.tri_indices[start..end] {
+                    let tri = &self.tris[ti as usize];
+                    let pvec = dir.cross(tri.e2);
+                    let det = tri.e1.dot(pvec);
+                    if det.abs() <= 1e-8 {
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let tvec = origin - tri.v0;
+                    let u = tvec.dot(pvec) * inv_det;
+                    if u < 0.0 || u > 1.0 {
+                        continue;
+                    }
+                    let qvec = tvec.cross(tri.e1);
+                    let v = dir.dot(qvec) * inv_det;
+                    if v < 0.0 || u + v > 1.0 {
+                        continue;
+                    }
+                    let t = tri.e2.dot(qvec) * inv_det;
+                    if t >= t_min && t < closest {
+                        closest = t;
+                        let front_face = tri.normal.dot(dir) < 0.0;
+                        let normal = if front_face { tri.normal } else { -tri.normal };
+                        best = Some(RayHit {
+                            t,
+                            pos: origin + dir * t,
+                            normal,
+                            front_face,
+                            material: tri.material,
+                        });
+                    }
+                }
+            } else {
+                let left = node.left_first as usize;
+                let right = left + 1;
+                let dl = ray_aabb_hit(origin, inv_dir, self.nodes[left].aabb_min, self.nodes[left].aabb_max, t_min, closest);
+                let dr = ray_aabb_hit(origin, inv_dir, self.nodes[right].aabb_min, self.nodes[right].aabb_max, t_min, closest);
+                if dl <= dr {
+                    if dr.is_finite() && sp < 64 {
+                        stack[sp] = right as u32;
+                        sp += 1;
+                    }
+                    if dl.is_finite() && sp < 64 {
+                        stack[sp] = left as u32;
+                        sp += 1;
+                    }
+                } else {
+                    if dl.is_finite() && sp < 64 {
+                        stack[sp] = left as u32;
+                        sp += 1;
+                    }
+                    if dr.is_finite() && sp < 64 {
+                        stack[sp] = right as u32;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn is_occluded(&self, origin: Vec3, dir: Vec3, t_min: f32, t_max: f32) -> bool {
+        if t_max <= t_min {
+            return false;
+        }
+        for obj in self.objects {
+            if intersect_sdf_object(obj, origin, dir, t_min, t_max).is_some() {
+                return true;
+            }
+        }
+        if self.nodes.is_empty() {
+            return false;
+        }
+        let inv_dir = Vec3::new(
+            if dir.x.abs() > 1e-8 { 1.0 / dir.x } else { 1e8_f32.copysign(dir.x) },
+            if dir.y.abs() > 1e-8 { 1.0 / dir.y } else { 1e8_f32.copysign(dir.y) },
+            if dir.z.abs() > 1e-8 { 1.0 / dir.z } else { 1e8_f32.copysign(dir.z) },
+        );
+        if ray_aabb_hit(origin, inv_dir, self.nodes[0].aabb_min, self.nodes[0].aabb_max, t_min, t_max).is_infinite() {
+            return false;
+        }
+        let mut stack = [0u32; 64];
+        let mut sp = 1usize;
+        while sp > 0 {
+            sp -= 1;
+            let ni = stack[sp] as usize;
+            let node = self.nodes[ni];
+            if node.count > 0 {
+                let start = node.left_first as usize;
+                let end = start + node.count as usize;
+                for &ti in &self.tri_indices[start..end] {
+                    let tri = &self.tris[ti as usize];
+                    let pvec = dir.cross(tri.e2);
+                    let det = tri.e1.dot(pvec);
+                    if det.abs() <= 1e-8 {
+                        continue;
+                    }
+                    let inv_det = 1.0 / det;
+                    let tvec = origin - tri.v0;
+                    let u = tvec.dot(pvec) * inv_det;
+                    if u < 0.0 || u > 1.0 {
+                        continue;
+                    }
+                    let qvec = tvec.cross(tri.e1);
+                    let v = dir.dot(qvec) * inv_det;
+                    if v < 0.0 || u + v > 1.0 {
+                        continue;
+                    }
+                    let t = tri.e2.dot(qvec) * inv_det;
+                    if t >= t_min && t < t_max {
+                        return true;
+                    }
+                }
+            } else {
+                let left = node.left_first as usize;
+                let right = left + 1;
+                if ray_aabb_hit(origin, inv_dir, self.nodes[left].aabb_min, self.nodes[left].aabb_max, t_min, t_max).is_finite() && sp < 64 {
+                    stack[sp] = left as u32;
+                    sp += 1;
+                }
+                if ray_aabb_hit(origin, inv_dir, self.nodes[right].aabb_min, self.nodes[right].aabb_max, t_min, t_max).is_finite() && sp < 64 {
+                    stack[sp] = right as u32;
+                    sp += 1;
+                }
+            }
+        }
+        false
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SdfgiProbeGrid {
     pub bounds_min: Vec3,
@@ -977,7 +1447,12 @@ pub struct SdfgiProbeGrid {
     pub dims: [u32; 3],
     pub probes: Vec<SdfgiShL1>,
     pub probe_positions: Vec<Vec3>,
+    pub probe_offsets: Vec<Vec3>,
     pub probe_validity: Vec<f32>,
+    pub probe_mean_dist: Vec<f32>,
+    pub probe_mean_dist_sq: Vec<f32>,
+    pub probe_min_dist: Vec<f32>,
+    pub probe_sky_vis: Vec<f32>,
 }
 
 impl SdfgiProbeGrid {
@@ -1002,18 +1477,24 @@ impl SdfgiProbeGrid {
                 }
             }
         }
+        let max_d = extent.length().max(1.0);
         Self {
             bounds_min,
             bounds_max,
             dims,
             probes: vec![SdfgiShL1::zero(); count],
             probe_positions,
+            probe_offsets: vec![Vec3::ZERO; count],
             probe_validity: vec![1.0; count],
+            probe_mean_dist: vec![max_d; count],
+            probe_mean_dist_sq: vec![max_d * max_d; count],
+            probe_min_dist: vec![max_d; count],
+            probe_sky_vis: vec![1.0; count],
         }
     }
 
     pub fn gpu_memory_bytes(&self) -> usize {
-        self.probes.len() * 32
+        self.probes.len() * 40
     }
 
     pub fn probe_spacing(&self) -> Vec3 {
@@ -1124,6 +1605,338 @@ impl SdfgiProbeGrid {
                     sh.add_sample(dir, rad, solid_angle);
                 }
                 next_probes[i] = sh;
+            }
+            self.probes = next_probes;
+        }
+    }
+
+
+    fn sample_ddgi_sh_chebyshev(
+        &self,
+        pos: Vec3,
+        normal: Vec3,
+        bleed_reduction: f32,
+        raytracer: Option<&SceneRaytracer>,
+        voxels: Option<&SdfgiVoxelGrid>,
+    ) -> SdfgiShL1 {
+        let n = normal.normalize_or_zero();
+        let spacing = self.probe_spacing();
+        let biased = pos + n * (spacing.min_element() * 0.22).min(0.28);
+        let extent = (self.bounds_max - self.bounds_min).max(Vec3::splat(1e-5));
+        let uvw = ((biased - self.bounds_min) / extent).clamp(Vec3::ZERO, Vec3::ONE);
+        let fx = uvw.x * (self.dims[0] - 1) as f32;
+        let fy = uvw.y * (self.dims[1] - 1) as f32;
+        let fz = uvw.z * (self.dims[2] - 1) as f32;
+
+        let x0 = (fx.floor() as usize).min(self.dims[0] as usize - 1);
+        let y0 = (fy.floor() as usize).min(self.dims[1] as usize - 1);
+        let z0 = (fz.floor() as usize).min(self.dims[2] as usize - 1);
+        let x1 = (x0 + 1).min(self.dims[0] as usize - 1);
+        let y1 = (y0 + 1).min(self.dims[1] as usize - 1);
+        let z1 = (z0 + 1).min(self.dims[2] as usize - 1);
+
+        let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+        let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+        let tz = (fz - z0 as f32).clamp(0.0, 1.0);
+
+        let xs = [x0, x1];
+        let ys = [y0, y1];
+        let zs = [z0, z1];
+        let wx = [1.0 - tx, tx];
+        let wy = [1.0 - ty, ty];
+        let wz = [1.0 - tz, tz];
+
+        let mut acc_c0 = Vec3::ZERO;
+        let mut acc_cx = Vec3::ZERO;
+        let mut acc_cy = Vec3::ZERO;
+        let mut acc_cz = Vec3::ZERO;
+        let mut w_sum = 0.0_f32;
+
+        let mut fb_c0 = Vec3::ZERO;
+        let mut fb_cx = Vec3::ZERO;
+        let mut fb_cy = Vec3::ZERO;
+        let mut fb_cz = Vec3::ZERO;
+        let mut fb_w = 0.0_f32;
+
+        for iz in 0..2 {
+            for iy in 0..2 {
+                for ix in 0..2 {
+                    let p_idx = self.idx(xs[ix], ys[iy], zs[iz]);
+                    let val = self.probe_validity[p_idx];
+                    if val <= 0.01 {
+                        continue;
+                    }
+                    let tri = wx[ix] * wy[iy] * wz[iz];
+                    let q = self.probe_positions[p_idx];
+                    let to_p = q - pos;
+                    let dist = to_p.length();
+                    let dir_p = if dist > 1e-4 { to_p / dist } else { n };
+                    let wrap = (0.5 * (dir_p.dot(n) + 1.0)).clamp(0.0001, 1.0);
+                    let w_back = wrap * wrap + 0.05;
+
+                    let dist_b = (q - biased).length();
+                    let mean_d = self.probe_mean_dist[p_idx];
+                    let mean_d2 = self.probe_mean_dist_sq[p_idx];
+                    let mut w_vis = 1.0_f32;
+                    if dist_b > mean_d {
+                        let variance = (mean_d2 - mean_d * mean_d).abs();
+                        let diff = dist_b - mean_d;
+                        let cheb = variance / (variance + diff * diff).max(1e-5);
+                        w_vis = (cheb * cheb * cheb).max(0.0);
+                    }
+                    w_vis = 1.0 + (w_vis - 1.0) * bleed_reduction.clamp(0.0, 1.0);
+                    if bleed_reduction > 0.01 && dist_b > 0.08 {
+                        if let Some(rt) = raytracer {
+                            let dir_b = (q - biased) / dist_b;
+                            if rt.is_occluded(biased, dir_b, 0.0, (dist_b - 0.03).max(0.0)) {
+                                w_vis = 0.0;
+                            }
+                        } else if let Some(vox) = voxels {
+                            let d1 = vox.sample_distance(biased.lerp(q, 0.35));
+                            let d2 = vox.sample_distance(biased.lerp(q, 0.65));
+                            let seg_d = d1.min(d2);
+                            let t = ((seg_d + 0.06) / 0.08).clamp(0.0, 1.0);
+                            let wall_vis = t * t * (3.0 - 2.0 * t);
+                            w_vis *= wall_vis;
+                        }
+                    }
+
+                    let mut w = tri * w_back * w_vis * val;
+                    let thr = 0.2_f32;
+                    if w < thr {
+                        w = w * (w * w) / (thr * thr);
+                    }
+                    let sh = self.probes[p_idx];
+                    acc_c0 += sh.c0 * w;
+                    acc_cx += sh.cx * w;
+                    acc_cy += sh.cy * w;
+                    acc_cz += sh.cz * w;
+                    w_sum += w;
+
+                    let fw = tri * val;
+                    fb_c0 += sh.c0 * fw;
+                    fb_cx += sh.cx * fw;
+                    fb_cy += sh.cy * fw;
+                    fb_cz += sh.cz * fw;
+                    fb_w += fw;
+                }
+            }
+        }
+        if w_sum > 1e-5 {
+            let inv = 1.0 / w_sum;
+            SdfgiShL1 {
+                c0: acc_c0 * inv,
+                cx: acc_cx * inv,
+                cy: acc_cy * inv,
+                cz: acc_cz * inv,
+            }
+        } else if fb_w > 1e-5 {
+            let inv = 1.0 / fb_w;
+            SdfgiShL1 {
+                c0: fb_c0 * inv,
+                cx: fb_cx * inv,
+                cy: fb_cy * inv,
+                cz: fb_cz * inv,
+            }
+        } else {
+            SdfgiShL1::zero()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bake_raytraced_ddgi<F>(
+        &mut self,
+        raytracer: &SceneRaytracer<'_>,
+        local_lights: &[SdfLight],
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        bounces: u32,
+        rays_per_probe: u32,
+        sky_bounce: f32,
+        emissive_boost: f32,
+        probe_relocation: bool,
+        bleed_reduction: f32,
+        sky_fn: &F,
+    ) where
+        F: Fn(Vec3) -> Vec3,
+    {
+        let bounces = bounces.clamp(1, 4);
+        let rays = rays_per_probe.clamp(16, 256);
+        let solid_angle = (4.0 * PI) / rays as f32;
+        let golden_angle = PI * (3.0 - 5.0_f32.sqrt());
+        let max_dist = (self.bounds_max - self.bounds_min).length().max(2.0);
+        let spacing = self.probe_spacing();
+        let max_reloc = spacing * 0.45;
+        let min_clearance = (spacing.min_element() * 0.18).min(0.24);
+        let max_vis_d = (spacing.length() * 1.5).max(1.0);
+        let sun_n = sun_dir.normalize_or_zero();
+        let has_sun = sun_n.length_squared() > 0.5 && sun_color.length_squared() > 1e-6;
+
+        let mut reloc_dirs = [Vec3::Y; 16];
+        for i in 0..16 {
+            let y = 1.0 - (2.0 * (i as f32 + 0.5)) / 16.0;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden_angle * i as f32;
+            reloc_dirs[i] = Vec3::new(theta.cos() * r, y, theta.sin() * r);
+        }
+
+        let probe_count = self.probes.len();
+        let base_positions = self.probe_positions.clone();
+        let solid_trap_dist = (spacing.min_element() * 0.42).min(0.45);
+        for i in 0..probe_count {
+            let base = base_positions[i];
+            let mut offset = Vec3::ZERO;
+            let inside_prim = raytracer
+                .objects
+                .iter()
+                .any(|o| o.signed_distance(base) < -0.02);
+            let mut back_hits = 0u32;
+            let mut closest_back_t = f32::INFINITY;
+            let mut closest_back_dir = Vec3::ZERO;
+            let mut closest_front_t = f32::INFINITY;
+            let mut closest_front_dir = Vec3::ZERO;
+            for &d in &reloc_dirs {
+                if let Some(hit) = raytracer.trace_ray(base, d, 0.002, max_vis_d) {
+                    if !hit.front_face {
+                        back_hits += 1;
+                        if hit.t < closest_back_t {
+                            closest_back_t = hit.t;
+                            closest_back_dir = d;
+                        }
+                    } else if hit.t < closest_front_t {
+                        closest_front_t = hit.t;
+                        closest_front_dir = d;
+                    }
+                }
+            }
+            let trapped_solid = inside_prim || (back_hits >= 11 && closest_back_t < solid_trap_dist);
+            if probe_relocation {
+                if trapped_solid && closest_back_t.is_finite() {
+                    let push = closest_back_dir * (closest_back_t + 0.14);
+                    offset = push.clamp(-max_reloc, max_reloc);
+                } else if closest_front_t < min_clearance && closest_front_t.is_finite() {
+                    let push = -closest_front_dir * (min_clearance - closest_front_t);
+                    offset = push.clamp(-max_reloc, max_reloc);
+                }
+            }
+            let relocated = base + offset;
+            let still_inside_prim = raytracer
+                .objects
+                .iter()
+                .any(|o| o.signed_distance(relocated) < -0.02);
+            let mut still_trapped = still_inside_prim;
+            if !still_trapped && trapped_solid {
+                let mut final_back = 0u32;
+                let mut min_bt = f32::INFINITY;
+                for &d in &reloc_dirs {
+                    if let Some(hit) = raytracer.trace_ray(relocated, d, 0.002, max_vis_d) {
+                        if !hit.front_face {
+                            final_back += 1;
+                            if hit.t < min_bt {
+                                min_bt = hit.t;
+                            }
+                        }
+                    }
+                }
+                if final_back >= 11 && min_bt < solid_trap_dist {
+                    still_trapped = true;
+                }
+            }
+            self.probe_offsets[i] = offset;
+            self.probe_positions[i] = relocated;
+            self.probe_validity[i] = if still_trapped { 0.0 } else { 1.0 };
+        }
+
+        let mut dirs = Vec::with_capacity(rays as usize);
+        for i in 0..rays {
+            let y = 1.0 - (2.0 * (i as f32 + 0.5)) / rays as f32;
+            let r = (1.0 - y * y).max(0.0).sqrt();
+            let theta = golden_angle * i as f32;
+            dirs.push(Vec3::new(theta.cos() * r, y, theta.sin() * r));
+        }
+        for bounce in 0..bounces {
+            let mut next_probes = vec![SdfgiShL1::zero(); probe_count];
+            for i in 0..probe_count {
+                if self.probe_validity[i] <= 0.01 {
+                    continue;
+                }
+                let origin = self.probe_positions[i];
+                let mut sh = SdfgiShL1::zero();
+                let mut sum_d = 0.0_f32;
+                let mut sum_d2 = 0.0_f32;
+                let mut min_d = max_vis_d;
+                let mut sky_hits = 0u32;
+                for &dir in &dirs {
+                    if let Some(hit) = raytracer.trace_ray(origin, dir, 0.01, max_dist) {
+                        let d_clamped = hit.t.min(max_vis_d);
+                        sum_d += d_clamped;
+                        sum_d2 += d_clamped * d_clamped;
+                        if hit.t < min_d {
+                            min_d = hit.t;
+                        }
+                        let diff_albedo = hit.material.albedo * (1.0 - hit.material.metallic);
+                        let mut rad = hit.material.emissive * emissive_boost.max(0.0);
+                        let shadow_origin = hit.pos + hit.normal * 0.03;
+                        if has_sun {
+                            let ndl = hit.normal.dot(sun_n);
+                            if ndl > 0.0 && !raytracer.is_occluded(shadow_origin, sun_n, 0.0, max_dist) {
+                                rad += diff_albedo * (sun_color * (ndl / PI));
+                            }
+                        }
+                        for light in local_lights {
+                            let to_l = light.position - hit.pos;
+                            let dist_sq = to_l.length_squared();
+                            let range_sq = light.range * light.range;
+                            if dist_sq <= 1e-6 || dist_sq >= range_sq {
+                                continue;
+                            }
+                            let dist = dist_sq.sqrt();
+                            let l_dir = to_l / dist;
+                            let ndl = hit.normal.dot(l_dir);
+                            if ndl <= 0.0 {
+                                continue;
+                            }
+                            let mut spot = 1.0_f32;
+                            if light.spot_cos_outer > -0.5 {
+                                let cos_t = (-l_dir).dot(light.direction);
+                                if cos_t <= light.spot_cos_outer {
+                                    continue;
+                                }
+                                let cos_inner = (light.spot_cos_outer + 0.12).min(0.999);
+                                let t_s = ((cos_t - light.spot_cos_outer) / (cos_inner - light.spot_cos_outer).max(1e-4)).clamp(0.0, 1.0);
+                                spot = t_s * t_s * (3.0 - 2.0 * t_s);
+                            }
+                            if raytracer.is_occluded(shadow_origin, l_dir, 0.0, (dist - 0.04).max(0.0)) {
+                                continue;
+                            }
+                            let r2 = dist_sq / range_sq;
+                            let w = (1.0 - r2 * r2).max(0.0);
+                            let atten = ((w * w) / (dist_sq + 1.0)) * spot;
+                            rad += diff_albedo * (light.color * (atten * ndl / PI));
+                        }
+                        if bounce > 0 {
+                            let prev_irrad = self
+                                .sample_ddgi_sh_chebyshev(hit.pos, hit.normal, bleed_reduction, Some(raytracer), None)
+                                .evaluate_irradiance(hit.normal);
+                            rad += diff_albedo * (prev_irrad * (0.90 / PI));
+                        }
+                        sh.add_sample(dir, rad.max(Vec3::ZERO), solid_angle);
+                    } else {
+                        sky_hits += 1;
+                        sum_d += max_vis_d;
+                        sum_d2 += max_vis_d * max_vis_d;
+                        let sky_rad = sky_fn(dir) * sky_bounce.max(0.0);
+                        sh.add_sample(dir, sky_rad.max(Vec3::ZERO), solid_angle);
+                    }
+                }
+                next_probes[i] = sh;
+                if bounce == 0 {
+                    let inv_r = 1.0 / rays as f32;
+                    self.probe_mean_dist[i] = sum_d * inv_r;
+                    self.probe_mean_dist_sq[i] = sum_d2 * inv_r;
+                    self.probe_min_dist[i] = min_d;
+                    self.probe_sky_vis[i] = sky_hits as f32 * inv_r;
+                }
             }
             self.probes = next_probes;
         }
@@ -1246,7 +2059,7 @@ impl SdfgiProbeGrid {
     }
 
     pub fn sample_irradiance(&self, pos: Vec3, normal: Vec3, voxels: &SdfgiVoxelGrid) -> Vec3 {
-        self.sample_sh_blended(pos, normal, voxels)
+        self.sample_ddgi_sh_chebyshev(pos, normal, 0.90, None, Some(voxels))
             .evaluate_irradiance(normal)
     }
 }
@@ -1311,7 +2124,45 @@ impl SdfgiVolume {
         rays_per_probe: u32,
         bake_cone_steps: u32,
     ) -> Self {
-        let mut voxels = SdfgiVoxelGrid::build_from_scene(
+        let defaults = LiveSdfgiParams::default();
+        Self::build_with_meshes_and_lights_configured(
+            bounds_min,
+            bounds_max,
+            voxel_dims,
+            probe_dims,
+            objects,
+            triangle_meshes,
+            local_lights,
+            sun_dir,
+            sun_color,
+            sky_zenith,
+            sky_horizon,
+            bounces,
+            rays_per_probe,
+            bake_cone_steps,
+            &defaults,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_meshes_and_lights_configured(
+        bounds_min: Vec3,
+        bounds_max: Vec3,
+        voxel_dims: [u32; 3],
+        probe_dims: [u32; 3],
+        objects: &[SdfObject],
+        triangle_meshes: &[SdfTriangleMesh],
+        local_lights: &[SdfLight],
+        sun_dir: Vec3,
+        sun_color: Vec3,
+        sky_zenith: Vec3,
+        sky_horizon: Vec3,
+        bounces: u32,
+        rays_per_probe: u32,
+        _bake_cone_steps: u32,
+        params: &LiveSdfgiParams,
+    ) -> Self {
+        let voxels = SdfgiVoxelGrid::build_from_scene(
             bounds_min,
             bounds_max,
             voxel_dims,
@@ -1328,11 +2179,18 @@ impl SdfgiVolume {
         let sky_fn = |dir: Vec3| {
             evaluate_sky_gradient(dir, sun_n, sun_color, sky_zenith, sky_horizon)
         };
-        probes.bake_bounces(
-            &mut voxels,
+        let raytracer = SceneRaytracer::build(objects, triangle_meshes);
+        probes.bake_raytraced_ddgi(
+            &raytracer,
+            local_lights,
+            sun_n,
+            sun_color,
             bounces,
             rays_per_probe,
-            bake_cone_steps,
+            params.sky_bounce,
+            params.emissive_boost,
+            params.probe_relocation,
+            params.bleed_reduction,
             &sky_fn,
         );
         Self {
@@ -1484,31 +2342,31 @@ impl SdfgiVolume {
             }
         }
 
-        for idx in 0..count {
-            if valid[idx] <= 0.25 {
-                filled[idx] = SdfgiShL1::default();
-                valid[idx] = 1.0;
-            }
-        }
-
-        let mut out = Vec::with_capacity(count * 4 * 4);
-        for band in 0..4 {
+        let mut out = Vec::with_capacity(count * 5 * 4);
+        for band in 0..5 {
             for iz in 0..nz {
                 for iy in 0..ny {
                     for ix in 0..nx {
                         let idx = (iz * ny + iy) * nx + ix;
-                        let sh = filled[idx];
-                        let v = match band {
-                            0 => sh.c0,
-                            1 => sh.cx,
-                            2 => sh.cy,
-                            _ => sh.cz,
-                        };
-                        let a = if band == 0 { valid[idx] } else { 0.0 };
-                        out.push(f32_to_f16_bits(v.x));
-                        out.push(f32_to_f16_bits(v.y));
-                        out.push(f32_to_f16_bits(v.z));
-                        out.push(f32_to_f16_bits(a));
+                        if band < 4 {
+                            let sh = filled[idx];
+                            let off = self.probes.probe_offsets[idx];
+                            let (v, a) = match band {
+                                0 => (sh.c0, if valid[idx] > 0.25 { 1.0 } else { 0.0 }),
+                                1 => (sh.cx, off.x),
+                                2 => (sh.cy, off.y),
+                                _ => (sh.cz, off.z),
+                            };
+                            out.push(f32_to_f16_bits(v.x));
+                            out.push(f32_to_f16_bits(v.y));
+                            out.push(f32_to_f16_bits(v.z));
+                            out.push(f32_to_f16_bits(a));
+                        } else {
+                            out.push(f32_to_f16_bits(self.probes.probe_mean_dist[idx]));
+                            out.push(f32_to_f16_bits(self.probes.probe_mean_dist_sq[idx]));
+                            out.push(f32_to_f16_bits(self.probes.probe_min_dist[idx]));
+                            out.push(f32_to_f16_bits(self.probes.probe_sky_vis[idx]));
+                        }
                     }
                 }
             }
@@ -1557,6 +2415,12 @@ impl SdfgiVolume {
                 self.sky_horizon.y,
                 self.sky_horizon.z,
                 0.0,
+            ],
+            params2: [
+                params.normal_bias.clamp(0.0, 1.0),
+                params.view_bias.clamp(0.0, 1.0),
+                params.bleed_reduction.clamp(0.0, 1.0),
+                if params.probe_relocation { 1.0 } else { 0.0 },
             ],
         }
     }
@@ -1616,6 +2480,14 @@ pub struct LiveSdfgiParams {
     pub roughness_cutoff: f32,
     pub volume_extent: f32,
     pub update_interval_ms: u32,
+    pub rays_per_probe: u32,
+    pub normal_bias: f32,
+    pub view_bias: f32,
+    pub bleed_reduction: f32,
+    pub sky_bounce: f32,
+    pub emissive_boost: f32,
+    pub probe_relocation: bool,
+    pub glossy_steps: u32,
 }
 
 impl Default for LiveSdfgiParams {
@@ -1624,7 +2496,7 @@ impl Default for LiveSdfgiParams {
             enabled: false,
             preset: 2,
             intensity: 1.0,
-            ao_strength: 0.50,
+            ao_strength: 0.35,
             bounces: 2,
             voxel_resolution: 32,
             probe_density: 8,
@@ -1632,6 +2504,14 @@ impl Default for LiveSdfgiParams {
             roughness_cutoff: 0.35,
             volume_extent: 28.0,
             update_interval_ms: 200,
+            rays_per_probe: 0,
+            normal_bias: 0.25,
+            view_bias: 0.15,
+            bleed_reduction: 0.85,
+            sky_bounce: 1.0,
+            emissive_boost: 1.25,
+            probe_relocation: true,
+            glossy_steps: 0,
         }
     }
 }
@@ -1746,34 +2626,40 @@ impl LiveSdfgiParams {
     }
 
     pub fn effective_voxel_dims(&self) -> [u32; 3] {
-        let xz = self.voxel_resolution.clamp(12, 96);
-        let y = ((xz * 3) / 4).clamp(10, 72);
+        let xz = self.voxel_resolution.clamp(12, 128);
+        let y = ((xz * 3) / 4).clamp(10, 96);
         [xz, y, xz]
     }
 
     pub fn effective_probe_dims(&self) -> [u32; 3] {
-        let xz = self.probe_density.clamp(4, 20);
-        let y = ((xz * 3) / 4).clamp(4, 15);
+        let xz = self.probe_density.clamp(4, 24);
+        let y = ((xz * 3) / 4).clamp(4, 18);
         [xz, y, xz]
     }
 
     pub fn effective_rays_per_probe(&self) -> u32 {
+        if self.rays_per_probe >= 16 {
+            return self.rays_per_probe.clamp(16, 256);
+        }
         match self.preset {
             0 => 24,
-            1 => 28,
-            2 => 32,
-            3 => 36,
-            4 => 44,
-            5 => 56,
-            6 => 72,
-            7 => 96,
-            _ => 40,
+            1 => 32,
+            2 => 40,
+            3 => 48,
+            4 => 64,
+            5 => 80,
+            6 => 112,
+            7 => 160,
+            _ => 48,
         }
     }
 
     pub fn effective_cone_steps(&self) -> u32 {
         if !self.glossy_reflections {
             return 0;
+        }
+        if self.glossy_steps > 0 {
+            return self.glossy_steps.clamp(1, 16);
         }
         match self.preset {
             0 => 0,
@@ -1812,6 +2698,7 @@ pub struct SdfgiGpuUniform {
     pub params1: [f32; 4],
     pub sky_zenith: [f32; 4],
     pub sky_horizon: [f32; 4],
+    pub params2: [f32; 4],
 }
 
 impl SdfgiGpuUniform {
@@ -1819,10 +2706,11 @@ impl SdfgiGpuUniform {
         Self {
             bounds_min: [-8.0, -4.0, -8.0, 1.0],
             bounds_max: [8.0, 8.0, 8.0, 0.5],
-            params0: [0.0, 1.0, 0.58, 2.0],
+            params0: [0.0, 1.0, 0.35, 2.0],
             params1: [0.0, 0.40, 6.0, 0.15],
             sky_zenith: [0.2, 0.4, 0.8, 16.0],
             sky_horizon: [0.7, 0.8, 0.9, 0.0],
+            params2: [0.25, 0.15, 0.85, 1.0],
         }
     }
 
@@ -1833,6 +2721,12 @@ impl SdfgiGpuUniform {
         self.params1[0] = if params.glossy_reflections { 1.0 } else { 0.0 };
         self.params1[1] = params.roughness_cutoff.clamp(0.04, 1.0);
         self.params1[2] = params.effective_cone_steps() as f32;
+        self.params2 = [
+            params.normal_bias.clamp(0.0, 1.0),
+            params.view_bias.clamp(0.0, 1.0),
+            params.bleed_reduction.clamp(0.0, 1.0),
+            if params.probe_relocation { 1.0 } else { 0.0 },
+        ];
         self
     }
 
@@ -1873,6 +2767,12 @@ impl SdfgiGpuUniform {
         } else {
             0.0
         };
+        self.params2 = [
+            gi.normal_bias.clamp(0.0, 1.0),
+            gi.view_bias.clamp(0.0, 1.0),
+            gi.bleed_reduction.clamp(0.0, 1.0),
+            if gi.probe_relocation { 1.0 } else { 0.0 },
+        ];
         self
     }
 
@@ -1992,7 +2892,7 @@ impl AsyncSdfgiBaker {
                     } else {
                         req.bake_cone_steps.max(8)
                     };
-                    let volume = SdfgiVolume::build_with_meshes_and_lights(
+                    let volume = SdfgiVolume::build_with_meshes_and_lights_configured(
                         req.bounds_min,
                         req.bounds_max,
                         req.voxel_dims,
@@ -2005,8 +2905,9 @@ impl AsyncSdfgiBaker {
                         req.sky_zenith,
                         req.sky_horizon,
                         req.bounces.clamp(1, 4),
-                        req.rays_per_probe.max(12),
+                        req.rays_per_probe.max(16),
                         bake_steps,
+                        &req.params,
                     );
                     let upload = SdfgiGpuUpload {
                         key,
@@ -2454,7 +3355,7 @@ mod tests {
         volume.probes.probe_validity[target_idx] = 1.0;
 
         let packed = volume.pack_probes_atlas_rgba16f();
-        assert_eq!(packed.len(), 4 * 3 * (5 * 4) * 4);
+        assert_eq!(packed.len(), 4 * 3 * (5 * 5) * 4);
 
         let slice_stride = 4 * 3 * 5;
         let read_texel = |band: usize| -> [u16; 4] {
@@ -2507,7 +3408,7 @@ mod tests {
 
     #[test]
     fn sdfgi_gpu_uniform_is_96_bytes_std140() {
-        assert_eq!(std::mem::size_of::<SdfgiGpuUniform>(), 96);
+        assert_eq!(std::mem::size_of::<SdfgiGpuUniform>(), 112);
         assert_eq!(std::mem::align_of::<SdfgiGpuUniform>(), 4);
         let disabled = SdfgiGpuUniform::disabled();
         assert_eq!(disabled.params0[0], 0.0);
@@ -2556,7 +3457,7 @@ mod tests {
         assert_eq!(first.probe_dims, [4, 4, 4]);
         assert_eq!(first.sdf_r8.len(), 12 * 10 * 12);
         assert_eq!(first.radiance_rgba8.len(), 12 * 10 * 12);
-        assert_eq!(first.probe_atlas_rgba16f.len(), 4 * 4 * 16 * 4);
+        assert_eq!(first.probe_atlas_rgba16f.len(), 4 * 4 * 20 * 4);
         assert_eq!(first.uniform.params0[0], 1.0);
 
         baker.request_bake(2, make_req(1.2), 60);
@@ -2791,7 +3692,7 @@ mod tests {
         let voxel_dims: Vec<[u32; 3]> = presets.iter().map(|p| p.effective_voxel_dims()).collect();
         let probe_dims: Vec<[u32; 3]> = presets.iter().map(|p| p.effective_probe_dims()).collect();
 
-        assert_eq!(rays, vec![24, 28, 32, 36, 44, 56, 72, 96]);
+        assert_eq!(rays, vec![24, 32, 40, 48, 64, 80, 112, 160]);
         assert_eq!(cone_steps, vec![0, 0, 0, 4, 6, 8, 10, 12]);
         assert_eq!(bake_steps, vec![16, 18, 20, 22, 24, 28, 34, 42]);
         for i in 1..8 {
@@ -2807,7 +3708,7 @@ mod tests {
 
         let mut custom = LiveSdfgiParams::from_preset(8);
         assert_eq!(custom.preset, 8);
-        assert_eq!(custom.effective_rays_per_probe(), 40);
+        assert_eq!(custom.effective_rays_per_probe(), 48);
         assert_eq!(custom.effective_cone_steps(), 0);
         custom.glossy_reflections = true;
         assert_eq!(custom.effective_cone_steps(), 8);
@@ -3072,7 +3973,7 @@ mod tests {
                 "expected probe {i} validity == 1.0 (0x{one_f16:04x}), got 0x{a_bits:04x}"
             );
         }
-        assert_eq!(atlas.len(), probe_count * 4 * 4);
+        assert_eq!(atlas.len(), probe_count * 5 * 4);
         let center_irrad = vol.probes.sample_irradiance(Vec3::new(0.0, 1.5, 0.0), Vec3::Y, &vol.voxels);
         assert!(
             center_irrad.length() < 0.05,

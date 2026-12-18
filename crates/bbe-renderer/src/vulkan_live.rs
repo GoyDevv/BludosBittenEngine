@@ -2618,7 +2618,7 @@ impl VulkanLiveRenderer {
             &instance,
             physical_device,
             &device,
-            [2, 2, 8],
+            [2, 2, 10],
             vk::Format::R16G16B16A16_SFLOAT,
         )?;
         upload_image_3d_data(
@@ -2628,13 +2628,13 @@ impl VulkanLiveRenderer {
             graphics_queue,
             command_pool,
             &probe_atlas_3d,
-            &[0u8; 32 * 8],
+            &[0u8; 32 * 10],
         )?;
         let probe_atlas_prev_3d = create_image_3d(
             &instance,
             physical_device,
             &device,
-            [2, 2, 8],
+            [2, 2, 10],
             vk::Format::R16G16B16A16_SFLOAT,
         )?;
         upload_image_3d_data(
@@ -2644,7 +2644,7 @@ impl VulkanLiveRenderer {
             graphics_queue,
             command_pool,
             &probe_atlas_prev_3d,
-            &[0u8; 32 * 8],
+            &[0u8; 32 * 10],
         )?;
 
         let shadow_sampler = create_shadow_sampler(&device)?;
@@ -8709,7 +8709,7 @@ impl VulkanLiveRenderer {
             let geom_hash = geom_hash
                 ^ (self.texture_cache.cached_count() as u64)
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let key = hash_sdfgi_scene_fast(
+            let mut key = hash_sdfgi_scene_fast(
                 &self.params,
                 geom_hash,
                 cel.active_light_dir,
@@ -8717,6 +8717,12 @@ impl VulkanLiveRenderer {
                 sky_zenith,
                 sky_horizon,
             );
+            let gi_extra = (self.params.sdfgi.rays_per_probe as u64)
+                ^ ((self.params.sdfgi.sky_bounce.to_bits() as u64) << 11)
+                ^ ((self.params.sdfgi.emissive_boost.to_bits() as u64) << 23)
+                ^ ((self.params.sdfgi.bleed_reduction.to_bits() as u64) << 35)
+                ^ (if self.params.sdfgi.probe_relocation { 0x517c_c1b7_2722_0a95 } else { 0 });
+            key ^= gi_extra.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             if self.sdfgi_baker.last_submitted_key() != Some(key) {
                 let active_extent = if self.params.sdfgi.enabled && self.params.sdf.enabled {
                     self.params.sdfgi.volume_extent.max(self.params.sdf.volume_extent)
@@ -8840,7 +8846,7 @@ impl VulkanLiveRenderer {
         let atlas_extent = [
             upload.probe_dims[0],
             upload.probe_dims[1],
-            upload.probe_dims[2] * 4,
+            upload.probe_dims[2] * 5,
         ];
         let same_probe_dims = self.probe_atlas_3d.extent == atlas_extent
             && self.probe_atlas_prev_3d.extent == atlas_extent;
