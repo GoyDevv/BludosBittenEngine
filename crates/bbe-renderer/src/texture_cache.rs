@@ -1256,6 +1256,19 @@ fn upload_rgba8_texture(
         RenderError::Vulkan(e)
     })?[0];
 
+    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.map_err(
+        |e| {
+            unsafe {
+                device.free_command_buffers(command_pool, &[cmd]);
+                device.destroy_image(image, None);
+                device.free_memory(memory, None);
+                device.destroy_buffer(staging_buf, None);
+                device.free_memory(staging_mem, None);
+            }
+            RenderError::Vulkan(e)
+        },
+    )?;
+
     let upload_res: Result<(), vk::Result> = (|| unsafe {
         device.begin_command_buffer(
             cmd,
@@ -1315,12 +1328,13 @@ fn upload_rgba8_texture(
         device.end_command_buffer(cmd)?;
         let cmd_bufs = [cmd];
         let submit = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
-        device.queue_submit(queue, &submit, vk::Fence::null())?;
-        device.queue_wait_idle(queue)?;
+        device.queue_submit(queue, &submit, fence)?;
+        device.wait_for_fences(&[fence], true, u64::MAX)?;
         Ok(())
     })();
 
     unsafe {
+        device.destroy_fence(fence, None);
         device.free_command_buffers(command_pool, &[cmd]);
         device.destroy_buffer(staging_buf, None);
         device.free_memory(staging_mem, None);

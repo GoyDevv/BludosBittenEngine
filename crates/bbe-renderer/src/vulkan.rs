@@ -67,6 +67,194 @@ pub fn pick_pre_transform(caps: &vk::SurfaceCapabilitiesKHR) -> vk::SurfaceTrans
     }
 }
 
+pub fn pick_pre_transform_for_live(
+    caps: &vk::SurfaceCapabilitiesKHR,
+) -> vk::SurfaceTransformFlagsKHR {
+    let current = caps.current_transform;
+    let is_cardinal = current == vk::SurfaceTransformFlagsKHR::IDENTITY
+        || current == vk::SurfaceTransformFlagsKHR::ROTATE_90
+        || current == vk::SurfaceTransformFlagsKHR::ROTATE_180
+        || current == vk::SurfaceTransformFlagsKHR::ROTATE_270;
+    if is_cardinal && caps.supported_transforms.contains(current) {
+        current
+    } else if caps
+        .supported_transforms
+        .contains(vk::SurfaceTransformFlagsKHR::IDENTITY)
+    {
+        vk::SurfaceTransformFlagsKHR::IDENTITY
+    } else {
+        current
+    }
+}
+
+pub fn pre_transform_wgsl_mat2(transform: vk::SurfaceTransformFlagsKHR) -> [f32; 4] {
+    if transform == vk::SurfaceTransformFlagsKHR::ROTATE_90 {
+        [0.0, 1.0, -1.0, 0.0]
+    } else if transform == vk::SurfaceTransformFlagsKHR::ROTATE_180 {
+        [-1.0, 0.0, 0.0, -1.0]
+    } else if transform == vk::SurfaceTransformFlagsKHR::ROTATE_270 {
+        [0.0, -1.0, 1.0, 0.0]
+    } else {
+        [1.0, 0.0, 0.0, 1.0]
+    }
+}
+
+pub fn pre_transform_physical_extent(
+    logical: vk::Extent2D,
+    transform: vk::SurfaceTransformFlagsKHR,
+    caps: &vk::SurfaceCapabilitiesKHR,
+) -> vk::Extent2D {
+    let (raw_w, raw_h) = if transform == vk::SurfaceTransformFlagsKHR::ROTATE_90
+        || transform == vk::SurfaceTransformFlagsKHR::ROTATE_270
+    {
+        (logical.height, logical.width)
+    } else {
+        (logical.width, logical.height)
+    };
+    let min_w = caps.min_image_extent.width;
+    let max_w = caps.max_image_extent.width.max(min_w);
+    let min_h = caps.min_image_extent.height;
+    let max_h = caps.max_image_extent.height.max(min_h);
+    vk::Extent2D {
+        width: raw_w.clamp(min_w, max_w),
+        height: raw_h.clamp(min_h, max_h),
+    }
+}
+
+pub fn pre_transform_rect_px(
+    rect: [i32; 4],
+    logical: vk::Extent2D,
+    physical: vk::Extent2D,
+    transform: vk::SurfaceTransformFlagsKHR,
+) -> vk::Rect2D {
+    let w_l = logical.width as i32;
+    let h_l = logical.height as i32;
+    let x0 = rect[0].clamp(0, w_l);
+    let y0 = rect[1].clamp(0, h_l);
+    let x1 = rect[2].clamp(x0, w_l);
+    let y1 = rect[3].clamp(y0, h_l);
+
+    let (px, py, pw, ph) = if transform == vk::SurfaceTransformFlagsKHR::ROTATE_90 {
+        (h_l - y1, x0, y1 - y0, x1 - x0)
+    } else if transform == vk::SurfaceTransformFlagsKHR::ROTATE_180 {
+        (w_l - x1, h_l - y1, x1 - x0, y1 - y0)
+    } else if transform == vk::SurfaceTransformFlagsKHR::ROTATE_270 {
+        (y0, w_l - x1, y1 - y0, x1 - x0)
+    } else {
+        (x0, y0, x1 - x0, y1 - y0)
+    };
+
+    let pw_max = physical.width as i32;
+    let ph_max = physical.height as i32;
+    let rx0 = px.clamp(0, pw_max);
+    let ry0 = py.clamp(0, ph_max);
+    let rx1 = (px + pw).clamp(rx0, pw_max);
+    let ry1 = (py + ph).clamp(ry0, ph_max);
+
+    vk::Rect2D {
+        offset: vk::Offset2D { x: rx0, y: ry0 },
+        extent: vk::Extent2D {
+            width: (rx1 - rx0) as u32,
+            height: (ry1 - ry0) as u32,
+        },
+    }
+}
+
+pub fn pre_transform_viewport(
+    vp: [f32; 4],
+    logical: vk::Extent2D,
+    physical: vk::Extent2D,
+    transform: vk::SurfaceTransformFlagsKHR,
+) -> vk::Viewport {
+    let w_l = logical.width as f32;
+    let h_l = logical.height as f32;
+    let x0 = vp[0].clamp(0.0, w_l);
+    let y0 = vp[1].clamp(0.0, h_l);
+    let x1 = (vp[0] + vp[2].max(0.0)).clamp(x0, w_l);
+    let y1 = (vp[1] + vp[3].max(0.0)).clamp(y0, h_l);
+
+    let (px, py, pw, ph) = if transform == vk::SurfaceTransformFlagsKHR::ROTATE_90 {
+        (h_l - y1, x0, y1 - y0, x1 - x0)
+    } else if transform == vk::SurfaceTransformFlagsKHR::ROTATE_180 {
+        (w_l - x1, h_l - y1, x1 - x0, y1 - y0)
+    } else if transform == vk::SurfaceTransformFlagsKHR::ROTATE_270 {
+        (y0, w_l - x1, y1 - y0, x1 - x0)
+    } else {
+        (x0, y0, x1 - x0, y1 - y0)
+    };
+
+    let pw_max = physical.width as f32;
+    let ph_max = physical.height as f32;
+    let vx0 = px.clamp(0.0, pw_max);
+    let vy0 = py.clamp(0.0, ph_max);
+    let vx1 = (px + pw).clamp(vx0, pw_max);
+    let vy1 = (py + ph).clamp(vy0, ph_max);
+
+    vk::Viewport {
+        x: vx0,
+        y: vy0,
+        width: vx1 - vx0,
+        height: vy1 - vy0,
+        min_depth: 0.0,
+        max_depth: 1.0,
+    }
+}
+
+fn pipeline_cache_filename(props: &vk::PhysicalDeviceProperties) -> String {
+    let mut uuid_hex = String::with_capacity(props.pipeline_cache_uuid.len() * 2);
+    for b in props.pipeline_cache_uuid {
+        use std::fmt::Write as _;
+        let _ = write!(&mut uuid_hex, "{:02x}", b);
+    }
+    format!(
+        "bbe_vk_pc_{:04x}_{:04x}_{:08x}_{}.bin",
+        props.vendor_id, props.device_id, props.driver_version, uuid_hex
+    )
+}
+
+pub fn load_pipeline_cache(
+    device: &ash::Device,
+    props: &vk::PhysicalDeviceProperties,
+    cache_dir: Option<&std::path::Path>,
+) -> vk::PipelineCache {
+    let initial_data = cache_dir
+        .map(|dir| dir.join(pipeline_cache_filename(props)))
+        .and_then(|path| std::fs::read(path).ok())
+        .filter(|bytes| !bytes.is_empty());
+
+    if let Some(ref bytes) = initial_data {
+        let ci = vk::PipelineCacheCreateInfo::default().initial_data(bytes);
+        if let Ok(cache) = unsafe { device.create_pipeline_cache(&ci, None) } {
+            return cache;
+        }
+    }
+
+    let empty_ci = vk::PipelineCacheCreateInfo::default();
+    unsafe { device.create_pipeline_cache(&empty_ci, None) }.unwrap_or(vk::PipelineCache::null())
+}
+
+pub fn save_pipeline_cache(
+    device: &ash::Device,
+    cache: vk::PipelineCache,
+    props: &vk::PhysicalDeviceProperties,
+    cache_dir: Option<&std::path::Path>,
+) {
+    if cache == vk::PipelineCache::null() {
+        return;
+    }
+    let Some(dir) = cache_dir else {
+        return;
+    };
+    let Ok(bytes) = (unsafe { device.get_pipeline_cache_data(cache) }) else {
+        return;
+    };
+    if bytes.is_empty() {
+        return;
+    }
+    let path = dir.join(pipeline_cache_filename(props));
+    let _ = bbe_core::write_atomic_bytes(&path, &bytes);
+}
+
 pub fn select_present_mode(modes: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
     if modes.contains(&vk::PresentModeKHR::MAILBOX) {
         vk::PresentModeKHR::MAILBOX
@@ -613,6 +801,303 @@ mod tests {
         assert_eq!(
             super::select_present_mode_mobile(&[vk::PresentModeKHR::IMMEDIATE]),
             vk::PresentModeKHR::IMMEDIATE
+        );
+    }
+
+    #[test]
+    fn pick_pre_transform_for_live_respects_supported_cardinal_rotations() {
+        let cardinal = vk::SurfaceTransformFlagsKHR::IDENTITY
+            | vk::SurfaceTransformFlagsKHR::ROTATE_90
+            | vk::SurfaceTransformFlagsKHR::ROTATE_180
+            | vk::SurfaceTransformFlagsKHR::ROTATE_270;
+        for rot in [
+            vk::SurfaceTransformFlagsKHR::IDENTITY,
+            vk::SurfaceTransformFlagsKHR::ROTATE_90,
+            vk::SurfaceTransformFlagsKHR::ROTATE_180,
+            vk::SurfaceTransformFlagsKHR::ROTATE_270,
+        ] {
+            let caps = vk::SurfaceCapabilitiesKHR {
+                current_transform: rot,
+                supported_transforms: cardinal,
+                ..Default::default()
+            };
+            assert_eq!(super::pick_pre_transform_for_live(&caps), rot);
+        }
+
+        let mirror_caps = vk::SurfaceCapabilitiesKHR {
+            current_transform: vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
+            supported_transforms: vk::SurfaceTransformFlagsKHR::IDENTITY
+                | vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::pick_pre_transform_for_live(&mirror_caps),
+            vk::SurfaceTransformFlagsKHR::IDENTITY
+        );
+
+        let fallback_caps = vk::SurfaceCapabilitiesKHR {
+            current_transform: vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
+            supported_transforms: vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::pick_pre_transform_for_live(&fallback_caps),
+            vk::SurfaceTransformFlagsKHR::HORIZONTAL_MIRROR
+        );
+    }
+
+    #[test]
+    fn pre_transform_wgsl_mat2_all_rotations() {
+        assert_eq!(
+            super::pre_transform_wgsl_mat2(vk::SurfaceTransformFlagsKHR::IDENTITY),
+            [1.0, 0.0, 0.0, 1.0]
+        );
+        assert_eq!(
+            super::pre_transform_wgsl_mat2(vk::SurfaceTransformFlagsKHR::ROTATE_90),
+            [0.0, 1.0, -1.0, 0.0]
+        );
+        assert_eq!(
+            super::pre_transform_wgsl_mat2(vk::SurfaceTransformFlagsKHR::ROTATE_180),
+            [-1.0, 0.0, 0.0, -1.0]
+        );
+        assert_eq!(
+            super::pre_transform_wgsl_mat2(vk::SurfaceTransformFlagsKHR::ROTATE_270),
+            [0.0, -1.0, 1.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn pre_transform_physical_extent_all_rotations() {
+        let logical = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let caps = vk::SurfaceCapabilitiesKHR {
+            min_image_extent: vk::Extent2D {
+                width: 64,
+                height: 64,
+            },
+            max_image_extent: vk::Extent2D {
+                width: 4096,
+                height: 4096,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            super::pre_transform_physical_extent(
+                logical,
+                vk::SurfaceTransformFlagsKHR::IDENTITY,
+                &caps
+            ),
+            vk::Extent2D {
+                width: 1280,
+                height: 720,
+            }
+        );
+        assert_eq!(
+            super::pre_transform_physical_extent(
+                logical,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+                &caps
+            ),
+            vk::Extent2D {
+                width: 720,
+                height: 1280,
+            }
+        );
+        assert_eq!(
+            super::pre_transform_physical_extent(
+                logical,
+                vk::SurfaceTransformFlagsKHR::ROTATE_180,
+                &caps
+            ),
+            vk::Extent2D {
+                width: 1280,
+                height: 720,
+            }
+        );
+        assert_eq!(
+            super::pre_transform_physical_extent(
+                logical,
+                vk::SurfaceTransformFlagsKHR::ROTATE_270,
+                &caps
+            ),
+            vk::Extent2D {
+                width: 720,
+                height: 1280,
+            }
+        );
+
+        let clamped_caps = vk::SurfaceCapabilitiesKHR {
+            min_image_extent: vk::Extent2D {
+                width: 800,
+                height: 800,
+            },
+            max_image_extent: vk::Extent2D {
+                width: 1000,
+                height: 1000,
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            super::pre_transform_physical_extent(
+                logical,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90,
+                &clamped_caps
+            ),
+            vk::Extent2D {
+                width: 800,
+                height: 1000,
+            }
+        );
+    }
+
+    #[test]
+    fn pre_transform_rect_px_all_rotations() {
+        let logical = vk::Extent2D {
+            width: 800,
+            height: 600,
+        };
+        let phys_same = vk::Extent2D {
+            width: 800,
+            height: 600,
+        };
+        let phys_swap = vk::Extent2D {
+            width: 600,
+            height: 800,
+        };
+        let rect = [100, 50, 300, 200];
+
+        assert_eq!(
+            super::pre_transform_rect_px(
+                rect,
+                logical,
+                phys_same,
+                vk::SurfaceTransformFlagsKHR::IDENTITY
+            ),
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 100, y: 50 },
+                extent: vk::Extent2D {
+                    width: 200,
+                    height: 150,
+                },
+            }
+        );
+        assert_eq!(
+            super::pre_transform_rect_px(
+                rect,
+                logical,
+                phys_swap,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90
+            ),
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 400, y: 100 },
+                extent: vk::Extent2D {
+                    width: 150,
+                    height: 200,
+                },
+            }
+        );
+        assert_eq!(
+            super::pre_transform_rect_px(
+                rect,
+                logical,
+                phys_same,
+                vk::SurfaceTransformFlagsKHR::ROTATE_180
+            ),
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 500, y: 400 },
+                extent: vk::Extent2D {
+                    width: 200,
+                    height: 150,
+                },
+            }
+        );
+        assert_eq!(
+            super::pre_transform_rect_px(
+                rect,
+                logical,
+                phys_swap,
+                vk::SurfaceTransformFlagsKHR::ROTATE_270
+            ),
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 50, y: 500 },
+                extent: vk::Extent2D {
+                    width: 150,
+                    height: 200,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn pre_transform_viewport_all_rotations() {
+        let logical = vk::Extent2D {
+            width: 800,
+            height: 600,
+        };
+        let phys_same = vk::Extent2D {
+            width: 800,
+            height: 600,
+        };
+        let phys_swap = vk::Extent2D {
+            width: 600,
+            height: 800,
+        };
+        let vp = [100.0, 50.0, 200.0, 150.0];
+        let unpack = |v: vk::Viewport| (v.x, v.y, v.width, v.height, v.min_depth, v.max_depth);
+
+        assert_eq!(
+            unpack(super::pre_transform_viewport(
+                vp,
+                logical,
+                phys_same,
+                vk::SurfaceTransformFlagsKHR::IDENTITY
+            )),
+            (100.0, 50.0, 200.0, 150.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            unpack(super::pre_transform_viewport(
+                vp,
+                logical,
+                phys_swap,
+                vk::SurfaceTransformFlagsKHR::ROTATE_90
+            )),
+            (400.0, 100.0, 150.0, 200.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            unpack(super::pre_transform_viewport(
+                vp,
+                logical,
+                phys_same,
+                vk::SurfaceTransformFlagsKHR::ROTATE_180
+            )),
+            (500.0, 400.0, 200.0, 150.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            unpack(super::pre_transform_viewport(
+                vp,
+                logical,
+                phys_swap,
+                vk::SurfaceTransformFlagsKHR::ROTATE_270
+            )),
+            (50.0, 500.0, 150.0, 200.0, 0.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn pipeline_cache_filename_encodes_device_key() {
+        let mut props = vk::PhysicalDeviceProperties::default();
+        props.vendor_id = 0x13b5;
+        props.device_id = 0x7212;
+        props.driver_version = 0x00260001;
+        props.pipeline_cache_uuid = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+            0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+        ];
+        assert_eq!(
+            super::pipeline_cache_filename(&props),
+            "bbe_vk_pc_13b5_7212_00260001_0123456789abcdef1032547698badcfe.bin"
         );
     }
 }
