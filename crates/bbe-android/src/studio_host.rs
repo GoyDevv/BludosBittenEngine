@@ -5245,6 +5245,7 @@ impl StudioHost {
                     rp.viewport_rect_px = frame_out.viewport_rect_px;
                     self.cached_render_params = rp;
                     self.cached_render_params_valid = true;
+                    self.ui.notify_first_frame_rendered();
                 } else {
                     scene.params.ui_pixels_per_point = ppp;
                     scene.params.scene_revision = self.ui.scene_revision;

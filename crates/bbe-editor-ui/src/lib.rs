@@ -26,7 +26,7 @@ pub use modal::{
 };
 pub use model::*;
 pub use studio::{
-    BbeStudioUi, BottomTab, ConsoleEntry, ConsoleLevel, DockRects, DockSplitter, ImportRequestKind,
+    BbeStudioUi, ProjectLoadStage, BottomTab, ConsoleEntry, ConsoleLevel, DockRects, DockSplitter, ImportRequestKind,
     PanelLayoutState, ScriptTab, SettingsTab, StudioAction, StudioFrameOutput, compute_dock_rects,
 };
 pub use theme::{DockMetrics, Palette, apply_studio_theme};

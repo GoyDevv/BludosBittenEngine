@@ -276,6 +276,61 @@ pub enum HubTab {
     Favorites,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectLoadStage {
+    ReadingScene,
+    LoadingModels,
+    ExtractingTextures,
+    BakingGi,
+    CompilingShaders,
+}
+
+impl ProjectLoadStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ReadingScene => "Reading scene...",
+            Self::LoadingModels => "Loading models...",
+            Self::ExtractingTextures => "Extracting textures...",
+            Self::BakingGi => "Baking GI...",
+            Self::CompilingShaders => "Compiling shaders...",
+        }
+    }
+
+    pub fn progress(self) -> f32 {
+        match self {
+            Self::ReadingScene => 0.18,
+            Self::LoadingModels => 0.42,
+            Self::ExtractingTextures => 0.65,
+            Self::BakingGi => 0.84,
+            Self::CompilingShaders => 0.96,
+        }
+    }
+}
+
+pub struct ProjectLoadPayload {
+    pub project: String,
+    pub settings: ProjectSettings,
+    pub scene_name: String,
+    pub scene: SceneDocument,
+    pub model_count: usize,
+    pub texture_count: usize,
+}
+
+pub struct ProjectLoadShared {
+    pub stage: ProjectLoadStage,
+    pub progress: f32,
+    pub detail: String,
+    pub result: Option<Result<ProjectLoadPayload, String>>,
+}
+
+pub struct ProjectLoadState {
+    pub project_name: String,
+    pub shared: std::sync::Arc<std::sync::Mutex<ProjectLoadShared>>,
+    pub awaiting_first_frame: bool,
+    pub stage_override: Option<ProjectLoadStage>,
+    pub detail_override: Option<String>,
+}
+
 pub struct BbeStudioUi {
     pub storage: StorageManager,
     pub active_project: Option<String>,
@@ -398,6 +453,8 @@ pub struct BbeStudioUi {
     pub joystick_axis: [f32; 2],
     pub pressed_ui_buttons: HashSet<u32>,
     pub scene_revision: u64,
+    pub project_load_state: Option<ProjectLoadState>,
+    pub project_load_error: Option<(String, String)>,
     theme_applied: bool,
     syntax_cache_src: String,
     error_log_count: usize,
@@ -548,6 +605,8 @@ impl BbeStudioUi {
             joystick_axis: [0.0, 0.0],
             pressed_ui_buttons: HashSet::new(),
             scene_revision: 1,
+            project_load_state: None,
+            project_load_error: None,
             theme_applied: false,
             syntax_cache_src: String::new(),
             error_log_count: 0,
@@ -842,6 +901,371 @@ impl BbeStudioUi {
         self.refresh_project_assets_cache();
         self.bump_scene_revision();
         self.log_info(format!("Opened project '{project}'"));
+    }
+
+    pub fn open_project_async(&mut self, project: &str) {
+        if self.project_load_state.is_some() {
+            return;
+        }
+        self.project_load_error = None;
+        self.project_menu_open = None;
+        let project_name = project.to_string();
+        let storage = self.storage.clone();
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(ProjectLoadShared {
+            stage: ProjectLoadStage::ReadingScene,
+            progress: ProjectLoadStage::ReadingScene.progress(),
+            detail: format!("Opening {project_name}"),
+            result: None,
+        }));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let worker_project = project_name.clone();
+        std::thread::spawn(move || {
+            let update_stage = |stage: ProjectLoadStage, detail: String| {
+                if let Ok(mut guard) = worker_shared.lock() {
+                    guard.stage = stage;
+                    guard.progress = stage.progress();
+                    guard.detail = detail;
+                }
+            };
+
+            update_stage(
+                ProjectLoadStage::ReadingScene,
+                format!("Reading settings and scene for {worker_project}"),
+            );
+            let proj_dir = storage.project_dir(&worker_project);
+            if !proj_dir.exists() {
+                if let Ok(mut guard) = worker_shared.lock() {
+                    guard.result = Some(Err(format!(
+                        "Project directory '{}' was not found",
+                        worker_project
+                    )));
+                }
+                return;
+            }
+            let settings = storage.load_project_settings(&worker_project);
+            let scenes = storage.list_scenes(&worker_project);
+            let first_scene = if scenes.iter().any(|s| s == "Main") {
+                "Main".to_string()
+            } else {
+                scenes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "Main".to_string())
+            };
+            let scene_path = storage.scene_path(&worker_project, &first_scene);
+            let scene = match storage.load_scene(&worker_project, &first_scene) {
+                Ok(doc) => doc,
+                Err(err) => {
+                    if !scene_path.exists() {
+                        let fresh = SceneDocument::from_template(&first_scene, "empty_3d");
+                        let _ = storage.save_scene(&worker_project, &first_scene, &fresh);
+                        fresh
+                    } else {
+                        if let Ok(mut guard) = worker_shared.lock() {
+                            guard.result = Some(Err(format!(
+                                "Could not load '{first_scene}.json': {err}"
+                            )));
+                        }
+                        return;
+                    }
+                }
+            };
+
+            let mut model_paths: Vec<String> = Vec::new();
+            let mut texture_paths: Vec<String> = Vec::new();
+            for node in &scene.nodes {
+                if let Some(mp) = &node.mesh.mesh_path {
+                    if !mp.is_empty() && !model_paths.iter().any(|x| x == mp) {
+                        model_paths.push(mp.clone());
+                    }
+                }
+                for tex_opt in [
+                    &node.material.albedo_texture,
+                    &node.material.normal_texture,
+                    &node.material.orm_texture,
+                    &node.material.emission_texture,
+                ] {
+                    if let Some(tp) = tex_opt {
+                        if !tp.is_empty() && !texture_paths.iter().any(|x| x == tp) {
+                            texture_paths.push(tp.clone());
+                        }
+                    }
+                }
+            }
+
+            update_stage(
+                ProjectLoadStage::LoadingModels,
+                format!("Loading {} model asset(s)", model_paths.len()),
+            );
+            for mp in &model_paths {
+                let full = proj_dir.join(mp);
+                if full.exists() {
+                    let _ = std::fs::read(&full);
+                }
+            }
+
+            update_stage(
+                ProjectLoadStage::ExtractingTextures,
+                format!("Extracting {} texture asset(s)", texture_paths.len()),
+            );
+            for tp in &texture_paths {
+                let full = proj_dir.join(tp);
+                if full.exists() {
+                    let _ = std::fs::read(&full);
+                }
+            }
+
+            update_stage(
+                ProjectLoadStage::BakingGi,
+                "Preparing GI probes and voxel grid".to_string(),
+            );
+
+            let payload = ProjectLoadPayload {
+                project: worker_project,
+                settings,
+                scene_name: first_scene,
+                scene,
+                model_count: model_paths.len(),
+                texture_count: texture_paths.len(),
+            };
+            if let Ok(mut guard) = worker_shared.lock() {
+                guard.stage = ProjectLoadStage::CompilingShaders;
+                guard.progress = ProjectLoadStage::CompilingShaders.progress();
+                guard.detail = "Compiling shaders and rendering first frame".to_string();
+                guard.result = Some(Ok(payload));
+            }
+        });
+
+        self.project_load_state = Some(ProjectLoadState {
+            project_name,
+            shared,
+            awaiting_first_frame: false,
+            stage_override: None,
+            detail_override: None,
+        });
+    }
+
+    pub fn set_project_load_stage(&mut self, stage: ProjectLoadStage, detail: impl Into<String>) {
+        if let Some(state) = self.project_load_state.as_mut() {
+            state.stage_override = Some(stage);
+            state.detail_override = Some(detail.into());
+        }
+    }
+
+    pub fn notify_first_frame_rendered(&mut self) {
+        if let Some(state) = self.project_load_state.as_ref() {
+            if state.awaiting_first_frame {
+                self.project_load_state = None;
+            }
+        }
+    }
+
+    pub fn is_project_loading(&self) -> bool {
+        self.project_load_state.is_some()
+    }
+
+    pub fn poll_project_load(&mut self) {
+        let finished = if let Some(state) = self.project_load_state.as_ref() {
+            if state.awaiting_first_frame {
+                None
+            } else {
+                state.shared.lock().ok().and_then(|mut g| g.result.take())
+            }
+        } else {
+            None
+        };
+
+        if let Some(res) = finished {
+            match res {
+                Ok(payload) => {
+                    self.apply_loaded_project(payload);
+                    if let Some(state) = self.project_load_state.as_mut() {
+                        state.awaiting_first_frame = true;
+                        state.stage_override = Some(ProjectLoadStage::CompilingShaders);
+                        state.detail_override =
+                            Some("Compiling shaders and rendering first frame".to_string());
+                    }
+                }
+                Err(err) => {
+                    let proj = self
+                        .project_load_state
+                        .as_ref()
+                        .map(|s| s.project_name.clone())
+                        .unwrap_or_default();
+                    self.project_load_state = None;
+                    self.project_load_error = Some((proj.clone(), err.clone()));
+                    self.log_error(format!("Failed to open project '{proj}': {err}"));
+                }
+            }
+        }
+    }
+
+    fn apply_loaded_project(&mut self, payload: ProjectLoadPayload) {
+        self.project_settings = payload.settings;
+        self.scene = payload.scene;
+        self.scene_load_failed = false;
+        self.active_project = Some(payload.project.clone());
+        self.project_name = payload.project.clone();
+        self.active_scene_name = payload.scene_name;
+        self.script_mode_active = false;
+        self.selected_node_id = self
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind.is_3d_mesh() || n.kind.is_2d())
+            .map(|n| n.id)
+            .or_else(|| self.scene.environment_id());
+        let has_2d = self.scene.nodes.iter().any(|n| n.kind.is_2d());
+        let has_3d = self.scene.nodes.iter().any(|n| n.kind.is_3d_mesh());
+        self.workspace_mode = if has_2d && !has_3d {
+            WorkspaceMode::Mode2D
+        } else {
+            WorkspaceMode::Mode3D
+        };
+        self.project_menu_open = None;
+        self.hamburger_menu_open = false;
+        self.project_settings_open = false;
+        self.create_project_modal = false;
+        self.rename_project_modal = None;
+        self.color_picker = None;
+        self.color_picker_snapshot = None;
+        self.color_picker_prev_dirty = false;
+        self.add_node_popup_open = false;
+        self.renaming_node_id = None;
+        self.explorer_drag_node_id = None;
+        self.collapsed_nodes.clear();
+        self.explorer_search.clear();
+        self.explorer_state = ExplorerInteractionState::default();
+        self.node_clipboard = None;
+        self.playtest_running = false;
+        self.playtest_paused = false;
+        self.undo_stack.clear();
+        self.undo_stack
+            .set_max_steps(self.settings.undo_history_limit.clamp(10, 500) as usize);
+        self.undo_stack.mark_saved();
+        self.dirty = false;
+        self.autosave_elapsed = 0.0;
+        self.sync_ui_overlay_default();
+        self.active_script_tab = ScriptTab::Main;
+        self.syntax_cache_src.clear();
+        self.refresh_syntax_check();
+        self.refresh_project_assets_cache();
+        self.bump_scene_revision();
+        self.log_info(format!(
+            "Opened project '{}' ({} models, {} textures)",
+            payload.project, payload.model_count, payload.texture_count
+        ));
+    }
+
+    fn render_project_load_modals(&mut self, ctx: &egui::Context) {
+        if let Some(state) = self.project_load_state.as_ref() {
+            ctx.request_repaint();
+            let (stage, progress, detail) = if let Some(st) = state.stage_override {
+                (
+                    st,
+                    st.progress(),
+                    state
+                        .detail_override
+                        .clone()
+                        .unwrap_or_else(|| st.label().to_string()),
+                )
+            } else if let Ok(guard) = state.shared.lock() {
+                (guard.stage, guard.progress, guard.detail.clone())
+            } else {
+                (
+                    ProjectLoadStage::ReadingScene,
+                    0.18,
+                    "Reading scene...".to_string(),
+                )
+            };
+            let proj_name = state.project_name.clone();
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("bbe_project_loading_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                    ui.painter()
+                        .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(6, 7, 10, 185));
+                });
+            egui::Window::new("Opening Project")
+                .id(egui::Id::new("bbe_project_loading_modal"))
+                .collapsible(false)
+                .resizable(false)
+                .title_bar(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .fixed_size(egui::vec2(360.0, 144.0))
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(Palette::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(20)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!("Opening {proj_name}"))
+                            .size(16.0)
+                            .strong()
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(stage.label())
+                            .size(12.5)
+                            .color(Palette::ACCENT),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(detail)
+                            .size(11.0)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                    ui.add_space(12.0);
+                    let bar = egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                        .desired_height(8.0)
+                        .animate(true);
+                    ui.add(bar);
+                });
+        }
+
+        if let Some((proj, err)) = self.project_load_error.clone() {
+            let mut dismiss = false;
+            egui::Window::new("Project Load Failed")
+                .id(egui::Id::new("bbe_project_load_error_modal"))
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .fixed_size(egui::vec2(380.0, 150.0))
+                .frame(
+                    egui::Frame::window(&ctx.style())
+                        .fill(Palette::BG_ELEVATED)
+                        .stroke(Stroke::new(1.0_f32, Palette::DANGER))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(18)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(format!("Could not open '{proj}'"))
+                            .size(14.5)
+                            .strong()
+                            .color(Palette::DANGER),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(err).size(12.0).color(Palette::TEXT_SECONDARY));
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            if dismiss {
+                self.project_load_error = None;
+            }
+        }
     }
 
     pub fn open_created_project(&mut self, settings: ProjectSettings, template: &str) {
@@ -2358,6 +2782,7 @@ impl BbeStudioUi {
 
         let mut actions = Vec::new();
 
+        self.poll_project_load();
         if self.active_project.is_none() {
             self.render_project_manager(ctx, &mut actions);
             self.render_modals(ctx, &mut actions);
@@ -3951,7 +4376,7 @@ impl BbeStudioUi {
                 }
 
                 if let Some(p) = to_open {
-                    self.open_project(&p);
+                    self.open_project_async(&p);
                 }
             });
     }
@@ -4840,6 +5265,7 @@ impl BbeStudioUi {
     }
 
     fn render_modals(&mut self, ctx: &egui::Context, actions: &mut Vec<StudioAction>) {
+        self.render_project_load_modals(ctx);
         if let Some(mut picker) = self.color_picker.take() {
             let mut preview_rgba: Option<[f32; 4]> = None;
             let outcome = render_color_wheel_modal_with_preview(ctx, &mut picker, |rgba| {
@@ -6403,6 +6829,60 @@ mod wave4b_tests {
         assert!((pl_wf.position[0] - 10.0).abs() < 1e-3);
         assert!((pl_wf.position[2] + 1.0).abs() < 1e-3);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_project_open_loads_in_background_and_closes_on_first_frame() {
+        let dir = std::env::temp_dir().join("bbe_test_async_open_ok");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ui = BbeStudioUi::new(dir.clone());
+        ui.storage.create_project("AsyncDemo", "empty_3d").unwrap();
+        ui.open_project_async("AsyncDemo");
+        assert!(ui.is_project_loading());
+        let ctx = egui::Context::default();
+        for _ in 0..40 {
+            let _ = ctx.run(egui::RawInput::default(), |c| {
+                ui.update_frame(c, [1280, 720], 2.0, 60.0, "Vulkan", 0.0, 0.0);
+            });
+            if ui.active_project.as_deref() == Some("AsyncDemo") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(ui.active_project.as_deref(), Some("AsyncDemo"));
+        assert!(ui.is_project_loading());
+        ui.notify_first_frame_rendered();
+        assert!(!ui.is_project_loading());
+        assert!(ui.project_load_error.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn async_project_open_shows_error_dialog_on_corrupt_scene() {
+        let dir = std::env::temp_dir().join("bbe_test_async_open_err");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ui = BbeStudioUi::new(dir.clone());
+        ui.storage.create_project("BrokenProj", "empty_3d").unwrap();
+        let scene_path = ui.storage.scene_path("BrokenProj", "Main");
+        std::fs::write(&scene_path, "{ not valid json").unwrap();
+        ui.open_project_async("BrokenProj");
+        for _ in 0..40 {
+            ui.poll_project_load();
+            if ui.project_load_error.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!ui.is_project_loading());
+        assert!(ui.active_project.is_none());
+        let (proj, err) = ui.project_load_error.clone().expect("error dialog expected");
+        assert_eq!(proj, "BrokenProj");
+        assert!(err.contains("Main.json"));
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            ui.update_frame(c, [1280, 720], 2.0, 60.0, "Vulkan", 0.0, 0.0);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 
