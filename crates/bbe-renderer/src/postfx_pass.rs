@@ -950,9 +950,9 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
-    val = val * mix(vec3<f32>(1.0), sqrt(val), 0.7);
+    val = val * mix(vec3<f32>(1.0), sqrt(val), 0.28);
     let luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
-    val = clamp(mix(vec3<f32>(luma), val, 1.4), vec3<f32>(0.0), vec3<f32>(1.0));
+    val = clamp(mix(vec3<f32>(luma), val, 1.15), vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
         return fast_srgb_to_linear(val);
     }

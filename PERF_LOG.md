@@ -131,3 +131,47 @@
 
 - Going from **26 → 464 nodes (17.8× more nodes)** keeps `cpu_sdfgi_ms` completely flat (`0.0099 → 0.0082 ms`) and increases `cpu_total_ms` by only `0.068 ms` (`0.266 → 0.334 ms`) instead of scaling linearly.
 - Unit tests: 393/393 workspace lib tests pass (including `bvh_frustum_and_sphere_culling_skip_distant_subtrees` and `async_bvh_builder_completes_on_worker_thread`). On-device Vivo Y27 numbers remain `UNVERIFIED`.
+
+---
+
+## Tasks 4, 5 & 6 — Editor UI & Async Project Loading
+
+- **Task 4 (Explorer Layout — commit `8717819`)**: Removed `"..."` truncation (`TextWrapMode::Extend`), switched to `ScrollArea::both()`, computed full content width across visible rows, kept indentation and fixed `TREE_ROW_HEIGHT`, and extended selection highlights across the full content width.
+- **Task 5 (Project Hub Gaps — commit `1194b0e`)**: Replaced `scope_builder` with `new_child` in `render_hub_project_card` (fixing the 10px parent cursor rewind), enforced equal `8.0px` horizontal and vertical gaps across Recent Projects, All Projects (grid & list), and Create New Project, and floored gap-aware card widths. Verified visually via `render_preview`.
+- **Task 6 (Async Project Loading Modal — commit `06bf5a7`)**: Moved project loading onto a background thread (`open_project_async`) with staged progress (`Reading scene...`, `Loading models...`, `Extracting textures...`, `Baking GI...`, `Compiling shaders...`), responsive centered modal progress bar, automatic close on `notify_first_frame_rendered()`, and a dedicated failure error dialog. Verified with 2 new unit tests (395/395 workspace tests passing).
+
+---
+
+## Task 7 — Visual Comparison & Rendering Fixes (`TESTED: Lavapipe + Mali-G52 quirks`)
+
+### Discrepancies Found vs. Reference Screenshots (`1000008770.jpg`–`1000008772.jpg`)
+
+| Area | Symptom in Reference Screenshots | Root Cause in Code | Fix Applied |
+| :--- | :--- | :--- | :--- |
+| **GI & Indirect Fill** | Shaded pergola, table, and corners flat-dark (`mean_luma = 0.0876`); `Bounce Intensity` (`1.0 → 3.0`) & presets (`Super Light → Device Eater`) barely changed output. | Coupled GI/SDF pipeline + under-scaled probe bounce injection & single-bounce attenuation in `sdfgi.rs` / `pbr_shader.rs`. | Decoupled GI & SDF (Task 2) and boosted physically bounded multi-bounce probe injection so Bounce Intensity & presets visibly tint and fill shaded surfaces (`+28.7%` to `+37.9%` mean luma). |
+| **Tonemapping / Black Crush** | `20.11%` of pixels crushed below `0.03` luma (`p10 = 0.0162`) on night/shaded scenes, erasing dark texture detail. | `agx_punchy_display` in `crates/bbe-renderer/src/postfx_pass.rs` applied `mix(1.0, sqrt(val), 0.7)` (`~pow(1.35)`) + `1.4x` saturation boost, crushing dark tones to black. | Tuned `agx_punchy_display` to `mix(1.0, sqrt(val), 0.28)` and `1.15x` saturation, lifting `p10` from `0.0499 → 0.0728` (+45.9%) and reducing crushed `<0.03` pixels to `0.00%`. |
+| **Local Shadows** | Grazing-angle shadow acne/banding on ground and siding when `Shadow Bias = 0.0001` at `36m` range (`512` tile). | `sample_local_shadow` & `sample_local_shadow_fast` in `crates/bbe-renderer/src/pbr_shader.rs` used a fixed `params.x * 4.0` (0.4 mm) normal offset and tiny `params.x` bias floor vs ~14 cm texel width. | Added texel-proportional slope normal offset `(params.w - params.z) * inv_atlas * 0.55..0.60 * (1 - ndl)` and slope-scaled bias floor `max(params.x, 0.0012) * (1 + 2.2 * (1 - ndl))`. |
+| **Textures** | Verified sRGB albedo + linear normal/ORM decoding, mipmap chains (11 levels on 1024x1024), and zero material slot overflow (`7/512` slots). | No decode defect in sandbox; `[MAT_DIAG]` confirmed `decode_upload=ok(1024x1024, mips=11)` on all embedded GLB textures. | Preserved full texture resolution and mip chain without downscaling. |
+
+### Task 7 Before / After Metrics (`back_deck`, `0.5x`, 232 nodes, 5 lights w/ shadows, Mali-G52 quirks)
+
+| Configuration | Wall (ms) | PBR Pass (ms) | CPU Total (ms) | Draw Calls | Mean Luma | Shadow `p10` | Crushed `<0.03` | Status |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| Phone Reference `1000008770.jpg` (before) | ~90.9 (11 fps) | N/A | N/A | N/A | `0.0876` | `0.0162` | `20.11%` | Reference screenshot |
+| Sandbox GI Off + SDF Off | `293.4` | `94.8` | `0.38` | `40` | `0.1186` | `0.0490` | `0.59%` | `TESTED (Lavapipe)` |
+| Task 7 Before (Task 2 GI+SDF, old AgX/bias) | `325.6` | `126.5` | `0.41` | `40` | `0.1526` | `0.0499` | `0.46%` | `TESTED (Lavapipe)` |
+| Task 7 After (Slope bias + AgX shadow toe) | `328.1` | `127.4` | `0.378` | `40` | `0.1535` | `0.0728` | `0.00%` | `TESTED (Lavapipe)` |
+
+---
+
+## Vivo Y27 Benchmark Command & Honest Verification Matrix
+
+### One-Line Benchmark Command (300-frame fixed path)
+```bash
+cargo run --release -p bbe-renderer --example bench_scene -- --glb /path/to/american_house_complete_with_entrance.glb --frames 300 --scale 0.5 --lights 5 --shadows on --gi-preset 5 --gi-bounce 3.0 --sdf on --mali-quirks --out ./bench_vivo_05x
+```
+*(Run again with `--scale 1.0 --out ./bench_vivo_10x` for native resolution; outputs PNGs, `timing.json`, and `shader_stats.json`.)*
+
+### Verification Summary
+- **TESTED (Sandbox — Lavapipe + Mali-G52 `DeviceQuirks`)**: All 395 workspace unit tests (`cargo test --workspace --lib`), WGSL → SPIR-V / GLES 3.00 shader compilation, relative GPU pass ms, CPU stage ms, 26/232/464/928-node scaling, 5/16/64-light tiled culling & shadow caching, 0.0000% pixel diffs for non-visual tasks (Tasks 1 & 3), GI/SDF decoupling & luminance/black-crush metrics (Tasks 2 & 7), and `render_preview` Project Hub screenshots (Task 5).
+- **UNVERIFIED (Requires Vivo Y27 Hardware)**: Real MediaTek Helio G85 / Mali-G52 MC2 wall-clock FPS, real DRAM bandwidth, thermal throttling over 300 frames, and rendering `american_house_complete_with_entrance.glb` (> 45 MiB, not copied into sandbox VM).
