@@ -23,7 +23,6 @@ struct BenchConfig {
     light_shadows: bool,
     lite_lights: bool,
     target_nodes: usize,
-    sdf_enabled: bool,
     mali_g52: bool,
     save_frames: Vec<usize>,
     fixed_camera: Option<String>,
@@ -44,7 +43,6 @@ impl Default for BenchConfig {
             light_shadows: true,
             lite_lights: true,
             target_nodes: 232,
-            sdf_enabled: true,
             mali_g52: true,
             save_frames: vec![0, 100, 200],
             fixed_camera: None,
@@ -100,13 +98,6 @@ fn parse_args() -> BenchConfig {
                 i += 1;
                 cfg.target_nodes = args[i].parse().unwrap_or(232);
             }
-            "--bounce" if i + 1 < args.len() => {
-                i += 1;
-            }
-            "--sdf" if i + 1 < args.len() => {
-                i += 1;
-                cfg.sdf_enabled = args[i] != "off" && args[i] != "false" && args[i] != "0";
-            }
             "--no-mali" => {
                 cfg.mali_g52 = false;
             }
@@ -157,7 +148,6 @@ fn build_scene_from_glb(cfg: &BenchConfig, tex_dir: &Path) -> Result<LiveScenePa
     params.ao_intensity = 0.35;
     params.bloom_intensity = 0.12;
     params.volumetric_fog.enabled = false;
-    params.sdf.enabled = cfg.sdf_enabled;
 
     let mut custom_meshes: HashMap<String, Arc<CpuMesh>> = HashMap::new();
     let mut objects: Vec<LiveSceneObject> = Vec::new();
@@ -368,9 +358,6 @@ fn main() {
     let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
 
     let _ = renderer.render_frame_headless().expect("warmup frame");
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        let _ = renderer.render_frame_headless().expect("gi upload warmup");
-    }
 
     let mut timings: Vec<FrameTimings> = Vec::with_capacity(cfg.frames);
     let wall_start = Instant::now();
@@ -427,12 +414,12 @@ fn main() {
     let summary_json = format!(
         concat!(
             "{{\"device\":\"{}\",\"mali_g52_quirks\":{},\"width\":{},\"height\":{},",
-            "\"render_scale\":{:.2},\"frames\":{},\"nodes\":{},\"lights\":{},\"light_shadows\":{},",
-            "\"wall_frame_ms\":{:.3},\"wall_fps\":{:.2},",
+            "\"render_scale\":{:.2},\"frames\":{},\"nodes\":{},\"lights\":{},\"light_shadows\":{},\"lite_lights\":{},",
+            "\"init_ms\":{:.2},\"wall_frame_ms\":{:.3},\"wall_fps\":{:.2},",
             "\"gpu_shadow_csm_ms\":{:.4},\"gpu_shadow_local_ms\":{:.4},\"gpu_scene_pbr_ms\":{:.4},",
             "\"gpu_gtao_ms\":{:.4},\"gpu_volumetric_ms\":{:.4},\"gpu_bloom_ms\":{:.4},",
             "\"gpu_postfx_ms\":{:.4},\"gpu_total_ms\":{:.4},",
-            "\"cpu_draw_submit_ms\":{:.4},\"cpu_total_ms\":{:.4},",
+            "\"cpu_scene_build_ms\":{:.4},\"cpu_culling_ms\":{:.4},\"cpu_draw_submit_ms\":{:.4},\"cpu_total_ms\":{:.4},",
             "\"draw_calls\":{:.1},\"shadow_draw_calls\":{:.1},\"local_shadow_draw_calls\":{:.1},",
             "\"triangle_count\":{:.0},\"est_bandwidth_mb\":{:.3}}}"
         ),
