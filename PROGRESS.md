@@ -1,6 +1,6 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Phases 1–6 Complete (`TESTED` Locally — 405/405 Workspace Lib Tests)
+## Current Status: M0–M5 + Phases 1–7 Complete (`TESTED` Locally — 408/408 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
@@ -62,8 +62,15 @@
   - Added decoupled sub-voxel `mesh_emissive_splat` so small emissive lamps survive voxelization next to walls/ceilings, and upgraded all 8 SDFGI presets monotonically (`Super Light` preset 0 = `24x18x24` voxels, `6x4x6` probes, 2 bounces, 24 rays, 16 bake steps, AO `0.45`, `16 m` extent, `~59.6 KB` L2-resident; glossy `roughness_cutoff <= 0.50` and cone steps `<= 12` across all presets).
   - Split diffuse-only opaque GI pipeline (`pbr_gi_fast_wgsl` + `pbr_gi_fast_*` Vulkan pipelines in `vulkan_live.rs`) so Naga dead-code-eliminates `sdfgi_trace_glossy` and `sdf_contact_shadow` when unused (reducing Mali-G52 register pressure), hoisted `textureDimensions` and `fdiv`s out of the 4-band SH loop, added early volume-bounds exit and local `sky_vis` attenuation in `sdfgi_trace_glossy`, fixed rough/non-glossy specular sky leak (`mix(sky_spec, gi_spec, blend_w)` + capped `gi_scale`), and removed the duplicate `geom_hash` XOR in `vulkan_live.rs`.
 
+- [x] `TESTED` (Phase 7 — Big-Model Static Batching, Lazy Outlines, `u16` Indices, Shadow Stability & Occlusion Culling, 408/408 workspace lib tests, `aarch64-linux-android` check green, **0** code comments):
+  - Stabilized directional shadow depth & focus: snapped `center_ls.z` to `z_step = (texel_world_size * 4.0).max(0.25)` in `csm.rs` (`compute_camera_following_shadow_matrix` & `CsmData::compute_internal`) and added shadow focus hysteresis (`(shadow_dist * 0.04).clamp(0.5, 4.0)`) in `vulkan_live.rs` so small camera pans/orbits reuse the cached shadow map instead of re-rasterizing every frame.
+  - Halved index buffer bandwidth & VRAM for meshes with `<= 65_535` vertices via `create_index_buffer_auto` (`vk::IndexType::UINT16`, automatic `UINT32` fallback for larger meshes) across `GpuCachedCustomMesh`, lazy custom outlines, `GpuStaticCustomBatch`, and the combined scene mesh.
+  - Deferred custom mesh outline allocation (`outline_vb` / `outline_ib`) until an object is actually selected, eliminating unselected outline build/VRAM cost on multi-submesh GLB imports.
+  - Replaced bounding-sphere inflation with Arvo's exact affine OBB→AABB transform (`transform_bounds_aabb`) in `CachedCustomDrawMeta` and `BvhEntry`, and wired `CoarseOccluderGrid::rasterize_inner_aabb` for up to 16 opaque axis-aligned solid `PrimitiveShape::Cube` occluders ahead of `custom_bvh.query_frustum_with_occlusion`.
+  - Added idle-triggered big-model static custom mesh batching (`plan_static_custom_batches` → `GpuStaticCustomBatch` after 8 stable frames, grouping eligible opaque non-vertex-colored custom objects by `(slot, cull_mode, cast_shadows, render_layers)` into `<= 65_535`-vertex `UINT16` batches via `SplitMesh::append_transformed_custom`) with deferred safe GPU buffer retirement on edits/selection and full directional shadow, local shadow, and main PBR pass integration.
+
 ### Next Step
-- Proceed to Phase 7 (Big-Model Static Batching, Lazy Outlines, `u16` Indices, Shadow Focus Stability & Occlusion Culling) or push for a CI APK build.
+- Proceed to Phase 8 (O(N) `locked_ids` & `sync_selection_highlight` inside `needs_full_sync`, cached `ExplorerTreeCache`, remove per-frame `Vec<String>` asset clones, and fold `bloom_up_fbs[0]` into PostFX) or push for a CI APK build.
 
 ### What to Test on Device (MediaTek Helio G85 / ARM Mali-G52 MC2)
 - Import `teen_hoodie_player_v3.glb` and verify all 42 submeshes (eyes, eyebrows, hair, head, hoodie, joggers, socks, sneakers) align cleanly with zero teleported or crushed parts, clean Explorer hierarchy without empty bone nodes, and proper fabric/hair bump-to-normal shading.
@@ -72,8 +79,9 @@
 - Alpha-mask (`alpha_mode == 1`) overlay decals/cutouts render cut out instead of solid.
 - Enclosed dark room and night scene with SDFGI on `Super Light` (preset 0) and `High` (preset 5): verify zero outdoor sky/sun leak through walls/ceilings, small emissive lamps cast clean bounce light, and fast diffuse-only GI FPS on Mali-G52 when glossy reflections + SDF contact shadows are off.
 - Toggling volumetric fog/DoF/sharpen shows consistent AgX shadow contrast and no top/left edge halo skew.
+- Multi-submesh GLB scenes (e.g. house/room/character imports): verify shadow map stability during small camera pans/orbits, smooth gizmo drag with zero stutter, lower draw-call count once idle (~8 frames) via static batching, crisp selection outlines appearing on demand, and solid cube walls occluding hidden meshes behind them.
 
 ### Unverified / Remaining
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
-- `TESTED` (CI Host + Android Rust Cross-Check): Exact CI zero-comment `grep` clean, `cargo test --workspace` (398/398 + doc tests), `cargo bench -p bbe-bb-bench -- --test` (7/7), `cargo check --target aarch64-linux-android -p bbe-android` (0 warnings), `cargo check --target armv7-linux-androideabi -p bbe-android` (0 warnings).
+- `TESTED` (CI Host + Android Rust Cross-Check): Exact CI zero-comment `grep` clean, `cargo test --workspace --lib` (408/408), `cargo bench -p bbe-bb-bench -- --test` (7/7), `cargo check --target aarch64-linux-android -p bbe-android` (0 warnings), `cargo check --target armv7-linux-androideabi -p bbe-android` (0 warnings).
 - `UNVERIFIED`: Full Android NDK + Gradle APK assembly in sandbox (no Android SDK/NDK/Gradle installed and 2.4 GB disk limit; zero `.kt`/`.kts` files modified; verified via GitHub Actions `android-release` on PR/push).
