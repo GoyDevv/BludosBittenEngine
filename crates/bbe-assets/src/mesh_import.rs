@@ -2097,7 +2097,10 @@ fn recenter_scene_submesh_pivots(
     }
 
     for sub in submeshes.iter_mut() {
-        if sub.mesh.positions.is_empty() {
+        if sub.mesh.positions.is_empty()
+            || !sub.mesh.skin_joints.is_empty()
+            || !sub.mesh.bind_positions.is_empty()
+        {
             sub.pivot_offset = [0.0, 0.0, 0.0];
             continue;
         }
@@ -12836,6 +12839,10 @@ Connections: {
 
         let root = parse_json(&json).unwrap();
         let scene = load_gltf_scene_document(&root, &[bin.clone()], None, "Hero", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.submeshes[0].pivot_offset, [0.0, 0.0, 0.0]);
+        let body_node = scene.nodes.iter().find(|n| n.name == "Body").unwrap();
+        assert_eq!(body_node.translation, [0.0, 0.0, 0.0]);
+        assert_eq!(body_node.scale, [1.0, 1.0, 1.0]);
         let skinned_sub = &scene.submeshes[0].mesh;
         assert_eq!(skinned_sub.positions.len(), 3);
         assert_eq!(skinned_sub.skin_joints.len(), skinned_sub.positions.len());
@@ -12880,6 +12887,7 @@ Connections: {
             for sub in &g_scene.submeshes {
                 if !sub.mesh.skin_joints.is_empty() {
                     found_skinned = true;
+                    assert_eq!(sub.pivot_offset, [0.0, 0.0, 0.0]);
                     assert_eq!(sub.mesh.skin_joints.len(), sub.mesh.positions.len());
                     assert_eq!(sub.mesh.skin_weights.len(), sub.mesh.positions.len());
                     assert_eq!(sub.mesh.bind_positions.len(), sub.mesh.positions.len());
@@ -12891,7 +12899,96 @@ Connections: {
                 }
             }
             assert!(found_skinned);
+            for node in &g_scene.nodes {
+                if node.skin_index.is_some() {
+                    assert_eq!(node.translation, [0.0, 0.0, 0.0]);
+                    assert_eq!(node.scale, [1.0, 1.0, 1.0]);
+                }
+            }
         }
+    }
+
+    #[test]
+    fn gltf_skinned_mesh_skips_pivot_recentering_with_offset_bind_pose() {
+        let mut bin = Vec::new();
+        for v in [
+            10.0f32, 5.0, -3.0,
+            11.0, 5.0, -3.0,
+            10.0, 6.0, -3.0,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for v in [0.0f32, 0.0, 1.0] {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let j0_off = bin.len();
+        for _ in 0..3 {
+            for j in [0u16, 0, 0, 0] {
+                bin.extend_from_slice(&j.to_le_bytes());
+            }
+        }
+        let w0_off = bin.len();
+        for _ in 0..3 {
+            for w in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let ibm_off = bin.len();
+        let ibm0 = Mat4::from_translation(Vec3::new(-10.0, -5.0, 3.0));
+        for f in ibm0.to_cols_array() {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":64}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5126,"count":1,"type":"MAT4"}}
+                ],
+                "meshes":[{{
+                    "name":"OffsetBody",
+                    "primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}}}]
+                }}],
+                "skins":[{{"name":"OffsetRig","joints":[0],"inverseBindMatrices":4}}],
+                "nodes":[
+                    {{"name":"RootJoint","translation":[10.0,5.0,-3.0]}},
+                    {{"name":"SkinnedLeaf","mesh":0,"skin":0}}
+                ],
+                "scenes":[{{"nodes":[0,1]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            norm_off,
+            j0_off,
+            w0_off,
+            ibm_off
+        );
+
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin], None, "OffsetHero", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.submeshes.len(), 1);
+        let sub = &scene.submeshes[0];
+        assert_eq!(sub.pivot_offset, [0.0, 0.0, 0.0]);
+        assert!((Vec3::from(sub.mesh.positions[0]) - Vec3::new(10.0, 5.0, -3.0)).length() < 1e-4);
+        let leaf = scene.nodes.iter().find(|n| n.name == "SkinnedLeaf").unwrap();
+        assert_eq!(leaf.translation, [0.0, 0.0, 0.0]);
+        assert_eq!(leaf.scale, [1.0, 1.0, 1.0]);
+        assert_eq!(leaf.skin_index, Some(0));
     }
 }
 

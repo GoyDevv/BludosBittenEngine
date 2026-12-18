@@ -2,6 +2,23 @@ use bbe_core::{Mat3, Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub(crate) fn srgb_to_linear_channel(c: f32) -> f32 {
+    let c = c.max(0.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+pub(crate) fn srgb_to_linear_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        srgb_to_linear_channel(rgb[0]),
+        srgb_to_linear_channel(rgb[1]),
+        srgb_to_linear_channel(rgb[2]),
+    ]
+}
+
 #[repr(u32)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub enum PrimitiveShape {
@@ -519,10 +536,10 @@ impl SplitMesh {
                 });
                 self.attributes.push(AttributeVertex {
                     normal: wn.to_array(),
-                    base_color: obj.base_color,
+                    base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: obj.emissive,
+                    emissive: srgb_to_linear_rgb(obj.emissive),
                     uv: face_uvs[ci],
                     flags,
                 });
@@ -555,10 +572,10 @@ impl SplitMesh {
                 });
                 self.attributes.push(AttributeVertex {
                     normal: wn.to_array(),
-                    base_color: obj.base_color,
+                    base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: obj.emissive,
+                    emissive: srgb_to_linear_rgb(obj.emissive),
                     uv: [u, v],
                     flags,
                 });
@@ -596,10 +613,10 @@ impl SplitMesh {
             });
             self.attributes.push(AttributeVertex {
                 normal: wn.to_array(),
-                base_color: obj.base_color,
+                base_color: srgb_to_linear_rgb(obj.base_color),
                 metallic: obj.metallic,
                 roughness: obj.roughness,
-                emissive: obj.emissive,
+                emissive: srgb_to_linear_rgb(obj.emissive),
                 uv,
                 flags,
             });
@@ -626,10 +643,10 @@ impl SplitMesh {
                 self.positions.push(PositionVertex { pos: wp.to_array() });
                 self.attributes.push(AttributeVertex {
                     normal: wn.to_array(),
-                    base_color: obj.base_color,
+                    base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: obj.emissive,
+                    emissive: srgb_to_linear_rgb(obj.emissive),
                     uv: [u, v],
                     flags,
                 });
@@ -651,10 +668,10 @@ impl SplitMesh {
             self.positions.push(PositionVertex { pos: wc.to_array() });
             self.attributes.push(AttributeVertex {
                 normal: wn.to_array(),
-                base_color: obj.base_color,
+                base_color: srgb_to_linear_rgb(obj.base_color),
                 metallic: obj.metallic,
                 roughness: obj.roughness,
-                emissive: obj.emissive,
+                emissive: srgb_to_linear_rgb(obj.emissive),
                 uv: [0.5, 0.5],
                 flags,
             });
@@ -666,10 +683,10 @@ impl SplitMesh {
                 self.positions.push(PositionVertex { pos: wp.to_array() });
                 self.attributes.push(AttributeVertex {
                     normal: wn.to_array(),
-                    base_color: obj.base_color,
+                    base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: obj.emissive,
+                    emissive: srgb_to_linear_rgb(obj.emissive),
                     uv: [0.5 + ct * 0.5, 0.5 + st * 0.5],
                     flags,
                 });
@@ -716,10 +733,10 @@ impl SplitMesh {
                 self.positions.push(PositionVertex { pos: wp.to_array() });
                 self.attributes.push(AttributeVertex {
                     normal: wn.to_array(),
-                    base_color: obj.base_color,
+                    base_color: srgb_to_linear_rgb(obj.base_color),
                     metallic: obj.metallic,
                     roughness: obj.roughness,
-                    emissive: obj.emissive,
+                    emissive: srgb_to_linear_rgb(obj.emissive),
                     uv: [u_uv, v_uv],
                     flags,
                 });
@@ -792,10 +809,10 @@ impl SplitMesh {
             self.positions.push(PositionVertex { pos: wp.to_array() });
             self.attributes.push(AttributeVertex {
                 normal: final_n.to_array(),
-                base_color: obj.base_color,
+                base_color: srgb_to_linear_rgb(obj.base_color),
                 metallic: obj.metallic,
                 roughness: obj.roughness,
-                emissive: obj.emissive,
+                emissive: srgb_to_linear_rgb(obj.emissive),
                 uv,
                 flags,
             });
@@ -823,8 +840,12 @@ impl SplitMesh {
         }
         let vert_count = custom.positions.len();
         let is_skinned = custom.has_skin();
-        let use_bind_positions = is_skinned && custom.bind_positions.len() == vert_count;
-        let use_bind_normals = is_skinned && custom.bind_normals.len() == vert_count;
+        let use_bind_positions = is_skinned
+            && !custom.skin_joints.is_empty()
+            && custom.bind_positions.len() == vert_count;
+        let use_bind_normals = is_skinned
+            && !custom.skin_joints.is_empty()
+            && custom.bind_normals.len() == vert_count;
         let src_positions: &[[f32; 3]] = if use_bind_positions {
             &custom.bind_positions
         } else {
@@ -1033,7 +1054,8 @@ impl Default for SplitMesh {
 mod tests {
     use super::{
         AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PrimitiveShape, SkinVertex,
-        SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz,
+        SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz, srgb_to_linear_channel,
+        srgb_to_linear_rgb,
     };
     use bbe_core::Vec3;
     use std::collections::HashMap;
@@ -1090,7 +1112,8 @@ mod tests {
         let max_idx = mesh.indices.iter().copied().max().unwrap() as usize;
         assert!(max_idx < mesh.positions.len());
         assert_eq!(std::mem::size_of::<AttributeVertex>(), 56);
-        assert!(mesh.attributes.iter().any(|a| a.emissive == [1.5, 0.3, 0.0]));
+        let expected_emissive = srgb_to_linear_rgb([1.5, 0.3, 0.0]);
+        assert!(mesh.attributes.iter().any(|a| a.emissive == expected_emissive));
         assert!(mesh.attributes.iter().any(|a| a.uv[0] > 0.5 && a.uv[1] > 0.5));
     }
 
@@ -1131,7 +1154,8 @@ mod tests {
         assert_eq!(mesh.indices.len() % 3, 0);
         let max_idx = mesh.indices.iter().copied().max().unwrap() as usize;
         assert!(max_idx < mesh.positions.len());
-        assert!(mesh.attributes.iter().any(|a| a.emissive == [0.0, 2.0, 1.0]));
+        let expected_emissive = srgb_to_linear_rgb([0.0, 2.0, 1.0]);
+        assert!(mesh.attributes.iter().any(|a| a.emissive == expected_emissive));
 
         let def_obj = LiveSceneObject::default();
         assert_eq!(def_obj.emissive, [0.0, 0.0, 0.0]);
@@ -1345,5 +1369,35 @@ mod tests {
         assert_eq!(split.positions[1].pos, [2.0, 0.0, 0.0]);
         assert_eq!(split.positions[2].pos, [0.0, 3.0, 0.0]);
         assert_eq!(split.attributes[0].normal, [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn unskinned_mesh_ignores_bind_positions_and_bind_normals() {
+        let unskinned_with_bind = CpuMesh {
+            positions: vec![[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+            bind_positions: vec![[99.0, 99.0, 99.0]; 3],
+            bind_normals: vec![[1.0, 0.0, 0.0]; 3],
+            ..CpuMesh::default()
+        };
+        assert!(!unskinned_with_bind.has_skin());
+        let split = SplitMesh::build_local_custom(&unskinned_with_bind);
+        assert!(split.skin_vertices.is_empty());
+        assert_eq!(split.positions[0].pos, [1.0, 2.0, 3.0]);
+        assert_eq!(split.attributes[0].normal, [0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn srgb_to_linear_matches_iec_61966_2_1() {
+        assert_eq!(srgb_to_linear_channel(-0.5), 0.0);
+        assert_eq!(srgb_to_linear_channel(0.0), 0.0);
+        assert!((srgb_to_linear_channel(0.04045) - (0.04045 / 12.92)).abs() < 1e-6);
+        assert!((srgb_to_linear_channel(0.5) - 0.21404114).abs() < 1e-5);
+        assert!((srgb_to_linear_channel(1.0) - 1.0).abs() < 1e-6);
+        let rgb = srgb_to_linear_rgb([0.0, 0.5, 1.0]);
+        assert_eq!(rgb[0], 0.0);
+        assert!((rgb[1] - 0.21404114).abs() < 1e-5);
+        assert!((rgb[2] - 1.0).abs() < 1e-6);
     }
 }

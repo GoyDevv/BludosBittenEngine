@@ -2736,7 +2736,13 @@ impl BbeStudioUi {
                     position: wt.position,
                     rotation_deg: wt.rotation_deg,
                     scale: wt.scale,
-                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                    world_matrix: Some(
+                        match node.mesh.skeleton_id {
+                            Some(sid) => self.scene.world_matrix(sid),
+                            None => self.scene.world_matrix(node.id),
+                        }
+                        .to_cols_array_2d(),
+                    ),
                     base_color: c,
                     metallic: eff_mat.metallic,
                     roughness: eff_mat.roughness,

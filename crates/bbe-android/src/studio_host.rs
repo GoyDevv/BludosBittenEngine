@@ -1500,12 +1500,28 @@ impl StudioHost {
                         .map(|s| s.pivot_offset)
                         .unwrap_or([0.0, 0.0, 0.0]);
                     let mid = self.ui.scene.add_node(NodeKind::Mesh3D, Some(group_id));
+                    let sub_is_skinned = import
+                        .scene
+                        .submeshes
+                        .get(sub_idx)
+                        .map(|s| !s.mesh.skin_joints.is_empty() && !s.mesh.skin_weights.is_empty())
+                        .unwrap_or(false);
                     if let Some(mnode) = self.ui.scene.node_by_id_mut(mid) {
                         mnode.name = sub_name;
                         mnode.transform.position = sub_pivot;
                         mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
                         mnode.transform.scale = [1.0, 1.0, 1.0];
                         mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        if let Some(si) = imp_node.skin_index.or_else(|| {
+                            if sub_is_skinned && !spawned_skeleton_ids.is_empty() {
+                                Some(0)
+                            } else {
+                                None
+                            }
+                        }) {
+                            mnode.mesh.skin_index = Some(si);
+                            mnode.mesh.skeleton_id = spawned_skeleton_ids.get(si).copied();
+                        }
                         mnode.collider.shape = ColliderShapeKind::Model;
                         mnode.collider.enabled = false;
                     }
@@ -1577,6 +1593,13 @@ impl StudioHost {
                     }
                     mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
                     mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                    if !sub.mesh.skin_joints.is_empty()
+                        && !sub.mesh.skin_weights.is_empty()
+                        && !spawned_skeleton_ids.is_empty()
+                    {
+                        mnode.mesh.skin_index = Some(0);
+                        mnode.mesh.skeleton_id = spawned_skeleton_ids.first().copied();
+                    }
                     mnode.collider.shape = ColliderShapeKind::Model;
                     mnode.collider.enabled = !needs_root;
                 }
@@ -3084,6 +3107,22 @@ impl StudioHost {
     }
 
     fn sync_skin_palettes(&mut self, params: &mut LiveSceneParams) {
+        if !self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Skeleton3D)
+        {
+            if self.rig_cache.retain_skeletons(&[]) {
+                let ver = self.rig_cache.version();
+                if ver != params.skin_palettes_version {
+                    params.skin_palettes = self.rig_cache.clone_palettes();
+                    params.skin_palettes_version = ver;
+                }
+            }
+            return;
+        }
         let active_sids: Vec<u32> = self
             .ui
             .scene
@@ -4212,10 +4251,10 @@ impl StudioHost {
                 }
             }
             let updated_wt = self.ui.scene.world_transform(drag_id);
-            let updated_wm = self.ui.scene.world_matrix(drag_id).to_cols_array_2d();
             if let Some(obj) = scene.params.objects.iter_mut().find(|o| o.id == u64::from(drag_id)) {
+                let wm_id = obj.skeleton_id.unwrap_or(drag_id);
                 obj.position = updated_wt.position;
-                obj.world_matrix = Some(updated_wm);
+                obj.world_matrix = Some(self.ui.scene.world_matrix(wm_id).to_cols_array_2d());
             }
         }
     }
@@ -5538,13 +5577,14 @@ impl StudioHost {
                                 transparency,
                             );
                         let wt = self.ui.scene.world_transform(nid);
+                        let wm_id = node.mesh.skeleton_id.unwrap_or(nid);
                         scene.params.objects.push(LiveSceneObject {
                             id: u64::from(nid),
                             shape,
                             position: wt.position,
                             rotation_deg: wt.rotation_deg,
                             scale: wt.scale,
-                            world_matrix: Some(self.ui.scene.world_matrix(nid).to_cols_array_2d()),
+                            world_matrix: Some(self.ui.scene.world_matrix(wm_id).to_cols_array_2d()),
                             base_color: eff_mat.base_color,
                             metallic: eff_mat.metallic,
                             roughness: eff_mat.roughness,
@@ -5626,12 +5666,12 @@ impl StudioHost {
         for rid in updated_roots {
             for mid in self.ui.scene.descendant_mesh_ids(rid) {
                 let cwt = self.ui.scene.world_transform(mid);
-                let cwm = self.ui.scene.world_matrix(mid).to_cols_array_2d();
                 if let Some(obj) = scene.params.objects.iter_mut().find(|o| o.id == mid as u64) {
+                    let wm_id = obj.skeleton_id.unwrap_or(mid);
                     obj.position = cwt.position;
                     obj.rotation_deg = cwt.rotation_deg;
                     obj.scale = cwt.scale;
-                    obj.world_matrix = Some(cwm);
+                    obj.world_matrix = Some(self.ui.scene.world_matrix(wm_id).to_cols_array_2d());
                 }
             }
         }
@@ -6622,7 +6662,9 @@ impl StudioHost {
                             && !self.ui.is_animator_active()
                             && self.ui.settings.highlight_selected_outline;
                     }
-                    self.sync_skin_palettes(&mut scene.params);
+                    if self.ui.animator.playing {
+                        self.sync_skin_palettes(&mut scene.params);
+                    }
                     scene.params.ui_pixels_per_point = ppp;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
@@ -6801,20 +6843,30 @@ static PLAYTEST_RUNNING_ATOMIC: std::sync::atomic::AtomicBool =
 static WANTS_MULTILINE_IME_ATOMIC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static STASHED_CRASH_REPORT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+static HAS_PENDING_CRASH_REPORT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn stashed_crash_report() -> &'static Mutex<Option<String>> {
     STASHED_CRASH_REPORT.get_or_init(|| Mutex::new(None))
 }
 
 fn peek_has_pending_crash_report() -> bool {
+    if HAS_PENDING_CRASH_REPORT.load(Ordering::Relaxed) {
+        return true;
+    }
+    if !crate::crash_guard::has_pending_crash_report() {
+        return false;
+    }
     let mut guard = stashed_crash_report()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if guard.is_some() {
+        HAS_PENDING_CRASH_REPORT.store(true, Ordering::Release);
         return true;
     }
     if let Some(report) = crate::crash_guard::take_pending_crash_report() {
         *guard = Some(report);
+        HAS_PENDING_CRASH_REPORT.store(true, Ordering::Release);
         return true;
     }
     false
@@ -6825,8 +6877,10 @@ fn take_stashed_or_guard_crash_report() -> Option<String> {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     if let Some(report) = guard.take() {
+        HAS_PENDING_CRASH_REPORT.store(false, Ordering::Release);
         return Some(report);
     }
+    HAS_PENDING_CRASH_REPORT.store(false, Ordering::Release);
     drop(guard);
     crate::crash_guard::take_pending_crash_report()
 }

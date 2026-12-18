@@ -68,6 +68,7 @@ impl Default for CrashState {
 
 static CRASH_STATE: OnceLock<Mutex<CrashState>> = OnceLock::new();
 static HOOK_ONCE: Once = Once::new();
+static HAS_PENDING_CRASH_REPORT: AtomicBool = AtomicBool::new(false);
 
 fn crash_state() -> &'static Mutex<CrashState> {
     CRASH_STATE.get_or_init(|| Mutex::new(CrashState::default()))
@@ -677,6 +678,7 @@ fn record_crash_report(
 
     if let Some(mut state) = try_lock_crash_state() {
         state.pending_crash_report = Some(report);
+        HAS_PENDING_CRASH_REPORT.store(true, Ordering::Release);
     }
 }
 
@@ -739,9 +741,15 @@ pub fn push_log(level: &str, msg: &str) {
     state.recent_logs.push_back(entry);
 }
 
+pub fn has_pending_crash_report() -> bool {
+    HAS_PENDING_CRASH_REPORT.load(Ordering::Relaxed)
+}
+
 pub fn take_pending_crash_report() -> Option<String> {
     let mut state = crash_state().lock().unwrap_or_else(|e| e.into_inner());
-    state.pending_crash_report.take()
+    let report = state.pending_crash_report.take();
+    HAS_PENDING_CRASH_REPORT.store(false, Ordering::Release);
+    report
 }
 
 pub fn run_guarded<T, F: FnOnce() -> T>(op_name: &str, default: T, f: F) -> T {

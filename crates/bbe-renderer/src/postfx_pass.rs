@@ -19,8 +19,8 @@ pub struct PostFxUniform {
 impl Default for PostFxUniform {
     fn default() -> Self {
         Self {
-            post_params_a: [0.0, 1.0, 1.0, 1.04],
-            post_params_b: [0.14, 0.70, 0.08, 1.05],
+            post_params_a: [1.0, 1.0, 1.0, 1.04],
+            post_params_b: [0.12, 0.70, 0.08, 1.05],
             post_params_c: [0.50, 0.0, 0.0, 0.0],
             post_params_d: [0.0, 0.0, 0.0, 0.0],
             post_params_e: [8.0, 0.0, 0.0, 0.5],
@@ -137,6 +137,38 @@ pub fn select_hdr_format(
 ) -> vk::Format {
     let required = vk::FormatFeatureFlags::COLOR_ATTACHMENT
         | vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    if prefer_r11g11b10f {
+        let props = unsafe {
+            instance.get_physical_device_format_properties(
+                physical_device,
+                vk::Format::B10G11R11_UFLOAT_PACK32,
+            )
+        };
+        if props.optimal_tiling_features.contains(required) {
+            return vk::Format::B10G11R11_UFLOAT_PACK32;
+        }
+    }
+    let props = unsafe {
+        instance.get_physical_device_format_properties(
+            physical_device,
+            vk::Format::R16G16B16A16_SFLOAT,
+        )
+    };
+    if props.optimal_tiling_features.contains(required) {
+        vk::Format::R16G16B16A16_SFLOAT
+    } else {
+        vk::Format::R8G8B8A8_UNORM
+    }
+}
+
+pub fn select_bloom_hdr_format(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    prefer_r11g11b10f: bool,
+) -> vk::Format {
+    let required = vk::FormatFeatureFlags::COLOR_ATTACHMENT
         | vk::FormatFeatureFlags::SAMPLED_IMAGE
         | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
     if prefer_r11g11b10f {
@@ -540,9 +572,10 @@ fn fast_acos(x_in: f32) -> f32 {
 }
 
 fn pack_log_depth(z_lin: f32, near_p: f32, far_p: f32) -> f32 {
-    let n = max(near_p, 1e-4);
-    let ratio = max(far_p / n, 1.001);
-    return clamp(log2(max(z_lin, n) / n) / log2(ratio), 0.0, 1.0);
+    let n = max(abs(near_p), 0.01);
+    let f = max(abs(far_p), n * 1.001);
+    let ratio = max(f / n, 1.001);
+    return clamp(log2(max(abs(z_lin), n) / n) / log2(ratio), 0.0, 1.0);
 }
 
 fn load_linear_depth_at_ao_coord(c: vec2<i32>, depth_dims: vec2<f32>, max_dc: vec2<i32>) -> f32 {
@@ -581,6 +614,7 @@ fn reconstruct_normal(
     max_c: vec2<i32>,
     p: vec3<f32>,
     z_c: f32,
+    view_v: vec3<f32>,
     depth_dims: vec2<f32>,
     max_dc: vec2<i32>,
 ) -> vec3<f32> {
@@ -605,10 +639,10 @@ fn reconstruct_normal(
     let raw_n = cross(dy, dx);
     let len2 = dot(raw_n, raw_n);
     if (len2 < 1e-12) {
-        return vec3<f32>(0.0, 0.0, 1.0);
+        return view_v;
     }
     var n = raw_n * inverseSqrt(len2);
-    if (n.z < 0.0) {
+    if (dot(n, view_v) < 0.0) {
         n = -n;
     }
     return n;
@@ -629,8 +663,8 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
 
     let packed_z = pack_log_depth(center_z, ao.proj_params.x, ao.proj_params.y);
     let p = view_pos_from_coord(base_c, center_z);
-    let n = reconstruct_normal(base_c, max_c, p, center_z, depth_dims, max_dc);
     let view_v = select(normalize(-p), vec3<f32>(0.0, 0.0, 1.0), ao.ao_params.w > 0.5);
+    let n = reconstruct_normal(base_c, max_c, p, center_z, view_v, depth_dims, max_dc);
 
     let radius = max(ao.ao_params.x, 0.05);
     let base_bias = clamp(ao.ao_params.y, 0.0, 0.35);
@@ -666,6 +700,7 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
     let jitter = j_hash * 0.70 + 0.15;
 
     var vis_sum = 0.0;
+    var weight_sum = 0.0;
     for (var slice = 0; slice < 2; slice = slice + 1) {
         let angle = base_angle + f32(slice) * half_pi;
         let ca = cos(angle);
@@ -737,9 +772,10 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
         let arc1 = -cos(2.0 * h1 - n_angle) + cos_n + 2.0 * h1 * sin_n;
         let arc2 = -cos(2.0 * h2 - n_angle) + cos_n + 2.0 * h2 * sin_n;
         vis_sum = vis_sum + proj_n_len * 0.25 * (arc1 + arc2);
+        weight_sum = weight_sum + proj_n_len * max(cos_n + n_angle * sin_n, 1e-4);
     }
 
-    let raw_ao = clamp(vis_sum * 0.5, 0.0, 1.0);
+    let raw_ao = clamp(vis_sum / max(weight_sum, 1e-4), 0.0, 1.0);
     let final_ao = pow(raw_ao, power);
     return vec4<f32>(final_ao, packed_z, 0.0, 1.0);
 }
@@ -789,46 +825,58 @@ fn bilateral_cross_5tap(pos_xy: vec2<f32>) -> vec4<f32> {
         return vec4<f32>(1.0, center.g, 0.0, 1.0);
     }
 
-    let inv_sigma = 1.0 / max(u_ao.tuning_params.z * 0.25, 0.006);
-    let parity = (base_c.x + base_c.y) & 1;
+    let inv_sigma = 1.0 / max(u_ao.tuning_params.z * 0.65, 0.018);
 
-    var o0 = vec2<i32>(1, 0);
-    var o1 = vec2<i32>(-1, 0);
-    var o2 = vec2<i32>(0, 1);
-    var o3 = vec2<i32>(0, -1);
-    if (parity != 0) {
-        o0 = vec2<i32>(1, 1);
-        o1 = vec2<i32>(-1, 1);
-        o2 = vec2<i32>(1, -1);
-        o3 = vec2<i32>(-1, -1);
-    }
+    var acc = center.r * 0.24;
+    var w_sum = 0.24;
 
-    var acc = center.r * 0.32;
-    var w_sum = 0.32;
-
-    let s0 = textureLoad(t_ao, clamp(base_c + o0, vec2<i32>(0, 0), max_c), 0).rg;
+    let s0 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, 0), vec2<i32>(0, 0), max_c), 0).rg;
     let dz0 = abs(s0.g - center.g) * inv_sigma;
-    let w0 = 0.17 / (1.0 + dz0 * dz0 * 4.0);
+    let w0 = 0.12 / (1.0 + dz0 * dz0 * 4.0);
     acc = acc + s0.r * w0;
     w_sum = w_sum + w0;
 
-    let s1 = textureLoad(t_ao, clamp(base_c + o1, vec2<i32>(0, 0), max_c), 0).rg;
+    let s1 = textureLoad(t_ao, clamp(base_c + vec2<i32>(-1, 0), vec2<i32>(0, 0), max_c), 0).rg;
     let dz1 = abs(s1.g - center.g) * inv_sigma;
-    let w1 = 0.17 / (1.0 + dz1 * dz1 * 4.0);
+    let w1 = 0.12 / (1.0 + dz1 * dz1 * 4.0);
     acc = acc + s1.r * w1;
     w_sum = w_sum + w1;
 
-    let s2 = textureLoad(t_ao, clamp(base_c + o2, vec2<i32>(0, 0), max_c), 0).rg;
+    let s2 = textureLoad(t_ao, clamp(base_c + vec2<i32>(0, 1), vec2<i32>(0, 0), max_c), 0).rg;
     let dz2 = abs(s2.g - center.g) * inv_sigma;
-    let w2 = 0.17 / (1.0 + dz2 * dz2 * 4.0);
+    let w2 = 0.12 / (1.0 + dz2 * dz2 * 4.0);
     acc = acc + s2.r * w2;
     w_sum = w_sum + w2;
 
-    let s3 = textureLoad(t_ao, clamp(base_c + o3, vec2<i32>(0, 0), max_c), 0).rg;
+    let s3 = textureLoad(t_ao, clamp(base_c + vec2<i32>(0, -1), vec2<i32>(0, 0), max_c), 0).rg;
     let dz3 = abs(s3.g - center.g) * inv_sigma;
-    let w3 = 0.17 / (1.0 + dz3 * dz3 * 4.0);
+    let w3 = 0.12 / (1.0 + dz3 * dz3 * 4.0);
     acc = acc + s3.r * w3;
     w_sum = w_sum + w3;
+
+    let s4 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, 1), vec2<i32>(0, 0), max_c), 0).rg;
+    let dz4 = abs(s4.g - center.g) * inv_sigma;
+    let w4 = 0.07 / (1.0 + dz4 * dz4 * 4.0);
+    acc = acc + s4.r * w4;
+    w_sum = w_sum + w4;
+
+    let s5 = textureLoad(t_ao, clamp(base_c + vec2<i32>(-1, 1), vec2<i32>(0, 0), max_c), 0).rg;
+    let dz5 = abs(s5.g - center.g) * inv_sigma;
+    let w5 = 0.07 / (1.0 + dz5 * dz5 * 4.0);
+    acc = acc + s5.r * w5;
+    w_sum = w_sum + w5;
+
+    let s6 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, -1), vec2<i32>(0, 0), max_c), 0).rg;
+    let dz6 = abs(s6.g - center.g) * inv_sigma;
+    let w6 = 0.07 / (1.0 + dz6 * dz6 * 4.0);
+    acc = acc + s6.r * w6;
+    w_sum = w_sum + w6;
+
+    let s7 = textureLoad(t_ao, clamp(base_c + vec2<i32>(-1, -1), vec2<i32>(0, 0), max_c), 0).rg;
+    let dz7 = abs(s7.g - center.g) * inv_sigma;
+    let w7 = 0.07 / (1.0 + dz7 * dz7 * 4.0);
+    acc = acc + s7.r * w7;
+    w_sum = w_sum + w7;
 
     let denoised_ao = clamp(acc / max(w_sum, 1e-4), 0.0, 1.0);
     return vec4<f32>(denoised_ao, center.g, 0.0, 1.0);
@@ -1180,7 +1228,7 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
-    val = val * mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.62);
+    val = val * mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.24);
     let luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
     let sat_w = smoothstep(0.0, 0.12, luma) * (1.0 - smoothstep(0.72, 0.98, luma));
     val = clamp(mix(vec3<f32>(luma), val, mix(1.0, 1.35, sat_w)), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1301,9 +1349,10 @@ fn linearize_depth_fast(raw_d: f32, near_p: f32, far_p: f32, is_ortho: f32) -> f
 }
 
 fn pack_log_depth_fast(z_lin: f32, near_p: f32, far_p: f32) -> f32 {
-    let n = max(near_p, 1e-4);
-    let ratio = max(far_p / n, 1.001);
-    return clamp(log2(max(z_lin, n) / n) / log2(ratio), 0.0, 1.0);
+    let n = max(abs(near_p), 0.01);
+    let f = max(abs(far_p), n * 1.001);
+    let ratio = max(f / n, 1.001);
+    return clamp(log2(max(abs(z_lin), n) / n) / log2(ratio), 0.0, 1.0);
 }
 
 fn upsample_ao_fast(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> f32 {
@@ -1368,15 +1417,29 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
     let ao_int = postfx.post_params_c.x;
     if (ao_int > 0.001) {
         let ao_val = upsample_ao_fast(in.local_uv, tex_uv);
-        let luma_hdr = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
-        let bright_keep = mix(1.0, 0.35, smoothstep(1.2, 4.5, luma_hdr));
-        let ao_shaped = pow(clamp(ao_val, 0.0, 1.0), max(ao_int, 0.0));
-        hdr = hdr * mix(1.0, ao_shaped, bright_keep);
+        let luma = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+        let ao_protect = smoothstep(0.6, 2.2, luma);
+        let eff_ao = mix(ao_val, 1.0, ao_protect * 0.65);
+        let ao_shaped = pow(clamp(eff_ao, 0.0, 1.0), max(ao_int, 0.0));
+        hdr = hdr * ao_shaped;
     }
 
     let bloom_int = postfx.post_params_b.z;
     if (bloom_int > 0.001) {
         hdr = hdr + max(textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb, vec3<f32>(0.0)) * bloom_int;
+    }
+
+    let vig_int = postfx.post_params_b.x;
+    if (vig_int > 0.001) {
+        let vp_span = max(vp_max - vp_min, postfx.texel_size);
+        let vp_px = vp_span / max(postfx.texel_size, vec2<f32>(1e-6));
+        let aspect = vp_px.x / max(vp_px.y, 1.0);
+        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
+        let vig_scale = mix(0.65, 1.25, 1.0 - clamp(postfx.post_params_b.y, 0.05, 1.0));
+        let r2 = dot(centered, centered) * (vig_scale * vig_scale);
+        let inv = 1.0 + r2;
+        let cos4 = 1.0 / (inv * inv);
+        hdr = hdr * mix(1.0, cos4, clamp(vig_int, 0.0, 1.0));
     }
 
     var col = apply_grade_and_tonemap(
@@ -1389,19 +1452,6 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
         postfx.post_params_c.w,
         postfx.post_params_d.z
     );
-
-    let vig_int = postfx.post_params_b.x;
-    if (vig_int > 0.001) {
-        let vp_span = max(vp_max - vp_min, postfx.texel_size);
-        let vp_px = vp_span / max(postfx.texel_size, vec2<f32>(1e-6));
-        let aspect = vp_px.x / max(vp_px.y, 1.0);
-        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
-        let vig_scale = mix(0.65, 1.25, 1.0 - clamp(postfx.post_params_b.y, 0.05, 1.0));
-        let r2 = dot(centered, centered) * (vig_scale * vig_scale);
-        let inv = 1.0 + r2;
-        let cos4 = 1.0 / (inv * inv);
-        col = col * mix(1.0, cos4, clamp(vig_int, 0.0, 1.0));
-    }
 
     let grain_int = postfx.post_params_c.y;
     if (grain_int > 0.001) {
@@ -1556,7 +1606,7 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
-    val = val * mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.62);
+    val = val * mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.24);
     let luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
     let sat_w = smoothstep(0.0, 0.12, luma) * (1.0 - smoothstep(0.72, 0.98, luma));
     val = clamp(mix(vec3<f32>(luma), val, mix(1.0, 1.35, sat_w)), vec3<f32>(0.0), vec3<f32>(1.0));
@@ -1741,9 +1791,10 @@ fn upsample_volumetric_fog(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> vec4<f32> 
 }
 
 fn pack_log_depth(z_lin: f32, near_p: f32, far_p: f32) -> f32 {
-    let n = max(near_p, 1e-4);
-    let ratio = max(far_p / n, 1.001);
-    return clamp(log2(max(z_lin, n) / n) / log2(ratio), 0.0, 1.0);
+    let n = max(abs(near_p), 0.01);
+    let f = max(abs(far_p), n * 1.001);
+    let ratio = max(f / n, 1.001);
+    return clamp(log2(max(abs(z_lin), n) / n) / log2(ratio), 0.0, 1.0);
 }
 
 fn upsample_ao(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> f32 {
@@ -1894,10 +1945,11 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     if (ao_int > 0.001) {
         let ao_val = upsample_ao(in.local_uv, tex_uv);
-        let luma_hdr = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
-        let bright_keep = mix(1.0, 0.35, smoothstep(1.2, 4.5, luma_hdr));
-        let ao_shaped = pow(clamp(ao_val, 0.0, 1.0), max(ao_int, 0.0));
-        hdr = hdr * mix(1.0, ao_shaped, bright_keep);
+        let luma = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+        let ao_protect = smoothstep(0.6, 2.2, luma);
+        let eff_ao = mix(ao_val, 1.0, ao_protect * 0.65);
+        let ao_shaped = pow(clamp(eff_ao, 0.0, 1.0), max(ao_int, 0.0));
+        hdr = hdr * ao_shaped;
     }
 
     if (vol.height_params.x > 0.5) {
@@ -1929,6 +1981,17 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         hdr = max(hdr * ratio, vec3<f32>(0.0));
     }
 
+    if (vig_int > 0.001) {
+        let vp_px = vp_span / max(tx, vec2<f32>(1e-6));
+        let aspect = vp_px.x / max(vp_px.y, 1.0);
+        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
+        let vig_scale = mix(0.65, 1.25, 1.0 - clamp(vig_smooth, 0.05, 1.0));
+        let r2 = dot(centered, centered) * (vig_scale * vig_scale);
+        let inv = 1.0 + r2;
+        let cos4 = 1.0 / (inv * inv);
+        hdr = hdr * mix(1.0, cos4, clamp(vig_int, 0.0, 1.0));
+    }
+
     var col = apply_grade_and_tonemap(
         hdr,
         tonemap_mode,
@@ -1939,17 +2002,6 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         tint,
         is_srgb_swapchain
     );
-
-    if (vig_int > 0.001) {
-        let vp_px = vp_span / max(tx, vec2<f32>(1e-6));
-        let aspect = vp_px.x / max(vp_px.y, 1.0);
-        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
-        let vig_scale = mix(0.65, 1.25, 1.0 - clamp(vig_smooth, 0.05, 1.0));
-        let r2 = dot(centered, centered) * (vig_scale * vig_scale);
-        let inv = 1.0 + r2;
-        let cos4 = 1.0 / (inv * inv);
-        col = col * mix(1.0, cos4, clamp(vig_int, 0.0, 1.0));
-    }
 
     if (grain_int > 0.001) {
         let g_luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -1997,8 +2049,11 @@ mod tests {
         }
         assert!(POSTFX_FAST_WGSL.contains("tonemap_mode <= 3.5"));
         assert!(POSTFX_WGSL.contains("tonemap_mode <= 3.5"));
-        assert!(POSTFX_FAST_WGSL.contains("mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.62)"));
-        assert!(POSTFX_WGSL.contains("mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.62)"));
+        assert!(POSTFX_FAST_WGSL.contains("mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.24)"));
+        assert!(POSTFX_WGSL.contains("mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.24)"));
+        assert!(GTAO_WGSL.contains("dot(n, view_v) < 0.0"));
+        assert!(GTAO_WGSL.contains("weight_sum"));
+        assert!(!AO_BLUR_WGSL.contains("(base_c.x + base_c.y) & 1"));
         assert!(POSTFX_FAST_WGSL.contains("mix(vec3<f32>(luma), val, mix(1.0, 1.35, sat_w))"));
         assert!(POSTFX_WGSL.contains("mix(vec3<f32>(luma), val, mix(1.0, 1.35, sat_w))"));
         assert!(!POSTFX_FAST_WGSL.contains("t_bloom_up"));
@@ -2016,6 +2071,7 @@ mod tests {
     fn postfx_uniforms_are_std140_aligned_and_srgb_helper_matches_formats() {
         assert_eq!(std::mem::size_of::<PostFxUniform>(), 144);
         assert_eq!(std::mem::size_of::<PostFxUniform>() % 16, 0);
+        assert_eq!(PostFxUniform::default().post_params_a[0], 1.0);
         assert_eq!(PostFxUniform::default().post_params_a[2], 1.0);
         assert_eq!(PostFxUniform::default().pre_transform_mat, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(std::mem::size_of::<BloomPassUniform>(), 48);

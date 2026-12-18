@@ -695,12 +695,12 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     );
     let spec_ibl = prefiltered * f_env * energy_comp;
 
-    let irradiance = eval_sh_irradiance(n) * 0.62;
+    let irradiance = eval_sh_irradiance(n) * 0.55;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
     let ibl = diff_ibl + spec_ibl;
-    var color = (direct + ibl) * 0.95 + emissive;
+    var color = (direct + ibl) + emissive;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
@@ -988,67 +988,11 @@ fn dir_to_oct_uv(dir: vec3<f32>) -> vec2<f32> {
     return clamp(oct * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
-fn clamp_hdr_finite(c: vec3<f32>) -> vec3<f32> {
-    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(64.0));
-    let ok = vec3<bool>(
-        clamped.x >= 0.0 && clamped.x <= 64.0,
-        clamped.y >= 0.0 && clamped.y <= 64.0,
-        clamped.z >= 0.0 && clamped.z <= 64.0,
-    );
-    return select(vec3<f32>(0.0), clamped, ok);
-}
-
-fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
-    let y = clamp(dir.y, -1.0, 1.0);
-    let horiz_xz = vec3<f32>(dir.x, 0.0, dir.z);
-    let horiz_len = length(horiz_xz);
-    let horiz_dir = select(vec3<f32>(1.0, 0.0, 0.0), horiz_xz / max(horiz_len, 1e-6), horiz_len > 1e-6);
-    let sh_y_base = scene.sh_irradiance[0].xyz * 0.2820948
-        - scene.sh_irradiance[6].xyz * 0.31539157
-        - scene.sh_irradiance[8].xyz * 0.54627424;
-    let sh_y_lin = scene.sh_irradiance[1].xyz * 0.48860252;
-    let zenith_sh = max(sh_y_base + sh_y_lin, vec3<f32>(0.0));
-    let ground_sh = max(sh_y_base - sh_y_lin, vec3<f32>(0.0));
-    let hx = horiz_dir.x;
-    let hz = horiz_dir.z;
-    let horizon_sh = max(
-        scene.sh_irradiance[0].xyz * 0.2820948
-            + scene.sh_irradiance[2].xyz * (0.48860252 * hz)
-            + scene.sh_irradiance[3].xyz * (0.48860252 * hx)
-            + scene.sh_irradiance[6].xyz * (0.31539157 * (3.0 * hz * hz - 1.0))
-            + scene.sh_irradiance[7].xyz * (1.0925485 * hx * hz)
-            + scene.sh_irradiance[8].xyz * (0.54627424 * hx * hx),
-        vec3<f32>(0.0),
-    );
-    let hemi_ambient = eval_sh_irradiance(dir) * (0.62 / 3.14159265);
-
-    let r = clamp(roughness, 0.04, 1.0);
-    let blur = r * r;
-    let crisp = 1.0 - smoothstep(0.04, 0.45, r);
-    let rough_mix = smoothstep(0.42, 0.88, r);
-
-    let zenith = zenith_sh * mix(0.30, 0.62, crisp);
-    let horizon = horizon_sh * mix(0.34, 0.76, crisp);
-    let ground = ground_sh * mix(0.26, 0.14, crisp);
-
-    let up_col = mix(horizon, zenith, pow(max(clamp(y, 0.0, 1.0), 1e-5), mix(0.34, 1.12, blur)));
-    let down_col = mix(horizon * mix(0.18, 0.42, blur), ground, pow(max(clamp(-y, 0.0, 1.0), 1e-5), 0.28));
-    let band_edge = mix(0.012, 0.38, blur);
-    let blend = smoothstep(-band_edge, band_edge, y);
-    var env = mix(down_col, up_col, blend);
-
-    let horizon_band = exp(-abs(y) * mix(22.0, 2.4, blur)) * crisp;
-    let sky_sheen = smoothstep(0.15, 0.85, y) * crisp * 0.22;
-    env = env + horizon * horizon_band * 0.95 + zenith * sky_sheen;
-
-    let sun_dot = max(dot(dir, sun_dir), 0.0);
-    let disk_pow = mix(520.0, 10.0, pow(max(r, 1e-5), 0.72));
-    let halo_pow = mix(38.0, 3.0, r);
-    let sun_disk = pow(max(sun_dot, 1e-5), disk_pow) * mix(11.5, 0.18, smoothstep(0.04, 0.52, r));
-    let sun_halo = pow(max(sun_dot, 1e-5), halo_pow) * mix(1.55, 0.16, r);
-    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.48;
-
-    return mix(env, hemi_ambient + scene.sun_color.xyz * (sun_halo * 0.22 * (1.0 - rough_mix * 0.65)), rough_mix);
+fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
+    if (any(v != v)) {
+        return vec3<f32>(0.0);
+    }
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(64.0));
 }
 
 fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
@@ -1209,6 +1153,25 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
     let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
 
+    var albedo = in.base_color * material.albedo_tint.rgb;
+    if (material.pbr_params.w > 0.5) {
+        albedo = albedo * in.vertex_color;
+    }
+    var albedo_alpha = material.albedo_tint.a * material.alpha_params.x;
+    if (material.tex_flags.x > 0.5) {
+        let albedo_sample = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset);
+        albedo = albedo * albedo_sample.rgb;
+        albedo_alpha = albedo_alpha * albedo_sample.a;
+    }
+
+    let alpha_mode = material.alpha_params.y;
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (albedo_alpha < material.alpha_params.z) {
+            discard;
+        }
+    }
+    let out_alpha = select(1.0, clamp(albedo_alpha, 0.0, 1.0), alpha_mode > 1.5);
+
     var n = n_geom;
     if (material.tex_flags.z > 0.5) {
         let normal_scale = clamp(material.pbr_params.x, 0.0, 4.0);
@@ -1219,17 +1182,6 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let map_z = sqrt(max(1.0 - dot(clamped_xy, clamped_xy), 1e-4));
         let map_n = vec3<f32>(clamped_xy, map_z);
         n = perturb_normal(n_geom, in.world_pos, mat_uv, map_n);
-    }
-
-    var albedo = in.base_color * material.albedo_tint.rgb;
-    if (material.pbr_params.w > 0.5) {
-        albedo = albedo * in.vertex_color;
-    }
-    var albedo_alpha = material.albedo_tint.a * material.alpha_params.x;
-    if (material.tex_flags.x > 0.5) {
-        let albedo_sample = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset);
-        albedo = albedo * albedo_sample.rgb;
-        albedo_alpha = albedo_alpha * albedo_sample.a;
     }
 
     var emissive_sample = vec3<f32>(1.0);
@@ -1277,14 +1229,6 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         wire_edge_n = length(fwidth(n_geom));
         wire_edge_p = length(fwidth(in.world_pos));
     }
-
-    let alpha_mode = material.alpha_params.y;
-    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
-        if (albedo_alpha < material.alpha_params.z) {
-            discard;
-        }
-    }
-    let out_alpha = select(1.0, clamp(albedo_alpha, 0.0, 1.0), alpha_mode > 1.5);
 
     let mat_emit_strength = max(material.emission_color_strength.w, 0.0);
     var emission = vec3<f32>(0.0);
@@ -1470,13 +1414,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     let r_dir = reflect(-v, n);
-    let analytic_ibl = sample_sky_ibl(r_dir, rough, l);
-    let sky_env_rgb = max(
+    let prefiltered = max(
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    let sky_env_peak = max(sky_env_rgb.r, max(sky_env_rgb.g, sky_env_rgb.b));
-    let prefiltered = select(analytic_ibl, sky_env_rgb, sky_env_peak > 1e-4);
     let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
     let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
     let gf_x2 = gf_x * gf_x;
@@ -1487,17 +1428,20 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         vec3<f32>(0.0),
         vec3<f32>(1.0)
     );
-    let spec_occ = clamp(pow(max(n_dot_v + mat_ao, 1e-5), exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
+    var spec_occ: f32 = 1.0;
+    if (mat_ao < 0.999) {
+        spec_occ = clamp(pow(max(n_dot_v + mat_ao, 1e-5), exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
+    }
     let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
     let horizon_occ = horiz_r * horiz_r;
     var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
 
-    var irradiance = eval_sh_irradiance(n) * 0.62;
+    var irradiance = eval_sh_irradiance(n) * 0.55;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance * mat_ao;
 
     let ibl = diff_ibl + spec_ibl;
-    var color = (direct + ibl) * 0.95 + emission;
+    var color = (direct + ibl) + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
@@ -2098,67 +2042,11 @@ fn dir_to_oct_uv(dir: vec3<f32>) -> vec2<f32> {
     return clamp(oct * 0.5 + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
 }
 
-fn clamp_hdr_finite(c: vec3<f32>) -> vec3<f32> {
-    let clamped = clamp(c, vec3<f32>(0.0), vec3<f32>(64.0));
-    let ok = vec3<bool>(
-        clamped.x >= 0.0 && clamped.x <= 64.0,
-        clamped.y >= 0.0 && clamped.y <= 64.0,
-        clamped.z >= 0.0 && clamped.z <= 64.0,
-    );
-    return select(vec3<f32>(0.0), clamped, ok);
-}
-
-fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
-    let y = clamp(dir.y, -1.0, 1.0);
-    let horiz_xz = vec3<f32>(dir.x, 0.0, dir.z);
-    let horiz_len = length(horiz_xz);
-    let horiz_dir = select(vec3<f32>(1.0, 0.0, 0.0), horiz_xz / max(horiz_len, 1e-6), horiz_len > 1e-6);
-    let sh_y_base = scene.sh_irradiance[0].xyz * 0.2820948
-        - scene.sh_irradiance[6].xyz * 0.31539157
-        - scene.sh_irradiance[8].xyz * 0.54627424;
-    let sh_y_lin = scene.sh_irradiance[1].xyz * 0.48860252;
-    let zenith_sh = max(sh_y_base + sh_y_lin, vec3<f32>(0.0));
-    let ground_sh = max(sh_y_base - sh_y_lin, vec3<f32>(0.0));
-    let hx = horiz_dir.x;
-    let hz = horiz_dir.z;
-    let horizon_sh = max(
-        scene.sh_irradiance[0].xyz * 0.2820948
-            + scene.sh_irradiance[2].xyz * (0.48860252 * hz)
-            + scene.sh_irradiance[3].xyz * (0.48860252 * hx)
-            + scene.sh_irradiance[6].xyz * (0.31539157 * (3.0 * hz * hz - 1.0))
-            + scene.sh_irradiance[7].xyz * (1.0925485 * hx * hz)
-            + scene.sh_irradiance[8].xyz * (0.54627424 * hx * hx),
-        vec3<f32>(0.0),
-    );
-    let hemi_ambient = eval_sh_irradiance(dir) * (0.62 / 3.14159265);
-
-    let r = clamp(roughness, 0.04, 1.0);
-    let blur = r * r;
-    let crisp = 1.0 - smoothstep(0.04, 0.45, r);
-    let rough_mix = smoothstep(0.42, 0.88, r);
-
-    let zenith = zenith_sh * mix(0.30, 0.62, crisp);
-    let horizon = horizon_sh * mix(0.34, 0.76, crisp);
-    let ground = ground_sh * mix(0.26, 0.14, crisp);
-
-    let up_col = mix(horizon, zenith, pow(max(clamp(y, 0.0, 1.0), 1e-5), mix(0.34, 1.12, blur)));
-    let down_col = mix(horizon * mix(0.18, 0.42, blur), ground, pow(max(clamp(-y, 0.0, 1.0), 1e-5), 0.28));
-    let band_edge = mix(0.012, 0.38, blur);
-    let blend = smoothstep(-band_edge, band_edge, y);
-    var env = mix(down_col, up_col, blend);
-
-    let horizon_band = exp(-abs(y) * mix(22.0, 2.4, blur)) * crisp;
-    let sky_sheen = smoothstep(0.15, 0.85, y) * crisp * 0.22;
-    env = env + horizon * horizon_band * 0.95 + zenith * sky_sheen;
-
-    let sun_dot = max(dot(dir, sun_dir), 0.0);
-    let disk_pow = mix(520.0, 10.0, pow(max(r, 1e-5), 0.72));
-    let halo_pow = mix(38.0, 3.0, r);
-    let sun_disk = pow(max(sun_dot, 1e-5), disk_pow) * mix(11.5, 0.18, smoothstep(0.04, 0.52, r));
-    let sun_halo = pow(max(sun_dot, 1e-5), halo_pow) * mix(1.55, 0.16, r);
-    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.48;
-
-    return mix(env, hemi_ambient + scene.sun_color.xyz * (sun_halo * 0.22 * (1.0 - rough_mix * 0.65)), rough_mix);
+fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
+    if (any(v != v)) {
+        return vec3<f32>(0.0);
+    }
+    return clamp(v, vec3<f32>(0.0), vec3<f32>(64.0));
 }
 
 fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
@@ -2319,6 +2207,25 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
     let lod_bias_offset = clamp(material.channel_params.z, -16.0, 15.99);
 
+    var albedo = in.base_color * material.albedo_tint.rgb;
+    if (material.pbr_params.w > 0.5) {
+        albedo = albedo * in.vertex_color;
+    }
+    var albedo_alpha = material.albedo_tint.a * material.alpha_params.x;
+    if (material.tex_flags.x > 0.5) {
+        let albedo_sample = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset);
+        albedo = albedo * albedo_sample.rgb;
+        albedo_alpha = albedo_alpha * albedo_sample.a;
+    }
+
+    let alpha_mode = material.alpha_params.y;
+    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
+        if (albedo_alpha < material.alpha_params.z) {
+            discard;
+        }
+    }
+    let out_alpha = select(1.0, clamp(albedo_alpha, 0.0, 1.0), alpha_mode > 1.5);
+
     var n = n_geom;
     if (material.tex_flags.z > 0.5) {
         let normal_scale = clamp(material.pbr_params.x, 0.0, 4.0);
@@ -2329,17 +2236,6 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let map_z = sqrt(max(1.0 - dot(clamped_xy, clamped_xy), 1e-4));
         let map_n = vec3<f32>(clamped_xy, map_z);
         n = perturb_normal(n_geom, in.world_pos, mat_uv, map_n);
-    }
-
-    var albedo = in.base_color * material.albedo_tint.rgb;
-    if (material.pbr_params.w > 0.5) {
-        albedo = albedo * in.vertex_color;
-    }
-    var albedo_alpha = material.albedo_tint.a * material.alpha_params.x;
-    if (material.tex_flags.x > 0.5) {
-        let albedo_sample = textureSampleBias(albedo_tex, mat_sampler, mat_uv, lod_bias_offset);
-        albedo = albedo * albedo_sample.rgb;
-        albedo_alpha = albedo_alpha * albedo_sample.a;
     }
 
     var emissive_sample = vec3<f32>(1.0);
@@ -2387,14 +2283,6 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         wire_edge_n = length(fwidth(n_geom));
         wire_edge_p = length(fwidth(in.world_pos));
     }
-
-    let alpha_mode = material.alpha_params.y;
-    if (alpha_mode > 0.5 && alpha_mode < 1.5) {
-        if (albedo_alpha < material.alpha_params.z) {
-            discard;
-        }
-    }
-    let out_alpha = select(1.0, clamp(albedo_alpha, 0.0, 1.0), alpha_mode > 1.5);
 
     let mat_emit_strength = max(material.emission_color_strength.w, 0.0);
     var emission = vec3<f32>(0.0);
@@ -2580,13 +2468,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     let r_dir = reflect(-v, n);
-    let analytic_ibl = sample_sky_ibl(r_dir, rough, l);
-    let sky_env_rgb = max(
+    let prefiltered = max(
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
-    let sky_env_peak = max(sky_env_rgb.r, max(sky_env_rgb.g, sky_env_rgb.b));
-    let prefiltered = select(analytic_ibl, sky_env_rgb, sky_env_peak > 1e-4);
     let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
     let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
     let gf_x2 = gf_x * gf_x;
@@ -2597,17 +2482,20 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         vec3<f32>(0.0),
         vec3<f32>(1.0)
     );
-    let spec_occ = clamp(pow(max(n_dot_v + mat_ao, 1e-5), exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
+    var spec_occ: f32 = 1.0;
+    if (mat_ao < 0.999) {
+        spec_occ = clamp(pow(max(n_dot_v + mat_ao, 1e-5), exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
+    }
     let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
     let horizon_occ = horiz_r * horiz_r;
     var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
 
-    var irradiance = eval_sh_irradiance(n) * 0.62;
+    var irradiance = eval_sh_irradiance(n) * 0.55;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance * mat_ao;
 
     let ibl = diff_ibl + spec_ibl;
-    var color = (direct + ibl) * 0.95 + emission;
+    var color = (direct + ibl) + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);

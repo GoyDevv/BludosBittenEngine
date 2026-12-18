@@ -195,7 +195,7 @@ impl Default for StudioSettings {
             shadow_bias: 0.0001,
             bloom_enabled: true,
             bloom_intensity: 0.35,
-            tonemap_mode: 0,
+            tonemap_mode: 1,
             exposure: 1.0,
             msaa_samples: 1,
             vsync_mailbox: true,

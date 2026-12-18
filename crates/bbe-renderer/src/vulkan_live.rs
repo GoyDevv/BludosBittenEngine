@@ -8,6 +8,7 @@ use crate::gizmo_mesh::{
 use crate::mesh::{
     AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, MaterialCullMode, PositionVertex,
     PrimitiveShape, SkinVertex, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
+    srgb_to_linear_rgb,
 };
 use crate::pbr_shader::{
     DEBUG_LINE_WGSL, DEPTH_PREPASS_SKINNED_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL,
@@ -20,8 +21,8 @@ use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWr
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
     POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, VOLUMETRIC_BLUR_WGSL, VOLUMETRIC_MARCH_WGSL,
-    VolumetricUniform, is_srgb_format, select_ao_packed_format, select_hdr_format,
-    select_sampled_depth_format, select_volumetric_format,
+    VolumetricUniform, is_srgb_format, select_ao_packed_format, select_bloom_hdr_format,
+    select_hdr_format, select_sampled_depth_format, select_volumetric_format,
 };
 use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandwidth_bytes};
 use crate::quirks::{DeviceQuirks, DeviceTier};
@@ -298,12 +299,13 @@ impl PbrMaterialUniform {
         has_metallic_tex: bool,
         has_roughness_tex: bool,
     ) -> Self {
+        let lin_emission = srgb_to_linear_rgb(mat.emission_color);
         Self {
             albedo_tint: [1.0, 1.0, 1.0, 1.0],
             emission_color_strength: [
-                mat.emission_color[0].max(0.0),
-                mat.emission_color[1].max(0.0),
-                mat.emission_color[2].max(0.0),
+                lin_emission[0],
+                lin_emission[1],
+                lin_emission[2],
                 mat.emission_strength.max(0.0),
             ],
             tex_flags: [
@@ -671,7 +673,7 @@ impl Default for LiveSceneParams {
         Self {
             time_of_day_hours: 10.5,
             turbidity: 2.0,
-            exposure: 0.95,
+            exposure: 1.0,
             sky_mode: 1,
             sun_enabled: true,
             sun_intensity: 1.0,
@@ -696,11 +698,11 @@ impl Default for LiveSceneParams {
             is_ortho: false,
             shading_mode: 0,
             snap_enabled: false,
-            tonemap_mode: 0,
+            tonemap_mode: 1,
             pp_exposure: 1.0,
             contrast: 1.03,
             saturation: 1.04,
-            vignette_intensity: 0.14,
+            vignette_intensity: 0.12,
             vignette_smoothness: 0.70,
             bloom_intensity: 0.08,
             bloom_threshold: 1.05,
@@ -787,14 +789,14 @@ impl LiveSceneParams {
 
         let sun_factor = ((sun_y + 0.08) / 0.38).clamp(0.0, 1.0);
         let warm_horizon = Vec3::new(1.0, 0.52, 0.24);
-        let noon_white = Vec3::new(1.0, 0.95, 0.88);
+        let noon_white = Vec3::new(1.0, 0.97, 0.93);
         let sun_color = warm_horizon.lerp(noon_white, sun_y.clamp(0.0, 1.0).powf(0.55));
 
         let moon_y = moon_dir.y;
         let moon_factor = ((moon_y + 0.05) / 0.35).clamp(0.0, 1.0);
         let moon_color = Vec3::new(0.55, 0.68, 0.96);
 
-        let user_sun_tint = Vec3::from_array(self.sun_color).max(Vec3::ZERO);
+        let user_sun_tint = Vec3::from_array(srgb_to_linear_rgb(self.sun_color));
         let scale = self.sun_intensity.max(0.0);
         let (active_light_dir, active_light_color) = if !self.sun_enabled {
             (if is_day { sun_dir } else { moon_dir }, Vec3::ZERO)
@@ -856,8 +858,8 @@ impl LiveSceneParams {
             sun_intensity: if self.sun_enabled { 22.0 } else { 8.0 },
             turbidity: (turbidity * (0.55 + self.atmosphere_density.clamp(0.0, 1.0))).clamp(1.0, 10.0),
             mie_g: (0.65 + self.atmosphere_density.clamp(0.0, 1.0) * 0.22).clamp(0.4, 0.92),
-            ground_albedo: Vec3::new(0.18, 0.16, 0.14),
-            exposure: (0.25 * self.exposure.max(0.05)).max(0.01),
+            ground_albedo: Vec3::new(0.22, 0.23, 0.25),
+            exposure: (0.42 * self.exposure.max(0.05)).max(0.01),
             sky_mode: self.sky_mode,
         }
     }
@@ -867,6 +869,7 @@ impl LiveSceneParams {
             || (self.turbidity - prev.turbidity).abs() > 1e-3
             || (self.sun_angle_deg - prev.sun_angle_deg).abs() > 1e-2
             || (self.atmosphere_density - prev.atmosphere_density).abs() > 1e-3
+            || (self.exposure * 1000.0).round() as i32 != (prev.exposure * 1000.0).round() as i32
             || self.sky_mode != prev.sky_mode
             || self.sun_enabled != prev.sun_enabled
     }
@@ -1490,18 +1493,20 @@ impl ObjectPushConstants {
     }
 
     pub fn for_custom_object_with_model(obj: &LiveSceneObject, model: &Mat4) -> Self {
+        let lin_base = srgb_to_linear_rgb(obj.base_color);
+        let lin_emissive = srgb_to_linear_rgb(obj.emissive);
         Self {
             model: model.to_cols_array_2d(),
             base_color_metallic: [
-                obj.base_color[0],
-                obj.base_color[1],
-                obj.base_color[2],
+                lin_base[0],
+                lin_base[1],
+                lin_base[2],
                 obj.metallic,
             ],
             emissive_roughness: [
-                obj.emissive[0],
-                obj.emissive[1],
-                obj.emissive[2],
+                lin_emissive[0],
+                lin_emissive[1],
+                lin_emissive[2],
                 obj.roughness,
             ],
             obj_flags: [if obj.receive_shadows { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
@@ -1516,12 +1521,13 @@ impl ObjectPushConstants {
 
     pub fn for_custom_object_with_overlay(obj: &LiveSceneObject, ov: &SceneObjectMaterial) -> Self {
         let (model, _, _) = object_transform_matrices(obj);
+        let lin_base = srgb_to_linear_rgb(ov.base_color);
         Self {
             model: model.to_cols_array_2d(),
             base_color_metallic: [
-                ov.base_color[0],
-                ov.base_color[1],
-                ov.base_color[2],
+                lin_base[0],
+                lin_base[1],
+                lin_base[2],
                 ov.metallic,
             ],
             emissive_roughness: [0.0, 0.0, 0.0, ov.roughness],
@@ -1531,12 +1537,13 @@ impl ObjectPushConstants {
     }
 
     pub fn for_primitive_overlay(ov: &SceneObjectMaterial) -> Self {
+        let lin_base = srgb_to_linear_rgb(ov.base_color);
         Self {
             model: Mat4::IDENTITY.to_cols_array_2d(),
             base_color_metallic: [
-                ov.base_color[0],
-                ov.base_color[1],
-                ov.base_color[2],
+                lin_base[0],
+                lin_base[1],
+                lin_base[2],
                 ov.metallic,
             ],
             emissive_roughness: [0.0, 0.0, 0.0, ov.roughness],
@@ -1719,6 +1726,7 @@ pub struct VulkanLiveRenderer {
     last_timings: FrameTimings,
     surface_format: vk::SurfaceFormatKHR,
     hdr_format: vk::Format,
+    bloom_format: vk::Format,
     ao_format: vk::Format,
     vol_format: vk::Format,
     depth_format: vk::Format,
@@ -2084,6 +2092,8 @@ impl VulkanLiveRenderer {
         let outline_spv = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline")?;
         let outline_alpha_spv =
             compile_wgsl(OUTLINE_ALPHA_WGSL, "vs_outline_alpha", "fs_outline_alpha")?;
+        let pbr_skinned_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_SKINNED_WGSL);
+        let pbr_skinned_opaque_spv = compile_wgsl_spirv(&pbr_skinned_opaque_src)?;
         let pbr_skinned_spv = compile_wgsl_spirv(PBR_TEXTURED_SKINNED_WGSL)?;
         let depth_prepass_skinned_spv = compile_wgsl_spirv(DEPTH_PREPASS_SKINNED_WGSL)?;
         let shadow_skinned_spv = compile_wgsl_spirv(LIVE_SHADOW_SKINNED_WGSL)?;
@@ -2161,10 +2171,7 @@ impl VulkanLiveRenderer {
         let supports_wireframe = supported_features.fill_mode_non_solid == vk::TRUE;
         let supports_anisotropy = supported_features.sampler_anisotropy != 0;
         let max_anisotropy = if supports_anisotropy {
-            let tier_cap = match quirks.tier {
-                DeviceTier::Low => 4.0f32,
-                DeviceTier::Mid | DeviceTier::Flagship => 8.0f32,
-            };
+            let tier_cap = quirks.max_anisotropy();
             physical_device_properties
                 .limits
                 .max_sampler_anisotropy
@@ -2242,9 +2249,11 @@ impl VulkanLiveRenderer {
         let shadow_depth_format = select_shadow_depth_format(
             &instance,
             physical_device,
-            quirks.tier == DeviceTier::Low,
+            quirks.prefer_16bit_shadows(),
         );
         let hdr_format = select_hdr_format(&instance, physical_device, quirks.use_r11g11b10f_hdr);
+        let bloom_format =
+            select_bloom_hdr_format(&instance, physical_device, quirks.use_r11g11b10f_hdr);
         let ao_format = select_ao_packed_format(&instance, physical_device);
         let vol_format = select_volumetric_format(&instance, physical_device);
         let depth_format =
@@ -2279,7 +2288,7 @@ impl VulkanLiveRenderer {
             depth_format,
             vk::AttachmentStoreOp::STORE,
         )?;
-        let bloom_rp = create_postfx_overwrite_render_pass(&device, hdr_format)?;
+        let bloom_rp = create_postfx_overwrite_render_pass(&device, bloom_format)?;
         let ao_rp = create_ao_render_pass(&device, ao_format)?;
         let vol_rp = create_postfx_overwrite_render_pass(&device, vol_format)?;
         let swapchain_rp =
@@ -2352,7 +2361,8 @@ impl VulkanLiveRenderer {
         };
 
         let init_vp = resolve_viewport_3d(initial_params.viewport_rect_px, logical_extent);
-        let hdr_extent = compute_hdr_extent(init_vp, logical_extent, initial_params.render_scale);
+        let init_render_scale = effective_render_scale(initial_params.render_scale, &quirks);
+        let hdr_extent = compute_hdr_extent(init_vp, logical_extent, init_render_scale);
 
         let (hdr_color_img, hdr_depth_img, hdr_depth_transient_img, scene_fb_discard, scene_fb_store) =
             create_offscreen_scene_target(
@@ -2372,7 +2382,7 @@ impl VulkanLiveRenderer {
                 physical_device,
                 &device,
                 bloom_rp,
-                hdr_format,
+                bloom_format,
                 hdr_extent,
             )?;
 
@@ -2853,7 +2863,7 @@ impl VulkanLiveRenderer {
         let shadow_sampler = create_shadow_sampler(&device)?;
         let shadow_compare_sampler = create_shadow_compare_sampler(&device)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
-        let sky_env_sampler = create_sky_env_sampler(&device)?;
+        let sky_env_sampler = create_sky_env_sampler(&device, quirks.use_nearest_sky_env_mips())?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
 
         let pbr_bindings = [
@@ -3713,6 +3723,7 @@ impl VulkanLiveRenderer {
             &volumetric_ubos,
             shadow_img.view,
             shadow_compare_sampler,
+            quirks.compact_mobile_bloom(),
         );
 
         let pbr_layouts = [pbr_ds_layout, material_ds_layout];
@@ -3857,6 +3868,7 @@ impl VulkanLiveRenderer {
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
         let outline_mod = create_shader_module(&device, &outline_spv.spirv)?;
         let outline_alpha_mod = create_shader_module(&device, &outline_alpha_spv.spirv)?;
+        let pbr_skinned_opaque_mod = create_shader_module(&device, &pbr_skinned_opaque_spv)?;
         let pbr_skinned_mod = create_shader_module(&device, &pbr_skinned_spv)?;
         let depth_prepass_skinned_mod = create_shader_module(&device, &depth_prepass_skinned_spv)?;
         let shadow_skinned_mod = create_shader_module(&device, &shadow_skinned_spv)?;
@@ -4119,7 +4131,7 @@ impl VulkanLiveRenderer {
             pipeline_cache,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_skinned_mod,
+            pbr_skinned_opaque_mod,
             vk::CullModeFlags::BACK,
             false,
             vk::PolygonMode::FILL,
@@ -4130,7 +4142,7 @@ impl VulkanLiveRenderer {
             pipeline_cache,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_skinned_mod,
+            pbr_skinned_opaque_mod,
             vk::CullModeFlags::FRONT,
             false,
             vk::PolygonMode::FILL,
@@ -4141,7 +4153,7 @@ impl VulkanLiveRenderer {
             pipeline_cache,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_skinned_mod,
+            pbr_skinned_opaque_mod,
             vk::CullModeFlags::NONE,
             false,
             vk::PolygonMode::FILL,
@@ -4219,7 +4231,7 @@ impl VulkanLiveRenderer {
                 pipeline_cache,
                 scene_rp_depth_discard,
                 pbr_pipeline_layout,
-                pbr_skinned_mod,
+                pbr_skinned_opaque_mod,
                 vk::CullModeFlags::NONE,
                 false,
                 vk::PolygonMode::LINE,
@@ -4392,6 +4404,7 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(grid_mod, None);
             device.destroy_shader_module(outline_mod, None);
             device.destroy_shader_module(outline_alpha_mod, None);
+            device.destroy_shader_module(pbr_skinned_opaque_mod, None);
             device.destroy_shader_module(pbr_skinned_mod, None);
             device.destroy_shader_module(depth_prepass_skinned_mod, None);
             device.destroy_shader_module(shadow_skinned_mod, None);
@@ -4456,6 +4469,7 @@ impl VulkanLiveRenderer {
             last_timings: FrameTimings::default(),
             surface_format,
             hdr_format,
+            bloom_format,
             ao_format,
             vol_format,
             depth_format,
@@ -5129,7 +5143,11 @@ impl VulkanLiveRenderer {
         );
 
         let vp = resolve_viewport_3d(self.params.viewport_rect_px, new_logical_extent);
-        let desired_hdr = compute_hdr_extent(vp, new_logical_extent, self.params.render_scale);
+        let desired_hdr = compute_hdr_extent(
+            vp,
+            new_logical_extent,
+            effective_render_scale(self.params.render_scale, &self.quirks),
+        );
         self.recreate_offscreen_targets(desired_hdr)?;
         Ok(())
     }
@@ -5163,7 +5181,7 @@ impl VulkanLiveRenderer {
                 self.physical_device,
                 &self.device,
                 self.bloom_rp,
-                self.hdr_format,
+                self.bloom_format,
                 new_hdr_extent,
             )?;
         let (new_ao_raw, new_ao_blur, new_ao_extent, new_ao_raw_fb, new_ao_blur_fb) =
@@ -5313,6 +5331,7 @@ impl VulkanLiveRenderer {
             &self.volumetric_ubos,
             self.shadow_img.view,
             self.shadow_compare_sampler,
+            self.quirks.compact_mobile_bloom(),
         );
         Ok(())
     }
@@ -5610,8 +5629,9 @@ impl VulkanLiveRenderer {
         }
 
         let viewport_3d = resolve_viewport_3d(self.params.viewport_rect_px, self.logical_extent);
+        let eff_render_scale = effective_render_scale(self.params.render_scale, &self.quirks);
         let desired_hdr_extent =
-            compute_hdr_extent(viewport_3d, self.logical_extent, self.params.render_scale);
+            compute_hdr_extent(viewport_3d, self.logical_extent, eff_render_scale);
         if desired_hdr_extent != self.hdr_extent {
             self.recreate_offscreen_targets(desired_hdr_extent)?;
         }
@@ -5678,7 +5698,7 @@ impl VulkanLiveRenderer {
                     &self.device,
                     self.hdr_extent.width.max(1),
                     self.hdr_extent.height.max(1),
-                    self.hdr_format,
+                    self.bloom_format,
                     vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
                     vk::ImageAspectFlags::COLOR,
                 )?;
@@ -5820,6 +5840,7 @@ impl VulkanLiveRenderer {
                 self.hdr_extent,
                 &self.bloom_extents,
                 [0.0, 0.0, 1.0, 1.0],
+                self.quirks.compact_mobile_bloom(),
             );
             write_buffer_data(&self.device, &self.bloom_ubos[fi], &bloom_packed)?;
         }
@@ -6145,7 +6166,7 @@ impl VulkanLiveRenderer {
         if has_any_outlines && viewport_3d.is_some() {
             let thickness_px = (2.4
                 * self.params.ui_pixels_per_point.clamp(1.0, 4.0)
-                * self.params.render_scale)
+                * eff_render_scale)
                 .clamp(3.8, 9.5);
             let outline_vis = OutlineUniform {
                 view_proj: scene_u.view_proj,
@@ -8797,7 +8818,13 @@ impl VulkanLiveRenderer {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 10);
                         self.timestamp_pass_written[fi][5] = true;
                     }
-                    for m in 0..BLOOM_MIP_COUNT {
+                    let compact_bloom = self.quirks.compact_mobile_bloom();
+                    let bloom_down_passes = if compact_bloom {
+                        BLOOM_MIP_COUNT - 1
+                    } else {
+                        BLOOM_MIP_COUNT
+                    };
+                    for m in 0..bloom_down_passes {
                         let ext = self.bloom_extents[m];
                         let b_vp = [vk::Viewport {
                             x: 0.0,
@@ -8839,8 +8866,13 @@ impl VulkanLiveRenderer {
                         self.device.cmd_end_render_pass(cmd);
                     }
 
-                    for step in 0..BLOOM_UP_COUNT {
-                        let dst_mip = (BLOOM_MIP_COUNT - 2) - step;
+                    let bloom_up_passes = if compact_bloom { 1 } else { BLOOM_UP_COUNT };
+                    for step in 0..bloom_up_passes {
+                        let dst_mip = if compact_bloom {
+                            0
+                        } else {
+                            (BLOOM_MIP_COUNT - 2) - step
+                        };
                         let ext = self.bloom_extents[dst_mip];
                         let b_vp = [vk::Viewport {
                             x: 0.0,
@@ -10899,6 +10931,15 @@ fn build_collider_wireframe_lines(colliders: &[DebugWireframeCollider]) -> Vec<G
     out
 }
 
+fn effective_render_scale(requested_scale: f32, quirks: &DeviceQuirks) -> f32 {
+    let clamped = requested_scale.clamp(0.5, 1.0);
+    if (clamped - 1.0).abs() < 1e-4 {
+        quirks.default_render_scale_cap()
+    } else {
+        clamped
+    }
+}
+
 fn compute_hdr_extent(
     viewport_3d: Option<(vk::Viewport, vk::Rect2D)>,
     swapchain_extent: vk::Extent2D,
@@ -11102,7 +11143,6 @@ fn build_uniforms_with_local_shadows_into(
     let exposure = params.exposure.max(0.05);
     let gi_scale = exposure;
     let mut scaled_sh = *sky_sh;
-    scaled_sh.scale(gi_scale);
     if !cel.is_day {
         let night_ambient = Vec3::new(0.08, 0.12, 0.24) * gi_scale;
         scaled_sh.coeffs[0] += night_ambient;
@@ -11309,10 +11349,11 @@ fn build_uniforms_with_local_shadows_into(
         } else {
             light_cull_spheres[idx] = point_lights_pos_range[idx];
         }
+        let lin_light_col = srgb_to_linear_rgb(light.color);
         point_lights_color_int[idx] = [
-            light.color[0].max(0.0) * intensity_exp,
-            light.color[1].max(0.0) * intensity_exp,
-            light.color[2].max(0.0) * intensity_exp,
+            lin_light_col[0] * intensity_exp,
+            lin_light_col[1] * intensity_exp,
+            lin_light_col[2] * intensity_exp,
             f32::from_bits(flags),
         ];
         point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, spot_scale];
@@ -11352,10 +11393,11 @@ fn build_uniforms_with_local_shadows_into(
         params.motion_blur_shutter.clamp(0.05, 1.0),
     ];
 
+    let lin_fog = srgb_to_linear_rgb(params.fog_color);
     let fog_color_density = [
-        params.fog_color[0].max(0.0),
-        params.fog_color[1].max(0.0),
-        params.fog_color[2].max(0.0),
+        lin_fog[0],
+        lin_fog[1],
+        lin_fog[2],
         if params.fog_enabled {
             params.fog_density.max(0.0)
         } else {
@@ -11664,6 +11706,7 @@ fn build_bloom_pass_ubo_bytes(
     extent: vk::Extent2D,
     bloom_extents: &[vk::Extent2D; BLOOM_MIP_COUNT],
     viewport_uv_min_max: [f32; 4],
+    compact_bloom: bool,
 ) -> [u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE] {
     let mut buf = [0u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE];
     let threshold = params.bloom_threshold.clamp(0.1, 3.0);
@@ -11688,7 +11731,11 @@ fn build_bloom_pass_ubo_bytes(
         };
     }
     for step in 0..BLOOM_UP_COUNT {
-        let src_mip = (BLOOM_MIP_COUNT - 1) - step;
+        let src_mip = if compact_bloom && step == 0 {
+            BLOOM_MIP_COUNT - 2
+        } else {
+            (BLOOM_MIP_COUNT - 1) - step
+        };
         let src_ext = bloom_extents[src_mip];
         passes[BLOOM_MIP_COUNT + step] = BloomPassUniform {
             src_texel_size: [1.0 / src_ext.width.max(1) as f32, 1.0 / src_ext.height.max(1) as f32],
@@ -11735,6 +11782,7 @@ fn update_multipass_descriptor_sets(
     volumetric_ubos: &[BufferAlloc; FRAMES_IN_FLIGHT],
     shadow_view: vk::ImageView,
     shadow_sampler: vk::Sampler,
+    compact_bloom: bool,
 ) {
     let smp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
     let shadow_smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_sampler)];
@@ -11916,8 +11964,14 @@ fn update_multipass_descriptor_sets(
         }
 
         for step in 0..BLOOM_UP_COUNT {
-            let dst_mip = (BLOOM_MIP_COUNT - 2) - step;
-            let src_info = if step == 0 {
+            let dst_mip = if compact_bloom && step == 0 {
+                0
+            } else {
+                (BLOOM_MIP_COUNT - 2) - step
+            };
+            let src_info = if compact_bloom && step == 0 {
+                &bloom_infos[BLOOM_MIP_COUNT - 2]
+            } else if step == 0 {
                 &bloom_infos[BLOOM_MIP_COUNT - 1]
             } else {
                 &bloom_up_infos[dst_mip + 1]
@@ -12763,11 +12817,19 @@ fn create_sky_env_image(
     })
 }
 
-fn create_sky_env_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderError> {
+fn create_sky_env_sampler(
+    device: &ash::Device,
+    nearest_mips: bool,
+) -> Result<vk::Sampler, RenderError> {
+    let mipmap_mode = if nearest_mips {
+        vk::SamplerMipmapMode::NEAREST
+    } else {
+        vk::SamplerMipmapMode::LINEAR
+    };
     let info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::LINEAR)
         .min_filter(vk::Filter::LINEAR)
-        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .mipmap_mode(mipmap_mode)
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
@@ -14975,6 +15037,11 @@ mod tests {
 
         moved.time_of_day_hours = 18.0;
         assert!(moved.sky_cache_key_changed(&base));
+
+        let mut exposed = base.clone();
+        exposed.exposure = 1.5;
+        assert!(exposed.sky_cache_key_changed(&base));
+        assert!((exposed.atmosphere_params().exposure - 0.63).abs() < 1e-5);
     }
 
     #[test]
@@ -15213,10 +15280,11 @@ mod tests {
             height: 720,
         };
         let (default_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
+        let expected_default_fog = crate::mesh::srgb_to_linear_rgb([0.68, 0.76, 0.86]);
         assert_eq!(default_u.fog_color_density[3], 0.0);
-        assert_eq!(default_u.fog_color_density[0], 0.68);
-        assert_eq!(default_u.fog_color_density[1], 0.76);
-        assert_eq!(default_u.fog_color_density[2], 0.86);
+        assert_eq!(default_u.fog_color_density[0], expected_default_fog[0]);
+        assert_eq!(default_u.fog_color_density[1], expected_default_fog[1]);
+        assert_eq!(default_u.fog_color_density[2], expected_default_fog[2]);
 
         params.sun_color = [0.25, 0.50, 1.0];
         params.fog_enabled = true;
@@ -15237,7 +15305,16 @@ mod tests {
 
         let (custom_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
         assert!(custom_u.sun_color[2] > custom_u.sun_color[0]);
-        assert_eq!(custom_u.fog_color_density, [0.4, 0.5, 0.6, 0.04]);
+        let expected_custom_fog = crate::mesh::srgb_to_linear_rgb([0.4, 0.5, 0.6]);
+        assert_eq!(
+            custom_u.fog_color_density,
+            [
+                expected_custom_fog[0],
+                expected_custom_fog[1],
+                expected_custom_fog[2],
+                0.04
+            ]
+        );
 
         let dir_spot = custom_u.point_lights_dir_cos_outer[0];
         assert!((dir_spot[0]).abs() < 1e-5);
@@ -15258,14 +15335,15 @@ mod tests {
     #[test]
     fn filmic_defaults_and_selected_origin_override_match_wave1a_contract() {
         let mut params = LiveSceneParams::default();
-        assert_eq!(params.tonemap_mode, 0);
+        assert_eq!(params.tonemap_mode, 1);
+        assert!((params.exposure - 1.0).abs() < 1e-6);
         assert!((params.pp_exposure - 1.0).abs() < 1e-6);
         assert!((params.contrast - 1.03).abs() < 1e-6);
         assert!((params.saturation - 1.04).abs() < 1e-6);
         assert!((params.bloom_intensity - 0.08).abs() < 1e-6);
         assert!((params.bloom_threshold - 1.05).abs() < 1e-6);
         assert!((params.ao_intensity - 0.50).abs() < 1e-6);
-        assert!((params.vignette_intensity - 0.14).abs() < 1e-6);
+        assert!((params.vignette_intensity - 0.12).abs() < 1e-6);
         assert!((params.vignette_smoothness - 0.70).abs() < 1e-6);
         assert_eq!(params.sharpen_strength, 0.0);
         assert_eq!(params.grain_intensity, 0.0);
@@ -15391,7 +15469,11 @@ mod tests {
             ..super::SceneObjectMaterial::default()
         };
         let u = super::PbrMaterialUniform::from_material(&mat, true, true);
-        assert_eq!(u.emission_color_strength, [1.0, 0.5, 0.25, 3.5]);
+        let expected_emit = crate::mesh::srgb_to_linear_rgb([1.0, 0.5, 0.25]);
+        assert_eq!(
+            u.emission_color_strength,
+            [expected_emit[0], expected_emit[1], expected_emit[2], 3.5]
+        );
         assert_eq!(u.tex_flags, [1.0, 1.0, 0.0, 0.0]);
 
         let objs = vec![
@@ -16237,7 +16319,11 @@ mod tests {
         ov.receive_shadows = false;
 
         let pc = super::ObjectPushConstants::for_primitive_overlay(&ov);
-        assert_eq!(pc.base_color_metallic, [0.2, 0.7, 0.9, 0.85]);
+        let expected_base = crate::mesh::srgb_to_linear_rgb([0.2, 0.7, 0.9]);
+        assert_eq!(
+            pc.base_color_metallic,
+            [expected_base[0], expected_base[1], expected_base[2], 0.85]
+        );
         assert_eq!(pc.emissive_roughness, [0.0, 0.0, 0.0, 0.22]);
         assert_eq!(pc.obj_flags[0], 0.0);
         assert_eq!(pc.obj_flags[1], 1.0);
@@ -16592,5 +16678,56 @@ mod tests {
         let ortho_top = vp_ortho * bbe_core::Vec4::new(1.0, -2.0 + 3.0, -4.0, 1.0);
         assert!((ortho_top.y - 0.60).abs() < 1e-2);
         assert!(ortho_top.z > 0.0 && ortho_top.z < 1.0);
+    }
+
+    #[test]
+    fn effective_render_scale_caps_low_tier_default_without_overriding_explicit_scale() {
+        let low = crate::quirks::DeviceQuirks::detect(
+            crate::quirks::DeviceQuirks::VENDOR_ARM,
+            "Mali-G52 MC2",
+            ash::vk::make_api_version(0, 1, 1, 130),
+        );
+        let mid = crate::quirks::DeviceQuirks::detect(
+            crate::quirks::DeviceQuirks::VENDOR_ARM,
+            "Mali-G68 MC4",
+            ash::vk::make_api_version(0, 1, 2, 182),
+        );
+        assert!((super::effective_render_scale(1.0, &low) - 0.8).abs() < 1e-6);
+        assert!((super::effective_render_scale(0.75, &low) - 0.75).abs() < 1e-6);
+        assert!((super::effective_render_scale(1.0, &mid) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compact_bloom_ubo_uses_mip2_source_for_single_upsample_step() {
+        let params = LiveSceneParams::default();
+        let hdr_ext = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let bloom_exts = [
+            vk::Extent2D { width: 640, height: 360 },
+            vk::Extent2D { width: 320, height: 180 },
+            vk::Extent2D { width: 160, height: 90 },
+            vk::Extent2D { width: 80, height: 45 },
+        ];
+        let compact = super::build_bloom_pass_ubo_bytes(
+            &params,
+            hdr_ext,
+            &bloom_exts,
+            [0.0, 0.0, 1.0, 1.0],
+            true,
+        );
+        let full = super::build_bloom_pass_ubo_bytes(
+            &params,
+            hdr_ext,
+            &bloom_exts,
+            [0.0, 0.0, 1.0, 1.0],
+            false,
+        );
+        let up0_off = super::BLOOM_MIP_COUNT * super::BLOOM_UBO_STRIDE;
+        let compact_dx = f32::from_le_bytes(compact[up0_off..up0_off + 4].try_into().unwrap());
+        let full_dx = f32::from_le_bytes(full[up0_off..up0_off + 4].try_into().unwrap());
+        assert!((compact_dx - (1.0 / 160.0)).abs() < 1e-6);
+        assert!((full_dx - (1.0 / 80.0)).abs() < 1e-6);
     }
 }

@@ -922,7 +922,7 @@ pub struct LightProps {
 impl Default for LightProps {
     fn default() -> Self {
         Self {
-            color: [1.0, 0.96, 0.88],
+            color: [1.0, 0.99, 0.97],
             intensity: 2.5,
             range: 12.0,
             cast_shadows: true,
@@ -2424,7 +2424,8 @@ impl SceneNode {
             }
             NodeKind::SunLight => {
                 node.transform.position = [0.0, 10.0, 0.0];
-                node.light.intensity = 1.0;
+                node.light.intensity = 1.25;
+                node.light.color = [1.0, 0.99, 0.97];
                 node.light.cast_shadows = true;
             }
             NodeKind::DirectionalLight => {
@@ -2705,11 +2706,11 @@ impl Default for EnvironmentSettings {
     fn default() -> Self {
         Self {
             sky_mode: 1,
-            time_of_day: 10.5,
-            turbidity: 2.0,
-            atmosphere: 0.45,
-            sun_angle: 38.0,
-            exposure: 0.95,
+            time_of_day: 9.25,
+            turbidity: 1.8,
+            atmosphere: 0.38,
+            sun_angle: 42.0,
+            exposure: 1.00,
             fog_enabled: default_fog_enabled(),
             fog_color: default_fog_color(),
             fog_density: default_fog_density(),
@@ -2781,18 +2782,18 @@ pub struct PostProcessSettings {
 impl Default for PostProcessSettings {
     fn default() -> Self {
         Self {
-            tonemap_mode: 0,
+            tonemap_mode: 1,
             exposure: 1.00,
-            contrast: 1.03,
-            saturation: 1.04,
+            contrast: 1.00,
+            saturation: 1.02,
             bloom_enabled: true,
-            bloom_intensity: 0.08,
-            bloom_threshold: 1.05,
+            bloom_intensity: 0.06,
+            bloom_threshold: 1.15,
             vignette_enabled: true,
-            vignette_intensity: 1.00,
+            vignette_intensity: 0.12,
             vignette_smoothness: 0.68,
             ao_enabled: true,
-            ao_intensity: 0.85,
+            ao_intensity: 0.45,
             ao_radius: default_ao_radius(),
             ao_bias: default_ao_bias(),
             ao_power: default_ao_power(),
@@ -2825,7 +2826,7 @@ fn default_ao_bias() -> f32 {
 }
 
 fn default_ao_power() -> f32 {
-    1.5
+    1.25
 }
 
 fn default_shadows_enabled() -> bool {
@@ -3387,8 +3388,8 @@ impl SceneDocument {
                     n.transform.position = [0.0, 0.0, 0.0];
                     n.transform.scale = [10.0, 1.0, 10.0];
                     n.material.base_color = [0.32, 0.34, 0.38];
-                    n.material.metallic = 0.05;
-                    n.material.roughness = 0.78;
+                    n.material.metallic = 0.0;
+                    n.material.roughness = 0.72;
                     n.physics.enabled = true;
                     n.physics.is_static = true;
                     n.physics.body_type = BodyType3D::Static;
@@ -3400,8 +3401,8 @@ impl SceneDocument {
                     n.name = "HeroCube".to_string();
                     n.transform.position = [0.0, 0.5, 0.0];
                     n.material.base_color = [0.23, 0.51, 0.96];
-                    n.material.metallic = 0.2;
-                    n.material.roughness = 0.35;
+                    n.material.metallic = 0.0;
+                    n.material.roughness = 0.28;
                     n.collider.enabled = true;
                     n.collider.shape = ColliderShapeKind::Box;
                 }
@@ -5820,17 +5821,20 @@ mod wave1d_tests {
     #[test]
     fn post_process_defaults_and_empty_scripts() {
         let pp = PostProcessSettings::default();
+        assert_eq!(pp.tonemap_mode, 1);
         assert!((pp.exposure - 1.00).abs() < 1e-5);
-        assert!((pp.contrast - 1.03).abs() < 1e-5);
-        assert!((pp.saturation - 1.04).abs() < 1e-5);
+        assert!((pp.contrast - 1.00).abs() < 1e-5);
+        assert!((pp.saturation - 1.02).abs() < 1e-5);
+        assert!((pp.bloom_intensity - 0.06).abs() < 1e-5);
+        assert!((pp.bloom_threshold - 1.15).abs() < 1e-5);
         assert!(pp.vignette_enabled);
-        assert!((pp.vignette_intensity - 1.00).abs() < 1e-5);
+        assert!((pp.vignette_intensity - 0.12).abs() < 1e-5);
         assert!((pp.vignette_smoothness - 0.68).abs() < 1e-5);
         assert!(pp.ao_enabled);
-        assert!((pp.ao_intensity - 0.85).abs() < 1e-5);
+        assert!((pp.ao_intensity - 0.45).abs() < 1e-5);
         assert!((pp.ao_radius - 0.75).abs() < 1e-5);
         assert!((pp.ao_bias - 0.03).abs() < 1e-5);
-        assert!((pp.ao_power - 1.5).abs() < 1e-5);
+        assert!((pp.ao_power - 1.25).abs() < 1e-5);
         assert!(pp.custom_passes.is_empty());
 
         assert!(SceneDocument::default_main_script().is_empty());
