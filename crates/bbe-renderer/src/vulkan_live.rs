@@ -17,10 +17,10 @@ use crate::pbr_shader::{
 };
 use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
 use crate::postfx_pass::{
-    AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
-    POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, VOLUMETRIC_BLUR_WGSL, VOLUMETRIC_MARCH_WGSL,
-    VolumetricUniform, is_srgb_format, select_ao_format, select_hdr_format,
-    select_sampled_depth_format, select_volumetric_format,
+    AO_BLUR_WGSL, AO_DEPTH_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform,
+    GTAO_WGSL, POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, VOLUMETRIC_BLUR_WGSL,
+    VOLUMETRIC_MARCH_WGSL, VolumetricUniform, is_srgb_format, select_ao_depth_format,
+    select_ao_format, select_hdr_format, select_sampled_depth_format, select_volumetric_format,
 };
 use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandwidth_bytes};
 use crate::quirks::{DeviceQuirks, DeviceTier};
@@ -1483,6 +1483,7 @@ pub struct VulkanLiveRenderer {
     surface_format: vk::SurfaceFormatKHR,
     hdr_format: vk::Format,
     ao_format: vk::Format,
+    ao_depth_format: vk::Format,
     vol_format: vk::Format,
     depth_format: vk::Format,
     extent: vk::Extent2D,
@@ -1497,6 +1498,7 @@ pub struct VulkanLiveRenderer {
     scene_rp_depth_store: vk::RenderPass,
     scene_fb: vk::Framebuffer,
     bloom_rp: vk::RenderPass,
+    ao_depth_rp: vk::RenderPass,
     ao_rp: vk::RenderPass,
     vol_rp: vk::RenderPass,
     bloom_imgs: [ImageAlloc; BLOOM_MIP_COUNT],
@@ -1504,9 +1506,11 @@ pub struct VulkanLiveRenderer {
     bloom_extents: [vk::Extent2D; BLOOM_MIP_COUNT],
     bloom_fbs: [vk::Framebuffer; BLOOM_MIP_COUNT],
     bloom_up_fbs: [vk::Framebuffer; BLOOM_UP_COUNT],
+    ao_depth_img: ImageAlloc,
     ao_raw_img: ImageAlloc,
     ao_blur_img: ImageAlloc,
     ao_extent: vk::Extent2D,
+    ao_depth_fb: vk::Framebuffer,
     ao_raw_fb: vk::Framebuffer,
     ao_blur_fb: vk::Framebuffer,
     vol_raw_img: ImageAlloc,
@@ -1549,8 +1553,10 @@ pub struct VulkanLiveRenderer {
     outline_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     bloom_down_sets: [[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
     bloom_up_sets: [[vk::DescriptorSet; BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT],
+    ao_depth_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     gtao_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
-    ao_blur_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    ao_blur_h_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    ao_blur_v_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_march_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_blur_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     postfx_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -1595,8 +1601,10 @@ pub struct VulkanLiveRenderer {
     gizmo_pipeline: vk::Pipeline,
     bloom_down_pipeline: vk::Pipeline,
     bloom_up_pipeline: vk::Pipeline,
+    ao_depth_pipeline: vk::Pipeline,
     gtao_pipeline: vk::Pipeline,
-    ao_blur_pipeline: vk::Pipeline,
+    ao_blur_h_pipeline: vk::Pipeline,
+    ao_blur_v_pipeline: vk::Pipeline,
     vol_march_pipeline: vk::Pipeline,
     vol_blur_pipeline: vk::Pipeline,
     postfx_fast_pipeline: vk::Pipeline,
@@ -1821,8 +1829,10 @@ impl VulkanLiveRenderer {
         let gizmo_spv = compile_wgsl(GIZMO_WGSL, "vs_gizmo", "fs_gizmo")?;
         let bloom_down_spv = compile_wgsl(BLOOM_DOWN_WGSL, "vs_bloom", "fs_bloom_down")?;
         let bloom_up_spv = compile_wgsl(BLOOM_UP_WGSL, "vs_bloom", "fs_bloom_up")?;
+        let ao_depth_spv = compile_wgsl(AO_DEPTH_WGSL, "vs_ao", "fs_ao_depth")?;
         let gtao_spv = compile_wgsl(GTAO_WGSL, "vs_ao", "fs_gtao")?;
-        let ao_blur_spv = compile_wgsl(AO_BLUR_WGSL, "vs_ao", "fs_ao_blur")?;
+        let ao_blur_h_spv = compile_wgsl(AO_BLUR_WGSL, "vs_ao", "fs_ao_blur_h")?;
+        let ao_blur_v_spv = compile_wgsl(AO_BLUR_WGSL, "vs_ao", "fs_ao_blur_v")?;
         let vol_march_spv = compile_wgsl(VOLUMETRIC_MARCH_WGSL, "vs_vol", "fs_vol_march")?;
         let vol_blur_spv = compile_wgsl(VOLUMETRIC_BLUR_WGSL, "vs_vol", "fs_vol_blur")?;
         let postfx_fast_spv = compile_wgsl(POSTFX_FAST_WGSL, "vs_postfx", "fs_postfx_fast")?;
@@ -1956,6 +1966,7 @@ impl VulkanLiveRenderer {
         );
         let hdr_format = select_hdr_format(&instance, physical_device, quirks.use_r11g11b10f_hdr);
         let ao_format = select_ao_format(&instance, physical_device);
+        let ao_depth_format = select_ao_depth_format(&instance, physical_device);
         let vol_format = select_volumetric_format(&instance, physical_device);
         let depth_format =
             select_sampled_depth_format(&instance, physical_device, false);
@@ -1989,7 +2000,8 @@ impl VulkanLiveRenderer {
             vk::AttachmentStoreOp::STORE,
         )?;
         let bloom_rp = create_postfx_overwrite_render_pass(&device, hdr_format)?;
-        let ao_rp = create_postfx_overwrite_render_pass(&device, ao_format)?;
+        let ao_depth_rp = create_ao_render_pass(&device, ao_depth_format)?;
+        let ao_rp = create_ao_render_pass(&device, ao_format)?;
         let vol_rp = create_postfx_overwrite_render_pass(&device, vol_format)?;
         let swapchain_rp =
             create_swapchain_render_pass(&device, surface_format.format, is_headless)?;
@@ -2071,14 +2083,17 @@ impl VulkanLiveRenderer {
                 hdr_extent,
             )?;
 
-        let (ao_raw_img, ao_blur_img, ao_extent, ao_raw_fb, ao_blur_fb) = create_ao_targets(
-            &instance,
-            physical_device,
-            &device,
-            ao_rp,
-            ao_format,
-            hdr_extent,
-        )?;
+        let (ao_depth_img, ao_raw_img, ao_blur_img, ao_extent, ao_depth_fb, ao_raw_fb, ao_blur_fb) =
+            create_ao_targets(
+                &instance,
+                physical_device,
+                &device,
+                ao_depth_rp,
+                ao_depth_format,
+                ao_rp,
+                ao_format,
+                hdr_extent,
+            )?;
 
         let init_vol_extent =
             compute_volumetric_extent(hdr_extent, initial_params.volumetric_fog.preset);
@@ -2097,6 +2112,7 @@ impl VulkanLiveRenderer {
             bloom_imgs[1].image,
             bloom_imgs[2].image,
             bloom_up_imgs[0].image,
+            ao_depth_img.image,
             ao_raw_img.image,
             ao_blur_img.image,
             vol_raw_img.image,
@@ -2953,16 +2969,11 @@ impl VulkanLiveRenderer {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(1)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
-                .binding(3)
+                .binding(2)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
@@ -3094,15 +3105,15 @@ impl VulkanLiveRenderer {
                 .map_err(RenderError::Vulkan)?
         };
 
-        let sets_per_frame = 5 + BLOOM_PASS_SLOTS + 6;
+        let sets_per_frame = 5 + BLOOM_PASS_SLOTS + 8;
         let pool_sizes = [
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
-                descriptor_count: (FRAMES_IN_FLIGHT * (sets_per_frame + 6)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (sets_per_frame + 8)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (4 + 4 + BLOOM_PASS_SLOTS + BLOOM_UP_COUNT + 15)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (4 + 4 + BLOOM_PASS_SLOTS + BLOOM_UP_COUNT + 20)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -3132,6 +3143,10 @@ impl VulkanLiveRenderer {
             postfx_ds_layout,
             gtao_ds_layout,
             gtao_ds_layout,
+            gtao_ds_layout,
+            gtao_ds_layout,
+            ao_blur_ds_layout,
+            ao_blur_ds_layout,
             ao_blur_ds_layout,
             ao_blur_ds_layout,
             vol_march_ds_layout,
@@ -3166,13 +3181,15 @@ impl VulkanLiveRenderer {
         let sky_sets = [sets[2], sets[3]];
         let gizmo_sets = [sets[4], sets[5]];
         let postfx_sets = [sets[6], sets[7]];
-        let gtao_sets = [sets[8], sets[9]];
-        let ao_blur_sets = [sets[10], sets[11]];
-        let vol_march_sets = [sets[12], sets[13]];
-        let vol_blur_sets = [sets[14], sets[15]];
+        let ao_depth_sets = [sets[8], sets[9]];
+        let gtao_sets = [sets[10], sets[11]];
+        let ao_blur_h_sets = [sets[12], sets[13]];
+        let ao_blur_v_sets = [sets[14], sets[15]];
+        let vol_march_sets = [sets[16], sets[17]];
+        let vol_blur_sets = [sets[18], sets[19]];
         let mut bloom_down_sets = [[vk::DescriptorSet::null(); BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT];
         let mut bloom_up_sets = [[vk::DescriptorSet::null(); BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT];
-        let mut cursor = 16usize;
+        let mut cursor = 20usize;
         for fi in 0..FRAMES_IN_FLIGHT {
             for m in 0..BLOOM_MIP_COUNT {
                 bloom_down_sets[fi][m] = sets[cursor];
@@ -3315,8 +3332,10 @@ impl VulkanLiveRenderer {
             &device,
             &bloom_down_sets,
             &bloom_up_sets,
+            &ao_depth_sets,
             &gtao_sets,
-            &ao_blur_sets,
+            &ao_blur_h_sets,
+            &ao_blur_v_sets,
             &vol_march_sets,
             &vol_blur_sets,
             &postfx_sets,
@@ -3324,6 +3343,7 @@ impl VulkanLiveRenderer {
             hdr_depth_img.view,
             &bloom_imgs,
             &bloom_up_imgs,
+            ao_depth_img.view,
             ao_raw_img.view,
             ao_blur_img.view,
             vol_raw_img.view,
@@ -3485,8 +3505,10 @@ impl VulkanLiveRenderer {
         let gizmo_mod = create_shader_module(&device, &gizmo_spv.spirv)?;
         let bloom_down_mod = create_shader_module(&device, &bloom_down_spv.spirv)?;
         let bloom_up_mod = create_shader_module(&device, &bloom_up_spv.spirv)?;
+        let ao_depth_mod = create_shader_module(&device, &ao_depth_spv.spirv)?;
         let gtao_mod = create_shader_module(&device, &gtao_spv.spirv)?;
-        let ao_blur_mod = create_shader_module(&device, &ao_blur_spv.spirv)?;
+        let ao_blur_h_mod = create_shader_module(&device, &ao_blur_h_spv.spirv)?;
+        let ao_blur_v_mod = create_shader_module(&device, &ao_blur_v_spv.spirv)?;
         let vol_march_mod = create_shader_module(&device, &vol_march_spv.spirv)?;
         let vol_blur_mod = create_shader_module(&device, &vol_blur_spv.spirv)?;
         let postfx_fast_mod = create_shader_module(&device, &postfx_fast_spv.spirv)?;
@@ -3681,6 +3703,15 @@ impl VulkanLiveRenderer {
             c"fs_bloom_up",
             false,
         )?;
+        let ao_depth_pipeline = create_fullscreen_pipeline(
+            &device,
+            ao_depth_rp,
+            gtao_pipeline_layout,
+            ao_depth_mod,
+            c"vs_ao",
+            c"fs_ao_depth",
+            false,
+        )?;
         let gtao_pipeline = create_fullscreen_pipeline(
             &device,
             ao_rp,
@@ -3690,13 +3721,22 @@ impl VulkanLiveRenderer {
             c"fs_gtao",
             false,
         )?;
-        let ao_blur_pipeline = create_fullscreen_pipeline(
+        let ao_blur_h_pipeline = create_fullscreen_pipeline(
             &device,
             ao_rp,
             ao_blur_pipeline_layout,
-            ao_blur_mod,
+            ao_blur_h_mod,
             c"vs_ao",
-            c"fs_ao_blur",
+            c"fs_ao_blur_h",
+            false,
+        )?;
+        let ao_blur_v_pipeline = create_fullscreen_pipeline(
+            &device,
+            ao_rp,
+            ao_blur_pipeline_layout,
+            ao_blur_v_mod,
+            c"vs_ao",
+            c"fs_ao_blur_v",
             false,
         )?;
         let vol_march_pipeline = create_fullscreen_pipeline(
@@ -3751,8 +3791,10 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(gizmo_mod, None);
             device.destroy_shader_module(bloom_down_mod, None);
             device.destroy_shader_module(bloom_up_mod, None);
+            device.destroy_shader_module(ao_depth_mod, None);
             device.destroy_shader_module(gtao_mod, None);
-            device.destroy_shader_module(ao_blur_mod, None);
+            device.destroy_shader_module(ao_blur_h_mod, None);
+            device.destroy_shader_module(ao_blur_v_mod, None);
             device.destroy_shader_module(vol_march_mod, None);
             device.destroy_shader_module(vol_blur_mod, None);
             device.destroy_shader_module(postfx_fast_mod, None);
@@ -3800,6 +3842,7 @@ impl VulkanLiveRenderer {
             surface_format,
             hdr_format,
             ao_format,
+            ao_depth_format,
             vol_format,
             depth_format,
             extent,
@@ -3814,6 +3857,7 @@ impl VulkanLiveRenderer {
             scene_rp_depth_store,
             scene_fb,
             bloom_rp,
+            ao_depth_rp,
             ao_rp,
             vol_rp,
             bloom_imgs,
@@ -3821,9 +3865,11 @@ impl VulkanLiveRenderer {
             bloom_extents,
             bloom_fbs,
             bloom_up_fbs,
+            ao_depth_img,
             ao_raw_img,
             ao_blur_img,
             ao_extent,
+            ao_depth_fb,
             ao_raw_fb,
             ao_blur_fb,
             vol_raw_img,
@@ -3866,8 +3912,10 @@ impl VulkanLiveRenderer {
             outline_sets,
             bloom_down_sets,
             bloom_up_sets,
+            ao_depth_sets,
             gtao_sets,
-            ao_blur_sets,
+            ao_blur_h_sets,
+            ao_blur_v_sets,
             vol_march_sets,
             vol_blur_sets,
             postfx_sets,
@@ -3912,8 +3960,10 @@ impl VulkanLiveRenderer {
             gizmo_pipeline,
             bloom_down_pipeline,
             bloom_up_pipeline,
+            ao_depth_pipeline,
             gtao_pipeline,
-            ao_blur_pipeline,
+            ao_blur_h_pipeline,
+            ao_blur_v_pipeline,
             vol_march_pipeline,
             vol_blur_pipeline,
             postfx_fast_pipeline,
@@ -4435,15 +4485,24 @@ impl VulkanLiveRenderer {
                 self.hdr_format,
                 new_hdr_extent,
             )?;
-        let (new_ao_raw, new_ao_blur, new_ao_extent, new_ao_raw_fb, new_ao_blur_fb) =
-            create_ao_targets(
-                &self.instance,
-                self.physical_device,
-                &self.device,
-                self.ao_rp,
-                self.ao_format,
-                new_hdr_extent,
-            )?;
+        let (
+            new_ao_depth,
+            new_ao_raw,
+            new_ao_blur,
+            new_ao_extent,
+            new_ao_depth_fb,
+            new_ao_raw_fb,
+            new_ao_blur_fb,
+        ) = create_ao_targets(
+            &self.instance,
+            self.physical_device,
+            &self.device,
+            self.ao_depth_rp,
+            self.ao_depth_format,
+            self.ao_rp,
+            self.ao_format,
+            new_hdr_extent,
+        )?;
         let desired_vol_extent =
             compute_volumetric_extent(new_hdr_extent, self.params.volumetric_fog.preset);
         let (new_vol_raw, new_vol_blur, new_vol_extent, new_vol_raw_fb, new_vol_blur_fb) =
@@ -4461,6 +4520,7 @@ impl VulkanLiveRenderer {
             new_bloom_imgs[1].image,
             new_bloom_imgs[2].image,
             new_bloom_up_imgs[0].image,
+            new_ao_depth.image,
             new_ao_raw.image,
             new_ao_blur.image,
             new_vol_raw.image,
@@ -4482,8 +4542,10 @@ impl VulkanLiveRenderer {
             destroy_image(&self.device, &self.vol_raw_img);
             self.device.destroy_framebuffer(self.ao_blur_fb, None);
             self.device.destroy_framebuffer(self.ao_raw_fb, None);
+            self.device.destroy_framebuffer(self.ao_depth_fb, None);
             destroy_image(&self.device, &self.ao_blur_img);
             destroy_image(&self.device, &self.ao_raw_img);
+            destroy_image(&self.device, &self.ao_depth_img);
             for &fb in &self.bloom_up_fbs {
                 self.device.destroy_framebuffer(fb, None);
             }
@@ -4516,9 +4578,11 @@ impl VulkanLiveRenderer {
         self.bloom_extents = new_bloom_extents;
         self.bloom_fbs = new_bloom_fbs;
         self.bloom_up_fbs = new_bloom_up_fbs;
+        self.ao_depth_img = new_ao_depth;
         self.ao_raw_img = new_ao_raw;
         self.ao_blur_img = new_ao_blur;
         self.ao_extent = new_ao_extent;
+        self.ao_depth_fb = new_ao_depth_fb;
         self.ao_raw_fb = new_ao_raw_fb;
         self.ao_blur_fb = new_ao_blur_fb;
         self.vol_raw_img = new_vol_raw;
@@ -4530,8 +4594,10 @@ impl VulkanLiveRenderer {
             &self.device,
             &self.bloom_down_sets,
             &self.bloom_up_sets,
+            &self.ao_depth_sets,
             &self.gtao_sets,
-            &self.ao_blur_sets,
+            &self.ao_blur_h_sets,
+            &self.ao_blur_v_sets,
             &self.vol_march_sets,
             &self.vol_blur_sets,
             &self.postfx_sets,
@@ -4539,6 +4605,7 @@ impl VulkanLiveRenderer {
             self.hdr_depth_img.view,
             &self.bloom_imgs,
             &self.bloom_up_imgs,
+            self.ao_depth_img.view,
             self.ao_raw_img.view,
             self.ao_blur_img.view,
             self.vol_raw_img.view,
@@ -7538,7 +7605,7 @@ impl VulkanLiveRenderer {
                         vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
                             | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
                         vk::PipelineStageFlags::FRAGMENT_SHADER,
-                        vk::DependencyFlags::BY_REGION,
+                        vk::DependencyFlags::empty(),
                         &[],
                         &[],
                         &post_barriers,
@@ -7572,9 +7639,36 @@ impl VulkanLiveRenderer {
                         offset: vk::Offset2D { x: 0, y: 0 },
                         extent: self.ao_extent,
                     }];
+                    let ao_depth_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(self.ao_depth_rp)
+                        .framebuffer(self.ao_depth_fb)
+                        .render_area(ao_sc[0]);
+                    self.device.cmd_begin_render_pass(
+                        cmd,
+                        &ao_depth_begin,
+                        vk::SubpassContents::INLINE,
+                    );
+                    self.device.cmd_set_viewport(cmd, 0, &ao_vp);
+                    self.device.cmd_set_scissor(cmd, 0, &ao_sc);
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.ao_depth_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.gtao_pipeline_layout,
+                        0,
+                        &[self.ao_depth_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                    self.device.cmd_end_render_pass(cmd);
+
                     let gtao_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(self.ao_rp)
-                        .framebuffer(self.ao_raw_fb)
+                        .framebuffer(self.ao_blur_fb)
                         .render_area(ao_sc[0]);
                     self.device.cmd_begin_render_pass(
                         cmd,
@@ -7599,13 +7693,13 @@ impl VulkanLiveRenderer {
                     self.device.cmd_draw(cmd, 3, 1, 0, 0);
                     self.device.cmd_end_render_pass(cmd);
 
-                    let blur_begin = vk::RenderPassBeginInfo::default()
+                    let blur_h_begin = vk::RenderPassBeginInfo::default()
                         .render_pass(self.ao_rp)
-                        .framebuffer(self.ao_blur_fb)
+                        .framebuffer(self.ao_raw_fb)
                         .render_area(ao_sc[0]);
                     self.device.cmd_begin_render_pass(
                         cmd,
-                        &blur_begin,
+                        &blur_h_begin,
                         vk::SubpassContents::INLINE,
                     );
                     self.device.cmd_set_viewport(cmd, 0, &ao_vp);
@@ -7613,14 +7707,41 @@ impl VulkanLiveRenderer {
                     self.device.cmd_bind_pipeline(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
-                        self.ao_blur_pipeline,
+                        self.ao_blur_h_pipeline,
                     );
                     self.device.cmd_bind_descriptor_sets(
                         cmd,
                         vk::PipelineBindPoint::GRAPHICS,
                         self.ao_blur_pipeline_layout,
                         0,
-                        &[self.ao_blur_sets[fi]],
+                        &[self.ao_blur_h_sets[fi]],
+                        &[],
+                    );
+                    self.device.cmd_draw(cmd, 3, 1, 0, 0);
+                    self.device.cmd_end_render_pass(cmd);
+
+                    let blur_v_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(self.ao_rp)
+                        .framebuffer(self.ao_blur_fb)
+                        .render_area(ao_sc[0]);
+                    self.device.cmd_begin_render_pass(
+                        cmd,
+                        &blur_v_begin,
+                        vk::SubpassContents::INLINE,
+                    );
+                    self.device.cmd_set_viewport(cmd, 0, &ao_vp);
+                    self.device.cmd_set_scissor(cmd, 0, &ao_sc);
+                    self.device.cmd_bind_pipeline(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.ao_blur_v_pipeline,
+                    );
+                    self.device.cmd_bind_descriptor_sets(
+                        cmd,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.ao_blur_pipeline_layout,
+                        0,
+                        &[self.ao_blur_v_sets[fi]],
                         &[],
                     );
                     self.device.cmd_draw(cmd, 3, 1, 0, 0);
@@ -8058,6 +8179,7 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_framebuffer(self.vol_raw_fb, None);
             self.device.destroy_framebuffer(self.ao_blur_fb, None);
             self.device.destroy_framebuffer(self.ao_raw_fb, None);
+            self.device.destroy_framebuffer(self.ao_depth_fb, None);
             for &fb in &self.bloom_up_fbs {
                 self.device.destroy_framebuffer(fb, None);
             }
@@ -8071,8 +8193,10 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.postfx_fast_pipeline, None);
             self.device.destroy_pipeline(self.vol_blur_pipeline, None);
             self.device.destroy_pipeline(self.vol_march_pipeline, None);
-            self.device.destroy_pipeline(self.ao_blur_pipeline, None);
+            self.device.destroy_pipeline(self.ao_blur_v_pipeline, None);
+            self.device.destroy_pipeline(self.ao_blur_h_pipeline, None);
             self.device.destroy_pipeline(self.gtao_pipeline, None);
+            self.device.destroy_pipeline(self.ao_depth_pipeline, None);
             self.device.destroy_pipeline(self.bloom_up_pipeline, None);
             self.device.destroy_pipeline(self.bloom_down_pipeline, None);
             self.device.destroy_pipeline(self.gizmo_pipeline, None);
@@ -8159,6 +8283,7 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_render_pass(self.swapchain_rp, None);
             self.device.destroy_render_pass(self.vol_rp, None);
             self.device.destroy_render_pass(self.ao_rp, None);
+            self.device.destroy_render_pass(self.ao_depth_rp, None);
             self.device.destroy_render_pass(self.bloom_rp, None);
             self.device.destroy_render_pass(self.scene_rp_depth_store, None);
             self.device.destroy_render_pass(self.scene_rp_depth_discard, None);
@@ -8173,6 +8298,7 @@ impl Drop for VulkanLiveRenderer {
             destroy_image(&self.device, &self.vol_raw_img);
             destroy_image(&self.device, &self.ao_blur_img);
             destroy_image(&self.device, &self.ao_raw_img);
+            destroy_image(&self.device, &self.ao_depth_img);
             for img in &self.bloom_up_imgs {
                 destroy_image(&self.device, img);
             }
@@ -10369,7 +10495,7 @@ fn build_ao_uniform(
         ao_texel_size: [1.0 / ao_w, 1.0 / ao_h],
         proj_params: [near_p, far_p, proj_x, proj_y],
         ao_params: [radius, bias, power, is_ortho],
-        blur_dir: [1.0, 1.0, 0.15, 1.0 / (radius * radius)],
+        tuning_params: [24.0, 0.0025, 0.035, 1.0 / (radius * radius)],
     }
 }
 
@@ -10467,8 +10593,10 @@ fn update_multipass_descriptor_sets(
     device: &ash::Device,
     bloom_down_sets: &[[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
     bloom_up_sets: &[[vk::DescriptorSet; BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT],
+    ao_depth_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     gtao_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
-    ao_blur_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    ao_blur_h_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
+    ao_blur_v_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_march_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_blur_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     postfx_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -10476,6 +10604,7 @@ fn update_multipass_descriptor_sets(
     depth_view: vk::ImageView,
     bloom_imgs: &[ImageAlloc; BLOOM_MIP_COUNT],
     bloom_up_imgs: &[ImageAlloc; BLOOM_UP_COUNT],
+    ao_depth_view: vk::ImageView,
     ao_raw_view: vk::ImageView,
     ao_blur_view: vk::ImageView,
     vol_raw_view: vk::ImageView,
@@ -10513,6 +10642,9 @@ fn update_multipass_descriptor_sets(
     let bloom_up_infos = [[vk::DescriptorImageInfo::default()
         .image_view(bloom_up_imgs[0].view)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]];
+    let ao_depth_info = [vk::DescriptorImageInfo::default()
+        .image_view(ao_depth_view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
     let ao_raw_info = [vk::DescriptorImageInfo::default()
         .image_view(ao_raw_view)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -10627,33 +10759,53 @@ fn update_multipass_descriptor_sets(
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(&vol_ubo_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(gtao_sets[i])
+                .dst_set(ao_depth_sets[i])
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&depth_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ao_depth_sets[i])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&ao_ubo_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(gtao_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&ao_depth_info),
             vk::WriteDescriptorSet::default()
                 .dst_set(gtao_sets[i])
                 .dst_binding(1)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(&ao_ubo_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(ao_blur_sets[i])
+                .dst_set(ao_blur_h_sets[i])
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&ao_blur_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ao_blur_h_sets[i])
+                .dst_binding(1)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&ao_depth_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ao_blur_h_sets[i])
+                .dst_binding(2)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .buffer_info(&ao_ubo_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(ao_blur_v_sets[i])
                 .dst_binding(0)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&ao_raw_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(ao_blur_sets[i])
+                .dst_set(ao_blur_v_sets[i])
                 .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::SAMPLER)
-                .image_info(&smp_info),
-            vk::WriteDescriptorSet::default()
-                .dst_set(ao_blur_sets[i])
-                .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .image_info(&depth_info),
+                .image_info(&ao_depth_info),
             vk::WriteDescriptorSet::default()
-                .dst_set(ao_blur_sets[i])
-                .dst_binding(3)
+                .dst_set(ao_blur_v_sets[i])
+                .dst_binding(2)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .buffer_info(&ao_ubo_info),
         ];
@@ -10919,16 +11071,40 @@ fn transition_color_images_to_shader_read(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn create_ao_targets(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
     device: &ash::Device,
+    ao_depth_rp: vk::RenderPass,
+    ao_depth_format: vk::Format,
     ao_rp: vk::RenderPass,
     ao_format: vk::Format,
     extent: vk::Extent2D,
-) -> Result<(ImageAlloc, ImageAlloc, vk::Extent2D, vk::Framebuffer, vk::Framebuffer), RenderError> {
+) -> Result<
+    (
+        ImageAlloc,
+        ImageAlloc,
+        ImageAlloc,
+        vk::Extent2D,
+        vk::Framebuffer,
+        vk::Framebuffer,
+        vk::Framebuffer,
+    ),
+    RenderError,
+> {
     let w = (extent.width / 2).max(1);
     let h = (extent.height / 2).max(1);
+    let ao_depth = create_image(
+        instance,
+        physical_device,
+        device,
+        w,
+        h,
+        ao_depth_format,
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
+        vk::ImageAspectFlags::COLOR,
+    )?;
     let ao_raw = create_image(
         instance,
         physical_device,
@@ -10949,15 +11125,18 @@ fn create_ao_targets(
         vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
         vk::ImageAspectFlags::COLOR,
     )?;
+    let depth_fb = create_framebuffer(device, ao_depth_rp, &[ao_depth.view], w, h)?;
     let raw_fb = create_framebuffer(device, ao_rp, &[ao_raw.view], w, h)?;
     let blur_fb = create_framebuffer(device, ao_rp, &[ao_blur.view], w, h)?;
     Ok((
+        ao_depth,
         ao_raw,
         ao_blur,
         vk::Extent2D {
             width: w,
             height: h,
         },
+        depth_fb,
         raw_fb,
         blur_fb,
     ))
@@ -11940,6 +12119,51 @@ fn create_offscreen_scene_render_pass(
                 | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
         )
         .dependency_flags(vk::DependencyFlags::BY_REGION)];
+    let info = vk::RenderPassCreateInfo::default()
+        .attachments(&attachments)
+        .subpasses(&subpass)
+        .dependencies(&deps);
+    unsafe { device.create_render_pass(&info, None) }.map_err(RenderError::Vulkan)
+}
+
+fn create_ao_render_pass(
+    device: &ash::Device,
+    color_format: vk::Format,
+) -> Result<vk::RenderPass, RenderError> {
+    let attachments = [vk::AttachmentDescription::default()
+        .format(color_format)
+        .samples(vk::SampleCountFlags::TYPE_1)
+        .load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .store_op(vk::AttachmentStoreOp::STORE)
+        .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
+        .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .initial_layout(vk::ImageLayout::UNDEFINED)
+        .final_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+    let color_ref = [vk::AttachmentReference {
+        attachment: 0,
+        layout: vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+    }];
+    let subpass = [vk::SubpassDescription::default()
+        .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+        .color_attachments(&color_ref)];
+    let deps = [
+        vk::SubpassDependency::default()
+            .src_subpass(vk::SUBPASS_EXTERNAL)
+            .dst_subpass(0)
+            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dependency_flags(vk::DependencyFlags::empty()),
+        vk::SubpassDependency::default()
+            .src_subpass(0)
+            .dst_subpass(vk::SUBPASS_EXTERNAL)
+            .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ)
+            .dependency_flags(vk::DependencyFlags::empty()),
+    ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
         .subpasses(&subpass)
@@ -13451,7 +13675,8 @@ mod tests {
             sub_vp,
         );
         assert_eq!(ao_u.viewport_uv_min_max, [0.0, 0.0, 1.0, 1.0]);
-        assert!((ao_u.blur_dir[3] - 1.0 / (0.75 * 0.75)).abs() < 1e-5);
+        assert!((ao_u.tuning_params[0] - 24.0).abs() < 1e-5);
+        assert!((ao_u.tuning_params[3] - 1.0 / (0.75 * 0.75)).abs() < 1e-5);
     }
 
     #[test]
