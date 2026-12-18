@@ -168,7 +168,23 @@ struct NodeScriptRuntime {
     on_trigger_exit: Option<(u16, u8)>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaytestAnimRequest {
+    Play {
+        node_id: u32,
+        clip_name: String,
+        looping: bool,
+    },
+    Stop {
+        node_id: u32,
+    },
+    SetSpeed {
+        node_id: u32,
+        speed: f32,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct PlaytestTickOutput {
     pub script_result: Option<String>,
     pub elapsed_secs: f32,
@@ -176,6 +192,7 @@ pub struct PlaytestTickOutput {
     pub body_updates: Vec<BodyTransformUpdate>,
     pub host_commands: Vec<HostCommand>,
     pub trigger_events: Vec<TriggerEvent>,
+    pub anim_requests: Vec<PlaytestAnimRequest>,
 }
 
 pub type PlaytestRuntime = PlaytestSession;
@@ -478,22 +495,22 @@ impl PlaytestSession {
     fn apply_commands_to_state_and_physics(&mut self, commands: &[HostCommand]) {
         let mut pose_changed = false;
         for cmd in commands {
-            match *cmd {
-                HostCommand::SetVelocity { node_id, vx, vy, vz } => {
+            match cmd {
+                &HostCommand::SetVelocity { node_id, vx, vy, vz } => {
                     for &(nid, handle) in &self.physics_bodies {
                         if node_id == 0 || nid == u64::from(node_id) {
                             self.physics.set_linear_velocity(handle, Vec3::new(vx, vy, vz));
                         }
                     }
                 }
-                HostCommand::ApplyImpulse { node_id, ix, iy, iz } => {
+                &HostCommand::ApplyImpulse { node_id, ix, iy, iz } => {
                     for &(nid, handle) in &self.physics_bodies {
                         if node_id == 0 || nid == u64::from(node_id) {
                             self.physics.apply_impulse(handle, Vec3::new(ix, iy, iz));
                         }
                     }
                 }
-                HostCommand::MoveNode { id, delta } => {
+                &HostCommand::MoveNode { id, delta } => {
                     for (&nid, pos) in self.node_positions.iter_mut() {
                         if id == 0 || nid == id {
                             pos[0] += delta[0];
@@ -515,7 +532,7 @@ impl PlaytestSession {
                         }
                     }
                 }
-                HostCommand::SetPos { id, pos: new_pos } => {
+                &HostCommand::SetPos { id, pos: new_pos } => {
                     for (&nid, pos) in self.node_positions.iter_mut() {
                         if id == 0 || nid == id {
                             *pos = new_pos;
@@ -534,7 +551,7 @@ impl PlaytestSession {
                         }
                     }
                 }
-                HostCommand::RotateNode { id, delta_deg } => {
+                &HostCommand::RotateNode { id, delta_deg } => {
                     for (&nid, rot) in self.node_rotations.iter_mut() {
                         if id == 0 || nid == id {
                             rot[0] += delta_deg[0];
@@ -550,7 +567,7 @@ impl PlaytestSession {
                         }
                     }
                 }
-                HostCommand::SetRot { id, rot_deg: new_rot } => {
+                &HostCommand::SetRot { id, rot_deg: new_rot } => {
                     for (&nid, rot) in self.node_rotations.iter_mut() {
                         if id == 0 || nid == id {
                             *rot = new_rot;
@@ -667,6 +684,7 @@ impl PlaytestSession {
                 body_updates: Vec::new(),
                 host_commands: Vec::new(),
                 trigger_events: Vec::new(),
+                anim_requests: Vec::new(),
             });
         }
         if self.state != PlaytestState::Running {
@@ -1090,6 +1108,33 @@ impl PlaytestSession {
             ns.vm.gc_step(gc_budget);
         }
 
+        let mut anim_requests = Vec::new();
+        for cmd in &host_commands {
+            match cmd {
+                HostCommand::PlayAnim {
+                    node_id,
+                    clip_name,
+                    looping,
+                } => {
+                    anim_requests.push(PlaytestAnimRequest::Play {
+                        node_id: *node_id,
+                        clip_name: clip_name.clone(),
+                        looping: *looping,
+                    });
+                }
+                HostCommand::StopAnim { node_id } => {
+                    anim_requests.push(PlaytestAnimRequest::Stop { node_id: *node_id });
+                }
+                HostCommand::SetAnimSpeed { node_id, speed } => {
+                    anim_requests.push(PlaytestAnimRequest::SetSpeed {
+                        node_id: *node_id,
+                        speed: *speed,
+                    });
+                }
+                _ => {}
+            }
+        }
+
         Ok(PlaytestTickOutput {
             script_result,
             elapsed_secs: self.elapsed_secs,
@@ -1097,6 +1142,7 @@ impl PlaytestSession {
             body_updates,
             host_commands,
             trigger_events,
+            anim_requests,
         })
     }
 
@@ -1356,6 +1402,22 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::SetVisible { node_id: 0, visible } => HostCommand::SetVisible {
             node_id: owner_id.min(u32::MAX as u64) as u32,
             visible,
+        },
+        HostCommand::PlayAnim {
+            node_id: 0,
+            clip_name,
+            looping,
+        } => HostCommand::PlayAnim {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            clip_name,
+            looping,
+        },
+        HostCommand::StopAnim { node_id: 0 } => HostCommand::StopAnim {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+        },
+        HostCommand::SetAnimSpeed { node_id: 0, speed } => HostCommand::SetAnimSpeed {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            speed,
         },
         other => other,
     }
@@ -2566,5 +2628,68 @@ on trigger(zone, other) {
         assert_eq!(tick.trigger_events.len(), 1);
         assert_eq!(tick.trigger_events[0].zone_node_id, 20);
         assert_eq!(tick.trigger_events[0].entered_node_id, 10);
+    }
+
+    #[test]
+    fn anim_script_commands_emit_requests_and_retarget_node_zero() {
+        let global_src = r#"
+on once {
+    play_anim(12, "Walk", true)
+    set_anim_speed(12, 1.5)
+    stop_anim(12)
+}
+"#;
+        let snaps = vec![TransformSnapshot {
+            id: 7,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig::default(),
+        }];
+        let mut session = PlaytestSession::start(global_src, snaps).expect("start");
+        session
+            .attach_node_scripts(vec![NodeScriptAttachment {
+                node_id: 7,
+                source: r#"
+on once {
+    play_anim(0, "Idle", false)
+    set_anim_speed(0, 0.75)
+    stop_anim(0)
+}
+"#
+                .to_owned(),
+            }])
+            .expect("attach");
+
+        let tick = session.step(0.016).expect("step");
+        assert_eq!(
+            tick.anim_requests,
+            vec![
+                PlaytestAnimRequest::Play {
+                    node_id: 12,
+                    clip_name: "Walk".to_owned(),
+                    looping: true,
+                },
+                PlaytestAnimRequest::SetSpeed {
+                    node_id: 12,
+                    speed: 1.5,
+                },
+                PlaytestAnimRequest::Stop { node_id: 12 },
+                PlaytestAnimRequest::Play {
+                    node_id: 7,
+                    clip_name: "Idle".to_owned(),
+                    looping: false,
+                },
+                PlaytestAnimRequest::SetSpeed {
+                    node_id: 7,
+                    speed: 0.75,
+                },
+                PlaytestAnimRequest::Stop { node_id: 7 },
+            ]
+        );
+
+        session.set_paused(true);
+        let paused = session.step(0.016).expect("paused step");
+        assert!(paused.anim_requests.is_empty());
     }
 }

@@ -286,6 +286,10 @@ pub struct ImportedMesh {
     pub bounds_max: [f32; 3],
     pub material: Option<ImportedMaterial>,
     pub embedded_textures: Vec<ExtractedTexture>,
+    pub skin_joints: Vec<[u16; 4]>,
+    pub skin_weights: Vec<[u8; 4]>,
+    pub bind_positions: Vec<[f32; 3]>,
+    pub bind_normals: Vec<[f32; 3]>,
 }
 
 impl ImportedMesh {
@@ -1580,6 +1584,17 @@ struct MeshBuilder {
     indices: Vec<u32>,
     material: Option<ImportedMaterial>,
     embedded_textures: Vec<ExtractedTexture>,
+    skin_joints: Vec<[u16; 4]>,
+    skin_weights: Vec<[u8; 4]>,
+    bind_positions: Vec<[f32; 3]>,
+    bind_normals: Vec<[f32; 3]>,
+}
+
+struct PrimitiveSkinData<'a> {
+    joints: &'a [[u16; 4]],
+    weights: &'a [[u8; 4]],
+    bind_positions: &'a [[f32; 3]],
+    bind_normals: &'a [[f32; 3]],
 }
 
 impl MeshBuilder {
@@ -1592,6 +1607,10 @@ impl MeshBuilder {
             indices: Vec::new(),
             material: None,
             embedded_textures: Vec::new(),
+            skin_joints: Vec::new(),
+            skin_weights: Vec::new(),
+            bind_positions: Vec::new(),
+            bind_normals: Vec::new(),
         }
     }
 
@@ -1615,6 +1634,69 @@ impl MeshBuilder {
             }
         } else if !self.colors.is_empty() {
             self.colors.resize(prev_verts + vert_count, [1.0, 1.0, 1.0]);
+        }
+    }
+
+    fn push_skin_data(
+        &mut self,
+        prim_skin: Option<PrimitiveSkinData<'_>>,
+        prev_verts: usize,
+        vert_count: usize,
+    ) {
+        let target_len = prev_verts + vert_count;
+        if let Some(sd) = prim_skin {
+            if self.skin_joints.len() < prev_verts {
+                let start = self.skin_joints.len();
+                self.skin_joints.resize(prev_verts, [0; 4]);
+                self.skin_weights.resize(prev_verts, [255, 0, 0, 0]);
+                let pos_end = prev_verts.min(self.positions.len());
+                if start < pos_end {
+                    self.bind_positions.extend_from_slice(&self.positions[start..pos_end]);
+                }
+                self.bind_positions.resize(prev_verts, [0.0, 0.0, 0.0]);
+                let norm_end = prev_verts.min(self.normals.len());
+                if start < norm_end {
+                    self.bind_normals.extend_from_slice(&self.normals[start..norm_end]);
+                }
+                self.bind_normals.resize(prev_verts, [0.0, 1.0, 0.0]);
+            }
+            let copy_len = vert_count
+                .min(sd.joints.len())
+                .min(sd.weights.len())
+                .min(sd.bind_positions.len())
+                .min(sd.bind_normals.len());
+            self.skin_joints.extend_from_slice(&sd.joints[..copy_len]);
+            self.skin_weights.extend_from_slice(&sd.weights[..copy_len]);
+            self.bind_positions.extend_from_slice(&sd.bind_positions[..copy_len]);
+            self.bind_normals.extend_from_slice(&sd.bind_normals[..copy_len]);
+            if copy_len < vert_count {
+                let pad_start = prev_verts + copy_len;
+                self.skin_joints.resize(target_len, [0; 4]);
+                self.skin_weights.resize(target_len, [255, 0, 0, 0]);
+                let pos_end = target_len.min(self.positions.len());
+                if pad_start < pos_end {
+                    self.bind_positions.extend_from_slice(&self.positions[pad_start..pos_end]);
+                }
+                self.bind_positions.resize(target_len, [0.0, 0.0, 0.0]);
+                let norm_end = target_len.min(self.normals.len());
+                if pad_start < norm_end {
+                    self.bind_normals.extend_from_slice(&self.normals[pad_start..norm_end]);
+                }
+                self.bind_normals.resize(target_len, [0.0, 1.0, 0.0]);
+            }
+        } else if !self.skin_joints.is_empty() {
+            self.skin_joints.resize(target_len, [0; 4]);
+            self.skin_weights.resize(target_len, [255, 0, 0, 0]);
+            let pos_end = target_len.min(self.positions.len());
+            if prev_verts < pos_end {
+                self.bind_positions.extend_from_slice(&self.positions[prev_verts..pos_end]);
+            }
+            self.bind_positions.resize(target_len, [0.0, 0.0, 0.0]);
+            let norm_end = target_len.min(self.normals.len());
+            if prev_verts < norm_end {
+                self.bind_normals.extend_from_slice(&self.normals[prev_verts..norm_end]);
+            }
+            self.bind_normals.resize(target_len, [0.0, 1.0, 0.0]);
         }
     }
 
@@ -1642,6 +1724,28 @@ impl MeshBuilder {
         prim_normals: Option<&[[f32; 3]]>,
         prim_uvs: &[[f32; 2]],
         prim_colors: Option<&[[f32; 3]]>,
+        prim_indices: &[u32],
+        world: Mat4,
+    ) -> Result<(), String> {
+        self.append_transformed_with_colors_and_skin(
+            prim_positions,
+            prim_normals,
+            prim_uvs,
+            prim_colors,
+            None,
+            prim_indices,
+            world,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_transformed_with_colors_and_skin(
+        &mut self,
+        prim_positions: &[[f32; 3]],
+        prim_normals: Option<&[[f32; 3]]>,
+        prim_uvs: &[[f32; 2]],
+        prim_colors: Option<&[[f32; 3]]>,
+        prim_skin: Option<PrimitiveSkinData<'_>>,
         prim_indices: &[u32],
         world: Mat4,
     ) -> Result<(), String> {
@@ -1681,6 +1785,7 @@ impl MeshBuilder {
                     .resize(self.positions.len(), [0.0, 0.0]);
             }
             self.push_colors(prim_colors, prev_verts, vert_count);
+            self.push_skin_data(prim_skin, prev_verts, vert_count);
             for tri in prim_indices.chunks_exact(3) {
                 let (i0, i1, i2) = if flip_winding {
                     (tri[0], tri[2], tri[1])
@@ -1734,6 +1839,7 @@ impl MeshBuilder {
             self.uvs.resize(self.positions.len(), [0.0, 0.0]);
         }
         self.push_colors(prim_colors, prev_verts, vert_count);
+        self.push_skin_data(prim_skin, prev_verts, vert_count);
         for idx in tri_indices {
             let shifted = base_vertex
                 .checked_add(idx)
@@ -1758,7 +1864,10 @@ impl MeshBuilder {
             bounds_max,
             material: self.material,
             embedded_textures: self.embedded_textures,
-            ..Default::default()
+            skin_joints: self.skin_joints,
+            skin_weights: self.skin_weights,
+            bind_positions: self.bind_positions,
+            bind_normals: self.bind_normals,
         })
     }
 }
@@ -3416,6 +3525,10 @@ fn emit_gltf_mesh_submeshes(
             buffers,
         )?;
 
+        let mut skin_joints = Vec::new();
+        let mut skin_weights = Vec::new();
+        let mut bind_positions = Vec::new();
+        let mut bind_normals = Vec::new();
         if let Some(skin) = skin_opt {
             if let (Some(j_acc_idx), Some(w_acc_idx)) = (
                 attributes.get_usize("JOINTS_0"),
@@ -3430,7 +3543,17 @@ fn emit_gltf_mesh_submeshes(
                     .get_usize("WEIGHTS_1")
                     .and_then(|idx| read_weights_accessor(idx, accessors, buffer_views, buffers).ok());
                 if joints.len() == vert_count && weights.len() == vert_count {
-                    apply_gltf_bind_pose_skinning(
+                    let raw_bind_positions = prim_positions.clone();
+                    let raw_bind_normals = explicit_normals
+                        .clone()
+                        .unwrap_or_else(|| compute_smooth_normals(&prim_positions, &tri_indices));
+                    let (packed_joints, packed_weights) = pack_gltf_skin_influences(
+                        &joints,
+                        &weights,
+                        joints1.as_deref(),
+                        weights1.as_deref(),
+                    );
+                    let (bind_scale, bind_offset) = apply_gltf_bind_pose_skinning(
                         &mut prim_positions,
                         explicit_normals.as_deref_mut(),
                         &mut tri_indices,
@@ -3441,6 +3564,16 @@ fn emit_gltf_mesh_submeshes(
                         skin,
                         node_worlds,
                     );
+                    let (ibm_positions, ibm_normals) = transform_bind_vertices_to_ibm_space(
+                        raw_bind_positions,
+                        raw_bind_normals,
+                        bind_scale,
+                        bind_offset,
+                    );
+                    skin_joints = packed_joints;
+                    skin_weights = packed_weights;
+                    bind_positions = ibm_positions;
+                    bind_normals = ibm_normals;
                     applied_any_skin = true;
                 }
             }
@@ -3479,7 +3612,10 @@ fn emit_gltf_mesh_submeshes(
                 bounds_max,
                 material: None,
                 embedded_textures: Vec::new(),
-                ..Default::default()
+                skin_joints,
+                skin_weights,
+                bind_positions,
+                bind_normals,
             },
             material_index,
             pivot_offset: [0.0, 0.0, 0.0],
@@ -3812,6 +3948,11 @@ fn emit_gltf_mesh(
         )?;
 
         let mut prim_world = world;
+        let mut skin_joints = Vec::new();
+        let mut skin_weights = Vec::new();
+        let mut bind_positions = Vec::new();
+        let mut bind_normals = Vec::new();
+        let mut has_skin_data = false;
         if let Some(skin) = skin_opt {
             if let (Some(j_acc_idx), Some(w_acc_idx)) = (
                 attributes.get_usize("JOINTS_0"),
@@ -3826,7 +3967,17 @@ fn emit_gltf_mesh(
                     .get_usize("WEIGHTS_1")
                     .and_then(|idx| read_weights_accessor(idx, accessors, buffer_views, buffers).ok());
                 if joints.len() == vert_count && weights.len() == vert_count {
-                    apply_gltf_bind_pose_skinning(
+                    let raw_bind_positions = prim_positions.clone();
+                    let raw_bind_normals = prim_normals
+                        .clone()
+                        .unwrap_or_else(|| compute_smooth_normals(&prim_positions, &tri_indices));
+                    let (packed_joints, packed_weights) = pack_gltf_skin_influences(
+                        &joints,
+                        &weights,
+                        joints1.as_deref(),
+                        weights1.as_deref(),
+                    );
+                    let (bind_scale, bind_offset) = apply_gltf_bind_pose_skinning(
                         &mut prim_positions,
                         prim_normals.as_deref_mut(),
                         &mut tri_indices,
@@ -3837,6 +3988,17 @@ fn emit_gltf_mesh(
                         skin,
                         node_worlds,
                     );
+                    let (ibm_positions, ibm_normals) = transform_bind_vertices_to_ibm_space(
+                        raw_bind_positions,
+                        raw_bind_normals,
+                        bind_scale,
+                        bind_offset,
+                    );
+                    skin_joints = packed_joints;
+                    skin_weights = packed_weights;
+                    bind_positions = ibm_positions;
+                    bind_normals = ibm_normals;
+                    has_skin_data = true;
                     prim_world = Mat4::IDENTITY;
                 }
             }
@@ -3852,11 +4014,23 @@ fn emit_gltf_mesh(
             None
         };
 
-        builder.append_transformed_with_colors(
+        let prim_skin = if has_skin_data {
+            Some(PrimitiveSkinData {
+                joints: &skin_joints,
+                weights: &skin_weights,
+                bind_positions: &bind_positions,
+                bind_normals: &bind_normals,
+            })
+        } else {
+            None
+        };
+
+        builder.append_transformed_with_colors_and_skin(
             &prim_positions,
             prim_normals.as_deref(),
             &prim_uvs,
             prim_colors.as_deref(),
+            prim_skin,
             &tri_indices,
             prim_world,
         )?;
@@ -4685,6 +4859,143 @@ fn compute_bind_pose_offset_correction(
     }
 }
 
+fn pack_gltf_skin_influences(
+    joints0: &[[u16; 4]],
+    weights0: &[[f32; 4]],
+    joints1: Option<&[[u16; 4]]>,
+    weights1: Option<&[[f32; 4]]>,
+) -> (Vec<[u16; 4]>, Vec<[u8; 4]>) {
+    let vert_count = joints0.len().min(weights0.len());
+    let has_second = joints1
+        .zip(weights1)
+        .is_some_and(|(j1, w1)| j1.len() >= vert_count && w1.len() >= vert_count);
+    let mut out_joints = Vec::with_capacity(vert_count);
+    let mut out_weights = Vec::with_capacity(vert_count);
+
+    for v in 0..vert_count {
+        let jv0 = joints0[v];
+        let wv0 = weights0[v];
+        let mut selected: [(u16, f32); 4] = if has_second {
+            let jv1 = joints1.unwrap()[v];
+            let wv1 = weights1.unwrap()[v];
+            let mut all = [
+                (jv0[0], if wv0[0].is_finite() && wv0[0] > 0.0 { wv0[0] } else { 0.0 }),
+                (jv0[1], if wv0[1].is_finite() && wv0[1] > 0.0 { wv0[1] } else { 0.0 }),
+                (jv0[2], if wv0[2].is_finite() && wv0[2] > 0.0 { wv0[2] } else { 0.0 }),
+                (jv0[3], if wv0[3].is_finite() && wv0[3] > 0.0 { wv0[3] } else { 0.0 }),
+                (jv1[0], if wv1[0].is_finite() && wv1[0] > 0.0 { wv1[0] } else { 0.0 }),
+                (jv1[1], if wv1[1].is_finite() && wv1[1] > 0.0 { wv1[1] } else { 0.0 }),
+                (jv1[2], if wv1[2].is_finite() && wv1[2] > 0.0 { wv1[2] } else { 0.0 }),
+                (jv1[3], if wv1[3].is_finite() && wv1[3] > 0.0 { wv1[3] } else { 0.0 }),
+            ];
+            all.sort_by(|a, b| b.1.total_cmp(&a.1));
+            [all[0], all[1], all[2], all[3]]
+        } else {
+            [
+                (jv0[0], if wv0[0].is_finite() && wv0[0] > 0.0 { wv0[0] } else { 0.0 }),
+                (jv0[1], if wv0[1].is_finite() && wv0[1] > 0.0 { wv0[1] } else { 0.0 }),
+                (jv0[2], if wv0[2].is_finite() && wv0[2] > 0.0 { wv0[2] } else { 0.0 }),
+                (jv0[3], if wv0[3].is_finite() && wv0[3] > 0.0 { wv0[3] } else { 0.0 }),
+            ]
+        };
+
+        let w_sum = selected[0].1 + selected[1].1 + selected[2].1 + selected[3].1;
+        if !w_sum.is_finite() || w_sum <= 1e-6 {
+            out_joints.push([0, 0, 0, 0]);
+            out_weights.push([255, 0, 0, 0]);
+            continue;
+        }
+
+        let inv_sum = 1.0 / w_sum;
+        let mut floors = [0u16; 4];
+        let mut rems = [0.0f32; 4];
+        let mut sum = 0u16;
+        for k in 0..4 {
+            let scaled = (selected[k].1 * inv_sum * 255.0).clamp(0.0, 255.0);
+            let f = scaled.floor();
+            floors[k] = f as u16;
+            rems[k] = scaled - f;
+            sum += floors[k];
+        }
+
+        if sum < 255 {
+            let mut order = [0usize, 1, 2, 3];
+            order.sort_by(|&a, &b| {
+                rems[b]
+                    .total_cmp(&rems[a])
+                    .then_with(|| selected[b].1.total_cmp(&selected[a].1))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut idx = 0usize;
+            while sum < 255 {
+                let slot = order[idx % 4];
+                if floors[slot] < 255 {
+                    floors[slot] += 1;
+                    sum += 1;
+                }
+                idx += 1;
+            }
+        } else if sum > 255 {
+            while sum > 255 {
+                let mut max_slot = 0usize;
+                for k in 1..4 {
+                    if floors[k] > floors[max_slot] {
+                        max_slot = k;
+                    }
+                }
+                floors[max_slot] -= 1;
+                sum -= 1;
+            }
+        }
+
+        for k in 0..4 {
+            if floors[k] == 0 {
+                selected[k].0 = 0;
+            }
+        }
+
+        out_joints.push([
+            selected[0].0,
+            selected[1].0,
+            selected[2].0,
+            selected[3].0,
+        ]);
+        out_weights.push([
+            floors[0] as u8,
+            floors[1] as u8,
+            floors[2] as u8,
+            floors[3] as u8,
+        ]);
+    }
+
+    (out_joints, out_weights)
+}
+
+fn transform_bind_vertices_to_ibm_space(
+    mut raw_positions: Vec<[f32; 3]>,
+    mut raw_normals: Vec<[f32; 3]>,
+    bind_scale: Vec3,
+    bind_offset: Vec3,
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let identity_transform = bind_scale == Vec3::ONE && bind_offset == Vec3::ZERO;
+    if identity_transform {
+        for n in &mut raw_normals {
+            *n = normalize3(*n);
+        }
+        return (raw_positions, raw_normals);
+    }
+    for p in &mut raw_positions {
+        *p = (Vec3::from(*p) * bind_scale + bind_offset).to_array();
+    }
+    let inv_sx = if bind_scale.x.abs() > 1e-6 { 1.0 / bind_scale.x } else { 1.0 };
+    let inv_sy = if bind_scale.y.abs() > 1e-6 { 1.0 / bind_scale.y } else { 1.0 };
+    let inv_sz = if bind_scale.z.abs() > 1e-6 { 1.0 / bind_scale.z } else { 1.0 };
+    for n in &mut raw_normals {
+        *n = normalize3([n[0] * inv_sx, n[1] * inv_sy, n[2] * inv_sz]);
+    }
+    (raw_positions, raw_normals)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_gltf_bind_pose_skinning(
     positions: &mut [[f32; 3]],
@@ -4696,7 +5007,7 @@ fn apply_gltf_bind_pose_skinning(
     weights1: Option<&[[f32; 4]]>,
     skin: &SkinDef,
     node_worlds: &[Mat4],
-) {
+) -> (Vec3, Vec3) {
     let (bind_scale, bind_offset) = compute_bind_pose_offset_correction(
         positions,
         joints,
@@ -4830,6 +5141,7 @@ fn apply_gltf_bind_pose_skinning(
             tri.swap(1, 2);
         }
     }
+    (bind_scale, bind_offset)
 }
 
 fn parse_buffer_views(root: &JsonValue) -> Result<Vec<BufferViewDef>, String> {
@@ -5431,6 +5743,25 @@ fn read_joints_accessor(
                     u16::from_le_bytes([bytes[off + 4], bytes[off + 5]]),
                     u16::from_le_bytes([bytes[off + 6], bytes[off + 7]]),
                 ]);
+            }
+            Ok(out)
+        }
+        COMPONENT_UNSIGNED_INT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 16)?;
+            let bytes = bin_data.as_ref();
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let j0 = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    .min(u32::from(u16::MAX)) as u16;
+                let j1 = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]])
+                    .min(u32::from(u16::MAX)) as u16;
+                let j2 = u32::from_le_bytes([bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]])
+                    .min(u32::from(u16::MAX)) as u16;
+                let j3 = u32::from_le_bytes([bytes[off + 12], bytes[off + 13], bytes[off + 14], bytes[off + 15]])
+                    .min(u32::from(u16::MAX)) as u16;
+                out.push([j0, j1, j2, j3]);
             }
             Ok(out)
         }
@@ -12141,4 +12472,191 @@ Connections: {
         assert_eq!(scene.animations[0].channels[0].property, "translation");
         assert_eq!(scene.animations[0].channels[0].keyframe_count, 3);
     }
+    #[test]
+    fn gltf_rigged_mesh_populates_skin_weights_joints_and_bind_vertices() {
+        let mut bin = Vec::new();
+        for v in [
+            0.0f32, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let norm_off = bin.len();
+        for n in [
+            0.0f32, 0.0, 1.0,
+            0.0, 0.0, 1.0,
+            0.0, 0.0, 1.0,
+        ] {
+            bin.extend_from_slice(&n.to_le_bytes());
+        }
+        let j0_off = bin.len();
+        for j in [
+            0u16, 1, 2, 3,
+            1, 0, 0, 0,
+            0, 0, 0, 0,
+        ] {
+            bin.extend_from_slice(&j.to_le_bytes());
+        }
+        let w0_off = bin.len();
+        for w in [
+            0.25f32, 0.25, 0.25, 0.25,
+            0.20, 0.10, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ] {
+            bin.extend_from_slice(&w.to_le_bytes());
+        }
+        let j1_off = bin.len();
+        for j in [
+            4u16, 5, 0, 0,
+            2, 3, 4, 5,
+            0, 0, 0, 0,
+        ] {
+            bin.extend_from_slice(&j.to_le_bytes());
+        }
+        let w1_off = bin.len();
+        for w in [
+            0.0f32, 0.0, 0.0, 0.0,
+            0.40, 0.30, 0.05, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ] {
+            bin.extend_from_slice(&w.to_le_bytes());
+        }
+        let ibm_off = bin.len();
+        let ibms = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, -2.0, 0.0)),
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+        ];
+        for m in ibms {
+            for f in m.to_cols_array() {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let static_pos_off = bin.len();
+        for v in [
+            2.0f32, 0.0, 0.0,
+            3.0, 0.0, 0.0,
+            2.0, 1.0, 0.0,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":384}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":5,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":6,"componentType":5126,"count":6,"type":"MAT4"}},
+                    {{"bufferView":7,"componentType":5126,"count":3,"type":"VEC3"}}
+                ],
+                "meshes":[{{
+                    "name":"MixedHero",
+                    "primitives":[
+                        {{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3,"JOINTS_1":4,"WEIGHTS_1":5}}}},
+                        {{"attributes":{{"POSITION":7}}}}
+                    ]
+                }}],
+                "skins":[{{"name":"Rig","joints":[1,2,3,4,5,6],"inverseBindMatrices":6}}],
+                "nodes":[
+                    {{"name":"Root","children":[1,7]}},
+                    {{"name":"J0","children":[2]}},
+                    {{"name":"J1","translation":[0,1,0],"children":[3]}},
+                    {{"name":"J2","translation":[0,1,0],"children":[4]}},
+                    {{"name":"J3","children":[5]}},
+                    {{"name":"J4","children":[6]}},
+                    {{"name":"J5"}},
+                    {{"name":"Body","mesh":0,"skin":0}}
+                ],
+                "scenes":[{{"nodes":[0]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            norm_off,
+            j0_off,
+            w0_off,
+            j1_off,
+            w1_off,
+            ibm_off,
+            static_pos_off
+        );
+
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin.clone()], None, "Hero", &mut |_, _| {}).unwrap();
+        let skinned_sub = &scene.submeshes[0].mesh;
+        assert_eq!(skinned_sub.positions.len(), 3);
+        assert_eq!(skinned_sub.skin_joints.len(), skinned_sub.positions.len());
+        assert_eq!(skinned_sub.skin_weights.len(), skinned_sub.positions.len());
+        assert_eq!(skinned_sub.bind_positions.len(), skinned_sub.positions.len());
+        assert_eq!(skinned_sub.bind_normals.len(), skinned_sub.positions.len());
+        for w in &skinned_sub.skin_weights {
+            let s: u16 = w.iter().map(|&b| u16::from(b)).sum();
+            assert_eq!(s, 255);
+        }
+        assert_eq!(skinned_sub.skin_weights[0], [64, 64, 64, 63]);
+        assert_eq!(skinned_sub.skin_joints[1], [2, 3, 1, 0]);
+        assert_eq!(skinned_sub.skin_joints[2], [0, 0, 0, 0]);
+        assert_eq!(skinned_sub.skin_weights[2], [255, 0, 0, 0]);
+        assert!((Vec3::from(skinned_sub.bind_positions[1]) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((Vec3::from(skinned_sub.bind_normals[0]) - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-4);
+
+        let merged = load_gltf_document(&root, &[bin], None).unwrap();
+        assert_eq!(merged.positions.len(), 6);
+        assert_eq!(merged.skin_joints.len(), merged.positions.len());
+        assert_eq!(merged.skin_weights.len(), merged.positions.len());
+        assert_eq!(merged.bind_positions.len(), merged.positions.len());
+        assert_eq!(merged.bind_normals.len(), merged.positions.len());
+        for w in &merged.skin_weights {
+            let s: u16 = w.iter().map(|&b| u16::from(b)).sum();
+            assert_eq!(s, 255);
+        }
+        for i in 3..6 {
+            assert_eq!(merged.skin_joints[i], [0, 0, 0, 0]);
+            assert_eq!(merged.skin_weights[i], [255, 0, 0, 0]);
+            assert_eq!(merged.bind_positions[i], merged.positions[i]);
+            assert_eq!(merged.bind_normals[i], merged.normals[i]);
+        }
+
+        let granny_path = std::path::Path::new(
+            "/working_dir/c_faf722887b3feb68/user_uploaded_files/ttl=63d/user_uploaded/granny_7.glb",
+        );
+        if granny_path.exists() {
+            let g_scene = load_model_scene(granny_path).unwrap();
+            let mut found_skinned = false;
+            for sub in &g_scene.submeshes {
+                if !sub.mesh.skin_joints.is_empty() {
+                    found_skinned = true;
+                    assert_eq!(sub.mesh.skin_joints.len(), sub.mesh.positions.len());
+                    assert_eq!(sub.mesh.skin_weights.len(), sub.mesh.positions.len());
+                    assert_eq!(sub.mesh.bind_positions.len(), sub.mesh.positions.len());
+                    assert_eq!(sub.mesh.bind_normals.len(), sub.mesh.positions.len());
+                    for w in &sub.mesh.skin_weights {
+                        let s: u16 = w.iter().map(|&b| u16::from(b)).sum();
+                        assert_eq!(s, 255);
+                    }
+                }
+            }
+            assert!(found_skinned);
+        }
+    }
 }
+

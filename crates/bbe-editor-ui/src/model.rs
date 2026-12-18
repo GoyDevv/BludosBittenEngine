@@ -1215,6 +1215,15 @@ impl Default for SkeletonProps {
     }
 }
 
+fn default_identity_mat4() -> [f32; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BoneProps {
@@ -1224,6 +1233,8 @@ pub struct BoneProps {
     pub bind_position: [f32; 3],
     pub bind_rotation_deg: [f32; 3],
     pub bind_scale: [f32; 3],
+    #[serde(default = "default_identity_mat4")]
+    pub inverse_bind_matrix: [f32; 16],
 }
 
 impl Default for BoneProps {
@@ -1235,6 +1246,7 @@ impl Default for BoneProps {
             bind_position: [0.0, 0.0, 0.0],
             bind_rotation_deg: [0.0, 0.0, 0.0],
             bind_scale: [1.0, 1.0, 1.0],
+            inverse_bind_matrix: default_identity_mat4(),
         }
     }
 }
@@ -5945,5 +5957,29 @@ mod wave1d_tests {
         ps.set_all_layer_collisions(true);
         assert!(ps.layers_collide(0, 0));
         assert!(ps.layers_collide(2, 3));
+    }
+
+    #[test]
+    fn bone_props_inverse_bind_matrix_defaults_and_roundtrips() {
+        let legacy_json = r#"{"bone_index":2,"parent_bone_index":1,"length":0.5,"bind_position":[1.0,2.0,3.0],"bind_rotation_deg":[0.0,90.0,0.0],"bind_scale":[1.0,1.0,1.0]}"#;
+        let legacy: BoneProps = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.inverse_bind_matrix, default_identity_mat4());
+        assert_eq!(legacy.bone_index, 2);
+        assert_eq!(legacy.parent_bone_index, 1);
+
+        let custom_mat = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 2.0, 0.0, 0.0,
+            0.0, 0.0, 3.0, 0.0,
+            4.0, 5.0, 6.0, 1.0,
+        ];
+        let mut custom = BoneProps::default();
+        custom.bone_index = 4;
+        custom.inverse_bind_matrix = custom_mat;
+
+        let encoded = serde_json::to_string(&custom).unwrap();
+        let decoded: BoneProps = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, custom);
+        assert_eq!(decoded.inverse_bind_matrix, custom_mat);
     }
 }

@@ -1442,6 +1442,9 @@ impl SharedEditorScene {
                     }
                     self.pending_visibility_updates.push((node_id, visible));
                 }
+                HostCommand::PlayAnim { .. }
+                | HostCommand::StopAnim { .. }
+                | HostCommand::SetAnimSpeed { .. } => {}
             }
         }
     }

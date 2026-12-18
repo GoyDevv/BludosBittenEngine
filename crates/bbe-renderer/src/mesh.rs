@@ -57,6 +57,18 @@ pub struct CpuMesh {
     pub uvs: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 3]>,
     pub indices: Vec<u32>,
+    pub skin_joints: Vec<[u16; 4]>,
+    pub skin_weights: Vec<[u8; 4]>,
+    pub bind_positions: Vec<[f32; 3]>,
+    pub bind_normals: Vec<[f32; 3]>,
+}
+
+impl CpuMesh {
+    pub fn has_skin(&self) -> bool {
+        !self.skin_joints.is_empty()
+            && self.skin_joints.len() == self.positions.len()
+            && self.skin_weights.len() == self.positions.len()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,6 +97,7 @@ pub struct LiveSceneObject {
     pub lod_bias: f32,
     pub extra_cull_margin: f32,
     pub render_layers: u32,
+    pub skeleton_id: Option<u32>,
 }
 
 impl LiveSceneObject {
@@ -143,6 +156,7 @@ impl Default for LiveSceneObject {
             lod_bias: 1.0,
             extra_cull_margin: 0.0,
             render_layers: 1,
+            skeleton_id: None,
         }
     }
 }
@@ -202,9 +216,17 @@ pub struct AttributeVertex {
     pub flags: f32,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
+pub struct SkinVertex {
+    pub joints: [u16; 4],
+    pub weights: [u8; 4],
+}
+
 pub struct SplitMesh {
     pub positions: Vec<PositionVertex>,
     pub attributes: Vec<AttributeVertex>,
+    pub skin_vertices: Vec<SkinVertex>,
     pub indices: Vec<u32>,
 }
 
@@ -271,6 +293,7 @@ impl SplitMesh {
         Self {
             positions: Vec::new(),
             attributes: Vec::new(),
+            skin_vertices: Vec::new(),
             indices: Vec::new(),
         }
     }
@@ -799,7 +822,22 @@ impl SplitMesh {
             return mesh;
         }
         let vert_count = custom.positions.len();
-        let has_normals = custom.normals.len() == vert_count;
+        let is_skinned = custom.has_skin();
+        let use_bind_positions = is_skinned && custom.bind_positions.len() == vert_count;
+        let use_bind_normals = is_skinned && custom.bind_normals.len() == vert_count;
+        let src_positions: &[[f32; 3]] = if use_bind_positions {
+            &custom.bind_positions
+        } else {
+            &custom.positions
+        };
+        let src_normals: Option<&[[f32; 3]]> = if use_bind_normals {
+            Some(&custom.bind_normals)
+        } else if custom.normals.len() == vert_count {
+            Some(&custom.normals)
+        } else {
+            None
+        };
+        let has_normals = src_normals.is_some();
         let has_uvs = custom.uvs.len() == vert_count;
         let has_colors = custom.colors.len() == vert_count;
         let flags = encode_vertex_flags(true, has_uvs);
@@ -816,9 +854,9 @@ impl SplitMesh {
                 if i0 >= vert_count || i1 >= vert_count || i2 >= vert_count {
                     continue;
                 }
-                let p0 = Vec3::from_array(custom.positions[i0]);
-                let p1 = Vec3::from_array(custom.positions[i1]);
-                let p2 = Vec3::from_array(custom.positions[i2]);
+                let p0 = Vec3::from_array(src_positions[i0]);
+                let p1 = Vec3::from_array(src_positions[i1]);
+                let p2 = Vec3::from_array(src_positions[i2]);
                 let fn_vec = (p1 - p0).cross(p2 - p0);
                 computed_normals[i0] += fn_vec;
                 computed_normals[i1] += fn_vec;
@@ -827,9 +865,12 @@ impl SplitMesh {
         }
         mesh.positions.reserve(vert_count);
         mesh.attributes.reserve(vert_count);
+        if is_skinned {
+            mesh.skin_vertices.reserve(vert_count);
+        }
         for i in 0..vert_count {
-            let local_n = if has_normals {
-                Vec3::from_array(custom.normals[i]).normalize_or_zero()
+            let local_n = if let Some(normals) = src_normals {
+                Vec3::from_array(normals[i]).normalize_or_zero()
             } else {
                 computed_normals[i].normalize_or_zero()
             };
@@ -844,7 +885,7 @@ impl SplitMesh {
                 [0.0, 0.0]
             };
             mesh.positions.push(PositionVertex {
-                pos: custom.positions[i],
+                pos: src_positions[i],
             });
             let vcol = if has_colors {
                 custom.colors[i]
@@ -860,6 +901,12 @@ impl SplitMesh {
                 uv,
                 flags,
             });
+            if is_skinned {
+                mesh.skin_vertices.push(SkinVertex {
+                    joints: custom.skin_joints[i],
+                    weights: custom.skin_weights[i],
+                });
+            }
         }
         mesh.indices.reserve(custom.indices.len());
         for tri in custom.indices.chunks_exact(3) {
@@ -985,8 +1032,8 @@ impl Default for SplitMesh {
 #[cfg(test)]
 mod tests {
     use super::{
-        AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PrimitiveShape, SplitMesh,
-        encode_vertex_flags, euler_deg_to_quat_yxz,
+        AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, PrimitiveShape, SkinVertex,
+        SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz,
     };
     use bbe_core::Vec3;
     use std::collections::HashMap;
@@ -1247,5 +1294,56 @@ mod tests {
         assert!((model.y_axis.x - 0.5).abs() < 1e-5);
         assert!((model.w_axis.x - 3.0).abs() < 1e-5);
         assert!(normal_mat.determinant().is_finite());
+    }
+
+    #[test]
+    fn skin_vertex_layout_and_default_skeleton_id() {
+        assert_eq!(std::mem::size_of::<SkinVertex>(), 12);
+        assert_eq!(std::mem::align_of::<SkinVertex>(), 2);
+        assert_eq!(LiveSceneObject::default().skeleton_id, None);
+    }
+
+    #[test]
+    fn cpu_mesh_has_skin_and_build_local_custom_uses_bind_pose_and_skin_vertices() {
+        let mut unskinned = CpuMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            indices: vec![0, 1, 2],
+            ..CpuMesh::default()
+        };
+        assert!(!unskinned.has_skin());
+        let unskinned_split = SplitMesh::build_local_custom(&unskinned);
+        assert!(unskinned_split.skin_vertices.is_empty());
+        assert_eq!(unskinned_split.positions[1].pos, [1.0, 0.0, 0.0]);
+
+        unskinned.skin_joints = vec![[1, 2, 0, 0]; 2];
+        unskinned.skin_weights = vec![[200, 55, 0, 0]; 3];
+        assert!(!unskinned.has_skin());
+
+        let skinned = CpuMesh {
+            positions: vec![[9.0, 9.0, 9.0], [8.0, 8.0, 8.0], [7.0, 7.0, 7.0]],
+            normals: vec![[1.0, 0.0, 0.0]; 3],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            colors: Vec::new(),
+            indices: vec![0, 1, 2],
+            skin_joints: vec![[0, 1, 0, 0], [2, 3, 4, 5], [1, 0, 0, 0]],
+            skin_weights: vec![[255, 0, 0, 0], [128, 127, 0, 0], [200, 55, 0, 0]],
+            bind_positions: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 3.0, 0.0]],
+            bind_normals: vec![[0.0, 1.0, 0.0]; 3],
+        };
+        assert!(skinned.has_skin());
+        let split = SplitMesh::build_local_custom(&skinned);
+        assert_eq!(split.skin_vertices.len(), 3);
+        assert_eq!(
+            split.skin_vertices[1],
+            SkinVertex {
+                joints: [2, 3, 4, 5],
+                weights: [128, 127, 0, 0],
+            }
+        );
+        assert_eq!(split.positions[0].pos, [0.0, 0.0, 0.0]);
+        assert_eq!(split.positions[1].pos, [2.0, 0.0, 0.0]);
+        assert_eq!(split.positions[2].pos, [0.0, 3.0, 0.0]);
+        assert_eq!(split.attributes[0].normal, [0.0, 1.0, 0.0]);
     }
 }

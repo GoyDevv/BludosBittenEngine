@@ -107,6 +107,9 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("set_visible".into(), FnSig { params: vec![Ty::I32, Ty::I32], ret: Ty::Void });
     checker.fn_sigs.insert("elapsed".into(), FnSig { params: vec![], ret: Ty::F64 });
     checker.fn_sigs.insert("rand".into(), FnSig { params: vec![], ret: Ty::F64 });
+    checker.fn_sigs.insert("play_anim".into(), FnSig { params: vec![Ty::I32, Ty::Str, Ty::Bool], ret: Ty::Void });
+    checker.fn_sigs.insert("stop_anim".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("set_anim_speed".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
 
     for item in &program.items {
         match item {

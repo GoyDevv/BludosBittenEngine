@@ -29,7 +29,7 @@ pub use gizmo_mesh::{
 };
 pub use mesh::{
     AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, MaterialCullMode, PositionVertex,
-    PrimitiveShape, SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz,
+    PrimitiveShape, SkinVertex, SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz,
 };
 pub use pbr::VulkanPbrOffscreenRenderer;
 pub use pbr_shader::{

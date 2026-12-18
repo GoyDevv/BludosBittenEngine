@@ -84,6 +84,9 @@ pub enum HostFn {
     SetVisible = 20,
     Elapsed = 21,
     Rand = 22,
+    PlayAnim = 23,
+    StopAnim = 24,
+    SetAnimSpeed = 25,
 }
 
 #[inline]

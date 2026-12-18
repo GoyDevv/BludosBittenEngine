@@ -1277,7 +1277,7 @@ pub fn render_properties_card_with_all_assets(
                                                         split_x,
                                                         "Emission Strength",
                                                         &mut node.material.emission_strength,
-                                                        0.0..=10.0,
+                                                        0.0..=100.0,
                                                     );
                                                     if estr_track.changed {
                                                         node.material.emissive =
@@ -6298,7 +6298,7 @@ fn render_multi_select_properties(
                                 "Emission Strength"
                             };
                             let mut estr = first_mat.emission_strength;
-                            let res = fx_slider(ui, split_x, label, &mut estr, 0.0..=10.0);
+                            let res = fx_slider(ui, split_x, label, &mut estr, 0.0..=100.0);
                             if res.changed {
                                 for id in &mesh_ids {
                                     if let Some(n) = studio.scene.node_by_id_mut(*id) {
@@ -7173,7 +7173,7 @@ fn render_inline_material_editor(
         split_x,
         "Emission Strength",
         &mut mat.emission_strength,
-        0.0..=10.0,
+        0.0..=100.0,
     );
     if estr.changed {
         mat.emissive = mat.emission_strength;

@@ -1634,6 +1634,13 @@ impl BbeStudioUi {
         }
     }
 
+    pub fn is_animator_active(&self) -> bool {
+        self.animator_split_mode
+            || self.animator_fullscreen
+            || (self.bottom_tab == BottomTab::Animator
+                && (self.bottom_expanded || self.is_panel_open(DockPanelId::Output)))
+    }
+
     pub fn restore_panel(&mut self, id: DockPanelId) {
         self.dock.restore_panel(id);
         match self.dock.find_panel_zone(id) {
@@ -2439,8 +2446,10 @@ impl BbeStudioUi {
                 }
             }
         }
-        params.highlight_selected =
-            self.settings.highlight_selected_outline && !self.playtest_running && !selected_is_env;
+        params.highlight_selected = self.settings.highlight_selected_outline
+            && !self.playtest_running
+            && !selected_is_env
+            && !self.is_animator_active();
         params.selected_has_collider = self
             .selected_node_id
             .and_then(|id| self.scene.node_by_id(id))
@@ -2535,6 +2544,7 @@ impl BbeStudioUi {
                     lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
                     extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
                     render_layers: node.geometry.render_layers,
+                    skeleton_id: node.mesh.skeleton_id,
                     ..LiveSceneObject::default()
                 });
             } else if matches!(
@@ -7320,6 +7330,59 @@ mod wave4b_tests {
         assert_eq!(ov2.clear_color, None);
         let pl2 = params.lights.iter().find(|l| l.id == pt_id as u64).unwrap();
         assert!(pl2.cast_shadows);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animator_active_suppresses_selection_outline_and_wires_skeleton_id() {
+        let (mut studio, dir) = make_studio("animator_outline_skeleton");
+        let mesh_id = studio.scene.add_node(NodeKind::Mesh3D, None);
+        if let Some(n) = studio.scene.node_by_id_mut(mesh_id) {
+            n.mesh.skeleton_id = Some(42);
+        }
+        studio.selected_node_id = Some(mesh_id);
+        studio.settings.highlight_selected_outline = true;
+        studio.playtest_running = false;
+        studio.animator_split_mode = false;
+        studio.animator_fullscreen = false;
+        studio.set_bottom_expanded(false);
+        studio.bottom_tab = BottomTab::Output;
+
+        assert!(!studio.is_animator_active());
+        let mut params = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        assert!(params.highlight_selected);
+        let obj = params
+            .objects
+            .iter()
+            .find(|o| o.id == mesh_id as u64)
+            .expect("mesh object in live scene params");
+        assert_eq!(obj.skeleton_id, Some(42));
+
+        studio.animator_split_mode = true;
+        assert!(studio.is_animator_active());
+        studio.sync_to_live_params(&mut params);
+        assert!(!params.highlight_selected);
+        studio.animator_split_mode = false;
+
+        studio.animator_fullscreen = true;
+        assert!(studio.is_animator_active());
+        studio.sync_to_live_params(&mut params);
+        assert!(!params.highlight_selected);
+        studio.animator_fullscreen = false;
+
+        studio.bottom_tab = BottomTab::Animator;
+        assert!(!studio.is_animator_active());
+        studio.set_bottom_expanded(true);
+        assert!(studio.is_animator_active());
+        studio.sync_to_live_params(&mut params);
+        assert!(!params.highlight_selected);
+
+        studio.set_bottom_expanded(false);
+        assert!(!studio.is_animator_active());
+        studio.sync_to_live_params(&mut params);
+        assert!(params.highlight_selected);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

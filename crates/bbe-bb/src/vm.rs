@@ -77,6 +77,9 @@ pub enum HostCommand {
     EmitParticles { node_id: u32, count: u32 },
     LoadScene { scene_index: u32 },
     SetVisible { node_id: u32, visible: bool },
+    PlayAnim { node_id: u32, clip_name: String, looping: bool },
+    StopAnim { node_id: u32 },
+    SetAnimSpeed { node_id: u32, speed: f32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -843,6 +846,53 @@ impl Vm {
                             let r = self.next_rand_f32();
                             *regs.add(base + a) = Value::from_f64(f64::from(r));
                         }
+                        x if x == HostFn::PlayAnim as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let arg1 = *regs.add(base + b + 1);
+                            let clip_name = match arg1.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            let arg2 = *regs.add(base + b + 2);
+                            let looping = if arg2.is_bool() {
+                                arg2.as_bool_unchecked()
+                            } else if arg2.is_i32() {
+                                arg2.as_i32_unchecked() != 0
+                            } else if arg2.is_f64() {
+                                arg2.as_f64_unchecked() != 0.0
+                            } else {
+                                false
+                            };
+                            self.host_commands.push(HostCommand::PlayAnim {
+                                node_id,
+                                clip_name,
+                                looping,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::StopAnim as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::StopAnim { node_id });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetAnimSpeed as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let arg1 = *regs.add(base + b + 1);
+                            let raw_f64 = if arg1.is_f64() {
+                                arg1.as_f64_unchecked()
+                            } else if arg1.is_i32() {
+                                f64::from(arg1.as_i32_unchecked())
+                            } else {
+                                1.0
+                            };
+                            let speed = if raw_f64.is_finite() {
+                                raw_f64.clamp(-10.0, 10.0) as f32
+                            } else {
+                                1.0
+                            };
+                            self.host_commands.push(HostCommand::SetAnimSpeed { node_id, speed });
+                            *regs.add(base + a) = Value::NIL;
+                        }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
                 },
@@ -1433,5 +1483,86 @@ fn greet() -> str {
             Some(crate::heap::ObjKind::String(s)) if s == "rooted_str"
         ));
         assert!(vm.heap.live_objects() < 50);
+    }
+
+    #[test]
+    fn bb_anim_host_calls_emit_and_sanitize() {
+        let src = r#"
+fn drive_anim() {
+    play_anim(5, "Walk", true)
+    set_anim_speed(5, 1.5)
+    stop_anim(5)
+    stop_anim(-3)
+}
+
+fn drive_speed(s: f64) {
+    set_anim_speed(5, s)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.call("drive_anim", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::PlayAnim {
+                node_id: 5,
+                clip_name: "Walk".to_string(),
+                looping: true,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 1.5,
+            }
+        );
+        assert_eq!(cmds[2], super::HostCommand::StopAnim { node_id: 5 });
+        assert_eq!(cmds[3], super::HostCommand::StopAnim { node_id: 0 });
+
+        vm.call("drive_speed", &[Value::from_f64(f64::NAN)]).unwrap();
+        vm.call("drive_speed", &[Value::from_f64(f64::INFINITY)]).unwrap();
+        vm.call("drive_speed", &[Value::from_f64(f64::NEG_INFINITY)]).unwrap();
+        vm.call("drive_speed", &[Value::from_f64(25.0)]).unwrap();
+        vm.call("drive_speed", &[Value::from_f64(-42.0)]).unwrap();
+        let speed_cmds = vm.drain_host_commands();
+        assert_eq!(speed_cmds.len(), 5);
+        assert_eq!(
+            speed_cmds[0],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 1.0,
+            }
+        );
+        assert_eq!(
+            speed_cmds[1],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 1.0,
+            }
+        );
+        assert_eq!(
+            speed_cmds[2],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 1.0,
+            }
+        );
+        assert_eq!(
+            speed_cmds[3],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 10.0,
+            }
+        );
+        assert_eq!(
+            speed_cmds[4],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: -10.0,
+            }
+        );
     }
 }

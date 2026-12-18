@@ -820,7 +820,8 @@ impl<'a> FnCompiler<'a> {
                     | "get_pos_y" | "get_pos_z" | "set_time" | "log" | "play_sound"
                     | "input_x" | "input_y" | "is_pressed" | "set_ui_value" | "set_ui_progress"
                     | "set_velocity" | "apply_impulse" | "emit_particles" | "load_scene"
-                    | "set_visible" | "elapsed" | "rand" => {
+                    | "set_visible" | "elapsed" | "rand" | "play_anim" | "stop_anim"
+                    | "set_anim_speed" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -845,6 +846,9 @@ impl<'a> FnCompiler<'a> {
                             "set_visible" => HostFn::SetVisible,
                             "elapsed" => HostFn::Elapsed,
                             "rand" => HostFn::Rand,
+                            "play_anim" => HostFn::PlayAnim,
+                            "stop_anim" => HostFn::StopAnim,
+                            "set_anim_speed" => HostFn::SetAnimSpeed,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,

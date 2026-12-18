@@ -7,14 +7,15 @@ use crate::gizmo_mesh::{
 };
 use crate::mesh::{
     AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, MaterialCullMode, PositionVertex,
-    PrimitiveShape, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
+    PrimitiveShape, SkinVertex, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
 };
 use crate::pbr_shader::{
-    DEBUG_LINE_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL,
-    OUTLINE_ALPHA_WGSL,
-    pbr_opaque_wgsl, OUTLINE_WGSL, PARTICLE_WGSL,
-    PBR_TEXTURED_WGSL,
+    DEBUG_LINE_WGSL, DEPTH_PREPASS_SKINNED_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL,
+    LIVE_SHADOW_ALPHA_SKINNED_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_SKINNED_WGSL,
+    LIVE_SHADOW_WGSL, OUTLINE_ALPHA_SKINNED_WGSL, OUTLINE_ALPHA_WGSL, OUTLINE_SKINNED_WGSL,
+    OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_SKINNED_WGSL, PBR_TEXTURED_WGSL, pbr_opaque_wgsl,
 };
+use crate::shader::compile_wgsl_spirv;
 use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
@@ -76,6 +77,8 @@ const PARTICLE_MAX_INDICES: usize = PARTICLE_MAX_COUNT * 6;
 const DEBUG_LINE_MAX_VERTICES: usize = 32768;
 const OUTLINE_VISIBLE_COLOR: [f32; 4] = [0.35, 0.90, 2.20, 1.0];
 const OUTLINE_COLLIDER_COLOR: [f32; 4] = [0.25, 1.85, 0.55, 1.0];
+pub const MAX_SKIN_JOINTS_PER_FRAME: usize = 4096;
+const BONE_PALETTE_VEC4_CAPACITY: usize = MAX_SKIN_JOINTS_PER_FRAME * 3;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneObjectMaterial {
@@ -565,6 +568,8 @@ pub struct LiveSceneParams {
     pub playtest_foreground: bool,
     pub scene_revision: u64,
     pub volumetric_fog: LiveVolumetricFogParams,
+    pub skin_palettes: HashMap<u32, Vec<[f32; 4]>>,
+    pub skin_palettes_version: u64,
 }
 
 impl PartialEq for LiveSceneParams {
@@ -656,6 +661,8 @@ impl PartialEq for LiveSceneParams {
             && self.playtest_foreground == other.playtest_foreground
             && self.scene_revision == other.scene_revision
             && self.volumetric_fog == other.volumetric_fog
+            && self.skin_palettes_version == other.skin_palettes_version
+            && self.skin_palettes == other.skin_palettes
     }
 }
 
@@ -745,6 +752,8 @@ impl Default for LiveSceneParams {
             playtest_foreground: false,
             scene_revision: 0,
             volumetric_fog: LiveVolumetricFogParams::default(),
+            skin_palettes: HashMap::new(),
+            skin_palettes_version: 0,
         }
     }
 }
@@ -1361,6 +1370,39 @@ impl ObjectPushConstants {
 #[derive(Copy, Clone, Debug)]
 pub struct OutlinePushConstants {
     pub model: [[f32; 4]; 4],
+    pub skin_params: [u32; 4],
+}
+
+pub fn pack_skin_palettes(
+    skin_palettes: &HashMap<u32, Vec<[f32; 4]>>,
+    out_buf: &mut Vec<[f32; 4]>,
+    out_offsets: &mut HashMap<u32, (u32, u32)>,
+) -> usize {
+    out_buf.clear();
+    out_offsets.clear();
+    out_buf.push([1.0, 0.0, 0.0, 0.0]);
+    out_buf.push([0.0, 1.0, 0.0, 0.0]);
+    out_buf.push([0.0, 0.0, 1.0, 0.0]);
+    let mut cursor_joints: usize = 1;
+    let mut ids: Vec<u32> = skin_palettes.keys().copied().collect();
+    ids.sort_unstable();
+    for skel_id in ids {
+        let palette = &skin_palettes[&skel_id];
+        let joint_count = palette.len() / 3;
+        if joint_count == 0 {
+            continue;
+        }
+        let remaining = MAX_SKIN_JOINTS_PER_FRAME.saturating_sub(cursor_joints);
+        if remaining == 0 {
+            break;
+        }
+        let take_joints = joint_count.min(remaining);
+        let offset = cursor_joints as u32;
+        out_buf.extend_from_slice(&palette[..take_joints * 3]);
+        out_offsets.insert(skel_id, (offset, take_joints as u32));
+        cursor_joints += take_joints;
+    }
+    cursor_joints
 }
 
 #[repr(C)]
@@ -1373,6 +1415,7 @@ struct ParticleUniform {
 struct GpuCachedCustomMesh {
     pos_buf: BufferAlloc,
     attr_buf: BufferAlloc,
+    skin_vb: Option<BufferAlloc>,
     idx_buf: BufferAlloc,
     index_type: vk::IndexType,
     index_count: u32,
@@ -1396,6 +1439,7 @@ struct CachedCustomDrawMeta {
     push_const: ObjectPushConstants,
     mesh_vb_pos: vk::Buffer,
     mesh_vb_attr: vk::Buffer,
+    mesh_vb_skin: Option<vk::Buffer>,
     mesh_ib: vk::Buffer,
     mesh_index_type: vk::IndexType,
     mesh_index_count: u32,
@@ -1585,13 +1629,20 @@ pub struct VulkanLiveRenderer {
     vol_blur_pipeline_layout: vk::PipelineLayout,
     postfx_pipeline_layout: vk::PipelineLayout,
     shadow_pipeline: vk::Pipeline,
+    shadow_skinned_pipeline: vk::Pipeline,
     shadow_alpha_pipeline: vk::Pipeline,
+    shadow_alpha_skinned_pipeline: vk::Pipeline,
     local_shadow_pipeline: vk::Pipeline,
+    local_shadow_skinned_pipeline: vk::Pipeline,
     local_shadow_alpha_pipeline: vk::Pipeline,
+    local_shadow_alpha_skinned_pipeline: vk::Pipeline,
     sky_pipeline: vk::Pipeline,
     depth_prepass_pipeline: vk::Pipeline,
     depth_prepass_front_cull_pipeline: vk::Pipeline,
     depth_prepass_double_sided_pipeline: vk::Pipeline,
+    depth_prepass_skinned_pipeline: vk::Pipeline,
+    depth_prepass_front_cull_skinned_pipeline: vk::Pipeline,
+    depth_prepass_double_sided_skinned_pipeline: vk::Pipeline,
     pbr_pipeline: vk::Pipeline,
     pbr_front_cull_pipeline: vk::Pipeline,
     pbr_double_sided_pipeline: vk::Pipeline,
@@ -1602,10 +1653,22 @@ pub struct VulkanLiveRenderer {
     pbr_blend_front_pipeline: vk::Pipeline,
     pbr_blend_pipeline: vk::Pipeline,
     pbr_wireframe_pipeline: Option<vk::Pipeline>,
+    pbr_skinned_pipeline: vk::Pipeline,
+    pbr_front_cull_skinned_pipeline: vk::Pipeline,
+    pbr_double_sided_skinned_pipeline: vk::Pipeline,
+    pbr_mask_skinned_pipeline: vk::Pipeline,
+    pbr_mask_front_cull_skinned_pipeline: vk::Pipeline,
+    pbr_mask_double_sided_skinned_pipeline: vk::Pipeline,
+    pbr_blend_back_skinned_pipeline: vk::Pipeline,
+    pbr_blend_front_skinned_pipeline: vk::Pipeline,
+    pbr_blend_skinned_pipeline: vk::Pipeline,
+    pbr_wireframe_skinned_pipeline: Option<vk::Pipeline>,
     supports_wireframe: bool,
     grid_pipeline: vk::Pipeline,
     outline_visible_pipeline: vk::Pipeline,
+    outline_visible_skinned_pipeline: vk::Pipeline,
     outline_alpha_pipeline: vk::Pipeline,
+    outline_alpha_skinned_pipeline: vk::Pipeline,
     particle_alpha_pipeline: vk::Pipeline,
     particle_additive_pipeline: vk::Pipeline,
     debug_line_pipeline: vk::Pipeline,
@@ -1631,6 +1694,7 @@ pub struct VulkanLiveRenderer {
     outline_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     texture_cache: GpuTextureCache,
     material_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
+    bone_palette_bufs: [BufferAlloc; FRAMES_IN_FLIGHT],
     scene_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     local_shadow_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
     atmo_ubos: [BufferAlloc; FRAMES_IN_FLIGHT],
@@ -1721,6 +1785,11 @@ pub struct VulkanLiveRenderer {
     scratch_scored_lights: Vec<(usize, f32)>,
     scratch_partitioned_lights: Vec<usize>,
     volumetric_ubo_is_disabled: [bool; FRAMES_IN_FLIGHT],
+    last_uploaded_skin_version: [Option<u64>; FRAMES_IN_FLIGHT],
+    packed_skin_version: Option<u64>,
+    last_seen_skin_version: u64,
+    frame_skin_offsets: HashMap<u32, (u32, u32)>,
+    scratch_skin_palette_data: Vec<[f32; 4]>,
     logged_material_diag: HashSet<String>,
     pending_material_diag: Vec<String>,
     pub quirks: DeviceQuirks,
@@ -1835,6 +1904,12 @@ impl VulkanLiveRenderer {
         let outline_spv = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline")?;
         let outline_alpha_spv =
             compile_wgsl(OUTLINE_ALPHA_WGSL, "vs_outline_alpha", "fs_outline_alpha")?;
+        let pbr_skinned_spv = compile_wgsl_spirv(PBR_TEXTURED_SKINNED_WGSL)?;
+        let depth_prepass_skinned_spv = compile_wgsl_spirv(DEPTH_PREPASS_SKINNED_WGSL)?;
+        let shadow_skinned_spv = compile_wgsl_spirv(LIVE_SHADOW_SKINNED_WGSL)?;
+        let shadow_alpha_skinned_spv = compile_wgsl_spirv(LIVE_SHADOW_ALPHA_SKINNED_WGSL)?;
+        let outline_skinned_spv = compile_wgsl_spirv(OUTLINE_SKINNED_WGSL)?;
+        let outline_alpha_skinned_spv = compile_wgsl_spirv(OUTLINE_ALPHA_SKINNED_WGSL)?;
         let particle_spv = compile_wgsl(PARTICLE_WGSL, "vs_particle", "fs_particle")?;
         let debug_line_spv = compile_wgsl(DEBUG_LINE_WGSL, "vs_debug_line", "fs_debug_line")?;
         let gizmo_spv = compile_wgsl(GIZMO_WGSL, "vs_gizmo", "fs_gizmo")?;
@@ -2638,6 +2713,11 @@ impl VulkanLiveRenderer {
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+            vk::DescriptorSetLayoutBinding::default()
                 .binding(8)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
@@ -2934,11 +3014,18 @@ impl VulkanLiveRenderer {
                 .map_err(RenderError::Vulkan)?
         };
 
-        let outline_bindings = [vk::DescriptorSetLayoutBinding::default()
-            .binding(0)
-            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)];
+        let outline_bindings = [
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(0)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(7)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::VERTEX),
+        ];
         let outline_ds_layout = unsafe {
             device
                 .create_descriptor_set_layout(
@@ -3155,6 +3242,10 @@ impl VulkanLiveRenderer {
                 ty: vk::DescriptorType::SAMPLER,
                 descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + 12)) as u32,
             },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: (FRAMES_IN_FLIGHT * 2) as u32,
+            },
         ];
         let ds_pool = unsafe {
             device
@@ -3242,6 +3333,27 @@ impl VulkanLiveRenderer {
         }
         let particle_bound_views = [texture_cache.white_view(); FRAMES_IN_FLIGHT];
 
+        let mut init_bone_palette = vec![[0.0f32; 4]; BONE_PALETTE_VEC4_CAPACITY];
+        init_bone_palette[0] = [1.0, 0.0, 0.0, 0.0];
+        init_bone_palette[1] = [0.0, 1.0, 0.0, 0.0];
+        init_bone_palette[2] = [0.0, 0.0, 1.0, 0.0];
+        let bone_palette_bufs = [
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &init_bone_palette,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?,
+            create_buffer_with_data(
+                &instance,
+                physical_device,
+                &device,
+                &init_bone_palette,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+            )?,
+        ];
+
         for i in 0..FRAMES_IN_FLIGHT {
             let scene_info = [vk::DescriptorBufferInfo::default()
                 .buffer(scene_ubos[i].buffer)
@@ -3262,6 +3374,10 @@ impl VulkanLiveRenderer {
             let local_shadow_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(dummy_depth_img.view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
+            let bone_palette_info = [vk::DescriptorBufferInfo::default()
+                .buffer(bone_palette_bufs[i].buffer)
+                .offset(0)
+                .range((BONE_PALETTE_VEC4_CAPACITY * std::mem::size_of::<[f32; 4]>()) as u64)];
             let sky_env_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(sky_env_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -3313,6 +3429,11 @@ impl VulkanLiveRenderer {
                     .image_info(&local_shadow_img_info),
                 vk::WriteDescriptorSet::default()
                     .dst_set(pbr_sets[i])
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bone_palette_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(pbr_sets[i])
                     .dst_binding(8)
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                     .image_info(&sky_env_img_info),
@@ -3336,11 +3457,18 @@ impl VulkanLiveRenderer {
                 .buffer(outline_ubos[i].buffer)
                 .offset(0)
                 .range(std::mem::size_of::<OutlineUniform>() as u64)];
-            let outline_writes = [vk::WriteDescriptorSet::default()
-                .dst_set(outline_sets[i])
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(&outline_vis_info)];
+            let outline_writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(outline_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&outline_vis_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(outline_sets[i])
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&bone_palette_info),
+            ];
             let particle_ubo_info = [vk::DescriptorBufferInfo::default()
                 .buffer(particle_ubos[i].buffer)
                 .offset(0)
@@ -3549,6 +3677,12 @@ impl VulkanLiveRenderer {
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
         let outline_mod = create_shader_module(&device, &outline_spv.spirv)?;
         let outline_alpha_mod = create_shader_module(&device, &outline_alpha_spv.spirv)?;
+        let pbr_skinned_mod = create_shader_module(&device, &pbr_skinned_spv)?;
+        let depth_prepass_skinned_mod = create_shader_module(&device, &depth_prepass_skinned_spv)?;
+        let shadow_skinned_mod = create_shader_module(&device, &shadow_skinned_spv)?;
+        let shadow_alpha_skinned_mod = create_shader_module(&device, &shadow_alpha_skinned_spv)?;
+        let outline_skinned_mod = create_shader_module(&device, &outline_skinned_spv)?;
+        let outline_alpha_skinned_mod = create_shader_module(&device, &outline_alpha_skinned_spv)?;
         let particle_mod = create_shader_module(&device, &particle_spv.spirv)?;
         let debug_line_mod = create_shader_module(&device, &debug_line_spv.spirv)?;
         let gizmo_mod = create_shader_module(&device, &gizmo_spv.spirv)?;
@@ -3567,6 +3701,15 @@ impl VulkanLiveRenderer {
             shadow_rp,
             pbr_pipeline_layout,
             shadow_mod,
+            false,
+        )?;
+        let shadow_skinned_pipeline = create_shadow_pipeline(
+            &device,
+            pipeline_cache,
+            shadow_rp,
+            pbr_pipeline_layout,
+            shadow_skinned_mod,
+            true,
         )?;
         let shadow_alpha_pipeline = create_shadow_alpha_pipeline(
             &device,
@@ -3574,6 +3717,15 @@ impl VulkanLiveRenderer {
             shadow_rp,
             pbr_pipeline_layout,
             shadow_alpha_mod,
+            false,
+        )?;
+        let shadow_alpha_skinned_pipeline = create_shadow_alpha_pipeline(
+            &device,
+            pipeline_cache,
+            shadow_rp,
+            pbr_pipeline_layout,
+            shadow_alpha_skinned_mod,
+            true,
         )?;
         let local_shadow_pipeline = create_shadow_pipeline(
             &device,
@@ -3581,6 +3733,15 @@ impl VulkanLiveRenderer {
             local_shadow_rp,
             pbr_pipeline_layout,
             shadow_mod,
+            false,
+        )?;
+        let local_shadow_skinned_pipeline = create_shadow_pipeline(
+            &device,
+            pipeline_cache,
+            local_shadow_rp,
+            pbr_pipeline_layout,
+            shadow_skinned_mod,
+            true,
         )?;
         let local_shadow_alpha_pipeline = create_shadow_alpha_pipeline(
             &device,
@@ -3588,6 +3749,15 @@ impl VulkanLiveRenderer {
             local_shadow_rp,
             pbr_pipeline_layout,
             shadow_alpha_mod,
+            false,
+        )?;
+        let local_shadow_alpha_skinned_pipeline = create_shadow_alpha_pipeline(
+            &device,
+            pipeline_cache,
+            local_shadow_rp,
+            pbr_pipeline_layout,
+            shadow_alpha_skinned_mod,
+            true,
         )?;
         let sky_pipeline = create_sky_pipeline(
             &device,
@@ -3603,6 +3773,7 @@ impl VulkanLiveRenderer {
             pbr_pipeline_layout,
             depth_prepass_mod,
             vk::CullModeFlags::BACK,
+            false,
         )?;
         let depth_prepass_front_cull_pipeline = create_depth_prepass_pipeline(
             &device,
@@ -3611,6 +3782,7 @@ impl VulkanLiveRenderer {
             pbr_pipeline_layout,
             depth_prepass_mod,
             vk::CullModeFlags::FRONT,
+            false,
         )?;
         let depth_prepass_double_sided_pipeline = create_depth_prepass_pipeline(
             &device,
@@ -3619,6 +3791,34 @@ impl VulkanLiveRenderer {
             pbr_pipeline_layout,
             depth_prepass_mod,
             vk::CullModeFlags::NONE,
+            false,
+        )?;
+        let depth_prepass_skinned_pipeline = create_depth_prepass_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            depth_prepass_skinned_mod,
+            vk::CullModeFlags::BACK,
+            true,
+        )?;
+        let depth_prepass_front_cull_skinned_pipeline = create_depth_prepass_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            depth_prepass_skinned_mod,
+            vk::CullModeFlags::FRONT,
+            true,
+        )?;
+        let depth_prepass_double_sided_skinned_pipeline = create_depth_prepass_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            depth_prepass_skinned_mod,
+            vk::CullModeFlags::NONE,
+            true,
         )?;
         let pbr_pipeline = create_pbr_pipeline(
             &device,
@@ -3629,6 +3829,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::BACK,
             false,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_front_cull_pipeline = create_pbr_pipeline(
             &device,
@@ -3639,6 +3840,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::FRONT,
             false,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_double_sided_pipeline = create_pbr_pipeline(
             &device,
@@ -3649,6 +3851,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::NONE,
             false,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_mask_pipeline = create_pbr_pipeline(
             &device,
@@ -3659,6 +3862,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::BACK,
             false,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_mask_front_cull_pipeline = create_pbr_pipeline(
             &device,
@@ -3669,6 +3873,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::FRONT,
             false,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_mask_double_sided_pipeline = create_pbr_pipeline(
             &device,
@@ -3679,6 +3884,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::NONE,
             false,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_blend_back_pipeline = create_pbr_pipeline(
             &device,
@@ -3689,6 +3895,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::BACK,
             true,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_blend_front_pipeline = create_pbr_pipeline(
             &device,
@@ -3699,6 +3906,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::FRONT,
             true,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_blend_pipeline = create_pbr_pipeline(
             &device,
@@ -3709,6 +3917,7 @@ impl VulkanLiveRenderer {
             vk::CullModeFlags::NONE,
             true,
             vk::PolygonMode::FILL,
+            false,
         )?;
         let pbr_wireframe_pipeline = if supports_wireframe {
             Some(create_pbr_pipeline(
@@ -3720,6 +3929,121 @@ impl VulkanLiveRenderer {
                 vk::CullModeFlags::NONE,
                 false,
                 vk::PolygonMode::LINE,
+                false,
+            )?)
+        } else {
+            None
+        };
+        let pbr_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::BACK,
+            false,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_front_cull_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::FRONT,
+            false,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_double_sided_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::NONE,
+            false,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_mask_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::BACK,
+            false,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_mask_front_cull_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::FRONT,
+            false,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_mask_double_sided_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::NONE,
+            false,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_blend_back_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::BACK,
+            true,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_blend_front_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::FRONT,
+            true,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_blend_skinned_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_skinned_mod,
+            vk::CullModeFlags::NONE,
+            true,
+            vk::PolygonMode::FILL,
+            true,
+        )?;
+        let pbr_wireframe_skinned_pipeline = if supports_wireframe {
+            Some(create_pbr_pipeline(
+                &device,
+                pipeline_cache,
+                scene_rp_depth_discard,
+                pbr_pipeline_layout,
+                pbr_skinned_mod,
+                vk::CullModeFlags::NONE,
+                false,
+                vk::PolygonMode::LINE,
+                true,
             )?)
         } else {
             None
@@ -3738,6 +4062,16 @@ impl VulkanLiveRenderer {
             outline_pipeline_layout,
             outline_mod,
             vk::CompareOp::LESS_OR_EQUAL,
+            false,
+        )?;
+        let outline_visible_skinned_pipeline = create_outline_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            outline_pipeline_layout,
+            outline_skinned_mod,
+            vk::CompareOp::LESS_OR_EQUAL,
+            true,
         )?;
         let outline_alpha_pipeline = create_outline_alpha_pipeline(
             &device,
@@ -3746,6 +4080,16 @@ impl VulkanLiveRenderer {
             outline_alpha_pipeline_layout,
             outline_alpha_mod,
             vk::CompareOp::LESS_OR_EQUAL,
+            false,
+        )?;
+        let outline_alpha_skinned_pipeline = create_outline_alpha_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            outline_alpha_pipeline_layout,
+            outline_alpha_skinned_mod,
+            vk::CompareOp::LESS_OR_EQUAL,
+            true,
         )?;
         let particle_alpha_pipeline = create_particle_pipeline(
             &device,
@@ -3868,6 +4212,12 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(grid_mod, None);
             device.destroy_shader_module(outline_mod, None);
             device.destroy_shader_module(outline_alpha_mod, None);
+            device.destroy_shader_module(pbr_skinned_mod, None);
+            device.destroy_shader_module(depth_prepass_skinned_mod, None);
+            device.destroy_shader_module(shadow_skinned_mod, None);
+            device.destroy_shader_module(shadow_alpha_skinned_mod, None);
+            device.destroy_shader_module(outline_skinned_mod, None);
+            device.destroy_shader_module(outline_alpha_skinned_mod, None);
             device.destroy_shader_module(particle_mod, None);
             device.destroy_shader_module(debug_line_mod, None);
             device.destroy_shader_module(gizmo_mod, None);
@@ -4016,13 +4366,20 @@ impl VulkanLiveRenderer {
             vol_blur_pipeline_layout,
             postfx_pipeline_layout,
             shadow_pipeline,
+            shadow_skinned_pipeline,
             shadow_alpha_pipeline,
+            shadow_alpha_skinned_pipeline,
             local_shadow_pipeline,
+            local_shadow_skinned_pipeline,
             local_shadow_alpha_pipeline,
+            local_shadow_alpha_skinned_pipeline,
             sky_pipeline,
             depth_prepass_pipeline,
             depth_prepass_front_cull_pipeline,
             depth_prepass_double_sided_pipeline,
+            depth_prepass_skinned_pipeline,
+            depth_prepass_front_cull_skinned_pipeline,
+            depth_prepass_double_sided_skinned_pipeline,
             pbr_pipeline,
             pbr_front_cull_pipeline,
             pbr_double_sided_pipeline,
@@ -4033,10 +4390,22 @@ impl VulkanLiveRenderer {
             pbr_blend_front_pipeline,
             pbr_blend_pipeline,
             pbr_wireframe_pipeline,
+            pbr_skinned_pipeline,
+            pbr_front_cull_skinned_pipeline,
+            pbr_double_sided_skinned_pipeline,
+            pbr_mask_skinned_pipeline,
+            pbr_mask_front_cull_skinned_pipeline,
+            pbr_mask_double_sided_skinned_pipeline,
+            pbr_blend_back_skinned_pipeline,
+            pbr_blend_front_skinned_pipeline,
+            pbr_blend_skinned_pipeline,
+            pbr_wireframe_skinned_pipeline,
             supports_wireframe,
             grid_pipeline,
             outline_visible_pipeline,
+            outline_visible_skinned_pipeline,
             outline_alpha_pipeline,
+            outline_alpha_skinned_pipeline,
             particle_alpha_pipeline,
             particle_additive_pipeline,
             debug_line_pipeline,
@@ -4062,6 +4431,7 @@ impl VulkanLiveRenderer {
             outline_ubos,
             texture_cache,
             material_ubos,
+            bone_palette_bufs,
             scene_ubos,
             local_shadow_ubos,
             atmo_ubos,
@@ -4095,6 +4465,11 @@ impl VulkanLiveRenderer {
             prev_pitch: initial_params.camera_pitch,
             smooth_vel: [0.0, 0.0],
             last_scene_revision: initial_params.scene_revision,
+            last_seen_skin_version: initial_params.skin_palettes_version,
+            last_uploaded_skin_version: [None; FRAMES_IN_FLIGHT],
+            packed_skin_version: None,
+            frame_skin_offsets: HashMap::new(),
+            scratch_skin_palette_data: Vec::with_capacity(BONE_PALETTE_VEC4_CAPACITY),
             baked_sky_params: initial_params.clone(),
             baked_objects: init_prim_objects,
             baked_outline_objects: init_outline_objects,
@@ -4278,6 +4653,11 @@ impl VulkanLiveRenderer {
             }
             self.last_scene_revision = params.scene_revision;
         }
+        if params.skin_palettes_version != self.last_seen_skin_version {
+            self.shadow_dirty = true;
+            self.local_shadow_dirty = true;
+            self.last_seen_skin_version = params.skin_palettes_version;
+        }
         self.params = params;
     }
 
@@ -4404,6 +4784,13 @@ impl VulkanLiveRenderer {
                 self.params.lights.clone_from(&params.lights);
             }
             self.params.volumetric_fog = params.volumetric_fog.clone();
+            if self.params.skin_palettes_version != params.skin_palettes_version {
+                self.params.skin_palettes.clone_from(&params.skin_palettes);
+                self.params.skin_palettes_version = params.skin_palettes_version;
+                self.shadow_dirty = true;
+                self.local_shadow_dirty = true;
+                self.last_seen_skin_version = params.skin_palettes_version;
+            }
             return;
         }
         self.set_params(params.clone());
@@ -4910,6 +5297,7 @@ impl VulkanLiveRenderer {
             self.sync_gpu_custom_meshes()?;
             self.synced_custom_meshes_version = self.params.custom_meshes_version;
         }
+        self.sync_skin_palettes(fi)?;
         self.egui_pass.flush_pending_frees(&self.device, fi);
 
         if !textures_delta.set.is_empty() {
@@ -5368,6 +5756,7 @@ impl VulkanLiveRenderer {
                                 push_const,
                                 mesh_vb_pos: cached.pos_buf.buffer,
                                 mesh_vb_attr: cached.attr_buf.buffer,
+                                mesh_vb_skin: cached.skin_vb.as_ref().map(|b| b.buffer),
                                 mesh_ib: cached.idx_buf.buffer,
                                 mesh_index_type: cached.index_type,
                                 mesh_index_count: cached.index_count,
@@ -6002,7 +6391,9 @@ impl VulkanLiveRenderer {
                         }
                         self.scratch_shadow_custom_draws
                             .sort_unstable_by_key(|&(mesh_ptr, _)| mesh_ptr);
+                        let mut bound_shadow_pipe = self.shadow_pipeline;
                         let mut bound_shadow_mesh: Option<usize> = None;
+                        let mut bound_shadow_skin_vb: Option<vk::Buffer> = None;
                         for &(mesh_ptr, obj_idx) in &self.scratch_shadow_custom_draws {
                             let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
                                 continue;
@@ -6010,12 +6401,34 @@ impl VulkanLiveRenderer {
                             if meta.mesh_index_count == 0 {
                                 continue;
                             }
+                            let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
+                            let want_pipe = if skin.is_some() {
+                                self.shadow_skinned_pipeline
+                            } else {
+                                self.shadow_pipeline
+                            };
+                            if bound_shadow_pipe != want_pipe {
+                                self.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    want_pipe,
+                                );
+                                bound_shadow_pipe = want_pipe;
+                            }
+                            let mut pc = meta.push_const;
+                            if let Some((svb, sp)) = skin {
+                                pc.skin_params = sp;
+                                if bound_shadow_skin_vb != Some(svb) {
+                                    self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                    bound_shadow_skin_vb = Some(svb);
+                                }
+                            }
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
                                 vk::ShaderStageFlags::VERTEX,
                                 0,
-                                push_constants_bytes(&meta.push_const),
+                                push_constants_bytes(&pc),
                             );
                             if bound_shadow_mesh != Some(mesh_ptr) {
                                 self.device.cmd_bind_vertex_buffers(
@@ -6043,6 +6456,13 @@ impl VulkanLiveRenderer {
                             stat_shadow_draw_calls += 1;
                         }
                         if !self.static_custom_batches.is_empty() {
+                            if bound_shadow_pipe != self.shadow_pipeline {
+                                self.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.shadow_pipeline,
+                                );
+                            }
                             let id_pc = ObjectPushConstants::identity();
                             self.device.cmd_push_constants(
                                 cmd,
@@ -6146,7 +6566,9 @@ impl VulkanLiveRenderer {
                             }
                             self.scratch_shadow_alpha_custom_draws
                                 .sort_unstable_by_key(|&(mesh_ptr, _, slot)| (slot, mesh_ptr));
+                            let mut bound_alpha_pipe = self.shadow_alpha_pipeline;
                             let mut bound_alpha_mesh: Option<usize> = None;
+                            let mut bound_alpha_skin_vb: Option<vk::Buffer> = None;
                             for &(mesh_ptr, obj_idx, slot) in
                                 &self.scratch_shadow_alpha_custom_draws
                             {
@@ -6157,6 +6579,20 @@ impl VulkanLiveRenderer {
                                 };
                                 if meta.mesh_index_count == 0 {
                                     continue;
+                                }
+                                let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
+                                let want_pipe = if skin.is_some() {
+                                    self.shadow_alpha_skinned_pipeline
+                                } else {
+                                    self.shadow_alpha_pipeline
+                                };
+                                if bound_alpha_pipe != want_pipe {
+                                    self.device.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        want_pipe,
+                                    );
+                                    bound_alpha_pipe = want_pipe;
                                 }
                                 if bound_alpha_slot != Some(slot) {
                                     self.device.cmd_bind_descriptor_sets(
@@ -6169,12 +6605,20 @@ impl VulkanLiveRenderer {
                                     );
                                     bound_alpha_slot = Some(slot);
                                 }
+                                let mut pc = meta.push_const;
+                                if let Some((svb, sp)) = skin {
+                                    pc.skin_params = sp;
+                                    if bound_alpha_skin_vb != Some(svb) {
+                                        self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                        bound_alpha_skin_vb = Some(svb);
+                                    }
+                                }
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
                                     vk::ShaderStageFlags::VERTEX,
                                     0,
-                                    push_constants_bytes(&meta.push_const),
+                                    push_constants_bytes(&pc),
                                 );
                                 if bound_alpha_mesh != Some(mesh_ptr) {
                                     self.device.cmd_bind_vertex_buffers(
@@ -6345,7 +6789,7 @@ impl VulkanLiveRenderer {
                             &[self.pbr_sets[fi]],
                             &[],
                         );
-                        let mut bound_local_alpha = false;
+                        let mut bound_local_pipe = self.local_shadow_pipeline;
                         let mut last_bvh_light_key: Option<([u32; 3], u32)> = None;
                         for (ji, job) in self.scratch_local_shadow_jobs.iter().enumerate() {
                             if (dirty_tile_mask & (1u32 << ji)) == 0 {
@@ -6382,13 +6826,13 @@ impl VulkanLiveRenderer {
                                 }];
                                 self.device.cmd_clear_attachments(cmd, &clear_att, &clear_rect);
                             }
-                            if bound_local_alpha {
+                            if bound_local_pipe != self.local_shadow_pipeline {
                                 self.device.cmd_bind_pipeline(
                                     cmd,
                                     vk::PipelineBindPoint::GRAPHICS,
                                     self.local_shadow_pipeline,
                                 );
-                                bound_local_alpha = false;
+                                bound_local_pipe = self.local_shadow_pipeline;
                             }
                             let bvh_key = (
                                 [
@@ -6498,6 +6942,7 @@ impl VulkanLiveRenderer {
                                 }
                             }
                             let mut bound_local_mesh: Option<usize> = None;
+                            let mut bound_local_skin_vb: Option<vk::Buffer> = None;
                             for &(mesh_ptr, obj_idx) in &self.scratch_shadow_custom_draws {
                                 let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
                                     continue;
@@ -6513,9 +6958,30 @@ impl VulkanLiveRenderer {
                                 ) {
                                     continue;
                                 }
+                                let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
+                                let want_pipe = if skin.is_some() {
+                                    self.local_shadow_skinned_pipeline
+                                } else {
+                                    self.local_shadow_pipeline
+                                };
+                                if bound_local_pipe != want_pipe {
+                                    self.device.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        want_pipe,
+                                    );
+                                    bound_local_pipe = want_pipe;
+                                }
                                 let mut tile_pc = meta.push_const;
                                 tile_pc.obj_flags[2] = job.tile_index as f32;
                                 tile_pc.obj_flags[3] = job.shadow_mode as f32;
+                                if let Some((svb, sp)) = skin {
+                                    tile_pc.skin_params = sp;
+                                    if bound_local_skin_vb != Some(svb) {
+                                        self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                        bound_local_skin_vb = Some(svb);
+                                    }
+                                }
                                 self.device.cmd_push_constants(
                                     cmd,
                                     self.pbr_pipeline_layout,
@@ -6549,6 +7015,14 @@ impl VulkanLiveRenderer {
                                 stat_local_shadow_draw_calls += 1;
                             }
                             if !self.static_custom_batches.is_empty() {
+                                if bound_local_pipe != self.local_shadow_pipeline {
+                                    self.device.cmd_bind_pipeline(
+                                        cmd,
+                                        vk::PipelineBindPoint::GRAPHICS,
+                                        self.local_shadow_pipeline,
+                                    );
+                                    bound_local_pipe = self.local_shadow_pipeline;
+                                }
                                 let mut tile_pc = ObjectPushConstants::identity();
                                 tile_pc.obj_flags[2] = job.tile_index as f32;
                                 tile_pc.obj_flags[3] = job.shadow_mode as f32;
@@ -6614,13 +7088,13 @@ impl VulkanLiveRenderer {
                                         ) {
                                             continue;
                                         }
-                                        if !bound_local_alpha {
+                                        if bound_local_pipe != self.local_shadow_alpha_pipeline {
                                             self.device.cmd_bind_pipeline(
                                                 cmd,
                                                 vk::PipelineBindPoint::GRAPHICS,
                                                 self.local_shadow_alpha_pipeline,
                                             );
-                                            bound_local_alpha = true;
+                                            bound_local_pipe = self.local_shadow_alpha_pipeline;
                                         }
                                         if !batch_vb_bound {
                                             self.device.cmd_push_constants(
@@ -6668,6 +7142,7 @@ impl VulkanLiveRenderer {
                                     }
                                 }
                                 let mut bound_local_alpha_mesh: Option<usize> = None;
+                                let mut bound_local_alpha_skin_vb: Option<vk::Buffer> = None;
                                 for &(mesh_ptr, obj_idx, slot) in
                                     &self.scratch_shadow_alpha_custom_draws
                                 {
@@ -6687,13 +7162,19 @@ impl VulkanLiveRenderer {
                                     ) {
                                         continue;
                                     }
-                                    if !bound_local_alpha {
+                                    let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
+                                    let want_pipe = if skin.is_some() {
+                                        self.local_shadow_alpha_skinned_pipeline
+                                    } else {
+                                        self.local_shadow_alpha_pipeline
+                                    };
+                                    if bound_local_pipe != want_pipe {
                                         self.device.cmd_bind_pipeline(
                                             cmd,
                                             vk::PipelineBindPoint::GRAPHICS,
-                                            self.local_shadow_alpha_pipeline,
+                                            want_pipe,
                                         );
-                                        bound_local_alpha = true;
+                                        bound_local_pipe = want_pipe;
                                     }
                                     if bound_alpha_slot != Some(slot) {
                                         self.device.cmd_bind_descriptor_sets(
@@ -6709,6 +7190,13 @@ impl VulkanLiveRenderer {
                                     let mut tile_pc = meta.push_const;
                                     tile_pc.obj_flags[2] = job.tile_index as f32;
                                     tile_pc.obj_flags[3] = job.shadow_mode as f32;
+                                    if let Some((svb, sp)) = skin {
+                                        tile_pc.skin_params = sp;
+                                        if bound_local_alpha_skin_vb != Some(svb) {
+                                            self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                            bound_local_alpha_skin_vb = Some(svb);
+                                        }
+                                    }
                                     self.device.cmd_push_constants(
                                         cmd,
                                         self.pbr_pipeline_layout,
@@ -6851,6 +7339,7 @@ impl VulkanLiveRenderer {
                             MaterialCullMode::Back,
                             0,
                             use_hw_wireframe,
+                            false,
                         );
                         self.device
                             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
@@ -6942,6 +7431,7 @@ impl VulkanLiveRenderer {
                                 batch.cull_mode,
                                 if batch.alpha_mode == 1 { 1 } else { 0 },
                                 use_hw_wireframe,
+                                false,
                             );
                             if bound_pipe != Some(pipe) {
                                 self.device.cmd_bind_pipeline(
@@ -7135,6 +7625,7 @@ impl VulkanLiveRenderer {
                     {
                         let mut bound_dp: Option<vk::Pipeline> = None;
                         let mut bound_dp_mesh: Option<usize> = None;
+                        let mut bound_dp_skin_vb: Option<vk::Buffer> = None;
                         for &(am, _, cull_key, _, mesh_ptr, obj_idx) in
                             &self.scratch_visible_custom_draws
                         {
@@ -7148,10 +7639,19 @@ impl VulkanLiveRenderer {
                             if meta.mesh_index_count == 0 {
                                 continue;
                             }
-                            let dp_pipe = match cull_key {
-                                1 => self.depth_prepass_front_cull_pipeline,
-                                2 => self.depth_prepass_double_sided_pipeline,
-                                _ => self.depth_prepass_pipeline,
+                            let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
+                            let dp_pipe = if skin.is_some() {
+                                match cull_key {
+                                    1 => self.depth_prepass_front_cull_skinned_pipeline,
+                                    2 => self.depth_prepass_double_sided_skinned_pipeline,
+                                    _ => self.depth_prepass_skinned_pipeline,
+                                }
+                            } else {
+                                match cull_key {
+                                    1 => self.depth_prepass_front_cull_pipeline,
+                                    2 => self.depth_prepass_double_sided_pipeline,
+                                    _ => self.depth_prepass_pipeline,
+                                }
                             };
                             if bound_dp != Some(dp_pipe) {
                                 self.device.cmd_bind_pipeline(
@@ -7176,12 +7676,20 @@ impl VulkanLiveRenderer {
                                 );
                                 bound_dp_mesh = Some(mesh_ptr);
                             }
+                            let mut pc = meta.push_const;
+                            if let Some((svb, sp)) = skin {
+                                pc.skin_params = sp;
+                                if bound_dp_skin_vb != Some(svb) {
+                                    self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                    bound_dp_skin_vb = Some(svb);
+                                }
+                            }
                             self.device.cmd_push_constants(
                                 cmd,
                                 self.pbr_pipeline_layout,
                                 vk::ShaderStageFlags::VERTEX,
                                 0,
-                                push_constants_bytes(&meta.push_const),
+                                push_constants_bytes(&pc),
                             );
                             self.device.cmd_draw_indexed(
                                 cmd,
@@ -7196,6 +7704,7 @@ impl VulkanLiveRenderer {
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
                     let mut bound_mesh_ptr: Option<usize> = None;
+                    let mut bound_skin_vb: Option<vk::Buffer> = None;
                     for &(am, _, cull_key, slot, mesh_ptr, obj_idx) in
                         &self.scratch_visible_custom_draws
                     {
@@ -7205,6 +7714,7 @@ impl VulkanLiveRenderer {
                         if meta.mesh_index_count == 0 {
                             continue;
                         }
+                        let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
                         let eff_cull = match cull_key {
                             1 => MaterialCullMode::Front,
                             2 => MaterialCullMode::Disabled,
@@ -7214,6 +7724,7 @@ impl VulkanLiveRenderer {
                             eff_cull,
                             if am == 1 { 1 } else { 0 },
                             use_hw_wireframe,
+                            skin.is_some(),
                         );
                         if bound_pipe != Some(pipe) {
                             self.device.cmd_bind_pipeline(
@@ -7249,12 +7760,20 @@ impl VulkanLiveRenderer {
                             );
                             bound_mesh_ptr = Some(mesh_ptr);
                         }
+                        let mut pc = meta.push_const;
+                        if let Some((svb, sp)) = skin {
+                            pc.skin_params = sp;
+                            if bound_skin_vb != Some(svb) {
+                                self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                bound_skin_vb = Some(svb);
+                            }
+                        }
                         self.device.cmd_push_constants(
                             cmd,
                             self.pbr_pipeline_layout,
                             vk::ShaderStageFlags::VERTEX,
                             0,
-                            push_constants_bytes(&meta.push_const),
+                            push_constants_bytes(&pc),
                         );
                         self.device.cmd_draw_indexed(
                             cmd,
@@ -7292,7 +7811,7 @@ impl VulkanLiveRenderer {
                             {
                                 continue;
                             }
-                            let pipe = self.select_pbr_pipeline(sb.cull_mode, 0, use_hw_wireframe);
+                            let pipe = self.select_pbr_pipeline(sb.cull_mode, 0, use_hw_wireframe, false);
                             if bound_sb_pipe != Some(pipe) {
                                 self.device.cmd_bind_pipeline(
                                     cmd,
@@ -7367,9 +7886,23 @@ impl VulkanLiveRenderer {
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
                     let mut bound_vb_pos: Option<vk::Buffer> = None;
+                    let mut bound_vb_skin: Option<vk::Buffer> = None;
                     let mut bound_ib: Option<vk::Buffer> = None;
                     for &item in &self.scratch_blend_indices {
-                        let pipe = self.select_pbr_pipeline(item.cull_mode, 2, false);
+                        let custom_skin = if item.is_custom {
+                            self.cached_custom_meta
+                                .get(item.idx)
+                                .and_then(|m| *m)
+                                .and_then(|meta| self.resolve_object_skin(item.idx, meta.mesh_vb_skin))
+                        } else {
+                            None
+                        };
+                        let pipe = self.select_pbr_pipeline(
+                            item.cull_mode,
+                            2,
+                            false,
+                            custom_skin.is_some(),
+                        );
                         if bound_pipe != Some(pipe) {
                             self.device.cmd_bind_pipeline(
                                 cmd,
@@ -7393,7 +7926,7 @@ impl VulkanLiveRenderer {
                             let obj = &self.params.objects[item.idx];
                             if let Some(meta) = self.cached_custom_meta.get(item.idx).and_then(|m| *m) {
                                 if meta.mesh_index_count > 0 {
-                                    let obj_pc = if item.is_overlay {
+                                    let mut obj_pc = if item.is_overlay {
                                         self.params
                                             .object_overlay_materials
                                             .get(&obj.id)
@@ -7406,6 +7939,13 @@ impl VulkanLiveRenderer {
                                     } else {
                                         meta.push_const
                                     };
+                                    if let Some((svb, sp)) = custom_skin {
+                                        obj_pc.skin_params = sp;
+                                        if bound_vb_skin != Some(svb) {
+                                            self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                            bound_vb_skin = Some(svb);
+                                        }
+                                    }
                                     self.device.cmd_push_constants(
                                         cmd,
                                         self.pbr_pipeline_layout,
@@ -7596,9 +8136,11 @@ impl VulkanLiveRenderer {
                         &[self.outline_sets[fi]],
                         &[],
                     );
+                    let mut bound_outline_pipe = self.outline_visible_pipeline;
                     if self.outline_index_count > 0 {
                         let id_pc = OutlinePushConstants {
                             model: Mat4::IDENTITY.to_cols_array_2d(),
+                            skin_params: [0; 4],
                         };
                         self.device.cmd_push_constants(
                             cmd,
@@ -7627,7 +8169,27 @@ impl VulkanLiveRenderer {
                                 (&cached.outline_vb, &cached.outline_ib)
                             {
                                 if cached.outline_index_count > 0 {
-                                    let obj_pc = OutlinePushConstants { model: model_cols };
+                                    let skin = self.resolve_object_skin(
+                                        obj_idx,
+                                        cached.skin_vb.as_ref().map(|b| b.buffer),
+                                    );
+                                    let want_pipe = if skin.is_some() {
+                                        self.outline_visible_skinned_pipeline
+                                    } else {
+                                        self.outline_visible_pipeline
+                                    };
+                                    if bound_outline_pipe != want_pipe {
+                                        self.device.cmd_bind_pipeline(
+                                            cmd,
+                                            vk::PipelineBindPoint::GRAPHICS,
+                                            want_pipe,
+                                        );
+                                        bound_outline_pipe = want_pipe;
+                                    }
+                                    let obj_pc = OutlinePushConstants {
+                                        model: model_cols,
+                                        skin_params: skin.map(|(_, sp)| sp).unwrap_or([0; 4]),
+                                    };
                                     self.device.cmd_push_constants(
                                         cmd,
                                         self.outline_pipeline_layout,
@@ -7641,6 +8203,9 @@ impl VulkanLiveRenderer {
                                         &[ovb.buffer],
                                         &[0],
                                     );
+                                    if let Some((svb, _)) = skin {
+                                        self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                    }
                                     self.device.cmd_bind_index_buffer(
                                         cmd,
                                         oib.buffer,
@@ -7684,6 +8249,7 @@ impl VulkanLiveRenderer {
                     if !self.scratch_selected_alpha_batch_outlines.is_empty() {
                         let id_pc = OutlinePushConstants {
                             model: Mat4::IDENTITY.to_cols_array_2d(),
+                            skin_params: [0; 4],
                         };
                         self.device.cmd_push_constants(
                             cmd,
@@ -7730,7 +8296,9 @@ impl VulkanLiveRenderer {
                             stat_triangle_count += (batch.index_count as u64) / 3;
                         }
                     }
+                    let mut bound_outline_alpha_pipe = self.outline_alpha_pipeline;
                     let mut bound_outline_mesh: Option<usize> = None;
+                    let mut bound_outline_skin_vb: Option<vk::Buffer> = None;
                     for &(obj_idx, slot) in &self.scratch_selected_alpha_custom_outlines {
                         let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m)
                         else {
@@ -7738,6 +8306,20 @@ impl VulkanLiveRenderer {
                         };
                         if meta.mesh_index_count == 0 {
                             continue;
+                        }
+                        let skin = self.resolve_object_skin(obj_idx, meta.mesh_vb_skin);
+                        let want_pipe = if skin.is_some() {
+                            self.outline_alpha_skinned_pipeline
+                        } else {
+                            self.outline_alpha_pipeline
+                        };
+                        if bound_outline_alpha_pipe != want_pipe {
+                            self.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                want_pipe,
+                            );
+                            bound_outline_alpha_pipe = want_pipe;
                         }
                         if bound_outline_slot != Some(slot) {
                             self.device.cmd_bind_descriptor_sets(
@@ -7752,7 +8334,14 @@ impl VulkanLiveRenderer {
                         }
                         let obj_pc = OutlinePushConstants {
                             model: meta.push_const.model,
+                            skin_params: skin.map(|(_, sp)| sp).unwrap_or([0; 4]),
                         };
+                        if let Some((svb, _)) = skin {
+                            if bound_outline_skin_vb != Some(svb) {
+                                self.device.cmd_bind_vertex_buffers(cmd, 2, &[svb], &[0]);
+                                bound_outline_skin_vb = Some(svb);
+                            }
+                        }
                         self.device.cmd_push_constants(
                             cmd,
                             self.outline_alpha_pipeline_layout,
@@ -8429,9 +9018,23 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.debug_line_pipeline, None);
             self.device.destroy_pipeline(self.particle_additive_pipeline, None);
             self.device.destroy_pipeline(self.particle_alpha_pipeline, None);
+            self.device.destroy_pipeline(self.outline_alpha_skinned_pipeline, None);
             self.device.destroy_pipeline(self.outline_alpha_pipeline, None);
+            self.device.destroy_pipeline(self.outline_visible_skinned_pipeline, None);
             self.device.destroy_pipeline(self.outline_visible_pipeline, None);
             self.device.destroy_pipeline(self.grid_pipeline, None);
+            if let Some(wp) = self.pbr_wireframe_skinned_pipeline {
+                self.device.destroy_pipeline(wp, None);
+            }
+            self.device.destroy_pipeline(self.pbr_blend_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_blend_front_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_blend_back_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_mask_double_sided_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_mask_front_cull_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_mask_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_double_sided_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_front_cull_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_skinned_pipeline, None);
             if let Some(wp) = self.pbr_wireframe_pipeline {
                 self.device.destroy_pipeline(wp, None);
             }
@@ -8443,14 +9046,21 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.pbr_mask_pipeline, None);
             self.device.destroy_pipeline(self.pbr_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_front_cull_pipeline, None);
+            self.device.destroy_pipeline(self.depth_prepass_double_sided_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.depth_prepass_front_cull_skinned_pipeline, None);
+            self.device.destroy_pipeline(self.depth_prepass_skinned_pipeline, None);
             self.device.destroy_pipeline(self.depth_prepass_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.depth_prepass_front_cull_pipeline, None);
             self.device.destroy_pipeline(self.depth_prepass_pipeline, None);
             self.device.destroy_pipeline(self.pbr_pipeline, None);
             self.device.destroy_pipeline(self.sky_pipeline, None);
+            self.device.destroy_pipeline(self.local_shadow_alpha_skinned_pipeline, None);
             self.device.destroy_pipeline(self.local_shadow_alpha_pipeline, None);
+            self.device.destroy_pipeline(self.local_shadow_skinned_pipeline, None);
             self.device.destroy_pipeline(self.local_shadow_pipeline, None);
+            self.device.destroy_pipeline(self.shadow_alpha_skinned_pipeline, None);
             self.device.destroy_pipeline(self.shadow_alpha_pipeline, None);
+            self.device.destroy_pipeline(self.shadow_skinned_pipeline, None);
             self.device.destroy_pipeline(self.shadow_pipeline, None);
             self.device
                 .destroy_pipeline_layout(self.postfx_pipeline_layout, None);
@@ -8595,6 +9205,9 @@ impl Drop for VulkanLiveRenderer {
             for b in &self.atmo_ubos {
                 destroy_buffer(&self.device, b);
             }
+            for b in &self.bone_palette_bufs {
+                destroy_buffer(&self.device, b);
+            }
             for b in &self.material_ubos {
                 destroy_buffer(&self.device, b);
             }
@@ -8722,12 +9335,72 @@ impl VulkanLiveRenderer {
         Ok(())
     }
 
+    fn sync_skin_palettes(&mut self, fi: usize) -> Result<(), RenderError> {
+        let ver = self.params.skin_palettes_version;
+        if ver != self.last_seen_skin_version {
+            self.shadow_dirty = true;
+            self.local_shadow_dirty = true;
+            self.last_seen_skin_version = ver;
+        }
+        if self.packed_skin_version != Some(ver) {
+            pack_skin_palettes(
+                &self.params.skin_palettes,
+                &mut self.scratch_skin_palette_data,
+                &mut self.frame_skin_offsets,
+            );
+            self.packed_skin_version = Some(ver);
+        }
+        if self.last_uploaded_skin_version[fi] != Some(ver) {
+            write_buffer_data(
+                &self.device,
+                &self.bone_palette_bufs[fi],
+                &self.scratch_skin_palette_data,
+            )?;
+            self.last_uploaded_skin_version[fi] = Some(ver);
+        }
+        Ok(())
+    }
+
+    fn resolve_object_skin(
+        &self,
+        obj_idx: usize,
+        skin_vb: Option<vk::Buffer>,
+    ) -> Option<(vk::Buffer, [u32; 4])> {
+        let svb = skin_vb?;
+        let skel_id = self.params.objects.get(obj_idx)?.skeleton_id?;
+        let &(offset, count) = self.frame_skin_offsets.get(&skel_id)?;
+        Some((svb, [offset, count, 1, 0]))
+    }
+
     fn select_pbr_pipeline(
         &self,
         cull_mode: MaterialCullMode,
         alpha_mode: u8,
         use_hw_wireframe: bool,
+        skinned: bool,
     ) -> vk::Pipeline {
+        if skinned {
+            if let Some(wp) = self.pbr_wireframe_skinned_pipeline.filter(|_| use_hw_wireframe) {
+                return wp;
+            }
+            return match alpha_mode {
+                2 => match cull_mode {
+                    MaterialCullMode::Back => self.pbr_blend_back_skinned_pipeline,
+                    MaterialCullMode::Front => self.pbr_blend_front_skinned_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_blend_skinned_pipeline,
+                },
+                1 => match cull_mode {
+                    MaterialCullMode::Back => self.pbr_mask_skinned_pipeline,
+                    MaterialCullMode::Front => self.pbr_mask_front_cull_skinned_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_mask_double_sided_skinned_pipeline,
+                },
+                _ => match cull_mode {
+                    MaterialCullMode::Back => self.pbr_skinned_pipeline,
+                    MaterialCullMode::Front => self.pbr_front_cull_skinned_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_double_sided_skinned_pipeline,
+                },
+            };
+        }
         if let Some(wp) = self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe) {
             return wp;
         }
@@ -9489,6 +10162,17 @@ fn upload_gpu_custom_mesh(
         &split.attributes,
         vk::BufferUsageFlags::VERTEX_BUFFER,
     )?;
+    let skin_vb = if !split.skin_vertices.is_empty() {
+        Some(create_buffer_with_data(
+            instance,
+            physical_device,
+            device,
+            &split.skin_vertices,
+            vk::BufferUsageFlags::VERTEX_BUFFER,
+        )?)
+    } else {
+        None
+    };
     let (idx_buf, index_type) = create_index_buffer_auto(
         instance,
         physical_device,
@@ -9500,6 +10184,7 @@ fn upload_gpu_custom_mesh(
     Ok(GpuCachedCustomMesh {
         pos_buf,
         attr_buf,
+        skin_vb,
         idx_buf,
         index_type,
         index_count: split.indices.len() as u32,
@@ -9538,7 +10223,8 @@ fn plan_static_custom_batches(
         let Some(obj) = params.objects.get(obj_idx) else {
             continue;
         };
-        if obj.effective_alpha_mode() != 0
+        if obj.skeleton_id.is_some()
+            || obj.effective_alpha_mode() != 0
             || obj.transparency > 0.001
             || obj.visibility_range_begin > 0.0
             || obj.visibility_range_end > 0.0
@@ -9648,6 +10334,9 @@ unsafe fn destroy_gpu_custom_mesh(device: &ash::Device, mesh: &GpuCachedCustomMe
         }
         if let Some(ref ovb) = mesh.outline_vb {
             destroy_buffer(device, ovb);
+        }
+        if let Some(ref svb) = mesh.skin_vb {
+            destroy_buffer(device, svb);
         }
         destroy_buffer(device, &mesh.idx_buf);
         destroy_buffer(device, &mesh.attr_buf);
@@ -12563,22 +13252,43 @@ fn create_depth_prepass_pipeline(
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
     cull_mode: vk::CullModeFlags,
+    skinned: bool,
 ) -> Result<vk::Pipeline, RenderError> {
+    let vs_name = if skinned { c"vs_depth_skinned" } else { c"vs_depth" };
     let stages = [vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::VERTEX)
         .module(module)
-        .name(c"vs_depth")];
-    let bindings = [vk::VertexInputBindingDescription {
+        .name(vs_name)];
+    let mut bindings = vec![vk::VertexInputBindingDescription {
         binding: 0,
         stride: std::mem::size_of::<PositionVertex>() as u32,
         input_rate: vk::VertexInputRate::VERTEX,
     }];
-    let attrs = [vk::VertexInputAttributeDescription {
+    let mut attrs = vec![vk::VertexInputAttributeDescription {
         location: 0,
         binding: 0,
         format: vk::Format::R32G32B32_SFLOAT,
         offset: 0,
     }];
+    if skinned {
+        bindings.push(vk::VertexInputBindingDescription {
+            binding: 2,
+            stride: std::mem::size_of::<SkinVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 8,
+            binding: 2,
+            format: vk::Format::R16G16B16A16_UINT,
+            offset: 0,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 9,
+            binding: 2,
+            format: vk::Format::R8G8B8A8_UNORM,
+            offset: 8,
+        });
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
@@ -12882,22 +13592,43 @@ fn create_shadow_pipeline(
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
+    skinned: bool,
 ) -> Result<vk::Pipeline, RenderError> {
+    let vs_name = if skinned { c"vs_shadow_skinned" } else { c"vs_shadow" };
     let stages = [vk::PipelineShaderStageCreateInfo::default()
         .stage(vk::ShaderStageFlags::VERTEX)
         .module(module)
-        .name(c"vs_shadow")];
-    let bindings = [vk::VertexInputBindingDescription {
+        .name(vs_name)];
+    let mut bindings = vec![vk::VertexInputBindingDescription {
         binding: 0,
         stride: std::mem::size_of::<PositionVertex>() as u32,
         input_rate: vk::VertexInputRate::VERTEX,
     }];
-    let attrs = [vk::VertexInputAttributeDescription {
+    let mut attrs = vec![vk::VertexInputAttributeDescription {
         location: 0,
         binding: 0,
         format: vk::Format::R32G32B32_SFLOAT,
         offset: 0,
     }];
+    if skinned {
+        bindings.push(vk::VertexInputBindingDescription {
+            binding: 2,
+            stride: std::mem::size_of::<SkinVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 8,
+            binding: 2,
+            format: vk::Format::R16G16B16A16_UINT,
+            offset: 0,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 9,
+            binding: 2,
+            format: vk::Format::R8G8B8A8_UNORM,
+            offset: 8,
+        });
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
@@ -12966,18 +13697,24 @@ fn create_shadow_alpha_pipeline(
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
+    skinned: bool,
 ) -> Result<vk::Pipeline, RenderError> {
+    let vs_name = if skinned {
+        c"vs_shadow_alpha_skinned"
+    } else {
+        c"vs_shadow_alpha"
+    };
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(module)
-            .name(c"vs_shadow_alpha"),
+            .name(vs_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(module)
             .name(c"fs_shadow_alpha"),
     ];
-    let bindings = [
+    let mut bindings = vec![
         vk::VertexInputBindingDescription {
             binding: 0,
             stride: std::mem::size_of::<PositionVertex>() as u32,
@@ -12989,7 +13726,7 @@ fn create_shadow_alpha_pipeline(
             input_rate: vk::VertexInputRate::VERTEX,
         },
     ];
-    let attrs = [
+    let mut attrs = vec![
         vk::VertexInputAttributeDescription {
             location: 0,
             binding: 0,
@@ -13015,6 +13752,25 @@ fn create_shadow_alpha_pipeline(
             offset: 52,
         },
     ];
+    if skinned {
+        bindings.push(vk::VertexInputBindingDescription {
+            binding: 2,
+            stride: std::mem::size_of::<SkinVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 8,
+            binding: 2,
+            format: vk::Format::R16G16B16A16_UINT,
+            offset: 0,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 9,
+            binding: 2,
+            format: vk::Format::R8G8B8A8_UNORM,
+            offset: 8,
+        });
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
@@ -13147,18 +13903,20 @@ fn create_pbr_pipeline(
     cull_mode: vk::CullModeFlags,
     alpha_blend: bool,
     polygon_mode: vk::PolygonMode,
+    skinned: bool,
 ) -> Result<vk::Pipeline, RenderError> {
+    let vs_name = if skinned { c"vs_pbr_skinned" } else { c"vs_pbr" };
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(module)
-            .name(c"vs_pbr"),
+            .name(vs_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(module)
             .name(c"fs_pbr"),
     ];
-    let bindings = [
+    let mut bindings = vec![
         vk::VertexInputBindingDescription {
             binding: 0,
             stride: std::mem::size_of::<PositionVertex>() as u32,
@@ -13170,7 +13928,7 @@ fn create_pbr_pipeline(
             input_rate: vk::VertexInputRate::VERTEX,
         },
     ];
-    let attrs = [
+    let mut attrs = vec![
         vk::VertexInputAttributeDescription {
             location: 0,
             binding: 0,
@@ -13220,6 +13978,25 @@ fn create_pbr_pipeline(
             offset: 52,
         },
     ];
+    if skinned {
+        bindings.push(vk::VertexInputBindingDescription {
+            binding: 2,
+            stride: std::mem::size_of::<SkinVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 8,
+            binding: 2,
+            format: vk::Format::R16G16B16A16_UINT,
+            offset: 0,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 9,
+            binding: 2,
+            format: vk::Format::R8G8B8A8_UNORM,
+            offset: 8,
+        });
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
@@ -13352,23 +14129,25 @@ fn create_outline_pipeline(
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
     depth_compare_op: vk::CompareOp,
+    skinned: bool,
 ) -> Result<vk::Pipeline, RenderError> {
+    let vs_name = if skinned { c"vs_outline_skinned" } else { c"vs_outline" };
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(module)
-            .name(c"vs_outline"),
+            .name(vs_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(module)
             .name(c"fs_outline"),
     ];
-    let bindings = [vk::VertexInputBindingDescription {
+    let mut bindings = vec![vk::VertexInputBindingDescription {
         binding: 0,
         stride: std::mem::size_of::<OutlineVertex>() as u32,
         input_rate: vk::VertexInputRate::VERTEX,
     }];
-    let attrs = [
+    let mut attrs = vec![
         vk::VertexInputAttributeDescription {
             location: 0,
             binding: 0,
@@ -13382,6 +14161,25 @@ fn create_outline_pipeline(
             offset: 12,
         },
     ];
+    if skinned {
+        bindings.push(vk::VertexInputBindingDescription {
+            binding: 2,
+            stride: std::mem::size_of::<SkinVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 8,
+            binding: 2,
+            format: vk::Format::R16G16B16A16_UINT,
+            offset: 0,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 9,
+            binding: 2,
+            format: vk::Format::R8G8B8A8_UNORM,
+            offset: 8,
+        });
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
@@ -13442,18 +14240,24 @@ fn create_outline_alpha_pipeline(
     layout: vk::PipelineLayout,
     module: vk::ShaderModule,
     depth_compare_op: vk::CompareOp,
+    skinned: bool,
 ) -> Result<vk::Pipeline, RenderError> {
+    let vs_name = if skinned {
+        c"vs_outline_alpha_skinned"
+    } else {
+        c"vs_outline_alpha"
+    };
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(module)
-            .name(c"vs_outline_alpha"),
+            .name(vs_name),
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::FRAGMENT)
             .module(module)
             .name(c"fs_outline_alpha"),
     ];
-    let bindings = [
+    let mut bindings = vec![
         vk::VertexInputBindingDescription {
             binding: 0,
             stride: std::mem::size_of::<PositionVertex>() as u32,
@@ -13465,7 +14269,7 @@ fn create_outline_alpha_pipeline(
             input_rate: vk::VertexInputRate::VERTEX,
         },
     ];
-    let attrs = [
+    let mut attrs = vec![
         vk::VertexInputAttributeDescription {
             location: 0,
             binding: 0,
@@ -13491,6 +14295,25 @@ fn create_outline_alpha_pipeline(
             offset: 52,
         },
     ];
+    if skinned {
+        bindings.push(vk::VertexInputBindingDescription {
+            binding: 2,
+            stride: std::mem::size_of::<SkinVertex>() as u32,
+            input_rate: vk::VertexInputRate::VERTEX,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 8,
+            binding: 2,
+            format: vk::Format::R16G16B16A16_UINT,
+            offset: 0,
+        });
+        attrs.push(vk::VertexInputAttributeDescription {
+            location: 9,
+            binding: 2,
+            format: vk::Format::R8G8B8A8_UNORM,
+            offset: 8,
+        });
+    }
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&bindings)
         .vertex_attribute_descriptions(&attrs);
@@ -14732,7 +15555,7 @@ mod tests {
     fn wave1b_push_constants_orm_ao_and_gpu_custom_mesh_fast_path() {
         assert_eq!(std::mem::size_of::<super::ObjectPushConstants>(), 128);
         assert!(std::mem::size_of::<super::ObjectPushConstants>() <= 128);
-        assert_eq!(std::mem::size_of::<super::OutlinePushConstants>(), 64);
+        assert_eq!(std::mem::size_of::<super::OutlinePushConstants>(), 80);
         assert_eq!(std::mem::size_of::<super::ParticleUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
         assert_eq!(super::DEBUG_LINE_MAX_VERTICES, 32768);
@@ -15354,5 +16177,81 @@ mod tests {
             ),
             "object in front of wall must remain visible"
         );
+    }
+
+    #[test]
+    fn phase_c5_skin_palettes_params_equality_and_default() {
+        let a = LiveSceneParams::default();
+        let mut b = LiveSceneParams::default();
+        assert_eq!(a.skin_palettes_version, 0);
+        assert!(a.skin_palettes.is_empty());
+        assert_eq!(a, b);
+
+        b.skin_palettes_version = 1;
+        assert_ne!(a, b);
+
+        b.skin_palettes_version = 0;
+        b.skin_palettes.insert(
+            7,
+            vec![
+                [1.0, 0.0, 0.0, 2.0],
+                [0.0, 1.0, 0.0, 3.0],
+                [0.0, 0.0, 1.0, 4.0],
+            ],
+        );
+        assert_ne!(a, b);
+
+        let mut c = b.clone();
+        assert_eq!(b, c);
+        c.skin_palettes_version = 2;
+        assert_ne!(b, c);
+    }
+
+    #[test]
+    fn phase_c5_pack_skin_palettes_slot0_identity_and_clamping() {
+        let mut palettes = std::collections::HashMap::new();
+        palettes.insert(
+            20,
+            vec![
+                [2.0, 0.0, 0.0, 1.0],
+                [0.0, 2.0, 0.0, 2.0],
+                [0.0, 0.0, 2.0, 3.0],
+            ],
+        );
+        palettes.insert(
+            5,
+            vec![
+                [1.0, 0.0, 0.0, 5.0],
+                [0.0, 1.0, 0.0, 6.0],
+                [0.0, 0.0, 1.0, 7.0],
+                [1.0, 0.0, 0.0, 8.0],
+                [0.0, 1.0, 0.0, 9.0],
+                [0.0, 0.0, 1.0, 10.0],
+            ],
+        );
+        let mut out_buf = Vec::new();
+        let mut out_offsets = std::collections::HashMap::new();
+        let total = super::pack_skin_palettes(&palettes, &mut out_buf, &mut out_offsets);
+        assert_eq!(total, 4);
+        assert_eq!(out_buf.len(), 12);
+        assert_eq!(out_buf[0], [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(out_buf[1], [0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(out_buf[2], [0.0, 0.0, 1.0, 0.0]);
+        assert_eq!(out_offsets.get(&5), Some(&(1, 2)));
+        assert_eq!(out_offsets.get(&20), Some(&(3, 1)));
+        assert_eq!(out_buf[3], [1.0, 0.0, 0.0, 5.0]);
+        assert_eq!(out_buf[9], [2.0, 0.0, 0.0, 1.0]);
+
+        let mut huge = std::collections::HashMap::new();
+        huge.insert(1, vec![[0.0, 0.0, 0.0, 0.0]; (super::MAX_SKIN_JOINTS_PER_FRAME + 100) * 3]);
+        huge.insert(2, vec![[1.0, 0.0, 0.0, 0.0]; 3]);
+        let clamped_total = super::pack_skin_palettes(&huge, &mut out_buf, &mut out_offsets);
+        assert_eq!(clamped_total, super::MAX_SKIN_JOINTS_PER_FRAME);
+        assert_eq!(out_buf.len(), super::MAX_SKIN_JOINTS_PER_FRAME * 3);
+        assert_eq!(
+            out_offsets.get(&1),
+            Some(&(1, (super::MAX_SKIN_JOINTS_PER_FRAME - 1) as u32))
+        );
+        assert_eq!(out_offsets.get(&2), None);
     }
 }
