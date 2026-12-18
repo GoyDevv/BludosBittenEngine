@@ -3173,6 +3173,57 @@ impl SceneDocument {
         false
     }
 
+    pub fn collect_effectively_locked_ids(&self, out: &mut std::collections::HashSet<u64>) {
+        out.clear();
+        if !self.nodes.iter().any(|n| n.locked) {
+            return;
+        }
+        let n = self.nodes.len();
+        let mut idx_by_id = std::collections::HashMap::with_capacity(n);
+        for (i, node) in self.nodes.iter().enumerate() {
+            idx_by_id.insert(node.id, i);
+        }
+        let mut state = vec![0u8; n];
+        let mut path = Vec::with_capacity(16);
+        for start in 0..n {
+            if state[start] != 0 {
+                continue;
+            }
+            path.clear();
+            let mut cur = Some(start);
+            let mut is_locked = false;
+            while let Some(i) = cur {
+                match state[i] {
+                    3 => {
+                        is_locked = true;
+                        break;
+                    }
+                    2 | 1 => {
+                        break;
+                    }
+                    _ => {}
+                }
+                state[i] = 1;
+                path.push(i);
+                let node = &self.nodes[i];
+                if node.locked {
+                    is_locked = true;
+                    break;
+                }
+                cur = node.parent_id.and_then(|pid| idx_by_id.get(&pid).copied());
+            }
+            let resolved = if is_locked { 3u8 } else { 2u8 };
+            for &i in &path {
+                state[i] = resolved;
+            }
+        }
+        for (i, &s) in state.iter().enumerate() {
+            if s == 3 {
+                out.insert(self.nodes[i].id as u64);
+            }
+        }
+    }
+
     pub fn active_camera_3d(&self) -> Option<&SceneNode> {
         self.nodes
             .iter()

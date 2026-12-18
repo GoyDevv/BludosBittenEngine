@@ -63,6 +63,7 @@ pub struct ExplorerInteractionState {
     pub long_press: Option<ExplorerLongPressState>,
     pub context_menu: Option<ExplorerContextMenuState>,
     pub clipboard_has_node: bool,
+    cached_tree: Option<(u64, std::sync::Arc<ExplorerTreeCache>)>,
 }
 
 impl ExplorerInteractionState {
@@ -134,6 +135,21 @@ impl ExplorerInteractionState {
         }
     }
 
+    fn get_or_build_tree_cache(
+        &mut self,
+        scene: &SceneDocument,
+    ) -> std::sync::Arc<ExplorerTreeCache> {
+        let fp = scene_tree_fingerprint(scene);
+        if let Some((cached_fp, ref cache)) = self.cached_tree {
+            if cached_fp == fp {
+                return std::sync::Arc::clone(cache);
+            }
+        }
+        let built = std::sync::Arc::new(ExplorerTreeCache::build(scene));
+        self.cached_tree = Some((fp, std::sync::Arc::clone(&built)));
+        built
+    }
+
     fn prune_missing_nodes_cached(&mut self, cache: &ExplorerTreeCache) {
         self.multi_selected_ids.retain(|id| cache.contains(*id));
         if let Some(menu) = self.context_menu {
@@ -149,6 +165,25 @@ impl ExplorerInteractionState {
     }
 }
 
+fn scene_tree_fingerprint(scene: &SceneDocument) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, scene.nodes.len() as u64);
+    for node in &scene.nodes {
+        mix(&mut h, node.id as u64);
+        mix(&mut h, node.parent_id.map_or(u64::MAX, |p| p as u64));
+        mix(
+            &mut h,
+            (node.visible as u64) | ((node.locked as u64) << 1),
+        );
+    }
+    h
+}
+
+#[derive(Debug)]
 struct ExplorerTreeCache {
     index_by_id: HashMap<u32, usize>,
     children_by_parent: HashMap<Option<u32>, Vec<u32>>,
@@ -966,7 +1001,7 @@ fn render_explorer_context_menu_inner(
     unpack_prefab_id: &mut Option<u32>,
 ) -> Option<ExplorerContextAction> {
     let menu = state.context_menu?;
-    let cache = ExplorerTreeCache::build(&studio.scene);
+    let cache = state.get_or_build_tree_cache(&studio.scene);
     let Some(node) = cache.node(&studio.scene, menu.node_id) else {
         state.close_context_menu();
         return None;
@@ -1350,7 +1385,7 @@ pub fn render_explorer_card_with_state(
     rect: Rect,
     state: &mut ExplorerInteractionState,
 ) -> Vec<ExplorerContextAction> {
-    let cache = ExplorerTreeCache::build(&studio.scene);
+    let cache = state.get_or_build_tree_cache(&studio.scene);
     state.prune_missing_nodes_cached(&cache);
     let mut emitted_context_actions = Vec::new();
 
@@ -2994,6 +3029,35 @@ mod tests {
         assert!(cache.is_effectively_locked(orphan_locked));
         assert!(!cache.is_effectively_visible(orphan_child));
         assert!(cache.is_effectively_locked(orphan_child));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explorer_tree_cache_reuses_arc_until_scene_structure_changes() {
+        let root = temp_dir("cache_reuse");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let mut state = ExplorerInteractionState::default();
+        let c1 = state.get_or_build_tree_cache(&studio.scene);
+        let c2 = state.get_or_build_tree_cache(&studio.scene);
+        assert!(std::sync::Arc::ptr_eq(&c1, &c2));
+
+        let n_id = studio.scene.add_node(NodeKind::Cube, None);
+        let c3 = state.get_or_build_tree_cache(&studio.scene);
+        assert!(!std::sync::Arc::ptr_eq(&c1, &c3));
+        assert!(c3.contains(n_id));
+
+        if let Some(n) = studio.scene.node_by_id_mut(n_id) {
+            n.locked = true;
+        }
+        let c4 = state.get_or_build_tree_cache(&studio.scene);
+        assert!(!std::sync::Arc::ptr_eq(&c3, &c4));
+        assert!(c4.is_effectively_locked(n_id));
+
+        let mut locked = HashSet::new();
+        studio.scene.collect_effectively_locked_ids(&mut locked);
+        assert!(locked.contains(&(n_id as u64)));
+        assert_eq!(locked.len(), 1);
 
         let _ = std::fs::remove_dir_all(&root);
     }
