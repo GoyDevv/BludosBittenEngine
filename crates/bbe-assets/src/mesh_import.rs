@@ -197,6 +197,8 @@ pub struct ImportedAnimChannel {
     pub interpolation: ImportedAnimInterpolation,
     pub keyframe_count: usize,
     pub duration_secs: f32,
+    pub times: Vec<f32>,
+    pub values: Vec<[f32; 3]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4144,13 +4146,58 @@ fn parse_gltf_animations(
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Node_{target_node}"));
+            let output_idx = sampler.get_usize("output");
+            let mut values: Vec<[f32; 3]> = Vec::new();
+            if let Some(out_idx) = output_idx {
+                let is_cubic = interpolation == ImportedAnimInterpolation::CubicSpline;
+                if property == "rotation" {
+                    if let Ok(raw) = read_vec4_accessor(out_idx, accessors, buffer_views, buffers) {
+                        let stride_k = if is_cubic && raw.len() == times.len().saturating_mul(3) {
+                            3
+                        } else {
+                            1
+                        };
+                        let offset_k = if stride_k == 3 { 1 } else { 0 };
+                        values.reserve(times.len());
+                        for i in 0..times.len() {
+                            if let Some(q) = raw.get(i * stride_k + offset_k) {
+                                let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                                let quat = if len_sq > 1e-12 {
+                                    Quat::from_xyzw(q[0], q[1], q[2], q[3]).normalize()
+                                } else {
+                                    Quat::IDENTITY
+                                };
+                                values.push(quat_to_euler_yxz_deg(quat));
+                            }
+                        }
+                    }
+                } else if property == "translation" || property == "scale" {
+                    if let Ok(raw) = read_vec3_accessor(out_idx, accessors, buffer_views, buffers) {
+                        let stride_k = if is_cubic && raw.len() == times.len().saturating_mul(3) {
+                            3
+                        } else {
+                            1
+                        };
+                        let offset_k = if stride_k == 3 { 1 } else { 0 };
+                        values.reserve(times.len());
+                        for i in 0..times.len() {
+                            if let Some(v) = raw.get(i * stride_k + offset_k) {
+                                values.push(*v);
+                            }
+                        }
+                    }
+                }
+            }
+            let keyframe_count = times.len();
             channels.push(ImportedAnimChannel {
                 target_node,
                 target_name,
                 property,
                 interpolation,
-                keyframe_count: times.len(),
+                keyframe_count,
                 duration_secs: ch_dur,
+                times,
+                values,
             });
         }
         if !channels.is_empty() {
@@ -5077,6 +5124,49 @@ fn read_vec3_accessor(
             acc.normalized,
         )?;
         out.push([x, y, z]);
+    }
+    Ok(out)
+}
+
+fn read_vec4_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Result<Vec<[f32; 4]>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor index {acc_idx} out of bounds"))?;
+    if acc.accessor_type != "VEC4" {
+        return Err("glTF VEC4 accessor must have VEC4 type".to_string());
+    }
+    let comp_size = gltf_component_byte_size(acc.component_type)?;
+    let (bin_data, start, stride, count) =
+        accessor_slice_params(acc_idx, accessors, buffer_views, buffers, comp_size * 4)?;
+    let bytes = bin_data.as_ref();
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = start + i * stride;
+        let x = decode_gltf_component_f32(bytes, off, acc.component_type, acc.normalized)?;
+        let y = decode_gltf_component_f32(
+            bytes,
+            off + comp_size,
+            acc.component_type,
+            acc.normalized,
+        )?;
+        let z = decode_gltf_component_f32(
+            bytes,
+            off + comp_size * 2,
+            acc.component_type,
+            acc.normalized,
+        )?;
+        let w = decode_gltf_component_f32(
+            bytes,
+            off + comp_size * 3,
+            acc.component_type,
+            acc.normalized,
+        )?;
+        out.push([x, y, z, w]);
     }
     Ok(out)
 }

@@ -1605,39 +1605,174 @@ impl StudioHost {
                     })
                     .collect();
 
+                let sample_channel_vec3 =
+                    |ch: &bbe_assets::mesh_import::ImportedAnimChannel, time_secs: f32, fallback: [f32; 3]| -> [f32; 3] {
+                        let n = ch.times.len().min(ch.values.len());
+                        if n == 0 {
+                            return fallback;
+                        }
+                        if n == 1 || time_secs <= ch.times[0] {
+                            return ch.values[0];
+                        }
+                        if time_secs >= ch.times[n - 1] {
+                            return ch.values[n - 1];
+                        }
+                        for i in 0..(n - 1) {
+                            let t0 = ch.times[i];
+                            let t1 = ch.times[i + 1];
+                            if time_secs >= t0 && time_secs <= t1 {
+                                if ch.interpolation == bbe_assets::mesh_import::ImportedAnimInterpolation::Step
+                                    || (t1 - t0).abs() < 1e-6
+                                {
+                                    return ch.values[i];
+                                }
+                                let alpha = ((time_secs - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                                let a = ch.values[i];
+                                let b = ch.values[i + 1];
+                                return [
+                                    a[0] + (b[0] - a[0]) * alpha,
+                                    a[1] + (b[1] - a[1]) * alpha,
+                                    a[2] + (b[2] - a[2]) * alpha,
+                                ];
+                            }
+                        }
+                        ch.values[n - 1]
+                    };
+
                 let mut built_clips = Vec::with_capacity(import.scene.animations.len());
                 for clip in &import.scene.animations {
                     let clip_id = self.ui.scene.generate_unique_anim_id();
                     let fps = 30u32;
                     let frame_count = ((clip.duration_secs.max(0.2) * fps as f32).round() as u32).max(15);
-                    let mut tracks: Vec<bbe_editor_ui::model::AnimTrackData> = bone_targets
-                        .iter()
-                        .map(|(bid, bname, pos, rot, scl)| bbe_editor_ui::model::AnimTrackData {
-                            target_node_id: Some(*bid),
-                            target_name: bname.clone(),
-                            keyframes: vec![bbe_editor_ui::model::AnimKeyframeData {
-                                frame: 0,
-                                position: *pos,
-                                rotation_deg: *rot,
-                                scale: *scl,
-                                easing: bbe_editor_ui::model::AnimEasing::Linear,
-                            }],
-                            expanded: true,
-                        })
-                        .collect();
-                    if tracks.is_empty() {
-                        let mut seen = std::collections::HashSet::new();
-                        for ch in &clip.channels {
-                            if seen.insert(ch.target_name.clone()) {
-                                tracks.push(bbe_editor_ui::model::AnimTrackData {
-                                    target_node_id: Some(oid),
-                                    target_name: ch.target_name.clone(),
-                                    keyframes: vec![bbe_editor_ui::model::AnimKeyframeData::default()],
-                                    expanded: true,
-                                });
+
+                    let mut target_order: Vec<(Option<u32>, String, [f32; 3], [f32; 3], [f32; 3])> =
+                        Vec::new();
+                    let mut target_channels: std::collections::HashMap<
+                        (Option<u32>, String),
+                        Vec<&bbe_assets::mesh_import::ImportedAnimChannel>,
+                    > = std::collections::HashMap::new();
+
+                    for ch in &clip.channels {
+                        let resolved = bone_targets
+                            .iter()
+                            .find(|(_, bname, _, _, _)| bname == &ch.target_name)
+                            .map(|(bid, bname, pos, rot, scl)| {
+                                (Some(*bid), bname.clone(), *pos, *rot, *scl)
+                            })
+                            .or_else(|| {
+                                node_id_map
+                                    .get(ch.target_node)
+                                    .copied()
+                                    .flatten()
+                                    .and_then(|sid| self.ui.scene.node_by_id(sid))
+                                    .map(|sn| {
+                                        (
+                                            Some(sn.id),
+                                            sn.name.clone(),
+                                            sn.transform.position,
+                                            sn.transform.rotation_deg,
+                                            sn.transform.scale,
+                                        )
+                                    })
+                            })
+                            .unwrap_or((
+                                Some(oid),
+                                ch.target_name.clone(),
+                                [0.0, 0.0, 0.0],
+                                [0.0, 0.0, 0.0],
+                                [1.0, 1.0, 1.0],
+                            ));
+                        let key = (resolved.0, resolved.1.clone());
+                        if !target_channels.contains_key(&key) {
+                            target_order.push(resolved);
+                        }
+                        target_channels.entry(key).or_default().push(ch);
+                    }
+
+                    let mut tracks: Vec<bbe_editor_ui::model::AnimTrackData> = Vec::new();
+                    let mut covered_ids: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
+                    for (tid, tname, rest_pos, rest_rot, rest_scl) in target_order {
+                        if let Some(id) = tid {
+                            covered_ids.insert(id);
+                        }
+                        let chs = target_channels
+                            .get(&(tid, tname.clone()))
+                            .map(|v| v.as_slice())
+                            .unwrap_or(&[]);
+                        let mut frame_set: std::collections::BTreeSet<u32> =
+                            std::collections::BTreeSet::new();
+                        for ch in chs {
+                            for &t in &ch.times {
+                                if t.is_finite() && t >= 0.0 {
+                                    frame_set.insert((t * fps as f32).round() as u32);
+                                }
                             }
                         }
+                        if frame_set.is_empty() {
+                            frame_set.insert(0);
+                        }
+                        let keyframes: Vec<bbe_editor_ui::model::AnimKeyframeData> = frame_set
+                            .into_iter()
+                            .map(|frame| {
+                                let t_sec = frame as f32 / fps as f32;
+                                let mut pos = rest_pos;
+                                let mut rot = rest_rot;
+                                let mut scl = rest_scl;
+                                let mut easing = bbe_editor_ui::model::AnimEasing::Linear;
+                                for ch in chs {
+                                    if ch.interpolation
+                                        == bbe_assets::mesh_import::ImportedAnimInterpolation::Step
+                                    {
+                                        easing = bbe_editor_ui::model::AnimEasing::Step;
+                                    }
+                                    match ch.property.as_str() {
+                                        "translation" => {
+                                            pos = sample_channel_vec3(ch, t_sec, pos);
+                                        }
+                                        "rotation" => {
+                                            rot = sample_channel_vec3(ch, t_sec, rot);
+                                        }
+                                        "scale" => {
+                                            scl = sample_channel_vec3(ch, t_sec, scl);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                bbe_editor_ui::model::AnimKeyframeData {
+                                    frame,
+                                    position: pos,
+                                    rotation_deg: rot,
+                                    scale: scl,
+                                    easing,
+                                }
+                            })
+                            .collect();
+                        tracks.push(bbe_editor_ui::model::AnimTrackData {
+                            target_node_id: tid,
+                            target_name: tname,
+                            keyframes,
+                            expanded: true,
+                        });
                     }
+
+                    for (bid, bname, pos, rot, scl) in &bone_targets {
+                        if !covered_ids.contains(bid) {
+                            tracks.push(bbe_editor_ui::model::AnimTrackData {
+                                target_node_id: Some(*bid),
+                                target_name: bname.clone(),
+                                keyframes: vec![bbe_editor_ui::model::AnimKeyframeData {
+                                    frame: 0,
+                                    position: *pos,
+                                    rotation_deg: *rot,
+                                    scale: *scl,
+                                    easing: bbe_editor_ui::model::AnimEasing::Linear,
+                                }],
+                                expanded: true,
+                            });
+                        }
+                    }
+
                     built_clips.push(bbe_editor_ui::model::AnimationClipEntry {
                         id: clip_id,
                         name: clip.name.clone(),
@@ -7905,5 +8040,106 @@ f 5 7 8
         host.apply_studio_actions(&mut scene, vec![StudioAction::OrbitCamera(20.0, 0.0)]);
         let eye_after_orbit = scene.params.camera_position();
         assert!((eye_after_orbit - eye_before_orbit).length() < 4.0);
+    }
+
+    #[test]
+    fn animated_gltf_import_extracts_real_keyframes_and_drives_animator_pose() {
+        let mut host = StudioHost::new();
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_anim_import_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+
+        let mut bin: Vec<u8> = Vec::new();
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let times_off = bin.len();
+        for f in [0.0f32, 1.0f32] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let trans_off = bin.len();
+        for f in [0.0f32, 0.0, 0.0, 0.0, 4.0, 0.0] {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let gltf_path = tmp.join("bouncing.gltf");
+        let bin_path = tmp.join("bouncing.bin");
+        std::fs::write(&bin_path, &bin).unwrap();
+        let gltf_json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "scene": 0,
+                "scenes": [{{"nodes": [0]}}],
+                "nodes": [{{"name": "Bouncer", "mesh": 0}}],
+                "meshes": [{{"name": "Tri", "primitives": [{{"attributes": {{"POSITION": 0}}}}]}}],
+                "animations": [{{
+                    "name": "Bounce",
+                    "samplers": [{{"input": 1, "output": 2, "interpolation": "LINEAR"}}],
+                    "channels": [{{"sampler": 0, "target": {{"node": 0, "path": "translation"}}}}]
+                }}],
+                "buffers": [{{"uri": "bouncing.bin", "byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": {}, "byteLength": 8}},
+                    {{"buffer": 0, "byteOffset": {}, "byteLength": 24}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0,0,0], "max": [1,1,0]}},
+                    {{"bufferView": 1, "componentType": 5126, "count": 2, "type": "SCALAR", "min": [0], "max": [1]}},
+                    {{"bufferView": 2, "componentType": 5126, "count": 2, "type": "VEC3"}}
+                ]
+            }}"#,
+            bin.len(),
+            times_off,
+            trans_off
+        );
+        std::fs::write(&gltf_path, gltf_json).unwrap();
+
+        let imported = super::load_model_scene(&gltf_path).unwrap();
+        assert_eq!(imported.animations.len(), 1);
+        assert_eq!(imported.animations[0].channels[0].times, vec![0.0, 1.0]);
+        assert_eq!(imported.animations[0].channels[0].values.len(), 2);
+
+        let result = super::PendingModelImport {
+            rel_path: "bouncing.gltf".to_string(),
+            display_name: "bouncing.gltf".to_string(),
+            scene: imported,
+            extracted_tex_rels: Vec::new(),
+            newly_written_tex_abs: Vec::new(),
+            submesh_meshes: Vec::new(),
+            submesh_colliders: Vec::new(),
+            textures_extracted_count: 0,
+        };
+        host.finalize_model_import(result);
+
+        let player_id = host
+            .ui
+            .scene
+            .resolve_animation_player_node(host.ui.selected_node_id)
+            .expect("imported animated model must have AnimationPlayer");
+        let player = host.ui.scene.node_by_id(player_id).unwrap();
+        assert!(player.has_animation_player);
+        assert_eq!(player.animation_player.clips.len(), 1);
+        let clip = &player.animation_player.clips[0];
+        assert!(clip.id.starts_with("anm_"));
+        assert_eq!(clip.name, "Bounce");
+        assert!(!clip.tracks.is_empty());
+        assert_eq!(clip.tracks[0].keyframes.len(), 2);
+        let target_id = clip.tracks[0].target_node_id.unwrap();
+
+        host.ui.animator.current_frame = 15.0;
+        assert!(bbe_editor_ui::apply_animator_pose_to_scene(&mut host.ui));
+        let mid_y = host.ui.scene.node_by_id(target_id).unwrap().transform.position[1];
+        assert!((mid_y - 2.0).abs() < 0.05, "expected mid_y ~2.0, got {mid_y}");
+
+        host.ui.animator.current_frame = 30.0;
+        assert!(bbe_editor_ui::apply_animator_pose_to_scene(&mut host.ui));
+        let end_y = host.ui.scene.node_by_id(target_id).unwrap().transform.position[1];
+        assert!((end_y - 4.0).abs() < 0.05, "expected end_y ~4.0, got {end_y}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
