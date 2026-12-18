@@ -1590,9 +1590,9 @@ mod tests {
         assert_eq!(obj.cull_mode, bbe_renderer::MaterialCullMode::Front);
 
         let ctx = egui::Context::default();
-        let _ = run_headless_frame(&mut studio, &ctx, [1280, 2400], 1.0);
+        let _ = run_headless_frame(&mut studio, &ctx, [1280, 3200], 1.0);
         let (_, full) =
-            run_headless_frame_with_events(&mut studio, &ctx, [1280, 2400], 1.0, Vec::new());
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 3200], 1.0, Vec::new());
         let mut texts = Vec::new();
         collect_shape_texts(&full.shapes, &mut texts);
         for expected in [
@@ -1774,4 +1774,137 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn animation_clip_ids_are_unique_permanent_and_retired_on_delete() {
+        let mut scene = SceneDocument::default_3d();
+        let root_id = scene.add_node_with_defaults(NodeKind::Node3D, None, false, false);
+        let bone_id = scene.add_node_with_defaults(NodeKind::Bone3D, Some(root_id), false, false);
+
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let id = scene.generate_unique_anim_id();
+            assert!(id.starts_with("anm_"));
+            assert!(seen.insert(id.clone()), "collision detected: {id}");
+        }
+
+        let clip_id = scene.generate_unique_anim_id();
+        let clip = AnimationClipEntry::new_empty(clip_id.clone(), "Walk");
+        if let Some(root) = scene.node_by_id_mut(root_id) {
+            root.has_animation_player = true;
+            root.animation_player.active_clip = "Walk".to_string();
+            root.animation_player.clips.push(clip);
+        }
+
+        assert_eq!(scene.resolve_animation_player_node(Some(root_id)), Some(root_id));
+        assert_eq!(scene.resolve_animation_player_node(Some(bone_id)), Some(root_id));
+        assert!(scene.is_valid_anim_id_for_node(root_id, &clip_id));
+
+        if let Some(root) = scene.node_by_id_mut(root_id) {
+            root.animation_player.clips.retain(|c| c.id != clip_id);
+        }
+        assert!(!scene.is_valid_anim_id_for_node(root_id, &clip_id));
+        assert!(scene.occupied_anim_ids.contains(&clip_id));
+
+        for _ in 0..50 {
+            let next_id = scene.generate_unique_anim_id();
+            assert_ne!(next_id, clip_id);
+        }
+    }
+
+    #[test]
+    fn anim_file_save_load_roundtrip_and_sampling() {
+        let dir = temp_storage_dir("anim_roundtrip");
+        let anim_path = dir.join("walk.anim");
+        let mut clip = AnimationClipEntry::new_empty("anm_deadbeef".to_string(), "Walk");
+        clip.fps = 30;
+        clip.frame_count = 60;
+        clip.is_temp = false;
+        let mut track = AnimTrackData {
+            target_node_id: None,
+            target_name: "Torso".to_string(),
+            expanded: true,
+            keyframes: Vec::new(),
+        };
+        track.upsert_keyframe(AnimKeyframeData {
+            frame: 0,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            easing: AnimEasing::Linear,
+        });
+        track.upsert_keyframe(AnimKeyframeData {
+            frame: 30,
+            position: [0.0, 2.0, 0.0],
+            rotation_deg: [0.0, 90.0, 0.0],
+            scale: [2.0, 2.0, 2.0],
+            easing: AnimEasing::Linear,
+        });
+        clip.tracks.push(track);
+
+        clip.save_anim_file(&anim_path).expect("save .anim");
+        let loaded = AnimationClipEntry::load_anim_file(&anim_path).expect("load .anim");
+        assert_eq!(loaded.id, "anm_deadbeef");
+        assert_eq!(loaded.name, "Walk");
+        assert_eq!(loaded.frame_count, 60);
+        assert_eq!(loaded.tracks.len(), 1);
+        let (pos, rot, scl) = loaded.tracks[0].sample_at_frame(15.0).expect("sampled");
+        assert!((pos[1] - 1.0).abs() < 1e-4);
+        assert!((rot[1] - 45.0).abs() < 1e-4);
+        assert!((scl[0] - 1.5).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_collider_enables_green_outline_flag_and_properties_render() {
+        let root = temp_storage_dir("collider_green_outline");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let _ = studio.storage.create_project("ColAnimProj", "empty_3d");
+        studio.open_project("ColAnimProj");
+        let cube_id = studio.scene.add_node_with_defaults(NodeKind::Cube, None, false, false);
+        studio.scene.select_node(Some(cube_id));
+        studio.selected_node_id = Some(cube_id);
+
+        if let Some(n) = studio.scene.node_by_id_mut(cube_id) {
+            n.collider.enabled = true;
+            n.collider.shape = ColliderShapeKind::Box;
+            n.has_animation_player = true;
+            n.animation_player.clips.push(AnimationClipEntry::new_empty(
+                "anm_11223344".to_string(),
+                "Idle",
+            ));
+            n.animation_player.active_clip = "Idle".to_string();
+        }
+
+        let mut params = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        assert!(params.selected_has_collider);
+
+        if let Some(n) = studio.scene.node_by_id_mut(cube_id) {
+            n.collider.enabled = false;
+        }
+        studio.sync_to_live_params(&mut params);
+        assert!(!params.selected_has_collider);
+
+        let ctx = egui::Context::default();
+        let _ = run_headless_frame(&mut studio, &ctx, [1280, 3200], 1.0);
+        let (_, full) =
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 3200], 1.0, Vec::new());
+        let mut texts = Vec::new();
+        collect_shape_texts(&full.shapes, &mut texts);
+        assert!(
+            texts.iter().any(|t| t.contains("Animation Player")),
+            "expected Animation Player section in Properties: {:?}",
+            texts
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("anm_11223344")),
+            "expected permanent animation clip ID in Properties: {:?}",
+            texts
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

@@ -1442,6 +1442,21 @@ impl Default for AnimationClipEntry {
 }
 
 impl AnimationClipEntry {
+    pub fn new_empty(id: String, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            duration_secs: 2.0,
+            fps: 30,
+            frame_count: 60,
+            channel_count: 0,
+            looping: true,
+            file_path: None,
+            is_temp: true,
+            tracks: Vec::new(),
+        }
+    }
+
     pub fn save_anim_file(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
