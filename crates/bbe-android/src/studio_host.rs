@@ -4075,7 +4075,11 @@ impl StudioHost {
                         collider_height: node.collider.height,
                         collider_offset: node.collider.offset,
                         collision_layer: node.collider.collision_layer,
-                        collision_mask: node.collider.collision_mask,
+                        collision_mask: node.collider.collision_mask
+                            & self
+                                .ui
+                                .project_settings
+                                .collision_matrix_mask_for_layer(node.collider.collision_layer),
                         trimesh_data: None,
                         model_collider,
                         is_sensor: node.collider.is_trigger,
@@ -4152,7 +4156,11 @@ impl StudioHost {
                         collider_height: node.collider.height,
                         collider_offset: node.collider.offset,
                         collision_layer: node.collider.collision_layer,
-                        collision_mask: node.collider.collision_mask,
+                        collision_mask: node.collider.collision_mask
+                            & self
+                                .ui
+                                .project_settings
+                                .collision_matrix_mask_for_layer(node.collider.collision_layer),
                         trimesh_data: None,
                         model_collider,
                         is_sensor: node.collider.is_trigger,

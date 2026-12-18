@@ -2622,6 +2622,30 @@ fn default_soft_shadows() -> bool {
     true
 }
 
+pub const PHYSICS_LAYER_COUNT: usize = 8;
+
+pub const DEFAULT_PHYSICS_LAYER_NAMES: [&str; PHYSICS_LAYER_COUNT] = [
+    "Default",
+    "Ground",
+    "Player",
+    "Enemy",
+    "Object",
+    "Water",
+    "UI",
+    "Trigger",
+];
+
+pub fn default_physics_layer_names() -> Vec<String> {
+    DEFAULT_PHYSICS_LAYER_NAMES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+pub fn default_physics_collision_matrix() -> Vec<u32> {
+    vec![0xFFFF_FFFFu32; PHYSICS_LAYER_COUNT]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectSettings {
@@ -2650,6 +2674,10 @@ pub struct ProjectSettings {
     pub default_colliders_on_primitives: bool,
     #[serde(default)]
     pub ccd_default: bool,
+    #[serde(default = "default_physics_layer_names")]
+    pub physics_layer_names: Vec<String>,
+    #[serde(default = "default_physics_collision_matrix")]
+    pub physics_collision_matrix: Vec<u32>,
 }
 
 impl Default for ProjectSettings {
@@ -2670,6 +2698,109 @@ impl Default for ProjectSettings {
             fixed_timestep_hz: 60,
             default_colliders_on_primitives: true,
             ccd_default: false,
+            physics_layer_names: default_physics_layer_names(),
+            physics_collision_matrix: default_physics_collision_matrix(),
+        }
+    }
+}
+
+impl ProjectSettings {
+    pub fn ensure_physics_layers_initialized(&mut self) {
+        if self.physics_layer_names.len() < PHYSICS_LAYER_COUNT {
+            let defaults = default_physics_layer_names();
+            for i in self.physics_layer_names.len()..PHYSICS_LAYER_COUNT {
+                self.physics_layer_names.push(defaults[i].clone());
+            }
+        }
+        if self.physics_collision_matrix.len() < PHYSICS_LAYER_COUNT {
+            self.physics_collision_matrix
+                .resize(PHYSICS_LAYER_COUNT, 0xFFFF_FFFFu32);
+        }
+    }
+
+    pub fn normalized_layer_names(&self) -> Vec<String> {
+        let mut names = Vec::with_capacity(PHYSICS_LAYER_COUNT);
+        for i in 0..PHYSICS_LAYER_COUNT {
+            let custom = self
+                .physics_layer_names
+                .get(i)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if custom.is_empty() {
+                names.push(DEFAULT_PHYSICS_LAYER_NAMES[i].to_string());
+            } else {
+                names.push(custom.to_string());
+            }
+        }
+        names
+    }
+
+    pub fn layer_name(&self, layer_1based: u32) -> String {
+        if (1..=(PHYSICS_LAYER_COUNT as u32)).contains(&layer_1based) {
+            let idx = (layer_1based - 1) as usize;
+            let custom = self
+                .physics_layer_names
+                .get(idx)
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if !custom.is_empty() {
+                return custom.to_string();
+            }
+            return DEFAULT_PHYSICS_LAYER_NAMES[idx].to_string();
+        }
+        format!("Layer {}", layer_1based)
+    }
+
+    pub fn layers_collide(&self, a: usize, b: usize) -> bool {
+        if a >= PHYSICS_LAYER_COUNT || b >= PHYSICS_LAYER_COUNT {
+            return true;
+        }
+        let mask_a = self
+            .physics_collision_matrix
+            .get(a)
+            .copied()
+            .unwrap_or(0xFFFF_FFFFu32);
+        let mask_b = self
+            .physics_collision_matrix
+            .get(b)
+            .copied()
+            .unwrap_or(0xFFFF_FFFFu32);
+        ((mask_a & (1u32 << b)) != 0) && ((mask_b & (1u32 << a)) != 0)
+    }
+
+    pub fn set_layers_collide(&mut self, a: usize, b: usize, enabled: bool) {
+        if a >= PHYSICS_LAYER_COUNT || b >= PHYSICS_LAYER_COUNT {
+            return;
+        }
+        self.ensure_physics_layers_initialized();
+        let bit_b = 1u32 << b;
+        let bit_a = 1u32 << a;
+        if enabled {
+            self.physics_collision_matrix[a] |= bit_b;
+            self.physics_collision_matrix[b] |= bit_a;
+        } else {
+            self.physics_collision_matrix[a] &= !bit_b;
+            self.physics_collision_matrix[b] &= !bit_a;
+        }
+    }
+
+    pub fn set_all_layer_collisions(&mut self, enabled: bool) {
+        self.ensure_physics_layers_initialized();
+        let val = if enabled { 0xFFFF_FFFFu32 } else { 0u32 };
+        for row in &mut self.physics_collision_matrix {
+            *row = val;
+        }
+    }
+
+    pub fn collision_matrix_mask_for_layer(&self, layer_1based: u32) -> u32 {
+        if (1..=(PHYSICS_LAYER_COUNT as u32)).contains(&layer_1based) {
+            let idx = (layer_1based - 1) as usize;
+            self.physics_collision_matrix
+                .get(idx)
+                .copied()
+                .unwrap_or(0xFFFF_FFFFu32)
+        } else {
+            0xFFFF_FFFFu32
         }
     }
 }
@@ -5789,5 +5920,30 @@ mod wave1d_tests {
     #[test]
     fn collider_props_default_collision_mask_matches_physics() {
         assert_eq!(ColliderProps::default().collision_mask, 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn project_settings_physics_layer_matrix_is_symmetric_and_backward_compatible() {
+        let legacy: ProjectSettings =
+            serde_json::from_str(r#"{"app_name":"Legacy","gravity_y":-9.81}"#).unwrap();
+        assert_eq!(legacy.layer_name(1), "Default");
+        assert_eq!(legacy.layer_name(3), "Player");
+        assert!(legacy.layers_collide(2, 3));
+        assert_eq!(legacy.collision_matrix_mask_for_layer(3), 0xFFFF_FFFF);
+
+        let mut ps = ProjectSettings::default();
+        ps.set_layers_collide(2, 3, false);
+        assert!(!ps.layers_collide(2, 3));
+        assert!(!ps.layers_collide(3, 2));
+        assert_eq!(ps.collision_matrix_mask_for_layer(3) & (1 << 3), 0);
+        assert_eq!(ps.collision_matrix_mask_for_layer(4) & (1 << 2), 0);
+
+        ps.set_all_layer_collisions(false);
+        assert!(!ps.layers_collide(0, 0));
+        assert_eq!(ps.collision_matrix_mask_for_layer(1), 0);
+
+        ps.set_all_layer_collisions(true);
+        assert!(ps.layers_collide(0, 0));
+        assert!(ps.layers_collide(2, 3));
     }
 }

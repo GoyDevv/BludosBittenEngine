@@ -542,6 +542,7 @@ pub fn render_properties_card_with_all_assets(
                     return;
                 };
 
+                let physics_layer_names = studio.project_settings.normalized_layer_names();
                 let Some(kind) = studio.scene.node_by_id(sel_id).map(|n| n.kind) else {
                     ui.label(
                         RichText::new("Selected node no longer exists.")
@@ -2530,17 +2531,42 @@ pub fn render_properties_card_with_all_assets(
                                                 if matches_filter(&filter, "Collision Layer")
                                                     || matches_filter(&filter, "Layer")
                                                 {
+                                                    let cur_layer = node.collider.collision_layer.clamp(1, 32);
+                                                    let cur_label = if (1..=(physics_layer_names.len() as u32)).contains(&cur_layer) {
+                                                        format!("{}: {}", cur_layer, physics_layer_names[(cur_layer - 1) as usize])
+                                                    } else {
+                                                        format!("Layer {}", cur_layer)
+                                                    };
                                                     kv_row(ui, split_x, "Collision Layer", |ui| {
-                                                        t.drag(ui.add_sized(
-                                                            vec2(
-                                                                ui.available_width().max(44.0),
-                                                                19.0,
-                                                            ),
-                                                            DragValue::new(
-                                                                &mut node.collider.collision_layer,
-                                                            )
-                                                            .range(1..=32),
-                                                        ));
+                                                        let avail = ui.available_width().max(64.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                                            ComboBox::from_id_salt(("collider_layer_combo", sel_id))
+                                                                .width((avail - 34.0).max(48.0))
+                                                                .selected_text(cur_label)
+                                                                .show_ui(ui, |ui| {
+                                                                    for (idx, lname) in physics_layer_names.iter().enumerate() {
+                                                                        let num = (idx + 1) as u32;
+                                                                        if ui
+                                                                            .selectable_value(
+                                                                                &mut node.collider.collision_layer,
+                                                                                num,
+                                                                                format!("{}: {}", num, lname),
+                                                                            )
+                                                                            .changed()
+                                                                        {
+                                                                            t.mark_discrete();
+                                                                        }
+                                                                    }
+                                                                });
+                                                            t.drag(ui.add_sized(
+                                                                vec2(30.0, 19.0),
+                                                                DragValue::new(
+                                                                    &mut node.collider.collision_layer,
+                                                                )
+                                                                .range(1..=32),
+                                                            ));
+                                                        });
                                                     });
                                                 }
                                                 if matches_filter(&filter, "Collision Mask")
