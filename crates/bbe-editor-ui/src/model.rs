@@ -1239,23 +1239,220 @@ impl Default for BoneProps {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AnimEasing {
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    Step,
+    Bounce,
+    Elastic,
+}
+
+impl Default for AnimEasing {
+    fn default() -> Self {
+        Self::Linear
+    }
+}
+
+impl AnimEasing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::EaseIn => "Ease In",
+            Self::EaseOut => "Ease Out",
+            Self::EaseInOut => "Ease In/Out",
+            Self::Step => "Constant",
+            Self::Bounce => "Bounce",
+            Self::Elastic => "Elastic",
+        }
+    }
+
+    pub fn eval(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Self::Linear => t,
+            Self::EaseIn => t * t * t,
+            Self::EaseOut => {
+                let inv = 1.0 - t;
+                1.0 - inv * inv * inv
+            }
+            Self::EaseInOut => {
+                if t < 0.5 {
+                    4.0 * t * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+                }
+            }
+            Self::Step => 0.0,
+            Self::Bounce => {
+                let n1 = 7.5625f32;
+                let d1 = 2.75f32;
+                if t < 1.0 / d1 {
+                    n1 * t * t
+                } else if t < 2.0 / d1 {
+                    let x = t - 1.5 / d1;
+                    n1 * x * x + 0.75
+                } else if t < 2.5 / d1 {
+                    let x = t - 2.25 / d1;
+                    n1 * x * x + 0.9375
+                } else {
+                    let x = t - 2.625 / d1;
+                    n1 * x * x + 0.984375
+                }
+            }
+            Self::Elastic => {
+                if t <= 0.0 || t >= 1.0 {
+                    t
+                } else {
+                    let c4 = (2.0 * std::f32::consts::PI) / 3.0;
+                    2.0f32.powf(-10.0 * t) * ((t * 10.0 - 0.75) * c4).sin() + 1.0
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimKeyframeData {
+    pub frame: u32,
+    pub position: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+    pub easing: AnimEasing,
+}
+
+impl Default for AnimKeyframeData {
+    fn default() -> Self {
+        Self {
+            frame: 0,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            easing: AnimEasing::Linear,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimTrackData {
+    pub target_node_id: Option<u32>,
+    pub target_name: String,
+    pub keyframes: Vec<AnimKeyframeData>,
+    pub expanded: bool,
+}
+
+impl Default for AnimTrackData {
+    fn default() -> Self {
+        Self {
+            target_node_id: None,
+            target_name: String::new(),
+            keyframes: Vec::new(),
+            expanded: true,
+        }
+    }
+}
+
+impl AnimTrackData {
+    pub fn upsert_keyframe(&mut self, kf: AnimKeyframeData) {
+        if let Some(existing) = self.keyframes.iter_mut().find(|k| k.frame == kf.frame) {
+            *existing = kf;
+        } else {
+            self.keyframes.push(kf);
+            self.keyframes.sort_by_key(|k| k.frame);
+        }
+    }
+
+    pub fn remove_keyframe(&mut self, frame: u32) -> bool {
+        let before = self.keyframes.len();
+        self.keyframes.retain(|k| k.frame != frame);
+        self.keyframes.len() != before
+    }
+
+    pub fn sample_at_frame(&self, frame: f32) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+        if self.keyframes.is_empty() {
+            return None;
+        }
+        if frame <= self.keyframes[0].frame as f32 {
+            let k = &self.keyframes[0];
+            return Some((k.position, k.rotation_deg, k.scale));
+        }
+        let last = self.keyframes.last()?;
+        if frame >= last.frame as f32 {
+            return Some((last.position, last.rotation_deg, last.scale));
+        }
+        for w in self.keyframes.windows(2) {
+            let a = &w[0];
+            let b = &w[1];
+            if frame >= a.frame as f32 && frame <= b.frame as f32 {
+                let span = (b.frame.saturating_sub(a.frame)).max(1) as f32;
+                let raw_t = ((frame - a.frame as f32) / span).clamp(0.0, 1.0);
+                let t = a.easing.eval(raw_t);
+                let lerp3 = |u: [f32; 3], v: [f32; 3]| -> [f32; 3] {
+                    [
+                        u[0] + (v[0] - u[0]) * t,
+                        u[1] + (v[1] - u[1]) * t,
+                        u[2] + (v[2] - u[2]) * t,
+                    ]
+                };
+                return Some((
+                    lerp3(a.position, b.position),
+                    lerp3(a.rotation_deg, b.rotation_deg),
+                    lerp3(a.scale, b.scale),
+                ));
+            }
+        }
+        None
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AnimationClipEntry {
+    pub id: String,
     pub name: String,
     pub duration_secs: f32,
+    pub fps: u32,
+    pub frame_count: u32,
     pub channel_count: u32,
     pub looping: bool,
+    pub file_path: Option<String>,
+    pub is_temp: bool,
+    pub tracks: Vec<AnimTrackData>,
 }
 
 impl Default for AnimationClipEntry {
     fn default() -> Self {
         Self {
+            id: String::new(),
             name: "Idle".to_string(),
-            duration_secs: 1.0,
+            duration_secs: 2.0,
+            fps: 30,
+            frame_count: 60,
             channel_count: 0,
             looping: true,
+            file_path: None,
+            is_temp: true,
+            tracks: Vec::new(),
         }
+    }
+}
+
+impl AnimationClipEntry {
+    pub fn save_anim_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        fs::write(path, json).map_err(|e| format!("write .anim failed: {e}"))
+    }
+
+    pub fn load_anim_file(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path).map_err(|e| format!("read .anim failed: {e}"))?;
+        serde_json::from_str(&raw).map_err(|e| format!("parse .anim failed: {e}"))
     }
 }
 
@@ -1846,6 +2043,8 @@ pub struct SceneNode {
     #[serde(default)]
     pub bone: BoneProps,
     #[serde(default)]
+    pub has_animation_player: bool,
+    #[serde(default)]
     pub animation_player: AnimationPlayerProps,
     #[serde(default)]
     pub character_body: CharacterBody3DProps,
@@ -1931,6 +2130,7 @@ impl SceneNode {
             reflection_probe: ReflectionProbeProps::default(),
             skeleton: SkeletonProps::default(),
             bone: BoneProps::default(),
+            has_animation_player: kind == NodeKind::AnimationPlayer,
             animation_player: AnimationPlayerProps::default(),
             character_body: CharacterBody3DProps::default(),
             joint: Joint3DProps::default(),
@@ -2489,6 +2689,8 @@ pub struct SceneDocument {
     pub environment: EnvironmentSettings,
     pub post_process: PostProcessSettings,
     pub nodes: Vec<SceneNode>,
+    #[serde(default)]
+    pub occupied_anim_ids: HashSet<String>,
     #[serde(skip)]
     pub selected_id: Option<u32>,
     #[serde(skip)]
@@ -2504,6 +2706,7 @@ impl Default for SceneDocument {
             environment: EnvironmentSettings::default(),
             post_process: PostProcessSettings::default(),
             nodes: Vec::new(),
+            occupied_anim_ids: HashSet::new(),
             selected_id: None,
             selected_ids: Vec::new(),
         }
@@ -2511,6 +2714,75 @@ impl Default for SceneDocument {
 }
 
 impl SceneDocument {
+    pub fn generate_unique_anim_id(&mut self) -> String {
+        for n in &self.nodes {
+            for c in &n.animation_player.clips {
+                if !c.id.is_empty() {
+                    self.occupied_anim_ids.insert(c.id.clone());
+                }
+            }
+        }
+        const ALPHABET: &[u8] = b"0123456789abcdefghjkmnpqrstvwxyz";
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        let mut state = nanos
+            ^ ((self.occupied_anim_ids.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            ^ ((self.nodes.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB))
+            ^ 0xD1B5_4A32_D192_ED03;
+        for _ in 0..4096 {
+            let mut id = String::from("anm_");
+            for _ in 0..8 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let idx = ((state >> 32) as usize) % ALPHABET.len();
+                id.push(ALPHABET[idx] as char);
+            }
+            if self.occupied_anim_ids.insert(id.clone()) {
+                return id;
+            }
+        }
+        let fallback = format!("anm_{:08x}", self.occupied_anim_ids.len() + 1);
+        self.occupied_anim_ids.insert(fallback.clone());
+        fallback
+    }
+
+    pub fn resolve_animation_player_node(&self, selected_id: Option<u32>) -> Option<u32> {
+        let sid = selected_id?;
+        let mut cur = Some(sid);
+        let mut depth = 0usize;
+        while let Some(id) = cur {
+            if depth > 64 {
+                break;
+            }
+            if let Some(node) = self.node_by_id(id) {
+                if node.has_animation_player || node.kind == NodeKind::AnimationPlayer {
+                    return Some(id);
+                }
+                for child in self.nodes.iter().filter(|n| n.parent_id == Some(id)) {
+                    if child.has_animation_player || child.kind == NodeKind::AnimationPlayer {
+                        return Some(child.id);
+                    }
+                }
+                cur = node.parent_id;
+            } else {
+                break;
+            }
+            depth += 1;
+        }
+        None
+    }
+
+    pub fn is_valid_anim_id_for_node(&self, node_id: u32, anim_id: &str) -> bool {
+        if anim_id.is_empty() {
+            return false;
+        }
+        self.node_by_id(node_id).is_some_and(|n| {
+            (n.has_animation_player || n.kind == NodeKind::AnimationPlayer)
+                && n.animation_player.clips.iter().any(|c| c.id == anim_id)
+        })
+    }
+
     pub fn to_json_pretty(&self) -> Result<String, String> {
         serde_json::to_string_pretty(self).map_err(|e| e.to_string())
     }
@@ -2531,6 +2803,7 @@ impl SceneDocument {
             environment: EnvironmentSettings::default(),
             post_process: PostProcessSettings::default(),
             nodes: vec![SceneNode::new(1, None, NodeKind::Environment, "Environment")],
+            occupied_anim_ids: HashSet::new(),
             selected_id: None,
             selected_ids: Vec::new(),
         };

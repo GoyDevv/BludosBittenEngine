@@ -70,6 +70,7 @@ const PARTICLE_MAX_VERTICES: usize = PARTICLE_MAX_COUNT * 4;
 const PARTICLE_MAX_INDICES: usize = PARTICLE_MAX_COUNT * 6;
 const DEBUG_LINE_MAX_VERTICES: usize = 32768;
 const OUTLINE_VISIBLE_COLOR: [f32; 4] = [0.35, 0.90, 2.20, 1.0];
+const OUTLINE_COLLIDER_COLOR: [f32; 4] = [0.25, 1.85, 0.55, 1.0];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SceneObjectMaterial {
@@ -497,6 +498,7 @@ pub struct LiveSceneParams {
     pub selected_origin: Option<[f32; 3]>,
     pub selected_ids: Vec<u64>,
     pub highlight_selected: bool,
+    pub selected_has_collider: bool,
     pub sun_angle_deg: f32,
     pub atmosphere_density: f32,
     pub is_ortho: bool,
@@ -583,6 +585,7 @@ impl PartialEq for LiveSceneParams {
             && self.selected_origin == other.selected_origin
             && self.selected_ids == other.selected_ids
             && self.highlight_selected == other.highlight_selected
+            && self.selected_has_collider == other.selected_has_collider
             && self.sun_angle_deg == other.sun_angle_deg
             && self.atmosphere_density == other.atmosphere_density
             && self.is_ortho == other.is_ortho
@@ -675,6 +678,7 @@ impl Default for LiveSceneParams {
             selected_origin: None,
             selected_ids: Vec::new(),
             highlight_selected: true,
+            selected_has_collider: false,
             sun_angle_deg: 38.0,
             atmosphere_density: 0.45,
             is_ortho: false,
@@ -5288,7 +5292,11 @@ impl VulkanLiveRenderer {
             let outline_vis = OutlineUniform {
                 view_proj: scene_u.view_proj,
                 camera_pos: scene_u.camera_pos,
-                outline_color: OUTLINE_VISIBLE_COLOR,
+                outline_color: if self.params.selected_has_collider {
+                    OUTLINE_COLLIDER_COLOR
+                } else {
+                    OUTLINE_VISIBLE_COLOR
+                },
                 screen_params: [
                     self.hdr_extent.width.max(1) as f32,
                     self.hdr_extent.height.max(1) as f32,

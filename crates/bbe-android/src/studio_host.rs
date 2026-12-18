@@ -1569,28 +1569,99 @@ impl StudioHost {
 
         let anim_clips_count = import.scene.animations.len();
         if anim_clips_count > 0 {
-            let aid = self.ui.scene.add_node(NodeKind::AnimationPlayer, root_id_opt);
-            if let Some(anode) = self.ui.scene.node_by_id_mut(aid) {
-                anode.name = "AnimationPlayer".to_string();
-                anode.animation_player.target_skeleton_id = spawned_skeleton_ids.first().copied();
-                anode.animation_player.autoplay = true;
-                anode.animation_player.looping = true;
-                anode.animation_player.clips = import
+            let owner_id = root_id_opt.or(first_spawned_id);
+            if let Some(oid) = owner_id {
+                let bone_targets: Vec<(u32, String, [f32; 3], [f32; 3], [f32; 3])> = self
+                    .ui
                     .scene
-                    .animations
+                    .nodes
                     .iter()
-                    .map(|clip| bbe_editor_ui::model::AnimationClipEntry {
-                        name: clip.name.clone(),
-                        duration_secs: clip.duration_secs,
-                        channel_count: clip.channels.len() as u32,
-                        looping: true,
+                    .filter(|n| {
+                        n.kind == NodeKind::Bone3D
+                            && spawned_skeleton_ids.first().copied().is_some_and(|sid| {
+                                let mut cur = n.parent_id;
+                                let mut depth = 0;
+                                while let Some(pid) = cur {
+                                    if pid == sid {
+                                        return true;
+                                    }
+                                    cur = self.ui.scene.node_by_id(pid).and_then(|p| p.parent_id);
+                                    depth += 1;
+                                    if depth > 64 {
+                                        break;
+                                    }
+                                }
+                                false
+                            })
+                    })
+                    .map(|b| {
+                        (
+                            b.id,
+                            b.name.clone(),
+                            b.transform.position,
+                            b.transform.rotation_deg,
+                            b.transform.scale,
+                        )
                     })
                     .collect();
-                if let Some(first) = anode.animation_player.clips.first() {
-                    anode.animation_player.active_clip = first.name.clone();
+
+                let mut built_clips = Vec::with_capacity(import.scene.animations.len());
+                for clip in &import.scene.animations {
+                    let clip_id = self.ui.scene.generate_unique_anim_id();
+                    let fps = 30u32;
+                    let frame_count = ((clip.duration_secs.max(0.2) * fps as f32).round() as u32).max(15);
+                    let mut tracks: Vec<bbe_editor_ui::model::AnimTrackData> = bone_targets
+                        .iter()
+                        .map(|(bid, bname, pos, rot, scl)| bbe_editor_ui::model::AnimTrackData {
+                            target_node_id: Some(*bid),
+                            target_name: bname.clone(),
+                            keyframes: vec![bbe_editor_ui::model::AnimKeyframeData {
+                                frame: 0,
+                                position: *pos,
+                                rotation_deg: *rot,
+                                scale: *scl,
+                                easing: bbe_editor_ui::model::AnimEasing::Linear,
+                            }],
+                            expanded: true,
+                        })
+                        .collect();
+                    if tracks.is_empty() {
+                        let mut seen = std::collections::HashSet::new();
+                        for ch in &clip.channels {
+                            if seen.insert(ch.target_name.clone()) {
+                                tracks.push(bbe_editor_ui::model::AnimTrackData {
+                                    target_node_id: Some(oid),
+                                    target_name: ch.target_name.clone(),
+                                    keyframes: vec![bbe_editor_ui::model::AnimKeyframeData::default()],
+                                    expanded: true,
+                                });
+                            }
+                        }
+                    }
+                    built_clips.push(bbe_editor_ui::model::AnimationClipEntry {
+                        id: clip_id,
+                        name: clip.name.clone(),
+                        duration_secs: clip.duration_secs.max(0.2),
+                        fps,
+                        frame_count,
+                        channel_count: clip.channels.len() as u32,
+                        looping: true,
+                        file_path: None,
+                        is_temp: true,
+                        tracks,
+                    });
+                }
+                if let Some(owner) = self.ui.scene.node_by_id_mut(oid) {
+                    owner.has_animation_player = true;
+                    owner.animation_player.target_skeleton_id = spawned_skeleton_ids.first().copied();
+                    owner.animation_player.autoplay = true;
+                    owner.animation_player.looping = true;
+                    owner.animation_player.clips = built_clips;
+                    if let Some(first) = owner.animation_player.clips.first() {
+                        owner.animation_player.active_clip = first.name.clone();
+                    }
                 }
             }
-            nodes_created += 1;
         }
 
         if let Some(sel_id) = first_spawned_id {
@@ -2802,6 +2873,11 @@ impl StudioHost {
         }
         params.highlight_selected =
             !self.ui.playtest_running && self.ui.settings.highlight_selected_outline;
+        params.selected_has_collider = self
+            .ui
+            .selected_node_id
+            .and_then(|id| self.ui.scene.node_by_id(id))
+            .is_some_and(|n| n.collider.enabled);
         self.last_selection_fingerprint = self.selection_fingerprint();
     }
 
@@ -2863,6 +2939,7 @@ impl StudioHost {
         dst.selected_ids.clear();
         dst.selected_ids.extend_from_slice(&src.selected_ids);
         dst.highlight_selected = src.highlight_selected;
+        dst.selected_has_collider = src.selected_has_collider;
         dst.particles.clear();
         dst.particles.extend_from_slice(&src.particles);
         dst.active_camera_override = None;

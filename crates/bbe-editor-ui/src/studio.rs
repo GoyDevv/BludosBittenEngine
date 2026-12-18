@@ -2426,6 +2426,10 @@ impl BbeStudioUi {
         }
         params.highlight_selected =
             self.settings.highlight_selected_outline && !self.playtest_running && !selected_is_env;
+        params.selected_has_collider = self
+            .selected_node_id
+            .and_then(|id| self.scene.node_by_id(id))
+            .is_some_and(|n| n.collider.enabled);
 
         params.playtest_foreground = self.is_playtest_foreground();
         params.scene_revision = self.scene_revision;
