@@ -1,6 +1,6 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Phases 1–5 Complete (`TESTED` Locally — 403/403 Workspace Lib Tests)
+## Current Status: M0–M5 + Phases 1–6 Complete (`TESTED` Locally — 405/405 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
@@ -57,15 +57,20 @@
   - Added 8-bone skinning (`JOINTS_1`/`WEIGHTS_1`), glTF morph targets (`targets` + `node.weights`/`mesh.weights` applied before skinning), `TEXCOORD_0..3` multi-UV selection, `extensionsRequired` validation with clear error messages, PBR extensions (`KHR_materials_transmission`, `KHR_materials_clearcoat`, `KHR_materials_ior`, `KHR_materials_specular`), non-triangle primitive warnings, and empty skeleton joint node pruning while keeping skinned meshes neatly parented under identity armatures.
   - Added `TextureColorSpace::NormalMap` in `texture_cache.rs` + `vulkan_live.rs`: automatically detects 8-bit grayscale bump/height maps (`cargo_bump`, `hair_espresso_bump`, `hoodie_bump`, etc.) and converts them via 3x3 Sobel gradients into tangent-space normal maps, with vector-renormalized normal map mipmap downsampling.
 
+- [x] `TESTED` (Phase 6 — Leak-Free GI, Upgraded `Super Light` & Fast GI Shader Pipeline, 405/405 workspace lib tests, `aarch64-linux-android` check green, **0** code comments):
+  - Eliminated interior GI light leaks across CPU bake and GPU shader: watertight `shell_thickness = (cell_diag * 0.38).max(cell_size.max_element() * 0.55)`, tightened `surface_band = cell_diag * 1.15`, fixed sign-flipped cone hit pullback in `trace_cone_with_escape` so thin walls sample their interior entry side, gated outdoor `sky_fn` injection on actual volume escape (`escaped`), wall-aware probe dilation in `pack_probes_atlas_rgba16f` with `valid = 1.0` (zero outdoor sky bleed), and Geomerics non-linear L1 SH (`eval_sh_l1_geomerics`) removing dark-side ringing/glow.
+  - Added decoupled sub-voxel `mesh_emissive_splat` so small emissive lamps survive voxelization next to walls/ceilings, and upgraded all 8 SDFGI presets monotonically (`Super Light` preset 0 = `24x18x24` voxels, `6x4x6` probes, 2 bounces, 24 rays, 16 bake steps, AO `0.45`, `16 m` extent, `~59.6 KB` L2-resident; glossy `roughness_cutoff <= 0.50` and cone steps `<= 12` across all presets).
+  - Split diffuse-only opaque GI pipeline (`pbr_gi_fast_wgsl` + `pbr_gi_fast_*` Vulkan pipelines in `vulkan_live.rs`) so Naga dead-code-eliminates `sdfgi_trace_glossy` and `sdf_contact_shadow` when unused (reducing Mali-G52 register pressure), hoisted `textureDimensions` and `fdiv`s out of the 4-band SH loop, added early volume-bounds exit and local `sky_vis` attenuation in `sdfgi_trace_glossy`, fixed rough/non-glossy specular sky leak (`mix(sky_spec, gi_spec, blend_w)` + capped `gi_scale`), and removed the duplicate `geom_hash` XOR in `vulkan_live.rs`.
+
 ### Next Step
-- Proceed to Phase 6 (Leak-Free GI + Upgraded `Super Light` + Faster GI Shader) or push `feat/phase5-model-import-hardening` for a CI APK build.
+- Proceed to Phase 7 (Big-Model Static Batching, Lazy Outlines, `u16` Indices, Shadow Focus Stability & Occlusion Culling) or push for a CI APK build.
 
 ### What to Test on Device (MediaTek Helio G85 / ARM Mali-G52 MC2)
 - Import `teen_hoodie_player_v3.glb` and verify all 42 submeshes (eyes, eyebrows, hair, head, hoodie, joggers, socks, sneakers) align cleanly with zero teleported or crushed parts, clean Explorer hierarchy without empty bone nodes, and proper fabric/hair bump-to-normal shading.
 - Frame pacing, FPS, and thermals close to dense multi-node scenes and at night with multiple `PointLightLite` nodes (verify Early-Z + `FIFO` pacing).
 - Point-light dual-paraboloid shadows from single-sided opaque walls (both `+Z` and `-Z` hemispheres) and toggling `soft_shadows` off/on.
 - Alpha-mask (`alpha_mode == 1`) overlay decals/cutouts render cut out instead of solid.
-- Enclosed dark room and night scene with SDFGI enabled (no fake ambient/night glow) and textured wall color bleeding after initial texture load.
+- Enclosed dark room and night scene with SDFGI on `Super Light` (preset 0) and `High` (preset 5): verify zero outdoor sky/sun leak through walls/ceilings, small emissive lamps cast clean bounce light, and fast diffuse-only GI FPS on Mali-G52 when glossy reflections + SDF contact shadows are off.
 - Toggling volumetric fog/DoF/sharpen shows consistent AgX shadow contrast and no top/left edge halo skew.
 
 ### Unverified / Remaining
