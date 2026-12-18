@@ -116,11 +116,25 @@ pub fn render_bottom_dock_card(
                 ));
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    for (tab, icon, label) in [
-                        (BottomTab::Output, icons::TERMINAL, "Output"),
-                        (BottomTab::Assets, icons::PACKAGE, "Scenes & Assets"),
-                        (BottomTab::Script, icons::FILE_CODE_2, active_script_label.as_str()),
-                    ] {
+                    let has_animator = studio
+                        .scene
+                        .resolve_animation_player_node(studio.selected_node_id)
+                        .is_some();
+                    if !has_animator && studio.bottom_tab == BottomTab::Animator {
+                        studio.bottom_tab = BottomTab::Output;
+                    }
+                    let mut tabs: Vec<(BottomTab, &str, &str)> =
+                        vec![(BottomTab::Output, icons::TERMINAL, "Output")];
+                    if has_animator {
+                        tabs.push((BottomTab::Animator, icons::CLAPPERBOARD, "Animator"));
+                    }
+                    tabs.push((BottomTab::Assets, icons::PACKAGE, "Scenes & Assets"));
+                    tabs.push((
+                        BottomTab::Script,
+                        icons::FILE_CODE_2,
+                        active_script_label.as_str(),
+                    ));
+                    for (tab, icon, label) in tabs {
                         let active = studio.bottom_tab == tab;
                         if ui
                             .add(
@@ -181,6 +195,10 @@ pub fn render_bottom_dock_card(
                 ui.add_space(4.0);
                 match studio.bottom_tab {
                     BottomTab::Output => render_output_tab(studio, ui),
+                    BottomTab::Animator => {
+                        let avail = ui.available_rect_before_wrap();
+                        crate::animator::render_animator_panel(studio, ui, avail, false);
+                    }
                     BottomTab::Assets => render_assets_tab(studio, ui),
                     BottomTab::Script => render_script_tab(studio, ui, false),
                 }

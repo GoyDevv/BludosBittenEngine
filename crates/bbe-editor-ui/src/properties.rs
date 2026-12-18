@@ -568,6 +568,7 @@ pub fn render_properties_card_with_all_assets(
                 let mut activate_camera_id: Option<u32> = None;
                 let mut add_anim_clip = false;
                 let mut delete_anim_clip_id: Option<String> = None;
+                let mut open_animator_mode: Option<bool> = None;
                 let identity_open = !filter.is_empty()
                     || ui.ctx().data(|d| {
                         d.get_temp::<bool>(Id::new(("bbe_prop_sec", "prop_sec_identity")))
@@ -3747,6 +3748,7 @@ pub fn render_properties_card_with_all_assets(
                                             &filter,
                                             &mut add_anim_clip,
                                             &mut delete_anim_clip_id,
+                                            &mut open_animator_mode,
                                         ));
                                     }
 
@@ -3848,6 +3850,15 @@ pub fn render_properties_card_with_all_assets(
                         studio.log_info(format!(
                             "Deleted animation clip ({del_id}); ID permanently retired"
                         ));
+                    }
+                }
+                if let Some(split_mode) = open_animator_mode {
+                    if split_mode {
+                        studio.animator_split_mode = true;
+                        studio.animator_fullscreen = false;
+                    } else {
+                        studio.bottom_expanded = true;
+                        studio.bottom_tab = BottomTab::Animator;
                     }
                 }
                 if let Some(ui_kind) = quick_add_ui {
@@ -4403,6 +4414,7 @@ fn render_extended_3d_node_sections(
 }
 
 
+#[allow(clippy::too_many_arguments)]
 fn render_animation_player_component_section(
     ui: &mut egui::Ui,
     split_x: f32,
@@ -4411,10 +4423,47 @@ fn render_animation_player_component_section(
     filter: &str,
     add_anim_clip: &mut bool,
     delete_anim_clip_id: &mut Option<String>,
+    open_animator_mode: &mut Option<bool>,
 ) -> EditTrack {
     let title = format!("Animation Player ({})", node.animation_player.clips.len());
     section_bar(ui, "prop_sec_anim_player", &title, true, |ui| {
         let mut t = EditTrack::default();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(format!("{} Open Animator", icons::CLAPPERBOARD))
+                            .size(9.5)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(vec2(0.0, 20.0)),
+                )
+                .clicked()
+            {
+                *open_animator_mode = Some(false);
+            }
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(format!("{} Split View", icons::COLUMNS_2))
+                            .size(9.5)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(vec2(0.0, 20.0)),
+                )
+                .clicked()
+            {
+                *open_animator_mode = Some(true);
+            }
+        });
+        ui.add_space(3.0);
         if matches_filter(filter, "Active Clip") || matches_filter(filter, "Animation") {
             kv_row(ui, split_x, "Active Clip", |ui| {
                 let sel_label = if node.animation_player.active_clip.is_empty() {

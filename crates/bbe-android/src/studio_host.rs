@@ -4243,10 +4243,18 @@ impl StudioHost {
         actions: Vec<StudioAction>,
     ) {
         if self.ui.gizmo_drag_start.is_none() {
+            let ended_targets: Vec<u32> = if scene.drag.is_some() {
+                self.multi_drag_targets.iter().map(|t| t.node_id).collect()
+            } else {
+                Vec::new()
+            };
             self.gizmo_drag_tried = false;
             self.multi_drag_targets.clear();
             if scene.drag.is_some() {
                 scene.end_drag();
+                for nid in ended_targets {
+                    let _ = bbe_editor_ui::capture_auto_keyframe_for_node(&mut self.ui, nid);
+                }
             }
         }
 
@@ -5429,6 +5437,30 @@ impl StudioHost {
                 self.cached_render_params = rp;
                 self.cached_render_params_valid = true;
             } else {
+                if self.ui.animator.playing {
+                    if let Some(player_id) = self
+                        .ui
+                        .scene
+                        .resolve_animation_player_node(self.ui.selected_node_id)
+                    {
+                        let (fps, frame_count) = self
+                            .ui
+                            .scene
+                            .node_by_id(player_id)
+                            .and_then(|p| {
+                                p.animation_player
+                                    .clips
+                                    .iter()
+                                    .find(|c| c.name == p.animation_player.active_clip)
+                                    .or_else(|| p.animation_player.clips.first())
+                                    .map(|c| (c.fps, c.frame_count))
+                            })
+                            .unwrap_or((30, 60));
+                        if self.ui.animator.tick(dt, fps, frame_count) {
+                            let _ = bbe_editor_ui::apply_animator_pose_to_scene(&mut self.ui);
+                        }
+                    }
+                }
                 let needs_full_sync = self.last_synced_revision != self.ui.scene_revision
                     || self.last_synced_playtest
                     || !self.cached_render_params_valid;

@@ -1,5 +1,6 @@
 #![deny(warnings)]
 
+pub mod animator;
 mod bottom_dock;
 pub mod color_picker;
 pub mod dock;
@@ -15,6 +16,7 @@ pub mod studio;
 pub mod theme;
 pub mod viewport;
 
+pub use animator::{AnimatorState, AnimatorViewMode, apply_animator_pose_to_scene, capture_auto_keyframe_for_node};
 pub use color_picker::{
     ActiveColorPicker, ColorPickerOutcome, ColorTarget, ColorWheelPickerState, hsv_to_rgb,
     rgb_to_hsv,
@@ -1903,6 +1905,78 @@ mod tests {
             "expected permanent animation clip ID in Properties: {:?}",
             texts
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn animator_bottom_tab_split_mode_fullscreen_and_autokey_work() {
+        let root = temp_storage_dir("animator_ui_e2e");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let _ = studio.storage.create_project("AnimProj", "empty_3d");
+        studio.open_project("AnimProj");
+
+        let rig_id = studio
+            .scene
+            .add_node_with_defaults(NodeKind::Node3D, None, false, false);
+        let bone_id = studio
+            .scene
+            .add_node_with_defaults(NodeKind::Bone3D, Some(rig_id), false, false);
+        if let Some(b) = studio.scene.node_by_id_mut(bone_id) {
+            b.name = "Torso".to_string();
+        }
+        let cid = studio.scene.generate_unique_anim_id();
+        if let Some(r) = studio.scene.node_by_id_mut(rig_id) {
+            r.name = "HeroRig".to_string();
+            r.has_animation_player = true;
+            r.animation_player.active_clip = "Idle".to_string();
+            r.animation_player
+                .clips
+                .push(AnimationClipEntry::new_empty(cid, "Idle"));
+        }
+
+        studio.scene.select_node(Some(bone_id));
+        studio.selected_node_id = Some(bone_id);
+        studio.bottom_expanded = true;
+        studio.bottom_tab = BottomTab::Animator;
+
+        let ctx = egui::Context::default();
+        let (_, dock_full) =
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 720], 1.0, Vec::new());
+        let mut dock_texts = Vec::new();
+        collect_shape_texts(&dock_full.shapes, &mut dock_texts);
+        assert!(
+            dock_texts.iter().any(|t| t.contains("Animator")),
+            "expected Animator tab in bottom dock: {:?}",
+            dock_texts
+        );
+        assert!(
+            dock_texts.iter().any(|t| t.contains("DopeSheet")),
+            "expected DopeSheet pill in Animator: {:?}",
+            dock_texts
+        );
+
+        studio.animator_split_mode = true;
+        let split_out = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);
+        let vp_px = split_out.viewport_rect_px.expect("split viewport rect");
+        assert!(vp_px[2] > 500.0 && vp_px[2] < 700.0, "expected ~50% width viewport, got {:?}", vp_px);
+
+        if let Some(b) = studio.scene.node_by_id_mut(bone_id) {
+            b.transform.position = [1.0, 2.0, 3.0];
+        }
+        studio.animator.current_frame = 10.0;
+        assert!(capture_auto_keyframe_for_node(&mut studio, bone_id));
+        studio.flush_pending_anim_saves();
+
+        studio.animator.playing = true;
+        assert!(studio.animator.tick(0.5, 30, 60));
+        assert!((studio.animator.current_frame - 25.0).abs() < 1e-3);
+
+        studio.animator_fullscreen = true;
+        studio.animator_split_mode = false;
+        let fs_out = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);
+        assert_eq!(fs_out.viewport_rect_px, Some([0.0, 0.0, 0.0, 0.0]));
 
         let _ = std::fs::remove_dir_all(&root);
     }

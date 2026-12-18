@@ -1257,6 +1257,16 @@ impl Default for AnimEasing {
 }
 
 impl AnimEasing {
+    pub const ALL: [AnimEasing; 7] = [
+        AnimEasing::Linear,
+        AnimEasing::EaseIn,
+        AnimEasing::EaseOut,
+        AnimEasing::EaseInOut,
+        AnimEasing::Step,
+        AnimEasing::Bounce,
+        AnimEasing::Elastic,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Linear => "Linear",
@@ -4156,6 +4166,10 @@ impl StorageManager {
 
     fn prefabs_dir(&self, project: &str) -> PathBuf {
         self.project_dir(project).join("prefabs")
+    }
+
+    pub fn animations_dir(&self, project: &str) -> PathBuf {
+        self.project_dir(project).join("assets").join("animations")
     }
 
     fn is_excluded_project_dir(name: &str) -> bool {
