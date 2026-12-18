@@ -64,5 +64,5 @@
 
 ### Unverified / Remaining
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
-- `UNVERIFIED`: Kotlin/Gradle Android build & tests in sandbox (`android/` has no `gradlew`, no `android/app/src/test` unit tests, and no Android SDK/Gradle installed in this VM; only OpenJDK 17 and host Rust `stable-x86_64-unknown-linux-gnu` are available).
-- `UNVERIFIED`: Remote GitHub push from sandbox (awaiting user confirmation for private repo `GoyDevv/BludosBittenEngine`).
+- `TESTED` (CI Host + Android Rust Cross-Check): Exact CI zero-comment `grep` clean, `cargo test --workspace` (398/398 + doc tests), `cargo bench -p bbe-bb-bench -- --test` (7/7), `cargo check --target aarch64-linux-android -p bbe-android` (0 warnings), `cargo check --target armv7-linux-androideabi -p bbe-android` (0 warnings).
+- `UNVERIFIED`: Full Android NDK + Gradle APK assembly in sandbox (no Android SDK/NDK/Gradle installed and 2.4 GB disk limit; zero `.kt`/`.kts` files modified; verified via GitHub Actions `android-release` on PR/push).
