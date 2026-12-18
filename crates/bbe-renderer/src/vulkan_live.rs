@@ -59,6 +59,9 @@ const LIGHT_TILE_COLS: usize = 16;
 const LIGHT_TILE_ROWS: usize = 9;
 const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
 const LIGHT_TILE_PACKED: usize = LIGHT_TILE_COUNT / 2;
+#[cfg(target_os = "android")]
+const LOCAL_SHADOW_ATLAS_SIZE: u32 = 1024;
+#[cfg(not(target_os = "android"))]
 const LOCAL_SHADOW_ATLAS_SIZE: u32 = 2048;
 const MAX_LOCAL_SHADOW_TILES: usize = 24;
 const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
@@ -5936,8 +5939,11 @@ impl VulkanLiveRenderer {
                 let full_local_clear =
                     self.local_shadow_dirty || !self.local_shadow_atlas_initialized;
                 let mut dirty_tile_mask = 0u32;
-                let mut new_tile_keys: [Option<LocalShadowSingleTileKey>; MAX_LOCAL_SHADOW_TILES] =
-                    [None; MAX_LOCAL_SHADOW_TILES];
+                let mut new_tile_keys = if full_local_clear {
+                    [None; MAX_LOCAL_SHADOW_TILES]
+                } else {
+                    self.cached_local_tile_keys
+                };
                 for (ji, job) in self.scratch_local_shadow_jobs.iter().enumerate() {
                     let ti = (job.tile_index as usize).min(MAX_LOCAL_SHADOW_TILES - 1);
                     let tk = LocalShadowSingleTileKey {
@@ -5967,24 +5973,27 @@ impl VulkanLiveRenderer {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 2);
                         self.timestamp_pass_written[fi][1] = true;
                     }
-                    if !use_partial_tile_rp {
-                        let local_begin = vk::RenderPassBeginInfo::default()
-                            .render_pass(self.local_shadow_rp)
-                            .framebuffer(self.local_shadow_fb)
-                            .render_area(vk::Rect2D {
-                                offset: vk::Offset2D { x: 0, y: 0 },
-                                extent: vk::Extent2D {
-                                    width: LOCAL_SHADOW_ATLAS_SIZE,
-                                    height: LOCAL_SHADOW_ATLAS_SIZE,
-                                },
-                            })
-                            .clear_values(&local_clear);
-                        self.device.cmd_begin_render_pass(
-                            cmd,
-                            &local_begin,
-                            vk::SubpassContents::INLINE,
-                        );
-                    }
+                    let active_local_rp = if use_partial_tile_rp {
+                        self.local_shadow_rp_load
+                    } else {
+                        self.local_shadow_rp
+                    };
+                    let local_begin = vk::RenderPassBeginInfo::default()
+                        .render_pass(active_local_rp)
+                        .framebuffer(self.local_shadow_fb)
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: LOCAL_SHADOW_ATLAS_SIZE,
+                                height: LOCAL_SHADOW_ATLAS_SIZE,
+                            },
+                        })
+                        .clear_values(&local_clear);
+                    self.device.cmd_begin_render_pass(
+                        cmd,
+                        &local_begin,
+                        vk::SubpassContents::INLINE,
+                    );
                     let has_shadow_geo =
                         self.index_count > 0 || !custom_draw_indices.is_empty();
                     if self.params.cast_shadows && !self.scratch_local_shadow_jobs.is_empty() && has_shadow_geo {
@@ -6033,22 +6042,21 @@ impl VulkanLiveRenderer {
                                     && b.transparency < 0.999
                                     && (b.render_layers & active_cull_mask) != 0
                             });
-                        if !use_partial_tile_rp {
-                            self.device.cmd_bind_pipeline(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.local_shadow_pipeline,
-                            );
-                            self.device.cmd_bind_descriptor_sets(
-                                cmd,
-                                vk::PipelineBindPoint::GRAPHICS,
-                                self.pbr_pipeline_layout,
-                                0,
-                                &[self.pbr_sets[fi]],
-                                &[],
-                            );
-                        }
+                        self.device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.local_shadow_pipeline,
+                        );
+                        self.device.cmd_bind_descriptor_sets(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            self.pbr_pipeline_layout,
+                            0,
+                            &[self.pbr_sets[fi]],
+                            &[],
+                        );
                         let mut bound_local_alpha = false;
+                        let mut last_bvh_light_key: Option<([u32; 3], u32)> = None;
                         for (ji, job) in self.scratch_local_shadow_jobs.iter().enumerate() {
                             if (dirty_tile_mask & (1u32 << ji)) == 0 {
                                 continue;
@@ -6072,31 +6080,19 @@ impl VulkanLiveRenderer {
                                 },
                             }];
                             if use_partial_tile_rp {
-                                let tile_begin = vk::RenderPassBeginInfo::default()
-                                    .render_pass(self.local_shadow_rp_load)
-                                    .framebuffer(self.local_shadow_fb)
-                                    .render_area(tile_sc[0])
-                                    .clear_values(&local_clear);
-                                self.device.cmd_begin_render_pass(
-                                    cmd,
-                                    &tile_begin,
-                                    vk::SubpassContents::INLINE,
-                                );
-                                self.device.cmd_bind_pipeline(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    self.local_shadow_pipeline,
-                                );
-                                self.device.cmd_bind_descriptor_sets(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    self.pbr_pipeline_layout,
-                                    0,
-                                    &[self.pbr_sets[fi]],
-                                    &[],
-                                );
-                                bound_local_alpha = false;
-                            } else if bound_local_alpha {
+                                let clear_att = [vk::ClearAttachment {
+                                    aspect_mask: vk::ImageAspectFlags::DEPTH,
+                                    color_attachment: 0,
+                                    clear_value: local_clear[0],
+                                }];
+                                let clear_rect = [vk::ClearRect {
+                                    rect: tile_sc[0],
+                                    base_array_layer: 0,
+                                    layer_count: 1,
+                                }];
+                                self.device.cmd_clear_attachments(cmd, &clear_att, &clear_rect);
+                            }
+                            if bound_local_alpha {
                                 self.device.cmd_bind_pipeline(
                                     cmd,
                                     vk::PipelineBindPoint::GRAPHICS,
@@ -6104,7 +6100,16 @@ impl VulkanLiveRenderer {
                                 );
                                 bound_local_alpha = false;
                             }
-                            if use_bvh_local {
+                            let bvh_key = (
+                                [
+                                    job.light_pos.x.to_bits(),
+                                    job.light_pos.y.to_bits(),
+                                    job.light_pos.z.to_bits(),
+                                ],
+                                job.shadow_range.to_bits(),
+                            );
+                            if use_bvh_local && last_bvh_light_key != Some(bvh_key) {
+                                last_bvh_light_key = Some(bvh_key);
                                 self.scratch_shadow_custom_draws.clear();
                                 self.scratch_shadow_alpha_custom_draws.clear();
                                 self.custom_bvh.query_sphere(
@@ -6384,10 +6389,12 @@ impl VulkanLiveRenderer {
                                     if meta.mesh_index_count == 0 {
                                         continue;
                                     }
-                                    let max_dist = job.shadow_range + meta.radius;
-                                    if (meta.center - job.light_pos).length_squared()
-                                        > max_dist * max_dist
-                                    {
+                                    if !caster_visible_in_local_tile(
+                                        job,
+                                        tile_frustum.as_ref(),
+                                        meta.center,
+                                        meta.radius,
+                                    ) {
                                         continue;
                                     }
                                     if !bound_local_alpha {
@@ -6445,14 +6452,9 @@ impl VulkanLiveRenderer {
                                     stat_local_shadow_draw_calls += 1;
                                 }
                             }
-                            if use_partial_tile_rp {
-                                self.device.cmd_end_render_pass(cmd);
-                            }
                         }
                     }
-                    if !use_partial_tile_rp {
-                        self.device.cmd_end_render_pass(cmd);
-                    }
+                    self.device.cmd_end_render_pass(cmd);
                     if let Some(pool) = ts_pool {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 3);
                     }
@@ -9852,6 +9854,7 @@ fn build_uniforms_with_local_shadows_into(
     }
 
     let mut point_lights_pos_range = [[0.0f32; 4]; MAX_LIGHTS];
+    let mut light_cull_spheres = [[0.0f32; 4]; MAX_LIGHTS];
     let mut point_lights_color_int = [[0.0f32; 4]; MAX_LIGHTS];
     let mut point_lights_dir_cos_outer = [[0.0f32, -1.0, 0.0, 0.0]; MAX_LIGHTS];
     let mut point_lights_spot_params = [[0.0f32, 0.0, 0.0, 0.0]; MAX_LIGHTS];
@@ -9935,20 +9938,21 @@ fn build_uniforms_with_local_shadows_into(
             && next_tile_idx + needed_tiles <= MAX_LOCAL_SHADOW_TILES
         {
             let quadrant = local_shadow_light_count;
-            let qx = ((quadrant % 2) as u32) * 1024;
-            let qy = ((quadrant / 2) as u32) * 1024;
+            let quad_size = LOCAL_SHADOW_ATLAS_SIZE / 2;
+            let qx = ((quadrant % 2) as u32) * quad_size;
+            let qy = ((quadrant / 2) as u32) * quad_size;
             let s_range = if light.shadow_range > 0.0 {
                 light.shadow_range
             } else {
                 range
             }
             .max(0.25);
-            let s_near = 0.08f32;
+            let s_near = (s_range * 0.025).clamp(0.15, 0.75);
             let s_bias = light.shadow_bias.clamp(0.0001, 0.05);
             let light_pos = Vec3::from_array(light.position);
             let base_tile = next_tile_idx;
             if is_spot {
-                let tile_res = (light.shadow_resolution as u32).clamp(128, 1024);
+                let tile_res = ((light.shadow_resolution as u32).clamp(128, quad_size) / 16) * 16;
                 let up = if spot_dir.y.abs() > 0.98 {
                     Vec3::Z
                 } else {
@@ -9957,6 +9961,7 @@ fn build_uniforms_with_local_shadows_into(
                 let view = Mat4::look_at_rh(light_pos, light_pos + spot_dir, up);
                 let fov = (2.0 * outer_rad).clamp(0.05, PI - 0.05);
                 let proj = Mat4::perspective_rh(fov, 1.0, s_near, s_range);
+                let tile_texel_scale = 2.0 * (fov * 0.5).tan() / (tile_res as f32);
                 local_shadow_u.tile_mat[base_tile] = (proj * view).to_cols_array_2d();
                 local_shadow_u.tile_uv_rect[base_tile] = [
                     qx as f32 * inv_atlas,
@@ -9964,7 +9969,7 @@ fn build_uniforms_with_local_shadows_into(
                     tile_res as f32 * inv_atlas,
                     tile_res as f32 * inv_atlas,
                 ];
-                local_shadow_u.tile_params[base_tile] = [s_bias, inv_atlas, s_near, s_range];
+                local_shadow_u.tile_params[base_tile] = [s_bias, inv_atlas, tile_texel_scale, s_range];
                 local_shadow_jobs.push(LocalShadowTileJob {
                     tile_index: base_tile as u32,
                     shadow_mode: 1,
@@ -9976,9 +9981,11 @@ fn build_uniforms_with_local_shadows_into(
                     shadow_range: s_range,
                 });
             } else {
-                let tile_res = (light.shadow_resolution as u32).clamp(128, 340);
+                let face_stride = ((quad_size / 3) / 16) * 16;
+                let tile_res = ((light.shadow_resolution as u32).clamp(128, face_stride) / 16) * 16;
                 let face_fov = 92.0f32.to_radians();
                 let proj = Mat4::perspective_rh(face_fov, 1.0, s_near, s_range);
+                let tile_texel_scale = 2.0 * (face_fov * 0.5).tan() / (tile_res as f32);
                 let face_dirs: [(Vec3, Vec3); 6] = [
                     (Vec3::X, Vec3::NEG_Y),
                     (Vec3::NEG_X, Vec3::NEG_Y),
@@ -9991,8 +9998,8 @@ fn build_uniforms_with_local_shadows_into(
                     let t = base_tile + face_i;
                     let col = (face_i % 3) as u32;
                     let row = (face_i / 3) as u32;
-                    let tx = qx + col * 340;
-                    let ty = qy + row * 340;
+                    let tx = qx + col * face_stride;
+                    let ty = qy + row * face_stride;
                     let view = Mat4::look_at_rh(light_pos, light_pos + dir, up);
                     local_shadow_u.tile_mat[t] = (proj * view).to_cols_array_2d();
                     local_shadow_u.tile_uv_rect[t] = [
@@ -10001,17 +10008,21 @@ fn build_uniforms_with_local_shadows_into(
                         tile_res as f32 * inv_atlas,
                         tile_res as f32 * inv_atlas,
                     ];
-                    local_shadow_u.tile_params[t] = [s_bias, inv_atlas, s_near, s_range];
-                    local_shadow_jobs.push(LocalShadowTileJob {
-                        tile_index: t as u32,
-                        shadow_mode: 1,
-                        px_x: tx,
-                        px_y: ty,
-                        px_w: tile_res,
-                        px_h: tile_res,
-                        light_pos,
-                        shadow_range: s_range,
-                    });
+                    local_shadow_u.tile_params[t] = [s_bias, inv_atlas, tile_texel_scale, s_range];
+                    let face_center = light_pos + dir * (s_range * 0.55);
+                    let face_radius = s_range * 0.85;
+                    if sphere_in_frustum(&frustum_planes, face_center, face_radius) {
+                        local_shadow_jobs.push(LocalShadowTileJob {
+                            tile_index: t as u32,
+                            shadow_mode: 1,
+                            px_x: tx,
+                            px_y: ty,
+                            px_w: tile_res,
+                            px_h: tile_res,
+                            light_pos,
+                            shadow_range: s_range,
+                        });
+                    }
                 }
             }
             shadow_slot = (base_tile as u32) + 1;
@@ -10030,6 +10041,19 @@ fn build_uniforms_with_local_shadows_into(
             light.position[2],
             inv_range_sq,
         ];
+        if is_spot {
+            let pos = Vec3::from_array(light.position);
+            let (bound_center, bound_r) = if outer_rad > std::f32::consts::FRAC_PI_4 {
+                (pos + spot_dir * (range * outer_rad.cos()), range * outer_rad.sin())
+            } else {
+                let d = range / (2.0 * outer_rad.cos().max(0.1));
+                (pos + spot_dir * d, d)
+            };
+            let br = bound_r.max(0.05);
+            light_cull_spheres[idx] = [bound_center.x, bound_center.y, bound_center.z, 1.0 / (br * br)];
+        } else {
+            light_cull_spheres[idx] = point_lights_pos_range[idx];
+        }
         point_lights_color_int[idx] = [
             light.color[0].max(0.0) * intensity_exp,
             light.color[1].max(0.0) * intensity_exp,
@@ -10085,7 +10109,7 @@ fn build_uniforms_with_local_shadows_into(
     ];
     let light_tile_masks = build_light_tile_masks(
         &view_proj_mat,
-        &point_lights_pos_range[..total_count],
+        &light_cull_spheres[..total_count],
     );
     let sun_col = cel.active_light_color * exposure;
     let scene_u = SceneUniform {
