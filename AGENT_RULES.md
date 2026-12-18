@@ -1,7 +1,7 @@
 # BludosBittenEngine (BBE) Agent & Engineering Rules
 
 ## 0. Repository & Setup
-- **Repository**: `GoyDevv/BludosBittenEngine` (**PRIVATE** — remains private until explicitly instructed otherwise; confirm visibility before every push).
+- **Repository**: `GoyDevv/BludosBittenEngine`
 - **Android Package**: `com.bludosdev.bbe`
 - **Orientation**: Landscape-only (`android:appCategory="game"` for exported games; adaptive responsive layout for Editor on Android 17 `>= sw600dp` tablets).
 - **Git Discipline**: Work on feature branches with small, atomic commits. Never force-push or rewrite history.

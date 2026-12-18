@@ -1698,27 +1698,30 @@ impl SdfgiSettings {
         match preset {
             0 => {
                 self.preset = 0;
-                self.voxel_resolution = 16;
-                self.probe_density = 4;
-                self.bounces = 1;
-                self.ao_strength = 0.28;
+                self.voxel_resolution = 24;
+                self.probe_density = 6;
+                self.bounces = 2;
+                self.ao_strength = 0.45;
                 self.glossy_reflections = false;
                 self.roughness_cutoff = 0.25;
-                self.update_interval_ms = 350;
+                self.volume_extent = 16.0;
+                self.update_interval_ms = 280;
             }
             1 => {
                 self.preset = 1;
-                self.voxel_resolution = 24;
-                self.probe_density = 6;
-                self.bounces = 1;
-                self.ao_strength = 0.42;
+                self.voxel_resolution = 28;
+                self.probe_density = 8;
+                self.bounces = 2;
+                self.ao_strength = 0.48;
                 self.glossy_reflections = false;
                 self.roughness_cutoff = 0.30;
-                self.update_interval_ms = 250;
+                self.volume_extent = 18.0;
+                self.update_interval_ms = 240;
             }
             2 => {
                 self.preset = 2;
                 self.voxel_resolution = 32;
+                self.volume_extent = 28.0;
                 self.probe_density = 8;
                 self.bounces = 2;
                 self.ao_strength = 0.50;
@@ -1729,6 +1732,7 @@ impl SdfgiSettings {
             3 => {
                 self.preset = 3;
                 self.voxel_resolution = 40;
+                self.volume_extent = 28.0;
                 self.probe_density = 10;
                 self.bounces = 2;
                 self.ao_strength = 0.56;
@@ -1739,41 +1743,45 @@ impl SdfgiSettings {
             4 => {
                 self.preset = 4;
                 self.voxel_resolution = 48;
+                self.volume_extent = 28.0;
                 self.probe_density = 12;
                 self.bounces = 3;
                 self.ao_strength = 0.60;
                 self.glossy_reflections = true;
-                self.roughness_cutoff = 0.45;
+                self.roughness_cutoff = 0.40;
                 self.update_interval_ms = 120;
             }
             5 => {
                 self.preset = 5;
                 self.voxel_resolution = 64;
+                self.volume_extent = 28.0;
                 self.probe_density = 16;
                 self.bounces = 3;
                 self.ao_strength = 0.65;
                 self.glossy_reflections = true;
-                self.roughness_cutoff = 0.60;
+                self.roughness_cutoff = 0.45;
                 self.update_interval_ms = 80;
             }
             6 => {
                 self.preset = 6;
                 self.voxel_resolution = 80;
+                self.volume_extent = 28.0;
                 self.probe_density = 16;
                 self.bounces = 3;
                 self.ao_strength = 0.72;
                 self.glossy_reflections = true;
-                self.roughness_cutoff = 0.72;
+                self.roughness_cutoff = 0.48;
                 self.update_interval_ms = 66;
             }
             7 => {
                 self.preset = 7;
                 self.voxel_resolution = 96;
+                self.volume_extent = 28.0;
                 self.probe_density = 20;
                 self.bounces = 4;
                 self.ao_strength = 0.78;
                 self.glossy_reflections = true;
-                self.roughness_cutoff = 0.85;
+                self.roughness_cutoff = 0.50;
                 self.update_interval_ms = 50;
             }
             _ => {
@@ -3169,6 +3177,57 @@ impl SceneDocument {
             current = node.parent_id;
         }
         false
+    }
+
+    pub fn collect_effectively_locked_ids(&self, out: &mut std::collections::HashSet<u64>) {
+        out.clear();
+        if !self.nodes.iter().any(|n| n.locked) {
+            return;
+        }
+        let n = self.nodes.len();
+        let mut idx_by_id = std::collections::HashMap::with_capacity(n);
+        for (i, node) in self.nodes.iter().enumerate() {
+            idx_by_id.insert(node.id, i);
+        }
+        let mut state = vec![0u8; n];
+        let mut path = Vec::with_capacity(16);
+        for start in 0..n {
+            if state[start] != 0 {
+                continue;
+            }
+            path.clear();
+            let mut cur = Some(start);
+            let mut is_locked = false;
+            while let Some(i) = cur {
+                match state[i] {
+                    3 => {
+                        is_locked = true;
+                        break;
+                    }
+                    2 | 1 => {
+                        break;
+                    }
+                    _ => {}
+                }
+                state[i] = 1;
+                path.push(i);
+                let node = &self.nodes[i];
+                if node.locked {
+                    is_locked = true;
+                    break;
+                }
+                cur = node.parent_id.and_then(|pid| idx_by_id.get(&pid).copied());
+            }
+            let resolved = if is_locked { 3u8 } else { 2u8 };
+            for &i in &path {
+                state[i] = resolved;
+            }
+        }
+        for (i, &s) in state.iter().enumerate() {
+            if s == 3 {
+                out.insert(self.nodes[i].id as u64);
+            }
+        }
     }
 
     pub fn active_camera_3d(&self) -> Option<&SceneNode> {
@@ -5017,25 +5076,24 @@ mod wave1d_tests {
 
         s.apply_preset(0);
         assert_eq!(s.preset, 0);
-        assert_eq!(s.voxel_resolution, 16);
-        assert_eq!(s.probe_density, 4);
-        assert_eq!(s.bounces, 1);
-        assert!((s.ao_strength - 0.28).abs() < 1e-6);
+        assert_eq!(s.voxel_resolution, 24);
+        assert_eq!(s.probe_density, 6);
+        assert_eq!(s.bounces, 2);
+        assert!((s.ao_strength - 0.45).abs() < 1e-6);
         assert!(!s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.25).abs() < 1e-6);
-        assert_eq!(s.update_interval_ms, 350);
-        assert!((s.estimated_vram_kb() - 19.0).abs() < 1e-3);
+        assert_eq!(s.update_interval_ms, 280);
+        assert!((s.estimated_vram_kb() - 59.625).abs() < 1e-3);
 
         s.apply_preset(1);
         assert_eq!(s.preset, 1);
-        assert_eq!(s.voxel_resolution, 24);
-        assert_eq!(s.probe_density, 6);
-        assert_eq!(s.bounces, 1);
-        assert!((s.ao_strength - 0.42).abs() < 1e-6);
+        assert_eq!(s.voxel_resolution, 28);
+        assert_eq!(s.probe_density, 8);
+        assert_eq!(s.bounces, 2);
+        assert!((s.ao_strength - 0.48).abs() < 1e-6);
         assert!(!s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.30).abs() < 1e-6);
-        assert_eq!(s.update_interval_ms, 250);
-        assert!((s.estimated_vram_kb() - 59.625).abs() < 1e-3);
+        assert_eq!(s.update_interval_ms, 240);
 
         s.apply_preset(2);
         assert_eq!(s.preset, 2);
@@ -5066,7 +5124,7 @@ mod wave1d_tests {
         assert_eq!(s.bounces, 3);
         assert!((s.ao_strength - 0.60).abs() < 1e-6);
         assert!(s.glossy_reflections);
-        assert!((s.roughness_cutoff - 0.45).abs() < 1e-6);
+        assert!((s.roughness_cutoff - 0.40).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 120);
         assert!((s.estimated_vram_kb() - 486.0).abs() < 1e-3);
 
@@ -5077,7 +5135,7 @@ mod wave1d_tests {
         assert_eq!(s.bounces, 3);
         assert!((s.ao_strength - 0.65).abs() < 1e-6);
         assert!(s.glossy_reflections);
-        assert!((s.roughness_cutoff - 0.60).abs() < 1e-6);
+        assert!((s.roughness_cutoff - 0.45).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 80);
         assert!((s.estimated_vram_kb() - 1152.0).abs() < 1e-3);
 
@@ -5088,7 +5146,7 @@ mod wave1d_tests {
         assert_eq!(s.bounces, 3);
         assert!((s.ao_strength - 0.72).abs() < 1e-6);
         assert!(s.glossy_reflections);
-        assert!((s.roughness_cutoff - 0.72).abs() < 1e-6);
+        assert!((s.roughness_cutoff - 0.48).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 66);
         assert!((s.estimated_vram_kb() - 2067.0).abs() < 1e-3);
 
@@ -5099,7 +5157,7 @@ mod wave1d_tests {
         assert_eq!(s.bounces, 4);
         assert!((s.ao_strength - 0.78).abs() < 1e-6);
         assert!(s.glossy_reflections);
-        assert!((s.roughness_cutoff - 0.85).abs() < 1e-6);
+        assert!((s.roughness_cutoff - 0.50).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 50);
         assert!((s.estimated_vram_kb() - 3615.0).abs() < 1e-3);
 

@@ -3356,9 +3356,9 @@ impl BbeStudioUi {
             }
             DockPanelId::Properties => {
                 self.sync_selection_with_explorer();
-                let textures = self.available_textures.clone();
-                let meshes = self.available_meshes.clone();
-                let audio = self.available_audio.clone();
+                let textures = std::mem::take(&mut self.available_textures);
+                let meshes = std::mem::take(&mut self.available_meshes);
+                let audio = std::mem::take(&mut self.available_audio);
                 render_properties_card_with_all_assets(
                     self,
                     ui,
@@ -3367,6 +3367,9 @@ impl BbeStudioUi {
                     &meshes,
                     &audio,
                 );
+                self.available_textures = textures;
+                self.available_meshes = meshes;
+                self.available_audio = audio;
             }
             DockPanelId::Output => {
                 render_bottom_dock_card(self, ui, content_rect, bottom_solo_output);

@@ -155,7 +155,9 @@ pub fn compute_camera_following_shadow_matrix(
     let center_ls = light_basis.transform_point3(focus_center);
     let snapped_x = (center_ls.x / texel_world_size).round() * texel_world_size;
     let snapped_y = (center_ls.y / texel_world_size).round() * texel_world_size;
-    let snapped_center_ls = Vec3::new(snapped_x, snapped_y, center_ls.z);
+    let z_step = (texel_world_size * 4.0).max(0.25);
+    let snapped_z = (center_ls.z / z_step).round() * z_step;
+    let snapped_center_ls = Vec3::new(snapped_x, snapped_y, snapped_z);
     let snapped_center_ws = inv_light_basis.transform_point3(snapped_center_ls);
 
     let z_pullback = radius * 1.5 + 25.0;
@@ -167,7 +169,7 @@ pub fn compute_camera_following_shadow_matrix(
         -radius,
         radius,
         0.5,
-        2.0 * radius + z_pullback,
+        2.0 * radius + z_pullback + 0.5 * z_step,
     );
     light_proj * light_view
 }
@@ -234,14 +236,16 @@ impl CsmData {
 
             let snapped_x = (center_ls.x / texel_world_size).round() * texel_world_size;
             let snapped_y = (center_ls.y / texel_world_size).round() * texel_world_size;
-            let snapped_center_ls = Vec3::new(snapped_x, snapped_y, center_ls.z);
+            let z_step = (texel_world_size * 4.0).max(0.25);
+            let snapped_z = (center_ls.z / z_step).round() * z_step;
+            let snapped_center_ls = Vec3::new(snapped_x, snapped_y, snapped_z);
             let snapped_center_ws = inv_light_basis.transform_point3(snapped_center_ls);
 
             let light_eye = snapped_center_ws + sun_dir * (bounding_radius + config.z_pullback);
             let light_view = Mat4::look_at_rh(light_eye, snapped_center_ws, up);
 
             let ortho_near = 0.0;
-            let ortho_far = 2.0 * bounding_radius + config.z_pullback;
+            let ortho_far = 2.0 * bounding_radius + config.z_pullback + 0.5 * z_step;
             let light_proj = if reverse_z {
                 reverse_z_orthographic_rh(
                     -bounding_radius,
@@ -710,5 +714,19 @@ mod tests {
             inv_shadow_vp.project_point3(Vec3::new(0.0, 0.0, 1.25)),
             1.0,
         ));
+    }
+
+    #[test]
+    fn center_ls_z_snapping_eliminates_depth_drift_along_light_axis() {
+        let sun_dir = Vec3::new(0.45, 0.78, 0.42).normalize();
+        let base_focus = Vec3::new(4.0, 1.0, -3.0);
+        let mat_a = compute_camera_following_shadow_matrix(base_focus, sun_dir, 36.0, 1024);
+        let mat_b =
+            compute_camera_following_shadow_matrix(base_focus + sun_dir * 0.04, sun_dir, 36.0, 1024);
+        assert_eq!(
+            mat_a.to_cols_array(),
+            mat_b.to_cols_array(),
+            "micro-shift along light Z axis must snap to identical shadow matrix"
+        );
     }
 }
