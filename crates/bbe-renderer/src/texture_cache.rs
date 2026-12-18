@@ -11,13 +11,14 @@ pub const MAX_CACHED_TEXTURES: usize = 512;
 pub enum TextureColorSpace {
     Srgb,
     Linear,
+    NormalMap,
 }
 
 impl TextureColorSpace {
     pub fn vk_format(self) -> vk::Format {
         match self {
             Self::Srgb => vk::Format::R8G8B8A8_SRGB,
-            Self::Linear => vk::Format::R8G8B8A8_UNORM,
+            Self::Linear | Self::NormalMap => vk::Format::R8G8B8A8_UNORM,
         }
     }
 }
@@ -266,6 +267,69 @@ pub fn decode_image_bytes(bytes: &[u8]) -> Result<DecodedTexture, String> {
         height: out_h,
         rgba: rgba_img.into_raw(),
     })
+}
+
+pub fn is_grayscale_height_map(decoded: &DecodedTexture) -> bool {
+    let px_count = (decoded.width as usize).saturating_mul(decoded.height as usize);
+    if px_count == 0 || decoded.rgba.len() < px_count * 4 {
+        return false;
+    }
+    let step = (px_count / 4096).max(1);
+    let mut i = 0usize;
+    while i < px_count {
+        let base = i * 4;
+        let r = decoded.rgba[base] as i16;
+        let g = decoded.rgba[base + 1] as i16;
+        let b = decoded.rgba[base + 2] as i16;
+        if (r - g).abs() > 2 || (g - b).abs() > 2 || (r - b).abs() > 2 {
+            return false;
+        }
+        i += step;
+    }
+    true
+}
+
+pub fn convert_grayscale_bump_to_normal_if_needed(mut decoded: DecodedTexture) -> DecodedTexture {
+    if decoded.width < 2 || decoded.height < 2 || !is_grayscale_height_map(&decoded) {
+        return decoded;
+    }
+    let w = decoded.width as usize;
+    let h = decoded.height as usize;
+    let src = &decoded.rgba;
+    let sample_h = |x: isize, y: isize| -> f32 {
+        let wx = x.rem_euclid(w as isize) as usize;
+        let wy = y.rem_euclid(h as isize) as usize;
+        src[(wy * w + wx) * 4] as f32 / 255.0
+    };
+    let mut out = vec![0u8; w * h * 4];
+    let strength = 2.0_f32;
+    for y in 0..h {
+        let yi = y as isize;
+        for x in 0..w {
+            let xi = x as isize;
+            let tl = sample_h(xi - 1, yi - 1);
+            let tc = sample_h(xi, yi - 1);
+            let tr = sample_h(xi + 1, yi - 1);
+            let ml = sample_h(xi - 1, yi);
+            let mr = sample_h(xi + 1, yi);
+            let bl = sample_h(xi - 1, yi + 1);
+            let bc = sample_h(xi, yi + 1);
+            let br = sample_h(xi + 1, yi + 1);
+            let dx = ((tr + 2.0 * mr + br) - (tl + 2.0 * ml + bl)) * strength;
+            let dy = ((bl + 2.0 * bc + br) - (tl + 2.0 * tc + tr)) * strength;
+            let nx = -dx;
+            let ny = -dy;
+            let nz = 1.0_f32;
+            let inv_len = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt();
+            let base = (y * w + x) * 4;
+            out[base] = (((nx * inv_len) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[base + 1] = (((ny * inv_len) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[base + 2] = (((nz * inv_len) * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+            out[base + 3] = 255;
+        }
+    }
+    decoded.rgba = out;
+    decoded
 }
 
 pub struct GpuTexture {
@@ -636,7 +700,13 @@ impl GpuTextureCache {
             }
         };
         let decoded = match decode_image_bytes(&bytes) {
-            Ok(tex) => tex,
+            Ok(tex) => {
+                if matches!(color_space, TextureColorSpace::NormalMap) {
+                    convert_grayscale_bump_to_normal_if_needed(tex)
+                } else {
+                    tex
+                }
+            }
             Err(e) => {
                 self.status_by_key
                     .insert(key.clone(), format!("err_decode({e})"));
@@ -761,7 +831,11 @@ impl GpuTextureCache {
     }
 
     pub fn invalidate_path(&mut self, path: &str) {
-        for space in [TextureColorSpace::Srgb, TextureColorSpace::Linear] {
+        for space in [
+            TextureColorSpace::Srgb,
+            TextureColorSpace::Linear,
+            TextureColorSpace::NormalMap,
+        ] {
             let key = (path.to_string(), space);
             self.failed_paths.remove(&key);
             self.status_by_key.remove(&key);
@@ -941,6 +1015,26 @@ fn downsample_rgba8_2x2(
                             + 2)
                             / 4) as u8;
                     }
+                }
+                TextureColorSpace::NormalMap => {
+                    let mut nx = 0.0_f32;
+                    let mut ny = 0.0_f32;
+                    let mut nz = 0.0_f32;
+                    for idx in [i00, i10, i01, i11] {
+                        nx += src[idx] as f32 * (2.0 / 255.0) - 1.0;
+                        ny += src[idx + 1] as f32 * (2.0 / 255.0) - 1.0;
+                        nz += src[idx + 2] as f32 * (2.0 / 255.0) - 1.0;
+                    }
+                    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+                    let (rx, ry, rz) = if len > 1e-4 {
+                        (nx / len, ny / len, nz / len)
+                    } else {
+                        (0.0, 0.0, 1.0)
+                    };
+                    dst[out_idx] = ((rx * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[out_idx + 1] = ((ry * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[out_idx + 2] = ((rz * 0.5 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                    dst[out_idx + 3] = 255;
                 }
             }
         }
@@ -1544,5 +1638,57 @@ mod tests {
             }
         }
         assert!(saw_boundary_partial);
+    }
+
+    #[test]
+    fn grayscale_bump_map_converts_to_tangent_space_normal_map_and_preserves_rgb_normals() {
+        let mut bump_rgba = vec![0u8; 4 * 4 * 4];
+        for y in 0..4 {
+            for x in 0..4 {
+                let v = if x >= 2 { 220u8 } else { 40u8 };
+                let i = (y * 4 + x) * 4;
+                bump_rgba[i] = v;
+                bump_rgba[i + 1] = v;
+                bump_rgba[i + 2] = v;
+                bump_rgba[i + 3] = 255;
+            }
+        }
+        let bump = super::DecodedTexture {
+            width: 4,
+            height: 4,
+            rgba: bump_rgba,
+        };
+        assert!(super::is_grayscale_height_map(&bump));
+        let converted = super::convert_grayscale_bump_to_normal_if_needed(bump);
+        assert!(!super::is_grayscale_height_map(&converted));
+        for px in converted.rgba.chunks_exact(4) {
+            assert!(px[2] >= 128);
+        }
+
+        let flat_normal = super::DecodedTexture {
+            width: 4,
+            height: 4,
+            rgba: [128u8, 128, 255, 255].repeat(16),
+        };
+        assert!(!super::is_grayscale_height_map(&flat_normal));
+        let unchanged = super::convert_grayscale_bump_to_normal_if_needed(flat_normal.clone());
+        assert_eq!(unchanged.rgba, flat_normal.rgba);
+    }
+
+    #[test]
+    fn normal_map_mipmap_downsample_renormalizes_normals() {
+        let mut block = Vec::with_capacity(16);
+        block.extend_from_slice(&[255, 128, 128, 255]);
+        block.extend_from_slice(&[128, 128, 255, 255]);
+        block.extend_from_slice(&[255, 128, 128, 255]);
+        block.extend_from_slice(&[128, 128, 255, 255]);
+        let (dw, dh, out) =
+            super::downsample_rgba8_2x2(&block, 2, 2, TextureColorSpace::NormalMap, None);
+        assert_eq!((dw, dh), (1, 1));
+        let nx = out[0] as f32 * (2.0 / 255.0) - 1.0;
+        let ny = out[1] as f32 * (2.0 / 255.0) - 1.0;
+        let nz = out[2] as f32 * (2.0 / 255.0) - 1.0;
+        let len = (nx * nx + ny * ny + nz * nz).sqrt();
+        assert!((len - 1.0).abs() < 0.03);
     }
 }

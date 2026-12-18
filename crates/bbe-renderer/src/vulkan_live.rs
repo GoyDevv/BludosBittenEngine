@@ -8825,7 +8825,7 @@ impl VulkanLiveRenderer {
                 self.graphics_queue,
                 self.command_pool,
                 p,
-                TextureColorSpace::Linear,
+                TextureColorSpace::NormalMap,
             ) {
                 Some(v) => (v, true),
                 None => (self.texture_cache.flat_normal_view(), false),
