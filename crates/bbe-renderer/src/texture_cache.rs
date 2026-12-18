@@ -290,7 +290,16 @@ pub fn is_grayscale_height_map(decoded: &DecodedTexture) -> bool {
 }
 
 pub fn convert_grayscale_bump_to_normal_if_needed(mut decoded: DecodedTexture) -> DecodedTexture {
-    if decoded.width < 2 || decoded.height < 2 || !is_grayscale_height_map(&decoded) {
+    if decoded.width == 0 || decoded.height == 0 || !is_grayscale_height_map(&decoded) {
+        return decoded;
+    }
+    if decoded.width == 1 && decoded.height == 1 {
+        if decoded.rgba.len() >= 4 {
+            decoded.rgba[0] = 128;
+            decoded.rgba[1] = 128;
+            decoded.rgba[2] = 255;
+            decoded.rgba[3] = 255;
+        }
         return decoded;
     }
     let w = decoded.width as usize;

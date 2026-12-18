@@ -6344,6 +6344,14 @@ impl VulkanLiveRenderer {
                             self.scratch_shadow_custom_draws.clear();
                             self.scratch_shadow_alpha_custom_draws.clear();
                             for &(obj_idx, slot, _) in &custom_draw_indices {
+                                if self
+                                    .static_batched_obj_mask
+                                    .get(obj_idx)
+                                    .copied()
+                                    .unwrap_or(false)
+                                {
+                                    continue;
+                                }
                                 let obj = &self.params.objects[obj_idx];
                                 let am = obj.effective_alpha_mode();
                                 if !obj.cast_shadows
@@ -6456,6 +6464,14 @@ impl VulkanLiveRenderer {
                                 );
                                 for &ci in &self.scratch_bvh_shadow_visible {
                                     let (obj_idx, slot, _) = custom_draw_indices[ci as usize];
+                                    if self
+                                        .static_batched_obj_mask
+                                        .get(obj_idx)
+                                        .copied()
+                                        .unwrap_or(false)
+                                    {
+                                        continue;
+                                    }
                                     let obj = &self.params.objects[obj_idx];
                                     let am = obj.effective_alpha_mode();
                                     if !obj.cast_shadows
@@ -7021,10 +7037,10 @@ impl VulkanLiveRenderer {
 
                 if !custom_draw_indices.is_empty() {
                     self.scratch_visible_custom_draws.clear();
+                    self.scratch_occluder_grid.clear();
                     let use_bvh_main = !self.custom_bvh.is_empty()
                         && self.custom_bvh.item_count() == custom_draw_indices.len();
                     if use_bvh_main {
-                        self.scratch_occluder_grid.clear();
                         let vp_occ = Mat4::from_cols_array_2d(&scene_u.view_proj);
                         let mut occ_count = 0usize;
                         for obj in &self.baked_objects {
@@ -7032,8 +7048,12 @@ impl VulkanLiveRenderer {
                                 break;
                             }
                             if obj.shape != PrimitiveShape::Cube
+                                || obj.world_matrix.is_some()
                                 || obj.effective_alpha_mode() != 0
+                                || obj.effective_cull_mode() == MaterialCullMode::Front
                                 || obj.transparency > 0.001
+                                || obj.visibility_range_begin > 0.0
+                                || obj.visibility_range_end > 0.0
                                 || (obj.render_layers & active_cull_mask) == 0
                             {
                                 continue;
@@ -9709,7 +9729,7 @@ fn create_index_buffer_auto(
     indices: &[u32],
     vertex_count: usize,
 ) -> Result<(BufferAlloc, vk::IndexType), RenderError> {
-    if vertex_count <= u16::MAX as usize {
+    if vertex_count <= u16::MAX as usize && indices.iter().all(|&i| i <= u16::MAX as u32) {
         let idx16: Vec<u16> = indices.iter().map(|&i| i as u16).collect();
         let buf = create_buffer_with_data(
             instance,

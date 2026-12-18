@@ -1412,6 +1412,9 @@ impl SdfgiVolume {
                         }
                         let p_dst = self.probes.probe_positions[idx];
                         let d_dst = self.voxels.sample_distance(p_dst);
+                        let grad_dst = self.voxels.sample_gradient(p_dst);
+                        let grad_valid = grad_dst.length_squared() > 1e-4;
+                        let min_voxel = self.voxels.voxel_size().min_element().max(0.06);
                         let mut acc_c0 = Vec3::ZERO;
                         let mut acc_cx = Vec3::ZERO;
                         let mut acc_cy = Vec3::ZERO;
@@ -1441,8 +1444,11 @@ impl SdfgiVolume {
                                     if nv <= 0.25 {
                                         continue;
                                     }
-                                    if d_dst >= 0.0 {
-                                        let p_src = self.probes.probe_positions[n_idx];
+                                    let p_src = self.probes.probe_positions[n_idx];
+                                    if grad_valid && (p_src - p_dst).dot(grad_dst) < 0.0 {
+                                        continue;
+                                    }
+                                    if d_dst >= -min_voxel * 0.25 {
                                         let mid = (p_dst + p_src) * 0.5;
                                         if self.voxels.sample_distance(mid) < -0.02 {
                                             continue;

@@ -1721,6 +1721,7 @@ impl SdfgiSettings {
             2 => {
                 self.preset = 2;
                 self.voxel_resolution = 32;
+                self.volume_extent = 28.0;
                 self.probe_density = 8;
                 self.bounces = 2;
                 self.ao_strength = 0.50;
@@ -1731,6 +1732,7 @@ impl SdfgiSettings {
             3 => {
                 self.preset = 3;
                 self.voxel_resolution = 40;
+                self.volume_extent = 28.0;
                 self.probe_density = 10;
                 self.bounces = 2;
                 self.ao_strength = 0.56;
@@ -1741,6 +1743,7 @@ impl SdfgiSettings {
             4 => {
                 self.preset = 4;
                 self.voxel_resolution = 48;
+                self.volume_extent = 28.0;
                 self.probe_density = 12;
                 self.bounces = 3;
                 self.ao_strength = 0.60;
@@ -1751,6 +1754,7 @@ impl SdfgiSettings {
             5 => {
                 self.preset = 5;
                 self.voxel_resolution = 64;
+                self.volume_extent = 28.0;
                 self.probe_density = 16;
                 self.bounces = 3;
                 self.ao_strength = 0.65;
@@ -1761,6 +1765,7 @@ impl SdfgiSettings {
             6 => {
                 self.preset = 6;
                 self.voxel_resolution = 80;
+                self.volume_extent = 28.0;
                 self.probe_density = 16;
                 self.bounces = 3;
                 self.ao_strength = 0.72;
@@ -1771,6 +1776,7 @@ impl SdfgiSettings {
             7 => {
                 self.preset = 7;
                 self.voxel_resolution = 96;
+                self.volume_extent = 28.0;
                 self.probe_density = 20;
                 self.bounces = 4;
                 self.ao_strength = 0.78;

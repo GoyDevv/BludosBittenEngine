@@ -2575,13 +2575,13 @@ fn extract_gltf_all_materials_and_textures(
 
         if let Some(exts) = mat_json.get_object("extensions") {
             if let Some(ior_ext) = exts.get_object("KHR_materials_ior") {
-                if let Some(ior) = ior_ext.get_f32("ior") {
+                if let Some(ior) = ior_ext.get_f32("ior").filter(|v| v.is_finite()) {
                     mat.custom_properties
                         .insert("khr_ior".to_string(), format!("{:.3}", ior.clamp(1.0, 3.0)));
                 }
             }
             if let Some(spec_ext) = exts.get_object("KHR_materials_specular") {
-                if let Some(sf) = spec_ext.get_f32("specularFactor") {
+                if let Some(sf) = spec_ext.get_f32("specularFactor").filter(|v| v.is_finite()) {
                     mat.custom_properties.insert(
                         "khr_specular_factor_ext".to_string(),
                         format!("{:.3}", sf.clamp(0.0, 1.0)),
@@ -2589,9 +2589,14 @@ fn extract_gltf_all_materials_and_textures(
                 }
             }
             if let Some(cc_ext) = exts.get_object("KHR_materials_clearcoat") {
-                let cc_factor = cc_ext.get_f32("clearcoatFactor").unwrap_or(0.0).clamp(0.0, 1.0);
+                let cc_factor = cc_ext
+                    .get_f32("clearcoatFactor")
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
                 let cc_rough = cc_ext
                     .get_f32("clearcoatRoughnessFactor")
+                    .filter(|v| v.is_finite())
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0);
                 if cc_factor > 0.0 {
@@ -4035,6 +4040,9 @@ fn mat4_max_abs_diff(a: Mat4, b: Mat4) -> f32 {
     let mut m = 0.0_f32;
     for i in 0..16 {
         let d = (ac[i] - bc[i]).abs();
+        if !d.is_finite() {
+            return f32::INFINITY;
+        }
         if d > m {
             m = d;
         }
@@ -4045,6 +4053,8 @@ fn mat4_max_abs_diff(a: Mat4, b: Mat4) -> f32 {
 fn used_joints_match_bind_pose(
     joints: &[[u16; 4]],
     weights: &[[f32; 4]],
+    joints1: Option<&[[u16; 4]]>,
+    weights1: Option<&[[f32; 4]]>,
     skin: &SkinDef,
     node_worlds: &[Mat4],
 ) -> bool {
@@ -4052,14 +4062,29 @@ fn used_joints_match_bind_pose(
         return false;
     }
     let mut used = vec![false; skin.joints.len()];
+    let has_second = joints1
+        .zip(weights1)
+        .is_some_and(|(j1, w1)| j1.len() == joints.len() && w1.len() == weights.len());
     for v in 0..joints.len() {
         let jv = joints[v];
         let wv = weights[v];
         for k in 0..4 {
-            if wv[k] > 1e-4 {
+            if wv[k].is_finite() && wv[k] > 1e-4 {
                 let ji = usize::from(jv[k]);
                 if ji < used.len() {
                     used[ji] = true;
+                }
+            }
+        }
+        if has_second {
+            let jv1 = joints1.unwrap()[v];
+            let wv1 = weights1.unwrap()[v];
+            for k in 0..4 {
+                if wv1[k].is_finite() && wv1[k] > 1e-4 {
+                    let ji = usize::from(jv1[k]);
+                    if ji < used.len() {
+                        used[ji] = true;
+                    }
                 }
             }
         }
@@ -4087,13 +4112,15 @@ fn compute_bind_pose_offset_correction(
     positions: &[[f32; 3]],
     joints: &[[u16; 4]],
     weights: &[[f32; 4]],
+    joints1: Option<&[[u16; 4]]>,
+    weights1: Option<&[[f32; 4]]>,
     skin: &SkinDef,
     node_worlds: &[Mat4],
 ) -> (Vec3, Vec3) {
     if positions.is_empty() || skin.inverse_bind_matrices.is_empty() {
         return (Vec3::ONE, Vec3::ZERO);
     }
-    if used_joints_match_bind_pose(joints, weights, skin, node_worlds) {
+    if used_joints_match_bind_pose(joints, weights, joints1, weights1, skin, node_worlds) {
         return (Vec3::ONE, Vec3::ZERO);
     }
     let mut bmin = Vec3::splat(f32::INFINITY);
@@ -4136,6 +4163,9 @@ fn compute_bind_pose_offset_correction(
     let ref_diag = diag.max(skel_diag);
     let mut samples: Vec<(Vec3, Vec3)> = Vec::with_capacity(positions.len());
     let mut raw_dists = Vec::with_capacity(positions.len());
+    let has_second = joints1
+        .zip(weights1)
+        .is_some_and(|(j1, w1)| j1.len() == positions.len() && w1.len() == positions.len());
     for v in 0..positions.len() {
         let jv = joints[v];
         let wv = weights[v];
@@ -4143,12 +4173,26 @@ fn compute_bind_pose_offset_correction(
         let mut bp_acc = Vec3::ZERO;
         for k in 0..4 {
             let w = wv[k];
-            if w <= 1e-6 {
+            if !w.is_finite() || w <= 1e-6 {
                 continue;
             }
             if let Some(Some(bp)) = bind_positions.get(usize::from(jv[k])) {
                 bp_acc += *bp * w;
                 w_acc += w;
+            }
+        }
+        if has_second {
+            let jv1 = joints1.unwrap()[v];
+            let wv1 = weights1.unwrap()[v];
+            for k in 0..4 {
+                let w = wv1[k];
+                if !w.is_finite() || w <= 1e-6 {
+                    continue;
+                }
+                if let Some(Some(bp)) = bind_positions.get(usize::from(jv1[k])) {
+                    bp_acc += *bp * w;
+                    w_acc += w;
+                }
             }
         }
         if w_acc > 0.5 {
@@ -4283,8 +4327,15 @@ fn apply_gltf_bind_pose_skinning(
     skin: &SkinDef,
     node_worlds: &[Mat4],
 ) {
-    let (bind_scale, bind_offset) =
-        compute_bind_pose_offset_correction(positions, joints, weights, skin, node_worlds);
+    let (bind_scale, bind_offset) = compute_bind_pose_offset_correction(
+        positions,
+        joints,
+        weights,
+        joints1,
+        weights1,
+        skin,
+        node_worlds,
+    );
     let joint_matrices: Vec<Mat4> = skin
         .joints
         .iter()
@@ -4311,12 +4362,21 @@ fn apply_gltf_bind_pose_skinning(
     for v in 0..positions.len() {
         let jv0 = joints[v];
         let wv0 = weights[v];
-        let mut w_sum = wv0[0] + wv0[1] + wv0[2] + wv0[3];
+        let mut w_sum = 0.0_f32;
+        for k in 0..4 {
+            if wv0[k].is_finite() && wv0[k] > 0.0 {
+                w_sum += wv0[k];
+            }
+        }
         if has_second {
             let wv1 = weights1.unwrap()[v];
-            w_sum += wv1[0] + wv1[1] + wv1[2] + wv1[3];
+            for k in 0..4 {
+                if wv1[k].is_finite() && wv1[k] > 0.0 {
+                    w_sum += wv1[k];
+                }
+            }
         }
-        if w_sum <= 1e-6 {
+        if !w_sum.is_finite() || w_sum <= 1e-6 {
             continue;
         }
         let inv_sum = 1.0 / w_sum;
@@ -11141,6 +11201,8 @@ Connections: {
             &positions,
             &joints,
             &weights,
+            None,
+            None,
             &valid_skin,
             &valid_worlds,
         );
@@ -11165,6 +11227,8 @@ Connections: {
             &shifted_positions,
             &joints,
             &weights,
+            None,
+            None,
             &bad_skin,
             &valid_worlds,
         );
@@ -11456,6 +11520,8 @@ Connections: {
             &eye_positions,
             &joints,
             &weights,
+            None,
+            None,
             &skin,
             &worlds,
         );
@@ -11471,6 +11537,8 @@ Connections: {
             &eye_positions,
             &joints,
             &weights,
+            None,
+            None,
             &skin,
             &posed_worlds,
         );

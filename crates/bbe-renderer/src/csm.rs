@@ -169,7 +169,7 @@ pub fn compute_camera_following_shadow_matrix(
         -radius,
         radius,
         0.5,
-        2.0 * radius + z_pullback,
+        2.0 * radius + z_pullback + 0.5 * z_step,
     );
     light_proj * light_view
 }
@@ -245,7 +245,7 @@ impl CsmData {
             let light_view = Mat4::look_at_rh(light_eye, snapped_center_ws, up);
 
             let ortho_near = 0.0;
-            let ortho_far = 2.0 * bounding_radius + config.z_pullback;
+            let ortho_far = 2.0 * bounding_radius + config.z_pullback + 0.5 * z_step;
             let light_proj = if reverse_z {
                 reverse_z_orthographic_rh(
                     -bounding_radius,

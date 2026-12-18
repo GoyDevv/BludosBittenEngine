@@ -2031,8 +2031,8 @@ fn eval_sh_l1_geomerics(
     let l1_dir = vec3<f32>(dot(rx, luma_w), dot(ry, luma_w), dot(rz, luma_w));
     let r1_len = length(l1_dir);
     let dir_n = l1_dir / max(r1_len, 1e-5);
-    let q = clamp(0.5 * (1.0 + dot(dir_n, n)), 0.0, 1.0);
-    let ratio = clamp(r1_len / lum_r0, 0.0, 1.0);
+    let q = clamp(0.5 * (1.0 + dot(dir_n, n)), 1e-4, 1.0);
+    let ratio = clamp(r1_len / (2.0 * lum_r0), 0.0, 1.0);
     let p = 1.0 + 2.0 * ratio;
     let a = (1.0 - ratio) / (1.0 + ratio);
     let factor = a + (1.0 - a) * (p + 1.0) * pow(q, p);
