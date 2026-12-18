@@ -1,7 +1,7 @@
 use bbe_assets::mesh_import::load_model_scene;
 use bbe_renderer::{
     CpuMesh, DeviceQuirks, FrameTimings, LiveLight, LiveSceneObject, LiveSceneParams,
-    LiveSdfParams, LiveSdfgiParams, MaterialCullMode, PrimitiveShape, SceneObjectMaterial, VulkanLiveRenderer,
+    MaterialCullMode, PrimitiveShape, SceneObjectMaterial, VulkanLiveRenderer,
     collect_core_shader_stats,
 };
 use image::{ImageBuffer, Rgba};
@@ -23,9 +23,6 @@ struct BenchConfig {
     light_shadows: bool,
     lite_lights: bool,
     target_nodes: usize,
-    gi_preset: u8,
-    gi_enabled: bool,
-    gi_bounce: f32,
     sdf_enabled: bool,
     mali_g52: bool,
     save_frames: Vec<usize>,
@@ -47,9 +44,6 @@ impl Default for BenchConfig {
             light_shadows: true,
             lite_lights: true,
             target_nodes: 232,
-            gi_preset: 0,
-            gi_enabled: true,
-            gi_bounce: 1.0,
             sdf_enabled: true,
             mali_g52: true,
             save_frames: vec![0, 100, 200],
@@ -106,35 +100,8 @@ fn parse_args() -> BenchConfig {
                 i += 1;
                 cfg.target_nodes = args[i].parse().unwrap_or(232);
             }
-            "--gi" if i + 1 < args.len() => {
-                i += 1;
-                match args[i].as_str() {
-                    "off" => cfg.gi_enabled = false,
-                    "super_light" => {
-                        cfg.gi_enabled = true;
-                        cfg.gi_preset = 0;
-                    }
-                    "low" => {
-                        cfg.gi_enabled = true;
-                        cfg.gi_preset = 1;
-                    }
-                    "balanced" => {
-                        cfg.gi_enabled = true;
-                        cfg.gi_preset = 3;
-                    }
-                    "device_eater" => {
-                        cfg.gi_enabled = true;
-                        cfg.gi_preset = 7;
-                    }
-                    other => {
-                        cfg.gi_enabled = true;
-                        cfg.gi_preset = other.parse().unwrap_or(0);
-                    }
-                }
-            }
             "--bounce" if i + 1 < args.len() => {
                 i += 1;
-                cfg.gi_bounce = args[i].parse().unwrap_or(1.0);
             }
             "--sdf" if i + 1 < args.len() => {
                 i += 1;
@@ -190,10 +157,6 @@ fn build_scene_from_glb(cfg: &BenchConfig, tex_dir: &Path) -> Result<LiveScenePa
     params.ao_intensity = 0.35;
     params.bloom_intensity = 0.12;
     params.volumetric_fog.enabled = false;
-    params.sdfgi = LiveSdfgiParams::from_preset(cfg.gi_preset as u32);
-    params.sdfgi.enabled = cfg.gi_enabled;
-    params.sdfgi.intensity = cfg.gi_bounce;
-    params.sdf = LiveSdfParams::default();
     params.sdf.enabled = cfg.sdf_enabled;
 
     let mut custom_meshes: HashMap<String, Arc<CpuMesh>> = HashMap::new();
@@ -405,7 +368,6 @@ fn main() {
     let init_ms = init_t.elapsed().as_secs_f64() * 1000.0;
 
     let _ = renderer.render_frame_headless().expect("warmup frame");
-    if cfg.gi_enabled {
         std::thread::sleep(std::time::Duration::from_millis(80));
         let _ = renderer.render_frame_headless().expect("gi upload warmup");
     }
@@ -440,7 +402,6 @@ fn main() {
     let avg_gpu_post = avg(|t| t.gpu_postfx_ms);
     let avg_gpu_tot = avg(|t| t.gpu_total_ms);
     let avg_cpu_bld = avg(|t| t.cpu_scene_build_ms);
-    let avg_cpu_gi = avg(|t| t.cpu_sdfgi_ms);
     let avg_cpu_cull = avg(|t| t.cpu_culling_ms);
     let avg_cpu_sub = avg(|t| t.cpu_draw_submit_ms);
     let avg_cpu_tot = avg(|t| t.cpu_total_ms);
@@ -467,12 +428,10 @@ fn main() {
         concat!(
             "{{\"device\":\"{}\",\"mali_g52_quirks\":{},\"width\":{},\"height\":{},",
             "\"render_scale\":{:.2},\"frames\":{},\"nodes\":{},\"lights\":{},\"light_shadows\":{},",
-            "\"lite_lights\":{},\"gi_enabled\":{},\"gi_preset\":{},\"init_ms\":{:.3},",
             "\"wall_frame_ms\":{:.3},\"wall_fps\":{:.2},",
             "\"gpu_shadow_csm_ms\":{:.4},\"gpu_shadow_local_ms\":{:.4},\"gpu_scene_pbr_ms\":{:.4},",
             "\"gpu_gtao_ms\":{:.4},\"gpu_volumetric_ms\":{:.4},\"gpu_bloom_ms\":{:.4},",
             "\"gpu_postfx_ms\":{:.4},\"gpu_total_ms\":{:.4},",
-            "\"cpu_scene_build_ms\":{:.4},\"cpu_sdfgi_ms\":{:.4},\"cpu_culling_ms\":{:.4},",
             "\"cpu_draw_submit_ms\":{:.4},\"cpu_total_ms\":{:.4},",
             "\"draw_calls\":{:.1},\"shadow_draw_calls\":{:.1},\"local_shadow_draw_calls\":{:.1},",
             "\"triangle_count\":{:.0},\"est_bandwidth_mb\":{:.3}}}"
@@ -487,8 +446,6 @@ fn main() {
         cfg.light_count,
         cfg.light_shadows,
         cfg.lite_lights,
-        cfg.gi_enabled,
-        cfg.gi_preset,
         init_ms,
         wall_per_frame,
         wall_fps,
@@ -501,7 +458,6 @@ fn main() {
         avg_gpu_post,
         avg_gpu_tot,
         avg_cpu_bld,
-        avg_cpu_gi,
         avg_cpu_cull,
         avg_cpu_sub,
         avg_cpu_tot,

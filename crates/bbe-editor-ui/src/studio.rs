@@ -281,7 +281,6 @@ pub enum ProjectLoadStage {
     ReadingScene,
     LoadingModels,
     ExtractingTextures,
-    BakingGi,
     CompilingShaders,
 }
 
@@ -291,7 +290,6 @@ impl ProjectLoadStage {
             Self::ReadingScene => "Reading scene...",
             Self::LoadingModels => "Loading models...",
             Self::ExtractingTextures => "Extracting textures...",
-            Self::BakingGi => "Baking GI...",
             Self::CompilingShaders => "Compiling shaders...",
         }
     }
@@ -301,7 +299,6 @@ impl ProjectLoadStage {
             Self::ReadingScene => 0.18,
             Self::LoadingModels => 0.42,
             Self::ExtractingTextures => 0.65,
-            Self::BakingGi => 0.84,
             Self::CompilingShaders => 0.96,
         }
     }
@@ -1015,10 +1012,6 @@ impl BbeStudioUi {
                 }
             }
 
-            update_stage(
-                ProjectLoadStage::BakingGi,
-                "Preparing GI probes and voxel grid".to_string(),
-            );
 
             let payload = ProjectLoadPayload {
                 project: worker_project,
@@ -2221,45 +2214,10 @@ impl BbeStudioUi {
         params.turbidity = env.turbidity;
         params.atmosphere_density = env.atmosphere;
         params.sun_angle_deg = env.sun_angle;
-        params.gi_intensity = env.gi_intensity;
         params.exposure = env.exposure;
         params.fog_enabled = env.fog_enabled;
         params.fog_color = env.fog_color;
         params.fog_density = env.fog_density.max(0.0);
-        params.sdfgi = bbe_renderer::LiveSdfgiParams {
-            enabled: env.sdfgi.enabled,
-            preset: env.sdfgi.preset.min(8),
-            intensity: env.sdfgi.intensity.clamp(0.0, 5.0),
-            ao_strength: env.sdfgi.ao_strength.clamp(0.0, 1.5),
-            bounces: env.sdfgi.bounces.clamp(1, 4),
-            voxel_resolution: env.sdfgi.voxel_resolution.clamp(12, 128),
-            probe_density: env.sdfgi.probe_density.clamp(4, 24),
-            glossy_reflections: env.sdfgi.glossy_reflections,
-            roughness_cutoff: env.sdfgi.roughness_cutoff.clamp(0.10, 0.90),
-            volume_extent: env.sdfgi.volume_extent.clamp(6.0, 80.0),
-            update_interval_ms: env.sdfgi.update_interval_ms.clamp(16, 1000),
-            rays_per_probe: env.sdfgi.rays_per_probe.clamp(16, 256),
-            normal_bias: env.sdfgi.normal_bias.clamp(0.0, 1.0),
-            view_bias: env.sdfgi.view_bias.clamp(0.0, 1.0),
-            bleed_reduction: env.sdfgi.bleed_reduction.clamp(0.0, 1.0),
-            sky_bounce: env.sdfgi.sky_bounce.clamp(0.0, 3.0),
-            emissive_boost: env.sdfgi.emissive_boost.clamp(0.0, 5.0),
-            probe_relocation: env.sdfgi.probe_relocation,
-            glossy_steps: env.sdfgi.glossy_steps.clamp(0, 16),
-        };
-        params.sdf = bbe_renderer::LiveSdfParams {
-            enabled: env.sdf.enabled,
-            resolution: env.sdf.resolution.clamp(16, 96),
-            ao_strength: env.sdf.ao_strength.clamp(0.0, 1.5),
-            ao_radius: env.sdf.ao_radius.clamp(0.25, 3.0),
-            contact_shadows: env.sdf.contact_shadows,
-            contact_shadow_strength: env.sdf.contact_shadow_strength.clamp(0.0, 1.0),
-            contact_shadow_distance: env.sdf.contact_shadow_distance.clamp(0.2, 6.0),
-            glossy_reflections: env.sdf.glossy_reflections,
-            roughness_cutoff: env.sdf.roughness_cutoff.clamp(0.04, 1.0),
-            trace_steps: env.sdf.trace_steps.clamp(4, 24),
-            volume_extent: env.sdf.volume_extent.clamp(6.0, 64.0),
-        };
         params.volumetric_fog = bbe_renderer::LiveVolumetricFogParams {
             enabled: env.volumetric_fog.enabled,
             preset: env.volumetric_fog.preset,

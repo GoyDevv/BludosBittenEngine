@@ -1,5 +1,5 @@
 use crate::pbr_shader::{
-    LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL, PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL,
+    LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL, PBR_TEXTURED_WGSL,
 };
 use crate::postfx_pass::{
     AO_BLUR_WGSL, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, GTAO_WGSL, POSTFX_FAST_WGSL, POSTFX_WGSL,
@@ -19,7 +19,6 @@ pub struct FrameTimings {
     pub gpu_postfx_ms: f32,
     pub gpu_total_ms: f32,
     pub cpu_scene_build_ms: f32,
-    pub cpu_sdfgi_ms: f32,
     pub cpu_culling_ms: f32,
     pub cpu_draw_submit_ms: f32,
     pub cpu_total_ms: f32,
@@ -46,7 +45,7 @@ impl FrameTimings {
                 "\"gpu_shadow_csm_ms\":{:.4},\"gpu_shadow_local_ms\":{:.4},\"gpu_scene_pbr_ms\":{:.4},",
                 "\"gpu_gtao_ms\":{:.4},\"gpu_volumetric_ms\":{:.4},\"gpu_bloom_ms\":{:.4},",
                 "\"gpu_postfx_ms\":{:.4},\"gpu_total_ms\":{:.4},",
-                "\"cpu_scene_build_ms\":{:.4},\"cpu_sdfgi_ms\":{:.4},\"cpu_culling_ms\":{:.4},",
+                "\"cpu_scene_build_ms\":{:.4},\"cpu_culling_ms\":{:.4},",
                 "\"cpu_draw_submit_ms\":{:.4},\"cpu_total_ms\":{:.4},",
                 "\"draw_calls\":{},\"shadow_draw_calls\":{},\"local_shadow_draw_calls\":{},",
                 "\"triangle_count\":{},\"active_lights\":{},\"shadow_casting_lights\":{},",
@@ -63,7 +62,6 @@ impl FrameTimings {
             self.gpu_postfx_ms,
             self.gpu_total_ms,
             self.cpu_scene_build_ms,
-            self.cpu_sdfgi_ms,
             self.cpu_culling_ms,
             self.cpu_draw_submit_ms,
             self.cpu_total_ms,
@@ -100,11 +98,10 @@ impl FrameTimings {
                 self.gpu_postfx_ms
             ),
             format!(
-                "CPU {:.2}ms | Build {:.2} GI {:.2} Cull {:.2} Sub {:.2}",
+                "CPU {:.2}ms | Build {:.2} Cull {:.2} Sub {:.2}",
                 self.cpu_total_ms,
                 self.cpu_scene_build_ms,
-                self.cpu_sdfgi_ms,
-                self.cpu_culling_ms,
+                    self.cpu_culling_ms,
                 self.cpu_draw_submit_ms
             ),
             format!(
@@ -207,7 +204,6 @@ pub fn analyze_spirv_words(name: &str, stage: &str, words: &[u32]) -> ShaderSpvS
 pub fn collect_core_shader_stats() -> Vec<ShaderSpvStats> {
     let specs: &[(&str, &str, &str, &str)] = &[
         ("pbr_textured", PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr"),
-        ("pbr_textured_gi", PBR_TEXTURED_GI_WGSL, "vs_pbr", "fs_pbr"),
         ("shadow", LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow"),
         ("shadow_alpha", LIVE_SHADOW_ALPHA_WGSL, "vs_shadow_alpha", "fs_shadow_alpha"),
         ("gtao", GTAO_WGSL, "vs_ao", "fs_gtao"),
@@ -319,7 +315,6 @@ impl ProfilerRing {
         avg.gpu_postfx_ms = self.samples.iter().map(|s| s.gpu_postfx_ms).sum::<f32>() / n;
         avg.gpu_total_ms = self.samples.iter().map(|s| s.gpu_total_ms).sum::<f32>() / n;
         avg.cpu_scene_build_ms = self.samples.iter().map(|s| s.cpu_scene_build_ms).sum::<f32>() / n;
-        avg.cpu_sdfgi_ms = self.samples.iter().map(|s| s.cpu_sdfgi_ms).sum::<f32>() / n;
         avg.cpu_culling_ms = self.samples.iter().map(|s| s.cpu_culling_ms).sum::<f32>() / n;
         avg.cpu_draw_submit_ms = self.samples.iter().map(|s| s.cpu_draw_submit_ms).sum::<f32>() / n;
         avg.cpu_total_ms = self.samples.iter().map(|s| s.cpu_total_ms).sum::<f32>() / n;

@@ -1663,8 +1663,6 @@ impl SharedEditorScene {
         out.push_str(&format!("{:.3}", self.params.time_of_day_hours));
         out.push_str(",\"turbidity\":");
         out.push_str(&format!("{:.3}", self.params.turbidity));
-        out.push_str(",\"gi_intensity\":");
-        out.push_str(&format!("{:.3}", self.params.gi_intensity));
         out.push_str(",\"exposure\":");
         out.push_str(&format!("{:.3}", self.params.exposure));
         out.push_str("},\"sun_light\":{\"enabled\":");
@@ -2181,7 +2179,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
     sky_mode: jint,
     time_of_day_hours: jfloat,
     turbidity: jfloat,
-    gi_intensity: jfloat,
+    _gi_intensity: jfloat,
     exposure: jfloat,
     sun_angle_deg: jfloat,
     atmosphere_density: jfloat,
@@ -2190,8 +2188,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
         scene.params.sky_mode = sky_mode_to_u32(sky_mode_from_jint(sky_mode));
         scene.params.time_of_day_hours = time_of_day_hours.rem_euclid(24.0);
         scene.params.turbidity = turbidity.clamp(1.0, 10.0);
-        scene.params.gi_intensity = gi_intensity.clamp(0.0, 4.0);
-        scene.params.exposure = exposure.clamp(0.05, 4.0);
+            scene.params.exposure = exposure.clamp(0.05, 4.0);
         scene.params.sun_angle_deg = sun_angle_deg.rem_euclid(360.0);
         scene.params.atmosphere_density = atmosphere_density.clamp(0.0, 1.0);
         let snapshot = scene.render_params();
