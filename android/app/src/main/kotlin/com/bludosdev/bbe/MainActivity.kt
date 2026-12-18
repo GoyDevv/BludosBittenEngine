@@ -39,6 +39,20 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.hypot
 
 object BbeNativeBridge {
+    const val FRAME_STATUS_WANTS_KEYBOARD = 1 shl 0
+    const val FRAME_STATUS_WANTS_MULTILINE_IME = 1 shl 1
+    const val FRAME_STATUS_HAS_PENDING_CRASH = 1 shl 2
+    const val FRAME_STATUS_SHOULD_STOP_AUDIO = 1 shl 3
+    const val FRAME_STATUS_HAS_AUDIO_CUES = 1 shl 4
+    const val FRAME_STATUS_IMPORT_REQUESTED = 1 shl 5
+    const val FRAME_STATUS_PROJECT_IMPORT_REQUESTED = 1 shl 6
+    const val FRAME_STATUS_STORAGE_ACCESS_REQUESTED = 1 shl 7
+    const val FRAME_STATUS_PLAYTEST_RUNNING = 1 shl 8
+    const val FRAME_STATUS_ACTIVE_PROJECT_CHANGED = 1 shl 9
+    const val FRAME_STATUS_WANTS_POINTER_CAPTURE = 1 shl 10
+    const val FRAME_STATUS_FRAME_RENDERED = 1 shl 11
+    const val FRAME_STATUS_MASK_12BIT = 0x0FFF
+
     init {
         System.loadLibrary("bbe_android")
     }
@@ -59,7 +73,7 @@ object BbeNativeBridge {
     external fun studioOnTextInput(text: String)
     external fun studioOnKeyEvent(androidKeyCode: Int, pressed: Boolean)
     external fun studioOnKeyWithMeta(keyCode: Int, isDown: Boolean, metaState: Int)
-    external fun studioRenderFrame(): Boolean
+    external fun studioRenderFrame(frameTimeNanos: Long): Int
     external fun drainPlaytestAudioCues(): FloatArray
     external fun studioIsPlaytestRunning(): Boolean
     external fun studioShouldStopAudio(): Boolean
@@ -83,6 +97,12 @@ object BbeNativeBridge {
     external fun studioPollProjectImportRequest(): Boolean
     external fun studioImportProjectFromStaging(stagingDir: String, suggestedName: String): String
     external fun studioNotifyProjectImportError(reason: String)
+    external fun studioOnMouseRelative(dx: Float, dy: Float, buttonState: Int)
+    external fun studioOnMouseScroll(hscroll: Float, vscroll: Float, xPx: Float, yPx: Float)
+    external fun studioOnMouseHover(xPx: Float, yPx: Float, buttonState: Int)
+    external fun studioOnMouseButton(xPx: Float, yPx: Float, button: Int, pressed: Boolean, buttonState: Int)
+    external fun studioOnStylusEvent(action: Int, xPx: Float, yPx: Float, pressure: Float, tilt: Float, pointerId: Int)
+    external fun studioSetPendingCrashDir(path: String)
 }
 
 private sealed class ImportReadResult {
@@ -93,7 +113,9 @@ private sealed class ImportReadResult {
 private class StudioSurfaceView(
     context: Context,
     private val onImeActionDone: () -> Unit = {},
-    private val onImeBackDismiss: () -> Unit = {}
+    private val onImeBackDismiss: () -> Unit = {},
+    private val onPointerTouchEvent: (MotionEvent) -> Boolean = { false },
+    private val onPointerCaptureChanged: (Boolean) -> Unit = {}
 ) : SurfaceView(context) {
     private var multiTouchActive = false
     private var suppressUntilAllUp = false
@@ -111,6 +133,11 @@ private class StudioSurfaceView(
     init {
         isFocusable = true
         isFocusableInTouchMode = true
+    }
+
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        super.onPointerCaptureChange(hasCapture)
+        onPointerCaptureChanged(hasCapture)
     }
 
     override fun onCheckIsTextEditor(): Boolean = true
@@ -334,6 +361,9 @@ private class StudioSurfaceView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (onPointerTouchEvent(event)) {
+            return true
+        }
         val masked = event.actionMasked
         if (masked == MotionEvent.ACTION_DOWN) {
             composingLength = 0
@@ -681,78 +711,125 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var backInvokedCallback: OnBackInvokedCallback? = null
     @Volatile
     private var isActivityDestroyed = false
-    private var projectSyncFrameCounter = 0
+    @Volatile
+    private var isActivityResumed = false
     private var lastSyncedProjectName = ""
+    @Volatile
+    private var lastWantsPointerCapture = false
+    private var pointerCaptureBridge: PointerCaptureBridge? = null
+    private val surfaceWindowLocation = IntArray(2)
     private val ioExecutor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "BbeImportIoThread").apply { isDaemon = true }
     }
 
-    private val renderFrameCallback = Choreographer.FrameCallback {
+    private val renderFrameCallback = Choreographer.FrameCallback { frameTimeNanos ->
         renderFrameScheduled = false
         if (!renderResumed || !renderSurfaceReady) {
             return@FrameCallback
         }
-        val wantsKb = BbeNativeBridge.studioRenderFrame()
-        projectSyncFrameCounter += 1
-        if (projectSyncFrameCounter >= 30) {
-            projectSyncFrameCounter = 0
-            val activeProject = BbeNativeBridge.studioGetActiveProjectName()
-            if (activeProject != lastSyncedProjectName) {
-                lastSyncedProjectName = activeProject
-                CrashHandler.updateProject(this@MainActivity, activeProject)
+        val status = BbeNativeBridge.studioRenderFrame(frameTimeNanos)
+        if (status >= 0 && (status and BbeNativeBridge.FRAME_STATUS_HAS_PENDING_CRASH) != 0) {
+            val pendingCrash = BbeNativeBridge.studioTakePendingCrashReport()
+            if (pendingCrash.isNotEmpty()) {
+                renderResumed = false
+                stopRenderFrameOnThread()
+                BbeAudioPlayer.stopAll()
+                val crashProject = BbeNativeBridge.studioGetActiveProjectName()
+                CrashHandler.handleRustCrash(this@MainActivity, pendingCrash, crashProject)
+                return@FrameCallback
             }
         }
-        val pendingCrash = BbeNativeBridge.studioTakePendingCrashReport()
-        if (pendingCrash.isNotEmpty()) {
-            renderResumed = false
-            stopRenderFrameOnThread()
-            BbeAudioPlayer.stopAll()
-            val crashProject = BbeNativeBridge.studioGetActiveProjectName()
-            CrashHandler.handleRustCrash(this@MainActivity, pendingCrash, crashProject)
+        if (status <= 0) {
+            val pendingCrash = BbeNativeBridge.studioTakePendingCrashReport()
+            if (pendingCrash.isNotEmpty()) {
+                renderResumed = false
+                stopRenderFrameOnThread()
+                BbeAudioPlayer.stopAll()
+                val crashProject = BbeNativeBridge.studioGetActiveProjectName()
+                CrashHandler.handleRustCrash(this@MainActivity, pendingCrash, crashProject)
+                return@FrameCallback
+            }
+            if (status < 0) {
+                renderResumed = false
+                stopRenderFrameOnThread()
+                BbeAudioPlayer.stopAll()
+                return@FrameCallback
+            }
+            scheduleRenderFrameOnThread()
             return@FrameCallback
         }
-        val wantsMultiline = if (wantsKb) BbeNativeBridge.studioWantsMultilineIme() else false
-        val nowMs = SystemClock.uptimeMillis()
-        if (wantsKb != lastWantsKeyboard && nowMs - lastKbToggleMs >= 180L) {
-            lastWantsKeyboard = wantsKb
-            lastWantsMultiline = wantsMultiline
-            lastKbToggleMs = nowMs
-            runOnUiThread {
-                toggleSoftKeyboard(wantsKb)
+        val flags = status and BbeNativeBridge.FRAME_STATUS_MASK_12BIT
+        if ((flags and BbeNativeBridge.FRAME_STATUS_FRAME_RENDERED) != 0) {
+            if ((flags and BbeNativeBridge.FRAME_STATUS_ACTIVE_PROJECT_CHANGED) != 0) {
+                val activeProject = BbeNativeBridge.studioGetActiveProjectName()
+                if (activeProject != lastSyncedProjectName) {
+                    lastSyncedProjectName = activeProject
+                    CrashHandler.updateProject(this@MainActivity, activeProject)
+                }
             }
-        } else if (wantsKb && wantsMultiline != lastWantsMultiline) {
-            lastWantsMultiline = wantsMultiline
-            runOnUiThread {
-                restartSoftKeyboardInput()
+            val wantsKb = (flags and BbeNativeBridge.FRAME_STATUS_WANTS_KEYBOARD) != 0
+            val wantsMultiline = wantsKb && (flags and BbeNativeBridge.FRAME_STATUS_WANTS_MULTILINE_IME) != 0
+            val nowMs = SystemClock.uptimeMillis()
+            if (wantsKb != lastWantsKeyboard && nowMs - lastKbToggleMs >= 180L) {
+                lastWantsKeyboard = wantsKb
+                lastWantsMultiline = wantsMultiline
+                lastKbToggleMs = nowMs
+                runOnUiThread {
+                    if (!isActivityResumed || isActivityDestroyed) return@runOnUiThread
+                    toggleSoftKeyboard(wantsKb)
+                }
+            } else if (wantsKb && wantsMultiline != lastWantsMultiline) {
+                lastWantsMultiline = wantsMultiline
+                runOnUiThread {
+                    if (!isActivityResumed || isActivityDestroyed) return@runOnUiThread
+                    restartSoftKeyboardInput()
+                }
             }
-        }
-        if (BbeNativeBridge.studioShouldStopAudio()) {
-            BbeAudioPlayer.stopAll()
-        }
-        val cues = BbeNativeBridge.drainPlaytestAudioCues()
-        var idx = 0
-        while (idx + 3 < cues.size) {
-            BbeAudioPlayer.playCue(
-                soundId = cues[idx].toInt(),
-                volume = cues[idx + 1],
-                pitch = cues[idx + 2],
-                looping = cues[idx + 3] > 0.5f
-            )
-            idx += 4
-        }
-        if (BbeNativeBridge.studioPollImportRequest()) {
-            runOnUiThread {
-                launchFileImportPicker()
+            if ((flags and BbeNativeBridge.FRAME_STATUS_SHOULD_STOP_AUDIO) != 0) {
+                BbeNativeBridge.studioShouldStopAudio()
+                BbeAudioPlayer.stopAll()
             }
-        }
-        if (BbeNativeBridge.studioPollProjectImportRequest()) {
-            runOnUiThread {
-                launchProjectFolderPicker()
+            if ((flags and BbeNativeBridge.FRAME_STATUS_HAS_AUDIO_CUES) != 0) {
+                val cues = BbeNativeBridge.drainPlaytestAudioCues()
+                var idx = 0
+                while (idx + 3 < cues.size) {
+                    BbeAudioPlayer.playCue(
+                        soundId = cues[idx].toInt(),
+                        volume = cues[idx + 1],
+                        pitch = cues[idx + 2],
+                        looping = cues[idx + 3] > 0.5f
+                    )
+                    idx += 4
+                }
             }
-        }
-        if (BbeNativeBridge.studioPollStorageAccessRequest()) {
-            runOnUiThread {
-                requestStorageAccess()
+            if ((flags and BbeNativeBridge.FRAME_STATUS_IMPORT_REQUESTED) != 0) {
+                if (BbeNativeBridge.studioPollImportRequest()) {
+                    runOnUiThread {
+                        launchFileImportPicker()
+                    }
+                }
+            }
+            if ((flags and BbeNativeBridge.FRAME_STATUS_PROJECT_IMPORT_REQUESTED) != 0) {
+                if (BbeNativeBridge.studioPollProjectImportRequest()) {
+                    runOnUiThread {
+                        launchProjectFolderPicker()
+                    }
+                }
+            }
+            if ((flags and BbeNativeBridge.FRAME_STATUS_STORAGE_ACCESS_REQUESTED) != 0) {
+                if (BbeNativeBridge.studioPollStorageAccessRequest()) {
+                    runOnUiThread {
+                        requestStorageAccess()
+                    }
+                }
+            }
+            val wantsCapture = (flags and BbeNativeBridge.FRAME_STATUS_WANTS_POINTER_CAPTURE) != 0
+            if (wantsCapture != lastWantsPointerCapture) {
+                lastWantsPointerCapture = wantsCapture
+                runOnUiThread {
+                    if (!isActivityResumed || isActivityDestroyed) return@runOnUiThread
+                    pointerCaptureBridge?.setCaptureDesired(wantsCapture)
+                }
             }
         }
         scheduleRenderFrameOnThread()
@@ -761,6 +838,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashHandler.install(this)
+        BbeNativeBridge.studioSetPendingCrashDir(CrashHandler.pendingCrashesDir(this).absolutePath)
         val root = applyStorageRoot()
         CrashHandler.updateContext(this, root.absolutePath, "")
         CrashHandler.checkPreviousUncleanExit(this, root.absolutePath)
@@ -779,8 +857,51 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     lastWantsMultiline = false
                     lastKbToggleMs = SystemClock.uptimeMillis()
                 }
+            },
+            onPointerTouchEvent = { ev -> pointerCaptureBridge?.handleTouchEvent(ev) == true },
+            onPointerCaptureChanged = { hasCapture ->
+                pointerCaptureBridge?.onPointerCaptureChanged(hasCapture)
             }
         )
+        val captureBridge = PointerCaptureBridge(
+            targetView = surfaceView,
+            callbacks = object : PointerCaptureBridge.Callbacks {
+                override fun onMouseRelative(dx: Float, dy: Float, buttonState: Int) {
+                    BbeNativeBridge.studioOnMouseRelative(dx, dy, buttonState)
+                }
+
+                override fun onMouseScroll(hscroll: Float, vscroll: Float, xPx: Float, yPx: Float) {
+                    BbeNativeBridge.studioOnMouseScroll(hscroll, vscroll, xPx, yPx)
+                }
+
+                override fun onMouseHover(xPx: Float, yPx: Float, buttonState: Int) {
+                    BbeNativeBridge.studioOnMouseHover(xPx, yPx, buttonState)
+                }
+
+                override fun onMouseButton(
+                    xPx: Float,
+                    yPx: Float,
+                    button: Int,
+                    pressed: Boolean,
+                    buttonState: Int
+                ) {
+                    BbeNativeBridge.studioOnMouseButton(xPx, yPx, button, pressed, buttonState)
+                }
+
+                override fun onStylusEvent(
+                    action: Int,
+                    xPx: Float,
+                    yPx: Float,
+                    pressure: Float,
+                    tilt: Float,
+                    pointerId: Int
+                ) {
+                    BbeNativeBridge.studioOnStylusEvent(action, xPx, yPx, pressure, tilt, pointerId)
+                }
+            }
+        )
+        captureBridge.attach()
+        pointerCaptureBridge = captureBridge
         surfaceView.holder.addCallback(this)
         surfaceView.setOnApplyWindowInsetsListener { view, insets ->
             val imeVisible = insets.isVisible(WindowInsets.Type.ime())
@@ -816,6 +937,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (::surfaceView.isInitialized &&
+            event.action == KeyEvent.ACTION_DOWN &&
+            event.keyCode == KeyEvent.KEYCODE_ESCAPE &&
+            (pointerCaptureBridge?.isCaptured() == true || surfaceView.hasPointerCapture())
+        ) {
+            pointerCaptureBridge?.releaseCapture()
+            lastWantsPointerCapture = false
+        }
+        if (::surfaceView.isInitialized &&
             (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
             surfaceView.handleHardwareKeyEvent(event)
         ) {
@@ -824,8 +953,28 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         return super.dispatchKeyEvent(event)
     }
 
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (::surfaceView.isInitialized && pointerCaptureBridge != null) {
+            surfaceView.getLocationInWindow(surfaceWindowLocation)
+            val localEvent = MotionEvent.obtain(ev)
+            try {
+                localEvent.offsetLocation(
+                    -surfaceWindowLocation[0].toFloat(),
+                    -surfaceWindowLocation[1].toFloat()
+                )
+                if (pointerCaptureBridge?.handleGenericMotionEvent(localEvent) == true) {
+                    return true
+                }
+            } finally {
+                localEvent.recycle()
+            }
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         applyStorageRoot()
         enableImmersiveMode()
         renderHandler.post {
@@ -835,11 +984,14 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onPause() {
+        isActivityResumed = false
         runOnRenderThreadSync(1500L) {
             renderResumed = false
             stopRenderFrameOnThread()
             BbeNativeBridge.studioAutoSave()
         }
+        pointerCaptureBridge?.releaseCapture()
+        lastWantsPointerCapture = false
         toggleSoftKeyboard(false)
         lastWantsKeyboard = false
         lastWantsMultiline = false
@@ -855,6 +1007,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onDestroy() {
         isActivityDestroyed = true
+        pointerCaptureBridge?.detach()
+        pointerCaptureBridge = null
         ioExecutor.shutdownNow()
         surfaceView.holder.removeCallback(this)
         runOnRenderThreadSync(1500L) {
@@ -885,6 +1039,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun handleBackAction() {
+        if (pointerCaptureBridge?.isCaptured() == true ||
+            (::surfaceView.isInitialized && surfaceView.hasPointerCapture())
+        ) {
+            pointerCaptureBridge?.releaseCapture()
+            lastWantsPointerCapture = false
+        }
         if (imeWasVisible || lastWantsKeyboard) {
             BbeNativeBridge.studioClearTextFocus()
             lastWantsKeyboard = false
@@ -900,6 +1060,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        pointerCaptureBridge?.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             enableImmersiveMode()
         }

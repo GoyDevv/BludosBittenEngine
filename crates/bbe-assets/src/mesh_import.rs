@@ -1,11 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
-use std::io::Read;
 use std::path::Path;
 
 use bbe_core::{Mat3, Mat4, Quat, Vec3};
-use flate2::read::{GzDecoder, ZlibDecoder};
 
 const GLB_MAGIC: u32 = 0x4654_6C67;
 const GLB_VERSION: u32 = 2;
@@ -176,20 +174,41 @@ pub struct ImportedBone {
     pub inverse_bind_matrix: [f32; 16],
 }
 
+impl Default for ImportedBone {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            node_index: 0,
+            parent_bone: None,
+            translation: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            length: 0.0,
+            inverse_bind_matrix: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedSkeleton {
     pub name: String,
     pub bones: Vec<ImportedBone>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum ImportedAnimInterpolation {
+    #[default]
     Linear,
     Step,
     CubicSpline,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ImportedAnimChannel {
     pub target_node: usize,
     pub target_name: String,
@@ -221,6 +240,22 @@ pub struct ImportedSceneNode {
     pub custom_properties: BTreeMap<String, String>,
 }
 
+impl Default for ImportedSceneNode {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            parent: None,
+            translation: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            submesh_indices: Vec::new(),
+            light_index: None,
+            skin_index: None,
+            custom_properties: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedScene {
     pub root_name: String,
@@ -238,7 +273,7 @@ pub struct ImportedScene {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ImportedMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -249,6 +284,10 @@ pub struct ImportedMesh {
     pub bounds_max: [f32; 3],
     pub material: Option<ImportedMaterial>,
     pub embedded_textures: Vec<ExtractedTexture>,
+    pub skin_joints: Vec<[u16; 4]>,
+    pub skin_weights: Vec<[u8; 4]>,
+    pub bind_positions: Vec<[f32; 3]>,
+    pub bind_normals: Vec<[f32; 3]>,
 }
 
 impl ImportedMesh {
@@ -304,7 +343,7 @@ pub fn load_obj_file(path: &Path) -> Result<ImportedMesh, String> {
 }
 
 pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
-    let est_verts = (src.len() / 64).max(32);
+    let est_verts = (src.len() / 64).clamp(32, crate::import_guard::MAX_VERTICES);
     let mut raw_positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut raw_normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut raw_uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
@@ -389,6 +428,12 @@ pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<Impo
                     let out_idx = if let Some(&existing) = dedup.get(&key) {
                         existing
                     } else {
+                        crate::import_guard::checked_alloc_count(
+                            positions.len() + 1,
+                            std::mem::size_of::<[f32; 3]>(),
+                            crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                            "OBJ vertices",
+                        )?;
                         let next_idx = u32::try_from(positions.len())
                             .map_err(|_| "mesh exceeds u32 vertex limit".to_string())?;
                         positions.push(raw_positions[v_idx]);
@@ -411,6 +456,13 @@ pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<Impo
                         line_idx + 1
                     ));
                 }
+                let new_indices = indices.len().saturating_add((face_verts.len() - 2).saturating_mul(3));
+                crate::import_guard::checked_alloc_count(
+                    new_indices,
+                    std::mem::size_of::<u32>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+                    "OBJ indices",
+                )?;
                 for k in 1..face_verts.len() - 1 {
                     indices.push(face_verts[0]);
                     indices.push(face_verts[k]);
@@ -451,6 +503,7 @@ pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<Impo
         bounds_max,
         material,
         embedded_textures,
+        ..Default::default()
     })
 }
 
@@ -467,16 +520,21 @@ fn resolve_obj_material(
 
     for lib in mtl_libs {
         let normalized = lib.replace('\\', "/");
-        let candidate = dir.join(&normalized);
-        let mtl_path = if candidate.is_file() {
+        let mtl_path = if let Some(candidate) =
+            crate::import_guard::safe_resolve_companion_path(dir, lib).filter(|p| p.is_file())
+        {
             candidate
-        } else if let Some(file_name) = Path::new(&normalized).file_name() {
-            let fallback = dir.join(file_name);
-            if fallback.is_file() {
-                fallback
-            } else {
+        } else if !normalized.contains("..") {
+            let Some(file_name) = Path::new(&normalized).file_name().and_then(|s| s.to_str()) else {
                 continue;
-            }
+            };
+            let Some(fallback) =
+                crate::import_guard::safe_resolve_companion_path(dir, file_name)
+                    .filter(|p| p.is_file())
+            else {
+                continue;
+            };
+            fallback
         } else {
             continue;
         };
@@ -620,16 +678,15 @@ fn load_external_texture_if_exists(
     if let Some(&existing) = path_to_idx.get(&cache_key) {
         return Some(existing);
     }
-    let full = base_dir.join(&normalized);
-    let target = if full.is_file() {
+    let target = if let Some(full) =
+        crate::import_guard::safe_resolve_companion_path(base_dir, rel_path)
+            .filter(|p| p.is_file())
+    {
         full
-    } else if let Some(fname) = Path::new(&normalized).file_name() {
-        let fallback = base_dir.join(fname);
-        if fallback.is_file() {
-            fallback
-        } else {
-            return None;
-        }
+    } else if !normalized.contains("..") {
+        let fname = Path::new(&normalized).file_name()?.to_str()?;
+        crate::import_guard::safe_resolve_companion_path(base_dir, fname)
+            .filter(|p| p.is_file())?
     } else {
         return None;
     };
@@ -919,7 +976,11 @@ fn parse_gltf_to_json_and_buffers(
                         format!("glTF external buffer '{uri}' requires base_dir")
                     })?;
                     let decoded_rel = percent_decode(uri);
-                    let bin_path = dir.join(decoded_rel);
+                    let bin_path =
+                        crate::import_guard::safe_resolve_companion_path(dir, &decoded_rel)
+                            .ok_or_else(|| {
+                                format!("glTF external buffer path '{uri}' escapes model directory")
+                            })?;
                     let data = std::fs::read(&bin_path)
                         .map_err(|e| format!("failed to read glTF buffer '{uri}': {e}"))?;
                     buffers.push(data);
@@ -1076,8 +1137,19 @@ pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
             on_progress(0.20, "Reading FBX file");
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read FBX file: {e}"))?;
-            on_progress(0.50, "Parsing FBX geometry");
-            wrap_single_mesh_as_scene(root_name, load_fbx_bytes(&bytes)?)
+            on_progress(0.50, "Parsing FBX scene");
+            match crate::fbx_scene::load_fbx_scene_bytes(&bytes, path.parent()) {
+                Ok(mut fbx_scene) => {
+                    if fbx_scene.root_name.is_empty() || fbx_scene.root_name == "Model" {
+                        fbx_scene.root_name = root_name;
+                    }
+                    fbx_scene
+                }
+                Err(scene_err) => match load_fbx_bytes(&bytes) {
+                    Ok(mesh) => wrap_single_mesh_as_scene(root_name, mesh),
+                    Err(_) => return Err(scene_err),
+                },
+            }
         }
         "stl" => {
             on_progress(0.20, "Reading STL file");
@@ -1188,6 +1260,7 @@ fn wrap_single_mesh_as_scene(root_name: String, mut mesh: ImportedMesh) -> Impor
         light_index: None,
         skin_index: None,
         custom_properties: BTreeMap::new(),
+        ..Default::default()
     }];
 
     ImportedScene {
@@ -1223,7 +1296,7 @@ pub fn load_obj_scene_str_with_base(
     base_dir: Option<&Path>,
     root_name: &str,
 ) -> Result<ImportedScene, String> {
-    let est_verts = (src.len() / 64).max(32);
+    let est_verts = (src.len() / 64).clamp(32, crate::import_guard::MAX_VERTICES);
     let mut raw_positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut raw_normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut raw_uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
@@ -1341,6 +1414,12 @@ pub fn load_obj_scene_str_with_base(
                     let out_idx = if let Some(&existing) = bucket.dedup.get(&key) {
                         existing
                     } else {
+                        crate::import_guard::checked_alloc_count(
+                            bucket.positions.len() + 1,
+                            std::mem::size_of::<[f32; 3]>(),
+                            crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                            "OBJ scene vertices",
+                        )?;
                         let next_idx = u32::try_from(bucket.positions.len())
                             .map_err(|_| "mesh exceeds u32 vertex limit".to_string())?;
                         bucket.positions.push(raw_positions[v_idx]);
@@ -1365,6 +1444,16 @@ pub fn load_obj_scene_str_with_base(
                         line_idx + 1
                     ));
                 }
+                let new_indices = bucket
+                    .indices
+                    .len()
+                    .saturating_add((face_verts.len() - 2).saturating_mul(3));
+                crate::import_guard::checked_alloc_count(
+                    new_indices,
+                    std::mem::size_of::<u32>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+                    "OBJ scene indices",
+                )?;
                 for k in 1..face_verts.len() - 1 {
                     bucket.indices.push(face_verts[0]);
                     bucket.indices.push(face_verts[k]);
@@ -1384,16 +1473,22 @@ pub fn load_obj_scene_str_with_base(
     if let Some(dir) = base_dir {
         for lib in &mtl_libs {
             let normalized = lib.replace('\\', "/");
-            let candidate = dir.join(&normalized);
-            let mtl_path = if candidate.is_file() {
+            let mtl_path = if let Some(candidate) =
+                crate::import_guard::safe_resolve_companion_path(dir, lib).filter(|p| p.is_file())
+            {
                 candidate
-            } else if let Some(file_name) = Path::new(&normalized).file_name() {
-                let fallback = dir.join(file_name);
-                if fallback.is_file() {
-                    fallback
-                } else {
+            } else if !normalized.contains("..") {
+                let Some(file_name) = Path::new(&normalized).file_name().and_then(|s| s.to_str())
+                else {
                     continue;
-                }
+                };
+                let Some(fallback) =
+                    crate::import_guard::safe_resolve_companion_path(dir, file_name)
+                        .filter(|p| p.is_file())
+                else {
+                    continue;
+                };
+                fallback
             } else {
                 continue;
             };
@@ -1488,6 +1583,7 @@ pub fn load_obj_scene_str_with_base(
                 bounds_max,
                 material: None,
                 embedded_textures: Vec::new(),
+                ..Default::default()
             },
             material_index,
             pivot_offset: [0.0, 0.0, 0.0],
@@ -1502,6 +1598,7 @@ pub fn load_obj_scene_str_with_base(
             light_index: None,
             skin_index: None,
             custom_properties: BTreeMap::new(),
+            ..Default::default()
         });
     }
 
@@ -1539,6 +1636,17 @@ struct MeshBuilder {
     indices: Vec<u32>,
     material: Option<ImportedMaterial>,
     embedded_textures: Vec<ExtractedTexture>,
+    skin_joints: Vec<[u16; 4]>,
+    skin_weights: Vec<[u8; 4]>,
+    bind_positions: Vec<[f32; 3]>,
+    bind_normals: Vec<[f32; 3]>,
+}
+
+struct PrimitiveSkinData<'a> {
+    joints: &'a [[u16; 4]],
+    weights: &'a [[u8; 4]],
+    bind_positions: &'a [[f32; 3]],
+    bind_normals: &'a [[f32; 3]],
 }
 
 impl MeshBuilder {
@@ -1551,6 +1659,10 @@ impl MeshBuilder {
             indices: Vec::new(),
             material: None,
             embedded_textures: Vec::new(),
+            skin_joints: Vec::new(),
+            skin_weights: Vec::new(),
+            bind_positions: Vec::new(),
+            bind_normals: Vec::new(),
         }
     }
 
@@ -1574,6 +1686,69 @@ impl MeshBuilder {
             }
         } else if !self.colors.is_empty() {
             self.colors.resize(prev_verts + vert_count, [1.0, 1.0, 1.0]);
+        }
+    }
+
+    fn push_skin_data(
+        &mut self,
+        prim_skin: Option<PrimitiveSkinData<'_>>,
+        prev_verts: usize,
+        vert_count: usize,
+    ) {
+        let target_len = prev_verts + vert_count;
+        if let Some(sd) = prim_skin {
+            if self.skin_joints.len() < prev_verts {
+                let start = self.skin_joints.len();
+                self.skin_joints.resize(prev_verts, [0; 4]);
+                self.skin_weights.resize(prev_verts, [255, 0, 0, 0]);
+                let pos_end = prev_verts.min(self.positions.len());
+                if start < pos_end {
+                    self.bind_positions.extend_from_slice(&self.positions[start..pos_end]);
+                }
+                self.bind_positions.resize(prev_verts, [0.0, 0.0, 0.0]);
+                let norm_end = prev_verts.min(self.normals.len());
+                if start < norm_end {
+                    self.bind_normals.extend_from_slice(&self.normals[start..norm_end]);
+                }
+                self.bind_normals.resize(prev_verts, [0.0, 1.0, 0.0]);
+            }
+            let copy_len = vert_count
+                .min(sd.joints.len())
+                .min(sd.weights.len())
+                .min(sd.bind_positions.len())
+                .min(sd.bind_normals.len());
+            self.skin_joints.extend_from_slice(&sd.joints[..copy_len]);
+            self.skin_weights.extend_from_slice(&sd.weights[..copy_len]);
+            self.bind_positions.extend_from_slice(&sd.bind_positions[..copy_len]);
+            self.bind_normals.extend_from_slice(&sd.bind_normals[..copy_len]);
+            if copy_len < vert_count {
+                let pad_start = prev_verts + copy_len;
+                self.skin_joints.resize(target_len, [0; 4]);
+                self.skin_weights.resize(target_len, [255, 0, 0, 0]);
+                let pos_end = target_len.min(self.positions.len());
+                if pad_start < pos_end {
+                    self.bind_positions.extend_from_slice(&self.positions[pad_start..pos_end]);
+                }
+                self.bind_positions.resize(target_len, [0.0, 0.0, 0.0]);
+                let norm_end = target_len.min(self.normals.len());
+                if pad_start < norm_end {
+                    self.bind_normals.extend_from_slice(&self.normals[pad_start..norm_end]);
+                }
+                self.bind_normals.resize(target_len, [0.0, 1.0, 0.0]);
+            }
+        } else if !self.skin_joints.is_empty() {
+            self.skin_joints.resize(target_len, [0; 4]);
+            self.skin_weights.resize(target_len, [255, 0, 0, 0]);
+            let pos_end = target_len.min(self.positions.len());
+            if prev_verts < pos_end {
+                self.bind_positions.extend_from_slice(&self.positions[prev_verts..pos_end]);
+            }
+            self.bind_positions.resize(target_len, [0.0, 0.0, 0.0]);
+            let norm_end = target_len.min(self.normals.len());
+            if prev_verts < norm_end {
+                self.bind_normals.extend_from_slice(&self.normals[prev_verts..norm_end]);
+            }
+            self.bind_normals.resize(target_len, [0.0, 1.0, 0.0]);
         }
     }
 
@@ -1601,6 +1776,28 @@ impl MeshBuilder {
         prim_normals: Option<&[[f32; 3]]>,
         prim_uvs: &[[f32; 2]],
         prim_colors: Option<&[[f32; 3]]>,
+        prim_indices: &[u32],
+        world: Mat4,
+    ) -> Result<(), String> {
+        self.append_transformed_with_colors_and_skin(
+            prim_positions,
+            prim_normals,
+            prim_uvs,
+            prim_colors,
+            None,
+            prim_indices,
+            world,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_transformed_with_colors_and_skin(
+        &mut self,
+        prim_positions: &[[f32; 3]],
+        prim_normals: Option<&[[f32; 3]]>,
+        prim_uvs: &[[f32; 2]],
+        prim_colors: Option<&[[f32; 3]]>,
+        prim_skin: Option<PrimitiveSkinData<'_>>,
         prim_indices: &[u32],
         world: Mat4,
     ) -> Result<(), String> {
@@ -1640,6 +1837,7 @@ impl MeshBuilder {
                     .resize(self.positions.len(), [0.0, 0.0]);
             }
             self.push_colors(prim_colors, prev_verts, vert_count);
+            self.push_skin_data(prim_skin, prev_verts, vert_count);
             for tri in prim_indices.chunks_exact(3) {
                 let (i0, i1, i2) = if flip_winding {
                     (tri[0], tri[2], tri[1])
@@ -1693,6 +1891,7 @@ impl MeshBuilder {
             self.uvs.resize(self.positions.len(), [0.0, 0.0]);
         }
         self.push_colors(prim_colors, prev_verts, vert_count);
+        self.push_skin_data(prim_skin, prev_verts, vert_count);
         for idx in tri_indices {
             let shifted = base_vertex
                 .checked_add(idx)
@@ -1717,6 +1916,10 @@ impl MeshBuilder {
             bounds_max,
             material: self.material,
             embedded_textures: self.embedded_textures,
+            skin_joints: self.skin_joints,
+            skin_weights: self.skin_weights,
+            bind_positions: self.bind_positions,
+            bind_normals: self.bind_normals,
         })
     }
 }
@@ -2308,8 +2511,10 @@ fn extract_gltf_all_materials_and_textures(
                 if !decoded_rel.is_empty() {
                     image_to_rel_path[img_idx] = Some(decoded_rel.clone());
                     if let Some(dir) = base_dir {
-                        let candidate = dir.join(&decoded_rel);
-                        if candidate.is_file() {
+                        if let Some(candidate) =
+                            crate::import_guard::safe_resolve_companion_path(dir, &decoded_rel)
+                                .filter(|p| p.is_file())
+                        {
                             if let Ok(data) = std::fs::read(&candidate) {
                                 let ext =
                                     detect_image_extension(&data, mime, Some(&decoded_rel));
@@ -2853,6 +3058,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 light_index: None,
                 skin_index: None,
                 custom_properties,
+                ..Default::default()
             });
         }
     }
@@ -3060,6 +3266,7 @@ fn traverse_gltf_scene_node(
             light_index: None,
             skin_index: node_skin_index,
             custom_properties,
+            ..Default::default()
         });
         idx
     } else if is_skinned {
@@ -3074,6 +3281,7 @@ fn traverse_gltf_scene_node(
             light_index,
             skin_index: None,
             custom_properties: custom_properties.clone(),
+            ..Default::default()
         });
         out_nodes.push(ImportedSceneNode {
             name: node_name,
@@ -3085,6 +3293,7 @@ fn traverse_gltf_scene_node(
             light_index: None,
             skin_index: node_skin_index,
             custom_properties,
+            ..Default::default()
         });
         idx
     } else {
@@ -3099,6 +3308,7 @@ fn traverse_gltf_scene_node(
             light_index,
             skin_index: None,
             custom_properties,
+            ..Default::default()
         });
         idx
     };
@@ -3369,6 +3579,10 @@ fn emit_gltf_mesh_submeshes(
             buffers,
         )?;
 
+        let mut skin_joints = Vec::new();
+        let mut skin_weights = Vec::new();
+        let mut bind_positions = Vec::new();
+        let mut bind_normals = Vec::new();
         if let Some(skin) = skin_opt {
             if let (Some(j_acc_idx), Some(w_acc_idx)) = (
                 attributes.get_usize("JOINTS_0"),
@@ -3383,7 +3597,17 @@ fn emit_gltf_mesh_submeshes(
                     .get_usize("WEIGHTS_1")
                     .and_then(|idx| read_weights_accessor(idx, accessors, buffer_views, buffers).ok());
                 if joints.len() == vert_count && weights.len() == vert_count {
-                    apply_gltf_bind_pose_skinning(
+                    let raw_bind_positions = prim_positions.clone();
+                    let raw_bind_normals = explicit_normals
+                        .clone()
+                        .unwrap_or_else(|| compute_smooth_normals(&prim_positions, &tri_indices));
+                    let (packed_joints, packed_weights) = pack_gltf_skin_influences(
+                        &joints,
+                        &weights,
+                        joints1.as_deref(),
+                        weights1.as_deref(),
+                    );
+                    let (bind_scale, bind_offset) = apply_gltf_bind_pose_skinning(
                         &mut prim_positions,
                         explicit_normals.as_deref_mut(),
                         &mut tri_indices,
@@ -3394,6 +3618,16 @@ fn emit_gltf_mesh_submeshes(
                         skin,
                         node_worlds,
                     );
+                    let (ibm_positions, ibm_normals) = transform_bind_vertices_to_ibm_space(
+                        raw_bind_positions,
+                        raw_bind_normals,
+                        bind_scale,
+                        bind_offset,
+                    );
+                    skin_joints = packed_joints;
+                    skin_weights = packed_weights;
+                    bind_positions = ibm_positions;
+                    bind_normals = ibm_normals;
                     applied_any_skin = true;
                 }
             }
@@ -3432,6 +3666,10 @@ fn emit_gltf_mesh_submeshes(
                 bounds_max,
                 material: None,
                 embedded_textures: Vec::new(),
+                skin_joints,
+                skin_weights,
+                bind_positions,
+                bind_normals,
             },
             material_index,
             pivot_offset: [0.0, 0.0, 0.0],
@@ -3764,6 +4002,11 @@ fn emit_gltf_mesh(
         )?;
 
         let mut prim_world = world;
+        let mut skin_joints = Vec::new();
+        let mut skin_weights = Vec::new();
+        let mut bind_positions = Vec::new();
+        let mut bind_normals = Vec::new();
+        let mut has_skin_data = false;
         if let Some(skin) = skin_opt {
             if let (Some(j_acc_idx), Some(w_acc_idx)) = (
                 attributes.get_usize("JOINTS_0"),
@@ -3778,7 +4021,17 @@ fn emit_gltf_mesh(
                     .get_usize("WEIGHTS_1")
                     .and_then(|idx| read_weights_accessor(idx, accessors, buffer_views, buffers).ok());
                 if joints.len() == vert_count && weights.len() == vert_count {
-                    apply_gltf_bind_pose_skinning(
+                    let raw_bind_positions = prim_positions.clone();
+                    let raw_bind_normals = prim_normals
+                        .clone()
+                        .unwrap_or_else(|| compute_smooth_normals(&prim_positions, &tri_indices));
+                    let (packed_joints, packed_weights) = pack_gltf_skin_influences(
+                        &joints,
+                        &weights,
+                        joints1.as_deref(),
+                        weights1.as_deref(),
+                    );
+                    let (bind_scale, bind_offset) = apply_gltf_bind_pose_skinning(
                         &mut prim_positions,
                         prim_normals.as_deref_mut(),
                         &mut tri_indices,
@@ -3789,6 +4042,17 @@ fn emit_gltf_mesh(
                         skin,
                         node_worlds,
                     );
+                    let (ibm_positions, ibm_normals) = transform_bind_vertices_to_ibm_space(
+                        raw_bind_positions,
+                        raw_bind_normals,
+                        bind_scale,
+                        bind_offset,
+                    );
+                    skin_joints = packed_joints;
+                    skin_weights = packed_weights;
+                    bind_positions = ibm_positions;
+                    bind_normals = ibm_normals;
+                    has_skin_data = true;
                     prim_world = Mat4::IDENTITY;
                 }
             }
@@ -3804,11 +4068,23 @@ fn emit_gltf_mesh(
             None
         };
 
-        builder.append_transformed_with_colors(
+        let prim_skin = if has_skin_data {
+            Some(PrimitiveSkinData {
+                joints: &skin_joints,
+                weights: &skin_weights,
+                bind_positions: &bind_positions,
+                bind_normals: &bind_normals,
+            })
+        } else {
+            None
+        };
+
+        builder.append_transformed_with_colors_and_skin(
             &prim_positions,
             prim_normals.as_deref(),
             &prim_uvs,
             prim_colors.as_deref(),
+            prim_skin,
             &tri_indices,
             prim_world,
         )?;
@@ -4029,8 +4305,22 @@ fn build_imported_skeletons(
             let world_m = node_worlds.get(ni).copied().unwrap_or(Mat4::IDENTITY);
             let local_m = if let Some(pbi) = parent_bones[bi] {
                 let p_world = node_worlds.get(skin.joints[pbi]).copied().unwrap_or(Mat4::IDENTITY);
-                if p_world.determinant().abs() > 1e-8 {
-                    p_world.inverse() * world_m
+                let sx = p_world.x_axis.truncate().length();
+                let sy = p_world.y_axis.truncate().length();
+                let sz = p_world.z_axis.truncate().length();
+                let scale_cube = sx * sy * sz;
+                let det_abs = p_world.determinant().abs();
+                if scale_cube.is_finite()
+                    && scale_cube > 0.0
+                    && det_abs > 1e-24
+                    && (det_abs / scale_cube) > 1e-6
+                {
+                    let inv = p_world.inverse();
+                    if inv.is_finite() {
+                        inv * world_m
+                    } else {
+                        world_m
+                    }
                 } else {
                     world_m
                 }
@@ -4057,6 +4347,7 @@ fn build_imported_skeletons(
                 scale,
                 length,
                 inverse_bind_matrix: ibm,
+                ..Default::default()
             });
         }
         out.push(ImportedSkeleton {
@@ -4198,6 +4489,7 @@ fn parse_gltf_animations(
                 duration_secs: ch_dur,
                 times,
                 values,
+                ..Default::default()
             });
         }
         if !channels.is_empty() {
@@ -4635,6 +4927,143 @@ fn compute_bind_pose_offset_correction(
     }
 }
 
+fn pack_gltf_skin_influences(
+    joints0: &[[u16; 4]],
+    weights0: &[[f32; 4]],
+    joints1: Option<&[[u16; 4]]>,
+    weights1: Option<&[[f32; 4]]>,
+) -> (Vec<[u16; 4]>, Vec<[u8; 4]>) {
+    let vert_count = joints0.len().min(weights0.len());
+    let has_second = joints1
+        .zip(weights1)
+        .is_some_and(|(j1, w1)| j1.len() >= vert_count && w1.len() >= vert_count);
+    let mut out_joints = Vec::with_capacity(vert_count);
+    let mut out_weights = Vec::with_capacity(vert_count);
+
+    for v in 0..vert_count {
+        let jv0 = joints0[v];
+        let wv0 = weights0[v];
+        let mut selected: [(u16, f32); 4] = if has_second {
+            let jv1 = joints1.unwrap()[v];
+            let wv1 = weights1.unwrap()[v];
+            let mut all = [
+                (jv0[0], if wv0[0].is_finite() && wv0[0] > 0.0 { wv0[0] } else { 0.0 }),
+                (jv0[1], if wv0[1].is_finite() && wv0[1] > 0.0 { wv0[1] } else { 0.0 }),
+                (jv0[2], if wv0[2].is_finite() && wv0[2] > 0.0 { wv0[2] } else { 0.0 }),
+                (jv0[3], if wv0[3].is_finite() && wv0[3] > 0.0 { wv0[3] } else { 0.0 }),
+                (jv1[0], if wv1[0].is_finite() && wv1[0] > 0.0 { wv1[0] } else { 0.0 }),
+                (jv1[1], if wv1[1].is_finite() && wv1[1] > 0.0 { wv1[1] } else { 0.0 }),
+                (jv1[2], if wv1[2].is_finite() && wv1[2] > 0.0 { wv1[2] } else { 0.0 }),
+                (jv1[3], if wv1[3].is_finite() && wv1[3] > 0.0 { wv1[3] } else { 0.0 }),
+            ];
+            all.sort_by(|a, b| b.1.total_cmp(&a.1));
+            [all[0], all[1], all[2], all[3]]
+        } else {
+            [
+                (jv0[0], if wv0[0].is_finite() && wv0[0] > 0.0 { wv0[0] } else { 0.0 }),
+                (jv0[1], if wv0[1].is_finite() && wv0[1] > 0.0 { wv0[1] } else { 0.0 }),
+                (jv0[2], if wv0[2].is_finite() && wv0[2] > 0.0 { wv0[2] } else { 0.0 }),
+                (jv0[3], if wv0[3].is_finite() && wv0[3] > 0.0 { wv0[3] } else { 0.0 }),
+            ]
+        };
+
+        let w_sum = selected[0].1 + selected[1].1 + selected[2].1 + selected[3].1;
+        if !w_sum.is_finite() || w_sum <= 1e-6 {
+            out_joints.push([0, 0, 0, 0]);
+            out_weights.push([255, 0, 0, 0]);
+            continue;
+        }
+
+        let inv_sum = 1.0 / w_sum;
+        let mut floors = [0u16; 4];
+        let mut rems = [0.0f32; 4];
+        let mut sum = 0u16;
+        for k in 0..4 {
+            let scaled = (selected[k].1 * inv_sum * 255.0).clamp(0.0, 255.0);
+            let f = scaled.floor();
+            floors[k] = f as u16;
+            rems[k] = scaled - f;
+            sum += floors[k];
+        }
+
+        if sum < 255 {
+            let mut order = [0usize, 1, 2, 3];
+            order.sort_by(|&a, &b| {
+                rems[b]
+                    .total_cmp(&rems[a])
+                    .then_with(|| selected[b].1.total_cmp(&selected[a].1))
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut idx = 0usize;
+            while sum < 255 {
+                let slot = order[idx % 4];
+                if floors[slot] < 255 {
+                    floors[slot] += 1;
+                    sum += 1;
+                }
+                idx += 1;
+            }
+        } else if sum > 255 {
+            while sum > 255 {
+                let mut max_slot = 0usize;
+                for k in 1..4 {
+                    if floors[k] > floors[max_slot] {
+                        max_slot = k;
+                    }
+                }
+                floors[max_slot] -= 1;
+                sum -= 1;
+            }
+        }
+
+        for k in 0..4 {
+            if floors[k] == 0 {
+                selected[k].0 = 0;
+            }
+        }
+
+        out_joints.push([
+            selected[0].0,
+            selected[1].0,
+            selected[2].0,
+            selected[3].0,
+        ]);
+        out_weights.push([
+            floors[0] as u8,
+            floors[1] as u8,
+            floors[2] as u8,
+            floors[3] as u8,
+        ]);
+    }
+
+    (out_joints, out_weights)
+}
+
+fn transform_bind_vertices_to_ibm_space(
+    mut raw_positions: Vec<[f32; 3]>,
+    mut raw_normals: Vec<[f32; 3]>,
+    bind_scale: Vec3,
+    bind_offset: Vec3,
+) -> (Vec<[f32; 3]>, Vec<[f32; 3]>) {
+    let identity_transform = bind_scale == Vec3::ONE && bind_offset == Vec3::ZERO;
+    if identity_transform {
+        for n in &mut raw_normals {
+            *n = normalize3(*n);
+        }
+        return (raw_positions, raw_normals);
+    }
+    for p in &mut raw_positions {
+        *p = (Vec3::from(*p) * bind_scale + bind_offset).to_array();
+    }
+    let inv_sx = if bind_scale.x.abs() > 1e-6 { 1.0 / bind_scale.x } else { 1.0 };
+    let inv_sy = if bind_scale.y.abs() > 1e-6 { 1.0 / bind_scale.y } else { 1.0 };
+    let inv_sz = if bind_scale.z.abs() > 1e-6 { 1.0 / bind_scale.z } else { 1.0 };
+    for n in &mut raw_normals {
+        *n = normalize3([n[0] * inv_sx, n[1] * inv_sy, n[2] * inv_sz]);
+    }
+    (raw_positions, raw_normals)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_gltf_bind_pose_skinning(
     positions: &mut [[f32; 3]],
@@ -4646,7 +5075,7 @@ fn apply_gltf_bind_pose_skinning(
     weights1: Option<&[[f32; 4]]>,
     skin: &SkinDef,
     node_worlds: &[Mat4],
-) {
+) -> (Vec3, Vec3) {
     let (bind_scale, bind_offset) = compute_bind_pose_offset_correction(
         positions,
         joints,
@@ -4742,16 +5171,32 @@ fn apply_gltf_bind_pose_skinning(
             .to_array();
         let m3 = Mat3::from_mat4(m_skin) * bind_scale_mat;
         let det = m3.determinant();
-        if det < 0.0 {
+        let max_col_len = m3
+            .x_axis
+            .length()
+            .max(m3.y_axis.length())
+            .max(m3.z_axis.length());
+        let (m3_norm, norm_det) = if max_col_len.is_finite() && max_col_len > 0.0 {
+            let inv_s = max_col_len.recip();
+            let mn = Mat3::from_cols(m3.x_axis * inv_s, m3.y_axis * inv_s, m3.z_axis * inv_s);
+            (mn, mn.determinant())
+        } else {
+            (m3, 0.0)
+        };
+        if norm_det < 0.0 || det < 0.0 {
             neg_det_verts[v] = true;
         }
         if let Some(ref mut norms) = normals {
-            let normal_mat = if det.abs() > 1e-10 {
-                let inv_t = m3.inverse().transpose();
-                if det < 0.0 {
-                    inv_t * -1.0
+            let normal_mat = if norm_det.abs() > 1e-6 && det.abs() > 1e-24 {
+                let inv_t = m3_norm.inverse().transpose();
+                if inv_t.is_finite() {
+                    if norm_det < 0.0 || det < 0.0 {
+                        inv_t * -1.0
+                    } else {
+                        inv_t
+                    }
                 } else {
-                    inv_t
+                    m3
                 }
             } else {
                 m3
@@ -4780,6 +5225,7 @@ fn apply_gltf_bind_pose_skinning(
             tri.swap(1, 2);
         }
     }
+    (bind_scale, bind_offset)
 }
 
 fn parse_buffer_views(root: &JsonValue) -> Result<Vec<BufferViewDef>, String> {
@@ -5384,6 +5830,25 @@ fn read_joints_accessor(
             }
             Ok(out)
         }
+        COMPONENT_UNSIGNED_INT => {
+            let (bin_data, start, stride, count) =
+                accessor_slice_params(acc_idx, accessors, buffer_views, buffers, 16)?;
+            let bytes = bin_data.as_ref();
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                let off = start + i * stride;
+                let j0 = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+                    .min(u32::from(u16::MAX)) as u16;
+                let j1 = u32::from_le_bytes([bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]])
+                    .min(u32::from(u16::MAX)) as u16;
+                let j2 = u32::from_le_bytes([bytes[off + 8], bytes[off + 9], bytes[off + 10], bytes[off + 11]])
+                    .min(u32::from(u16::MAX)) as u16;
+                let j3 = u32::from_le_bytes([bytes[off + 12], bytes[off + 13], bytes[off + 14], bytes[off + 15]])
+                    .min(u32::from(u16::MAX)) as u16;
+                out.push([j0, j1, j2, j3]);
+            }
+            Ok(out)
+        }
         other => Err(format!("unsupported glTF JOINTS_0 componentType: {other}")),
     }
 }
@@ -5872,20 +6337,23 @@ fn parse_fbx_binary_prop(
                 b'd' | b'l' => 8usize,
                 _ => unreachable!(),
             };
+            crate::import_guard::checked_alloc_count(
+                array_len,
+                elem_size,
+                crate::import_guard::MAX_DECOMPRESSED_BYTES as usize,
+                "FBX array",
+            )?;
             let expected_bytes = array_len
                 .checked_mul(elem_size)
                 .ok_or_else(|| "FBX array byte size overflow".to_string())?;
 
             let decoded: Vec<u8> = match encoding {
                 0 => raw_slice.to_vec(),
-                1 => {
-                    let mut decoder = ZlibDecoder::new(raw_slice);
-                    let mut out = Vec::with_capacity(expected_bytes.min(16 * 1024 * 1024));
-                    decoder
-                        .read_to_end(&mut out)
-                        .map_err(|e| format!("FBX zlib decompression failed: {e}"))?;
-                    out
-                }
+                1 => crate::import_guard::read_bounded_zlib(
+                    raw_slice,
+                    crate::import_guard::MAX_DECOMPRESSED_BYTES,
+                )
+                .map_err(|e| format!("FBX zlib decompression failed: {e}"))?,
                 other => return Err(format!("unsupported FBX array encoding: {other}")),
             };
 
@@ -7172,10 +7640,19 @@ fn stl_z_up_to_y_up(v: [f32; 3]) -> [f32; 3] {
 }
 
 fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, String> {
-    let mut positions = Vec::with_capacity(tri_count * 3);
-    let mut normals = Vec::with_capacity(tri_count * 3);
-    let mut uvs = Vec::with_capacity(tri_count * 3);
-    let mut indices = Vec::with_capacity(tri_count * 3);
+    let vert_count = tri_count
+        .checked_mul(3)
+        .ok_or_else(|| "STL triangle count overflow".to_string())?;
+    let vert_count = crate::import_guard::checked_alloc_count(
+        vert_count,
+        std::mem::size_of::<[f32; 3]>(),
+        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+        "STL vertices",
+    )?;
+    let mut positions = Vec::with_capacity(vert_count);
+    let mut normals = Vec::with_capacity(vert_count);
+    let mut uvs = Vec::with_capacity(vert_count);
+    let mut indices = Vec::with_capacity(vert_count);
 
     for i in 0..tri_count {
         let off = 84 + i * 50;
@@ -7233,11 +7710,12 @@ fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, Stri
         bounds_max,
         material: None,
         embedded_textures: Vec::new(),
+        ..Default::default()
     })
 }
 
 fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
-    let est_verts = (src.len() / 56).max(32);
+    let est_verts = (src.len() / 56).clamp(32, crate::import_guard::MAX_VERTICES);
     let mut positions = Vec::with_capacity(est_verts);
     let mut normals = Vec::with_capacity(est_verts);
     let mut uvs = Vec::with_capacity(est_verts);
@@ -7313,6 +7791,7 @@ fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
         bounds_max,
         material: None,
         embedded_textures: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -7562,18 +8041,35 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
     let est_verts: usize = elements
         .iter()
         .filter(|e| e.name == "vertex")
-        .map(|e| e.count)
-        .sum();
+        .try_fold(0usize, |acc, e| acc.checked_add(e.count))
+        .ok_or_else(|| "PLY vertex count overflow".to_string())?;
     let est_faces: usize = elements
         .iter()
         .filter(|e| e.name == "face")
-        .map(|e| e.count)
-        .sum();
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
-    let mut colors: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
-    let mut indices: Vec<u32> = Vec::with_capacity(est_faces.saturating_mul(3));
+        .try_fold(0usize, |acc, e| acc.checked_add(e.count))
+        .ok_or_else(|| "PLY face count overflow".to_string())?;
+    crate::import_guard::checked_alloc_count(
+        est_verts,
+        std::mem::size_of::<[f32; 3]>(),
+        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+        "PLY vertices",
+    )?;
+    let est_indices = est_faces
+        .checked_mul(3)
+        .ok_or_else(|| "PLY face count overflow".to_string())?;
+    crate::import_guard::checked_alloc_count(
+        est_indices,
+        std::mem::size_of::<u32>(),
+        crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+        "PLY indices",
+    )?;
+    let cap_verts = est_verts.min(bytes.len());
+    let cap_indices = est_indices.min(bytes.len());
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(cap_verts);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(cap_verts);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(cap_verts);
+    let mut colors: Vec<[f32; 3]> = Vec::with_capacity(cap_verts);
+    let mut indices: Vec<u32> = Vec::with_capacity(cap_indices);
     let mut has_normals = false;
     let mut has_colors = false;
 
@@ -7711,7 +8207,14 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                                         !picked
                                     };
                                     if is_vert_list && cnt >= 3 {
-                                        let mut poly = Vec::with_capacity(cnt);
+                                        crate::import_guard::checked_alloc_count(
+                                            cnt,
+                                            std::mem::size_of::<u32>(),
+                                            crate::import_guard::MAX_INDICES
+                                                * std::mem::size_of::<u32>(),
+                                            "PLY face polygon",
+                                        )?;
+                                        let mut poly = Vec::with_capacity(cnt.min(toks.len()));
                                         for k in 0..cnt {
                                             let vi = toks
                                                 .get(t_idx + k)
@@ -7840,7 +8343,20 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                                     } else {
                                         !picked
                                     };
-                                    let mut poly = Vec::with_capacity(if is_vert_list { cnt } else { 0 });
+                                    if is_vert_list {
+                                        crate::import_guard::checked_alloc_count(
+                                            cnt,
+                                            std::mem::size_of::<u32>(),
+                                            crate::import_guard::MAX_INDICES
+                                                * std::mem::size_of::<u32>(),
+                                            "PLY face polygon",
+                                        )?;
+                                    }
+                                    let mut poly = Vec::with_capacity(if is_vert_list {
+                                        cnt.min(bytes.len())
+                                    } else {
+                                        0
+                                    });
                                     for _ in 0..cnt {
                                         let val = item_ty.read_bin(bytes, &mut cursor, le)? as u32;
                                         if is_vert_list {
@@ -7902,6 +8418,7 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
         bounds_max,
         material: None,
         embedded_textures: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -7952,11 +8469,27 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
     let face_count = counts_tokens[1]
         .parse::<usize>()
         .map_err(|_| "invalid OFF face count".to_string())?;
+    crate::import_guard::checked_alloc_count(
+        vert_count,
+        std::mem::size_of::<[f32; 3]>(),
+        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+        "OFF vertices",
+    )?;
+    let est_indices = face_count
+        .checked_mul(3)
+        .ok_or_else(|| "OFF face count overflow".to_string())?;
+    crate::import_guard::checked_alloc_count(
+        est_indices,
+        std::mem::size_of::<u32>(),
+        crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+        "OFF indices",
+    )?;
 
-    let mut positions = Vec::with_capacity(vert_count);
-    let mut normals = Vec::with_capacity(vert_count);
-    let mut uvs = Vec::with_capacity(vert_count);
-    let mut colors = Vec::with_capacity(vert_count);
+    let cap_verts = vert_count.min(src.len());
+    let mut positions = Vec::with_capacity(cap_verts);
+    let mut normals = Vec::with_capacity(cap_verts);
+    let mut uvs = Vec::with_capacity(cap_verts);
+    let mut colors = Vec::with_capacity(cap_verts);
     let mut parsed_normals = false;
     let mut parsed_colors = false;
 
@@ -8058,7 +8591,7 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         }
     }
 
-    let mut indices = Vec::with_capacity(face_count.saturating_mul(3));
+    let mut indices = Vec::with_capacity(est_indices.min(src.len()));
     for i in 0..face_count {
         let line = lines
             .next()
@@ -8072,6 +8605,12 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         if n < 3 || toks.len() < 1 + n {
             continue;
         }
+        crate::import_guard::checked_alloc_count(
+            n,
+            std::mem::size_of::<u32>(),
+            crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+            "OFF face polygon",
+        )?;
         let mut poly = Vec::with_capacity(n);
         for k in 0..n {
             let vi = toks[1 + k]
@@ -8106,6 +8645,7 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         bounds_max,
         material: None,
         embedded_textures: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -8600,6 +9140,12 @@ pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
                         .unwrap_or_default()
                 } else {
                     let tri_count = p_vals.len() / (input_stride * 3);
+                    crate::import_guard::checked_alloc_count(
+                        tri_count,
+                        std::mem::size_of::<usize>(),
+                        crate::import_guard::MAX_INDICES * std::mem::size_of::<usize>(),
+                        "COLLADA triangles",
+                    )?;
                     vec![3; tri_count]
                 };
                 polygons_idx_lists.push((vcounts, p_vals));
@@ -8608,11 +9154,19 @@ pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
             for (vcounts, p_vals) in polygons_idx_lists {
                 let mut cursor = 0usize;
                 for vc in vcounts {
-                    let needed = vc * input_stride;
-                    if cursor + needed > p_vals.len() || vc < 3 {
-                        cursor += needed;
+                    let Some(needed) = vc.checked_mul(input_stride) else {
+                        break;
+                    };
+                    if cursor.saturating_add(needed) > p_vals.len() || vc < 3 {
+                        cursor = cursor.saturating_add(needed);
                         continue;
                     }
+                    crate::import_guard::checked_alloc_count(
+                        prim_positions.len().saturating_add(vc),
+                        std::mem::size_of::<[f32; 3]>(),
+                        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                        "COLLADA vertices",
+                    )?;
                     let base = prim_positions.len() as u32;
                     for v_i in 0..vc {
                         let base_tok = cursor + v_i * input_stride;
@@ -8767,12 +9321,11 @@ pub fn load_blend_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
 
     let owned_decompressed;
     let raw: &[u8] = if bytes.starts_with(&[0x1F, 0x8B]) {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| format!("failed to decompress gzip .blend file: {e}"))?;
-        owned_decompressed = out;
+        owned_decompressed = crate::import_guard::read_bounded_gzip(
+            bytes,
+            crate::import_guard::MAX_DECOMPRESSED_BYTES,
+        )
+        .map_err(|e| format!("failed to decompress gzip .blend file: {e}"))?;
         &owned_decompressed
     } else {
         bytes
@@ -8869,7 +9422,13 @@ fn parse_blend_sdna(data: &[u8], ptr_size: usize, le: bool) -> Result<SdnaTable,
     pos += 4;
     let name_count = blend_read_u32(data, pos, le)? as usize;
     pos += 4;
-    let mut names = Vec::with_capacity(name_count);
+    crate::import_guard::checked_alloc_count(
+        name_count,
+        std::mem::size_of::<String>(),
+        crate::import_guard::MAX_DECOMPRESSED_BYTES as usize,
+        "BLEND SDNA names",
+    )?;
+    let mut names = Vec::with_capacity(name_count.min(data.len()));
     for _ in 0..name_count {
         let s = read_cstr(data, &mut pos)?;
         names.push(s);
@@ -8882,7 +9441,13 @@ fn parse_blend_sdna(data: &[u8], ptr_size: usize, le: bool) -> Result<SdnaTable,
     pos += 4;
     let type_count = blend_read_u32(data, pos, le)? as usize;
     pos += 4;
-    let mut types = Vec::with_capacity(type_count);
+    crate::import_guard::checked_alloc_count(
+        type_count,
+        std::mem::size_of::<String>(),
+        crate::import_guard::MAX_DECOMPRESSED_BYTES as usize,
+        "BLEND SDNA types",
+    )?;
+    let mut types = Vec::with_capacity(type_count.min(data.len()));
     for _ in 0..type_count {
         let s = read_cstr(data, &mut pos)?;
         types.push(s);
@@ -8893,7 +9458,7 @@ fn parse_blend_sdna(data: &[u8], ptr_size: usize, le: bool) -> Result<SdnaTable,
         return Err("DNA1 missing TLEN section".to_string());
     }
     pos += 4;
-    let mut type_lens = Vec::with_capacity(type_count);
+    let mut type_lens = Vec::with_capacity(type_count.min(data.len()));
     for _ in 0..type_count {
         let len = blend_read_u16(data, pos, le)? as usize;
         pos += 2;
@@ -8989,6 +9554,16 @@ fn extract_blend_mesh_verts(
                 let co_off = sdna.field_offset("MVert", "co").unwrap_or(0);
                 if mvert_size >= 12 {
                     let count = (blk.data.len() / mvert_size).min(blk.count as usize);
+                    if crate::import_guard::checked_alloc_count(
+                        count,
+                        std::mem::size_of::<[f32; 3]>(),
+                        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                        "BLEND vertices",
+                    )
+                    .is_err()
+                    {
+                        return Vec::new();
+                    }
                     let mut out = Vec::with_capacity(count);
                     for i in 0..count {
                         let off = i * mvert_size + co_off;
@@ -9022,6 +9597,16 @@ fn extract_blend_mesh_verts(
             le,
         ) {
             let count = pos_blk.data.len() / 12;
+            if crate::import_guard::checked_alloc_count(
+                count,
+                std::mem::size_of::<[f32; 3]>(),
+                crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                "BLEND vertices",
+            )
+            .is_err()
+            {
+                return Vec::new();
+            }
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = i * 12;
@@ -9069,6 +9654,16 @@ fn extract_blend_mesh_indices(
                 let lv_off = sdna.field_offset("MLoop", "v").unwrap_or(0);
 
                 let loop_count = ml_blk.data.len() / mloop_size.max(4);
+                if crate::import_guard::checked_alloc_count(
+                    loop_count,
+                    std::mem::size_of::<u32>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+                    "BLEND loop vertices",
+                )
+                .is_err()
+                {
+                    return Vec::new();
+                }
                 let mut loop_verts = Vec::with_capacity(loop_count);
                 for i in 0..loop_count {
                     let off = i * mloop_size + lv_off;
@@ -9086,7 +9681,11 @@ fn extract_blend_mesh_indices(
                     if off + tl_off + 4 <= mp_blk.data.len() {
                         let start = blend_read_u32(mp_blk.data, off + ls_off, le).unwrap_or(0) as usize;
                         let count = blend_read_u32(mp_blk.data, off + tl_off, le).unwrap_or(0) as usize;
-                        if count >= 3 && start + count <= loop_verts.len() {
+                        if count >= 3
+                            && start
+                                .checked_add(count)
+                                .is_some_and(|end| end <= loop_verts.len())
+                        {
                             let v0 = loop_verts[start];
                             for k in 1..(count - 1) {
                                 let v1 = loop_verts[start + k];
@@ -9131,6 +9730,16 @@ fn extract_blend_mesh_indices(
             ) {
                 let po_blk = &blocks[po_idx];
                 let po_count = po_blk.data.len() / 4;
+                if crate::import_guard::checked_alloc_count(
+                    po_count,
+                    std::mem::size_of::<usize>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<usize>(),
+                    "BLEND polygon offsets",
+                )
+                .is_err()
+                {
+                    return Vec::new();
+                }
                 let mut offsets = Vec::with_capacity(po_count);
                 for i in 0..po_count {
                     if let Ok(v) = blend_read_u32(po_blk.data, i * 4, le) {
@@ -9138,6 +9747,16 @@ fn extract_blend_mesh_indices(
                     }
                 }
                 let cv_count = cv_blk.data.len() / 4;
+                if crate::import_guard::checked_alloc_count(
+                    cv_count,
+                    std::mem::size_of::<u32>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+                    "BLEND corner vertices",
+                )
+                .is_err()
+                {
+                    return Vec::new();
+                }
                 let mut corners = Vec::with_capacity(cv_count);
                 for i in 0..cv_count {
                     if let Ok(v) = blend_read_u32(cv_blk.data, i * 4, le) {
@@ -12087,4 +12706,192 @@ Connections: {
         assert_eq!(scene.animations[0].channels[0].property, "translation");
         assert_eq!(scene.animations[0].channels[0].keyframe_count, 3);
     }
+    #[test]
+    fn gltf_rigged_mesh_populates_skin_weights_joints_and_bind_vertices() {
+        let mut bin = Vec::new();
+        for v in [
+            0.0f32, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let norm_off = bin.len();
+        for n in [
+            0.0f32, 0.0, 1.0,
+            0.0, 0.0, 1.0,
+            0.0, 0.0, 1.0,
+        ] {
+            bin.extend_from_slice(&n.to_le_bytes());
+        }
+        let j0_off = bin.len();
+        for j in [
+            0u16, 1, 2, 3,
+            1, 0, 0, 0,
+            0, 0, 0, 0,
+        ] {
+            bin.extend_from_slice(&j.to_le_bytes());
+        }
+        let w0_off = bin.len();
+        for w in [
+            0.25f32, 0.25, 0.25, 0.25,
+            0.20, 0.10, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ] {
+            bin.extend_from_slice(&w.to_le_bytes());
+        }
+        let j1_off = bin.len();
+        for j in [
+            4u16, 5, 0, 0,
+            2, 3, 4, 5,
+            0, 0, 0, 0,
+        ] {
+            bin.extend_from_slice(&j.to_le_bytes());
+        }
+        let w1_off = bin.len();
+        for w in [
+            0.0f32, 0.0, 0.0, 0.0,
+            0.40, 0.30, 0.05, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ] {
+            bin.extend_from_slice(&w.to_le_bytes());
+        }
+        let ibm_off = bin.len();
+        let ibms = [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+            Mat4::from_translation(Vec3::new(0.0, -2.0, 0.0)),
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+            Mat4::IDENTITY,
+        ];
+        for m in ibms {
+            for f in m.to_cols_array() {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let static_pos_off = bin.len();
+        for v in [
+            2.0f32, 0.0, 0.0,
+            3.0, 0.0, 0.0,
+            2.0, 1.0, 0.0,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":384}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":5,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":6,"componentType":5126,"count":6,"type":"MAT4"}},
+                    {{"bufferView":7,"componentType":5126,"count":3,"type":"VEC3"}}
+                ],
+                "meshes":[{{
+                    "name":"MixedHero",
+                    "primitives":[
+                        {{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3,"JOINTS_1":4,"WEIGHTS_1":5}}}},
+                        {{"attributes":{{"POSITION":7}}}}
+                    ]
+                }}],
+                "skins":[{{"name":"Rig","joints":[1,2,3,4,5,6],"inverseBindMatrices":6}}],
+                "nodes":[
+                    {{"name":"Root","children":[1,7]}},
+                    {{"name":"J0","children":[2]}},
+                    {{"name":"J1","translation":[0,1,0],"children":[3]}},
+                    {{"name":"J2","translation":[0,1,0],"children":[4]}},
+                    {{"name":"J3","children":[5]}},
+                    {{"name":"J4","children":[6]}},
+                    {{"name":"J5"}},
+                    {{"name":"Body","mesh":0,"skin":0}}
+                ],
+                "scenes":[{{"nodes":[0]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            norm_off,
+            j0_off,
+            w0_off,
+            j1_off,
+            w1_off,
+            ibm_off,
+            static_pos_off
+        );
+
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin.clone()], None, "Hero", &mut |_, _| {}).unwrap();
+        let skinned_sub = &scene.submeshes[0].mesh;
+        assert_eq!(skinned_sub.positions.len(), 3);
+        assert_eq!(skinned_sub.skin_joints.len(), skinned_sub.positions.len());
+        assert_eq!(skinned_sub.skin_weights.len(), skinned_sub.positions.len());
+        assert_eq!(skinned_sub.bind_positions.len(), skinned_sub.positions.len());
+        assert_eq!(skinned_sub.bind_normals.len(), skinned_sub.positions.len());
+        for w in &skinned_sub.skin_weights {
+            let s: u16 = w.iter().map(|&b| u16::from(b)).sum();
+            assert_eq!(s, 255);
+        }
+        assert_eq!(skinned_sub.skin_weights[0], [64, 64, 64, 63]);
+        assert_eq!(skinned_sub.skin_joints[1], [2, 3, 1, 0]);
+        assert_eq!(skinned_sub.skin_joints[2], [0, 0, 0, 0]);
+        assert_eq!(skinned_sub.skin_weights[2], [255, 0, 0, 0]);
+        assert!((Vec3::from(skinned_sub.bind_positions[1]) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-4);
+        assert!((Vec3::from(skinned_sub.bind_normals[0]) - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-4);
+
+        let merged = load_gltf_document(&root, &[bin], None).unwrap();
+        assert_eq!(merged.positions.len(), 6);
+        assert_eq!(merged.skin_joints.len(), merged.positions.len());
+        assert_eq!(merged.skin_weights.len(), merged.positions.len());
+        assert_eq!(merged.bind_positions.len(), merged.positions.len());
+        assert_eq!(merged.bind_normals.len(), merged.positions.len());
+        for w in &merged.skin_weights {
+            let s: u16 = w.iter().map(|&b| u16::from(b)).sum();
+            assert_eq!(s, 255);
+        }
+        for i in 3..6 {
+            assert_eq!(merged.skin_joints[i], [0, 0, 0, 0]);
+            assert_eq!(merged.skin_weights[i], [255, 0, 0, 0]);
+            assert_eq!(merged.bind_positions[i], merged.positions[i]);
+            assert_eq!(merged.bind_normals[i], merged.normals[i]);
+        }
+
+        if let Some(granny_path) = std::env::var("BBE_GRANNY_GLB")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        {
+            let g_scene = load_model_scene(&granny_path).unwrap();
+            let mut found_skinned = false;
+            for sub in &g_scene.submeshes {
+                if !sub.mesh.skin_joints.is_empty() {
+                    found_skinned = true;
+                    assert_eq!(sub.mesh.skin_joints.len(), sub.mesh.positions.len());
+                    assert_eq!(sub.mesh.skin_weights.len(), sub.mesh.positions.len());
+                    assert_eq!(sub.mesh.bind_positions.len(), sub.mesh.positions.len());
+                    assert_eq!(sub.mesh.bind_normals.len(), sub.mesh.positions.len());
+                    for w in &sub.mesh.skin_weights {
+                        let s: u16 = w.iter().map(|&b| u16::from(b)).sum();
+                        assert_eq!(s, 255);
+                    }
+                }
+            }
+            assert!(found_skinned);
+        }
+    }
 }
+

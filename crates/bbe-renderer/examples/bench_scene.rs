@@ -178,6 +178,7 @@ fn build_scene_from_glb(cfg: &BenchConfig, tex_dir: &Path) -> Result<LiveScenePa
             uvs: sm.mesh.uvs.clone(),
             colors: sm.mesh.colors.clone(),
             indices: sm.mesh.indices.clone(),
+            ..CpuMesh::default()
         };
         if cpu.uvs.len() != cpu.positions.len() {
             cpu.uvs.resize(cpu.positions.len(), [0.0, 0.0]);

@@ -5,7 +5,9 @@ use std::path::{Component, Path, PathBuf};
 
 use flate2::read::DeflateDecoder;
 
-const ZIP_MAX_UNCOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const ZIP_MAX_ENTRY_UNCOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+const ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
+const ZIP_INITIAL_DEFLATE_ALLOC_CAP: usize = 64 * 1024;
 const ZIP_EOCD_SIG: u32 = 0x0605_4B50;
 const ZIP_CD_SIG: u32 = 0x0201_4B50;
 const ZIP_LFH_SIG: u32 = 0x0403_4B50;
@@ -478,7 +480,7 @@ impl ProjectFileManager {
         let target_name = next_copy_name(&dst_dir, &sanitized, false, false);
         let dst_rel = join_rel(&self.current_rel, &target_name);
         let dst_path = self.resolve_safe(&dst_rel)?;
-        fs::write(&dst_path, bytes)
+        bbe_core::write_atomic_bytes(&dst_path, bytes)
             .map_err(|e| format!("failed to write imported file '{dst_rel}': {e}"))?;
         Ok(dst_rel)
     }
@@ -507,7 +509,7 @@ impl ProjectFileManager {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create directory for '{out_rel}': {e}"))?;
             }
-            fs::write(&out_path, entry.data)
+            bbe_core::write_atomic_bytes(&out_path, entry.data)
                 .map_err(|e| format!("failed to extract '{out_rel}': {e}"))?;
             extracted.push(out_rel);
         }
@@ -518,6 +520,21 @@ impl ProjectFileManager {
         &self,
         bytes: &[u8],
         target_rel_dir: &str,
+    ) -> Result<Vec<String>, String> {
+        self.unpack_zip_with_limits(
+            bytes,
+            target_rel_dir,
+            ZIP_MAX_ENTRY_UNCOMPRESSED_BYTES,
+            ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES,
+        )
+    }
+
+    fn unpack_zip_with_limits(
+        &self,
+        bytes: &[u8],
+        target_rel_dir: &str,
+        max_entry_bytes: usize,
+        max_total_bytes: usize,
     ) -> Result<Vec<String>, String> {
         let base_rel = normalize_rel(target_rel_dir)?;
         let base_dir = self.resolve_safe(&base_rel)?;
@@ -539,19 +556,32 @@ impl ProjectFileManager {
             let out_rel = join_rel(&base_rel, &clean_name);
             let out_path = self.resolve_safe(&out_rel)?;
 
-            let remaining = ZIP_MAX_UNCOMPRESSED_BYTES.saturating_sub(total_uncompressed);
-            if entry.uncompressed_size > remaining {
+            if entry.uncompressed_size > max_entry_bytes {
                 return Err(format!(
-                    "ZIP archive exceeds maximum decompressed limit of {ZIP_MAX_UNCOMPRESSED_BYTES} bytes"
+                    "ZIP entry '{}' exceeds maximum decompressed entry limit of {max_entry_bytes} bytes",
+                    entry.name
                 ));
             }
+            let remaining_total = max_total_bytes.saturating_sub(total_uncompressed);
+            if entry.uncompressed_size > remaining_total {
+                return Err(format!(
+                    "ZIP archive exceeds maximum total decompressed limit of {max_total_bytes} bytes"
+                ));
+            }
+            let entry_cap = max_entry_bytes.min(remaining_total);
 
             let data_slice = extract_zip_entry_compressed_slice(bytes, &entry)?;
             let payload: Vec<u8> = match entry.compression_method {
                 0 => {
-                    if data_slice.len() > remaining {
+                    if data_slice.len() > max_entry_bytes {
                         return Err(format!(
-                            "ZIP archive exceeds maximum decompressed limit of {ZIP_MAX_UNCOMPRESSED_BYTES} bytes"
+                            "ZIP entry '{}' exceeds maximum decompressed entry limit of {max_entry_bytes} bytes",
+                            entry.name
+                        ));
+                    }
+                    if data_slice.len() > remaining_total {
+                        return Err(format!(
+                            "ZIP archive exceeds maximum total decompressed limit of {max_total_bytes} bytes"
                         ));
                     }
                     total_uncompressed = total_uncompressed.saturating_add(data_slice.len());
@@ -559,15 +589,25 @@ impl ProjectFileManager {
                 }
                 8 => {
                     let decoder = DeflateDecoder::new(data_slice);
-                    let limit = (remaining as u64).saturating_add(1);
-                    let mut out = Vec::with_capacity(entry.uncompressed_size.min(remaining));
+                    let read_limit = (entry_cap as u64).saturating_add(1);
+                    let initial_cap = entry
+                        .uncompressed_size
+                        .min(entry_cap)
+                        .min(ZIP_INITIAL_DEFLATE_ALLOC_CAP);
+                    let mut out = Vec::with_capacity(initial_cap);
                     decoder
-                        .take(limit)
+                        .take(read_limit)
                         .read_to_end(&mut out)
                         .map_err(|e| format!("failed to deflate ZIP entry '{}': {e}", entry.name))?;
-                    if out.len() > remaining {
+                    if out.len() > max_entry_bytes {
                         return Err(format!(
-                            "ZIP archive exceeds maximum decompressed limit of {ZIP_MAX_UNCOMPRESSED_BYTES} bytes"
+                            "ZIP entry '{}' exceeds maximum decompressed entry limit of {max_entry_bytes} bytes",
+                            entry.name
+                        ));
+                    }
+                    if out.len() > remaining_total {
+                        return Err(format!(
+                            "ZIP archive exceeds maximum total decompressed limit of {max_total_bytes} bytes"
                         ));
                     }
                     total_uncompressed = total_uncompressed.saturating_add(out.len());
@@ -585,7 +625,7 @@ impl ProjectFileManager {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create directory for '{out_rel}': {e}"))?;
             }
-            fs::write(&out_path, &payload)
+            bbe_core::write_atomic_bytes(&out_path, &payload)
                 .map_err(|e| format!("failed to write ZIP entry '{out_rel}': {e}"))?;
             extracted.push(out_rel);
         }
@@ -1471,6 +1511,56 @@ mod tests {
 
         let evil_zip = build_test_zip(&[("../evil.txt", 0u16, b"no", 2)]);
         assert!(mgr.unpack_zip(&evil_zip, "packs").is_err());
+    }
+
+    #[test]
+    fn unpack_zip_rejects_oversized_entry_and_deflate_bomb() {
+        use flate2::write::DeflateEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+
+        let tmp = TempProject::new("zip_bomb");
+        let mgr = ProjectFileManager::new(&tmp.path).unwrap();
+
+        let crafted_oversized_zip = build_test_zip(&[(
+            "oversized.bin",
+            0u16,
+            b"tiny",
+            ZIP_MAX_ENTRY_UNCOMPRESSED_BYTES + 1,
+        )]);
+        let err = mgr
+            .unpack_zip(&crafted_oversized_zip, "packs")
+            .unwrap_err();
+        assert!(err.contains("entry limit"));
+        assert!(!tmp.path.join("packs/oversized.bin").exists());
+
+        let bomb_raw = vec![0u8; 32 * 1024];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(&bomb_raw).unwrap();
+        let bomb_deflated = enc.finish().unwrap();
+
+        let forged_deflate_bomb_zip =
+            build_test_zip(&[("bomb.bin", 8u16, &bomb_deflated, 16)]);
+        let bomb_err = mgr
+            .unpack_zip_with_limits(&forged_deflate_bomb_zip, "packs", 4096, 16384)
+            .unwrap_err();
+        assert!(bomb_err.contains("entry limit"));
+        assert!(!tmp.path.join("packs/bomb.bin").exists());
+
+        let chunk_raw = vec![0x42u8; 3072];
+        let mut enc_chunk = DeflateEncoder::new(Vec::new(), Compression::best());
+        enc_chunk.write_all(&chunk_raw).unwrap();
+        let chunk_deflated = enc_chunk.finish().unwrap();
+
+        let total_overflow_zip = build_test_zip(&[
+            ("a.bin", 8u16, &chunk_deflated, 16),
+            ("b.bin", 8u16, &chunk_deflated, 16),
+        ]);
+        let total_err = mgr
+            .unpack_zip_with_limits(&total_overflow_zip, "packs", 4096, 5000)
+            .unwrap_err();
+        assert!(total_err.contains("total decompressed limit"));
+        assert!(!tmp.path.join("packs/b.bin").exists());
     }
 
     #[test]

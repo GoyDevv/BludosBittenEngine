@@ -228,26 +228,36 @@ impl StudioSettings {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Failed to create settings directory: {e}"))?;
-            }
-        }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Failed to serialize settings: {e}"))?;
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("studio_settings.json");
-        let tmp_path = path.with_file_name(format!(".{file_name}.tmp"));
-        std::fs::write(&tmp_path, json)
-            .map_err(|e| format!("Failed to write temporary settings file: {e}"))?;
-        if let Err(e) = std::fs::rename(&tmp_path, path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(format!("Failed to commit settings file: {e}"));
+        bbe_engine::write_atomic_bytes(path, json.as_bytes())
+    }
+
+    pub fn sync_viewport_toggles(
+        &mut self,
+        show_grid: bool,
+        wireframe_shading: bool,
+        orthographic: bool,
+        show_fps_overlay: bool,
+    ) -> bool {
+        let mut changed = false;
+        if self.show_grid != show_grid {
+            self.show_grid = show_grid;
+            changed = true;
         }
-        Ok(())
+        if self.wireframe_shading != wireframe_shading {
+            self.wireframe_shading = wireframe_shading;
+            changed = true;
+        }
+        if self.orthographic != orthographic {
+            self.orthographic = orthographic;
+            changed = true;
+        }
+        if self.show_fps_overlay != show_fps_overlay {
+            self.show_fps_overlay = show_fps_overlay;
+            changed = true;
+        }
+        changed
     }
 
     pub fn is_modified(&self) -> bool {
@@ -1956,5 +1966,62 @@ mod tests {
         }
         assert!(changed_on_click);
         assert!(bool_val);
+    }
+
+    #[test]
+    fn atomic_save_roundtrip_leaves_no_tmp_files() {
+        let dir = unique_temp_dir("atomic_roundtrip");
+        let nested = dir.join("nested");
+        let path = nested.join("studio_settings.json");
+
+        let mut initial = StudioSettings::default();
+        initial.show_grid = false;
+        initial.wireframe_shading = true;
+        initial.fov_deg = 72.0;
+        initial.save_to_path(&path).expect("initial atomic save");
+
+        let mut updated = initial.clone();
+        updated.orthographic = true;
+        updated.show_fps_overlay = false;
+        updated.target_fps = 120;
+        updated.save_to_path(&path).expect("overwrite atomic save");
+
+        let loaded = StudioSettings::load_from_path(&path);
+        assert_eq!(loaded, updated);
+
+        let entries: Vec<String> = std::fs::read_dir(&nested)
+            .expect("read settings dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(entries, vec!["studio_settings.json".to_string()]);
+        assert!(!entries.iter().any(|name| name.contains(".tmp")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_viewport_toggles_detects_changes_and_updates_fields() {
+        let mut settings = StudioSettings::default();
+        assert!(!settings.sync_viewport_toggles(true, false, false, true));
+
+        assert!(settings.sync_viewport_toggles(false, false, false, true));
+        assert!(!settings.show_grid);
+        assert!(!settings.sync_viewport_toggles(false, false, false, true));
+
+        assert!(settings.sync_viewport_toggles(false, true, false, true));
+        assert!(settings.wireframe_shading);
+
+        assert!(settings.sync_viewport_toggles(false, true, true, true));
+        assert!(settings.orthographic);
+
+        assert!(settings.sync_viewport_toggles(false, true, true, false));
+        assert!(!settings.show_fps_overlay);
+        assert!(!settings.sync_viewport_toggles(false, true, true, false));
     }
 }

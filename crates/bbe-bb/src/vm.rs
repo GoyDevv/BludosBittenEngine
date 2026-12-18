@@ -58,6 +58,7 @@ const OP_LE_IMM_JMP_I: u8 = Op::LeImmJmpI as u8;
 const OP_BUILTIN_SIN: u8 = Op::BuiltinSin as u8;
 const OP_BUILTIN_COS: u8 = Op::BuiltinCos as u8;
 const OP_HOST_CALL: u8 = Op::HostCall as u8;
+const OP_LOAD_STR: u8 = 51;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum HostCommand {
@@ -76,6 +77,9 @@ pub enum HostCommand {
     EmitParticles { node_id: u32, count: u32 },
     LoadScene { scene_index: u32 },
     SetVisible { node_id: u32, visible: bool },
+    PlayAnim { node_id: u32, clip_name: String, looping: bool },
+    StopAnim { node_id: u32 },
+    SetAnimSpeed { node_id: u32, speed: f32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -86,6 +90,8 @@ pub enum VmError {
     DivisionByZero,
     IndexOutOfBounds,
     InvalidOpcode(u8),
+    FuelExhausted,
+    CallDepthExceeded,
 }
 
 #[derive(Copy, Clone)]
@@ -111,6 +117,11 @@ pub struct Vm {
     simd_regs: Vec<[f32; 4]>,
     frames: Vec<CallFrame>,
     pub heap: Heap,
+    string_handles: Vec<Value>,
+    gc_roots: Vec<Value>,
+    active_reg_top: usize,
+    instruction_limit: u64,
+    max_call_depth: usize,
     host_positions: HashMap<u64, [f32; 3]>,
     host_commands: Vec<HostCommand>,
     host_input_x: f32,
@@ -121,13 +132,28 @@ pub struct Vm {
 }
 
 impl Vm {
+    fn alloc_module_strings(heap: &mut Heap, module: &CompiledModule) -> Vec<Value> {
+        module
+            .string_constants
+            .iter()
+            .map(|s| Value::from_handle(heap.alloc_string(s)))
+            .collect()
+    }
+
     pub fn new(module: CompiledModule) -> Self {
+        let mut heap = Heap::new();
+        let string_handles = Self::alloc_module_strings(&mut heap, &module);
         Self {
             module,
             regs: vec![Value::NIL; 4096],
             simd_regs: vec![[0.0; 4]; 4096],
             frames: vec![CallFrame::EMPTY; 256],
-            heap: Heap::new(),
+            heap,
+            string_handles,
+            gc_roots: Vec::new(),
+            active_reg_top: 0,
+            instruction_limit: 1_000_000,
+            max_call_depth: 256,
             host_positions: HashMap::new(),
             host_commands: Vec::new(),
             host_input_x: 0.0,
@@ -138,8 +164,17 @@ impl Vm {
         }
     }
 
+    pub fn set_instruction_limit(&mut self, limit: u64) {
+        self.instruction_limit = limit;
+    }
+
+    pub fn set_max_call_depth(&mut self, max_depth: usize) {
+        self.max_call_depth = max_depth;
+    }
+
     pub fn hot_reload(&mut self, mut new_module: CompiledModule) {
         new_module.version = self.module.version + 1;
+        self.string_handles = Self::alloc_module_strings(&mut self.heap, &new_module);
         self.module = new_module;
     }
 
@@ -148,7 +183,11 @@ impl Vm {
     }
 
     pub fn gc_step(&mut self, budget: Duration) {
-        self.heap.gc_step(&[], budget);
+        let top = self.active_reg_top.min(self.regs.len());
+        self.gc_roots.clear();
+        self.gc_roots.extend_from_slice(&self.regs[..top]);
+        self.gc_roots.extend_from_slice(&self.string_handles);
+        self.heap.gc_step(&self.gc_roots, budget);
     }
 
     pub fn set_host_position(&mut self, id: u64, pos: [f32; 3]) {
@@ -189,8 +228,16 @@ impl Vm {
         std::mem::take(&mut self.host_commands)
     }
 
+    pub fn drain_host_commands_into(&mut self, out: &mut Vec<HostCommand>) {
+        out.extend(self.host_commands.drain(..));
+    }
+
     pub fn has_function(&self, name: &str) -> bool {
         self.module.fn_lookup.contains_key(name)
+    }
+
+    pub fn function_id(&self, name: &str) -> Option<u16> {
+        self.module.fn_lookup.get(name).copied()
     }
 
     pub fn function_arity(&self, name: &str) -> Option<u8> {
@@ -198,13 +245,12 @@ impl Vm {
         Some(self.module.functions[id as usize].arity)
     }
 
-    pub fn call(&mut self, fn_name: &str, args: &[Value]) -> Result<Value, VmError> {
-        let &fn_id = self
-            .module
-            .fn_lookup
-            .get(fn_name)
-            .ok_or_else(|| VmError::FunctionNotFound(fn_name.to_string()))?;
-        let needed = REG_FRAME_GUARD;
+    pub fn call_id(&mut self, fn_id: u16, args: &[Value]) -> Result<Value, VmError> {
+        let idx = fn_id as usize;
+        if idx >= self.module.functions.len() {
+            return Err(VmError::IndexOutOfBounds);
+        }
+        let needed = REG_FRAME_GUARD.max(args.len());
         if self.regs.len() < needed {
             self.regs.resize(needed, Value::NIL);
             self.simd_regs.resize(needed, [0.0; 4]);
@@ -215,7 +261,18 @@ impl Vm {
         for (i, &arg) in args.iter().enumerate() {
             self.regs[i] = arg;
         }
-        self.run_loop(fn_id as usize)
+        let entry_regs = (self.module.functions[idx].max_regs as usize).max(args.len());
+        self.active_reg_top = entry_regs;
+        let res = self.run_loop(idx);
+        self.active_reg_top = 0;
+        res
+    }
+
+    pub fn call(&mut self, fn_name: &str, args: &[Value]) -> Result<Value, VmError> {
+        let fn_id = self
+            .function_id(fn_name)
+            .ok_or_else(|| VmError::FunctionNotFound(fn_name.to_string()))?;
+        self.call_id(fn_id, args)
     }
 
     fn run_loop(&mut self, entry_fn_id: usize) -> Result<Value, VmError> {
@@ -226,6 +283,10 @@ impl Vm {
         let mut frames_ptr = self.frames.as_mut_ptr();
         let mut frames_cap = self.frames.len();
 
+        let num_funcs = self.module.functions.len();
+        let max_call_depth = self.max_call_depth;
+        let mut fuel = self.instruction_limit;
+
         let mut fn_id = entry_fn_id;
         let mut base: usize = 0;
         let mut pc: usize = 0;
@@ -233,6 +294,11 @@ impl Vm {
         let mut code = unsafe { (*funcs.add(fn_id)).code.as_ptr() };
 
         loop {
+            if fuel == 0 {
+                self.active_reg_top = 0;
+                return Err(VmError::FuelExhausted);
+            }
+            fuel -= 1;
             debug_assert!(pc < unsafe { (*funcs.add(fn_id)).code.len() });
             let ins = unsafe { *code.add(pc) };
             pc += 1;
@@ -257,6 +323,16 @@ impl Vm {
                     let bx = decode_bx(ins);
                     *regs.add(base + a) = *consts.add(bx);
                 },
+                OP_LOAD_STR => {
+                    let bx = decode_bx(ins);
+                    let val = *self
+                        .string_handles
+                        .get(bx)
+                        .ok_or(VmError::IndexOutOfBounds)?;
+                    unsafe {
+                        *regs.add(base + a) = val;
+                    }
+                }
                 OP_MOVE => unsafe {
                     *regs.add(base + a) = *regs.add(base + b);
                     if c != 0 {
@@ -442,6 +518,14 @@ impl Vm {
                 OP_CALL => {
                     let new_base = base + b;
                     let callee_id = c;
+                    if sp >= max_call_depth {
+                        self.active_reg_top = 0;
+                        return Err(VmError::CallDepthExceeded);
+                    }
+                    if callee_id >= num_funcs {
+                        self.active_reg_top = 0;
+                        return Err(VmError::IndexOutOfBounds);
+                    }
                     if new_base + REG_FRAME_GUARD > self.regs.len() {
                         let new_len = (new_base + REG_FRAME_GUARD).max(self.regs.len() * 2);
                         self.regs.resize(new_len, Value::NIL);
@@ -466,11 +550,14 @@ impl Vm {
                     fn_id = callee_id;
                     base = new_base;
                     pc = 0;
+                    let callee_max = unsafe { (*funcs.add(callee_id)).max_regs as usize };
+                    self.active_reg_top = (new_base + callee_max).min(self.regs.len());
                     code = unsafe { (*funcs.add(callee_id)).code.as_ptr() };
                 }
                 OP_RET => unsafe {
                     let ret_val = *regs.add(base + a);
                     if sp == 0 {
+                        self.active_reg_top = 0;
                         return Ok(ret_val);
                     }
                     let ret_simd = if b != 0 { *simd.add(base + a) } else { [0.0; 4] };
@@ -483,10 +570,13 @@ impl Vm {
                     fn_id = prev.fn_id;
                     base = prev.base;
                     pc = prev.pc;
+                    let prev_max = (*funcs.add(fn_id)).max_regs as usize;
+                    self.active_reg_top = (base + prev_max).max(prev.ret_reg + 1);
                     code = (*funcs.add(fn_id)).code.as_ptr();
                 },
                 OP_RET_VOID => {
                     if sp == 0 {
+                        self.active_reg_top = 0;
                         return Ok(Value::NIL);
                     }
                     sp -= 1;
@@ -494,6 +584,8 @@ impl Vm {
                     fn_id = prev.fn_id;
                     base = prev.base;
                     pc = prev.pc;
+                    let prev_max = unsafe { (*funcs.add(fn_id)).max_regs as usize };
+                    self.active_reg_top = base + prev_max;
                     code = unsafe { (*funcs.add(fn_id)).code.as_ptr() };
                 }
                 OP_NEW_LIST => {
@@ -504,7 +596,9 @@ impl Vm {
                     }
                 }
                 OP_LIST_GET => {
-                    let h = unsafe { (*regs.add(base + b)).as_handle().unwrap() };
+                    let h = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or(VmError::IndexOutOfBounds)?;
                     let idx = unsafe { (*regs.add(base + c)).as_i32_unchecked() as usize };
                     let Some(ObjKind::List(items)) = self.heap.get(h) else {
                         return Err(VmError::IndexOutOfBounds);
@@ -515,7 +609,9 @@ impl Vm {
                     }
                 }
                 OP_LIST_SET => {
-                    let h = unsafe { (*regs.add(base + a)).as_handle().unwrap() };
+                    let h = unsafe { *regs.add(base + a) }
+                        .as_handle()
+                        .ok_or(VmError::IndexOutOfBounds)?;
                     let idx = unsafe { (*regs.add(base + b)).as_i32_unchecked() as usize };
                     let val = unsafe { *regs.add(base + c) };
                     self.heap.write_barrier(h, val);
@@ -529,7 +625,9 @@ impl Vm {
                     list[idx] = val;
                 }
                 OP_LIST_LEN => {
-                    let h = unsafe { (*regs.add(base + b)).as_handle().unwrap() };
+                    let h = unsafe { *regs.add(base + b) }
+                        .as_handle()
+                        .ok_or(VmError::IndexOutOfBounds)?;
                     let Some(ObjKind::List(items)) = self.heap.get(h) else {
                         return Err(VmError::IndexOutOfBounds);
                     };
@@ -747,6 +845,53 @@ impl Vm {
                         x if x == HostFn::Rand as u8 => {
                             let r = self.next_rand_f32();
                             *regs.add(base + a) = Value::from_f64(f64::from(r));
+                        }
+                        x if x == HostFn::PlayAnim as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let arg1 = *regs.add(base + b + 1);
+                            let clip_name = match arg1.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            let arg2 = *regs.add(base + b + 2);
+                            let looping = if arg2.is_bool() {
+                                arg2.as_bool_unchecked()
+                            } else if arg2.is_i32() {
+                                arg2.as_i32_unchecked() != 0
+                            } else if arg2.is_f64() {
+                                arg2.as_f64_unchecked() != 0.0
+                            } else {
+                                false
+                            };
+                            self.host_commands.push(HostCommand::PlayAnim {
+                                node_id,
+                                clip_name,
+                                looping,
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::StopAnim as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::StopAnim { node_id });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetAnimSpeed as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let arg1 = *regs.add(base + b + 1);
+                            let raw_f64 = if arg1.is_f64() {
+                                arg1.as_f64_unchecked()
+                            } else if arg1.is_i32() {
+                                f64::from(arg1.as_i32_unchecked())
+                            } else {
+                                1.0
+                            };
+                            let speed = if raw_f64.is_finite() {
+                                raw_f64.clamp(-10.0, 10.0) as f32
+                            } else {
+                                1.0
+                            };
+                            self.host_commands.push(HostCommand::SetAnimSpeed { node_id, speed });
+                            *regs.add(base + a) = Value::NIL;
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
@@ -1246,5 +1391,178 @@ act sample_rand() {
         assert!((0.0..1.0).contains(&r1));
         assert!((0.0..1.0).contains(&r2));
         assert!((r1 - r2).abs() > 1e-9);
+    }
+
+    #[test]
+    fn bb_fuel_exhaustion_on_infinite_while() {
+        let src = r#"
+fn spin() -> i32 {
+    while true {
+    }
+    return 0
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.set_instruction_limit(1_000);
+        let err = vm.call("spin", &[]).unwrap_err();
+        assert!(matches!(err, super::VmError::FuelExhausted));
+    }
+
+    #[test]
+    fn bb_call_depth_exhaustion_on_infinite_recursion() {
+        let src = r#"
+fn recurse(n: i32) -> i32 {
+    return recurse(n + 1)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.set_max_call_depth(32);
+        let err = vm.call("recurse", &[Value::from_i32(0)]).unwrap_err();
+        assert!(matches!(err, super::VmError::CallDepthExceeded));
+    }
+
+    #[test]
+    fn bb_string_literal_loading() {
+        let src = r#"
+fn greet() -> str {
+    return "hello_bbe"
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        let val = vm.call("greet", &[]).unwrap();
+        let h = val.as_handle().unwrap();
+        match vm.heap.get(h) {
+            Some(crate::heap::ObjKind::String(s)) => assert_eq!(s, "hello_bbe"),
+            _ => panic!("expected interned string handle"),
+        }
+    }
+
+    #[test]
+    fn bb_unary_neg_precedence() {
+        let src = r#"
+fn neg_add(a: i32, b: i32) -> i32 {
+    return -a + b
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        let res = vm
+            .call("neg_add", &[Value::from_i32(3), Value::from_i32(10)])
+            .unwrap();
+        assert_eq!(res.as_i32_unchecked(), 7);
+    }
+
+    #[test]
+    fn bb_gc_preserves_live_register_and_string_roots() {
+        let src = r#"
+fn greet() -> str {
+    return "rooted_str"
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        let str_handle = vm.string_handles[0].as_handle().unwrap();
+        let live_list = vm.heap.alloc_list(vec![Value::from_i32(42)]);
+        vm.regs[0] = Value::from_handle(live_list);
+        vm.active_reg_top = 1;
+        for i in 0..1500 {
+            let _ = vm.heap.alloc_list(vec![Value::from_i32(i)]);
+        }
+        vm.gc_step(std::time::Duration::from_secs(1));
+        vm.gc_step(std::time::Duration::from_secs(1));
+        assert!(matches!(
+            vm.heap.get(live_list),
+            Some(crate::heap::ObjKind::List(items))
+                if items.len() == 1 && items[0].as_i32_unchecked() == 42
+        ));
+        assert!(matches!(
+            vm.heap.get(str_handle),
+            Some(crate::heap::ObjKind::String(s)) if s == "rooted_str"
+        ));
+        assert!(vm.heap.live_objects() < 50);
+    }
+
+    #[test]
+    fn bb_anim_host_calls_emit_and_sanitize() {
+        let src = r#"
+fn drive_anim() {
+    play_anim(5, "Walk", true)
+    set_anim_speed(5, 1.5)
+    stop_anim(5)
+    stop_anim(-3)
+}
+
+fn drive_speed(s: f64) {
+    set_anim_speed(5, s)
+}
+"#;
+        let module = compile_source(src).unwrap();
+        let mut vm = Vm::new(module);
+        vm.call("drive_anim", &[]).unwrap();
+        let cmds = vm.drain_host_commands();
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(
+            cmds[0],
+            super::HostCommand::PlayAnim {
+                node_id: 5,
+                clip_name: "Walk".to_string(),
+                looping: true,
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 1.5,
+            }
+        );
+        assert_eq!(cmds[2], super::HostCommand::StopAnim { node_id: 5 });
+        assert_eq!(cmds[3], super::HostCommand::StopAnim { node_id: 0 });
+
+        vm.call("drive_speed", &[Value::from_f64(f64::NAN)]).unwrap();
+        vm.call("drive_speed", &[Value::from_f64(f64::INFINITY)]).unwrap();
+        vm.call("drive_speed", &[Value::from_f64(f64::NEG_INFINITY)]).unwrap();
+        vm.call("drive_speed", &[Value::from_f64(25.0)]).unwrap();
+        vm.call("drive_speed", &[Value::from_f64(-42.0)]).unwrap();
+        let speed_cmds = vm.drain_host_commands();
+        assert_eq!(speed_cmds.len(), 5);
+        assert_eq!(
+            speed_cmds[0],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 1.0,
+            }
+        );
+        assert_eq!(
+            speed_cmds[1],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 1.0,
+            }
+        );
+        assert_eq!(
+            speed_cmds[2],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 1.0,
+            }
+        );
+        assert_eq!(
+            speed_cmds[3],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: 10.0,
+            }
+        );
+        assert_eq!(
+            speed_cmds[4],
+            super::HostCommand::SetAnimSpeed {
+                node_id: 5,
+                speed: -10.0,
+            }
+        );
     }
 }

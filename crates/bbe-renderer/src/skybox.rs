@@ -4,6 +4,9 @@ use std::f32::consts::PI;
 
 pub const SKY_LUT_WIDTH: u32 = 64;
 pub const SKY_LUT_HEIGHT: u32 = 32;
+pub const SKY_ENV_OCT_SIZE: u32 = 64;
+pub const SKY_ENV_OCT_MIPS: u32 = 5;
+const SKY_RADIANCE_MAX: f32 = 64.0;
 
 const PLANET_RADIUS_M: f32 = 6_360_000.0;
 const ATMOSPHERE_RADIUS_M: f32 = 6_420_000.0;
@@ -22,6 +25,8 @@ pub struct AtmosphereParams {
     pub exposure: f32,
     pub sky_mode: u32,
 }
+
+pub type SkyParams = AtmosphereParams;
 
 impl Default for AtmosphereParams {
     fn default() -> Self {
@@ -257,6 +262,203 @@ pub fn dir_to_equirect_uv(dir: Vec3) -> (f32, f32) {
     let u = d.z.atan2(d.x) / (2.0 * PI) + 0.5;
     let v = 0.5 - d.y.clamp(-1.0, 1.0).asin() / PI;
     (u.clamp(0.0, 1.0), v.clamp(0.0, 1.0))
+}
+
+pub fn dir_to_oct_uv(dir: Vec3) -> (f32, f32) {
+    let d = dir.normalize_or_zero();
+    let l1 = d.x.abs() + d.y.abs() + d.z.abs();
+    if l1 <= 1e-8 {
+        return (0.5, 0.5);
+    }
+    let mut ox = d.x / l1;
+    let mut oz = d.z / l1;
+    if d.y < 0.0 {
+        let nx = (1.0 - oz.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        let nz = (1.0 - ox.abs()) * if oz >= 0.0 { 1.0 } else { -1.0 };
+        ox = nx;
+        oz = nz;
+    }
+    (
+        (ox * 0.5 + 0.5).clamp(0.0, 1.0),
+        (oz * 0.5 + 0.5).clamp(0.0, 1.0),
+    )
+}
+
+pub fn oct_uv_to_dir(u: f32, v: f32) -> Vec3 {
+    let fx = u * 2.0 - 1.0;
+    let fz = v * 2.0 - 1.0;
+    let y = 1.0 - fx.abs() - fz.abs();
+    let t = (-y).max(0.0);
+    let x = fx + if fx >= 0.0 { -t } else { t };
+    let z = fz + if fz >= 0.0 { -t } else { t };
+    Vec3::new(x, y, z).normalize_or_zero()
+}
+
+fn clamp_sky_channel(v: f32) -> f32 {
+    if !v.is_finite() {
+        return if v.is_infinite() && v.is_sign_positive() {
+            SKY_RADIANCE_MAX
+        } else {
+            0.0
+        };
+    }
+    v.clamp(0.0, SKY_RADIANCE_MAX)
+}
+
+fn clamp_sky_radiance(v: Vec3) -> Vec3 {
+    Vec3::new(
+        clamp_sky_channel(v.x),
+        clamp_sky_channel(v.y),
+        clamp_sky_channel(v.z),
+    )
+}
+
+fn f32_to_ufloat11(value: f32) -> u32 {
+    let v = clamp_sky_channel(value);
+    if v == 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    let unbiased_exp = exp - 112;
+    if unbiased_exp <= 0 {
+        if unbiased_exp < -6 {
+            return 0;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (18 - unbiased_exp) as u32;
+        return (full_mant + (1u32 << (shift - 1))) >> shift;
+    }
+    let rounded_mant = mant + 0x0001_0000;
+    if (rounded_mant & 0x0080_0000) != 0 {
+        let next_exp = (unbiased_exp + 1).min(30) as u32;
+        return next_exp << 6;
+    }
+    ((unbiased_exp as u32) << 6) | (rounded_mant >> 17)
+}
+
+fn f32_to_ufloat10(value: f32) -> u32 {
+    let v = clamp_sky_channel(value);
+    if v == 0.0 {
+        return 0;
+    }
+    let bits = v.to_bits();
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    let unbiased_exp = exp - 112;
+    if unbiased_exp <= 0 {
+        if unbiased_exp < -5 {
+            return 0;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (19 - unbiased_exp) as u32;
+        return (full_mant + (1u32 << (shift - 1))) >> shift;
+    }
+    let rounded_mant = mant + 0x0002_0000;
+    if (rounded_mant & 0x0080_0000) != 0 {
+        let next_exp = (unbiased_exp + 1).min(30) as u32;
+        return next_exp << 5;
+    }
+    ((unbiased_exp as u32) << 5) | (rounded_mant >> 18)
+}
+
+pub fn pack_r11g11b10f(r: f32, g: f32, b: f32) -> u32 {
+    let rb = f32_to_ufloat11(r);
+    let gb = f32_to_ufloat11(g);
+    let bb = f32_to_ufloat10(b);
+    rb | (gb << 11) | (bb << 22)
+}
+
+fn wrap_oct_coord(mut x: i32, mut y: i32, size: i32) -> (usize, usize) {
+    if x < 0 {
+        x = -1 - x;
+        y = size - 1 - y;
+    } else if x >= size {
+        x = 2 * size - 1 - x;
+        y = size - 1 - y;
+    }
+    if y < 0 {
+        y = -1 - y;
+        x = size - 1 - x;
+    } else if y >= size {
+        y = 2 * size - 1 - y;
+        x = size - 1 - x;
+    }
+    (
+        x.clamp(0, size - 1) as usize,
+        y.clamp(0, size - 1) as usize,
+    )
+}
+
+fn bake_sky_octahedral_f32_mips(params: &SkyParams) -> Vec<Vec<Vec3>> {
+    let mut mips: Vec<Vec<Vec3>> = Vec::with_capacity(SKY_ENV_OCT_MIPS as usize);
+    let base_size = SKY_ENV_OCT_SIZE as usize;
+    let mut mip0 = Vec::with_capacity(base_size * base_size);
+    for y in 0..base_size {
+        let v = (y as f32 + 0.5) / base_size as f32;
+        for x in 0..base_size {
+            let u = (x as f32 + 0.5) / base_size as f32;
+            let dir = oct_uv_to_dir(u, v);
+            mip0.push(clamp_sky_radiance(evaluate_sky_radiance(dir, params)));
+        }
+    }
+    mips.push(mip0);
+
+    let weights: [f32; 4] = [1.0, 3.0, 3.0, 1.0];
+    let mut src_size = base_size;
+    for _ in 1..SKY_ENV_OCT_MIPS {
+        let dst_size = (src_size / 2).max(1);
+        let src = mips.last().unwrap();
+        let mut dst = Vec::with_capacity(dst_size * dst_size);
+        let src_i = src_size as i32;
+        for dy in 0..dst_size {
+            let by = (dy * 2) as i32;
+            for dx in 0..dst_size {
+                let bx = (dx * 2) as i32;
+                let mut acc = Vec3::ZERO;
+                let mut w_sum = 0.0_f32;
+                for (ky, &wy) in weights.iter().enumerate() {
+                    let sy = by + ky as i32 - 1;
+                    for (kx, &wx) in weights.iter().enumerate() {
+                        let sx = bx + kx as i32 - 1;
+                        let (wx_c, wy_c) = wrap_oct_coord(sx, sy, src_i);
+                        let w = wx * wy;
+                        acc += src[wy_c * src_size + wx_c] * w;
+                        w_sum += w;
+                    }
+                }
+                dst.push(clamp_sky_radiance(acc / w_sum));
+            }
+        }
+        mips.push(dst);
+        src_size = dst_size;
+    }
+
+    mips
+}
+
+pub fn bake_sky_octahedral_rgba16f_mips(params: &SkyParams) -> Vec<Vec<[u16; 4]>> {
+    let one_f16 = f32_to_f16(1.0);
+    bake_sky_octahedral_f32_mips(params)
+        .into_iter()
+        .map(|mip| {
+            mip.into_iter()
+                .map(|c| [f32_to_f16(c.x), f32_to_f16(c.y), f32_to_f16(c.z), one_f16])
+                .collect()
+        })
+        .collect()
+}
+
+pub fn bake_sky_octahedral_r11g11b10f_mips(params: &SkyParams) -> Vec<Vec<u32>> {
+    bake_sky_octahedral_f32_mips(params)
+        .into_iter()
+        .map(|mip| {
+            mip.into_iter()
+                .map(|c| pack_r11g11b10f(c.x, c.y, c.z))
+                .collect()
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug)]
@@ -515,7 +717,12 @@ fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
         hdr = mix(hdr, atmo.fog_color_density.xyz, horizon_factor * fog_strength);
     }
 
-    return vec4<f32>(max(hdr, vec3<f32>(0.0)), 1.0);
+    let safe_hdr = select(
+        vec3<f32>(0.0),
+        clamp(hdr, vec3<f32>(0.0), vec3<f32>(64.0)),
+        hdr == hdr
+    );
+    return vec4<f32>(safe_hdr, 1.0);
 }
 "#;
 
@@ -707,10 +914,13 @@ fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT,
-        SKY_LUT_WIDTH, SKYBOX_LUT_WGSL, SkyLut, bake_sky_sh, dir_to_equirect_uv,
-        equirect_uv_to_dir, evaluate_sky_radiance,
+        ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_ENV_OCT_MIPS,
+        SKY_ENV_OCT_SIZE, SKY_LUT_HEIGHT, SKY_LUT_WIDTH, SKYBOX_LUT_WGSL, SkyLut, SkyParams,
+        bake_sky_octahedral_r11g11b10f_mips, bake_sky_octahedral_rgba16f_mips, bake_sky_sh,
+        dir_to_equirect_uv, dir_to_oct_uv, equirect_uv_to_dir, evaluate_sky_radiance,
+        oct_uv_to_dir, pack_r11g11b10f,
     };
+    use crate::gi::f32_to_f16;
     use crate::shader::compile_wgsl;
     use bbe_core::Vec3;
 
@@ -731,6 +941,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<AtmosphereUniform>() % 16, 0);
         assert!(SKYBOX_LUT_WGSL.contains("eval_studio_sky"));
         assert!(SKYBOX_LUT_WGSL.contains("fog_color_density"));
+        assert!(SKYBOX_LUT_WGSL.contains("vec3<f32>(64.0)"));
+        assert!(SKYBOX_LUT_WGSL.contains("hdr == hdr"));
     }
 
     #[test]
@@ -846,5 +1058,116 @@ mod tests {
         assert!(studio_up.x.is_finite() && studio_up.y.is_finite() && studio_up.z.is_finite());
         assert!(studio_up.x > studio_down.x);
         assert!((studio_up - outdoor_up).length() > 0.05);
+    }
+
+    #[test]
+    fn oct_uv_to_dir_unit_length_and_round_trip() {
+        for iy in 0..=8 {
+            let v = iy as f32 / 8.0;
+            for ix in 0..=8 {
+                let u = ix as f32 / 8.0;
+                let dir = oct_uv_to_dir(u, v);
+                assert!(dir.x.is_finite() && dir.y.is_finite() && dir.z.is_finite());
+                assert!((dir.length() - 1.0).abs() < 1e-5);
+            }
+        }
+
+        let cardinal_uvs = [
+            (Vec3::Y, (0.5, 0.5)),
+            (-Vec3::Y, (1.0, 1.0)),
+            (Vec3::X, (1.0, 0.5)),
+            (-Vec3::X, (0.0, 0.5)),
+            (Vec3::Z, (0.5, 1.0)),
+            (-Vec3::Z, (0.5, 0.0)),
+        ];
+        for (dir, (eu, ev)) in cardinal_uvs {
+            let (u, v) = dir_to_oct_uv(dir);
+            assert!((u - eu).abs() < 1e-5);
+            assert!((v - ev).abs() < 1e-5);
+            let rt = oct_uv_to_dir(u, v);
+            assert!((rt - dir).length() < 1e-5);
+        }
+
+        let dirs = [
+            Vec3::X,
+            -Vec3::X,
+            Vec3::Y,
+            -Vec3::Y,
+            Vec3::Z,
+            -Vec3::Z,
+            Vec3::new(1.0, 1.0, 1.0).normalize(),
+            Vec3::new(-1.0, 1.0, 1.0).normalize(),
+            Vec3::new(1.0, 1.0, -1.0).normalize(),
+            Vec3::new(-1.0, 1.0, -1.0).normalize(),
+            Vec3::new(1.0, -1.0, 1.0).normalize(),
+            Vec3::new(-1.0, -1.0, 1.0).normalize(),
+            Vec3::new(1.0, -1.0, -1.0).normalize(),
+            Vec3::new(-1.0, -1.0, -1.0).normalize(),
+            Vec3::new(0.35, 0.72, 0.59).normalize(),
+            Vec3::new(-0.42, 0.61, -0.67).normalize(),
+            Vec3::new(0.55, -0.48, -0.68).normalize(),
+            Vec3::new(-0.71, -0.33, 0.62).normalize(),
+        ];
+        for dir in dirs {
+            let (u, v) = dir_to_oct_uv(dir);
+            assert!((0.0..=1.0).contains(&u));
+            assert!((0.0..=1.0).contains(&v));
+            let rt = oct_uv_to_dir(u, v);
+            assert!((rt - dir).length() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn pack_r11g11b10f_finite_clamping() {
+        assert_eq!(pack_r11g11b10f(0.0, 0.0, 0.0), 0);
+        assert_eq!(pack_r11g11b10f(-5.0, f32::NAN, f32::NEG_INFINITY), 0);
+        assert_eq!(pack_r11g11b10f(1.0, 1.0, 1.0), 0x781E_03C0);
+
+        let max_packed = pack_r11g11b10f(64.0, 64.0, 64.0);
+        assert_eq!(max_packed, 0xA82A_0540);
+        assert_eq!(pack_r11g11b10f(1000.0, 1e20, f32::INFINITY), max_packed);
+
+        for sample in [
+            pack_r11g11b10f(0.0001, 0.5, 3.25),
+            pack_r11g11b10f(64.0, 64.0, 64.0),
+            pack_r11g11b10f(f32::INFINITY, f32::NAN, -1.0),
+        ] {
+            assert!(((sample >> 6) & 0x1F) < 31);
+            assert!(((sample >> 17) & 0x1F) < 31);
+            assert!(((sample >> 27) & 0x1F) < 31);
+        }
+    }
+
+    #[test]
+    fn bake_sky_octahedral_5_mip_pyramid_sizes_and_finite_values() {
+        assert_eq!(SKY_ENV_OCT_SIZE, 64);
+        assert_eq!(SKY_ENV_OCT_MIPS, 5);
+        let expected_sizes = [4096usize, 1024, 256, 64, 16];
+        let one_f16 = f32_to_f16(1.0);
+
+        let mut studio = SkyParams::default();
+        studio.sky_mode = 2;
+        for params in [SkyParams::default(), studio] {
+            let rgba_mips = bake_sky_octahedral_rgba16f_mips(&params);
+            let r11_mips = bake_sky_octahedral_r11g11b10f_mips(&params);
+            assert_eq!(rgba_mips.len(), SKY_ENV_OCT_MIPS as usize);
+            assert_eq!(r11_mips.len(), SKY_ENV_OCT_MIPS as usize);
+
+            for (idx, &expected) in expected_sizes.iter().enumerate() {
+                assert_eq!(rgba_mips[idx].len(), expected);
+                assert_eq!(r11_mips[idx].len(), expected);
+                for texel in &rgba_mips[idx] {
+                    assert!((texel[0] & 0x7C00) != 0x7C00);
+                    assert!((texel[1] & 0x7C00) != 0x7C00);
+                    assert!((texel[2] & 0x7C00) != 0x7C00);
+                    assert_eq!(texel[3], one_f16);
+                }
+                for &packed in &r11_mips[idx] {
+                    assert!(((packed >> 6) & 0x1F) < 31);
+                    assert!(((packed >> 17) & 0x1F) < 31);
+                    assert!(((packed >> 27) & 0x1F) < 31);
+                }
+            }
+        }
     }
 }

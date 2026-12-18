@@ -6,8 +6,20 @@ use lewton::inside_ogg::OggStreamReader;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::f32::consts::FRAC_PI_4;
 use std::fmt;
-use std::io::{Cursor, Read, Seek};
+use std::io::{BufReader, Cursor, Read, Seek};
 use std::sync::Arc;
+
+const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ACTIVE_VOICES: usize = 32;
+
+#[inline]
+fn sanitize_gain(g: f32) -> f32 {
+    if g.is_finite() {
+        g.clamp(0.0, 4.0)
+    } else {
+        0.0
+    }
+}
 
 #[derive(Debug)]
 pub enum AudioError {
@@ -75,32 +87,51 @@ impl AudioClip {
         self.channels
     }
 
+    #[inline]
     pub fn frame_count(&self) -> usize {
-        self.samples.len() / self.channels as usize
+        self.samples.len() >> (self.channels as usize - 1)
     }
 
     pub fn duration_seconds(&self) -> f32 {
         self.frame_count() as f32 / self.sample_rate as f32
     }
 
-    fn sample_stereo_linear(&self, frame_pos: f64) -> (f32, f32) {
+    #[inline]
+    fn sample_stereo_linear(&self, frame_pos: f64, looping: bool) -> (f32, f32) {
         let frames = self.frame_count();
         if frames == 0 {
             return (0.0, 0.0);
         }
-        let idx0 = (frame_pos.floor() as usize).min(frames - 1);
-        let idx1 = (idx0 + 1).min(frames - 1);
-        let frac = (frame_pos - idx0 as f64).clamp(0.0, 1.0) as f32;
+        let mut pos = if frame_pos.is_finite() {
+            frame_pos.max(0.0)
+        } else {
+            0.0
+        };
+        let frames_f64 = frames as f64;
+        if looping && pos >= frames_f64 {
+            pos %= frames_f64;
+        }
+        let base = pos.floor();
+        let idx0 = (base as usize).min(frames - 1);
+        let idx1 = if looping {
+            let next = idx0 + 1;
+            if next == frames { 0 } else { next }
+        } else {
+            (idx0 + 1).min(frames - 1)
+        };
+        let frac = (pos - base).clamp(0.0, 1.0) as f32;
         if self.channels == 1 {
             let s0 = self.samples[idx0];
             let s1 = self.samples[idx1];
             let s = s0 + (s1 - s0) * frac;
             (s, s)
         } else {
-            let l0 = self.samples[idx0 * 2];
-            let r0 = self.samples[idx0 * 2 + 1];
-            let l1 = self.samples[idx1 * 2];
-            let r1 = self.samples[idx1 * 2 + 1];
+            let i0 = idx0 * 2;
+            let i1 = idx1 * 2;
+            let l0 = self.samples[i0];
+            let r0 = self.samples[i0 + 1];
+            let l1 = self.samples[i1];
+            let r1 = self.samples[i1 + 1];
             (l0 + (l1 - l0) * frac, r0 + (r1 - r0) * frac)
         }
     }
@@ -111,8 +142,17 @@ pub fn load_wav_bytes(bytes: &[u8]) -> Result<AudioClip, AudioError> {
 }
 
 pub fn load_wav_reader<R: Read>(reader: R) -> Result<AudioClip, AudioError> {
-    let mut wav = WavReader::new(reader).map_err(|e| AudioError::InvalidWav(e.to_string()))?;
+    let limited = BufReader::new(reader.take(MAX_WAV_BYTES));
+    let mut wav = WavReader::new(limited).map_err(|e| AudioError::InvalidWav(e.to_string()))?;
     let spec = wav.spec();
+    let bytes_per_sample = (u64::from(spec.bits_per_sample).saturating_add(7) / 8).max(1);
+    let declared_bytes = u64::from(wav.len()).saturating_mul(bytes_per_sample);
+    if declared_bytes > MAX_WAV_BYTES {
+        return Err(AudioError::InvalidWav(format!(
+            "WAV payload exceeds maximum allowed size of {} bytes",
+            MAX_WAV_BYTES
+        )));
+    }
     let samples: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
         (SampleFormat::Float, 32) => wav
             .samples::<f32>()
@@ -266,11 +306,22 @@ pub enum AudioCommand {
 
 pub struct AudioCommandProducer {
     producer: Producer<AudioCommand>,
+    retired_clips: Consumer<Arc<AudioClip>>,
     next_voice_id: u64,
 }
 
 impl AudioCommandProducer {
+    pub fn drain_retired_clips(&mut self) -> usize {
+        let mut drained = 0;
+        while let Ok(clip) = self.retired_clips.pop() {
+            drop(clip);
+            drained += 1;
+        }
+        drained
+    }
+
     pub fn try_send(&mut self, command: AudioCommand) -> Result<(), AudioError> {
+        self.drain_retired_clips();
         self.producer.push(command).map_err(|_| AudioError::QueueFull)
     }
 
@@ -326,8 +377,15 @@ impl AudioCommandProducer {
     }
 }
 
+impl Drop for AudioCommandProducer {
+    fn drop(&mut self) {
+        self.drain_retired_clips();
+    }
+}
+
 struct ActiveVoice {
     id: VoiceId,
+    order: u64,
     clip: Arc<AudioClip>,
     frame_cursor: f64,
     gain: f32,
@@ -337,9 +395,11 @@ struct ActiveVoice {
 
 pub struct AudioMixer {
     consumer: Consumer<AudioCommand>,
+    retired_clips: Producer<Arc<AudioClip>>,
     sample_rate: u32,
     listener: AudioListener,
     master_gain: f32,
+    next_voice_order: u64,
     voices: Vec<ActiveVoice>,
 }
 
@@ -350,17 +410,22 @@ pub fn create_mixer_channel(
     assert!(sample_rate > 0);
     assert!(queue_capacity > 0);
     let (producer, consumer) = RingBuffer::new(queue_capacity);
+    let retired_capacity = queue_capacity.saturating_add(MAX_ACTIVE_VOICES).max(64);
+    let (retired_producer, retired_consumer) = RingBuffer::new(retired_capacity);
     (
         AudioCommandProducer {
             producer,
+            retired_clips: retired_consumer,
             next_voice_id: 1,
         },
         AudioMixer {
             consumer,
+            retired_clips: retired_producer,
             sample_rate,
             listener: AudioListener::default(),
             master_gain: 1.0,
-            voices: Vec::with_capacity(32),
+            next_voice_order: 1,
+            voices: Vec::with_capacity(MAX_ACTIVE_VOICES),
         },
     )
 }
@@ -382,6 +447,22 @@ impl AudioMixer {
         self.master_gain
     }
 
+    fn retire_clip(&mut self, clip: Arc<AudioClip>) {
+        let _ = self.retired_clips.push(clip);
+    }
+
+    fn remove_voice_by_id(&mut self, voice_id: VoiceId) {
+        let mut i = 0;
+        while i < self.voices.len() {
+            if self.voices[i].id == voice_id {
+                let removed = self.voices.swap_remove(i);
+                self.retire_clip(removed.clip);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn drain_commands(&mut self) {
         while let Ok(cmd) = self.consumer.pop() {
             match cmd {
@@ -392,27 +473,45 @@ impl AudioMixer {
                     looping,
                     spatial,
                 } => {
-                    self.voices.retain(|v| v.id != voice_id);
+                    self.remove_voice_by_id(voice_id);
                     if clip.frame_count() > 0 {
+                        if self.voices.len() >= MAX_ACTIVE_VOICES {
+                            if let Some((evict_idx, _)) = self
+                                .voices
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, v)| v.order)
+                            {
+                                let evicted = self.voices.swap_remove(evict_idx);
+                                self.retire_clip(evicted.clip);
+                            }
+                        }
+                        let order = self.next_voice_order;
+                        self.next_voice_order = self.next_voice_order.wrapping_add(1);
                         self.voices.push(ActiveVoice {
                             id: voice_id,
+                            order,
                             clip,
                             frame_cursor: 0.0,
-                            gain: gain.max(0.0),
+                            gain: sanitize_gain(gain),
                             looping,
                             spatial,
                         });
+                    } else {
+                        self.retire_clip(clip);
                     }
                 }
                 AudioCommand::Stop { voice_id } => {
-                    self.voices.retain(|v| v.id != voice_id);
+                    self.remove_voice_by_id(voice_id);
                 }
                 AudioCommand::StopAll => {
-                    self.voices.clear();
+                    while let Some(removed) = self.voices.pop() {
+                        self.retire_clip(removed.clip);
+                    }
                 }
                 AudioCommand::SetVoiceGain { voice_id, gain } => {
                     if let Some(voice) = self.voices.iter_mut().find(|v| v.id == voice_id) {
-                        voice.gain = gain.max(0.0);
+                        voice.gain = sanitize_gain(gain);
                     }
                 }
                 AudioCommand::SetVoiceSpatial { voice_id, spatial } => {
@@ -424,71 +523,118 @@ impl AudioMixer {
                     self.listener = listener;
                 }
                 AudioCommand::SetMasterGain(gain) => {
-                    self.master_gain = gain.max(0.0);
+                    self.master_gain = sanitize_gain(gain);
                 }
             }
         }
     }
 
     pub fn mix_interleaved_f32(&mut self, output: &mut [f32]) {
-        assert!(output.len() % 2 == 0);
         self.drain_commands();
         output.fill(0.0);
 
-        let frame_count = output.len() / 2;
-        if frame_count == 0 || self.voices.is_empty() {
+        let frames = output.len() / 2;
+        if frames == 0 || self.voices.is_empty() {
             return;
         }
 
         let listener = self.listener;
-        let mixer_rate = self.sample_rate as f64;
+        let inv_mixer_rate = 1.0 / self.sample_rate as f64;
         let master_gain = self.master_gain;
+        let stereo_out = &mut output[..frames * 2];
 
         let mut i = 0;
         while i < self.voices.len() {
             let mut finished = false;
             {
                 let voice = &mut self.voices[i];
-                let clip_frames = voice.clip.frame_count() as f64;
-                let step = voice.clip.sample_rate() as f64 / mixer_rate;
-                let (gain_l, gain_r) = match voice.spatial {
+                let clip = &voice.clip;
+                let clip_frames = clip.frame_count() as f64;
+                let step = clip.sample_rate() as f64 * inv_mixer_rate;
+                let looping = voice.looping;
+                let is_spatial = voice.spatial.is_some();
+                let is_mono = clip.channels() == 1;
+                let voice_master = voice.gain * master_gain;
+                let (raw_gain_l, raw_gain_r) = match voice.spatial {
                     Some(spatial) => {
                         let (sl, sr) = compute_spatial_gains(&listener, &spatial);
-                        (sl * voice.gain * master_gain, sr * voice.gain * master_gain)
+                        (sl * voice_master, sr * voice_master)
                     }
-                    None => (voice.gain * master_gain, voice.gain * master_gain),
+                    None => (voice_master, voice_master),
+                };
+                let gain_l = if raw_gain_l.is_finite() {
+                    raw_gain_l
+                } else {
+                    0.0
+                };
+                let gain_r = if raw_gain_r.is_finite() {
+                    raw_gain_r
+                } else {
+                    0.0
                 };
 
-                for frame_idx in 0..frame_count {
-                    if voice.frame_cursor >= clip_frames {
-                        if voice.looping {
-                            voice.frame_cursor %= clip_frames;
-                        } else {
-                            finished = true;
-                            break;
+                let mut cursor = voice.frame_cursor;
+
+                if is_spatial && !is_mono {
+                    let half_l = 0.5 * gain_l;
+                    let half_r = 0.5 * gain_r;
+                    for frame in stereo_out.chunks_exact_mut(2) {
+                        if cursor >= clip_frames {
+                            if looping {
+                                cursor -= clip_frames;
+                                if cursor >= clip_frames {
+                                    cursor %= clip_frames;
+                                }
+                            } else {
+                                finished = true;
+                                break;
+                            }
                         }
+                        let (src_l, src_r) = clip.sample_stereo_linear(cursor, looping);
+                        let mono_sum = src_l + src_r;
+                        frame[0] += mono_sum * half_l;
+                        frame[1] += mono_sum * half_r;
+                        cursor += step;
                     }
-                    let (src_l, src_r) = voice.clip.sample_stereo_linear(voice.frame_cursor);
-                    let (mix_l, mix_r) = if voice.spatial.is_some() {
-                        let mono = 0.5 * (src_l + src_r);
-                        (mono * gain_l, mono * gain_r)
-                    } else {
-                        (src_l * gain_l, src_r * gain_r)
-                    };
-                    output[frame_idx * 2] += mix_l;
-                    output[frame_idx * 2 + 1] += mix_r;
-                    voice.frame_cursor += step;
+                } else {
+                    for frame in stereo_out.chunks_exact_mut(2) {
+                        if cursor >= clip_frames {
+                            if looping {
+                                cursor -= clip_frames;
+                                if cursor >= clip_frames {
+                                    cursor %= clip_frames;
+                                }
+                            } else {
+                                finished = true;
+                                break;
+                            }
+                        }
+                        let (src_l, src_r) = clip.sample_stereo_linear(cursor, looping);
+                        frame[0] += src_l * gain_l;
+                        frame[1] += src_r * gain_r;
+                        cursor += step;
+                    }
                 }
+
+                voice.frame_cursor = cursor;
             }
             if finished {
-                self.voices.swap_remove(i);
+                let removed = self.voices.swap_remove(i);
+                self.retire_clip(removed.clip);
             } else {
                 i += 1;
             }
         }
 
-        for sample in output.iter_mut() {
-            *sample = sample.clamp(-1.0, 1.0);
+        for sample in stereo_out.iter_mut() {
+            *sample = if sample.is_finite() {
+                sample.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+        }
+        if output.len() % 2 == 1 {
+            output[frames * 2] = 0.0;
         }
     }
 }
@@ -594,5 +740,179 @@ mod tests {
         mixer.mix_interleaved_f32(&mut out);
         assert_eq!(mixer.active_voice_count(), 0);
         assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn odd_length_output_buffer_is_truncated_safely() {
+        let (mut producer, mut mixer) = create_mixer_channel(48_000, 8);
+        let clip = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.5; 16], 48_000, 1).expect("valid mono clip"),
+        );
+        producer
+            .play(Arc::clone(&clip), 1.0, true, None)
+            .expect("enqueue play");
+
+        let mut out = vec![99.0f32; 5];
+        mixer.mix_interleaved_f32(&mut out);
+        for &sample in &out[..4] {
+            assert!((sample - 0.5).abs() < 1e-5);
+        }
+        assert_eq!(out[4], 0.0);
+
+        let mut single = vec![42.0f32; 1];
+        mixer.mix_interleaved_f32(&mut single);
+        assert_eq!(single[0], 0.0);
+    }
+
+    #[test]
+    fn non_finite_gains_are_sanitized() {
+        let (mut producer, mut mixer) = create_mixer_channel(48_000, 16);
+        let clip = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.2; 32], 48_000, 1).expect("valid mono clip"),
+        );
+
+        let voice = producer
+            .play(Arc::clone(&clip), f32::NAN, true, None)
+            .expect("enqueue play with NaN");
+        let mut out = vec![1.0f32; 8];
+        mixer.mix_interleaved_f32(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        producer
+            .set_voice_gain(voice, f32::INFINITY)
+            .expect("enqueue +Inf voice gain");
+        mixer.mix_interleaved_f32(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        producer
+            .set_voice_gain(voice, f32::NEG_INFINITY)
+            .expect("enqueue -Inf voice gain");
+        mixer.mix_interleaved_f32(&mut out);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        producer
+            .set_voice_gain(voice, 10.0)
+            .expect("enqueue clamped voice gain");
+        mixer.mix_interleaved_f32(&mut out);
+        assert!(out.iter().all(|&s| (s - 0.8).abs() < 1e-5));
+
+        producer
+            .set_master_gain(f32::NAN)
+            .expect("enqueue NaN master gain");
+        mixer.mix_interleaved_f32(&mut out);
+        assert_eq!(mixer.master_gain(), 0.0);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        producer
+            .set_master_gain(f32::INFINITY)
+            .expect("enqueue +Inf master gain");
+        mixer.mix_interleaved_f32(&mut out);
+        assert_eq!(mixer.master_gain(), 0.0);
+        assert!(out.iter().all(|&s| s == 0.0));
+
+        producer
+            .set_master_gain(10.0)
+            .expect("enqueue clamped master gain");
+        mixer.mix_interleaved_f32(&mut out);
+        assert_eq!(mixer.master_gain(), 4.0);
+        assert!(out.iter().all(|&s| s.is_finite() && (s - 1.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn looping_wrap_interpolates_last_frame_to_first() {
+        let mono = AudioClip::from_pcm_f32(vec![1.0, 0.0, 0.0, 0.0], 48_000, 1)
+            .expect("valid mono clip");
+        let (loop_l, loop_r) = mono.sample_stereo_linear(3.5, true);
+        assert!((loop_l - 0.5).abs() < 1e-5);
+        assert!((loop_r - 0.5).abs() < 1e-5);
+
+        let (clamp_l, clamp_r) = mono.sample_stereo_linear(3.5, false);
+        assert!(clamp_l.abs() < 1e-5);
+        assert!(clamp_r.abs() < 1e-5);
+
+        let stereo = AudioClip::from_pcm_f32(vec![1.0, -1.0, 0.0, 0.0], 48_000, 2)
+            .expect("valid stereo clip");
+        let (sl, sr) = stereo.sample_stereo_linear(1.25, true);
+        assert!((sl - 0.25).abs() < 1e-5);
+        assert!((sr + 0.25).abs() < 1e-5);
+
+        let (mut producer, mut mixer) = create_mixer_channel(48_000, 8);
+        let half_rate = Arc::new(
+            AudioClip::from_pcm_f32(vec![1.0, 0.0], 24_000, 1).expect("valid half-rate clip"),
+        );
+        producer
+            .play(half_rate, 1.0, true, None)
+            .expect("enqueue looping voice");
+        let mut out = vec![0.0f32; 8];
+        mixer.mix_interleaved_f32(&mut out);
+        assert!((out[0] - 1.0).abs() < 1e-5);
+        assert!((out[2] - 0.5).abs() < 1e-5);
+        assert!(out[4].abs() < 1e-5);
+        assert!((out[6] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn voice_cap_enforces_max_active_voices_without_reallocation() {
+        let (mut producer, mut mixer) = create_mixer_channel(48_000, 64);
+        let clip = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.1; 32], 48_000, 1).expect("valid mono clip"),
+        );
+
+        let mut ids = Vec::new();
+        for _ in 0..(MAX_ACTIVE_VOICES + 8) {
+            let id = producer
+                .play(Arc::clone(&clip), 0.1, true, None)
+                .expect("enqueue play");
+            ids.push(id);
+        }
+
+        let mut out = vec![0.0f32; 8];
+        mixer.mix_interleaved_f32(&mut out);
+
+        assert_eq!(mixer.active_voice_count(), MAX_ACTIVE_VOICES);
+        assert_eq!(mixer.voices.capacity(), MAX_ACTIVE_VOICES);
+        for evicted_id in &ids[..8] {
+            assert!(!mixer.voices.iter().any(|v| v.id == *evicted_id));
+        }
+        for kept_id in &ids[8..] {
+            assert!(mixer.voices.iter().any(|v| v.id == *kept_id));
+        }
+        assert_eq!(producer.drain_retired_clips(), 8);
+    }
+
+    #[test]
+    fn retired_clips_are_deferred_off_audio_thread() {
+        let (mut producer, mut mixer) = create_mixer_channel(48_000, 16);
+        let clip1 = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.5; 4], 48_000, 1).expect("valid mono clip"),
+        );
+        let weak1 = Arc::downgrade(&clip1);
+        producer
+            .play(clip1, 1.0, false, None)
+            .expect("enqueue play");
+
+        let mut out = vec![0.0f32; 16];
+        mixer.mix_interleaved_f32(&mut out);
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert_eq!(weak1.strong_count(), 1);
+
+        assert_eq!(producer.drain_retired_clips(), 1);
+        assert_eq!(weak1.strong_count(), 0);
+
+        let clip2 = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.5; 16], 48_000, 1).expect("valid mono clip"),
+        );
+        let weak2 = Arc::downgrade(&clip2);
+        producer
+            .play(clip2, 1.0, true, None)
+            .expect("enqueue looping play");
+        mixer.mix_interleaved_f32(&mut out[..4]);
+        producer.stop_all().expect("enqueue stop_all");
+        mixer.mix_interleaved_f32(&mut out[..4]);
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert_eq!(weak2.strong_count(), 1);
+
+        producer.set_master_gain(1.0).expect("enqueue control cmd");
+        assert_eq!(weak2.strong_count(), 0);
     }
 }

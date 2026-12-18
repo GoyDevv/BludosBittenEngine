@@ -61,6 +61,13 @@ impl Heap {
 
     pub fn alloc_string(&mut self, s: &str) -> ObjHandle {
         if let Some(&h) = self.interned.get(s) {
+            if matches!(self.phase, GcPhase::Marking | GcPhase::Sweeping) {
+                if let Some(slot) = self.slots.get_mut(h.index as usize) {
+                    if slot.alive && slot.generation == h.generation && slot.color == Color::White {
+                        slot.color = Color::Black;
+                    }
+                }
+            }
             return h;
         }
         let owned = s.to_string();
@@ -76,13 +83,16 @@ impl Heap {
     fn alloc_raw(&mut self, kind: ObjKind) -> ObjHandle {
         self.live_count += 1;
         if let Some(idx) = self.free_list.pop() {
-            let slot = &mut self.slots[idx as usize];
-            slot.alive = true;
-            slot.color = if self.phase == GcPhase::Marking {
+            let color = if self.phase == GcPhase::Marking
+                || (self.phase == GcPhase::Sweeping && (idx as usize) >= self.sweep_cursor)
+            {
                 Color::Black
             } else {
                 Color::White
             };
+            let slot = &mut self.slots[idx as usize];
+            slot.alive = true;
+            slot.color = color;
             slot.kind = Some(kind);
             ObjHandle {
                 index: idx,
@@ -90,9 +100,16 @@ impl Heap {
             }
         } else {
             let idx = self.slots.len() as u32;
+            let color = if self.phase == GcPhase::Marking
+                || (self.phase == GcPhase::Sweeping && (idx as usize) >= self.sweep_cursor)
+            {
+                Color::Black
+            } else {
+                Color::White
+            };
             self.slots.push(Slot {
                 generation: 1,
-                color: Color::White,
+                color,
                 alive: true,
                 kind: Some(kind),
             });
@@ -161,9 +178,17 @@ impl Heap {
                 return;
             }
             let Some(idx) = self.gray_stack.pop() else {
-                self.phase = GcPhase::Sweeping;
-                self.sweep_cursor = 0;
-                break;
+                for &r in roots {
+                    if let Some(h) = r.as_handle() {
+                        self.mark_handle(h);
+                    }
+                }
+                if self.gray_stack.is_empty() {
+                    self.phase = GcPhase::Sweeping;
+                    self.sweep_cursor = 0;
+                    break;
+                }
+                continue;
             };
             self.slots[idx as usize].color = Color::Black;
             let children: Vec<ObjHandle> = match &self.slots[idx as usize].kind {
@@ -215,5 +240,39 @@ impl Heap {
                 self.gray_stack.push(h.index);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interned_string_lookup_during_marking_and_sweeping_survives_gc() {
+        let mut heap = Heap::new();
+        let h_mark = heap.alloc_string("interned_marking");
+        heap.phase = GcPhase::Marking;
+        assert_eq!(heap.slots[h_mark.index as usize].color, Color::White);
+
+        let h_mark_lookup = heap.alloc_string("interned_marking");
+        assert_eq!(h_mark_lookup, h_mark);
+        assert_eq!(heap.slots[h_mark.index as usize].color, Color::Black);
+
+        heap.gc_step(&[], Duration::from_secs(1));
+        assert_eq!(heap.phase, GcPhase::Idle);
+        assert!(matches!(heap.get(h_mark), Some(ObjKind::String(s)) if s == "interned_marking"));
+
+        let h_sweep = heap.alloc_string("interned_sweeping");
+        heap.phase = GcPhase::Sweeping;
+        heap.sweep_cursor = 0;
+        assert_eq!(heap.slots[h_sweep.index as usize].color, Color::White);
+
+        let h_sweep_lookup = heap.alloc_string("interned_sweeping");
+        assert_eq!(h_sweep_lookup, h_sweep);
+        assert_eq!(heap.slots[h_sweep.index as usize].color, Color::Black);
+
+        heap.gc_step(&[], Duration::from_secs(1));
+        assert_eq!(heap.phase, GcPhase::Idle);
+        assert!(matches!(heap.get(h_sweep), Some(ObjKind::String(s)) if s == "interned_sweeping"));
     }
 }

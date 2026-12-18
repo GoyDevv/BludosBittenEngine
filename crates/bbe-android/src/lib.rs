@@ -1,6 +1,8 @@
 #![deny(warnings)]
 
 pub mod crash_guard;
+pub mod frame_status;
+pub mod input_queue;
 mod studio_host;
 pub use studio_host::*;
 
@@ -1442,6 +1444,9 @@ impl SharedEditorScene {
                     }
                     self.pending_visibility_updates.push((node_id, visible));
                 }
+                HostCommand::PlayAnim { .. }
+                | HostCommand::StopAnim { .. }
+                | HostCommand::SetAnimSpeed { .. } => {}
             }
         }
     }
@@ -2061,9 +2066,11 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_engineVersion<'loc
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    unowned_env
-        .with_env(|env| env.new_string("0.1.0"))
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("engineVersion", JString::default(), || {
+        unowned_env
+            .with_env(|env| env.new_string("0.1.0"))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2071,9 +2078,11 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_activeBackendName<
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    unowned_env
-        .with_env(|env| env.new_string(active_backend_label()))
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("activeBackendName", JString::default(), || {
+        unowned_env
+            .with_env(|env| env.new_string(active_backend_label()))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2084,37 +2093,39 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceCreated<'
     width: jint,
     height: jint,
 ) {
-    #[cfg(target_os = "android")]
-    let window_addr = unsafe {
-        let win = ndk_sys::ANativeWindow_fromSurface(
-            unowned_env.as_raw() as *mut _,
-            surface.as_raw() as _,
-        );
-        win as usize
-    };
-    #[cfg(not(target_os = "android"))]
-    let window_addr = {
-        let _ = (unowned_env, surface);
-        0usize
-    };
+    crate::crash_guard::run_guarded("onSurfaceCreated", (), || {
+        #[cfg(target_os = "android")]
+        let window_addr = unsafe {
+            let win = ndk_sys::ANativeWindow_fromSurface(
+                unowned_env.as_raw() as *mut _,
+                surface.as_raw() as _,
+            );
+            win as usize
+        };
+        #[cfg(not(target_os = "android"))]
+        let window_addr = {
+            let _ = (unowned_env, surface);
+            0usize
+        };
 
-    let w = width.max(1) as u32;
-    let h = height.max(1) as u32;
-    let params = if let Ok(mut scene) = scene_state().lock() {
-        scene.aspect = w as f32 / h as f32;
-        scene.params.clone()
-    } else {
-        LiveSceneParams::default()
-    };
+        let w = width.max(1) as u32;
+        let h = height.max(1) as u32;
+        let params = if let Ok(mut scene) = scene_state().lock() {
+            scene.aspect = w as f32 / h as f32;
+            scene.params.clone()
+        } else {
+            LiveSceneParams::default()
+        };
 
-    if let Ok(host) = ensure_host().lock() {
-        let _ = host.tx.send(RenderCmd::Create {
-            window: window_addr,
-            width: w,
-            height: h,
-            params: Box::new(params),
-        });
-    }
+        if let Ok(host) = ensure_host().lock() {
+            let _ = host.tx.send(RenderCmd::Create {
+                window: window_addr,
+                width: w,
+                height: h,
+                params: Box::new(params),
+            });
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2124,14 +2135,16 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceChanged<'
     width: jint,
     height: jint,
 ) {
-    let w = width.max(1) as u32;
-    let h = height.max(1) as u32;
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.aspect = w as f32 / h as f32;
-    }
-    if let Ok(host) = ensure_host().lock() {
-        let _ = host.tx.send(RenderCmd::Resize { width: w, height: h });
-    }
+    crate::crash_guard::run_guarded("onSurfaceChanged", (), || {
+        let w = width.max(1) as u32;
+        let h = height.max(1) as u32;
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.aspect = w as f32 / h as f32;
+        }
+        if let Ok(host) = ensure_host().lock() {
+            let _ = host.tx.send(RenderCmd::Resize { width: w, height: h });
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2139,9 +2152,11 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onSurfaceDestroyed
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) {
-    if let Ok(host) = ensure_host().lock() {
-        let _ = host.tx.send(RenderCmd::Destroy);
-    }
+    crate::crash_guard::run_guarded("onSurfaceDestroyed", (), || {
+        if let Ok(host) = ensure_host().lock() {
+            let _ = host.tx.send(RenderCmd::Destroy);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2149,7 +2164,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_measuredRenderFps<
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jfloat {
-    RENDER_FPS_X10.load(Ordering::Relaxed) as f32 * 0.1
+    crate::crash_guard::run_guarded("measuredRenderFps", 0.0, || {
+        RENDER_FPS_X10.load(Ordering::Relaxed) as f32 * 0.1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2157,18 +2174,20 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getCameraOrientati
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JFloatArray<'local> {
-    let vals = if let Ok(scene) = scene_state().lock() {
-        [scene.params.camera_yaw, scene.params.camera_pitch]
-    } else {
-        [0.0, 0.14]
-    };
-    unowned_env
-        .with_env(|env| {
-            let arr = env.new_float_array(2)?;
-            arr.set_region(env, 0, &vals)?;
-            Ok::<_, jni::errors::Error>(arr)
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("getCameraOrientation", JFloatArray::default(), || {
+        let vals = if let Ok(scene) = scene_state().lock() {
+            [scene.params.camera_yaw, scene.params.camera_pitch]
+        } else {
+            [0.0, 0.14]
+        };
+        unowned_env
+            .with_env(|env| {
+                let arr = env.new_float_array(2)?;
+                arr.set_region(env, 0, &vals)?;
+                Ok::<_, jni::errors::Error>(arr)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2184,17 +2203,19 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateEnvironment<
     sun_angle_deg: jfloat,
     atmosphere_density: jfloat,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.sky_mode = sky_mode_to_u32(sky_mode_from_jint(sky_mode));
-        scene.params.time_of_day_hours = time_of_day_hours.rem_euclid(24.0);
-        scene.params.turbidity = turbidity.clamp(1.0, 10.0);
-            scene.params.exposure = exposure.clamp(0.05, 4.0);
-        scene.params.sun_angle_deg = sun_angle_deg.rem_euclid(360.0);
-        scene.params.atmosphere_density = atmosphere_density.clamp(0.0, 1.0);
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("updateEnvironment", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.sky_mode = sky_mode_to_u32(sky_mode_from_jint(sky_mode));
+            scene.params.time_of_day_hours = time_of_day_hours.rem_euclid(24.0);
+            scene.params.turbidity = turbidity.clamp(1.0, 10.0);
+                scene.params.exposure = exposure.clamp(0.05, 4.0);
+            scene.params.sun_angle_deg = sun_angle_deg.rem_euclid(360.0);
+            scene.params.atmosphere_density = atmosphere_density.clamp(0.0, 1.0);
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2217,25 +2238,27 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcess<
     chromatic_intensity: jfloat,
     sharpen_strength: jfloat,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.tonemap_mode = tonemap_mode.clamp(0, 4) as u32;
-        scene.params.pp_exposure = pp_exposure.clamp(0.1, 3.0);
-        scene.params.contrast = contrast.clamp(0.4, 2.0);
-        scene.params.saturation = saturation.clamp(0.0, 2.5);
-        scene.params.vignette_intensity = vignette_intensity.clamp(0.0, 1.0);
-        scene.params.vignette_smoothness = vignette_smoothness.clamp(0.05, 1.0);
-        scene.params.bloom_intensity = bloom_intensity.clamp(0.0, 2.5);
-        scene.params.bloom_threshold = bloom_threshold.clamp(0.1, 3.0);
-        scene.params.ao_intensity = ao_intensity.clamp(0.0, 2.0);
-        scene.params.grain_intensity = grain_intensity.clamp(0.0, 1.0);
-        scene.params.temperature = temperature.clamp(-1.0, 1.0);
-        scene.params.tint = tint.clamp(-1.0, 1.0);
-        scene.params.chromatic_intensity = chromatic_intensity.clamp(0.0, 1.0);
-        scene.params.sharpen_strength = sharpen_strength.clamp(0.0, 1.0);
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("updatePostProcess", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.tonemap_mode = tonemap_mode.clamp(0, 4) as u32;
+            scene.params.pp_exposure = pp_exposure.clamp(0.1, 3.0);
+            scene.params.contrast = contrast.clamp(0.4, 2.0);
+            scene.params.saturation = saturation.clamp(0.0, 2.5);
+            scene.params.vignette_intensity = vignette_intensity.clamp(0.0, 1.0);
+            scene.params.vignette_smoothness = vignette_smoothness.clamp(0.05, 1.0);
+            scene.params.bloom_intensity = bloom_intensity.clamp(0.0, 2.5);
+            scene.params.bloom_threshold = bloom_threshold.clamp(0.1, 3.0);
+            scene.params.ao_intensity = ao_intensity.clamp(0.0, 2.0);
+            scene.params.grain_intensity = grain_intensity.clamp(0.0, 1.0);
+            scene.params.temperature = temperature.clamp(-1.0, 1.0);
+            scene.params.tint = tint.clamp(-1.0, 1.0);
+            scene.params.chromatic_intensity = chromatic_intensity.clamp(0.0, 1.0);
+            scene.params.sharpen_strength = sharpen_strength.clamp(0.0, 1.0);
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2247,15 +2270,17 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updatePostProcessE
     motion_blur_intensity: jfloat,
     motion_blur_shutter: jfloat,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.dof_focus_dist = dof_focus_dist.clamp(0.5, 200.0);
-        scene.params.dof_aperture = dof_aperture.clamp(0.0, 2.0);
-        scene.params.motion_blur_intensity = motion_blur_intensity.clamp(0.0, 1.0);
-        scene.params.motion_blur_shutter = motion_blur_shutter.clamp(0.05, 1.0);
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("updatePostProcessExtended", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.dof_focus_dist = dof_focus_dist.clamp(0.5, 200.0);
+            scene.params.dof_aperture = dof_aperture.clamp(0.0, 2.0);
+            scene.params.motion_blur_intensity = motion_blur_intensity.clamp(0.0, 1.0);
+            scene.params.motion_blur_shutter = motion_blur_shutter.clamp(0.05, 1.0);
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2266,14 +2291,16 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateViewportOpti
     shading_mode: jint,
     snap_enabled: jboolean,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.is_ortho = is_ortho;
-        scene.params.shading_mode = shading_mode.clamp(0, 2) as u32;
-        scene.params.snap_enabled = snap_enabled;
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("updateViewportOptions", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.is_ortho = is_ortho;
+            scene.params.shading_mode = shading_mode.clamp(0, 2) as u32;
+            scene.params.snap_enabled = snap_enabled;
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2284,14 +2311,16 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_updateSunLight<'lo
     intensity: jfloat,
     cast_shadows: jboolean,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.sun_enabled = enabled;
-        scene.params.sun_intensity = intensity.clamp(0.0, 4.0);
-        scene.params.cast_shadows = cast_shadows;
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("updateSunLight", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.sun_enabled = enabled;
+            scene.params.sun_intensity = intensity.clamp(0.0, 4.0);
+            scene.params.cast_shadows = cast_shadows;
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2302,12 +2331,14 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_orbitCamera<'local
     delta_pitch: jfloat,
     delta_zoom: jfloat,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.orbit(delta_yaw, delta_pitch, delta_zoom);
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("orbitCamera", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.orbit(delta_yaw, delta_pitch, delta_zoom);
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 
@@ -2318,13 +2349,15 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodeParent<'loc
     id: jlong,
     parent_id: jlong,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        let parent = if parent_id > 0 { Some(parent_id as u64) } else { None };
-        scene.set_node_parent(id.max(0) as u64, parent);
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("setNodeParent", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            let parent = if parent_id > 0 { Some(parent_id as u64) } else { None };
+            scene.set_node_parent(id.max(0) as u64, parent);
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2336,13 +2369,15 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_focusCameraOn<'loc
     z: jfloat,
     distance: jfloat,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.camera_target = [x, y, z];
-        scene.params.camera_dist = distance.clamp(0.8, 120.0);
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("focusCameraOn", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.camera_target = [x, y, z];
+            scene.params.camera_dist = distance.clamp(0.8, 120.0);
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2352,12 +2387,14 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_panCamera<'local>(
     delta_right: jfloat,
     delta_up: jfloat,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.pan_camera(delta_right, delta_up);
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("panCamera", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.pan_camera(delta_right, delta_up);
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2366,12 +2403,14 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setGizmoMode<'loca
     _class: JClass<'local>,
     mode: jint,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.gizmo_mode = (mode.clamp(0, 3)) as u32;
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("setGizmoMode", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.gizmo_mode = (mode.clamp(0, 3)) as u32;
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2380,16 +2419,18 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setSelectedNode<'l
     _class: JClass<'local>,
     node_id: jlong,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.params.selected_node_id = if node_id >= 0 {
-            Some(node_id as u64)
-        } else {
-            None
-        };
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("setSelectedNode", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.params.selected_node_id = if node_id >= 0 {
+                Some(node_id as u64)
+            } else {
+                None
+            };
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2399,16 +2440,18 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportTap<'loc
     norm_x: jfloat,
     norm_y: jfloat,
 ) -> jlong {
-    if let Ok(mut scene) = scene_state().lock() {
-        if let Some(hit_id) = scene.pick_node(norm_x, norm_y) {
-            scene.params.selected_node_id = Some(hit_id);
-            let snapshot = scene.render_params();
-            drop(scene);
-            send_params_snapshot(snapshot);
-            return hit_id as jlong;
+    crate::crash_guard::run_guarded("onViewportTap", -1, || {
+        if let Ok(mut scene) = scene_state().lock() {
+            if let Some(hit_id) = scene.pick_node(norm_x, norm_y) {
+                scene.params.selected_node_id = Some(hit_id);
+                let snapshot = scene.render_params();
+                drop(scene);
+                send_params_snapshot(snapshot);
+                return hit_id as jlong;
+            }
         }
-    }
-    -1
+        -1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2418,16 +2461,18 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragStar
     norm_x: jfloat,
     norm_y: jfloat,
 ) -> jint {
-    if let Ok(mut scene) = scene_state().lock() {
-        let axis = scene.start_drag(norm_x, norm_y);
-        if axis != 0 {
-            let snapshot = scene.render_params();
-            drop(scene);
-            send_params_snapshot(snapshot);
+    crate::crash_guard::run_guarded("onViewportDragStart", 0, || {
+        if let Ok(mut scene) = scene_state().lock() {
+            let axis = scene.start_drag(norm_x, norm_y);
+            if axis != 0 {
+                let snapshot = scene.render_params();
+                drop(scene);
+                send_params_snapshot(snapshot);
+            }
+            return axis;
         }
-        return axis;
-    }
-    0
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2437,28 +2482,30 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragMove
     norm_x: jfloat,
     norm_y: jfloat,
 ) -> JFloatArray<'local> {
-    let updated = if let Ok(mut scene) = scene_state().lock() {
-        let res = scene.move_drag(norm_x, norm_y);
-        if res.is_some() {
-            let snapshot = scene.render_params();
-            drop(scene);
-            send_params_snapshot(snapshot);
-        }
-        res
-    } else {
-        None
-    };
-
-    unowned_env
-        .with_env(|env| match updated {
-            Some(vals) => {
-                let arr = env.new_float_array(9)?;
-                arr.set_region(env, 0, &vals)?;
-                Ok(arr)
+    crate::crash_guard::run_guarded("onViewportDragMove", JFloatArray::default(), || {
+        let updated = if let Ok(mut scene) = scene_state().lock() {
+            let res = scene.move_drag(norm_x, norm_y);
+            if res.is_some() {
+                let snapshot = scene.render_params();
+                drop(scene);
+                send_params_snapshot(snapshot);
             }
-            None => env.new_float_array(0),
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+            res
+        } else {
+            None
+        };
+
+        unowned_env
+            .with_env(|env| match updated {
+                Some(vals) => {
+                    let arr = env.new_float_array(9)?;
+                    arr.set_region(env, 0, &vals)?;
+                    Ok(arr)
+                }
+                None => env.new_float_array(0),
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2466,12 +2513,14 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_onViewportDragEnd<
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.end_drag();
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("onViewportDragEnd", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.end_drag();
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2499,27 +2548,29 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertSceneNode<'l
     range: jfloat,
     enabled: jboolean,
 ) {
-    if node_id < 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.upsert_node(
-            node_id as u64,
-            kind,
-            [px, py, pz],
-            [rx, ry, rz],
-            [sx, sy, sz],
-            [r, g, b],
-            metallic,
-            roughness,
-            intensity,
-            range,
-            enabled,
-        );
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("upsertSceneNode", (), || {
+        if node_id < 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.upsert_node(
+                node_id as u64,
+                kind,
+                [px, py, pz],
+                [rx, ry, rz],
+                [sx, sy, sz],
+                [r, g, b],
+                metallic,
+                roughness,
+                intensity,
+                range,
+                enabled,
+            );
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2528,15 +2579,17 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_removeSceneNode<'l
     _class: JClass<'local>,
     node_id: jlong,
 ) {
-    if node_id < 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.remove_node(node_id as u64);
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("removeSceneNode", (), || {
+        if node_id < 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.remove_node(node_id as u64);
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2545,13 +2598,15 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_runBbScript<'local
     _class: JClass<'local>,
     source: JString<'local>,
 ) -> JString<'local> {
-    unowned_env
-        .with_env(|env| {
-            let src = source.try_to_string(env)?;
-            let output = execute_bb_script(&src);
-            env.new_string(output)
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("runBbScript", JString::default(), || {
+        unowned_env
+            .with_env(|env| {
+                let src = source.try_to_string(env)?;
+                let output = execute_bb_script(&src);
+                env.new_string(output)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2561,21 +2616,23 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestMode<'l
     playing: jboolean,
     script_source: JString<'local>,
 ) -> JString<'local> {
-    unowned_env
-        .with_env(|env| {
-            let src = script_source.try_to_string(env)?;
-            let result = if let Ok(mut scene) = scene_state().lock() {
-                let msg = scene.set_playtest_mode(playing, &src);
-                let snapshot = scene.render_params();
-                drop(scene);
-                send_params_snapshot(snapshot);
-                msg
-            } else {
-                "Playtest lock error".to_string()
-            };
-            env.new_string(result)
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("setPlaytestMode", JString::default(), || {
+        unowned_env
+            .with_env(|env| {
+                let src = script_source.try_to_string(env)?;
+                let result = if let Ok(mut scene) = scene_state().lock() {
+                    let msg = scene.set_playtest_mode(playing, &src);
+                    let snapshot = scene.render_params();
+                    drop(scene);
+                    send_params_snapshot(snapshot);
+                    msg
+                } else {
+                    "Playtest lock error".to_string()
+                };
+                env.new_string(result)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 
@@ -2590,19 +2647,21 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodePhysics<'lo
     restitution: jfloat,
     gravity_scale: jfloat,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.set_node_physics(
-            node_id as u64,
-            enabled,
-            is_static,
-            mass,
-            restitution,
-            gravity_scale,
-        );
-    }
+    crate::crash_guard::run_guarded("setNodePhysics", (), || {
+        if node_id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.set_node_physics(
+                node_id as u64,
+                enabled,
+                is_static,
+                mass,
+                restitution,
+                gravity_scale,
+            );
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2611,9 +2670,11 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestPaused<
     _class: JClass<'local>,
     paused: jboolean,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.set_playtest_paused(paused);
-    }
+    crate::crash_guard::run_guarded("setPlaytestPaused", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.set_playtest_paused(paused);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2625,20 +2686,22 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_exportProjectPak<'
     output_path: JString<'local>,
     script_source: JString<'local>,
 ) -> JString<'local> {
-    unowned_env
-        .with_env(|env| {
-            let name = app_name.try_to_string(env)?;
-            let pkg = package_id.try_to_string(env)?;
-            let path = output_path.try_to_string(env)?;
-            let src = script_source.try_to_string(env)?;
-            let result = if let Ok(scene) = scene_state().lock() {
-                scene.export_project_pak(&name, &pkg, &path, &src)
-            } else {
-                "Export lock error".to_string()
-            };
-            env.new_string(result)
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("exportProjectPak", JString::default(), || {
+        unowned_env
+            .with_env(|env| {
+                let name = app_name.try_to_string(env)?;
+                let pkg = package_id.try_to_string(env)?;
+                let path = output_path.try_to_string(env)?;
+                let src = script_source.try_to_string(env)?;
+                let result = if let Ok(scene) = scene_state().lock() {
+                    scene.export_project_pak(&name, &pkg, &path, &src)
+                } else {
+                    "Export lock error".to_string()
+                };
+                env.new_string(result)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2646,10 +2709,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getActiveLightCoun
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jint {
-    if let Ok(scene) = scene_state().lock() {
-        return scene.active_light_count();
-    }
-    0
+    crate::crash_guard::run_guarded("getActiveLightCount", 0, || {
+        if let Ok(scene) = scene_state().lock() {
+            return scene.active_light_count();
+        }
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2657,10 +2722,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_getDynamicObjectCo
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jint {
-    if let Ok(scene) = scene_state().lock() {
-        return scene.dynamic_object_count();
-    }
-    0
+    crate::crash_guard::run_guarded("getDynamicObjectCount", 0, || {
+        if let Ok(scene) = scene_state().lock() {
+            return scene.dynamic_object_count();
+        }
+        0
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2681,29 +2748,31 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertCameraNode<'
     is_main: jboolean,
     enabled: jboolean,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.upsert_camera_node(crate::CameraNodeConfig {
-            node_id: node_id as u64,
-            position: [px, py, pz],
-            rotation_deg: [rx, ry, rz],
-            fov_deg,
-            near_clip,
-            far_clip,
-            cull_mask: bbe_renderer::vulkan_live::DEFAULT_CULL_MASK,
-            orthographic: false,
-            ortho_size: 5.0,
-            clear_color: [0.08, 0.10, 0.14],
-            priority: 0,
-            is_main,
-            enabled,
-        });
-        let snapshot = scene.render_params();
-        drop(scene);
-        send_params_snapshot(snapshot);
-    }
+    crate::crash_guard::run_guarded("upsertCameraNode", (), || {
+        if node_id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.upsert_camera_node(crate::CameraNodeConfig {
+                node_id: node_id as u64,
+                position: [px, py, pz],
+                rotation_deg: [rx, ry, rz],
+                fov_deg,
+                near_clip,
+                far_clip,
+                cull_mask: bbe_renderer::vulkan_live::DEFAULT_CULL_MASK,
+                orthographic: false,
+                ortho_size: 5.0,
+                clear_color: [0.08, 0.10, 0.14],
+                priority: 0,
+                is_main,
+                enabled,
+            });
+            let snapshot = scene.render_params();
+            drop(scene);
+            send_params_snapshot(snapshot);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2721,19 +2790,21 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertTriggerZone<
     one_shot: jboolean,
     enabled: jboolean,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.upsert_trigger_zone(crate::TriggerZoneConfig {
-            node_id: node_id as u64,
-            position: [px, py, pz],
-            half_extents: [sx * 0.5, sy * 0.5, sz * 0.5],
-            one_shot,
-            enabled,
-            ..crate::TriggerZoneConfig::default()
-        });
-    }
+    crate::crash_guard::run_guarded("upsertTriggerZone", (), || {
+        if node_id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.upsert_trigger_zone(crate::TriggerZoneConfig {
+                node_id: node_id as u64,
+                position: [px, py, pz],
+                half_extents: [sx * 0.5, sy * 0.5, sz * 0.5],
+                one_shot,
+                enabled,
+                ..crate::TriggerZoneConfig::default()
+            });
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2748,21 +2819,23 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertAudioSource<
     play_on_start: jboolean,
     enabled: jboolean,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.upsert_audio_source(
-            node_id as u64,
-            crate::AudioSourceConfig {
-                volume: volume.clamp(0.0, 1.0),
-                pitch: pitch.clamp(0.25, 3.0),
-                looping,
-                play_on_start,
-                enabled,
-            },
-        );
-    }
+    crate::crash_guard::run_guarded("upsertAudioSource", (), || {
+        if node_id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.upsert_audio_source(
+                node_id as u64,
+                crate::AudioSourceConfig {
+                    volume: volume.clamp(0.0, 1.0),
+                    pitch: pitch.clamp(0.25, 3.0),
+                    looping,
+                    play_on_start,
+                    enabled,
+                },
+            );
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2770,28 +2843,30 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestAudio
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JFloatArray<'local> {
-    let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
-        let cues = scene.drain_audio_cues();
-        let mut out = Vec::with_capacity(cues.len() * 4);
-        for c in cues {
-            out.push(c.sound_id as f32);
-            out.push(c.volume);
-            out.push(c.pitch);
-            out.push(if c.looping { 1.0 } else { 0.0 });
-        }
-        out
-    } else {
-        Vec::new()
-    };
-    unowned_env
-        .with_env(|env| {
-            let arr = env.new_float_array(packed.len())?;
-            if !packed.is_empty() {
-                arr.set_region(env, 0, &packed)?;
+    crate::crash_guard::run_guarded("drainPlaytestAudioCues", JFloatArray::default(), || {
+        let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
+            let cues = scene.drain_audio_cues();
+            let mut out = Vec::with_capacity(cues.len() * 4);
+            for c in cues {
+                out.push(c.sound_id as f32);
+                out.push(c.volume);
+                out.push(c.pitch);
+                out.push(if c.looping { 1.0 } else { 0.0 });
             }
-            Ok::<_, jni::errors::Error>(arr)
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+            out
+        } else {
+            Vec::new()
+        };
+        unowned_env
+            .with_env(|env| {
+                let arr = env.new_float_array(packed.len())?;
+                if !packed.is_empty() {
+                    arr.set_region(env, 0, &packed)?;
+                }
+                Ok::<_, jni::errors::Error>(arr)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2802,11 +2877,13 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setPlaytestInput<'
     move_y: jfloat,
     pressed_mask: jlong,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.input_x = if move_x.is_finite() { move_x.clamp(-1.0, 1.0) } else { 0.0 };
-        scene.input_y = if move_y.is_finite() { move_y.clamp(-1.0, 1.0) } else { 0.0 };
-        scene.input_pressed_mask = pressed_mask as u64;
-    }
+    crate::crash_guard::run_guarded("setPlaytestInput", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.input_x = if move_x.is_finite() { move_x.clamp(-1.0, 1.0) } else { 0.0 };
+            scene.input_y = if move_y.is_finite() { move_y.clamp(-1.0, 1.0) } else { 0.0 };
+            scene.input_pressed_mask = pressed_mask as u64;
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2814,14 +2891,16 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestLogs<
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let joined = if let Ok(mut scene) = scene_state().lock() {
-        scene.drain_console_logs().join("\n")
-    } else {
-        String::new()
-    };
-    unowned_env
-        .with_env(|env| env.new_string(&joined))
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("drainPlaytestLogs", JString::default(), || {
+        let joined = if let Ok(mut scene) = scene_state().lock() {
+            scene.drain_console_logs().join("\n")
+        } else {
+            String::new()
+        };
+        unowned_env
+            .with_env(|env| env.new_string(&joined))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2832,18 +2911,20 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNodeScript<'loc
     enabled: jboolean,
     source: JString<'local>,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    let src_text = unowned_env
-        .with_env(|env| source.try_to_string(env))
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.node_scripts.retain(|(nid, _)| *nid != node_id as u64);
-        if enabled && !src_text.trim().is_empty() {
-            scene.node_scripts.push((node_id as u64, src_text));
+    crate::crash_guard::run_guarded("setNodeScript", (), || {
+        if node_id <= 0 {
+            return;
         }
-    }
+        let src_text = unowned_env
+            .with_env(|env| source.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.node_scripts.retain(|(nid, _)| *nid != node_id as u64);
+            if enabled && !src_text.trim().is_empty() {
+                scene.node_scripts.push((node_id as u64, src_text));
+            }
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2856,12 +2937,14 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertNode2D<'loca
     rot_deg: jfloat,
     enabled: jboolean,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.upsert_node_2d(node_id as u64, pos_x, pos_y, rot_deg, enabled, 48.0, 48.0);
-    }
+    crate::crash_guard::run_guarded("upsertNode2D", (), || {
+        if node_id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.upsert_node_2d(node_id as u64, pos_x, pos_y, rot_deg, enabled, 48.0, 48.0);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2869,27 +2952,29 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestUiUpd
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JFloatArray<'local> {
-    let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
-        let updates = std::mem::take(&mut scene.pending_ui_updates);
-        let mut out = Vec::with_capacity(updates.len() * 3);
-        for u in updates {
-            out.push(u.node_id as f32);
-            out.push(if u.is_progress { 1.0 } else { 0.0 });
-            out.push(u.value);
-        }
-        out
-    } else {
-        Vec::new()
-    };
-    unowned_env
-        .with_env(|env| {
-            let arr = env.new_float_array(packed.len())?;
-            if !packed.is_empty() {
-                arr.set_region(env, 0, &packed)?;
+    crate::crash_guard::run_guarded("drainPlaytestUiUpdates", JFloatArray::default(), || {
+        let packed: Vec<f32> = if let Ok(mut scene) = scene_state().lock() {
+            let updates = std::mem::take(&mut scene.pending_ui_updates);
+            let mut out = Vec::with_capacity(updates.len() * 3);
+            for u in updates {
+                out.push(u.node_id as f32);
+                out.push(if u.is_progress { 1.0 } else { 0.0 });
+                out.push(u.value);
             }
-            Ok::<_, jni::errors::Error>(arr)
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+            out
+        } else {
+            Vec::new()
+        };
+        unowned_env
+            .with_env(|env| {
+                let arr = env.new_float_array(packed.len())?;
+                if !packed.is_empty() {
+                    arr.set_region(env, 0, &packed)?;
+                }
+                Ok::<_, jni::errors::Error>(arr)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2897,29 +2982,31 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytest2DTra
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JFloatArray<'local> {
-    let packed: Vec<f32> = if let Ok(scene) = scene_state().lock() {
-        let mut out = Vec::with_capacity(scene.nodes_2d.len() * 4);
-        for (&nid, n2) in &scene.nodes_2d {
-            if n2.enabled {
-                out.push(nid as f32);
-                out.push(n2.pos_x);
-                out.push(n2.pos_y);
-                out.push(n2.rot_deg);
+    crate::crash_guard::run_guarded("drainPlaytest2DTransforms", JFloatArray::default(), || {
+        let packed: Vec<f32> = if let Ok(scene) = scene_state().lock() {
+            let mut out = Vec::with_capacity(scene.nodes_2d.len() * 4);
+            for (&nid, n2) in &scene.nodes_2d {
+                if n2.enabled {
+                    out.push(nid as f32);
+                    out.push(n2.pos_x);
+                    out.push(n2.pos_y);
+                    out.push(n2.rot_deg);
+                }
             }
-        }
-        out
-    } else {
-        Vec::new()
-    };
-    unowned_env
-        .with_env(|env| {
-            let arr = env.new_float_array(packed.len())?;
-            if !packed.is_empty() {
-                arr.set_region(env, 0, &packed)?;
-            }
-            Ok::<_, jni::errors::Error>(arr)
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+            out
+        } else {
+            Vec::new()
+        };
+        unowned_env
+            .with_env(|env| {
+                let arr = env.new_float_array(packed.len())?;
+                if !packed.is_empty() {
+                    arr.set_region(env, 0, &packed)?;
+                }
+                Ok::<_, jni::errors::Error>(arr)
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -2928,9 +3015,11 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_stepPlaytest2D<'lo
     _class: JClass<'local>,
     dt: jfloat,
 ) {
-    if let Ok(mut scene) = scene_state().lock() {
-        let _ = scene.step_playtest_if_active(dt.clamp(0.0, 0.05));
-    }
+    crate::crash_guard::run_guarded("stepPlaytest2D", (), || {
+        if let Ok(mut scene) = scene_state().lock() {
+            let _ = scene.step_playtest_if_active(dt.clamp(0.0, 0.05));
+        }
+    });
 }
 
 fn read_jint_array<'local>(
@@ -2961,19 +3050,21 @@ pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_setNode2DPhysics<'loc
     restitution: jfloat,
     is_trigger: jboolean,
 ) {
-    if id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.set_node_2d_physics(
-            id as u64,
-            body_enabled,
-            is_static,
-            gravity_scale,
-            restitution,
-            is_trigger,
-        );
-    }
+    crate::crash_guard::run_guarded("MainActivity_setNode2DPhysics", (), || {
+        if id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.set_node_2d_physics(
+                id as u64,
+                body_enabled,
+                is_static,
+                gravity_scale,
+                restitution,
+                is_trigger,
+            );
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -2988,20 +3079,22 @@ pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_upsertTilemap2D<'loca
     collision_enabled: jboolean,
     flat_cells: JIntArray<'local>,
 ) {
-    if id <= 0 {
-        return;
-    }
-    let cells = read_jint_array(&mut unowned_env, &flat_cells);
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.upsert_tilemap_2d(
-            id as u64,
-            origin_x,
-            origin_y,
-            tile_size,
-            collision_enabled,
-            &cells,
-        );
-    }
+    crate::crash_guard::run_guarded("MainActivity_upsertTilemap2D", (), || {
+        if id <= 0 {
+            return;
+        }
+        let cells = read_jint_array(&mut unowned_env, &flat_cells);
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.upsert_tilemap_2d(
+                id as u64,
+                origin_x,
+                origin_y,
+                tile_size,
+                collision_enabled,
+                &cells,
+            );
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -3010,12 +3103,14 @@ pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_removeTilemap2D<'loca
     _class: JClass<'local>,
     id: jint,
 ) {
-    if id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.remove_tilemap_2d(id as u64);
-    }
+    crate::crash_guard::run_guarded("MainActivity_removeTilemap2D", (), || {
+        if id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.remove_tilemap_2d(id as u64);
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -3030,19 +3125,21 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_setNode2DPhysics<'
     restitution: jfloat,
     is_trigger: jboolean,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.set_node_2d_physics(
-            node_id as u64,
-            body_enabled,
-            is_static,
-            gravity_scale,
-            restitution,
-            is_trigger,
-        );
-    }
+    crate::crash_guard::run_guarded("setNode2DPhysics", (), || {
+        if node_id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.set_node_2d_physics(
+                node_id as u64,
+                body_enabled,
+                is_static,
+                gravity_scale,
+                restitution,
+                is_trigger,
+            );
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -3057,20 +3154,22 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertTilemap2D<'l
     collision_enabled: jboolean,
     flat_cells: JIntArray<'local>,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    let cells = read_jint_array(&mut unowned_env, &flat_cells);
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.upsert_tilemap_2d(
-            node_id as u64,
-            origin_x,
-            origin_y,
-            tile_size,
-            collision_enabled,
-            &cells,
-        );
-    }
+    crate::crash_guard::run_guarded("upsertTilemap2D", (), || {
+        if node_id <= 0 {
+            return;
+        }
+        let cells = read_jint_array(&mut unowned_env, &flat_cells);
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.upsert_tilemap_2d(
+                node_id as u64,
+                origin_x,
+                origin_y,
+                tile_size,
+                collision_enabled,
+                &cells,
+            );
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -3079,12 +3178,14 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_removeTilemap2D<'l
     _class: JClass<'local>,
     node_id: jlong,
 ) {
-    if node_id <= 0 {
-        return;
-    }
-    if let Ok(mut scene) = scene_state().lock() {
-        scene.remove_tilemap_2d(node_id as u64);
-    }
+    crate::crash_guard::run_guarded("removeTilemap2D", (), || {
+        if node_id <= 0 {
+            return;
+        }
+        if let Ok(mut scene) = scene_state().lock() {
+            scene.remove_tilemap_2d(node_id as u64);
+        }
+    });
 }
 
 fn drain_playtest_particle_bursts_impl<'local>(
@@ -3117,7 +3218,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestParti
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JIntArray<'local> {
-    drain_playtest_particle_bursts_impl(unowned_env)
+    crate::crash_guard::run_guarded("drainPlaytestParticleBursts", JIntArray::default(), || {
+        drain_playtest_particle_bursts_impl(unowned_env)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -3125,7 +3228,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestParticle
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JIntArray<'local> {
-    drain_playtest_particle_bursts_impl(unowned_env)
+    crate::crash_guard::run_guarded("MainActivity_drainPlaytestParticleBursts", JIntArray::default(), || {
+        drain_playtest_particle_bursts_impl(unowned_env)
+    })
 }
 
 fn drain_playtest_scene_loads_impl<'local>(
@@ -3156,7 +3261,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestScene
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JIntArray<'local> {
-    drain_playtest_scene_loads_impl(unowned_env)
+    crate::crash_guard::run_guarded("drainPlaytestSceneLoads", JIntArray::default(), || {
+        drain_playtest_scene_loads_impl(unowned_env)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -3164,7 +3271,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestSceneLoa
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JIntArray<'local> {
-    drain_playtest_scene_loads_impl(unowned_env)
+    crate::crash_guard::run_guarded("MainActivity_drainPlaytestSceneLoads", JIntArray::default(), || {
+        drain_playtest_scene_loads_impl(unowned_env)
+    })
 }
 
 fn drain_playtest_visibility_updates_impl<'local>(
@@ -3197,7 +3306,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_drainPlaytestVisib
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JIntArray<'local> {
-    drain_playtest_visibility_updates_impl(unowned_env)
+    crate::crash_guard::run_guarded("drainPlaytestVisibilityUpdates", JIntArray::default(), || {
+        drain_playtest_visibility_updates_impl(unowned_env)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -3205,7 +3316,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_MainActivity_drainPlaytestVisibili
     unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JIntArray<'local> {
-    drain_playtest_visibility_updates_impl(unowned_env)
+    crate::crash_guard::run_guarded("MainActivity_drainPlaytestVisibilityUpdates", JIntArray::default(), || {
+        drain_playtest_visibility_updates_impl(unowned_env)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -3214,13 +3327,15 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetConfigDir
     _class: JClass<'local>,
     path: JString<'local>,
 ) {
-    let dir = unowned_env
-        .with_env(|env| path.try_to_string(env))
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-    if dir.is_empty() {
-        return;
-    }
-    studio_host::studio_set_config_dir(std::path::PathBuf::from(dir));
+    crate::crash_guard::run_guarded("studioSetConfigDir", (), || {
+        let dir = unowned_env
+            .with_env(|env| path.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if dir.is_empty() {
+            return;
+        }
+        studio_host::studio_set_config_dir(std::path::PathBuf::from(dir));
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -3228,7 +3343,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioPollImportRe
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    studio_host::studio_poll_import_request()
+    crate::crash_guard::run_guarded("studioPollImportRequest", false, || {
+        studio_host::studio_poll_import_request()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -3238,17 +3355,19 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioDeliverImpor
     filename: JString<'local>,
     bytes: JByteArray<'local>,
 ) -> jboolean {
-    let parsed = unowned_env
-        .with_env(|env| -> jni::errors::Result<(String, Vec<u8>)> {
-            let name = filename.try_to_string(env)?;
-            let data = env.convert_byte_array(&bytes)?;
-            Ok((name, data))
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-    if parsed.0.is_empty() {
-        return false;
-    }
-    studio_host::studio_deliver_imported_file(&parsed.0, &parsed.1)
+    crate::crash_guard::run_guarded("studioDeliverImportedFile", false, || {
+        let parsed = unowned_env
+            .with_env(|env| -> jni::errors::Result<(String, Vec<u8>)> {
+                let name = filename.try_to_string(env)?;
+                let data = env.convert_byte_array(&bytes)?;
+                Ok((name, data))
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if parsed.0.is_empty() {
+            return false;
+        }
+        studio_host::studio_deliver_imported_file(&parsed.0, &parsed.1)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -3260,33 +3379,35 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioReportImport
     progress: jfloat,
     detail: JString<'local>,
 ) {
-    let parsed = unowned_env
-        .with_env(|env| -> jni::errors::Result<(String, String, String)> {
-            let p = phase.try_to_string(env)?;
-            let f = filename.try_to_string(env)?;
-            let d = detail.try_to_string(env)?;
-            Ok((p, f, d))
-        })
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-    let clamped = if progress.is_finite() {
-        progress.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    update_import_progress_bridge(|state| {
-        if !parsed.1.is_empty() && state.filename != parsed.1 {
-            *state = bbe_editor_ui::ImportProgressState::default();
-            state.filename = parsed.1.clone();
-        }
-        state.active = true;
-        state.completed = false;
-        state.error = None;
-        state.finished_at = None;
-        if !parsed.0.is_empty() {
-            state.stage = parsed.0.clone();
-        }
-        state.progress = clamped;
-        state.detail = parsed.2.clone();
+    crate::crash_guard::run_guarded("studioReportImportProgress", (), || {
+        let parsed = unowned_env
+            .with_env(|env| -> jni::errors::Result<(String, String, String)> {
+                let p = phase.try_to_string(env)?;
+                let f = filename.try_to_string(env)?;
+                let d = detail.try_to_string(env)?;
+                Ok((p, f, d))
+            })
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        let clamped = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        update_import_progress_bridge(|state| {
+            if !parsed.1.is_empty() && state.filename != parsed.1 {
+                *state = bbe_editor_ui::ImportProgressState::default();
+                state.filename = parsed.1.clone();
+            }
+            state.active = true;
+            state.completed = false;
+            state.error = None;
+            state.finished_at = None;
+            if !parsed.0.is_empty() {
+                state.stage = parsed.0.clone();
+            }
+            state.progress = clamped;
+            state.detail = parsed.2.clone();
+        });
     });
 }
 

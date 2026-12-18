@@ -7,5 +7,4 @@ authors.workspace = true
 
 [dependencies]
 bbe-core = { workspace = true }
-bbe-ecs = { workspace = true }
 rapier3d = "0.36.1"

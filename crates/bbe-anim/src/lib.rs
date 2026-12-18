@@ -575,6 +575,161 @@ fn shortest_slerp(a: Quat, b: Quat, t: f32) -> Quat {
     a_norm.slerp(b_norm, t)
 }
 
+pub fn quantize_skin_weights_u8(weights: [f32; 4]) -> [u8; 4] {
+    let mut clean = [0.0f64; 4];
+    let mut sum = 0.0f64;
+    for i in 0..4 {
+        let w = weights[i];
+        if w.is_finite() && w > 0.0 {
+            let w64 = w as f64;
+            clean[i] = w64;
+            sum += w64;
+        }
+    }
+    if !sum.is_finite() || sum <= 1e-8 {
+        return [255, 0, 0, 0];
+    }
+
+    let scale = 255.0 / sum;
+    let mut floors = [0u16; 4];
+    let mut remainders = [0.0f64; 4];
+    let mut floor_sum: u16 = 0;
+
+    for i in 0..4 {
+        let exact = clean[i] * scale;
+        let f = exact.floor().clamp(0.0, 255.0);
+        let fi = f as u16;
+        floors[i] = fi;
+        remainders[i] = exact - f;
+        floor_sum += fi;
+    }
+
+    if floor_sum < 255 {
+        let mut order = [0usize, 1, 2, 3];
+        order.sort_by(|&a, &b| {
+            remainders[b]
+                .total_cmp(&remainders[a])
+                .then_with(|| a.cmp(&b))
+        });
+        let mut remaining = (255 - floor_sum) as usize;
+        for &idx in &order {
+            if remaining == 0 {
+                break;
+            }
+            if floors[idx] < 255 {
+                floors[idx] += 1;
+                remaining -= 1;
+            }
+        }
+    } else if floor_sum > 255 {
+        let mut order = [0usize, 1, 2, 3];
+        order.sort_by(|&a, &b| {
+            remainders[a]
+                .total_cmp(&remainders[b])
+                .then_with(|| b.cmp(&a))
+        });
+        let mut excess = (floor_sum - 255) as usize;
+        for &idx in &order {
+            if excess == 0 {
+                break;
+            }
+            if floors[idx] > 0 {
+                floors[idx] -= 1;
+                excess -= 1;
+            }
+        }
+    }
+
+    [
+        floors[0] as u8,
+        floors[1] as u8,
+        floors[2] as u8,
+        floors[3] as u8,
+    ]
+}
+
+fn pack_skin_mat3x4(m: Mat4) -> [[f32; 4]; 3] {
+    let cols = m.to_cols_array_2d();
+    let rows = [
+        [cols[0][0], cols[1][0], cols[2][0], cols[3][0]],
+        [cols[0][1], cols[1][1], cols[2][1], cols[3][1]],
+        [cols[0][2], cols[1][2], cols[2][2], cols[3][2]],
+    ];
+    if rows.iter().flatten().all(|v| v.is_finite()) {
+        rows
+    } else {
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ]
+    }
+}
+
+pub fn compute_skin_matrices_mat3x4(
+    global_transforms: &[Mat4],
+    inverse_bind_matrices: &[Mat4],
+    out: &mut Vec<[[f32; 4]; 3]>,
+) {
+    out.clear();
+    out.reserve(global_transforms.len());
+    for (i, &g) in global_transforms.iter().enumerate() {
+        let inv_bind = inverse_bind_matrices
+            .get(i)
+            .copied()
+            .unwrap_or(Mat4::IDENTITY);
+        let m = g * inv_bind;
+        out.push(pack_skin_mat3x4(m));
+    }
+}
+
+pub fn compute_skin_matrices_flat_vec4(
+    global_transforms: &[Mat4],
+    inverse_bind_matrices: &[Mat4],
+    out: &mut Vec<[f32; 4]>,
+) {
+    out.clear();
+    out.reserve(global_transforms.len() * 3);
+    for (i, &g) in global_transforms.iter().enumerate() {
+        let inv_bind = inverse_bind_matrices
+            .get(i)
+            .copied()
+            .unwrap_or(Mat4::IDENTITY);
+        let m = g * inv_bind;
+        let rows = pack_skin_mat3x4(m);
+        out.push(rows[0]);
+        out.push(rows[1]);
+        out.push(rows[2]);
+    }
+}
+
+pub fn skin_normal_cofactor(m_rows: [[f32; 4]; 3], n: Vec3) -> Vec3 {
+    let mut r0 = Vec3::new(m_rows[0][0], m_rows[0][1], m_rows[0][2]);
+    let mut r1 = Vec3::new(m_rows[1][0], m_rows[1][1], m_rows[1][2]);
+    let mut r2 = Vec3::new(m_rows[2][0], m_rows[2][1], m_rows[2][2]);
+    let s = r0.length().max(r1.length()).max(r2.length());
+    if !s.is_finite() || s <= 1e-12 {
+        return Vec3::Y;
+    }
+    r0 /= s;
+    r1 /= s;
+    r2 /= s;
+    let c0 = r1.cross(r2);
+    let c1 = r2.cross(r0);
+    let c2 = r0.cross(r1);
+    let det = r0.dot(c0);
+    let mut out = Vec3::new(c0.dot(n), c1.dot(n), c2.dot(n));
+    if det < 0.0 {
+        out = -out;
+    }
+    let len_sq = out.length_squared();
+    if out.is_finite() && len_sq.is_finite() && len_sq > 1e-12 {
+        out.normalize()
+    } else {
+        Vec3::Y
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,5 +917,138 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err, AnimError::InvalidParentIndex { joint: 0, parent: 1 });
+    }
+
+    #[test]
+    fn quantize_skin_weights_u8_exact_sum_and_sanitization() {
+        let eq = quantize_skin_weights_u8([1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(eq.iter().map(|&v| v as u32).sum::<u32>(), 255);
+        assert_eq!(eq, [64, 64, 64, 63]);
+
+        let lrm = quantize_skin_weights_u8([0.25, 0.25, 0.5, 0.0]);
+        assert_eq!(lrm.iter().map(|&v| v as u32).sum::<u32>(), 255);
+        assert_eq!(lrm, [64, 64, 127, 0]);
+
+        let varied = quantize_skin_weights_u8([0.1, 0.2, 0.3, 0.4]);
+        assert_eq!(varied.iter().map(|&v| v as u32).sum::<u32>(), 255);
+
+        assert_eq!(quantize_skin_weights_u8([0.0, 0.0, 0.0, 0.0]), [255, 0, 0, 0]);
+        assert_eq!(quantize_skin_weights_u8([1e-9, 0.0, 0.0, 0.0]), [255, 0, 0, 0]);
+        assert_eq!(
+            quantize_skin_weights_u8([f32::NAN, -1.0, f32::INFINITY, f32::NEG_INFINITY]),
+            [255, 0, 0, 0]
+        );
+
+        let sanitized = quantize_skin_weights_u8([f32::NAN, -2.0, 1.0, 3.0]);
+        assert_eq!(sanitized.iter().map(|&v| v as u32).sum::<u32>(), 255);
+        assert_eq!(sanitized, [0, 0, 64, 191]);
+    }
+
+    #[test]
+    fn compute_skin_matrices_mat3x4_and_flat_vec4_match_mat4() {
+        let g0 = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 0.5, 1.5),
+            Quat::from_rotation_y(FRAC_PI_2),
+            Vec3::new(3.0, -4.0, 5.0),
+        );
+        let g1 = Mat4::from_translation(Vec3::new(-2.0, 7.0, 1.0));
+        let g2 = Mat4::from_cols_array(&[f32::NAN; 16]);
+        let inv0 = Mat4::from_translation(Vec3::new(-1.0, 2.0, -3.0));
+
+        let globals = [g0, g1, g2];
+        let inv_binds = [inv0];
+
+        let mut mat3x4_out = vec![[[9.0; 4]; 3]];
+        compute_skin_matrices_mat3x4(&globals, &inv_binds, &mut mat3x4_out);
+        assert_eq!(mat3x4_out.len(), 3);
+
+        let mut flat_out = vec![[9.0; 4]];
+        compute_skin_matrices_flat_vec4(&globals, &inv_binds, &mut flat_out);
+        assert_eq!(flat_out.len(), 9);
+
+        let sample_point = Vec3::new(1.5, -2.25, 4.0);
+        let expected0 = (g0 * inv0).transform_point3(sample_point);
+        let actual0 = transform_point_mat3x4(&mat3x4_out[0], sample_point);
+        approx_vec3(actual0, expected0, 1e-4);
+
+        let expected1 = g1.transform_point3(sample_point);
+        let actual1 = transform_point_mat3x4(&mat3x4_out[1], sample_point);
+        approx_vec3(actual1, expected1, 1e-4);
+
+        let identity_3x4: Mat3x4 = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        approx_mat3x4(&mat3x4_out[2], &identity_3x4, 1e-6);
+
+        for i in 0..3 {
+            let flat_mat = [flat_out[i * 3], flat_out[i * 3 + 1], flat_out[i * 3 + 2]];
+            approx_mat3x4(&flat_mat, &mat3x4_out[i], 1e-6);
+        }
+    }
+
+    #[test]
+    fn skin_normal_cofactor_non_uniform_scale_and_reflection() {
+        let non_uniform = Mat4::from_scale_rotation_translation(
+            Vec3::new(2.0, 0.5, 1.0),
+            Quat::from_rotation_z(FRAC_PI_2 * 0.5),
+            Vec3::new(10.0, -5.0, 2.0),
+        );
+        let rows = pack_skin_mat3x4(non_uniform);
+        let n = Vec3::new(1.0, 1.0, 0.0).normalize();
+        let t1 = Vec3::new(-1.0, 1.0, 0.0).normalize();
+        let t2 = Vec3::Z;
+
+        let skinned_n = skin_normal_cofactor(rows, n);
+        assert!((skinned_n.length() - 1.0).abs() <= 1e-5);
+        let skinned_t1 = non_uniform.transform_vector3(t1);
+        let skinned_t2 = non_uniform.transform_vector3(t2);
+        assert!(skinned_n.dot(skinned_t1).abs() <= 1e-5);
+        assert!(skinned_n.dot(skinned_t2).abs() <= 1e-5);
+
+        let reflected = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        let reflected_rows = pack_skin_mat3x4(reflected);
+        approx_vec3(skin_normal_cofactor(reflected_rows, Vec3::X), -Vec3::X, 1e-5);
+        approx_vec3(skin_normal_cofactor(reflected_rows, Vec3::Y), Vec3::Y, 1e-5);
+
+        let reflected_non_uniform = Mat4::from_scale(Vec3::new(-2.0, 1.0, 0.5));
+        let rnu_rows = pack_skin_mat3x4(reflected_non_uniform);
+        let rn = skin_normal_cofactor(rnu_rows, Vec3::new(1.0, 1.0, 0.0).normalize());
+        let rt = reflected_non_uniform.transform_vector3(Vec3::new(-1.0, 1.0, 0.0));
+        assert!((rn.length() - 1.0).abs() <= 1e-5);
+        assert!(rn.dot(rt).abs() <= 1e-5);
+        assert!(rn.x < 0.0 && rn.y > 0.0);
+
+        let zero_rows = [[0.0; 4]; 3];
+        approx_vec3(skin_normal_cofactor(zero_rows, Vec3::X), Vec3::Y, 1e-6);
+    }
+
+    #[test]
+    fn skin_normal_cofactor_tiny_uniform_scale_and_negative_det() {
+        let s = 2.037e-4_f32;
+        let rot = Quat::from_rotation_y(FRAC_PI_2);
+        let tiny_pos = Mat4::from_scale_rotation_translation(Vec3::splat(s), rot, Vec3::ZERO);
+        let pos_rows = pack_skin_mat3x4(tiny_pos);
+
+        let n_x = skin_normal_cofactor(pos_rows, Vec3::X);
+        approx_vec3(n_x, rot * Vec3::X, 1e-5);
+        assert!((n_x.length() - 1.0).abs() <= 1e-5);
+
+        let n_diag = Vec3::new(0.3, -0.5, 0.8).normalize();
+        let skinned_diag = skin_normal_cofactor(pos_rows, n_diag);
+        approx_vec3(skinned_diag, (rot * n_diag).normalize(), 1e-5);
+        assert!((skinned_diag.length() - 1.0).abs() <= 1e-5);
+
+        let tiny_neg = Mat4::from_scale(Vec3::new(-s, s, s));
+        let neg_rows = pack_skin_mat3x4(tiny_neg);
+        approx_vec3(skin_normal_cofactor(neg_rows, Vec3::X), -Vec3::X, 1e-5);
+        approx_vec3(skin_normal_cofactor(neg_rows, Vec3::Z), Vec3::Z, 1e-5);
+
+        let tiny_neg_all = Mat4::from_scale(Vec3::splat(-s));
+        let neg_all_rows = pack_skin_mat3x4(tiny_neg_all);
+        let skinned_neg = skin_normal_cofactor(neg_all_rows, n_diag);
+        approx_vec3(skinned_neg, -n_diag, 1e-5);
+        assert!((skinned_neg.length() - 1.0).abs() <= 1e-5);
     }
 }

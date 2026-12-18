@@ -3,7 +3,7 @@ use crate::model::{GizmoMode, NodeKind, UiControlProps};
 use crate::studio::{BbeStudioUi, StudioAction, UiDragMode, UiDragState, UiResizeCorner};
 use crate::theme::Palette;
 use egui::{
-    Align2, Area, Color32, CornerRadius, FontId, Frame, Id, Margin, Order, Pos2, Rect, RichText,
+    Align2, Color32, CornerRadius, FontId, Frame, Id, Margin, Pos2, Rect, RichText,
     Sense, Stroke, Vec2, pos2, vec2,
 };
 use std::f32::consts::{FRAC_PI_2, PI};
@@ -59,13 +59,9 @@ pub fn set_camera_focus_lock(ctx: &egui::Context, enabled: bool) {
 }
 
 fn selected_node_pos_bits(studio: &BbeStudioUi, id: u32) -> Option<[u32; 3]> {
-    studio.scene.node_by_id(id).map(|n| {
-        [
-            n.transform.position[0].to_bits(),
-            n.transform.position[1].to_bits(),
-            n.transform.position[2].to_bits(),
-        ]
-    })
+    studio.scene.node_by_id(id)?;
+    let pos = studio.scene.world_transform(id).position;
+    Some([pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()])
 }
 
 pub fn ui_control_rect(viewport: Rect, props: &UiControlProps) -> Rect {
@@ -223,6 +219,9 @@ pub fn render_3d_viewport_overlay(
     let has_selection = studio.selected_node_id.is_some() && !selected_is_env;
     if !has_selection {
         set_camera_focus_lock(ui.ctx(), false);
+        studio.camera_locked_to_selection = false;
+    } else if !studio.camera_locked_to_selection && camera_focus_lock_enabled(ui.ctx()) {
+        set_camera_focus_lock(ui.ctx(), false);
     }
     let mut camera_locked = has_selection && camera_focus_lock_enabled(ui.ctx());
     let mut focus_emitted = false;
@@ -362,6 +361,7 @@ pub fn render_3d_viewport_overlay(
                 ) {
                     camera_locked = !camera_locked;
                     set_camera_focus_lock(ui.ctx(), camera_locked);
+                    studio.camera_locked_to_selection = camera_locked;
                     if camera_locked {
                         if let Some(sel_id) = studio.selected_node_id {
                             actions.push(StudioAction::FocusNode(sel_id));
@@ -532,9 +532,11 @@ pub fn render_3d_viewport_overlay(
                 }
             } else {
                 set_camera_focus_lock(ui.ctx(), false);
+                studio.camera_locked_to_selection = false;
             }
         } else {
             set_camera_focus_lock(ui.ctx(), false);
+            studio.camera_locked_to_selection = false;
         }
     }
 
@@ -947,6 +949,18 @@ fn render_view_mode_bar(
                 .scene
                 .node_by_id(*id)
                 .is_some_and(|n| n.kind != NodeKind::Environment)
+        })
+        .or_else(|| {
+            studio
+                .scene
+                .effective_selected_ids()
+                .into_iter()
+                .find(|id| {
+                    studio
+                        .scene
+                        .node_by_id(*id)
+                        .is_some_and(|n| n.kind != NodeKind::Environment)
+                })
         });
 
     ui.scope_builder(
@@ -968,6 +982,8 @@ fn render_view_mode_bar(
                         "Toggle Orthographic / Perspective",
                     ) {
                         studio.is_ortho = !studio.is_ortho;
+                        studio.settings.orthographic = studio.is_ortho;
+                        studio.settings_dirty = true;
                         studio.bump_scene_revision();
                         consumed = true;
                     }
@@ -980,6 +996,8 @@ fn render_view_mode_bar(
                         "Toggle Wireframe",
                     ) {
                         studio.wireframe = !studio.wireframe;
+                        studio.settings.wireframe_shading = studio.wireframe;
+                        studio.settings_dirty = true;
                         studio.bump_scene_revision();
                         consumed = true;
                     }
@@ -992,6 +1010,8 @@ fn render_view_mode_bar(
                         "Toggle Grid",
                     ) {
                         studio.show_grid = !studio.show_grid;
+                        studio.settings.show_grid = studio.show_grid;
+                        studio.settings_dirty = true;
                         studio.bump_scene_revision();
                         consumed = true;
                     }
@@ -1004,6 +1024,8 @@ fn render_view_mode_bar(
                         "Toggle Stats",
                     ) {
                         studio.show_stats = !studio.show_stats;
+                        studio.settings.show_fps_overlay = studio.show_stats;
+                        studio.settings_dirty = true;
                         consumed = true;
                     }
                     if view_mode_chip(
@@ -1619,17 +1641,24 @@ fn render_profiler_card(
     } else {
         pos2(vp_rect.left() + 58.0, vp_rect.top() + 8.0)
     };
-    Area::new(Id::new("bbe_live_profiler"))
-        .order(Order::Foreground)
-        .fixed_pos(card_pos)
-        .show(ui.ctx(), |ui| {
+    let card_w = 210.0_f32.min((vp_rect.width() * 0.36).max(148.0));
+    let card_rect = Rect::from_min_size(
+        card_pos,
+        vec2(card_w + 18.0, (vp_rect.bottom() - card_pos.y - 8.0).max(120.0)),
+    )
+    .intersect(vp_rect);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.shrink_clip_rect(vp_rect);
             Frame::new()
                 .fill(capsule_fill())
                 .stroke(Stroke::new(1.0_f32, capsule_border()))
                 .corner_radius(CornerRadius::same(12))
                 .inner_margin(Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_width(254.0);
+                    ui.set_width(card_w);
+                    ui.set_max_width(card_w);
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     let ms = if fps > 0.1 { 1000.0 / fps } else { 0.0 };
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1657,7 +1686,8 @@ fn render_profiler_card(
                         .color(Palette::TEXT_MUTED),
                     );
 
-                    let (graph_rect, _) = ui.allocate_exact_size(vec2(156.0, 32.0), Sense::hover());
+                    let spark_w = ui.available_width().min(156.0);
+                    let (graph_rect, _) = ui.allocate_exact_size(vec2(spark_w, 32.0), Sense::hover());
                     let painter = ui.painter_at(graph_rect);
                     painter.rect_filled(graph_rect, CornerRadius::same(2), Palette::BG_PANEL);
                     let count = studio.fps_history.len();
@@ -1700,7 +1730,7 @@ fn render_profiler_card(
                             .map(|name| studio.storage.project_dir(name))
                             .unwrap_or_else(|| studio.storage.root().to_path_buf());
                         let out_path = out_dir.join("perf_timings.json");
-                        match std::fs::write(&out_path, json) {
+                        match bbe_engine::write_atomic_bytes(&out_path, json.as_bytes()) {
                             Ok(()) => studio.log_info(format!("Exported timings to {}", out_path.display())),
                             Err(e) => studio.log_error(format!("Failed exporting timings: {e}")),
                         }
@@ -2984,6 +3014,112 @@ mod tests {
             a,
             StudioAction::SurfaceDrag3D { phase: 2, .. }
         )));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn view_mode_toggles_sync_settings_and_mark_dirty() {
+        let root = temp_dir("view_mode_settings_sync");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(100.0, 40.0), vec2(800.0, 520.0));
+        let bar_rect = view_mode_bar_rect(vp_rect);
+        let (_, full) = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+
+        let initial_grid = studio.show_grid;
+        studio.settings_dirty = false;
+        let grid_pt = find_glyph_center(&full.shapes, icons::GRID_3X3, bar_rect)
+            .expect("grid toggle in view mode bar");
+        let _ = click_vp(&mut studio, &ctx, vp_rect, grid_pt);
+        assert_eq!(studio.show_grid, !initial_grid);
+        assert_eq!(studio.settings.show_grid, studio.show_grid);
+        assert!(studio.settings_dirty);
+
+        let initial_stats = studio.show_stats;
+        studio.settings_dirty = false;
+        let stats_pt = find_glyph_center(&full.shapes, icons::ACTIVITY, bar_rect)
+            .expect("stats toggle in view mode bar");
+        let _ = click_vp(&mut studio, &ctx, vp_rect, stats_pt);
+        assert_eq!(studio.show_stats, !initial_stats);
+        assert_eq!(studio.settings.show_fps_overlay, studio.show_stats);
+        assert!(studio.settings_dirty);
+
+        let initial_wire = studio.wireframe;
+        studio.settings_dirty = false;
+        let wire_pt = find_glyph_center(&full.shapes, icons::BOX, bar_rect)
+            .expect("wireframe toggle in view mode bar");
+        let _ = click_vp(&mut studio, &ctx, vp_rect, wire_pt);
+        assert_eq!(studio.wireframe, !initial_wire);
+        assert_eq!(studio.settings.wireframe_shading, studio.wireframe);
+        assert!(studio.settings_dirty);
+
+        let initial_ortho = studio.is_ortho;
+        let proj_label = if initial_ortho { "Ortho" } else { "Persp" };
+        studio.settings_dirty = false;
+        let ortho_pt = find_glyph_center(&full.shapes, proj_label, bar_rect)
+            .expect("ortho toggle in view mode bar");
+        let _ = click_vp(&mut studio, &ctx, vp_rect, ortho_pt);
+        assert_eq!(studio.is_ortho, !initial_ortho);
+        assert_eq!(studio.settings.orthographic, studio.is_ortho);
+        assert!(studio.settings_dirty);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn camera_lock_temp_clears_when_studio_flag_resets() {
+        let root = temp_dir("camera_lock_reset_sync");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let cube_id = studio.add_node_and_select(NodeKind::Cube);
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(100.0, 40.0), vec2(800.0, 520.0));
+        let tool_rect = gizmo_toolbar_rect(vp_rect);
+        let (_, full) = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+
+        let lock_pt = find_glyph_center(&full.shapes, icons::CROSSHAIR, tool_rect)
+            .expect("focus-lock button in left capsule");
+        let _ = click_vp(&mut studio, &ctx, vp_rect, lock_pt);
+        assert!(camera_focus_lock_enabled(&ctx));
+        assert!(studio.camera_locked_to_selection);
+
+        studio.camera_locked_to_selection = false;
+        studio.selected_node_id = Some(cube_id);
+        let _ = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+        assert!(!camera_focus_lock_enabled(&ctx));
+        assert!(!studio.camera_locked_to_selection);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn focus_selected_emits_focus_node_for_non_primitives_and_multi_select() {
+        let root = temp_dir("focus_non_primitives_multi");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let ctx = egui::Context::default();
+        let vp_rect = Rect::from_min_size(pos2(100.0, 40.0), vec2(800.0, 520.0));
+        let bar_rect = view_mode_bar_rect(vp_rect);
+
+        let skel_id = studio.add_node_and_select(NodeKind::Skeleton3D);
+        let (_, full) = run_vp_frame(&mut studio, &ctx, vp_rect, Vec::new());
+        let focus_pt = find_glyph_center(&full.shapes, icons::FOCUS, bar_rect)
+            .expect("focus button in top-right capsule");
+        let skel_actions = click_vp(&mut studio, &ctx, vp_rect, focus_pt);
+        assert!(skel_actions.contains(&StudioAction::FocusNode(skel_id)));
+
+        let bone_id = studio.add_node_and_select(NodeKind::Bone3D);
+        let bone_actions = click_vp(&mut studio, &ctx, vp_rect, focus_pt);
+        assert!(bone_actions.contains(&StudioAction::FocusNode(bone_id)));
+
+        let sprite_id = studio.add_node_and_select(NodeKind::Sprite2D);
+        let sprite_actions = click_vp(&mut studio, &ctx, vp_rect, focus_pt);
+        assert!(sprite_actions.contains(&StudioAction::FocusNode(sprite_id)));
+
+        studio.selected_node_id = None;
+        studio.scene.selected_id = None;
+        studio.scene.selected_ids = vec![skel_id, bone_id];
+        let multi_actions = click_vp(&mut studio, &ctx, vp_rect, focus_pt);
+        assert!(multi_actions.contains(&StudioAction::FocusNode(skel_id)));
 
         let _ = std::fs::remove_dir_all(&root);
     }

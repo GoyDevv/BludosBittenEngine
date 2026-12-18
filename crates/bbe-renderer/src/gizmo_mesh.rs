@@ -28,6 +28,12 @@ pub struct GizmoUniform {
     pub origin_and_pad: [f32; 4],
 }
 
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct GizmoPushConstants {
+    pub pre_transform: [f32; 4],
+}
+
 pub const GIZMO_WGSL: &str = r#"
 struct GizmoUniform {
     view_proj: mat4x4<f32>,
@@ -35,6 +41,12 @@ struct GizmoUniform {
     view_dir_and_mode: vec4<f32>,
     origin_and_pad: vec4<f32>,
 };
+
+struct GizmoPush {
+    pre_transform: vec4<f32>,
+};
+
+var<immediate> pc: GizmoPush;
 
 @group(0) @binding(0)
 var<uniform> gizmo: GizmoUniform;
@@ -53,7 +65,12 @@ fn vs_gizmo(
     @location(2) axis_id: f32,
 ) -> VsOut {
     var out: VsOut;
-    out.clip_pos = gizmo.view_proj * vec4<f32>(pos, 1.0);
+    let clip = gizmo.view_proj * vec4<f32>(pos, 1.0);
+    let rot_xy = vec2<f32>(
+        dot(pc.pre_transform.xy, clip.xy),
+        dot(pc.pre_transform.zw, clip.xy),
+    );
+    out.clip_pos = vec4<f32>(rot_xy, clip.z, clip.w);
     out.color = color;
     out.local_pos = pos - gizmo.origin_and_pad.xyz;
     out.axis_id = axis_id;
@@ -622,7 +639,8 @@ mod tests {
     use super::{
         COLOR_ACTIVE, COLOR_PLANE_ACTIVE, COLOR_PLANE_XY, COLOR_PLANE_XZ, COLOR_PLANE_YZ,
         GIZMO_AXIS_ALL, GIZMO_AXIS_NONE, GIZMO_AXIS_XY, GIZMO_AXIS_XZ, GIZMO_AXIS_YZ, GIZMO_WGSL,
-        GizmoVertex, build_rotate_gizmo, build_rotate_gizmo_oriented, build_scale_gizmo,
+        GizmoPushConstants, GizmoVertex, build_rotate_gizmo, build_rotate_gizmo_oriented,
+        build_scale_gizmo,
         build_scale_gizmo_oriented, build_translate_gizmo, build_translate_gizmo_oriented,
     };
     use crate::compile_wgsl;
@@ -634,6 +652,7 @@ mod tests {
         assert!(compiled.glsl_vs.contains("#version 300 es"));
         assert!(compiled.glsl_fs.contains("#version 300 es"));
         assert_eq!(std::mem::size_of::<GizmoVertex>(), 32);
+        assert_eq!(std::mem::size_of::<GizmoPushConstants>(), 16);
     }
 
     #[test]
