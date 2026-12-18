@@ -1043,6 +1043,9 @@ var t_ao: texture_2d<f32>;
 @group(0) @binding(8)
 var t_bloom_up: texture_2d<f32>;
 
+@group(0) @binding(9)
+var t_ao_depth: texture_2d<f32>;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local_uv: vec2<f32>,
@@ -1232,22 +1235,20 @@ fn upsample_ao_fast(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> f32 {
     let center_z = linearize_depth_fast(center_raw, postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
     let ao_i_dims = vec2<i32>(textureDimensions(t_ao));
     let ao_dims = max(vec2<f32>(ao_i_dims), vec2<f32>(1.0, 1.0));
-    let ao_tx = vec2<f32>(1.0, 1.0) / ao_dims;
+    let max_ac = max(ao_i_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
     let f_coord = local_uv * ao_dims - vec2<f32>(0.5, 0.5);
-    let base_uv = (floor(f_coord) + vec2<f32>(0.5, 0.5)) * ao_tx;
+    let base_c = vec2<i32>(floor(f_coord));
     let f = clamp(fract(f_coord), vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let uv00 = clamp(base_uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv10 = clamp(base_uv + vec2<f32>(ao_tx.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv01 = clamp(base_uv + vec2<f32>(0.0, ao_tx.y), vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv11 = clamp(base_uv + ao_tx, vec2<f32>(0.0), vec2<f32>(1.0));
+    let c00 = clamp(base_c, vec2<i32>(0, 0), max_ac);
+    let c10 = clamp(base_c + vec2<i32>(1, 0), vec2<i32>(0, 0), max_ac);
+    let c01 = clamp(base_c + vec2<i32>(0, 1), vec2<i32>(0, 0), max_ac);
+    let c11 = clamp(base_c + vec2<i32>(1, 1), vec2<i32>(0, 0), max_ac);
 
-    let vp_min = postfx.viewport_uv_min_max.xy;
-    let vp_max = postfx.viewport_uv_min_max.zw;
-    let z00 = linearize_depth_fast(sample_depth_raw_fast(mix(vp_min, vp_max, uv00)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z10 = linearize_depth_fast(sample_depth_raw_fast(mix(vp_min, vp_max, uv10)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z01 = linearize_depth_fast(sample_depth_raw_fast(mix(vp_min, vp_max, uv01)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z11 = linearize_depth_fast(sample_depth_raw_fast(mix(vp_min, vp_max, uv11)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
+    let z00 = textureLoad(t_ao_depth, c00, 0).r;
+    let z10 = textureLoad(t_ao_depth, c10, 0).r;
+    let z01 = textureLoad(t_ao_depth, c01, 0).r;
+    let z11 = textureLoad(t_ao_depth, c11, 0).r;
 
     let max_dz = max(max(abs(z00 - center_z), abs(z10 - center_z)), max(abs(z01 - center_z), abs(z11 - center_z)));
     let edge_thresh = max(center_z * 0.05, 0.08);
@@ -1266,12 +1267,10 @@ fn upsample_ao_fast(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> f32 {
     let w01 = ((1.0 - f.x) * f.y) / (1.0 + d01 * d01 * 5.0);
     let w11 = (f.x * f.y) / (1.0 + d11 * d11 * 5.0);
 
-    let max_ac = max(ao_i_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
-    let base_c = vec2<i32>(floor(f_coord));
-    let v00 = textureLoad(t_ao, clamp(base_c, vec2<i32>(0, 0), max_ac), 0).r;
-    let v10 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, 0), vec2<i32>(0, 0), max_ac), 0).r;
-    let v01 = textureLoad(t_ao, clamp(base_c + vec2<i32>(0, 1), vec2<i32>(0, 0), max_ac), 0).r;
-    let v11 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, 1), vec2<i32>(0, 0), max_ac), 0).r;
+    let v00 = textureLoad(t_ao, c00, 0).r;
+    let v10 = textureLoad(t_ao, c10, 0).r;
+    let v01 = textureLoad(t_ao, c01, 0).r;
+    let v11 = textureLoad(t_ao, c11, 0).r;
 
     let w_sum = w00 + w10 + w01 + w11;
     if (w_sum <= 1e-4) {
@@ -1405,6 +1404,9 @@ var t_vol: texture_2d<f32>;
 
 @group(0) @binding(8)
 var t_bloom_up: texture_2d<f32>;
+
+@group(0) @binding(9)
+var t_ao_depth: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -1682,22 +1684,20 @@ fn upsample_ao(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> f32 {
     let center_z = linearize_depth(center_raw, postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
     let ao_i_dims = vec2<i32>(textureDimensions(t_ao));
     let ao_dims = max(vec2<f32>(ao_i_dims), vec2<f32>(1.0, 1.0));
-    let ao_tx = vec2<f32>(1.0, 1.0) / ao_dims;
+    let max_ac = max(ao_i_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
     let f_coord = local_uv * ao_dims - vec2<f32>(0.5, 0.5);
-    let base_uv = (floor(f_coord) + vec2<f32>(0.5, 0.5)) * ao_tx;
+    let base_c = vec2<i32>(floor(f_coord));
     let f = clamp(fract(f_coord), vec2<f32>(0.0), vec2<f32>(1.0));
 
-    let uv00 = clamp(base_uv, vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv10 = clamp(base_uv + vec2<f32>(ao_tx.x, 0.0), vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv01 = clamp(base_uv + vec2<f32>(0.0, ao_tx.y), vec2<f32>(0.0), vec2<f32>(1.0));
-    let uv11 = clamp(base_uv + ao_tx, vec2<f32>(0.0), vec2<f32>(1.0));
+    let c00 = clamp(base_c, vec2<i32>(0, 0), max_ac);
+    let c10 = clamp(base_c + vec2<i32>(1, 0), vec2<i32>(0, 0), max_ac);
+    let c01 = clamp(base_c + vec2<i32>(0, 1), vec2<i32>(0, 0), max_ac);
+    let c11 = clamp(base_c + vec2<i32>(1, 1), vec2<i32>(0, 0), max_ac);
 
-    let vp_min = postfx.viewport_uv_min_max.xy;
-    let vp_max = postfx.viewport_uv_min_max.zw;
-    let z00 = linearize_depth(sample_depth_raw(mix(vp_min, vp_max, uv00)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z10 = linearize_depth(sample_depth_raw(mix(vp_min, vp_max, uv10)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z01 = linearize_depth(sample_depth_raw(mix(vp_min, vp_max, uv01)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
-    let z11 = linearize_depth(sample_depth_raw(mix(vp_min, vp_max, uv11)), postfx.near_plane, postfx.far_plane, postfx.camera_velocity.w);
+    let z00 = textureLoad(t_ao_depth, c00, 0).r;
+    let z10 = textureLoad(t_ao_depth, c10, 0).r;
+    let z01 = textureLoad(t_ao_depth, c01, 0).r;
+    let z11 = textureLoad(t_ao_depth, c11, 0).r;
 
     let max_dz = max(max(abs(z00 - center_z), abs(z10 - center_z)), max(abs(z01 - center_z), abs(z11 - center_z)));
     let edge_thresh = max(center_z * 0.05, 0.08);
@@ -1716,12 +1716,10 @@ fn upsample_ao(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> f32 {
     let w01 = ((1.0 - f.x) * f.y) / (1.0 + d01 * d01 * 5.0);
     let w11 = (f.x * f.y) / (1.0 + d11 * d11 * 5.0);
 
-    let max_ac = max(ao_i_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
-    let base_c = vec2<i32>(floor(f_coord));
-    let v00 = textureLoad(t_ao, clamp(base_c, vec2<i32>(0, 0), max_ac), 0).r;
-    let v10 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, 0), vec2<i32>(0, 0), max_ac), 0).r;
-    let v01 = textureLoad(t_ao, clamp(base_c + vec2<i32>(0, 1), vec2<i32>(0, 0), max_ac), 0).r;
-    let v11 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, 1), vec2<i32>(0, 0), max_ac), 0).r;
+    let v00 = textureLoad(t_ao, c00, 0).r;
+    let v10 = textureLoad(t_ao, c10, 0).r;
+    let v01 = textureLoad(t_ao, c01, 0).r;
+    let v11 = textureLoad(t_ao, c11, 0).r;
 
     let w_sum = w00 + w10 + w01 + w11;
     if (w_sum <= 1e-4) {

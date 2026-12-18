@@ -3095,6 +3095,11 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(9)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let postfx_ds_layout = unsafe {
             device
@@ -10708,6 +10713,11 @@ fn update_multipass_descriptor_sets(
                 .dst_binding(5)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&ao_blur_info),
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(9)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&ao_depth_info),
             vk::WriteDescriptorSet::default()
                 .dst_set(postfx_sets[i])
                 .dst_binding(6)
