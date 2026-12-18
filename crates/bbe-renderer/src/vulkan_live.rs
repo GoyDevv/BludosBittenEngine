@@ -1363,9 +1363,11 @@ struct GpuCachedCustomMesh {
     pos_buf: BufferAlloc,
     attr_buf: BufferAlloc,
     idx_buf: BufferAlloc,
+    index_type: vk::IndexType,
     index_count: u32,
-    outline_vb: BufferAlloc,
-    outline_ib: BufferAlloc,
+    outline_vb: Option<BufferAlloc>,
+    outline_ib: Option<BufferAlloc>,
+    outline_index_type: vk::IndexType,
     outline_index_count: u32,
     mesh_ptr: usize,
     bounds_min: [f32; 3],
@@ -1378,18 +1380,56 @@ struct GpuCachedCustomMesh {
 struct CachedCustomDrawMeta {
     center: Vec3,
     radius: f32,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
     flip_winding: bool,
     mesh_ptr: usize,
     push_const: ObjectPushConstants,
     mesh_vb_pos: vk::Buffer,
     mesh_vb_attr: vk::Buffer,
     mesh_ib: vk::Buffer,
+    mesh_index_type: vk::IndexType,
     mesh_index_count: u32,
 }
 
 struct DeferredCustomMeshDestroy {
     retire_frame: u64,
     mesh: GpuCachedCustomMesh,
+}
+
+struct GpuStaticCustomBatch {
+    pos_buf: BufferAlloc,
+    attr_buf: BufferAlloc,
+    idx_buf: BufferAlloc,
+    index_type: vk::IndexType,
+    index_count: u32,
+    slot: usize,
+    cull_mode: MaterialCullMode,
+    cast_shadows: bool,
+    render_layers: u32,
+    center: Vec3,
+    radius: f32,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    object_count: u32,
+}
+
+struct DeferredStaticBatchDestroy {
+    retire_frame: u64,
+    batch: GpuStaticCustomBatch,
+}
+
+struct PlannedStaticCustomBatch {
+    split: SplitMesh,
+    slot: usize,
+    cull_mode: MaterialCullMode,
+    cast_shadows: bool,
+    render_layers: u32,
+    center: Vec3,
+    radius: f32,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    obj_indices: Vec<usize>,
 }
 
 #[repr(C)]
@@ -1585,6 +1625,7 @@ pub struct VulkanLiveRenderer {
     pos_buf: BufferAlloc,
     attr_buf: BufferAlloc,
     idx_buf: BufferAlloc,
+    scene_index_type: vk::IndexType,
     index_count: u32,
     draw_batches: Vec<SceneDrawBatch>,
     outline_vb: BufferAlloc,
@@ -1641,6 +1682,11 @@ pub struct VulkanLiveRenderer {
     baked_outline_objects: Vec<LiveSceneObject>,
     gpu_custom_meshes: HashMap<String, GpuCachedCustomMesh>,
     deferred_custom_mesh_destroy: Vec<DeferredCustomMeshDestroy>,
+    static_custom_batches: Vec<GpuStaticCustomBatch>,
+    deferred_static_batch_destroy: Vec<DeferredStaticBatchDestroy>,
+    static_batched_obj_mask: Vec<bool>,
+    static_batch_key: Option<(u64, u64, usize, u64)>,
+    static_batch_stable_frames: u32,
     baked_custom_shadow_hash: u64,
     cached_sky_sh: ShL2,
     sky_sh_dirty: bool,
@@ -1648,6 +1694,7 @@ pub struct VulkanLiveRenderer {
     outline_dirty: bool,
     shadow_dirty: bool,
     last_shadow_key: Option<ShadowCacheKey>,
+    last_shadow_focus: Option<Vec3>,
     local_shadow_dirty: bool,
     local_shadow_atlas_initialized: bool,
     cached_local_tile_keys: [Option<LocalShadowSingleTileKey>; MAX_LOCAL_SHADOW_TILES],
@@ -2171,12 +2218,12 @@ impl VulkanLiveRenderer {
             &mesh.attributes,
             vk::BufferUsageFlags::VERTEX_BUFFER,
         )?;
-        let idx_buf = create_buffer_with_data(
+        let (idx_buf, scene_index_type) = create_index_buffer_auto(
             &instance,
             physical_device,
             &device,
             &mesh.indices,
-            vk::BufferUsageFlags::INDEX_BUFFER,
+            mesh.positions.len(),
         )?;
         let init_outline_objects = selected_primitive_outline_objects(&initial_params);
         let (init_outline_verts, init_outline_indices) =
@@ -4185,6 +4232,7 @@ impl VulkanLiveRenderer {
             pos_buf,
             attr_buf,
             idx_buf,
+            scene_index_type,
             index_count,
             draw_batches,
             outline_vb,
@@ -4241,6 +4289,11 @@ impl VulkanLiveRenderer {
             baked_outline_objects: init_outline_objects,
             gpu_custom_meshes,
             deferred_custom_mesh_destroy: Vec::new(),
+            static_custom_batches: Vec::new(),
+            deferred_static_batch_destroy: Vec::new(),
+            static_batched_obj_mask: Vec::new(),
+            static_batch_key: None,
+            static_batch_stable_frames: 0,
             baked_custom_shadow_hash: init_custom_shadow_hash,
             params: initial_params,
             cached_sky_sh,
@@ -4249,6 +4302,7 @@ impl VulkanLiveRenderer {
             outline_dirty: false,
             shadow_dirty: true,
             last_shadow_key: None,
+            last_shadow_focus: None,
             local_shadow_dirty: true,
             local_shadow_atlas_initialized: false,
             cached_local_tile_keys: [None; MAX_LOCAL_SHADOW_TILES],
@@ -4974,12 +5028,12 @@ impl VulkanLiveRenderer {
                 &mesh.attributes,
                 vk::BufferUsageFlags::VERTEX_BUFFER,
             )?;
-            let new_idx = create_buffer_with_data(
+            let (new_idx, new_idx_type) = create_index_buffer_auto(
                 &self.instance,
                 self.physical_device,
                 &self.device,
                 &mesh.indices,
-                vk::BufferUsageFlags::INDEX_BUFFER,
+                mesh.positions.len(),
             )?;
             unsafe {
                 destroy_buffer(&self.device, &self.idx_buf);
@@ -4989,6 +5043,7 @@ impl VulkanLiveRenderer {
             self.pos_buf = new_pos;
             self.attr_buf = new_attr;
             self.idx_buf = new_idx;
+            self.scene_index_type = new_idx_type;
             self.index_count = mesh.indices.len() as u32;
             self.draw_batches = draw_batches;
             self.baked_objects = prim_objects;
@@ -5126,6 +5181,26 @@ impl VulkanLiveRenderer {
             }
         }
 
+        let raw_shadow_focus = if self.params.active_camera_override.is_some() {
+            let cp = self.params.camera_position();
+            let ct = self.params.camera_target();
+            cp + (ct - cp).normalize_or_zero() * 12.0
+        } else {
+            self.params.camera_target()
+        };
+        let shadow_hyst = (self.params.shadow_distance.clamp(12.0, 120.0) * 0.04).clamp(0.5, 4.0);
+        let stable_shadow_focus = match self.last_shadow_focus {
+            Some(prev)
+                if !self.shadow_dirty
+                    && (raw_shadow_focus - prev).length_squared() < shadow_hyst * shadow_hyst =>
+            {
+                prev
+            }
+            _ => {
+                self.last_shadow_focus = Some(raw_shadow_focus);
+                raw_shadow_focus
+            }
+        };
         let (mut scene_u, atmo_u, local_shadow_u, frustum_planes) =
             build_uniforms_with_local_shadows_into(
                 &self.params,
@@ -5134,6 +5209,7 @@ impl VulkanLiveRenderer {
                 self.frame_counter,
                 cam_vel,
                 self.supports_wireframe,
+                Some(stable_shadow_focus),
                 &mut self.scratch_local_shadow_jobs,
                 &mut self.scratch_scored_lights,
                 &mut self.scratch_partitioned_lights,
@@ -5334,7 +5410,7 @@ impl VulkanLiveRenderer {
                     if let Some(cached) = self.gpu_custom_meshes.get(mp) {
                         if cached.index_count > 0 {
                             let (model, _, flip_winding) = object_transform_matrices(obj);
-                            let (center, radius) = transform_bounds_sphere(
+                            let (center, radius, aabb_min, aabb_max) = transform_bounds_aabb(
                                 &model,
                                 cached.bounds_min,
                                 cached.bounds_max,
@@ -5344,12 +5420,15 @@ impl VulkanLiveRenderer {
                             self.cached_custom_meta[obj_idx] = Some(CachedCustomDrawMeta {
                                 center,
                                 radius,
+                                aabb_min,
+                                aabb_max,
                                 flip_winding,
                                 mesh_ptr: cached.mesh_ptr,
                                 push_const,
                                 mesh_vb_pos: cached.pos_buf.buffer,
                                 mesh_vb_attr: cached.attr_buf.buffer,
                                 mesh_ib: cached.idx_buf.buffer,
+                                mesh_index_type: cached.index_type,
                                 mesh_index_count: cached.index_count,
                             });
                         }
@@ -5365,13 +5444,12 @@ impl VulkanLiveRenderer {
             for (ci, &(obj_idx, _, _)) in custom_draw_indices.iter().enumerate() {
                 if let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) {
                     let margin = self.params.objects[obj_idx].extra_cull_margin.max(0.0);
-                    let r = meta.radius + margin;
-                    let half = Vec3::splat(r);
+                    let m_vec = Vec3::splat(margin);
                     bvh_entries.push(BvhEntry {
-                        aabb_min: meta.center - half,
-                        aabb_max: meta.center + half,
+                        aabb_min: meta.aabb_min - m_vec,
+                        aabb_max: meta.aabb_max + m_vec,
                         center: meta.center,
-                        radius: r,
+                        radius: meta.radius + margin,
                         item_index: ci as u32,
                     });
                 }
@@ -5392,6 +5470,93 @@ impl VulkanLiveRenderer {
             self.shadow_dirty = true;
         }
 
+        let mut sel_hash = 0xcbf2_9ce4_8422_2325u64;
+        for &sid in &self.params.selected_ids {
+            sel_hash ^= sid;
+            sel_hash = sel_hash.wrapping_mul(0x1000_0000_01b3);
+        }
+        let cur_sb_key = (
+            self.params.scene_revision,
+            self.params.custom_meshes_version,
+            obj_count,
+            sel_hash,
+        );
+        if self.params.scene_revision == 0 || self.static_batch_key != Some(cur_sb_key) {
+            self.static_batch_key = Some(cur_sb_key);
+            self.static_batch_stable_frames = 0;
+            if !self.static_custom_batches.is_empty() {
+                let retire = self.frame_counter.saturating_add(FRAMES_IN_FLIGHT as u64 + 1);
+                for batch in self.static_custom_batches.drain(..) {
+                    self.deferred_static_batch_destroy
+                        .push(DeferredStaticBatchDestroy {
+                            retire_frame: retire,
+                            batch,
+                        });
+                }
+            }
+            self.static_batched_obj_mask.clear();
+        } else {
+            self.static_batch_stable_frames = self.static_batch_stable_frames.saturating_add(1);
+            if self.static_batch_stable_frames == 8
+                && self.static_custom_batches.is_empty()
+                && custom_draw_indices.len() >= 4
+            {
+                let planned = plan_static_custom_batches(&self.params, &custom_draw_indices);
+                if !planned.is_empty() {
+                    self.static_batched_obj_mask.clear();
+                    self.static_batched_obj_mask.resize(obj_count, false);
+                    for p in planned {
+                        if p.split.indices.is_empty() || p.split.positions.is_empty() {
+                            continue;
+                        }
+                        let pos_buf = create_buffer_with_data(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            &p.split.positions,
+                            vk::BufferUsageFlags::VERTEX_BUFFER,
+                        )?;
+                        let attr_buf = create_buffer_with_data(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            &p.split.attributes,
+                            vk::BufferUsageFlags::VERTEX_BUFFER,
+                        )?;
+                        let (idx_buf, index_type) = create_index_buffer_auto(
+                            &self.instance,
+                            self.physical_device,
+                            &self.device,
+                            &p.split.indices,
+                            p.split.positions.len(),
+                        )?;
+                        let object_count = p.obj_indices.len() as u32;
+                        for oi in p.obj_indices {
+                            if oi < self.static_batched_obj_mask.len() {
+                                self.static_batched_obj_mask[oi] = true;
+                            }
+                        }
+                        self.static_custom_batches.push(GpuStaticCustomBatch {
+                            pos_buf,
+                            attr_buf,
+                            idx_buf,
+                            index_type,
+                            index_count: p.split.indices.len() as u32,
+                            slot: p.slot,
+                            cull_mode: p.cull_mode,
+                            cast_shadows: p.cast_shadows,
+                            render_layers: p.render_layers,
+                            center: p.center,
+                            radius: p.radius,
+                            aabb_min: p.aabb_min,
+                            aabb_max: p.aabb_max,
+                            object_count,
+                        });
+                    }
+                }
+            }
+        }
+
         self.scratch_selected_custom_outlines.clear();
         self.scratch_selected_alpha_custom_outlines.clear();
         self.scratch_selected_alpha_batch_outlines.clear();
@@ -5408,7 +5573,33 @@ impl VulkanLiveRenderer {
                         }
                     }
                 } else if let Some(ref mp) = obj.mesh_path {
-                    if let Some(cached) = self.gpu_custom_meshes.get(mp) {
+                    if let Some(cached) = self.gpu_custom_meshes.get_mut(mp) {
+                        if cached.outline_vb.is_none() {
+                            if let Some(arc_mesh) = self.params.custom_meshes.get(mp) {
+                                let (outline_verts, outline_indices) =
+                                    build_local_custom_outline(arc_mesh);
+                                if !outline_verts.is_empty() && !outline_indices.is_empty() {
+                                    let ovb = create_buffer_with_data(
+                                        &self.instance,
+                                        self.physical_device,
+                                        &self.device,
+                                        &outline_verts,
+                                        vk::BufferUsageFlags::VERTEX_BUFFER,
+                                    )?;
+                                    let (oib, o_type) = create_index_buffer_auto(
+                                        &self.instance,
+                                        self.physical_device,
+                                        &self.device,
+                                        &outline_indices,
+                                        outline_verts.len(),
+                                    )?;
+                                    cached.outline_vb = Some(ovb);
+                                    cached.outline_ib = Some(oib);
+                                    cached.outline_index_type = o_type;
+                                    cached.outline_index_count = outline_indices.len() as u32;
+                                }
+                            }
+                        }
                         if cached.outline_index_count > 0 {
                             let (model, _, _) = object_transform_matrices(obj);
                             self.scratch_selected_custom_outlines
@@ -5780,7 +5971,7 @@ impl VulkanLiveRenderer {
                                 cmd,
                                 self.idx_buf.buffer,
                                 0,
-                                vk::IndexType::UINT32,
+                                self.scene_index_type,
                             );
                             let all_cast = self
                                 .draw_batches
@@ -5834,6 +6025,9 @@ impl VulkanLiveRenderer {
                                 ci_i
                             };
                             let (obj_idx, slot, _) = custom_draw_indices[idx_in_list];
+                            if self.static_batched_obj_mask.get(obj_idx).copied().unwrap_or(false) {
+                                continue;
+                            }
                             let obj = &self.params.objects[obj_idx];
                             let am = obj.effective_alpha_mode();
                             if !obj.cast_shadows
@@ -5889,7 +6083,7 @@ impl VulkanLiveRenderer {
                                     cmd,
                                     meta.mesh_ib,
                                     0,
-                                    vk::IndexType::UINT32,
+                                    meta.mesh_index_type,
                                 );
                                 bound_shadow_mesh = Some(mesh_ptr);
                             }
@@ -5902,6 +6096,39 @@ impl VulkanLiveRenderer {
                                 0,
                             );
                             stat_shadow_draw_calls += 1;
+                        }
+                        if !self.static_custom_batches.is_empty() {
+                            let id_pc = ObjectPushConstants::identity();
+                            self.device.cmd_push_constants(
+                                cmd,
+                                self.pbr_pipeline_layout,
+                                vk::ShaderStageFlags::VERTEX,
+                                0,
+                                push_constants_bytes(&id_pc),
+                            );
+                            for sb in &self.static_custom_batches {
+                                if sb.index_count == 0
+                                    || !sb.cast_shadows
+                                    || (sb.render_layers & active_cull_mask) == 0
+                                    || !sphere_in_frustum(&shadow_frustum_planes, sb.center, sb.radius)
+                                {
+                                    continue;
+                                }
+                                self.device.cmd_bind_vertex_buffers(
+                                    cmd,
+                                    0,
+                                    &[sb.pos_buf.buffer],
+                                    &[0],
+                                );
+                                self.device.cmd_bind_index_buffer(
+                                    cmd,
+                                    sb.idx_buf.buffer,
+                                    0,
+                                    sb.index_type,
+                                );
+                                self.device.cmd_draw_indexed(cmd, sb.index_count, 1, 0, 0, 0);
+                                stat_shadow_draw_calls += 1;
+                            }
                         }
                         let has_alpha_shadow_batches = self.index_count > 0
                             && self.draw_batches.iter().any(|b| {
@@ -5939,7 +6166,7 @@ impl VulkanLiveRenderer {
                                     cmd,
                                     self.idx_buf.buffer,
                                     0,
-                                    vk::IndexType::UINT32,
+                                    self.scene_index_type,
                                 );
                                 for (idx, batch) in self.draw_batches.iter().enumerate() {
                                     if batch.index_count > 0
@@ -6015,7 +6242,7 @@ impl VulkanLiveRenderer {
                                         cmd,
                                         meta.mesh_ib,
                                         0,
-                                        vk::IndexType::UINT32,
+                                        meta.mesh_index_type,
                                     );
                                     bound_alpha_mesh = Some(mesh_ptr);
                                 }
@@ -6275,7 +6502,7 @@ impl VulkanLiveRenderer {
                                     cmd,
                                     self.idx_buf.buffer,
                                     0,
-                                    vk::IndexType::UINT32,
+                                    self.scene_index_type,
                                 );
                                 for batch in &self.draw_batches {
                                     if batch.index_count == 0
@@ -6342,7 +6569,7 @@ impl VulkanLiveRenderer {
                                         cmd,
                                         meta.mesh_ib,
                                         0,
-                                        vk::IndexType::UINT32,
+                                        meta.mesh_index_type,
                                     );
                                     bound_local_mesh = Some(mesh_ptr);
                                 }
@@ -6355,6 +6582,46 @@ impl VulkanLiveRenderer {
                                     0,
                                 );
                                 stat_local_shadow_draw_calls += 1;
+                            }
+                            if !self.static_custom_batches.is_empty() {
+                                let mut tile_pc = ObjectPushConstants::identity();
+                                tile_pc.obj_flags[2] = job.tile_index as f32;
+                                tile_pc.obj_flags[3] = job.shadow_mode as f32;
+                                self.device.cmd_push_constants(
+                                    cmd,
+                                    self.pbr_pipeline_layout,
+                                    vk::ShaderStageFlags::VERTEX,
+                                    0,
+                                    push_constants_bytes(&tile_pc),
+                                );
+                                for sb in &self.static_custom_batches {
+                                    if sb.index_count == 0
+                                        || !sb.cast_shadows
+                                        || (sb.render_layers & active_cull_mask) == 0
+                                        || !caster_visible_in_local_tile(
+                                            job,
+                                            tile_frustum.as_ref(),
+                                            sb.center,
+                                            sb.radius,
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    self.device.cmd_bind_vertex_buffers(
+                                        cmd,
+                                        0,
+                                        &[sb.pos_buf.buffer],
+                                        &[0],
+                                    );
+                                    self.device.cmd_bind_index_buffer(
+                                        cmd,
+                                        sb.idx_buf.buffer,
+                                        0,
+                                        sb.index_type,
+                                    );
+                                    self.device.cmd_draw_indexed(cmd, sb.index_count, 1, 0, 0, 0);
+                                    stat_local_shadow_draw_calls += 1;
+                                }
                             }
                             if has_alpha_local_batches
                                 || !self.scratch_shadow_alpha_custom_draws.is_empty()
@@ -6408,7 +6675,7 @@ impl VulkanLiveRenderer {
                                                 cmd,
                                                 self.idx_buf.buffer,
                                                 0,
-                                                vk::IndexType::UINT32,
+                                                self.scene_index_type,
                                             );
                                             batch_vb_bound = true;
                                         }
@@ -6493,7 +6760,7 @@ impl VulkanLiveRenderer {
                                             cmd,
                                             meta.mesh_ib,
                                             0,
-                                            vk::IndexType::UINT32,
+                                            meta.mesh_index_type,
                                         );
                                         bound_local_alpha_mesh = Some(mesh_ptr);
                                     }
@@ -6615,7 +6882,7 @@ impl VulkanLiveRenderer {
                         cmd,
                         self.idx_buf.buffer,
                         0,
-                        vk::IndexType::UINT32,
+                        self.scene_index_type,
                     );
                     if batch_slots.is_empty() {
                         let pipe = self.select_pbr_pipeline(
@@ -6754,9 +7021,47 @@ impl VulkanLiveRenderer {
                         && self.custom_bvh.item_count() == custom_draw_indices.len();
                     if use_bvh_main {
                         self.scratch_occluder_grid.clear();
+                        let vp_occ = Mat4::from_cols_array_2d(&scene_u.view_proj);
+                        let mut occ_count = 0usize;
+                        for obj in &self.baked_objects {
+                            if occ_count >= 16 {
+                                break;
+                            }
+                            if obj.shape != PrimitiveShape::Cube
+                                || obj.effective_alpha_mode() != 0
+                                || obj.transparency > 0.001
+                                || (obj.render_layers & active_cull_mask) == 0
+                            {
+                                continue;
+                            }
+                            let sx = obj.scale[0].abs();
+                            let sy = obj.scale[1].abs();
+                            let sz = obj.scale[2].abs();
+                            if sx < 0.75 || sy < 0.75 || sz < 0.75 {
+                                continue;
+                            }
+                            let axis_aligned = |deg: f32| {
+                                let r = deg.rem_euclid(90.0);
+                                r < 2.0 || r > 88.0
+                            };
+                            if !axis_aligned(obj.rotation_deg[0])
+                                || !axis_aligned(obj.rotation_deg[1])
+                                || !axis_aligned(obj.rotation_deg[2])
+                            {
+                                continue;
+                            }
+                            let (model, _, _) = object_transform_matrices(obj);
+                            let (c, r, bmin, bmax) =
+                                transform_bounds_aabb(&model, [-0.5; 3], [0.5; 3]);
+                            if !sphere_in_frustum(&frustum_planes, c, r) {
+                                continue;
+                            }
+                            self.scratch_occluder_grid.rasterize_inner_aabb(&vp_occ, bmin, bmax);
+                            occ_count += 1;
+                        }
                         self.custom_bvh.query_frustum_with_occlusion(
                             &frustum_planes,
-                            &Mat4::from_cols_array_2d(&scene_u.view_proj),
+                            &vp_occ,
                             &self.scratch_occluder_grid,
                             &mut self.scratch_bvh_visible,
                         );
@@ -6773,6 +7078,9 @@ impl VulkanLiveRenderer {
                             ci_i
                         };
                         let (obj_idx, slot, ov_slot) = custom_draw_indices[idx_in_list];
+                        if self.static_batched_obj_mask.get(obj_idx).copied().unwrap_or(false) {
+                            continue;
+                        }
                         let obj = &self.params.objects[obj_idx];
                         let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
                             continue;
@@ -6898,7 +7206,7 @@ impl VulkanLiveRenderer {
                                     cmd,
                                     meta.mesh_ib,
                                     0,
-                                    vk::IndexType::UINT32,
+                                    meta.mesh_index_type,
                                 );
                                 bound_dp_mesh = Some(mesh_ptr);
                             }
@@ -6971,7 +7279,7 @@ impl VulkanLiveRenderer {
                                 cmd,
                                 meta.mesh_ib,
                                 0,
-                                vk::IndexType::UINT32,
+                                meta.mesh_index_type,
                             );
                             bound_mesh_ptr = Some(mesh_ptr);
                         }
@@ -6993,6 +7301,68 @@ impl VulkanLiveRenderer {
                         stat_draw_calls += 1;
                         stat_visible_objects += 1;
                         stat_triangle_count += (meta.mesh_index_count as u64) / 3;
+                    }
+                    if !self.static_custom_batches.is_empty() {
+                        let id_pc = ObjectPushConstants::identity();
+                        let vp_main = Mat4::from_cols_array_2d(&scene_u.view_proj);
+                        let mut bound_sb_pipe: Option<vk::Pipeline> = None;
+                        let mut bound_sb_slot: Option<usize> = None;
+                        self.device.cmd_push_constants(
+                            cmd,
+                            self.pbr_pipeline_layout,
+                            vk::ShaderStageFlags::VERTEX,
+                            0,
+                            push_constants_bytes(&id_pc),
+                        );
+                        for sb in &self.static_custom_batches {
+                            if sb.index_count == 0
+                                || (sb.render_layers & active_cull_mask) == 0
+                                || !sphere_in_frustum(&frustum_planes, sb.center, sb.radius)
+                                || self.scratch_occluder_grid.is_aabb_occluded(
+                                    &vp_main,
+                                    sb.aabb_min,
+                                    sb.aabb_max,
+                                )
+                            {
+                                continue;
+                            }
+                            let pipe = self.select_pbr_pipeline(sb.cull_mode, 0, use_hw_wireframe);
+                            if bound_sb_pipe != Some(pipe) {
+                                self.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pipe,
+                                );
+                                bound_sb_pipe = Some(pipe);
+                            }
+                            if bound_sb_slot != Some(sb.slot) {
+                                self.device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.pbr_pipeline_layout,
+                                    1,
+                                    &[self.material_sets[fi][sb.slot]],
+                                    &[],
+                                );
+                                bound_sb_slot = Some(sb.slot);
+                            }
+                            self.device.cmd_bind_vertex_buffers(
+                                cmd,
+                                0,
+                                &[sb.pos_buf.buffer, sb.attr_buf.buffer],
+                                &[0, 0],
+                            );
+                            self.device.cmd_bind_index_buffer(
+                                cmd,
+                                sb.idx_buf.buffer,
+                                0,
+                                sb.index_type,
+                            );
+                            self.device.cmd_draw_indexed(cmd, sb.index_count, 1, 0, 0, 0);
+                            stat_draw_calls += 1;
+                            stat_visible_objects += sb.object_count;
+                            stat_triangle_count += (sb.index_count as u64) / 3;
+                        }
                     }
                 }
 
@@ -7091,7 +7461,7 @@ impl VulkanLiveRenderer {
                                             cmd,
                                             meta.mesh_ib,
                                             0,
-                                            vk::IndexType::UINT32,
+                                            meta.mesh_index_type,
                                         );
                                         bound_ib = Some(meta.mesh_ib);
                                     }
@@ -7140,7 +7510,7 @@ impl VulkanLiveRenderer {
                                     cmd,
                                     self.idx_buf.buffer,
                                     0,
-                                    vk::IndexType::UINT32,
+                                    self.scene_index_type,
                                 );
                                 bound_ib = Some(self.idx_buf.buffer);
                             }
@@ -7273,27 +7643,30 @@ impl VulkanLiveRenderer {
                             continue;
                         };
                         if let Some(cached) = self.gpu_custom_meshes.get(mp) {
-                            if cached.outline_index_count > 0 {
-                                let obj_pc = OutlinePushConstants { model: model_cols };
-                                self.device.cmd_push_constants(
-                                    cmd,
-                                    self.outline_pipeline_layout,
-                                    vk::ShaderStageFlags::VERTEX,
-                                    0,
-                                    push_constants_bytes(&obj_pc),
-                                );
-                                self.device.cmd_bind_vertex_buffers(
-                                    cmd,
-                                    0,
-                                    &[cached.outline_vb.buffer],
-                                    &[0],
-                                );
-                                self.device.cmd_bind_index_buffer(
-                                    cmd,
-                                    cached.outline_ib.buffer,
-                                    0,
-                                    vk::IndexType::UINT32,
-                                );
+                            if let (Some(ovb), Some(oib)) =
+                                (&cached.outline_vb, &cached.outline_ib)
+                            {
+                                if cached.outline_index_count > 0 {
+                                    let obj_pc = OutlinePushConstants { model: model_cols };
+                                    self.device.cmd_push_constants(
+                                        cmd,
+                                        self.outline_pipeline_layout,
+                                        vk::ShaderStageFlags::VERTEX,
+                                        0,
+                                        push_constants_bytes(&obj_pc),
+                                    );
+                                    self.device.cmd_bind_vertex_buffers(
+                                        cmd,
+                                        0,
+                                        &[ovb.buffer],
+                                        &[0],
+                                    );
+                                    self.device.cmd_bind_index_buffer(
+                                        cmd,
+                                        oib.buffer,
+                                        0,
+                                        cached.outline_index_type,
+                                    );
                                 self.device.cmd_draw_indexed(
                                     cmd,
                                     cached.outline_index_count,
@@ -7304,7 +7677,8 @@ impl VulkanLiveRenderer {
                                 );
                                 stat_draw_calls += 1;
                                 stat_visible_objects += 1;
-                                stat_triangle_count += (cached.outline_index_count as u64) / 3;
+                                    stat_triangle_count += (cached.outline_index_count as u64) / 3;
+                                }
                             }
                         }
                     }
@@ -7348,7 +7722,7 @@ impl VulkanLiveRenderer {
                             cmd,
                             self.idx_buf.buffer,
                             0,
-                            vk::IndexType::UINT32,
+                            self.scene_index_type,
                         );
                         for &(batch_idx, slot) in &self.scratch_selected_alpha_batch_outlines {
                             let batch = &self.draw_batches[batch_idx];
@@ -7417,7 +7791,7 @@ impl VulkanLiveRenderer {
                                 cmd,
                                 meta.mesh_ib,
                                 0,
-                                vk::IndexType::UINT32,
+                                meta.mesh_index_type,
                             );
                             bound_outline_mesh = Some(meta.mesh_ptr);
                         }
@@ -8207,6 +8581,12 @@ impl Drop for VulkanLiveRenderer {
             for item in self.deferred_custom_mesh_destroy.drain(..) {
                 destroy_gpu_custom_mesh(&self.device, &item.mesh);
             }
+            for batch in self.static_custom_batches.drain(..) {
+                destroy_gpu_static_custom_batch(&self.device, &batch);
+            }
+            for item in self.deferred_static_batch_destroy.drain(..) {
+                destroy_gpu_static_custom_batch(&self.device, &item.batch);
+            }
             destroy_buffer(&self.device, &self.outline_ib);
             destroy_buffer(&self.device, &self.outline_vb);
             destroy_buffer(&self.device, &self.idx_buf);
@@ -8620,6 +9000,17 @@ impl VulkanLiveRenderer {
                 }
             } else {
                 idx += 1;
+            }
+        }
+        let mut sb_idx = 0usize;
+        while sb_idx < self.deferred_static_batch_destroy.len() {
+            if self.deferred_static_batch_destroy[sb_idx].retire_frame <= now {
+                let item = self.deferred_static_batch_destroy.swap_remove(sb_idx);
+                unsafe {
+                    destroy_gpu_static_custom_batch(&self.device, &item.batch);
+                }
+            } else {
+                sb_idx += 1;
             }
         }
     }
@@ -9284,6 +9675,59 @@ fn extract_frustum_planes(vp: &Mat4) -> [[f32; 4]; 6] {
     ]
 }
 
+fn transform_bounds_aabb(
+    model: &Mat4,
+    bmin: [f32; 3],
+    bmax: [f32; 3],
+) -> (Vec3, f32, Vec3, Vec3) {
+    let min_v = Vec3::from_array(bmin);
+    let max_v = Vec3::from_array(bmax);
+    let local_center = (min_v + max_v) * 0.5;
+    let local_half = (max_v - min_v) * 0.5;
+    let world_center = model.transform_point3(local_center);
+    let cx = model.x_axis.truncate().abs() * local_half.x;
+    let cy = model.y_axis.truncate().abs() * local_half.y;
+    let cz = model.z_axis.truncate().abs() * local_half.z;
+    let world_extents = cx + cy + cz;
+    let world_radius = world_extents.length();
+    (
+        world_center,
+        world_radius,
+        world_center - world_extents,
+        world_center + world_extents,
+    )
+}
+
+fn create_index_buffer_auto(
+    instance: &ash::Instance,
+    physical_device: vk::PhysicalDevice,
+    device: &ash::Device,
+    indices: &[u32],
+    vertex_count: usize,
+) -> Result<(BufferAlloc, vk::IndexType), RenderError> {
+    if vertex_count <= u16::MAX as usize {
+        let idx16: Vec<u16> = indices.iter().map(|&i| i as u16).collect();
+        let buf = create_buffer_with_data(
+            instance,
+            physical_device,
+            device,
+            &idx16,
+            vk::BufferUsageFlags::INDEX_BUFFER,
+        )?;
+        Ok((buf, vk::IndexType::UINT16))
+    } else {
+        let buf = create_buffer_with_data(
+            instance,
+            physical_device,
+            device,
+            indices,
+            vk::BufferUsageFlags::INDEX_BUFFER,
+        )?;
+        Ok((buf, vk::IndexType::UINT32))
+    }
+}
+
+#[allow(dead_code)]
 fn transform_bounds_sphere(model: &Mat4, bmin: [f32; 3], bmax: [f32; 3]) -> (Vec3, f32) {
     let min_v = Vec3::from_array(bmin);
     let max_v = Vec3::from_array(bmax);
@@ -9423,27 +9867,12 @@ fn upload_gpu_custom_mesh(
         &split.attributes,
         vk::BufferUsageFlags::VERTEX_BUFFER,
     )?;
-    let idx_buf = create_buffer_with_data(
+    let (idx_buf, index_type) = create_index_buffer_auto(
         instance,
         physical_device,
         device,
         &split.indices,
-        vk::BufferUsageFlags::INDEX_BUFFER,
-    )?;
-    let (outline_verts, outline_indices) = build_local_custom_outline(arc_mesh);
-    let outline_vb = create_buffer_with_data(
-        instance,
-        physical_device,
-        device,
-        &outline_verts,
-        vk::BufferUsageFlags::VERTEX_BUFFER,
-    )?;
-    let outline_ib = create_buffer_with_data(
-        instance,
-        physical_device,
-        device,
-        &outline_indices,
-        vk::BufferUsageFlags::INDEX_BUFFER,
+        split.positions.len(),
     )?;
     let (bounds_min, bounds_max) = compute_mesh_bounds(arc_mesh);
     let (sdf_positions, sdf_indices) = extract_sdf_triangles(arc_mesh);
@@ -9451,10 +9880,12 @@ fn upload_gpu_custom_mesh(
         pos_buf,
         attr_buf,
         idx_buf,
+        index_type,
         index_count: split.indices.len() as u32,
-        outline_vb,
-        outline_ib,
-        outline_index_count: outline_indices.len() as u32,
+        outline_vb: None,
+        outline_ib: None,
+        outline_index_type: vk::IndexType::UINT32,
+        outline_index_count: 0,
         mesh_ptr: Arc::as_ptr(arc_mesh) as usize,
         bounds_min,
         bounds_max,
@@ -9536,10 +9967,142 @@ fn extract_sdf_triangles(mesh: &CpuMesh) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
     (positions, indices)
 }
 
+unsafe fn destroy_gpu_static_custom_batch(
+    device: &ash::Device,
+    batch: &GpuStaticCustomBatch,
+) {
+    unsafe {
+        destroy_buffer(device, &batch.idx_buf);
+        destroy_buffer(device, &batch.attr_buf);
+        destroy_buffer(device, &batch.pos_buf);
+    }
+}
+
+fn plan_static_custom_batches(
+    params: &LiveSceneParams,
+    custom_draw_indices: &[(usize, usize, Option<usize>)],
+) -> Vec<PlannedStaticCustomBatch> {
+    const MAX_PER_OBJ_VERTS: usize = 16_384;
+    const MAX_BATCH_VERTS: usize = u16::MAX as usize;
+    let mut groups: HashMap<(usize, u8, bool, u32), Vec<usize>> = HashMap::new();
+    for &(obj_idx, slot, ov_slot) in custom_draw_indices {
+        if ov_slot.is_some() {
+            continue;
+        }
+        let Some(obj) = params.objects.get(obj_idx) else {
+            continue;
+        };
+        if obj.effective_alpha_mode() != 0
+            || obj.transparency > 0.001
+            || obj.visibility_range_begin > 0.0
+            || obj.visibility_range_end > 0.0
+            || (obj.lod_bias - 1.0).abs() > 1e-4
+            || params.selected_ids.contains(&obj.id)
+        {
+            continue;
+        }
+        let Some(ref mp) = obj.mesh_path else {
+            continue;
+        };
+        let Some(arc_mesh) = params.custom_meshes.get(mp) else {
+            continue;
+        };
+        if arc_mesh.positions.is_empty()
+            || arc_mesh.indices.len() < 3
+            || arc_mesh.positions.len() > MAX_PER_OBJ_VERTS
+            || !arc_mesh.colors.is_empty()
+        {
+            continue;
+        }
+        let key = (
+            slot,
+            obj.effective_cull_mode().sort_key(),
+            obj.cast_shadows,
+            obj.render_layers,
+        );
+        groups.entry(key).or_default().push(obj_idx);
+    }
+    let mut planned = Vec::new();
+    for ((slot, cull_key, cast_shadows, render_layers), indices) in groups {
+        if indices.len() < 2 {
+            continue;
+        }
+        let cull_mode = match cull_key {
+            1 => MaterialCullMode::Front,
+            2 => MaterialCullMode::Disabled,
+            _ => MaterialCullMode::Back,
+        };
+        let mut cursor = 0usize;
+        while cursor < indices.len() {
+            let mut chunk_objs = Vec::new();
+            let mut vert_sum = 0usize;
+            while cursor < indices.len() {
+                let oi = indices[cursor];
+                let obj = &params.objects[oi];
+                let vc = obj
+                    .mesh_path
+                    .as_deref()
+                    .and_then(|mp| params.custom_meshes.get(mp))
+                    .map(|m| m.positions.len())
+                    .unwrap_or(0);
+                if !chunk_objs.is_empty() && vert_sum + vc > MAX_BATCH_VERTS {
+                    break;
+                }
+                chunk_objs.push(oi);
+                vert_sum += vc;
+                cursor += 1;
+            }
+            if chunk_objs.len() < 2 {
+                continue;
+            }
+            let mut split = SplitMesh::new();
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for &oi in &chunk_objs {
+                let obj = &params.objects[oi];
+                if let Some(arc_mesh) = obj
+                    .mesh_path
+                    .as_deref()
+                    .and_then(|mp| params.custom_meshes.get(mp))
+                {
+                    let (model, _, _) = object_transform_matrices(obj);
+                    let (lmin, lmax) = compute_mesh_bounds(arc_mesh);
+                    let (_, _, wmin, wmax) = transform_bounds_aabb(&model, lmin, lmax);
+                    bmin = bmin.min(wmin);
+                    bmax = bmax.max(wmax);
+                    split.append_transformed_custom(obj, arc_mesh);
+                }
+            }
+            if split.indices.is_empty() || !bmin.is_finite() || !bmax.is_finite() {
+                continue;
+            }
+            let center = (bmin + bmax) * 0.5;
+            let radius = ((bmax - bmin) * 0.5).length();
+            planned.push(PlannedStaticCustomBatch {
+                split,
+                slot,
+                cull_mode,
+                cast_shadows,
+                render_layers,
+                center,
+                radius,
+                aabb_min: bmin,
+                aabb_max: bmax,
+                obj_indices: chunk_objs,
+            });
+        }
+    }
+    planned
+}
+
 unsafe fn destroy_gpu_custom_mesh(device: &ash::Device, mesh: &GpuCachedCustomMesh) {
     unsafe {
-        destroy_buffer(device, &mesh.outline_ib);
-        destroy_buffer(device, &mesh.outline_vb);
+        if let Some(ref oib) = mesh.outline_ib {
+            destroy_buffer(device, oib);
+        }
+        if let Some(ref ovb) = mesh.outline_vb {
+            destroy_buffer(device, ovb);
+        }
         destroy_buffer(device, &mesh.idx_buf);
         destroy_buffer(device, &mesh.attr_buf);
         destroy_buffer(device, &mesh.pos_buf);
@@ -10050,6 +10613,7 @@ fn build_uniforms_with_local_shadows(
         frame_counter,
         camera_velocity,
         supports_wireframe,
+        None,
         &mut local_shadow_jobs,
         &mut scored_lights,
         &mut partitioned,
@@ -10065,6 +10629,7 @@ fn build_uniforms_with_local_shadows_into(
     frame_counter: u64,
     camera_velocity: [f32; 4],
     supports_wireframe: bool,
+    shadow_focus_override: Option<Vec3>,
     local_shadow_jobs: &mut Vec<LocalShadowTileJob>,
     scored_lights: &mut Vec<(usize, f32)>,
     partitioned: &mut Vec<usize>,
@@ -10090,11 +10655,13 @@ fn build_uniforms_with_local_shadows_into(
     let cel = params.evaluate_celestial();
     let light_dir = cel.active_light_dir;
     let shadow_dir = Vec3::new(light_dir.x, light_dir.y.max(0.26), light_dir.z).normalize();
-    let shadow_focus = if params.active_camera_override.is_some() {
-        camera_pos + (focus_center - camera_pos).normalize_or_zero() * 12.0
-    } else {
-        focus_center
-    };
+    let shadow_focus = shadow_focus_override.unwrap_or_else(|| {
+        if params.active_camera_override.is_some() {
+            camera_pos + (focus_center - camera_pos).normalize_or_zero() * 12.0
+        } else {
+            focus_center
+        }
+    });
     let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
     let shadow_res = params.shadow_resolution.clamp(256, 4096);
     let light_view_proj = compute_camera_following_shadow_matrix(
@@ -15445,6 +16012,81 @@ mod tests {
         );
         assert_eq!(pfx_ortho.camera_velocity[3], 1.0);
     }
+
+    #[test]
+    fn phase7_tight_aabb_and_static_custom_batching_work_cleanly() {
+        let wall_model = bbe_core::Mat4::from_scale_rotation_translation(
+            bbe_core::Vec3::new(10.0, 3.0, 0.2),
+            bbe_core::Quat::IDENTITY,
+            bbe_core::Vec3::new(0.0, 1.5, 0.0),
+        );
+        let (center, radius, bmin, bmax) =
+            super::transform_bounds_aabb(&wall_model, [-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
+        assert!((center - bbe_core::Vec3::new(0.0, 1.5, 0.0)).length() < 1e-4);
+        assert!((bmax.z - bmin.z - 0.2).abs() < 1e-4);
+        assert!(
+            (bmax.z - bmin.z) < radius * 0.1,
+            "tight AABB Z extent must stay thin instead of inflating to bounding sphere diameter"
+        );
+
+        let mut params = LiveSceneParams::default();
+        let tri_mesh = std::sync::Arc::new(crate::mesh::CpuMesh {
+            positions: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            normals: vec![[0.0, 0.0, 1.0]; 3],
+            uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            colors: Vec::new(),
+            indices: vec![0, 1, 2],
+        });
+        params.custom_meshes.insert("part.glb".to_string(), tri_mesh);
+        params.objects.clear();
+        for i in 0..5u64 {
+            let mut obj = crate::mesh::LiveSceneObject::default();
+            obj.id = i + 1;
+            obj.mesh_path = Some("part.glb".to_string());
+            obj.position = [i as f32 * 2.0, 0.0, 0.0];
+            params.objects.push(obj);
+        }
+        params.selected_ids = vec![3];
+        let custom_draw_indices: Vec<(usize, usize, Option<usize>)> =
+            (0..5).map(|i| (i, 1, None)).collect();
+        let planned = super::plan_static_custom_batches(&params, &custom_draw_indices);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].obj_indices.len(), 4);
+        assert!(!planned[0].obj_indices.contains(&2));
+        assert_eq!(planned[0].split.indices.len(), 12);
+        assert!(planned[0].split.positions.len() <= u16::MAX as usize);
+    }
+
+    #[test]
+    fn phase7_coarse_occluder_grid_culls_object_behind_solid_wall() {
+        let mut params = LiveSceneParams::default();
+        params.camera_target = [0.0, 1.5, 0.0];
+        params.camera_dist = 6.0;
+        params.camera_yaw = 0.0;
+        params.camera_pitch = 0.0;
+        let vp = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let mut grid = crate::spatial_bvh::CoarseOccluderGrid::default();
+        grid.rasterize_inner_aabb(
+            &vp,
+            bbe_core::Vec3::new(-4.0, -1.0, -0.5),
+            bbe_core::Vec3::new(4.0, 4.0, 0.5),
+        );
+        assert!(grid.is_active());
+        assert!(
+            grid.is_aabb_occluded(
+                &vp,
+                bbe_core::Vec3::new(-0.5, 1.0, -4.0),
+                bbe_core::Vec3::new(0.5, 2.0, -3.0),
+            ),
+            "object directly behind large solid wall must be occluded"
+        );
+        assert!(
+            !grid.is_aabb_occluded(
+                &vp,
+                bbe_core::Vec3::new(-0.5, 1.0, 2.0),
+                bbe_core::Vec3::new(0.5, 2.0, 3.0),
+            ),
+            "object in front of wall must remain visible"
+        );
+    }
 }
-
-
