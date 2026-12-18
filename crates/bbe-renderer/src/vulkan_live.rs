@@ -3464,7 +3464,7 @@ impl VulkanLiveRenderer {
             &postfx_ubos,
             &volumetric_ubos,
             shadow_img.view,
-            shadow_sampler,
+            shadow_compare_sampler,
         );
 
         let pbr_layouts = [pbr_ds_layout, material_ds_layout];
@@ -4775,7 +4775,7 @@ impl VulkanLiveRenderer {
             &self.postfx_ubos,
             &self.volumetric_ubos,
             self.shadow_img.view,
-            self.shadow_sampler,
+            self.shadow_compare_sampler,
         );
         Ok(())
     }
@@ -5141,7 +5141,7 @@ impl VulkanLiveRenderer {
         let run_volumetric =
             self.params.volumetric_fog.enabled && self.params.volumetric_fog.density > 0.0001;
         if run_volumetric {
-            let vol_u = build_volumetric_uniform(&self.params, &scene_u, self.vol_extent);
+            let vol_u = build_volumetric_uniform(&self.params, &scene_u, self.vol_extent, self.frame_counter);
             write_buffer_data(
                 &self.device,
                 &self.volumetric_ubos[fi],
@@ -5149,7 +5149,7 @@ impl VulkanLiveRenderer {
             )?;
             self.volumetric_ubo_is_disabled[fi] = false;
         } else if !self.volumetric_ubo_is_disabled[fi] {
-            let vol_u = build_volumetric_uniform(&self.params, &scene_u, self.vol_extent);
+            let vol_u = build_volumetric_uniform(&self.params, &scene_u, self.vol_extent, self.frame_counter);
             write_buffer_data(
                 &self.device,
                 &self.volumetric_ubos[fi],
@@ -10319,6 +10319,7 @@ fn build_volumetric_uniform(
     params: &LiveSceneParams,
     scene_u: &SceneUniform,
     vol_extent: vk::Extent2D,
+    frame_counter: u64,
 ) -> VolumetricUniform {
     let vf = &params.volumetric_fog;
     let enabled = if vf.enabled && vf.density > 0.0001 { 1.0 } else { 0.0 };
@@ -10360,12 +10361,20 @@ fn build_volumetric_uniform(
             scene_u.sun_color[2] * shaft,
             vf.anisotropy.clamp(-0.85, 0.92),
         ],
-        fog_color_maxdist: [
-            vf.color[0].clamp(0.0, 1.0),
-            vf.color[1].clamp(0.0, 1.0),
-            vf.color[2].clamp(0.0, 1.0),
-            vf.max_distance.clamp(4.0, 200.0),
-        ],
+        fog_color_maxdist: {
+            let sky_dc = Vec3::new(
+                scene_u.sh_irradiance[0][0],
+                scene_u.sh_irradiance[0][1],
+                scene_u.sh_irradiance[0][2],
+            ) * (0.2820948 * 0.62);
+            let sky_amb = sky_dc.clamp(Vec3::splat(0.015), Vec3::splat(2.5));
+            [
+                vf.color[0].clamp(0.0, 1.0) * sky_amb.x,
+                vf.color[1].clamp(0.0, 1.0) * sky_amb.y,
+                vf.color[2].clamp(0.0, 1.0) * sky_amb.z,
+                vf.max_distance.clamp(4.0, 200.0),
+            ]
+        },
         height_params: [
             enabled,
             vf.height_falloff.clamp(0.0, 2.0),
@@ -10373,7 +10382,12 @@ fn build_volumetric_uniform(
             sun_vis_fade,
         ],
         vol_texel_size: [1.0 / vw, 1.0 / vh, vw, vh],
-        near_far_ortho: [near_p, far_p, if is_ortho { 1.0 } else { 0.0 }, 0.0],
+        near_far_ortho: [
+            near_p,
+            far_p,
+            if is_ortho { 1.0 } else { 0.0 },
+            (frame_counter & 63) as f32,
+        ],
     }
 }
 

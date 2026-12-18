@@ -653,7 +653,7 @@ var<uniform> vol: VolumetricUniform;
 var t_shadow: texture_depth_2d;
 
 @group(0) @binding(3)
-var s_shadow: sampler;
+var s_shadow: sampler_comparison;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -691,8 +691,7 @@ fn sample_volumetric_shadow_clip(lclip: vec4<f32>) -> f32 {
     if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || ndc_z <= 0.0 || ndc_z >= 1.0) {
         return 1.0;
     }
-    let s_depth = textureSampleLevel(t_shadow, s_shadow, suv, 0);
-    return select(0.0, 1.0, ndc_z - 0.0025 <= s_depth);
+    return textureSampleCompareLevel(t_shadow, s_shadow, suv, ndc_z - 0.0025);
 }
 
 @fragment
@@ -732,7 +731,8 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
     let cos_theta = dot(rd, sun_dir);
     let phase_sun = mix(0.0795775, hg_phase(cos_theta, g), 0.85) * 4.0 * 3.14159265;
     let step_len = march_dist / f32(max_steps);
-    let jitter = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+    let jitter_xy = in.pos.xy + vec2<f32>(vol.near_far_ortho.w * 5.588238, vol.near_far_ortho.w * 5.588238);
+    let jitter = fract(52.9829189 * fract(dot(jitter_xy, vec2<f32>(0.06711056, 0.00583715))));
 
     let lclip_origin = vol.light_view_proj * vec4<f32>(cam_pos, 1.0);
     let lclip_step = (vol.light_view_proj * vec4<f32>(rd, 0.0)) * step_len;
@@ -829,27 +829,31 @@ fn load_linear_depth(local_uv: vec2<f32>) -> f32 {
 
 @fragment
 fn fs_vol_blur(in: VsOut) -> @location(0) vec4<f32> {
-    let center_vol = textureSampleLevel(t_vol_raw, s_linear, in.local_uv, 0.0);
-    let center_z = load_linear_depth(in.local_uv);
-    let inv_sigma = 1.0 / max(center_z * 0.14, 0.12);
-    let step = vol.vol_texel_size.xy * 1.25;
+    let vol_dims = vec2<i32>(textureDimensions(t_vol_raw));
+    let max_vc = max(vol_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let base_c = clamp(vec2<i32>(in.local_uv * vec2<f32>(vol_dims)), vec2<i32>(0, 0), max_vc);
+    let center_vol = textureLoad(t_vol_raw, base_c, 0);
+    let center_uv = (vec2<f32>(base_c) + vec2<f32>(0.5, 0.5)) * vol.vol_texel_size.xy;
+    let center_z = load_linear_depth(center_uv);
+    let inv_sigma = 1.0 / max(center_z * 0.12, 0.12);
 
-    var offsets = array<vec2<f32>, 4>(
-        vec2<f32>(-1.0, -0.5),
-        vec2<f32>(1.0, 0.5),
-        vec2<f32>(-0.5, 1.0),
-        vec2<f32>(0.5, -1.0)
+    var offsets = array<vec2<i32>, 4>(
+        vec2<i32>(-1, 0),
+        vec2<i32>(1, 0),
+        vec2<i32>(0, -1),
+        vec2<i32>(0, 1)
     );
 
     var acc = center_vol * 0.36;
     var w_sum = 0.36;
 
     for (var i = 0; i < 4; i = i + 1) {
-        let s_uv = clamp(in.local_uv + offsets[i] * step, vec2<f32>(0.0), vec2<f32>(1.0));
-        let s_vol = textureSampleLevel(t_vol_raw, s_linear, s_uv, 0.0);
+        let sc = clamp(base_c + offsets[i], vec2<i32>(0, 0), max_vc);
+        let s_vol = textureLoad(t_vol_raw, sc, 0);
+        let s_uv = (vec2<f32>(sc) + vec2<f32>(0.5, 0.5)) * vol.vol_texel_size.xy;
         let s_z = load_linear_depth(s_uv);
         let dz = (s_z - center_z) * inv_sigma;
-        let w = 0.16 / (1.0 + dz * dz * 2.0);
+        let w = 0.16 / (1.0 + dz * dz * 3.0);
         acc = acc + s_vol * w;
         w_sum = w_sum + w;
     }
@@ -1244,9 +1248,9 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
-    val = val * mix(vec3<f32>(1.0), sqrt(val), 0.7);
+    val = val * mix(vec3<f32>(1.0), sqrt(val), 0.28);
     let luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
-    val = clamp(mix(vec3<f32>(luma), val, 1.4), vec3<f32>(0.0), vec3<f32>(1.0));
+    val = clamp(mix(vec3<f32>(luma), val, 1.15), vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
         return fast_srgb_to_linear(val);
     }
@@ -1390,14 +1394,37 @@ fn upsample_volumetric_fog(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> vec4<f32> 
     let w01 = ((1.0 - f.x) * f.y) / (1.0 + d01 * d01 * 4.0);
     let w11 = (f.x * f.y) / (1.0 + d11 * d11 * 4.0);
 
-    let v00 = textureSampleLevel(t_vol, s_linear, uv00, 0.0);
-    let v10 = textureSampleLevel(t_vol, s_linear, uv10, 0.0);
-    let v01 = textureSampleLevel(t_vol, s_linear, uv01, 0.0);
-    let v11 = textureSampleLevel(t_vol, s_linear, uv11, 0.0);
+    let vol_i_dims = vec2<i32>(textureDimensions(t_vol));
+    let max_vc = max(vol_i_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let c00 = clamp(vec2<i32>(floor(f_coord)), vec2<i32>(0, 0), max_vc);
+    let c10 = clamp(c00 + vec2<i32>(1, 0), vec2<i32>(0, 0), max_vc);
+    let c01 = clamp(c00 + vec2<i32>(0, 1), vec2<i32>(0, 0), max_vc);
+    let c11 = clamp(c00 + vec2<i32>(1, 1), vec2<i32>(0, 0), max_vc);
+    let v00 = textureLoad(t_vol, c00, 0);
+    let v10 = textureLoad(t_vol, c10, 0);
+    let v01 = textureLoad(t_vol, c01, 0);
+    let v11 = textureLoad(t_vol, c11, 0);
 
     let w_sum = w00 + w10 + w01 + w11;
     if (w_sum <= 1e-4) {
-        return textureSampleLevel(t_vol, s_linear, local_uv, 0.0);
+        let ad00 = abs(z00 - center_z);
+        let ad10 = abs(z10 - center_z);
+        let ad01 = abs(z01 - center_z);
+        let ad11 = abs(z11 - center_z);
+        var best_v = v00;
+        var best_d = ad00;
+        if (ad10 < best_d) {
+            best_d = ad10;
+            best_v = v10;
+        }
+        if (ad01 < best_d) {
+            best_d = ad01;
+            best_v = v01;
+        }
+        if (ad11 < best_d) {
+            best_v = v11;
+        }
+        return vec4<f32>(max(best_v.rgb, vec3<f32>(0.0)), clamp(best_v.a, 0.0, 1.0));
     }
     let res = (v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11) / w_sum;
     return vec4<f32>(max(res.rgb, vec3<f32>(0.0)), clamp(res.a, 0.0, 1.0));
@@ -1602,6 +1629,11 @@ mod tests {
         }
         assert!(POSTFX_FAST_WGSL.contains("tonemap_mode <= 3.5"));
         assert!(POSTFX_WGSL.contains("tonemap_mode <= 3.5"));
+        assert!(POSTFX_FAST_WGSL.contains("mix(vec3<f32>(1.0), sqrt(val), 0.28)"));
+        assert!(POSTFX_WGSL.contains("mix(vec3<f32>(1.0), sqrt(val), 0.28)"));
+        assert!(POSTFX_WGSL.contains("mix(vec3<f32>(luma), val, 1.15)"));
+        assert!(VOLUMETRIC_MARCH_WGSL.contains("textureSampleCompareLevel"));
+        assert!(VOLUMETRIC_BLUR_WGSL.contains("textureLoad(t_vol_raw"));
     }
 
     #[test]

@@ -33,6 +33,11 @@
   - Removed unshadowed `0.14` voxel ambient floor, restored `/ PI` Lambertian energy on direct sun & local light voxel radiance, removed night-glow `0.06` clamp in `pack_probes_atlas_rgba16f`, removed `sky_irrad * 0.22` double-count in `PBR_TEXTURED_GI_WGSL`, and added adaptive normal+view SDF bias with collision pull-back in `sdfgi_evaluate`.
   - Replaced `.step_by(stride)` mesh decimation in `extract_sdf_triangles` with O(N) largest-area triangle selection (`select_nth_unstable_by`), cached average linear RGB per decoded albedo texture in `GpuTextureCache` for real textured GI color bleeding, and lowered `bbe-sdfgi-baker` thread priority (`nice(10)` on Linux/Android).
 
+- [x] `TESTED` (Phase 3 — Volumetric Fog & PostFX, 398/398 workspace lib tests):
+  - Unified `agx_punchy_display` between `POSTFX_FAST_WGSL` and `POSTFX_WGSL` (`0.28` shadow curve, `1.15` saturation) so toggling volumetric fog/DoF/sharpen no longer crushes shadows or shifts contrast.
+  - Upgraded `VOLUMETRIC_MARCH_WGSL` to hardware `LINEAR` `sampler_comparison` (`textureSampleCompareLevel`) bound to `shadow_compare_sampler`, animated IGN raymarch jitter via `near_far_ortho.w`, and scaled volumetric fog ambient by sky SH DC irradiance (`sh_irradiance[0]`) so night fog stays dark and sunset/day fog matches sky tint.
+  - Replaced bilinear `textureSampleLevel` fetches in `VOLUMETRIC_BLUR_WGSL` and silhouette edges of `POSTFX_WGSL::upsample_volumetric_fog` with integer `textureLoad` + nearest-depth corner fallback to eliminate halo bleeding around roofs and walls.
+
 ### Unverified / Remaining
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
 - `UNVERIFIED`: Remote GitHub push from sandbox (awaiting `GoyDevv/BludosBittenEngine` in MCP `ALLOWED_REPOS`).
