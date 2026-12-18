@@ -1308,10 +1308,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let tile_lo = select(packed_mask.x, packed_mask.z, (tile_id & 1u) != 0u);
         let tile_hi = select(packed_mask.y, packed_mask.w, (tile_id & 1u) != 0u);
 
-        let full_lo = select(0xffffffffu, (1u << full_count) - 1u, full_count < 32u);
-        let full_hi = select(0u, select(0xffffffffu, (1u << (full_count - 32u)) - 1u, full_count < 64u), full_count > 32u);
-        let tot_lo = select(0xffffffffu, (1u << total_count) - 1u, total_count < 32u);
-        let tot_hi = select(0u, select(0xffffffffu, (1u << (total_count - 32u)) - 1u, total_count < 64u), total_count > 32u);
+        let full_lo = select(0xffffffffu, (1u << min(full_count, 31u)) - 1u, full_count < 32u);
+        let full_hi_shift = min(select(0u, full_count - 32u, full_count > 32u), 31u);
+        let full_hi = select(0u, select(0xffffffffu, (1u << full_hi_shift) - 1u, full_count < 64u), full_count > 32u);
+        let tot_lo = select(0xffffffffu, (1u << min(total_count, 31u)) - 1u, total_count < 32u);
+        let tot_hi_shift = min(select(0u, total_count - 32u, total_count > 32u), 31u);
+        let tot_hi = select(0u, select(0xffffffffu, (1u << tot_hi_shift) - 1u, total_count < 64u), total_count > 32u);
 
         for (var word_idx: u32 = 0u; word_idx < 2u; word_idx = word_idx + 1u) {
             var bits = select(tile_lo & full_lo, tile_hi & full_hi, word_idx != 0u);
@@ -1393,10 +1395,18 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     let flags = bitcast<u32>(col_flags.w);
                     let kind = flags & 3u;
                     let shadow_slot = (flags >> 2u) & 15u;
-                    let dir_scale = scene.point_lights_dir_cos_outer[li];
-                    let cos_theta = dot(-pl, dir_scale.xyz);
-                    let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
-                    let spot_atten = select(1.0, spot_t * spot_t, kind == 1u && dir_scale.w > 0.0);
+                    var spot_atten = 1.0;
+                    if (kind == 1u) {
+                        let dir_scale = scene.point_lights_dir_cos_outer[li];
+                        if (dir_scale.w > 0.0) {
+                            let cos_theta = dot(-pl, dir_scale.xyz);
+                            let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
+                            if (spot_t <= 0.0) {
+                                continue;
+                            }
+                            spot_atten = spot_t * spot_t;
+                        }
+                    }
                     let w = 1.0 - r2;
                     let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
                     var l_shadow = 1.0;
@@ -2228,10 +2238,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let tile_lo = select(packed_mask.x, packed_mask.z, (tile_id & 1u) != 0u);
         let tile_hi = select(packed_mask.y, packed_mask.w, (tile_id & 1u) != 0u);
 
-        let full_lo = select(0xffffffffu, (1u << full_count) - 1u, full_count < 32u);
-        let full_hi = select(0u, select(0xffffffffu, (1u << (full_count - 32u)) - 1u, full_count < 64u), full_count > 32u);
-        let tot_lo = select(0xffffffffu, (1u << total_count) - 1u, total_count < 32u);
-        let tot_hi = select(0u, select(0xffffffffu, (1u << (total_count - 32u)) - 1u, total_count < 64u), total_count > 32u);
+        let full_lo = select(0xffffffffu, (1u << min(full_count, 31u)) - 1u, full_count < 32u);
+        let full_hi_shift = min(select(0u, full_count - 32u, full_count > 32u), 31u);
+        let full_hi = select(0u, select(0xffffffffu, (1u << full_hi_shift) - 1u, full_count < 64u), full_count > 32u);
+        let tot_lo = select(0xffffffffu, (1u << min(total_count, 31u)) - 1u, total_count < 32u);
+        let tot_hi_shift = min(select(0u, total_count - 32u, total_count > 32u), 31u);
+        let tot_hi = select(0u, select(0xffffffffu, (1u << tot_hi_shift) - 1u, total_count < 64u), total_count > 32u);
 
         for (var word_idx: u32 = 0u; word_idx < 2u; word_idx = word_idx + 1u) {
             var bits = select(tile_lo & full_lo, tile_hi & full_hi, word_idx != 0u);
@@ -2313,10 +2325,18 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     let flags = bitcast<u32>(col_flags.w);
                     let kind = flags & 3u;
                     let shadow_slot = (flags >> 2u) & 15u;
-                    let dir_scale = scene.point_lights_dir_cos_outer[li];
-                    let cos_theta = dot(-pl, dir_scale.xyz);
-                    let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
-                    let spot_atten = select(1.0, spot_t * spot_t, kind == 1u && dir_scale.w > 0.0);
+                    var spot_atten = 1.0;
+                    if (kind == 1u) {
+                        let dir_scale = scene.point_lights_dir_cos_outer[li];
+                        if (dir_scale.w > 0.0) {
+                            let cos_theta = dot(-pl, dir_scale.xyz);
+                            let spot_t = clamp(cos_theta * dir_scale.w + scene.point_lights_spot_params[li].x, 0.0, 1.0);
+                            if (spot_t <= 0.0) {
+                                continue;
+                            }
+                            spot_atten = spot_t * spot_t;
+                        }
+                    }
                     let w = 1.0 - r2;
                     let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
                     var l_shadow = 1.0;

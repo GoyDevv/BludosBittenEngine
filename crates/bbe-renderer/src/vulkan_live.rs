@@ -4372,7 +4372,6 @@ impl VulkanLiveRenderer {
             let custom_hash = custom_shadow_hash(&params.objects, &params.custom_meshes);
             if custom_hash != self.baked_custom_shadow_hash {
                 self.shadow_dirty = true;
-            self.local_shadow_dirty = true;
                 self.local_shadow_dirty = true;
             }
             self.last_scene_revision = params.scene_revision;
@@ -4493,7 +4492,6 @@ impl VulkanLiveRenderer {
             self.params.playtest_foreground = params.playtest_foreground;
             if self.params.lights != params.lights {
                 self.params.lights.clone_from(&params.lights);
-                self.local_shadow_dirty = true;
             }
             self.params.sdfgi = params.sdfgi.clone();
             self.params.volumetric_fog = params.volumetric_fog.clone();
@@ -6024,74 +6022,62 @@ impl VulkanLiveRenderer {
                             stencil: 0,
                         },
                     }];
-                    let use_partial_load = !full_local_clear && self.local_shadow_atlas_initialized;
-                    let active_local_rp = if use_partial_load {
-                        self.local_shadow_rp_load
-                    } else {
-                        self.local_shadow_rp
-                    };
-                    let local_begin = vk::RenderPassBeginInfo::default()
-                        .render_pass(active_local_rp)
-                        .framebuffer(self.local_shadow_fb)
-                        .render_area(vk::Rect2D {
-                            offset: vk::Offset2D { x: 0, y: 0 },
-                            extent: vk::Extent2D {
-                                width: LOCAL_SHADOW_ATLAS_SIZE,
-                                height: LOCAL_SHADOW_ATLAS_SIZE,
-                            },
-                        })
-                        .clear_values(&local_clear);
+                    let use_partial_tile_rp = !full_local_clear && self.local_shadow_atlas_initialized;
                     stat_local_shadow_rendered = true;
                     if let Some(pool) = ts_pool {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 2);
                         self.timestamp_pass_written[fi][1] = true;
                     }
-                    self.device.cmd_begin_render_pass(
-                        cmd,
-                        &local_begin,
-                        vk::SubpassContents::INLINE,
-                    );
+                    if !use_partial_tile_rp {
+                        let local_begin = vk::RenderPassBeginInfo::default()
+                            .render_pass(self.local_shadow_rp)
+                            .framebuffer(self.local_shadow_fb)
+                            .render_area(vk::Rect2D {
+                                offset: vk::Offset2D { x: 0, y: 0 },
+                                extent: vk::Extent2D {
+                                    width: LOCAL_SHADOW_ATLAS_SIZE,
+                                    height: LOCAL_SHADOW_ATLAS_SIZE,
+                                },
+                            })
+                            .clear_values(&local_clear);
+                        self.device.cmd_begin_render_pass(
+                            cmd,
+                            &local_begin,
+                            vk::SubpassContents::INLINE,
+                        );
+                    }
                     let has_shadow_geo =
                         self.index_count > 0 || !custom_draw_indices.is_empty();
                     if self.params.cast_shadows && !self.scratch_local_shadow_jobs.is_empty() && has_shadow_geo {
-                        self.device.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.local_shadow_pipeline,
-                        );
-                        self.device.cmd_bind_descriptor_sets(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            self.pbr_pipeline_layout,
-                            0,
-                            &[self.pbr_sets[fi]],
-                            &[],
-                        );
-                        self.scratch_shadow_custom_draws.clear();
-                        self.scratch_shadow_alpha_custom_draws.clear();
-                        for &(obj_idx, slot, _) in &custom_draw_indices {
-                            let obj = &self.params.objects[obj_idx];
-                            let am = obj.effective_alpha_mode();
-                            if !obj.cast_shadows
-                                || am == 2
-                                || obj.is_fully_transparent()
-                                || (obj.render_layers & active_cull_mask) == 0
-                            {
-                                continue;
-                            }
-                            if let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) {
-                                if am == 1 {
-                                    self.scratch_shadow_alpha_custom_draws
-                                        .push((meta.mesh_ptr, obj_idx, slot));
-                                } else {
-                                    self.scratch_shadow_custom_draws.push((meta.mesh_ptr, obj_idx));
+                        let use_bvh_local = !self.custom_bvh.is_empty()
+                            && self.custom_bvh.item_count() == custom_draw_indices.len();
+                        if !use_bvh_local {
+                            self.scratch_shadow_custom_draws.clear();
+                            self.scratch_shadow_alpha_custom_draws.clear();
+                            for &(obj_idx, slot, _) in &custom_draw_indices {
+                                let obj = &self.params.objects[obj_idx];
+                                let am = obj.effective_alpha_mode();
+                                if !obj.cast_shadows
+                                    || am == 2
+                                    || obj.is_fully_transparent()
+                                    || (obj.render_layers & active_cull_mask) == 0
+                                {
+                                    continue;
+                                }
+                                if let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) {
+                                    if am == 1 {
+                                        self.scratch_shadow_alpha_custom_draws
+                                            .push((meta.mesh_ptr, obj_idx, slot));
+                                    } else {
+                                        self.scratch_shadow_custom_draws.push((meta.mesh_ptr, obj_idx));
+                                    }
                                 }
                             }
+                            self.scratch_shadow_custom_draws
+                                .sort_unstable_by_key(|&(mesh_ptr, _)| mesh_ptr);
+                            self.scratch_shadow_alpha_custom_draws
+                                .sort_unstable_by_key(|&(mesh_ptr, _, slot)| (slot, mesh_ptr));
                         }
-                        self.scratch_shadow_custom_draws
-                            .sort_unstable_by_key(|&(mesh_ptr, _)| mesh_ptr);
-                        self.scratch_shadow_alpha_custom_draws
-                            .sort_unstable_by_key(|&(mesh_ptr, _, slot)| (slot, mesh_ptr));
                         let has_alpha_local_batches = self.index_count > 0
                             && self.draw_batches.iter().any(|b| {
                                 b.index_count > 0
@@ -6100,18 +6086,25 @@ impl VulkanLiveRenderer {
                                     && b.transparency < 0.999
                                     && (b.render_layers & active_cull_mask) != 0
                             });
+                        if !use_partial_tile_rp {
+                            self.device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.local_shadow_pipeline,
+                            );
+                            self.device.cmd_bind_descriptor_sets(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.pbr_pipeline_layout,
+                                0,
+                                &[self.pbr_sets[fi]],
+                                &[],
+                            );
+                        }
                         let mut bound_local_alpha = false;
                         for (ji, job) in self.scratch_local_shadow_jobs.iter().enumerate() {
                             if (dirty_tile_mask & (1u32 << ji)) == 0 {
                                 continue;
-                            }
-                            if bound_local_alpha {
-                                self.device.cmd_bind_pipeline(
-                                    cmd,
-                                    vk::PipelineBindPoint::GRAPHICS,
-                                    self.local_shadow_pipeline,
-                                );
-                                bound_local_alpha = false;
                             }
                             let tile_vp = [vk::Viewport {
                                 x: job.px_x as f32,
@@ -6131,23 +6124,71 @@ impl VulkanLiveRenderer {
                                     height: job.px_h,
                                 },
                             }];
-                            if use_partial_load {
-                                let clear_att = [vk::ClearAttachment {
-                                    aspect_mask: vk::ImageAspectFlags::DEPTH,
-                                    color_attachment: 0,
-                                    clear_value: vk::ClearValue {
-                                        depth_stencil: vk::ClearDepthStencilValue {
-                                            depth: 1.0,
-                                            stencil: 0,
-                                        },
-                                    },
-                                }];
-                                let clear_rect = [vk::ClearRect {
-                                    rect: tile_sc[0],
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                }];
-                                self.device.cmd_clear_attachments(cmd, &clear_att, &clear_rect);
+                            if use_partial_tile_rp {
+                                let tile_begin = vk::RenderPassBeginInfo::default()
+                                    .render_pass(self.local_shadow_rp_load)
+                                    .framebuffer(self.local_shadow_fb)
+                                    .render_area(tile_sc[0])
+                                    .clear_values(&local_clear);
+                                self.device.cmd_begin_render_pass(
+                                    cmd,
+                                    &tile_begin,
+                                    vk::SubpassContents::INLINE,
+                                );
+                                self.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.local_shadow_pipeline,
+                                );
+                                self.device.cmd_bind_descriptor_sets(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.pbr_pipeline_layout,
+                                    0,
+                                    &[self.pbr_sets[fi]],
+                                    &[],
+                                );
+                                bound_local_alpha = false;
+                            } else if bound_local_alpha {
+                                self.device.cmd_bind_pipeline(
+                                    cmd,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    self.local_shadow_pipeline,
+                                );
+                                bound_local_alpha = false;
+                            }
+                            if use_bvh_local {
+                                self.scratch_shadow_custom_draws.clear();
+                                self.scratch_shadow_alpha_custom_draws.clear();
+                                self.custom_bvh.query_sphere(
+                                    job.light_pos,
+                                    job.shadow_range,
+                                    &mut self.scratch_bvh_shadow_visible,
+                                );
+                                for &ci in &self.scratch_bvh_shadow_visible {
+                                    let (obj_idx, slot, _) = custom_draw_indices[ci as usize];
+                                    let obj = &self.params.objects[obj_idx];
+                                    let am = obj.effective_alpha_mode();
+                                    if !obj.cast_shadows
+                                        || am == 2
+                                        || obj.is_fully_transparent()
+                                        || (obj.render_layers & active_cull_mask) == 0
+                                    {
+                                        continue;
+                                    }
+                                    if let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) {
+                                        if am == 1 {
+                                            self.scratch_shadow_alpha_custom_draws
+                                                .push((meta.mesh_ptr, obj_idx, slot));
+                                        } else {
+                                            self.scratch_shadow_custom_draws.push((meta.mesh_ptr, obj_idx));
+                                        }
+                                    }
+                                }
+                                self.scratch_shadow_custom_draws
+                                    .sort_unstable_by_key(|&(mesh_ptr, _)| mesh_ptr);
+                                self.scratch_shadow_alpha_custom_draws
+                                    .sort_unstable_by_key(|&(mesh_ptr, _, slot)| (slot, mesh_ptr));
                             }
                             let tile_frustum = if job.shadow_mode == 1 {
                                 let ti = (job.tile_index as usize).min(MAX_LOCAL_SHADOW_TILES - 1);
@@ -6409,9 +6450,14 @@ impl VulkanLiveRenderer {
                                     stat_local_shadow_draw_calls += 1;
                                 }
                             }
+                            if use_partial_tile_rp {
+                                self.device.cmd_end_render_pass(cmd);
+                            }
                         }
                     }
-                    self.device.cmd_end_render_pass(cmd);
+                    if !use_partial_tile_rp {
+                        self.device.cmd_end_render_pass(cmd);
+                    }
                     if let Some(pool) = ts_pool {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, ts_base + 3);
                     }
@@ -12349,6 +12395,12 @@ fn build_light_tile_masks(
         [-1.0, 1.0, 1.0],
         [1.0, 1.0, 1.0],
     ];
+    let box_edges: [(usize, usize); 12] = [
+        (0, 1), (2, 3), (4, 5), (6, 7),
+        (0, 2), (1, 3), (4, 6), (5, 7),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    let near_eps = 1e-3f32;
     for (light_idx, pr) in lights_pos_range.iter().enumerate() {
         if light_idx >= MAX_LIGHTS {
             break;
@@ -12359,13 +12411,14 @@ fn build_light_tile_masks(
         }
         let range = (1.0 / inv_r2).sqrt();
         let center = Vec3::new(pr[0], pr[1], pr[2]);
+        let mut clips = [Vec4::ZERO; 8];
         let mut any_in_front = false;
         let mut any_behind = false;
         let mut min_u = f32::INFINITY;
         let mut max_u = f32::NEG_INFINITY;
         let mut min_v = f32::INFINITY;
         let mut max_v = f32::NEG_INFINITY;
-        for s in corners_sign {
+        for (ci, s) in corners_sign.iter().enumerate() {
             let p = Vec4::new(
                 center.x + s[0] * range,
                 center.y + s[1] * range,
@@ -12373,25 +12426,16 @@ fn build_light_tile_masks(
                 1.0,
             );
             let clip = *view_proj * p;
-            if clip.w > 1e-4 {
+            clips[ci] = clip;
+            if clip.w > near_eps {
                 any_in_front = true;
                 let inv_w = 1.0 / clip.w;
-                let ndc_x = clip.x * inv_w;
-                let ndc_y = clip.y * inv_w;
-                let u = ndc_x * 0.5 + 0.5;
-                let v = 0.5 - ndc_y * 0.5;
-                if u < min_u {
-                    min_u = u;
-                }
-                if u > max_u {
-                    max_u = u;
-                }
-                if v < min_v {
-                    min_v = v;
-                }
-                if v > max_v {
-                    max_v = v;
-                }
+                let u = clip.x * inv_w * 0.5 + 0.5;
+                let v = 0.5 - clip.y * inv_w * 0.5;
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
             } else {
                 any_behind = true;
             }
@@ -12399,23 +12443,41 @@ fn build_light_tile_masks(
         if !any_in_front {
             continue;
         }
-        let (tx0, tx1, ty0, ty1) = if any_behind {
-            (0usize, LIGHT_TILE_COLS - 1, 0usize, LIGHT_TILE_ROWS - 1)
-        } else {
-            if max_u < 0.0 || min_u > 1.0 || max_v < 0.0 || min_v > 1.0 {
-                continue;
+        if any_behind {
+            for (a, b) in box_edges {
+                let ca = clips[a];
+                let cb = clips[b];
+                let a_in = ca.w > near_eps;
+                let b_in = cb.w > near_eps;
+                if a_in != b_in {
+                    let denom = cb.w - ca.w;
+                    if denom.abs() > 1e-8 {
+                        let t = ((near_eps - ca.w) / denom).clamp(0.0, 1.0);
+                        let p = ca + (cb - ca) * t;
+                        let inv_w = 1.0 / near_eps;
+                        let u = p.x * inv_w * 0.5 + 0.5;
+                        let v = 0.5 - p.y * inv_w * 0.5;
+                        min_u = min_u.min(u);
+                        max_u = max_u.max(u);
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                    }
+                }
             }
-            let x0 = (min_u.clamp(0.0, 1.0) * LIGHT_TILE_COLS as f32).floor() as usize;
-            let x1 = (max_u.clamp(0.0, 1.0) * LIGHT_TILE_COLS as f32).floor() as usize;
-            let y0 = (min_v.clamp(0.0, 1.0) * LIGHT_TILE_ROWS as f32).floor() as usize;
-            let y1 = (max_v.clamp(0.0, 1.0) * LIGHT_TILE_ROWS as f32).floor() as usize;
-            (
-                x0.min(LIGHT_TILE_COLS - 1),
-                x1.min(LIGHT_TILE_COLS - 1),
-                y0.min(LIGHT_TILE_ROWS - 1),
-                y1.min(LIGHT_TILE_ROWS - 1),
-            )
-        };
+        }
+        if max_u < 0.0 || min_u > 1.0 || max_v < 0.0 || min_v > 1.0 {
+            continue;
+        }
+        let x0 = (min_u.clamp(0.0, 1.0) * LIGHT_TILE_COLS as f32).floor() as usize;
+        let x1 = (max_u.clamp(0.0, 1.0) * LIGHT_TILE_COLS as f32).floor() as usize;
+        let y0 = (min_v.clamp(0.0, 1.0) * LIGHT_TILE_ROWS as f32).floor() as usize;
+        let y1 = (max_v.clamp(0.0, 1.0) * LIGHT_TILE_ROWS as f32).floor() as usize;
+        let (tx0, tx1, ty0, ty1) = (
+            x0.min(LIGHT_TILE_COLS - 1),
+            x1.min(LIGHT_TILE_COLS - 1),
+            y0.min(LIGHT_TILE_ROWS - 1),
+            y1.min(LIGHT_TILE_ROWS - 1),
+        );
         let is_hi = light_idx >= 32;
         let bit = 1u32 << (if is_hi { light_idx - 32 } else { light_idx });
         for ty in ty0..=ty1 {
@@ -12460,7 +12522,7 @@ fn create_shadow_render_pass_load(
     let depth_att = [vk::AttachmentDescription::default()
         .format(depth_format)
         .samples(vk::SampleCountFlags::TYPE_1)
-        .load_op(vk::AttachmentLoadOp::LOAD)
+        .load_op(vk::AttachmentLoadOp::CLEAR)
         .store_op(vk::AttachmentStoreOp::STORE)
         .stencil_load_op(vk::AttachmentLoadOp::DONT_CARE)
         .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -14544,6 +14606,33 @@ mod tests {
         let dpsm_neg_count = jobs.iter().filter(|j| j.shadow_mode == 3).count();
         assert_eq!(dpsm_pos_count, dpsm_neg_count);
         assert_eq!(spot_count + dpsm_pos_count, 4);
+    }
+
+    #[test]
+    fn light_tile_masks_clips_near_plane_without_full_screen_broadcast() {
+        let view = super::Mat4::look_at_rh(super::Vec3::ZERO, super::Vec3::NEG_Z, super::Vec3::Y);
+        let proj = super::Mat4::perspective_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
+        let vp = proj * view;
+        let range = 4.0f32;
+        let lights = [[6.0, 0.0, -1.0, 1.0 / (range * range)]];
+        let masks = super::build_light_tile_masks(&vp, &lights);
+        let mut active_tiles = 0usize;
+        let mut left_half_active = 0usize;
+        for ty in 0..super::LIGHT_TILE_ROWS {
+            for tx in 0..super::LIGHT_TILE_COLS {
+                let tile_id = ty * super::LIGHT_TILE_COLS + tx;
+                let lane = (tile_id & 1) * 2;
+                if (masks[tile_id >> 1][lane] & 1) != 0 {
+                    active_tiles += 1;
+                    if tx < super::LIGHT_TILE_COLS / 2 {
+                        left_half_active += 1;
+                    }
+                }
+            }
+        }
+        assert!(active_tiles > 0);
+        assert!(active_tiles < super::LIGHT_TILE_COLS * super::LIGHT_TILE_ROWS);
+        assert_eq!(left_half_active, 0);
     }
 
     #[test]
