@@ -3884,18 +3884,6 @@ fn render_environment_properties(
                     "",
                 ));
             }
-            if matches_filter(filter, "GI") {
-                t.merge(kv_drag_row(
-                    ui,
-                    split_x,
-                    "GI Intensity",
-                    &mut env.gi_intensity,
-                    0.0..=4.0,
-                    0.02,
-                    2,
-                    "",
-                ));
-            }
             if matches_filter(filter, "Sky Exposure") {
                 t.merge(kv_drag_row(
                     ui,
@@ -4131,592 +4119,6 @@ fn render_environment_properties(
         ));
     }
 
-    let sdfgi_matches = matches_filter(filter, "SDFGI")
-        || matches_filter(filter, "Global Illumination")
-        || matches_filter(filter, "Enable GI")
-        || matches_filter(filter, "Preset")
-        || matches_filter(filter, "Super Light")
-        || matches_filter(filter, "Ultra")
-        || matches_filter(filter, "High Definition")
-        || matches_filter(filter, "Device Eater")
-        || matches_filter(filter, "VRAM")
-        || matches_filter(filter, "Bounce Intensity")
-        || matches_filter(filter, "Contact AO")
-        || matches_filter(filter, "Bounces")
-        || matches_filter(filter, "Voxel Grid")
-        || matches_filter(filter, "Probe Density")
-        || matches_filter(filter, "Glossy Reflections")
-        || matches_filter(filter, "Glossy GI")
-        || matches_filter(filter, "Roughness Cutoff")
-        || matches_filter(filter, "Glossy Cutoff")
-        || matches_filter(filter, "Volume Extent")
-        || matches_filter(filter, "Dynamic Debounce")
-        || matches_filter(filter, "Update Delay")
-        || matches_filter(filter, "Rays")
-        || matches_filter(filter, "Normal Bias")
-        || matches_filter(filter, "View Bias")
-        || matches_filter(filter, "Bleed")
-        || matches_filter(filter, "Sky Bounce")
-        || matches_filter(filter, "Emissive")
-        || matches_filter(filter, "Relocation")
-        || matches_filter(filter, "Glossy Steps");
-
-    if sdfgi_matches {
-        track.merge(section_bar(
-            ui,
-            "prop_sec_sdfgi",
-            "Global Illumination (GI)",
-            true,
-            |ui| {
-                let mut t = EditTrack::default();
-                let sdfgi_section_hit = matches_filter(filter, "SDFGI")
-                    || matches_filter(filter, "Global Illumination");
-
-                if sdfgi_section_hit || matches_filter(filter, "Enable GI") {
-                    if kv_checkbox_row(ui, split_x, "Enable GI", &mut env.sdfgi.enabled) {
-                        t.mark_discrete();
-                    }
-                }
-
-                if env.sdfgi.enabled {
-                    if sdfgi_section_hit
-                        || matches_filter(filter, "Preset")
-                        || matches_filter(filter, "Super Light")
-                        || matches_filter(filter, "Ultra")
-                        || matches_filter(filter, "High Definition")
-                        || matches_filter(filter, "Device Eater")
-                    {
-                        kv_row(ui, split_x, "Preset", |ui| {
-                            let preset_label = match env.sdfgi.preset {
-                                0 => "Super Light",
-                                1 => "Light",
-                                2 => "Low",
-                                3 => "Medium",
-                                4 => "High",
-                                5 => "Ultra",
-                                6 => "High Definition",
-                                7 => "Device Eater",
-                                _ => "Custom",
-                            };
-                            let mut chosen = env.sdfgi.preset.min(8);
-                            ComboBox::from_id_salt("env_sdfgi_preset")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(preset_label)
-                                .show_ui(ui, |ui| {
-                                    for (idx, label) in [
-                                        (0_u32, "Super Light"),
-                                        (1_u32, "Light"),
-                                        (2_u32, "Low"),
-                                        (3_u32, "Medium"),
-                                        (4_u32, "High"),
-                                        (5_u32, "Ultra"),
-                                        (6_u32, "High Definition"),
-                                        (7_u32, "Device Eater"),
-                                        (8_u32, "Custom"),
-                                    ] {
-                                        if ui.selectable_value(&mut chosen, idx, label).changed() {
-                                            env.sdfgi.apply_preset(chosen);
-                                            t.mark_discrete();
-                                        }
-                                    }
-                                });
-                        });
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "VRAM") {
-                        kv_row(ui, split_x, "Est. VRAM", |ui| {
-                            let vram_kb = env.sdfgi.estimated_vram_kb();
-                            let vram_text = if vram_kb < 1024.0 {
-                                format!("{vram_kb:.0} KB")
-                            } else {
-                                format!("{:.2} MB", vram_kb / 1024.0)
-                            };
-                            ui.add(
-                                Label::new(
-                                    RichText::new(vram_text)
-                                        .size(10.0)
-                                        .color(Palette::TEXT_MUTED),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                        });
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Bounce Intensity") {
-                        t.merge(kv_drag_row(
-                            ui,
-                            split_x,
-                            "Bounce Intensity",
-                            &mut env.sdfgi.intensity,
-                            0.0..=5.0,
-                            0.05,
-                            2,
-                            "",
-                        ));
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Contact AO") {
-                        let edit = kv_drag_row(
-                            ui,
-                            split_x,
-                            "Contact AO",
-                            &mut env.sdfgi.ao_strength,
-                            0.0..=1.5,
-                            0.02,
-                            2,
-                            "",
-                        );
-                        if edit.changed {
-                            env.sdfgi.preset = 8;
-                        }
-                        t.merge(edit);
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Bounces") {
-                        kv_row(ui, split_x, "Bounces", |ui| {
-                            let bounces_label = format!("{}", env.sdfgi.bounces);
-                            ComboBox::from_id_salt("env_sdfgi_bounces")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(bounces_label)
-                                .show_ui(ui, |ui| {
-                                    for b in [1_u32, 2, 3, 4] {
-                                        if t.discrete(ui.selectable_value(
-                                            &mut env.sdfgi.bounces,
-                                            b,
-                                            format!("{b}"),
-                                        )) {
-                                            env.sdfgi.preset = 8;
-                                        }
-                                    }
-                                });
-                        });
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Rays") {
-                        kv_row(ui, split_x, "Rays Per Probe", |ui| {
-                            let rays_label = format!("{}", env.sdfgi.rays_per_probe);
-                            ComboBox::from_id_salt("env_sdfgi_rays_per_probe")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(rays_label)
-                                .show_ui(ui, |ui| {
-                                    for r in [16_u32, 24, 32, 40, 48, 64, 80, 112, 160, 256] {
-                                        if t.discrete(ui.selectable_value(
-                                            &mut env.sdfgi.rays_per_probe,
-                                            r,
-                                            format!("{r}"),
-                                        )) {
-                                            env.sdfgi.preset = 8;
-                                        }
-                                    }
-                                });
-                        });
-                    }
-
-                    if sdfgi_section_hit
-                        || matches_filter(filter, "Voxel Grid")
-                        || matches_filter(filter, "Super Light")
-                        || matches_filter(filter, "Ultra")
-                        || matches_filter(filter, "High Definition")
-                        || matches_filter(filter, "Device Eater")
-                    {
-                        kv_row(ui, split_x, "Voxel Grid", |ui| {
-                            let voxel_label = match env.sdfgi.voxel_resolution {
-                                16 => "16 (Super Light)".to_string(),
-                                24 => "24 (Light)".to_string(),
-                                32 => "32 (Low)".to_string(),
-                                40 => "40 (Medium)".to_string(),
-                                48 => "48 (High)".to_string(),
-                                64 => "64 (Ultra)".to_string(),
-                                80 => "80 (High Definition)".to_string(),
-                                96 => "96 (Device Eater)".to_string(),
-                                other => format!("{other}"),
-                            };
-                            ComboBox::from_id_salt("env_sdfgi_voxel_grid")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(voxel_label)
-                                .show_ui(ui, |ui| {
-                                    for (res, label) in [
-                                        (16_u32, "16 (Super Light)"),
-                                        (24_u32, "24 (Light)"),
-                                        (32_u32, "32 (Low)"),
-                                        (40_u32, "40 (Medium)"),
-                                        (48_u32, "48 (High)"),
-                                        (64_u32, "64 (Ultra)"),
-                                        (80_u32, "80 (High Definition)"),
-                                        (96_u32, "96 (Device Eater)"),
-                                        (128_u32, "128 (Extreme)"),
-                                    ] {
-                                        if t.discrete(ui.selectable_value(
-                                            &mut env.sdfgi.voxel_resolution,
-                                            res,
-                                            label,
-                                        )) {
-                                            env.sdfgi.preset = 8;
-                                        }
-                                    }
-                                });
-                        });
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Probe Density") {
-                        kv_row(ui, split_x, "Probe Density", |ui| {
-                            let probe_label = format!("{}", env.sdfgi.probe_density);
-                            ComboBox::from_id_salt("env_sdfgi_probe_density")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(probe_label)
-                                .show_ui(ui, |ui| {
-                                    for p in [4_u32, 6, 8, 10, 12, 16, 20, 24] {
-                                        if t.discrete(ui.selectable_value(
-                                            &mut env.sdfgi.probe_density,
-                                            p,
-                                            format!("{p}"),
-                                        )) {
-                                            env.sdfgi.preset = 8;
-                                        }
-                                    }
-                                });
-                        });
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Glossy Reflections") || matches_filter(filter, "Glossy GI") {
-                        if kv_checkbox_row(
-                            ui,
-                            split_x,
-                            "Glossy GI",
-                            &mut env.sdfgi.glossy_reflections,
-                        ) {
-                            env.sdfgi.preset = 8;
-                            t.mark_discrete();
-                        }
-                    }
-
-                    if env.sdfgi.glossy_reflections
-                        && (sdfgi_section_hit || matches_filter(filter, "Roughness Cutoff") || matches_filter(filter, "Glossy Cutoff"))
-                    {
-                        let edit = kv_drag_row(
-                            ui,
-                            split_x,
-                            "Glossy Cutoff",
-                            &mut env.sdfgi.roughness_cutoff,
-                            0.10..=0.90,
-                            0.02,
-                            2,
-                            "",
-                        );
-                        if edit.changed {
-                            env.sdfgi.preset = 8;
-                        }
-                        t.merge(edit);
-                    }
-
-                    if env.sdfgi.glossy_reflections
-                        && (sdfgi_section_hit || matches_filter(filter, "Glossy Steps"))
-                    {
-                        kv_row(ui, split_x, "Glossy Steps", |ui| {
-                            let steps_label = format!("{}", env.sdfgi.glossy_steps);
-                            ComboBox::from_id_salt("env_sdfgi_glossy_steps")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(steps_label)
-                                .show_ui(ui, |ui| {
-                                    for s in [2_u32, 4, 6, 8, 10, 12, 16] {
-                                        if t.discrete(ui.selectable_value(
-                                            &mut env.sdfgi.glossy_steps,
-                                            s,
-                                            format!("{s}"),
-                                        )) {
-                                            env.sdfgi.preset = 8;
-                                        }
-                                    }
-                                });
-                        });
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Sky Bounce") {
-                        let edit = kv_drag_row(
-                            ui,
-                            split_x,
-                            "Sky Bounce",
-                            &mut env.sdfgi.sky_bounce,
-                            0.0..=3.0,
-                            0.05,
-                            2,
-                            "",
-                        );
-                        if edit.changed {
-                            env.sdfgi.preset = 8;
-                        }
-                        t.merge(edit);
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Emissive") {
-                        let edit = kv_drag_row(
-                            ui,
-                            split_x,
-                            "Emissive Boost",
-                            &mut env.sdfgi.emissive_boost,
-                            0.0..=5.0,
-                            0.05,
-                            2,
-                            "",
-                        );
-                        if edit.changed {
-                            env.sdfgi.preset = 8;
-                        }
-                        t.merge(edit);
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Normal Bias") {
-                        let edit = kv_drag_row(
-                            ui,
-                            split_x,
-                            "Normal Bias",
-                            &mut env.sdfgi.normal_bias,
-                            0.0..=1.0,
-                            0.02,
-                            2,
-                            "",
-                        );
-                        if edit.changed {
-                            env.sdfgi.preset = 8;
-                        }
-                        t.merge(edit);
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "View Bias") {
-                        let edit = kv_drag_row(
-                            ui,
-                            split_x,
-                            "View Bias",
-                            &mut env.sdfgi.view_bias,
-                            0.0..=1.0,
-                            0.02,
-                            2,
-                            "",
-                        );
-                        if edit.changed {
-                            env.sdfgi.preset = 8;
-                        }
-                        t.merge(edit);
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Bleed") {
-                        let edit = kv_drag_row(
-                            ui,
-                            split_x,
-                            "Bleed Reduction",
-                            &mut env.sdfgi.bleed_reduction,
-                            0.0..=1.0,
-                            0.02,
-                            2,
-                            "",
-                        );
-                        if edit.changed {
-                            env.sdfgi.preset = 8;
-                        }
-                        t.merge(edit);
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Relocation") {
-                        if kv_checkbox_row(
-                            ui,
-                            split_x,
-                            "Probe Relocation",
-                            &mut env.sdfgi.probe_relocation,
-                        ) {
-                            env.sdfgi.preset = 8;
-                            t.mark_discrete();
-                        }
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Volume Extent") {
-                        t.merge(kv_drag_row(
-                            ui,
-                            split_x,
-                            "Volume Extent",
-                            &mut env.sdfgi.volume_extent,
-                            6.0..=80.0,
-                            0.5,
-                            1,
-                            "m",
-                        ));
-                    }
-
-                    if sdfgi_section_hit || matches_filter(filter, "Dynamic Debounce") || matches_filter(filter, "Update Delay") {
-                        kv_row(ui, split_x, "Update Delay", |ui| {
-                            let debounce_label = format!("{} ms", env.sdfgi.update_interval_ms);
-                            ComboBox::from_id_salt("env_sdfgi_debounce")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(debounce_label)
-                                .show_ui(ui, |ui| {
-                                    for ms in [16_u32, 33, 50, 66, 80, 120, 160, 200, 250, 350, 500] {
-                                        if t.discrete(ui.selectable_value(
-                                            &mut env.sdfgi.update_interval_ms,
-                                            ms,
-                                            format!("{ms} ms"),
-                                        )) {
-                                            env.sdfgi.preset = 8;
-                                        }
-                                    }
-                                });
-                        });
-                    }
-                }
-                t
-            },
-        ));
-    }
-
-
-    let sdf_matches = matches_filter(filter, "SDF")
-        || matches_filter(filter, "Signed Distance Field")
-        || matches_filter(filter, "Contact AO")
-        || matches_filter(filter, "Contact Shadows")
-        || matches_filter(filter, "Glossy")
-        || matches_filter(filter, "Trace Steps");
-
-    if sdf_matches {
-        track.merge(section_bar(
-            ui,
-            "prop_sec_sdf",
-            "Signed Distance Field (SDF)",
-            true,
-            |ui| {
-                let mut t = EditTrack::default();
-                let sdf_section_hit = matches_filter(filter, "SDF")
-                    || matches_filter(filter, "Signed Distance Field");
-
-                if sdf_section_hit || matches_filter(filter, "Enable SDF") {
-                    if kv_checkbox_row(ui, split_x, "Enable SDF", &mut env.sdf.enabled) {
-                        t.mark_discrete();
-                    }
-                }
-
-                if env.sdf.enabled {
-                    if sdf_section_hit || matches_filter(filter, "VRAM") {
-                        kv_row(ui, split_x, "Est. VRAM", |ui| {
-                            let vram_kb = env.sdf.estimated_vram_kb();
-                            let label = if vram_kb >= 1024 {
-                                format!("{:.2} MB", vram_kb as f32 / 1024.0)
-                            } else {
-                                format!("{vram_kb} KB")
-                            };
-                            ui.label(
-                                RichText::new(label)
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(160, 175, 195)),
-                            );
-                        });
-                    }
-
-                    if sdf_section_hit || matches_filter(filter, "Resolution") {
-                        kv_row(ui, split_x, "SDF Grid", |ui| {
-                            let res_label = format!("{}", env.sdf.resolution);
-                            ComboBox::from_id_salt("env_sdf_resolution")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(res_label)
-                                .show_ui(ui, |ui| {
-                                    for res in [16_u32, 24, 32, 48, 64] {
-                                        t.discrete(ui.selectable_value(
-                                            &mut env.sdf.resolution,
-                                            res,
-                                            format!("{res}"),
-                                        ));
-                                    }
-                                });
-                        });
-                    }
-
-                    if sdf_section_hit || matches_filter(filter, "Contact AO") {
-                        t.merge(kv_drag_row(
-                            ui,
-                            split_x,
-                            "Contact AO",
-                            &mut env.sdf.ao_strength,
-                            0.0..=1.5,
-                            0.02,
-                            2,
-                            "",
-                        ));
-                    }
-
-                    if sdf_section_hit || matches_filter(filter, "Contact Shadows") {
-                        if kv_checkbox_row(
-                            ui,
-                            split_x,
-                            "Contact Shadows",
-                            &mut env.sdf.contact_shadows,
-                        ) {
-                            t.mark_discrete();
-                        }
-                    }
-
-                    if env.sdf.contact_shadows
-                        && (sdf_section_hit || matches_filter(filter, "Shadow Strength"))
-                    {
-                        t.merge(kv_drag_row(
-                            ui,
-                            split_x,
-                            "Shadow Strength",
-                            &mut env.sdf.contact_shadow_strength,
-                            0.0..=1.0,
-                            0.02,
-                            2,
-                            "",
-                        ));
-                    }
-
-                    if sdf_section_hit || matches_filter(filter, "Glossy") {
-                        if kv_checkbox_row(
-                            ui,
-                            split_x,
-                            "SDF Reflections",
-                            &mut env.sdf.glossy_reflections,
-                        ) {
-                            t.mark_discrete();
-                        }
-                    }
-
-                    if env.sdf.glossy_reflections
-                        && (sdf_section_hit || matches_filter(filter, "Roughness Cutoff"))
-                    {
-                        t.merge(kv_drag_row(
-                            ui,
-                            split_x,
-                            "Glossy Cutoff",
-                            &mut env.sdf.roughness_cutoff,
-                            0.10..=0.90,
-                            0.02,
-                            2,
-                            "",
-                        ));
-                    }
-
-                    if env.sdf.glossy_reflections
-                        && (sdf_section_hit || matches_filter(filter, "Trace Steps"))
-                    {
-                        kv_row(ui, split_x, "Trace Steps", |ui| {
-                            let step_label = format!("{}", env.sdf.trace_steps);
-                            ComboBox::from_id_salt("env_sdf_trace_steps")
-                                .width(ui.available_width().max(48.0))
-                                .selected_text(step_label)
-                                .show_ui(ui, |ui| {
-                                    for steps in [4_u32, 8, 12, 16, 24] {
-                                        t.discrete(ui.selectable_value(
-                                            &mut env.sdf.trace_steps,
-                                            steps,
-                                            format!("{steps}"),
-                                        ));
-                                    }
-                                });
-                        });
-                    }
-                }
-                t
-            },
-        ));
-    }
-
     let pp = &mut studio.scene.post_process;
     track.merge(section_bar(
         ui,
@@ -4903,13 +4305,47 @@ fn render_fx_cards(
         }));
     }
     if pp.ao_enabled
-        && (matches_filter(filter, "Ambient Occlusion") || matches_filter(filter, "AO"))
+        && (matches_filter(filter, "Ambient Occlusion")
+            || matches_filter(filter, "AO")
+            || matches_filter(filter, "SSAO")
+            || matches_filter(filter, "GTAO"))
     {
         track.merge(fx_card(
             ui,
-            "Ambient Occlusion",
+            "Ambient Occlusion (SSAO)",
             &mut pp.ao_enabled,
-            |ui| fx_slider(ui, split_x, "Intensity", &mut pp.ao_intensity, 0.0..=2.0),
+            |ui| {
+                let mut t = EditTrack::default();
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Intensity",
+                    &mut pp.ao_intensity,
+                    0.0..=2.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Radius",
+                    &mut pp.ao_radius,
+                    0.1..=3.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Bias",
+                    &mut pp.ao_bias,
+                    0.0..=0.25,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Contrast",
+                    &mut pp.ao_power,
+                    0.25..=4.0,
+                ));
+                t
+            },
         ));
     }
     if pp.chroma_enabled && matches_filter(filter, "Chromatic Aberration") {
@@ -6540,18 +5976,28 @@ mod properties_tests {
     }
 
     #[test]
-    fn environment_inspector_renders_sdfgi_disabled_and_enabled_cleanly() {
-        let (mut studio, dir) = test_studio("sdfgi_env");
-        let env_id = studio.scene.environment_id().expect("env");
+    fn environment_inspector_renders_volumetric_fog_without_gi() {
+        let (mut studio, dir) = test_studio("env_volumetric_no_gi");
+        let env_id = studio
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Environment)
+            .map(|n| n.id)
+            .expect("env node");
         studio.selected_node_id = Some(env_id);
         studio.scene.selected_ids = vec![env_id];
-
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 1600.0))),
+            ..Default::default()
+        };
         let collect_texts = |out: &egui::FullOutput| -> Vec<String> {
             let mut texts = Vec::new();
             for clipped in &out.shapes {
                 fn walk(shape: &egui::Shape, acc: &mut Vec<String>) {
                     match shape {
-                        egui::Shape::Text(t) => acc.push(t.galley.job.text.clone()),
+                        egui::Shape::Text(t) => acc.push(t.galley.text().to_string()),
                         egui::Shape::Vec(v) => {
                             for s in v {
                                 walk(s, acc);
@@ -6564,55 +6010,17 @@ mod properties_tests {
             }
             texts
         };
-
-        studio.scene.environment.sdfgi.enabled = false;
-        let ctx = egui::Context::default();
-        let mut raw = egui::RawInput::default();
-        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 1200.0)));
-        let out_off = ctx.run(raw.clone(), |c| {
-            egui::CentralPanel::default().show(c, |ui| {
-                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 1160.0));
-                render_properties_card_with_all_assets(&mut studio, ui, rect, &[], &[], &[]);
-            });
-        });
-        let texts_off = collect_texts(&out_off);
-        assert!(texts_off.iter().any(|t| t.contains("Global Illumination (GI)")));
-        assert!(texts_off.iter().any(|t| t == "Enable GI"));
-        assert!(texts_off.iter().any(|t| t.contains("Volumetric Fog")));
-        assert!(texts_off.iter().any(|t| t == "Enable Volumetric"));
-        assert!(!texts_off.iter().any(|t| t == "Preset"));
-
-        studio.scene.environment.sdfgi.enabled = true;
-        studio.scene.environment.sdfgi.apply_preset(4);
-        let out_on = ctx.run(raw, |c| {
+        let out = ctx.run(raw, |c| {
             egui::CentralPanel::default().show(c, |ui| {
                 let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 1600.0));
                 render_properties_card_with_all_assets(&mut studio, ui, rect, &[], &[], &[]);
             });
         });
-        let texts_on = collect_texts(&out_on);
-        assert!(texts_on.iter().any(|t| t == "Preset"));
-        assert!(texts_on.iter().any(|t| t == "High"));
-        assert!(texts_on.iter().any(|t| t == "Est. VRAM"));
-        assert!(texts_on.iter().any(|t| t == "466 KB"));
-        assert!(texts_on.iter().any(|t| t == "Bounce Intensity"));
-        assert!(texts_on.iter().any(|t| t == "Contact AO"));
-        assert!(texts_on.iter().any(|t| t == "Bounces"));
-        assert!(texts_on.iter().any(|t| t == "Rays Per Probe"));
-        assert!(texts_on.iter().any(|t| t == "Voxel Grid"));
-        assert!(texts_on.iter().any(|t| t == "Probe Density"));
-        assert!(texts_on.iter().any(|t| t == "Glossy GI"));
-        assert!(texts_on.iter().any(|t| t == "Glossy Cutoff"));
-        assert!(texts_on.iter().any(|t| t == "Glossy Steps"));
-        assert!(texts_on.iter().any(|t| t == "Sky Bounce"));
-        assert!(texts_on.iter().any(|t| t == "Emissive Boost"));
-        assert!(texts_on.iter().any(|t| t == "Normal Bias"));
-        assert!(texts_on.iter().any(|t| t == "View Bias"));
-        assert!(texts_on.iter().any(|t| t == "Bleed Reduction"));
-        assert!(texts_on.iter().any(|t| t == "Probe Relocation"));
-        assert!(texts_on.iter().any(|t| t == "Volume Extent"));
-        assert!(texts_on.iter().any(|t| t == "Update Delay"));
-
+        let texts = collect_texts(&out);
+        assert!(texts.iter().any(|t| t.contains("Volumetric Fog")));
+        assert!(texts.iter().any(|t| t == "Enable Volumetric"));
+        assert!(!texts.iter().any(|t| t.contains("Global Illumination")));
+        assert!(!texts.iter().any(|t| t == "GI Intensity"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

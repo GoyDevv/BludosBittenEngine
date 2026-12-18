@@ -115,3 +115,9 @@
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
 - `TESTED` (CI Host + Android Rust Cross-Check): Exact CI zero-comment `grep` clean, `cargo test --workspace --lib` (409/409), `cargo bench -p bbe-bb-bench -- --test` (7/7), `cargo check --target aarch64-linux-android -p bbe-android` (0 warnings), `cargo check --target armv7-linux-androideabi -p bbe-android` (0 warnings).
 - `UNVERIFIED`: Full Android NDK + Gradle APK assembly in sandbox (no Android SDK/NDK/Gradle installed and 2.4 GB disk limit; zero `.kt`/`.kts` files modified; verified via GitHub Actions `android-release` on PR/push).
+
+## Phase 11 — Complete SDFGI/GI Removal, Real Cosine-Weighted GTAO/SSAO & PBR Reflections Polish
+- **Removed all SDFGI and Global Illumination bloat** (`sdfgi.rs`, `sdf.rs`, `render_sdfgi_showcase.rs`, `PBR_TEXTURED_GI_WGSL`, 12 GI pipelines, 4 3D textures, baker thread, UI controls, and `gi_intensity`) while keeping **Volumetric Fog**, Sky SH IBL, and backward-compatible legacy scene JSON loading intact.
+- **Upgraded to real cosine-weighted GTAO/SSAO (zero fake light bounce)**: 4-neighbor minimum-depth-delta normal reconstruction at full-res texel spacing, 2-slice × 3-step cosine-weighted horizon integration with thin-occluder thickness rejection, exact-texel `textureLoad` bilateral blur (no pre-filter edge bleed), 2×2 depth-aware bilateral upsample in both fast and full PostFX paths, and full Properties wiring for `Intensity`, `Radius`, `Bias`, and `Contrast`.
+- **Polished PBR material reflections**: removed double-darkening `spec_rough_atten` / `spec_cavity` hacks in `PBR_TEXTURED_WGSL`, added grazing Fresnel boost + Lagarde roughness-aware specular occlusion + horizon reflection occlusion, and sharpened `sample_sky_ibl` sky/horizon contrast for smooth metallic and glossy materials.
+- **Completed full Properties Panel & Scene Hierarchy Unity/Unreal parity audit** across all node types and Explorer workflows.

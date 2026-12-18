@@ -29,8 +29,6 @@ pub struct EnvironmentNode {
     pub horizon_color: Vec3,
     pub ground_color: Vec3,
     pub custom_skybox_asset: Option<String>,
-    pub gi_enabled: bool,
-    pub gi_intensity: f32,
     pub exposure: f32,
 }
 
@@ -45,8 +43,6 @@ impl Default for EnvironmentNode {
             horizon_color: Vec3::new(0.68, 0.72, 0.80),
             ground_color: Vec3::new(0.14, 0.13, 0.12),
             custom_skybox_asset: None,
-            gi_enabled: true,
-            gi_intensity: 1.0,
             exposure: 0.95,
         }
     }

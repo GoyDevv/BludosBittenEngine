@@ -11,9 +11,7 @@ pub mod pbr_shader;
 pub mod postfx_pass;
 pub mod profiler;
 pub mod quirks;
-pub mod sdf;
 pub mod spatial_bvh;
-pub mod sdfgi;
 pub mod shader;
 pub mod skybox;
 pub mod texture_cache;
@@ -35,7 +33,7 @@ pub use mesh::{
 };
 pub use pbr::VulkanPbrOffscreenRenderer;
 pub use pbr_shader::{
-    DEBUG_LINE_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL,
+    DEBUG_LINE_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL,
     PBR_TEXTURED_WGSL, pbr_opaque_wgsl,
 };
 pub use postfx_pass::{POSTFX_WGSL, PostFxUniform, VolumetricUniform};
@@ -44,13 +42,6 @@ pub use profiler::{
     collect_core_shader_stats, estimate_frame_bandwidth_bytes,
 };
 pub use quirks::{DeviceQuirks, DeviceTier};
-pub use sdf::LiveSdfParams;
-pub use sdfgi::{
-    AsyncSdfgiBaker, LiveSdfgiParams, SDFGI_SAMPLE_WGSL, SdfMaterial, SdfObject, SdfPrimitiveKind,
-    SdfgiBakeRequest, SdfgiGpuUniform, SdfgiGpuUpload, SdfgiProbeGrid, SdfgiShL1, SdfgiVolume,
-    SdfgiVoxelGrid, evaluate_scene_normal, evaluate_scene_sdf, evaluate_sky_gradient,
-    f32_to_f16_bits,
-};
 pub use shader::{CompiledShader, compile_wgsl};
 pub use skybox::{
     ATMOSPHERIC_SKYBOX_WGSL, AtmosphereParams, AtmosphereUniform, SKY_LUT_HEIGHT, SKY_LUT_WIDTH,
