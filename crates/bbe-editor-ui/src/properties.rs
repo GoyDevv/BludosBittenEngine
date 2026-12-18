@@ -1,6 +1,7 @@
 use crate::color_picker::{ColorTarget, rgb_to_color32};
 use crate::icons;
 use crate::model::{
+    AreaLightShape, Joint3DKind, OccluderShapeKind,
     BodyType3D, ColliderShapeKind, CullMode, MaterialProps, NodeKind, PostProcessSettings,
     ShadingMode, TextureChannel, TextureFilterMode, TextureWrapMode, UiAnchor,
 };
@@ -405,6 +406,14 @@ pub fn render_properties_card_with_all_assets(
                                     &mut pending_color_picker,
                                 ));
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
+                                    track.merge(render_extended_3d_node_sections(
+                                        ui,
+                                        split_x,
+                                        sel_id,
+                                        node,
+                                        &filter,
+                                    ));
+
                                     track.merge(render_identity_section(
                                         ui,
                                         split_x,
@@ -3689,6 +3698,493 @@ fn render_custom_properties_section(
         ui.ctx().data_mut(|d| d.insert_temp(draft_id, (draft_k, draft_v)));
         t
     })
+}
+
+
+fn render_extended_3d_node_sections(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    sel_id: u32,
+    node: &mut crate::model::SceneNode,
+    filter: &str,
+) -> EditTrack {
+    let mut track = EditTrack::default();
+    match node.kind {
+        NodeKind::Skeleton3D => {
+            track.merge(section_bar(ui, "prop_sec_skeleton3d", "Skeleton3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Skin Name") {
+                    kv_row(ui, split_x, "Skin Name", |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut node.skeleton.skin_name)
+                                .desired_width(ui.available_width().max(48.0)),
+                        );
+                        if resp.changed() {
+                            t.mark_discrete();
+                        }
+                    });
+                }
+                if matches_filter(filter, "Root Bone") {
+                    kv_row(ui, split_x, "Root Bone", |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut node.skeleton.root_bone_name)
+                                .desired_width(ui.available_width().max(48.0)),
+                        );
+                        if resp.changed() {
+                            t.mark_discrete();
+                        }
+                    });
+                }
+                if matches_filter(filter, "Bone Count") {
+                    kv_row(ui, split_x, "Bone Count", |ui| {
+                        ui.label(
+                            RichText::new(format!("{}", node.skeleton.bone_count))
+                                .size(11.0)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                    });
+                }
+                if matches_filter(filter, "Show Bones") {
+                    if kv_checkbox_row(ui, split_x, "Show Bones", &mut node.skeleton.show_bones) {
+                        t.mark_discrete();
+                    }
+                }
+                t
+            }));
+        }
+        NodeKind::Bone3D => {
+            track.merge(section_bar(ui, "prop_sec_bone3d", "Bone3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Bone Index") {
+                    kv_row(ui, split_x, "Bone Index", |ui| {
+                        ui.label(
+                            RichText::new(format!("{}", node.bone.bone_index))
+                                .size(11.0)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                    });
+                }
+                if matches_filter(filter, "Length") {
+                    t.merge(kv_drag_row(ui, split_x, "Length", &mut node.bone.length, 0.01..=10.0, 0.02, 2, "m"));
+                }
+                if matches_filter(filter, "Bind Position") {
+                    t.merge(kv_vec3_row(ui, split_x, "Bind Position", &mut node.bone.bind_position, 0.02));
+                }
+                if matches_filter(filter, "Bind Rotation") {
+                    t.merge(kv_vec3_row(ui, split_x, "Bind Rotation", &mut node.bone.bind_rotation_deg, 0.5));
+                }
+                t
+            }));
+        }
+        NodeKind::AnimationPlayer => {
+            track.merge(section_bar(ui, "prop_sec_anim_player", "Animation Player", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Active Clip") {
+                    kv_row(ui, split_x, "Active Clip", |ui| {
+                        let sel_label = if node.animation_player.active_clip.is_empty() {
+                            "(None)"
+                        } else {
+                            node.animation_player.active_clip.as_str()
+                        };
+                        ComboBox::from_id_salt(("anim_active_clip", sel_id))
+                            .selected_text(sel_label)
+                            .width(ui.available_width().max(48.0))
+                            .show_ui(ui, |ui| {
+                                for clip in &node.animation_player.clips {
+                                    let lbl = format!("{} ({:.2}s)", clip.name, clip.duration_secs);
+                                    if ui
+                                        .selectable_value(
+                                            &mut node.animation_player.active_clip,
+                                            clip.name.clone(),
+                                            lbl,
+                                        )
+                                        .changed()
+                                    {
+                                        t.mark_discrete();
+                                    }
+                                }
+                            });
+                    });
+                }
+                if matches_filter(filter, "Autoplay") {
+                    if kv_checkbox_row(ui, split_x, "Autoplay", &mut node.animation_player.autoplay) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Looping") {
+                    if kv_checkbox_row(ui, split_x, "Looping", &mut node.animation_player.looping) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Speed Scale") {
+                    t.merge(kv_drag_row(ui, split_x, "Speed Scale", &mut node.animation_player.speed_scale, 0.0..=5.0, 0.05, 2, "x"));
+                }
+                if matches_filter(filter, "Blend Time") {
+                    t.merge(kv_drag_row(ui, split_x, "Blend Time", &mut node.animation_player.blend_time, 0.0..=2.0, 0.02, 2, "s"));
+                }
+                if matches_filter(filter, "Clips") {
+                    kv_row(ui, split_x, "Clips", |ui| {
+                        ui.label(
+                            RichText::new(format!("{} imported", node.animation_player.clips.len()))
+                                .size(11.0)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                    });
+                }
+                t
+            }));
+        }
+        NodeKind::CharacterBody3D => {
+            track.merge(section_bar(ui, "prop_sec_char_body", "Character Body 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Capsule Radius") {
+                    t.merge(kv_drag_row(ui, split_x, "Capsule Radius", &mut node.character_body.capsule_radius, 0.1..=2.5, 0.02, 2, "m"));
+                }
+                if matches_filter(filter, "Capsule Height") {
+                    t.merge(kv_drag_row(ui, split_x, "Capsule Height", &mut node.character_body.capsule_height, 0.4..=5.0, 0.05, 2, "m"));
+                }
+                if matches_filter(filter, "Move Speed") {
+                    t.merge(kv_drag_row(ui, split_x, "Move Speed", &mut node.character_body.move_speed, 0.5..=50.0, 0.2, 1, "m/s"));
+                }
+                if matches_filter(filter, "Sprint Multiplier") {
+                    t.merge(kv_drag_row(ui, split_x, "Sprint Multiplier", &mut node.character_body.sprint_multiplier, 1.0..=4.0, 0.05, 2, "x"));
+                }
+                if matches_filter(filter, "Jump Velocity") {
+                    t.merge(kv_drag_row(ui, split_x, "Jump Velocity", &mut node.character_body.jump_velocity, 0.0..=30.0, 0.2, 1, "m/s"));
+                }
+                if matches_filter(filter, "Max Slope") {
+                    t.merge(kv_drag_row(ui, split_x, "Max Slope", &mut node.character_body.max_slope_deg, 5.0..=80.0, 1.0, 0, "°"));
+                }
+                if matches_filter(filter, "Step Height") {
+                    t.merge(kv_drag_row(ui, split_x, "Step Height", &mut node.character_body.step_height, 0.0..=1.5, 0.02, 2, "m"));
+                }
+                if matches_filter(filter, "Ground Snap") {
+                    if kv_checkbox_row(ui, split_x, "Ground Snap", &mut node.character_body.ground_snap) {
+                        t.mark_discrete();
+                    }
+                }
+                t
+            }));
+        }
+        NodeKind::Joint3D => {
+            track.merge(section_bar(ui, "prop_sec_joint3d", "Joint 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Joint Type") {
+                    kv_row(ui, split_x, "Joint Type", |ui| {
+                        ComboBox::from_id_salt(("joint_kind", sel_id))
+                            .selected_text(node.joint.joint_kind.label())
+                            .width(ui.available_width().max(48.0))
+                            .show_ui(ui, |ui| {
+                                for jk in [
+                                    Joint3DKind::Fixed,
+                                    Joint3DKind::Hinge,
+                                    Joint3DKind::Ball,
+                                    Joint3DKind::Slider,
+                                    Joint3DKind::Spring,
+                                ] {
+                                    if ui.selectable_value(&mut node.joint.joint_kind, jk, jk.label()).changed() {
+                                        t.mark_discrete();
+                                    }
+                                }
+                            });
+                    });
+                }
+                if matches_filter(filter, "Axis") {
+                    t.merge(kv_vec3_row(ui, split_x, "Axis", &mut node.joint.axis, 0.05));
+                }
+                if matches_filter(filter, "Use Limits") {
+                    if kv_checkbox_row(ui, split_x, "Use Limits", &mut node.joint.use_limits) {
+                        t.mark_discrete();
+                    }
+                }
+                if node.joint.use_limits {
+                    if matches_filter(filter, "Lower Limit") {
+                        t.merge(kv_drag_row(ui, split_x, "Lower Limit", &mut node.joint.lower_limit, -180.0..=180.0, 1.0, 1, ""));
+                    }
+                    if matches_filter(filter, "Upper Limit") {
+                        t.merge(kv_drag_row(ui, split_x, "Upper Limit", &mut node.joint.upper_limit, -180.0..=180.0, 1.0, 1, ""));
+                    }
+                }
+                if matches_filter(filter, "Stiffness") {
+                    t.merge(kv_drag_row(ui, split_x, "Stiffness", &mut node.joint.stiffness, 0.0..=10000.0, 5.0, 1, ""));
+                }
+                if matches_filter(filter, "Damping") {
+                    t.merge(kv_drag_row(ui, split_x, "Damping", &mut node.joint.damping, 0.0..=1000.0, 1.0, 1, ""));
+                }
+                if matches_filter(filter, "Breakable") {
+                    if kv_checkbox_row(ui, split_x, "Breakable", &mut node.joint.breakable) {
+                        t.mark_discrete();
+                    }
+                }
+                t
+            }));
+        }
+        NodeKind::SpawnPoint => {
+            track.merge(section_bar(ui, "prop_sec_spawn_point", "Spawn Point", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Enabled") {
+                    if kv_checkbox_row(ui, split_x, "Enabled", &mut node.spawn_point.enabled) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Spawn Radius") {
+                    t.merge(kv_drag_row(ui, split_x, "Spawn Radius", &mut node.spawn_point.spawn_radius, 0.0..=25.0, 0.1, 2, "m"));
+                }
+                if matches_filter(filter, "Facing Yaw") {
+                    t.merge(kv_drag_row(ui, split_x, "Facing Yaw", &mut node.spawn_point.facing_yaw_deg, -180.0..=180.0, 1.0, 1, "°"));
+                }
+                t
+            }));
+        }
+        NodeKind::NavigationRegion3D => {
+            track.merge(section_bar(ui, "prop_sec_nav_region", "Navigation Region 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Bounds Size") {
+                    t.merge(kv_vec3_row(ui, split_x, "Bounds Size", &mut node.navigation_region.bounds_size, 0.5));
+                }
+                if matches_filter(filter, "Agent Radius") {
+                    t.merge(kv_drag_row(ui, split_x, "Agent Radius", &mut node.navigation_region.agent_radius, 0.1..=5.0, 0.05, 2, "m"));
+                }
+                if matches_filter(filter, "Agent Height") {
+                    t.merge(kv_drag_row(ui, split_x, "Agent Height", &mut node.navigation_region.agent_height, 0.4..=6.0, 0.05, 2, "m"));
+                }
+                if matches_filter(filter, "Max Slope") {
+                    t.merge(kv_drag_row(ui, split_x, "Max Slope", &mut node.navigation_region.max_slope_deg, 5.0..=75.0, 1.0, 0, "°"));
+                }
+                if matches_filter(filter, "Auto Bake") {
+                    if kv_checkbox_row(ui, split_x, "Auto Bake", &mut node.navigation_region.auto_bake) {
+                        t.mark_discrete();
+                    }
+                }
+                t
+            }));
+        }
+        NodeKind::AudioListener3D => {
+            track.merge(section_bar(ui, "prop_sec_audio_listener", "Audio Listener 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Active") {
+                    if kv_checkbox_row(ui, split_x, "Active", &mut node.audio_listener.active) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Master Gain") {
+                    t.merge(kv_drag_row(ui, split_x, "Master Gain", &mut node.audio_listener.master_gain, 0.0..=2.0, 0.02, 2, ""));
+                }
+                if matches_filter(filter, "Doppler Scale") {
+                    t.merge(kv_drag_row(ui, split_x, "Doppler Scale", &mut node.audio_listener.doppler_scale, 0.0..=5.0, 0.05, 2, ""));
+                }
+                t
+            }));
+        }
+        NodeKind::Billboard3D => {
+            track.merge(section_bar(ui, "prop_sec_billboard3d", "Billboard 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Text") {
+                    kv_row(ui, split_x, "Text", |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut node.billboard.text)
+                                .desired_width(ui.available_width().max(48.0)),
+                        );
+                        if resp.changed() {
+                            t.mark_discrete();
+                        }
+                    });
+                }
+                if matches_filter(filter, "Font Size") {
+                    t.merge(kv_drag_row(ui, split_x, "Font Size", &mut node.billboard.font_size, 6.0..=128.0, 0.5, 1, "pt"));
+                }
+                if matches_filter(filter, "Face Camera") {
+                    if kv_checkbox_row(ui, split_x, "Face Camera", &mut node.billboard.face_camera) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Fixed Screen Size") {
+                    if kv_checkbox_row(ui, split_x, "Fixed Screen Size", &mut node.billboard.fixed_screen_size) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Max Distance") {
+                    t.merge(kv_drag_row(ui, split_x, "Max Distance", &mut node.billboard.max_distance, 1.0..=500.0, 1.0, 0, "m"));
+                }
+                t
+            }));
+        }
+        NodeKind::Terrain3D => {
+            track.merge(section_bar(ui, "prop_sec_terrain3d", "Terrain 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Size X") {
+                    t.merge(kv_drag_row(ui, split_x, "Size X", &mut node.terrain.size_x, 8.0..=2048.0, 2.0, 0, "m"));
+                }
+                if matches_filter(filter, "Size Z") {
+                    t.merge(kv_drag_row(ui, split_x, "Size Z", &mut node.terrain.size_z, 8.0..=2048.0, 2.0, 0, "m"));
+                }
+                if matches_filter(filter, "Max Height") {
+                    t.merge(kv_drag_row(ui, split_x, "Max Height", &mut node.terrain.max_height, 1.0..=512.0, 0.5, 1, "m"));
+                }
+                if matches_filter(filter, "Cast Shadows") {
+                    if kv_checkbox_row(ui, split_x, "Cast Shadows", &mut node.terrain.cast_shadows) {
+                        t.mark_discrete();
+                    }
+                }
+                t
+            }));
+        }
+        NodeKind::WaterVolume3D => {
+            track.merge(section_bar(ui, "prop_sec_water3d", "Water Volume 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Size") {
+                    t.merge(kv_vec3_row(ui, split_x, "Size", &mut node.water_volume.size, 0.25));
+                }
+                if matches_filter(filter, "Clarity") {
+                    t.merge(kv_drag_row(ui, split_x, "Clarity", &mut node.water_volume.clarity, 0.0..=1.0, 0.02, 2, ""));
+                }
+                if matches_filter(filter, "Wave Height") {
+                    t.merge(kv_drag_row(ui, split_x, "Wave Height", &mut node.water_volume.wave_height, 0.0..=3.0, 0.02, 2, "m"));
+                }
+                if matches_filter(filter, "Wave Speed") {
+                    t.merge(kv_drag_row(ui, split_x, "Wave Speed", &mut node.water_volume.wave_speed, 0.0..=10.0, 0.05, 2, "x"));
+                }
+                if matches_filter(filter, "Buoyancy") {
+                    t.merge(kv_drag_row(ui, split_x, "Buoyancy", &mut node.water_volume.buoyancy_density, 0.0..=5.0, 0.05, 2, ""));
+                }
+                t
+            }));
+        }
+        NodeKind::Spline3D => {
+            track.merge(section_bar(ui, "prop_sec_spline3d", "Spline 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Closed") {
+                    if kv_checkbox_row(ui, split_x, "Closed", &mut node.spline.closed) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Tension") {
+                    t.merge(kv_drag_row(ui, split_x, "Tension", &mut node.spline.tension, 0.0..=1.0, 0.02, 2, ""));
+                }
+                if matches_filter(filter, "Control Points") {
+                    kv_row(ui, split_x, "Control Points", |ui| {
+                        ui.label(
+                            RichText::new(format!("{}", node.spline.points.len()))
+                                .size(11.0)
+                                .color(Palette::TEXT_SECONDARY),
+                        );
+                    });
+                }
+                t
+            }));
+        }
+        NodeKind::FogVolume3D => {
+            track.merge(section_bar(ui, "prop_sec_fog_volume", "Fog Volume 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Extents") {
+                    t.merge(kv_vec3_row(ui, split_x, "Extents", &mut node.fog_volume.extents, 0.25));
+                }
+                if matches_filter(filter, "Density") {
+                    t.merge(kv_drag_row(ui, split_x, "Density", &mut node.fog_volume.density, 0.0..=5.0, 0.02, 2, ""));
+                }
+                if matches_filter(filter, "Edge Fade") {
+                    t.merge(kv_drag_row(ui, split_x, "Edge Fade", &mut node.fog_volume.edge_fade, 0.0..=1.0, 0.02, 2, ""));
+                }
+                t
+            }));
+        }
+        NodeKind::Occluder3D => {
+            track.merge(section_bar(ui, "prop_sec_occluder3d", "Occluder 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Shape") {
+                    kv_row(ui, split_x, "Shape", |ui| {
+                        ComboBox::from_id_salt(("occluder_shape", sel_id))
+                            .selected_text(node.occluder.shape.label())
+                            .width(ui.available_width().max(48.0))
+                            .show_ui(ui, |ui| {
+                                for sh in [
+                                    OccluderShapeKind::Box,
+                                    OccluderShapeKind::Quad,
+                                    OccluderShapeKind::Sphere,
+                                    OccluderShapeKind::Mesh,
+                                ] {
+                                    if ui.selectable_value(&mut node.occluder.shape, sh, sh.label()).changed() {
+                                        t.mark_discrete();
+                                    }
+                                }
+                            });
+                    });
+                }
+                if matches_filter(filter, "Extents") {
+                    t.merge(kv_vec3_row(ui, split_x, "Extents", &mut node.occluder.extents, 0.1));
+                }
+                if matches_filter(filter, "Double Sided") {
+                    if kv_checkbox_row(ui, split_x, "Double Sided", &mut node.occluder.double_sided) {
+                        t.mark_discrete();
+                    }
+                }
+                t
+            }));
+        }
+        NodeKind::WindZone3D => {
+            track.merge(section_bar(ui, "prop_sec_wind_zone", "Wind Zone 3D", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Directional") {
+                    if kv_checkbox_row(ui, split_x, "Directional", &mut node.wind_zone.directional) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Direction") {
+                    t.merge(kv_vec3_row(ui, split_x, "Direction", &mut node.wind_zone.direction, 0.05));
+                }
+                if matches_filter(filter, "Strength") {
+                    t.merge(kv_drag_row(ui, split_x, "Strength", &mut node.wind_zone.strength, 0.0..=50.0, 0.2, 1, "m/s"));
+                }
+                if matches_filter(filter, "Turbulence") {
+                    t.merge(kv_drag_row(ui, split_x, "Turbulence", &mut node.wind_zone.turbulence, 0.0..=5.0, 0.05, 2, ""));
+                }
+                if matches_filter(filter, "Radius") {
+                    t.merge(kv_drag_row(ui, split_x, "Radius", &mut node.wind_zone.radius, 0.5..=200.0, 0.5, 1, "m"));
+                }
+                t
+            }));
+        }
+        NodeKind::AreaLight => {
+            track.merge(section_bar(ui, "prop_sec_area_light", "Area Light", true, |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Shape") {
+                    kv_row(ui, split_x, "Shape", |ui| {
+                        ComboBox::from_id_salt(("area_light_shape", sel_id))
+                            .selected_text(node.area_light.shape.label())
+                            .width(ui.available_width().max(48.0))
+                            .show_ui(ui, |ui| {
+                                for sh in [
+                                    AreaLightShape::Rectangle,
+                                    AreaLightShape::Disk,
+                                    AreaLightShape::Tube,
+                                ] {
+                                    if ui.selectable_value(&mut node.area_light.shape, sh, sh.label()).changed() {
+                                        t.mark_discrete();
+                                    }
+                                }
+                            });
+                    });
+                }
+                if matches_filter(filter, "Width") {
+                    t.merge(kv_drag_row(ui, split_x, "Width", &mut node.area_light.width, 0.1..=50.0, 0.1, 2, "m"));
+                }
+                if matches_filter(filter, "Height") {
+                    t.merge(kv_drag_row(ui, split_x, "Height", &mut node.area_light.height, 0.1..=50.0, 0.1, 2, "m"));
+                }
+                if matches_filter(filter, "Two Sided") {
+                    if kv_checkbox_row(ui, split_x, "Two Sided", &mut node.area_light.two_sided) {
+                        t.mark_discrete();
+                    }
+                }
+                if matches_filter(filter, "Specular Scale") {
+                    t.merge(kv_drag_row(ui, split_x, "Specular Scale", &mut node.area_light.specular_scale, 0.0..=4.0, 0.05, 2, ""));
+                }
+                t
+            }));
+        }
+        _ => {}
+    }
+    track
 }
 
 fn render_identity_section(

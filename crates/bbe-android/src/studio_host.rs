@@ -1136,7 +1136,9 @@ impl StudioHost {
 
         let needs_root = import.scene.nodes.len() > 1
             || import.scene.submeshes.len() > 1
-            || !import.scene.lights.is_empty();
+            || !import.scene.lights.is_empty()
+            || !import.scene.skeletons.is_empty()
+            || !import.scene.animations.is_empty();
         let mut nodes_created = 0usize;
         let mut meshes_created = 0usize;
         let mut materials_applied = 0usize;
@@ -1163,6 +1165,76 @@ impl StudioHost {
         } else {
             None
         };
+
+        let mut spawned_skeleton_ids: Vec<u32> = Vec::with_capacity(import.scene.skeletons.len());
+        let mut bones_created = 0usize;
+        for skel in &import.scene.skeletons {
+            let sid = self.ui.scene.add_node(NodeKind::Skeleton3D, root_id_opt);
+            let root_bone_name = skel
+                .bones
+                .iter()
+                .find(|b| b.parent_bone.is_none())
+                .or_else(|| skel.bones.first())
+                .map(|b| b.name.clone())
+                .unwrap_or_default();
+            if let Some(snode) = self.ui.scene.node_by_id_mut(sid) {
+                snode.name = skel.name.clone();
+                snode.skeleton.skin_name = skel.name.clone();
+                snode.skeleton.root_bone_name = root_bone_name;
+                snode.skeleton.bone_count = skel.bones.len() as u32;
+                snode.skeleton.show_bones = true;
+            }
+            spawned_skeleton_ids.push(sid);
+            nodes_created += 1;
+
+            let mut bone_node_ids: Vec<Option<u32>> = vec![None; skel.bones.len()];
+            let mut remaining = skel.bones.len();
+            let mut passes = 0usize;
+            while remaining > 0 && passes <= skel.bones.len() {
+                passes += 1;
+                let mut progressed = false;
+                for (bi, bone) in skel.bones.iter().enumerate() {
+                    if bone_node_ids[bi].is_some() {
+                        continue;
+                    }
+                    let parent_node_id = match bone.parent_bone {
+                        None => Some(sid),
+                        Some(pbi) => {
+                            if let Some(pid) = bone_node_ids.get(pbi).copied().flatten() {
+                                Some(pid)
+                            } else if passes == skel.bones.len() {
+                                Some(sid)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(pid) = parent_node_id {
+                        let bid = self.ui.scene.add_node(NodeKind::Bone3D, Some(pid));
+                        if let Some(bnode) = self.ui.scene.node_by_id_mut(bid) {
+                            bnode.name = bone.name.clone();
+                            bnode.transform.position = bone.translation;
+                            bnode.transform.rotation_deg = bone.rotation_deg;
+                            bnode.transform.scale = bone.scale;
+                            bnode.bone.bone_index = bi as u32;
+                            bnode.bone.parent_bone_index = bone.parent_bone.map(|p| p as i32).unwrap_or(-1);
+                            bnode.bone.length = bone.length;
+                            bnode.bone.bind_position = bone.translation;
+                            bnode.bone.bind_rotation_deg = bone.rotation_deg;
+                            bnode.bone.bind_scale = bone.scale;
+                        }
+                        bone_node_ids[bi] = Some(bid);
+                        remaining -= 1;
+                        nodes_created += 1;
+                        bones_created += 1;
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        }
 
         let mut node_has_children = vec![false; import.scene.nodes.len()];
         for imp_node in &import.scene.nodes {
@@ -1245,6 +1317,10 @@ impl StudioHost {
                         mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
                         mnode.transform.scale = [1.0, 1.0, 1.0];
                         mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        if let Some(si) = imp_node.skin_index {
+                            mnode.mesh.skin_index = Some(si);
+                            mnode.mesh.skeleton_id = spawned_skeleton_ids.get(si).copied();
+                        }
                         mnode.collider.shape = ColliderShapeKind::Model;
                         mnode.collider.enabled = false;
                     }
@@ -1293,6 +1369,10 @@ impl StudioHost {
                         node.transform.rotation_deg = imp_node.rotation_deg;
                         node.transform.scale = spawn_scale;
                         node.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        if let Some(si) = imp_node.skin_index {
+                            node.mesh.skin_index = Some(si);
+                            node.mesh.skeleton_id = spawned_skeleton_ids.get(si).copied();
+                        }
                         node.collider.shape = ColliderShapeKind::Model;
                         node.collider.enabled = !needs_root;
                         for (k, v) in &imp_node.custom_properties {
@@ -1487,6 +1567,32 @@ impl StudioHost {
             }
         }
 
+        let anim_clips_count = import.scene.animations.len();
+        if anim_clips_count > 0 {
+            let aid = self.ui.scene.add_node(NodeKind::AnimationPlayer, root_id_opt);
+            if let Some(anode) = self.ui.scene.node_by_id_mut(aid) {
+                anode.name = "AnimationPlayer".to_string();
+                anode.animation_player.target_skeleton_id = spawned_skeleton_ids.first().copied();
+                anode.animation_player.autoplay = true;
+                anode.animation_player.looping = true;
+                anode.animation_player.clips = import
+                    .scene
+                    .animations
+                    .iter()
+                    .map(|clip| bbe_editor_ui::model::AnimationClipEntry {
+                        name: clip.name.clone(),
+                        duration_secs: clip.duration_secs,
+                        channel_count: clip.channels.len() as u32,
+                        looping: true,
+                    })
+                    .collect();
+                if let Some(first) = anode.animation_player.clips.first() {
+                    anode.animation_player.active_clip = first.name.clone();
+                }
+            }
+            nodes_created += 1;
+        }
+
         if let Some(sel_id) = first_spawned_id {
             self.ui.selected_node_id = Some(sel_id);
             self.ui.scene.select_node(Some(sel_id));
@@ -1525,10 +1631,13 @@ impl StudioHost {
             toast_exp,
         );
         self.ui.log_info(format!(
-            "Imported 3D model '{}': {} nodes, {} meshes, {} materials, {}/{} textures, {} lights, {} custom props",
+            "Imported 3D model '{}': {} nodes, {} meshes, {} skeletons ({} bones), {} animations, {} materials, {}/{} textures, {} lights, {} custom props",
             import.rel_path,
             nodes_created,
             meshes_created,
+            spawned_skeleton_ids.len(),
+            bones_created,
+            anim_clips_count,
             materials_applied,
             textures_applied,
             import.scene.textures.len(),
