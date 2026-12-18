@@ -36,7 +36,7 @@ pub use mesh::{
 pub use pbr::VulkanPbrOffscreenRenderer;
 pub use pbr_shader::{
     DEBUG_LINE_WGSL, LIVE_SHADOW_WGSL, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL,
-    PBR_TEXTURED_WGSL,
+    PBR_TEXTURED_WGSL, pbr_opaque_wgsl,
 };
 pub use postfx_pass::{POSTFX_WGSL, PostFxUniform, VolumetricUniform};
 pub use profiler::{

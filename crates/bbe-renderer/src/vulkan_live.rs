@@ -12,7 +12,7 @@ use crate::mesh::{
 use crate::pbr_shader::{
     DEBUG_LINE_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL,
     OUTLINE_ALPHA_WGSL,
-    OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL,
+    pbr_opaque_wgsl, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL,
 };
 use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
 use crate::postfx_pass::{
@@ -1544,12 +1544,18 @@ pub struct VulkanLiveRenderer {
     pbr_pipeline: vk::Pipeline,
     pbr_front_cull_pipeline: vk::Pipeline,
     pbr_double_sided_pipeline: vk::Pipeline,
+    pbr_mask_pipeline: vk::Pipeline,
+    pbr_mask_front_cull_pipeline: vk::Pipeline,
+    pbr_mask_double_sided_pipeline: vk::Pipeline,
     pbr_blend_back_pipeline: vk::Pipeline,
     pbr_blend_front_pipeline: vk::Pipeline,
     pbr_blend_pipeline: vk::Pipeline,
     pbr_gi_pipeline: vk::Pipeline,
     pbr_gi_front_cull_pipeline: vk::Pipeline,
     pbr_gi_double_sided_pipeline: vk::Pipeline,
+    pbr_gi_mask_pipeline: vk::Pipeline,
+    pbr_gi_mask_front_cull_pipeline: vk::Pipeline,
+    pbr_gi_mask_double_sided_pipeline: vk::Pipeline,
     pbr_gi_blend_back_pipeline: vk::Pipeline,
     pbr_gi_blend_front_pipeline: vk::Pipeline,
     pbr_gi_blend_pipeline: vk::Pipeline,
@@ -1649,7 +1655,7 @@ pub struct VulkanLiveRenderer {
     last_scene_revision: u64,
     scratch_material_dedup: HashMap<MaterialDedupKey, usize>,
     scratch_custom_draw_indices: Vec<(usize, usize, Option<usize>)>,
-    scratch_visible_custom_draws: Vec<(u32, u8, usize, usize, usize)>,
+    scratch_visible_custom_draws: Vec<(u32, u32, u8, usize, usize, usize)>,
     scratch_batch_slots: Vec<(usize, Option<usize>)>,
     scratch_opaque_order: Vec<usize>,
     scratch_blend_indices: Vec<BlendDrawItem>,
@@ -1784,6 +1790,10 @@ impl VulkanLiveRenderer {
         let shadow_alpha_spv =
             compile_wgsl(LIVE_SHADOW_ALPHA_WGSL, "vs_shadow_alpha", "fs_shadow_alpha")?;
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
+        let pbr_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_WGSL);
+        let pbr_gi_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_GI_WGSL);
+        let pbr_opaque_spv = compile_wgsl(&pbr_opaque_src, "vs_pbr", "fs_pbr")?;
+        let pbr_gi_opaque_spv = compile_wgsl(&pbr_gi_opaque_src, "vs_pbr", "fs_pbr")?;
         let pbr_spv = compile_wgsl(PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr")?;
         let pbr_gi_spv = compile_wgsl(PBR_TEXTURED_GI_WGSL, "vs_pbr", "fs_pbr")?;
         let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
@@ -3589,6 +3599,8 @@ impl VulkanLiveRenderer {
         let depth_prepass_mod = create_shader_module(&device, &depth_prepass_spv.spirv)?;
         let shadow_alpha_mod = create_shader_module(&device, &shadow_alpha_spv.spirv)?;
         let sky_mod = create_shader_module(&device, &sky_spv.spirv)?;
+        let pbr_opaque_mod = create_shader_module(&device, &pbr_opaque_spv.spirv)?;
+        let pbr_gi_opaque_mod = create_shader_module(&device, &pbr_gi_opaque_spv.spirv)?;
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
         let pbr_gi_mod = create_shader_module(&device, &pbr_gi_spv.spirv)?;
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
@@ -3649,7 +3661,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_mod,
+            pbr_opaque_mod,
             vk::CullModeFlags::BACK,
             false,
             vk::PolygonMode::FILL,
@@ -3658,12 +3670,39 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_mod,
+            pbr_opaque_mod,
             vk::CullModeFlags::FRONT,
             false,
             vk::PolygonMode::FILL,
         )?;
         let pbr_double_sided_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_opaque_mod,
+            vk::CullModeFlags::NONE,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_mask_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_mod,
+            vk::CullModeFlags::BACK,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_mask_front_cull_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_mod,
+            vk::CullModeFlags::FRONT,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_mask_double_sided_pipeline = create_pbr_pipeline(
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
@@ -3676,7 +3715,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_mod,
+            pbr_opaque_mod,
             vk::CullModeFlags::BACK,
             true,
             vk::PolygonMode::FILL,
@@ -3685,7 +3724,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_mod,
+            pbr_opaque_mod,
             vk::CullModeFlags::FRONT,
             true,
             vk::PolygonMode::FILL,
@@ -3694,7 +3733,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_mod,
+            pbr_opaque_mod,
             vk::CullModeFlags::NONE,
             true,
             vk::PolygonMode::FILL,
@@ -3703,7 +3742,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_gi_mod,
+            pbr_gi_opaque_mod,
             vk::CullModeFlags::BACK,
             false,
             vk::PolygonMode::FILL,
@@ -3712,12 +3751,39 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_gi_mod,
+            pbr_gi_opaque_mod,
             vk::CullModeFlags::FRONT,
             false,
             vk::PolygonMode::FILL,
         )?;
         let pbr_gi_double_sided_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_opaque_mod,
+            vk::CullModeFlags::NONE,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_mask_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_mod,
+            vk::CullModeFlags::BACK,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_mask_front_cull_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_mod,
+            vk::CullModeFlags::FRONT,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_mask_double_sided_pipeline = create_pbr_pipeline(
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
@@ -3730,7 +3796,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_gi_mod,
+            pbr_gi_opaque_mod,
             vk::CullModeFlags::BACK,
             true,
             vk::PolygonMode::FILL,
@@ -3739,7 +3805,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_gi_mod,
+            pbr_gi_opaque_mod,
             vk::CullModeFlags::FRONT,
             true,
             vk::PolygonMode::FILL,
@@ -3748,7 +3814,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_gi_mod,
+            pbr_gi_opaque_mod,
             vk::CullModeFlags::NONE,
             true,
             vk::PolygonMode::FILL,
@@ -3758,7 +3824,7 @@ impl VulkanLiveRenderer {
                 &device,
                 scene_rp_depth_discard,
                 pbr_pipeline_layout,
-                pbr_mod,
+                pbr_opaque_mod,
                 vk::CullModeFlags::NONE,
                 false,
                 vk::PolygonMode::LINE,
@@ -3882,6 +3948,8 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(shadow_mod, None);
             device.destroy_shader_module(shadow_alpha_mod, None);
             device.destroy_shader_module(sky_mod, None);
+            device.destroy_shader_module(pbr_opaque_mod, None);
+            device.destroy_shader_module(pbr_gi_opaque_mod, None);
             device.destroy_shader_module(pbr_mod, None);
             device.destroy_shader_module(pbr_gi_mod, None);
             device.destroy_shader_module(grid_mod, None);
@@ -4036,12 +4104,18 @@ impl VulkanLiveRenderer {
             pbr_pipeline,
             pbr_front_cull_pipeline,
             pbr_double_sided_pipeline,
+            pbr_mask_pipeline,
+            pbr_mask_front_cull_pipeline,
+            pbr_mask_double_sided_pipeline,
             pbr_blend_back_pipeline,
             pbr_blend_front_pipeline,
             pbr_blend_pipeline,
             pbr_gi_pipeline,
             pbr_gi_front_cull_pipeline,
             pbr_gi_double_sided_pipeline,
+            pbr_gi_mask_pipeline,
+            pbr_gi_mask_front_cull_pipeline,
+            pbr_gi_mask_double_sided_pipeline,
             pbr_gi_blend_back_pipeline,
             pbr_gi_blend_front_pipeline,
             pbr_gi_blend_pipeline,
@@ -6435,7 +6509,7 @@ impl VulkanLiveRenderer {
                     if batch_slots.is_empty() {
                         let pipe = self.select_pbr_pipeline(
                             MaterialCullMode::Back,
-                            false,
+                            0,
                             use_hw_wireframe,
                         );
                         self.device
@@ -6509,8 +6583,12 @@ impl VulkanLiveRenderer {
                             }
                         }
                         self.scratch_opaque_order.sort_unstable_by_key(|&idx| {
+                            let b = self.draw_batches[idx];
+                            let d_bucket = ((Vec3::from(b.center) - cam_pos).length() * 0.5) as u32;
                             (
-                                self.draw_batches[idx].cull_mode.sort_key(),
+                                b.alpha_mode,
+                                d_bucket,
+                                b.cull_mode.sort_key(),
                                 batch_slots[idx].0,
                             )
                         });
@@ -6521,7 +6599,7 @@ impl VulkanLiveRenderer {
                             let slot = batch_slots[idx].0;
                             let pipe = self.select_pbr_pipeline(
                                 batch.cull_mode,
-                                false,
+                                if batch.alpha_mode == 1 { 1 } else { 0 },
                                 use_hw_wireframe,
                             );
                             if bound_pipe != Some(pipe) {
@@ -6645,8 +6723,10 @@ impl VulkanLiveRenderer {
                             });
                             continue;
                         }
+                        let dist_bucket = (d2.sqrt() * 0.5) as u32;
                         self.scratch_visible_custom_draws.push((
                             eff_alpha_mode,
+                            dist_bucket,
                             eff_cull.sort_key(),
                             slot,
                             meta.mesh_ptr,
@@ -6654,19 +6734,22 @@ impl VulkanLiveRenderer {
                         ));
                     }
                     self.scratch_visible_custom_draws.sort_unstable_by_key(
-                        |&(alpha_mode, cull_key, slot, mesh_ptr, _)| {
-                            (cull_key, alpha_mode, slot, mesh_ptr)
+                        |&(alpha_mode, dist_bucket, cull_key, slot, mesh_ptr, _)| {
+                            (alpha_mode, dist_bucket, cull_key, slot, mesh_ptr)
                         },
                     );
                     let opaque_custom_count = self
                         .scratch_visible_custom_draws
                         .iter()
-                        .filter(|&&(am, _, _, _, _)| am == 0)
+                        .filter(|&&(am, _, _, _, _, _)| am == 0)
                         .count();
-                    if opaque_custom_count >= 8 && !use_hw_wireframe {
+                    if self.quirks.tier != DeviceTier::Low
+                        && opaque_custom_count >= 8
+                        && !use_hw_wireframe
+                    {
                         let mut bound_dp: Option<vk::Pipeline> = None;
                         let mut bound_dp_mesh: Option<usize> = None;
-                        for &(am, cull_key, _, mesh_ptr, obj_idx) in
+                        for &(am, _, cull_key, _, mesh_ptr, obj_idx) in
                             &self.scratch_visible_custom_draws
                         {
                             if am != 0 {
@@ -6727,7 +6810,7 @@ impl VulkanLiveRenderer {
                     let mut bound_pipe: Option<vk::Pipeline> = None;
                     let mut bound_slot: Option<usize> = None;
                     let mut bound_mesh_ptr: Option<usize> = None;
-                    for &(_, cull_key, slot, mesh_ptr, obj_idx) in
+                    for &(am, _, cull_key, slot, mesh_ptr, obj_idx) in
                         &self.scratch_visible_custom_draws
                     {
                         let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) else {
@@ -6743,7 +6826,7 @@ impl VulkanLiveRenderer {
                         };
                         let pipe = self.select_pbr_pipeline(
                             eff_cull,
-                            false,
+                            if am == 1 { 1 } else { 0 },
                             use_hw_wireframe,
                         );
                         if bound_pipe != Some(pipe) {
@@ -6838,7 +6921,7 @@ impl VulkanLiveRenderer {
                     let mut bound_vb_pos: Option<vk::Buffer> = None;
                     let mut bound_ib: Option<vk::Buffer> = None;
                     for &item in &self.scratch_blend_indices {
-                        let pipe = self.select_pbr_pipeline(item.cull_mode, true, false);
+                        let pipe = self.select_pbr_pipeline(item.cull_mode, 2, false);
                         if bound_pipe != Some(pipe) {
                             self.device.cmd_bind_pipeline(
                                 cmd,
@@ -7836,12 +7919,18 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.pbr_gi_blend_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_blend_front_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_blend_back_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_mask_double_sided_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_mask_front_cull_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_mask_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_front_cull_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_pipeline, None);
             self.device.destroy_pipeline(self.pbr_blend_pipeline, None);
             self.device.destroy_pipeline(self.pbr_blend_front_pipeline, None);
             self.device.destroy_pipeline(self.pbr_blend_back_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_mask_double_sided_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_mask_front_cull_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_mask_pipeline, None);
             self.device.destroy_pipeline(self.pbr_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_front_cull_pipeline, None);
             self.device.destroy_pipeline(self.depth_prepass_double_sided_pipeline, None);
@@ -8464,7 +8553,7 @@ impl VulkanLiveRenderer {
     fn select_pbr_pipeline(
         &self,
         cull_mode: MaterialCullMode,
-        blend: bool,
+        alpha_mode: u8,
         use_hw_wireframe: bool,
     ) -> vk::Pipeline {
         if let Some(wp) = self.pbr_wireframe_pipeline.filter(|_| use_hw_wireframe) {
@@ -8472,30 +8561,40 @@ impl VulkanLiveRenderer {
         }
         let use_gi = self.sdfgi_fade_weight > 0.002;
         if use_gi {
-            if blend {
-                match cull_mode {
+            match alpha_mode {
+                2 => match cull_mode {
                     MaterialCullMode::Back => self.pbr_gi_blend_back_pipeline,
                     MaterialCullMode::Front => self.pbr_gi_blend_front_pipeline,
                     MaterialCullMode::Disabled => self.pbr_gi_blend_pipeline,
-                }
-            } else {
-                match cull_mode {
+                },
+                1 => match cull_mode {
+                    MaterialCullMode::Back => self.pbr_gi_mask_pipeline,
+                    MaterialCullMode::Front => self.pbr_gi_mask_front_cull_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_gi_mask_double_sided_pipeline,
+                },
+                _ => match cull_mode {
                     MaterialCullMode::Back => self.pbr_gi_pipeline,
                     MaterialCullMode::Front => self.pbr_gi_front_cull_pipeline,
                     MaterialCullMode::Disabled => self.pbr_gi_double_sided_pipeline,
-                }
-            }
-        } else if blend {
-            match cull_mode {
-                MaterialCullMode::Back => self.pbr_blend_back_pipeline,
-                MaterialCullMode::Front => self.pbr_blend_front_pipeline,
-                MaterialCullMode::Disabled => self.pbr_blend_pipeline,
+                },
             }
         } else {
-            match cull_mode {
-                MaterialCullMode::Back => self.pbr_pipeline,
-                MaterialCullMode::Front => self.pbr_front_cull_pipeline,
-                MaterialCullMode::Disabled => self.pbr_double_sided_pipeline,
+            match alpha_mode {
+                2 => match cull_mode {
+                    MaterialCullMode::Back => self.pbr_blend_back_pipeline,
+                    MaterialCullMode::Front => self.pbr_blend_front_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_blend_pipeline,
+                },
+                1 => match cull_mode {
+                    MaterialCullMode::Back => self.pbr_mask_pipeline,
+                    MaterialCullMode::Front => self.pbr_mask_front_cull_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_mask_double_sided_pipeline,
+                },
+                _ => match cull_mode {
+                    MaterialCullMode::Back => self.pbr_pipeline,
+                    MaterialCullMode::Front => self.pbr_front_cull_pipeline,
+                    MaterialCullMode::Disabled => self.pbr_double_sided_pipeline,
+                },
             }
         }
     }
@@ -12370,16 +12469,10 @@ fn create_depth_prepass_pipeline(
     module: vk::ShaderModule,
     cull_mode: vk::CullModeFlags,
 ) -> Result<vk::Pipeline, RenderError> {
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::VERTEX)
-            .module(module)
-            .name(c"vs_depth"),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(module)
-            .name(c"fs_depth"),
-    ];
+    let stages = [vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::VERTEX)
+        .module(module)
+        .name(c"vs_depth")];
     let bindings = [vk::VertexInputBindingDescription {
         binding: 0,
         stride: std::mem::size_of::<PositionVertex>() as u32,

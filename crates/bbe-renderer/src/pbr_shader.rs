@@ -723,6 +723,12 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub fn pbr_opaque_wgsl(source: &str) -> String {
+    let target = "    if (alpha_mode > 0.5 && alpha_mode < 1.5) {\n        if (albedo_alpha < material.alpha_params.z) {\n            discard;\n        }\n    }\n";
+    assert!(source.contains(target));
+    source.replacen(target, "", 1)
+}
+
 pub const PBR_TEXTURED_WGSL: &str = r#"
 struct SceneUniform {
     view_proj: mat4x4<f32>,
