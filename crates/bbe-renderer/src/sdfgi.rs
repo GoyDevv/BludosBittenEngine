@@ -292,13 +292,14 @@ impl SdfgiVoxelGrid {
         let max_encoded_distance = (cell_diag * 8.0).max(1.0);
         let sun_n = sun_dir.normalize_or_zero();
         let max_shadow_dist = extent.length();
-        let surface_band = cell_diag * 1.85;
-        let shell_thickness = cell_diag * 0.35;
+        let surface_band = cell_diag * 1.15;
+        let shell_thickness = (cell_diag * 0.38).max(cell_size.max_element() * 0.55);
 
         let mut mesh_dist = vec![f32::MAX; count];
         let mut mesh_normal = vec![Vec3::ZERO; count];
         let mut mesh_albedo = vec![Vec3::ZERO; count];
         let mut mesh_emissive = vec![Vec3::ZERO; count];
+        let mut mesh_emissive_splat = vec![Vec3::ZERO; count];
         let mut mesh_metallic = vec![0.0_f32; count];
         let mut any_mesh_voxel = false;
 
@@ -366,6 +367,15 @@ impl SdfgiVoxelGrid {
                                 let p = Vec3::new(px, py, pz);
                                 let d = point_triangle_dist_sq(p, a, b, c).sqrt();
                                 let idx = row_base + ix;
+                                if mesh.material.emissive.length_squared() > 1e-6 && d <= cell_diag * 0.95 {
+                                    let falloff = if d <= cell_diag * 0.55 {
+                                        1.0
+                                    } else {
+                                        (1.0 - (d - cell_diag * 0.55) / (cell_diag * 0.40).max(1e-4)).clamp(0.0, 1.0)
+                                    };
+                                    mesh_emissive_splat[idx] =
+                                        mesh_emissive_splat[idx].max(mesh.material.emissive * falloff);
+                                }
                                 if d < mesh_dist[idx] {
                                     mesh_dist[idx] = d;
                                     let signed_side = (p - a).dot(face_n);
@@ -514,9 +524,9 @@ impl SdfgiVoxelGrid {
                     if tri_d_eff < obj_dist {
                         distances[idx] = tri_d_eff;
                         albedos[idx] = mesh_albedo[idx];
-                        emissives[idx] = mesh_emissive[idx];
+                        emissives[idx] = mesh_emissive[idx].max(mesh_emissive_splat[idx]);
                         metallics[idx] = mesh_metallic[idx];
-                        if tri_d_eff.abs() <= surface_band {
+                        if tri_d_eff.abs() <= surface_band || emissives[idx].length_squared() > 1e-6 {
                             surface_normals[idx] = mesh_normal[idx];
                             has_surface[idx] = true;
                         }
@@ -524,9 +534,9 @@ impl SdfgiVoxelGrid {
                         let mat = objects[obj_idx].material;
                         distances[idx] = obj_dist;
                         albedos[idx] = mat.albedo;
-                        emissives[idx] = mat.emissive;
+                        emissives[idx] = mat.emissive.max(mesh_emissive_splat[idx]);
                         metallics[idx] = mat.metallic;
-                        if obj_dist.abs() <= surface_band {
+                        if obj_dist.abs() <= surface_band || emissives[idx].length_squared() > 1e-6 {
                             surface_normals[idx] =
                                 evaluate_scene_normal(objects, p, (cell_diag * 0.12).max(0.008));
                             has_surface[idx] = true;
@@ -845,18 +855,37 @@ impl SdfgiVoxelGrid {
         max_dist: f32,
         max_steps: u32,
     ) -> (Vec3, f32) {
+        let (rad, alpha, _) =
+            self.trace_cone_with_escape(origin, dir, cone_tan, max_dist, max_steps);
+        (rad, alpha)
+    }
+
+    fn trace_cone_with_escape(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        cone_tan: f32,
+        max_dist: f32,
+        max_steps: u32,
+    ) -> (Vec3, f32, bool) {
         let d_norm = dir.normalize_or_zero();
         let min_voxel = self.voxel_size().min_element().max(0.06);
         let mut t = min_voxel * 0.45;
         let mut accum_rad = Vec3::ZERO;
         let mut accum_alpha = 0.0_f32;
+        let mut escaped = false;
 
         for _ in 0..max_steps {
-            if t > max_dist || accum_alpha > 0.97 {
+            if accum_alpha > 0.97 {
+                break;
+            }
+            if t > max_dist {
+                escaped = true;
                 break;
             }
             let p = origin + d_norm * t;
             if !self.contains(p) {
+                escaped = true;
                 break;
             }
             let dist = self.sample_distance(p);
@@ -864,18 +893,23 @@ impl SdfgiVoxelGrid {
 
             if dist < cone_r {
                 let coverage = ((cone_r - dist) / cone_r.max(1e-4)).clamp(0.0, 1.0);
-                let sample_pos = p - d_norm * dist.clamp(-cone_r, cone_r);
+                let pullback = (min_voxel * 0.25 + (-dist).max(0.0)).min(cone_r + min_voxel * 0.5);
+                let sample_pos = p - d_norm * pullback;
                 let rad = self.sample_radiance(sample_pos);
                 let contrib = (1.0 - accum_alpha) * coverage;
                 accum_rad += rad * contrib;
                 accum_alpha += contrib;
+                if dist <= 0.0 {
+                    accum_alpha = 1.0;
+                    break;
+                }
             }
 
-            let step = dist.max(min_voxel * 0.35);
+            let step = dist.max(min_voxel * 0.45);
             t += step;
         }
 
-        (accum_rad, accum_alpha.clamp(0.0, 1.0))
+        (accum_rad, accum_alpha.clamp(0.0, 1.0), escaped)
     }
 
     pub fn trace_cone<F>(
@@ -891,9 +925,9 @@ impl SdfgiVoxelGrid {
         F: Fn(Vec3) -> Vec3,
     {
         let d_norm = dir.normalize_or_zero();
-        let (mut accum_rad, accum_alpha) =
-            self.trace_cone_with_alpha(origin, d_norm, cone_tan, max_dist, max_steps);
-        if accum_alpha < 0.99 {
+        let (mut accum_rad, accum_alpha, escaped) =
+            self.trace_cone_with_escape(origin, d_norm, cone_tan, max_dist, max_steps);
+        if escaped && accum_alpha < 0.99 {
             accum_rad += sky_fn(d_norm) * (1.0 - accum_alpha);
         }
         accum_rad
@@ -1376,6 +1410,8 @@ impl SdfgiVolume {
                         if prev_v[idx] > 0.25 {
                             continue;
                         }
+                        let p_dst = self.probes.probe_positions[idx];
+                        let d_dst = self.voxels.sample_distance(p_dst);
                         let mut acc_c0 = Vec3::ZERO;
                         let mut acc_cx = Vec3::ZERO;
                         let mut acc_cy = Vec3::ZERO;
@@ -1405,6 +1441,13 @@ impl SdfgiVolume {
                                     if nv <= 0.25 {
                                         continue;
                                     }
+                                    if d_dst >= 0.0 {
+                                        let p_src = self.probes.probe_positions[n_idx];
+                                        let mid = (p_dst + p_src) * 0.5;
+                                        if self.voxels.sample_distance(mid) < -0.02 {
+                                            continue;
+                                        }
+                                    }
                                     let manhattan = dx.abs() + dy.abs() + dz.abs();
                                     let w = if manhattan == 1 { 1.0 } else { 0.35 } * nv;
                                     let nsh = prev_sh[n_idx];
@@ -1424,7 +1467,7 @@ impl SdfgiVolume {
                                 cy: acc_cy * inv,
                                 cz: acc_cz * inv,
                             };
-                            valid[idx] = 0.85;
+                            valid[idx] = 1.0;
                             changed = true;
                         }
                     }
@@ -1435,16 +1478,10 @@ impl SdfgiVolume {
             }
         }
 
-        let fallback_c0 = (self.sky_zenith * 0.35 + self.sky_horizon * 0.65) * 0.20;
         for idx in 0..count {
             if valid[idx] <= 0.25 {
-                filled[idx] = SdfgiShL1 {
-                    c0: fallback_c0,
-                    cx: Vec3::ZERO,
-                    cy: Vec3::ZERO,
-                    cz: Vec3::ZERO,
-                };
-                valid[idx] = 0.25;
+                filled[idx] = SdfgiShL1::default();
+                valid[idx] = 1.0;
             }
         }
 
@@ -1599,25 +1636,27 @@ impl LiveSdfgiParams {
             0 => Self {
                 enabled: true,
                 preset: 0,
-                bounces: 1,
-                voxel_resolution: 16,
-                probe_density: 4,
-                ao_strength: 0.28,
+                bounces: 2,
+                voxel_resolution: 24,
+                probe_density: 6,
+                ao_strength: 0.45,
                 glossy_reflections: false,
                 roughness_cutoff: 0.25,
-                update_interval_ms: 350,
+                volume_extent: 16.0,
+                update_interval_ms: 280,
                 ..Self::default()
             },
             1 => Self {
                 enabled: true,
                 preset: 1,
-                bounces: 1,
-                voxel_resolution: 24,
-                probe_density: 6,
-                ao_strength: 0.42,
+                bounces: 2,
+                voxel_resolution: 28,
+                probe_density: 8,
+                ao_strength: 0.48,
                 glossy_reflections: false,
                 roughness_cutoff: 0.30,
-                update_interval_ms: 250,
+                volume_extent: 18.0,
+                update_interval_ms: 240,
                 ..Self::default()
             },
             2 => Self {
@@ -1652,7 +1691,7 @@ impl LiveSdfgiParams {
                 probe_density: 12,
                 ao_strength: 0.60,
                 glossy_reflections: true,
-                roughness_cutoff: 0.45,
+                roughness_cutoff: 0.40,
                 update_interval_ms: 120,
                 ..Self::default()
             },
@@ -1664,7 +1703,7 @@ impl LiveSdfgiParams {
                 probe_density: 16,
                 ao_strength: 0.65,
                 glossy_reflections: true,
-                roughness_cutoff: 0.60,
+                roughness_cutoff: 0.45,
                 update_interval_ms: 80,
                 ..Self::default()
             },
@@ -1676,7 +1715,7 @@ impl LiveSdfgiParams {
                 probe_density: 16,
                 ao_strength: 0.72,
                 glossy_reflections: true,
-                roughness_cutoff: 0.72,
+                roughness_cutoff: 0.48,
                 update_interval_ms: 66,
                 ..Self::default()
             },
@@ -1688,7 +1727,7 @@ impl LiveSdfgiParams {
                 probe_density: 20,
                 ao_strength: 0.78,
                 glossy_reflections: true,
-                roughness_cutoff: 0.85,
+                roughness_cutoff: 0.50,
                 update_interval_ms: 50,
                 ..Self::default()
             },
@@ -1714,11 +1753,11 @@ impl LiveSdfgiParams {
 
     pub fn effective_rays_per_probe(&self) -> u32 {
         match self.preset {
-            0 => 12,
-            1 => 16,
-            2 => 24,
-            3 => 32,
-            4 => 40,
+            0 => 24,
+            1 => 28,
+            2 => 32,
+            3 => 36,
+            4 => 44,
             5 => 56,
             6 => 72,
             7 => 96,
@@ -1736,22 +1775,22 @@ impl LiveSdfgiParams {
             2 => 0,
             3 => 4,
             4 => 6,
-            5 => 10,
-            6 => 16,
-            7 => 24,
+            5 => 8,
+            6 => 10,
+            7 => 12,
             _ => 8,
         }
     }
 
     pub fn effective_bake_cone_steps(&self) -> u32 {
         match self.preset {
-            0 => 12,
-            1 => 16,
-            2 => 18,
-            3 => 20,
-            4 => 22,
-            5 => 26,
-            6 => 32,
+            0 => 16,
+            1 => 18,
+            2 => 20,
+            3 => 22,
+            4 => 24,
+            5 => 28,
+            6 => 34,
             7 => 42,
             _ => 22,
         }
@@ -2746,9 +2785,9 @@ mod tests {
         let voxel_dims: Vec<[u32; 3]> = presets.iter().map(|p| p.effective_voxel_dims()).collect();
         let probe_dims: Vec<[u32; 3]> = presets.iter().map(|p| p.effective_probe_dims()).collect();
 
-        assert_eq!(rays, vec![12, 16, 24, 32, 40, 56, 72, 96]);
-        assert_eq!(cone_steps, vec![0, 0, 0, 4, 6, 10, 16, 24]);
-        assert_eq!(bake_steps, vec![12, 16, 18, 20, 22, 26, 32, 42]);
+        assert_eq!(rays, vec![24, 28, 32, 36, 44, 56, 72, 96]);
+        assert_eq!(cone_steps, vec![0, 0, 0, 4, 6, 8, 10, 12]);
+        assert_eq!(bake_steps, vec![16, 18, 20, 22, 24, 28, 34, 42]);
         for i in 1..8 {
             assert!(voxel_dims[i][0] > voxel_dims[i - 1][0]);
             assert!(probe_dims[i][0] >= probe_dims[i - 1][0]);
@@ -2938,6 +2977,101 @@ mod tests {
         assert!(
             lit_sum > occluded_sum * 4.0,
             "expected lit-side bounce radiance ({lit_sum}) >> occluded-side ({occluded_sum})"
+        );
+    }
+
+    #[test]
+    fn small_emissive_lamp_next_to_wall_survives_super_light_voxelization() {
+        let room = build_hollow_room_mesh(
+            Vec3::new(-3.0, 0.0, -3.0),
+            Vec3::new(3.0, 3.0, 3.0),
+            SdfMaterial::diffuse(Vec3::new(0.75, 0.75, 0.75), 0.9),
+        );
+        let lamp_mesh = SdfTriangleMesh {
+            vertices: vec![
+                Vec3::new(-0.15, 2.85, -0.15),
+                Vec3::new(0.15, 2.85, -0.15),
+                Vec3::new(0.15, 2.85, 0.15),
+                Vec3::new(-0.15, 2.85, 0.15),
+            ],
+            indices: vec![[0, 1, 2], [0, 2, 3]],
+            material: SdfMaterial {
+                albedo: Vec3::ONE,
+                roughness: 0.4,
+                metallic: 0.0,
+                emissive: Vec3::new(24.0, 16.0, 6.0),
+            },
+            bounds_min: Vec3::new(-0.15, 2.85, -0.15),
+            bounds_max: Vec3::new(0.15, 2.85, 0.15),
+        };
+        let vol = SdfgiVolume::build_with_meshes_and_lights(
+            Vec3::new(-8.0, -4.0, -8.0),
+            Vec3::new(8.0, 8.0, 8.0),
+            [24, 18, 24],
+            [6, 4, 6],
+            &[],
+            &[room, lamp_mesh],
+            &[],
+            Vec3::Y,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            2,
+            24,
+            16,
+        );
+        let max_emissive = vol
+            .voxels
+            .total_radiance
+            .iter()
+            .map(|r| r.x + r.y + r.z)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_emissive > 1.0,
+            "expected small ceiling lamp emissive splat to survive Super Light voxelization, got max {max_emissive}"
+        );
+    }
+
+    #[test]
+    fn enclosed_dark_room_atlas_has_full_validity_and_zero_sky_leak() {
+        let room = build_hollow_room_mesh(
+            Vec3::new(-2.5, 0.0, -2.5),
+            Vec3::new(2.5, 3.0, 2.5),
+            SdfMaterial::diffuse(Vec3::new(0.6, 0.6, 0.6), 0.9),
+        );
+        let vol = SdfgiVolume::build_with_meshes_and_lights(
+            Vec3::new(-4.0, -1.0, -4.0),
+            Vec3::new(4.0, 4.0, 4.0),
+            [24, 18, 24],
+            [6, 4, 6],
+            &[],
+            &[room],
+            &[],
+            Vec3::Y,
+            Vec3::new(4.0, 3.8, 3.5),
+            Vec3::new(0.6, 0.9, 1.5),
+            Vec3::new(0.9, 0.95, 1.1),
+            2,
+            24,
+            16,
+        );
+        let atlas = vol.pack_probes_atlas_rgba16f();
+        let [px, py, pz] = vol.probes.dims;
+        let probe_count = (px * py * pz) as usize;
+        let one_f16 = f32_to_f16_bits(1.0);
+        for i in 0..probe_count {
+            let a_bits = atlas[i * 4 + 3];
+            assert_eq!(
+                a_bits, one_f16,
+                "expected probe {i} validity == 1.0 (0x{one_f16:04x}), got 0x{a_bits:04x}"
+            );
+        }
+        assert_eq!(atlas.len(), probe_count * 4 * 4);
+        let center_irrad = vol.probes.sample_irradiance(Vec3::new(0.0, 1.5, 0.0), Vec3::Y, &vol.voxels);
+        assert!(
+            center_irrad.length() < 0.05,
+            "expected dark interior under bright outdoor sky, got {:?}",
+            center_irrad
         );
     }
 }
