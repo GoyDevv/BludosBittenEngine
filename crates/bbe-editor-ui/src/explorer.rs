@@ -1719,7 +1719,7 @@ pub fn render_explorer_card_with_state(
                             } else {
                                 0.0
                             };
-                            let est_w = indent_px + (node.name.len() as f32) * 6.5;
+                            let est_w = indent_px + (node.name.chars().count() as f32) * 6.5;
                             if est_w > top_candidates[2].0 {
                                 top_candidates[2] = (est_w, ri);
                                 if top_candidates[2].0 > top_candidates[1].0 {

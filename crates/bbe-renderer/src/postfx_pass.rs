@@ -691,7 +691,7 @@ fn sample_volumetric_shadow_clip(lclip: vec4<f32>) -> f32 {
     if (suv.x <= 0.002 || suv.x >= 0.998 || suv.y <= 0.002 || suv.y >= 0.998 || ndc_z <= 0.0 || ndc_z >= 1.0) {
         return 1.0;
     }
-    return textureSampleCompareLevel(t_shadow, s_shadow, suv, ndc_z - 0.0025);
+    return textureSampleCompareLevel(t_shadow, s_shadow, suv, clamp(ndc_z - 0.0025, 0.0, 1.0));
 }
 
 @fragment
@@ -1396,10 +1396,11 @@ fn upsample_volumetric_fog(local_uv: vec2<f32>, tex_uv: vec2<f32>) -> vec4<f32> 
 
     let vol_i_dims = vec2<i32>(textureDimensions(t_vol));
     let max_vc = max(vol_i_dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
-    let c00 = clamp(vec2<i32>(floor(f_coord)), vec2<i32>(0, 0), max_vc);
-    let c10 = clamp(c00 + vec2<i32>(1, 0), vec2<i32>(0, 0), max_vc);
-    let c01 = clamp(c00 + vec2<i32>(0, 1), vec2<i32>(0, 0), max_vc);
-    let c11 = clamp(c00 + vec2<i32>(1, 1), vec2<i32>(0, 0), max_vc);
+    let base_c = vec2<i32>(floor(f_coord));
+    let c00 = clamp(base_c, vec2<i32>(0, 0), max_vc);
+    let c10 = clamp(base_c + vec2<i32>(1, 0), vec2<i32>(0, 0), max_vc);
+    let c01 = clamp(base_c + vec2<i32>(0, 1), vec2<i32>(0, 0), max_vc);
+    let c11 = clamp(base_c + vec2<i32>(1, 1), vec2<i32>(0, 0), max_vc);
     let v00 = textureLoad(t_vol, c00, 0);
     let v10 = textureLoad(t_vol, c10, 0);
     let v01 = textureLoad(t_vol, c01, 0);

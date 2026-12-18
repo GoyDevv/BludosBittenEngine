@@ -1,6 +1,6 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Perf Phases 1–4 Complete (`TESTED` Locally — 398/398 Workspace Lib Tests)
+## Current Status: M0–M5 + Perf Phases 1–4 + 10-Agent Audit Fixes Complete (`TESTED` Locally — 398/398 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
@@ -41,8 +41,28 @@
 - [x] `TESTED` (Phase 4 — Android Thermal/Memory & Editor UI Churn, 398/398 workspace lib tests):
   - Added `select_present_mode_mobile` preferring `FIFO` on Android for thermal-safe vsync pacing on Mali-G52 instead of uncapped `MAILBOX` burning battery and throttling clocks.
   - Upgraded `find_memory_type` with a two-pass preference favoring `DEVICE_LOCAL` + required host-visible properties first (zero-copy `DEVICE_LOCAL` UMA buffers on Mali-G52) before falling back to non-local host memory.
-  - Replaced per-frame `f.layout_no_wrap` across all `flat_rows` in `explorer.rs` (237 glyph shapings/frame) with an allocation-free O(N) top-3 widest-row prefilter shaping at most 3 rows per frame.
+  - Replaced per-frame `f.layout_no_wrap` across all `flat_rows` in `explorer.rs` with an allocation-free O(N) top-3 widest-row prefilter shaping at most 3 rows per frame.
+
+- [x] `TESTED` (10-Agent Verification Audit Fixes, 398/398 workspace lib tests, `cargo check --workspace --all-targets` green, **0** comments across all 8 modified `.rs` files):
+  - Restored `pbr_mod` / `pbr_gi_mod` on `pbr_blend_*` / `pbr_gi_blend_*` pipelines so alpha-mask (`alpha_mode == 1`) overlay materials keep `discard;`; added deterministic tie-breakers (`idx` / `obj_idx`) to opaque front-to-back sorts.
+  - Flipped dual-paraboloid `x` sign to `-dir.x * hemi` in all 6 shader locations (`vs_shadow`, `vs_shadow_alpha`, `sample_local_shadow`, `sample_local_shadow_fast`) so front-facing geometry casts shadows in both hemispheres; respected `soft_shadows == false` (1-tap) in `sample_local_shadow`; clamped volumetric fog `ndc_z - 0.0025` to `[0.0, 1.0]`.
+  - Fixed async `custom_bvh_builder.try_take()` to mark `local_shadow_dirty = true` and `shadow_dirty = true`; added `LATE_FRAGMENT_TESTS` + `DEPTH_STENCIL_ATTACHMENT_WRITE` to `create_shadow_render_pass_load` external dependency for consecutive per-tile passes.
+  - Fixed `horiz_dir` zero-length singularity in `sample_sky_ibl`, guarded `gi_glossy_used` on `gi_scale > 0.002`, guarded `normalize` in `sdfgi_evaluate`, synced `collider_wireframes` & `custom_postfx` in `fast_reuse`, added `self.sdf == other.sdf` to `PartialEq`, and zeroed `post_params_c[0]` when `!run_ao`.
+  - Replaced 1D stride in `compute_average_linear_rgb` with a 2D `16x16` stratified grid using exact IEC 61966-2-1 sRGB-to-linear and `a <= 1e-4` skip; mixed `texture_cache.cached_count()` into `sdfgi` bake `geom_hash` so newly loaded textures trigger re-bake; filtered non-finite `area_sq` in `extract_sdf_triangles`.
+  - Fixed 1-texel border skew in `upsample_volumetric_fog` by clamping `base_c + offset` per corner; switched `explorer.rs` prefilter to `chars().count()`; excluded `LAZILY_ALLOCATED` when unrequested in `find_memory_type`; routed `VulkanTriangleRenderer::new_android` to `select_present_mode_mobile` and added empty/unusual mode unit tests.
+  - Added SPIR-V (`0x0723_0203`) + GLES 300 (`#version 300 es`) Naga compilation assertions for `pbr_opaque_wgsl(PBR_TEXTURED_WGSL)` and `pbr_opaque_wgsl(PBR_TEXTURED_GI_WGSL)`.
+
+### Next Step
+- Confirm whether to push `perf/phase4-android-and-ui-churn` to private remote `GoyDevv/BludosBittenEngine` and run Android/Kotlin build & unit tests where the Android SDK + Gradle + NDK are installed.
+
+### What to Test on Device (MediaTek Helio G85 / ARM Mali-G52 MC2)
+- Frame pacing, FPS, and thermals close to dense multi-node scenes and at night with multiple `PointLightLite` nodes (verify Early-Z + `FIFO` pacing).
+- Point-light dual-paraboloid shadows from single-sided opaque walls (both `+Z` and `-Z` hemispheres) and toggling `soft_shadows` off/on.
+- Alpha-mask (`alpha_mode == 1`) overlay decals/cutouts render cut out instead of solid.
+- Enclosed dark room and night scene with SDFGI enabled (no fake ambient/night glow) and textured wall color bleeding after initial texture load.
+- Toggling volumetric fog/DoF/sharpen shows consistent AgX shadow contrast and no top/left edge halo skew.
 
 ### Unverified / Remaining
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
+- `UNVERIFIED`: Kotlin/Gradle Android build & tests in sandbox (`android/` has no `gradlew`, no `android/app/src/test` unit tests, and no Android SDK/Gradle installed in this VM; only OpenJDK 17 and host Rust `stable-x86_64-unknown-linux-gnu` are available).
 - `UNVERIFIED`: Remote GitHub push from sandbox (awaiting user confirmation for private repo `GoyDevv/BludosBittenEngine`).

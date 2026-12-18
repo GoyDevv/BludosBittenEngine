@@ -99,7 +99,7 @@ fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
     let dir = rel / max(dist, 1e-5);
     let dir_z = dir.z * hemi;
     let denom = max(dir_z + 1.0, 0.1);
-    let p_xy = vec2<f32>(dir.x * hemi, dir.y) / denom;
+    let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / denom;
     let params = local_shadows.tile_params[tile_idx];
     let lin_depth = clamp((dist - params.z) / max(params.w - params.z, 1e-4), 0.0, 1.0);
     let out_z = select(lin_depth, -2.0, dir_z < -0.15);
@@ -272,7 +272,7 @@ fn vs_shadow_alpha(
             let dir = rel / max(dist, 1e-5);
             let dir_z = dir.z * hemi;
             let denom = max(dir_z + 1.0, 0.1);
-            let p_xy = vec2<f32>(dir.x * hemi, dir.y) / denom;
+            let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / denom;
             let params = local_shadows.tile_params[tile_idx];
             let lin_depth = clamp((dist - params.z) / max(params.w - params.z, 1e-4), 0.0, 1.0);
             let out_z = select(lin_depth, -2.0, dir_z < -0.15);
@@ -520,7 +520,9 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
-    let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    let horiz_xz = vec3<f32>(dir.x, 0.0, dir.z);
+    let horiz_len = length(horiz_xz);
+    let horiz_dir = select(vec3<f32>(1.0, 0.0, 0.0), horiz_xz / max(horiz_len, 1e-6), horiz_len > 1e-6);
     let sh_y_base = scene.sh_irradiance[0].xyz * 0.2820948
         - scene.sh_irradiance[6].xyz * 0.31539157
         - scene.sh_irradiance[8].xyz * 0.54627424;
@@ -988,7 +990,9 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
-    let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    let horiz_xz = vec3<f32>(dir.x, 0.0, dir.z);
+    let horiz_len = length(horiz_xz);
+    let horiz_dir = select(vec3<f32>(1.0, 0.0, 0.0), horiz_xz / max(horiz_len, 1e-6), horiz_len > 1e-6);
     let sh_y_base = scene.sh_irradiance[0].xyz * 0.2820948
         - scene.sh_irradiance[6].xyz * 0.31539157
         - scene.sh_irradiance[8].xyz * 0.54627424;
@@ -1105,7 +1109,7 @@ fn sample_local_shadow(
         let rel = raw_rel + n * n_off;
         let dist = length(rel);
         let dir = rel / max(dist, 1e-5);
-        let p_xy = vec2<f32>(dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
+        let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
         local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         depth = (dist - params.z) / max(params.w - params.z, 1e-4);
         if (depth <= 0.0 || depth >= 1.0) {
@@ -1121,6 +1125,9 @@ fn sample_local_shadow(
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = max(params.x, 0.0012) * (1.0 + 2.2 * (1.0 - ndl));
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
+    if (scene.sun_dir.w <= 1e-6) {
+        return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, ref_depth);
+    }
     let spread = inv_atlas * 1.05;
     let vis = (
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), ref_depth) +
@@ -1165,7 +1172,7 @@ fn sample_local_shadow_fast(
         let rel = raw_rel + n * n_off;
         let dist = length(rel);
         let dir = rel / max(dist, 1e-5);
-        let p_xy = vec2<f32>(dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
+        let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
         local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         depth = (dist - params.z) / max(params.w - params.z, 1e-4);
         if (depth <= 0.0 || depth >= 1.0) {
@@ -1747,7 +1754,9 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
-    let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
+    let horiz_xz = vec3<f32>(dir.x, 0.0, dir.z);
+    let horiz_len = length(horiz_xz);
+    let horiz_dir = select(vec3<f32>(1.0, 0.0, 0.0), horiz_xz / max(horiz_len, 1e-6), horiz_len > 1e-6);
     let sh_y_base = scene.sh_irradiance[0].xyz * 0.2820948
         - scene.sh_irradiance[6].xyz * 0.31539157
         - scene.sh_irradiance[8].xyz * 0.54627424;
@@ -1864,7 +1873,7 @@ fn sample_local_shadow(
         let rel = raw_rel + n * n_off;
         let dist = length(rel);
         let dir = rel / max(dist, 1e-5);
-        let p_xy = vec2<f32>(dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
+        let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
         local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         depth = (dist - params.z) / max(params.w - params.z, 1e-4);
         if (depth <= 0.0 || depth >= 1.0) {
@@ -1880,6 +1889,9 @@ fn sample_local_shadow(
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = max(params.x, 0.0012) * (1.0 + 2.2 * (1.0 - ndl));
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
+    if (scene.sun_dir.w <= 1e-6) {
+        return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, ref_depth);
+    }
     let spread = inv_atlas * 1.05;
     let vis = (
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), ref_depth) +
@@ -1924,7 +1936,7 @@ fn sample_local_shadow_fast(
         let rel = raw_rel + n * n_off;
         let dist = length(rel);
         let dir = rel / max(dist, 1e-5);
-        let p_xy = vec2<f32>(dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
+        let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
         local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         depth = (dist - params.z) / max(params.w - params.z, 1e-4);
         if (depth <= 0.0 || depth >= 1.0) {
@@ -2092,8 +2104,10 @@ fn sdfgi_evaluate(
     view_dir: vec3<f32>,
     roughness: f32,
 ) -> SdfgiEval {
-    let n = normalize(normal);
-    let v_dir = normalize(view_dir);
+    let n_len = length(normal);
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), normal / max(n_len, 1e-6), n_len > 1e-6);
+    let v_len = length(view_dir);
+    let v_dir = select(n, view_dir / max(v_len, 1e-6), v_len > 1e-6);
     let refl = reflect(-v_dir, n);
     let min_voxel = max(sdfgi.bounds_max.w, 0.06);
     let bias_dir = normalize(n * 0.75 + v_dir * 0.25);
@@ -2419,7 +2433,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let gi = sdfgi_evaluate(in.world_pos, n, v, rough);
             blend_w = vol_w * clamp(gi.validity, 0.0, 1.0) * gi_enable_w;
             gi_diff = gi.diffuse * gi_scale;
-            gi_glossy_used = sdf_glossy_req;
+            gi_glossy_used = sdf_glossy_req && gi_scale > 0.002;
             gi_spec = gi.specular * gi_scale * spec_scale;
         } else if (sdf_glossy_req) {
             let refl_dir = reflect(-v, n);
@@ -2786,8 +2800,16 @@ mod tests {
         assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_trace_glossy"));
         assert!(PBR_TEXTURED_GI_WGSL.contains("probe_atlas_prev_tex"));
         assert!(PBR_TEXTURED_WGSL.contains("textureSampleCompareLevel"));
-        assert!(!super::pbr_opaque_wgsl(PBR_TEXTURED_WGSL).contains("discard"));
-        assert!(!super::pbr_opaque_wgsl(PBR_TEXTURED_GI_WGSL).contains("discard"));
+        let pbr_opaque = super::pbr_opaque_wgsl(PBR_TEXTURED_WGSL);
+        let pbr_gi_opaque = super::pbr_opaque_wgsl(PBR_TEXTURED_GI_WGSL);
+        assert!(!pbr_opaque.contains("discard"));
+        assert!(!pbr_gi_opaque.contains("discard"));
+        let op_res = compile_wgsl(&pbr_opaque, "vs_pbr", "fs_pbr").expect("pbr_opaque compiles");
+        assert_eq!(op_res.spirv[0], 0x0723_0203);
+        assert!(op_res.glsl_fs.contains("#version 300 es"));
+        let gi_op_res = compile_wgsl(&pbr_gi_opaque, "vs_pbr", "fs_pbr").expect("pbr_gi_opaque compiles");
+        assert_eq!(gi_op_res.spirv[0], 0x0723_0203);
+        assert!(gi_op_res.glsl_fs.contains("#version 300 es"));
         assert!(PBR_TEXTURED_GI_WGSL.contains("textureSampleCompareLevel"));
     }
 

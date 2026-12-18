@@ -284,26 +284,40 @@ struct CachedTextureEntry {
 }
 
 pub fn compute_average_linear_rgb(decoded: &DecodedTexture, color_space: TextureColorSpace) -> [f32; 3] {
-    let pixel_count = decoded.rgba.len() / 4;
-    if pixel_count == 0 {
+    let w_px = decoded.width as usize;
+    let h_px = decoded.height as usize;
+    if w_px == 0 || h_px == 0 || decoded.rgba.len() < w_px * h_px * 4 {
         return [1.0, 1.0, 1.0];
     }
-    let step = (pixel_count / 256).max(1);
+    let grid_x = w_px.min(16);
+    let grid_y = h_px.min(16);
     let mut sum = [0.0f64; 3];
     let mut weight = 0.0f64;
     let is_srgb = matches!(color_space, TextureColorSpace::Srgb);
-    let mut p = 0usize;
-    while p < pixel_count {
-        let base = p * 4;
-        let a = decoded.rgba[base + 3] as f64 / 255.0;
-        let w = a.max(0.05);
-        for c in 0..3 {
-            let v = decoded.rgba[base + c] as f64 / 255.0;
-            let lin = if is_srgb { v.powf(2.2) } else { v };
-            sum[c] += lin * w;
+    for gy in 0..grid_y {
+        let y = ((gy * 2 + 1) * h_px) / (grid_y * 2);
+        for gx in 0..grid_x {
+            let x = ((gx * 2 + 1) * w_px) / (grid_x * 2);
+            let base = (y * w_px + x) * 4;
+            let a = decoded.rgba[base + 3] as f64 / 255.0;
+            if a <= 1e-4 {
+                continue;
+            }
+            for c in 0..3 {
+                let v = decoded.rgba[base + c] as f64 / 255.0;
+                let lin = if is_srgb {
+                    if v <= 0.04045 {
+                        v / 12.92
+                    } else {
+                        ((v + 0.055) / 1.055).powf(2.4)
+                    }
+                } else {
+                    v
+                };
+                sum[c] += lin * a;
+            }
+            weight += a;
         }
-        weight += w;
-        p += step;
     }
     if weight <= 1e-6 {
         return [1.0, 1.0, 1.0];
@@ -731,6 +745,10 @@ impl GpuTextureCache {
             },
         );
         Ok(view)
+    }
+
+    pub fn cached_count(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn average_linear_rgb(&self, path: &str) -> Option<[f32; 3]> {

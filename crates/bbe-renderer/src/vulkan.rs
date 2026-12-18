@@ -238,7 +238,7 @@ impl VulkanTriangleRenderer {
             surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
         }
         .unwrap_or_default();
-        let present_mode = select_present_mode(&present_modes);
+        let present_mode = select_present_mode_mobile(&present_modes);
 
         let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
             .surface(surface)
@@ -608,6 +608,11 @@ mod tests {
                 vk::PresentModeKHR::FIFO,
             ]),
             vk::PresentModeKHR::FIFO
+        );
+        assert_eq!(super::select_present_mode_mobile(&[]), vk::PresentModeKHR::FIFO);
+        assert_eq!(
+            super::select_present_mode_mobile(&[vk::PresentModeKHR::IMMEDIATE]),
+            vk::PresentModeKHR::IMMEDIATE
         );
     }
 }

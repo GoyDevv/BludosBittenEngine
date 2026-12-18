@@ -648,6 +648,7 @@ impl PartialEq for LiveSceneParams {
             && self.playtest_foreground == other.playtest_foreground
             && self.scene_revision == other.scene_revision
             && self.sdfgi == other.sdfgi
+            && self.sdf == other.sdf
             && self.volumetric_fog == other.volumetric_fog
     }
 }
@@ -3721,7 +3722,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_opaque_mod,
+            pbr_mod,
             vk::CullModeFlags::BACK,
             true,
             vk::PolygonMode::FILL,
@@ -3730,7 +3731,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_opaque_mod,
+            pbr_mod,
             vk::CullModeFlags::FRONT,
             true,
             vk::PolygonMode::FILL,
@@ -3739,7 +3740,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_opaque_mod,
+            pbr_mod,
             vk::CullModeFlags::NONE,
             true,
             vk::PolygonMode::FILL,
@@ -3802,7 +3803,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_gi_opaque_mod,
+            pbr_gi_mod,
             vk::CullModeFlags::BACK,
             true,
             vk::PolygonMode::FILL,
@@ -3811,7 +3812,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_gi_opaque_mod,
+            pbr_gi_mod,
             vk::CullModeFlags::FRONT,
             true,
             vk::PolygonMode::FILL,
@@ -3820,7 +3821,7 @@ impl VulkanLiveRenderer {
             &device,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_gi_opaque_mod,
+            pbr_gi_mod,
             vk::CullModeFlags::NONE,
             true,
             vk::PolygonMode::FILL,
@@ -4488,6 +4489,12 @@ impl VulkanLiveRenderer {
                 self.params.particle_flipbook_texture = params.particle_flipbook_texture.clone();
             }
             self.params.show_collider_wireframes = params.show_collider_wireframes;
+            if self.params.collider_wireframes != params.collider_wireframes {
+                self.params.collider_wireframes.clone_from(&params.collider_wireframes);
+            }
+            if self.params.custom_postfx != params.custom_postfx {
+                self.params.custom_postfx.clone_from(&params.custom_postfx);
+            }
             self.params.ui_pixels_per_point = params.ui_pixels_per_point;
             self.params.playtest_foreground = params.playtest_foreground;
             if self.params.lights != params.lights {
@@ -5131,8 +5138,13 @@ impl VulkanLiveRenderer {
         };
         let gi_ao_blend = self.sdfgi_fade_weight
             * ((effective_sdf_ao_str - 0.05) / 0.20).clamp(0.0, 1.0);
+        let run_ao = self.params.ao_intensity > 0.001 && gi_ao_blend < 0.995;
         let mut postfx_u = postfx_u;
-        postfx_u.post_params_c[0] *= 1.0 - gi_ao_blend;
+        postfx_u.post_params_c[0] = if run_ao {
+            postfx_u.post_params_c[0] * (1.0 - gi_ao_blend)
+        } else {
+            0.0
+        };
         write_buffer_data(
             &self.device,
             &self.postfx_ubos[fi],
@@ -5157,8 +5169,6 @@ impl VulkanLiveRenderer {
             )?;
             self.volumetric_ubo_is_disabled[fi] = true;
         }
-
-        let run_ao = self.params.ao_intensity > 0.001 && gi_ao_blend < 0.995;
         let run_dof = self.params.dof_focus_dist > 0.0 && self.params.dof_aperture > 0.001;
         let need_depth_read = run_ao || run_dof || run_volumetric;
         let run_bloom = self.params.bloom_intensity > 0.005;
@@ -5340,6 +5350,8 @@ impl VulkanLiveRenderer {
         }
         if let Some((_k, new_bvh)) = self.custom_bvh_builder.try_take() {
             self.custom_bvh = new_bvh;
+            self.local_shadow_dirty = true;
+            self.shadow_dirty = true;
         }
 
         self.scratch_selected_custom_outlines.clear();
@@ -6651,6 +6663,7 @@ impl VulkanLiveRenderer {
                                 d_bucket,
                                 b.cull_mode.sort_key(),
                                 batch_slots[idx].0,
+                                idx,
                             )
                         });
                         let mut bound_pipe: Option<vk::Pipeline> = None;
@@ -6795,8 +6808,8 @@ impl VulkanLiveRenderer {
                         ));
                     }
                     self.scratch_visible_custom_draws.sort_unstable_by_key(
-                        |&(alpha_mode, dist_bucket, cull_key, slot, mesh_ptr, _)| {
-                            (alpha_mode, dist_bucket, cull_key, slot, mesh_ptr)
+                        |&(alpha_mode, dist_bucket, cull_key, slot, mesh_ptr, obj_idx)| {
+                            (alpha_mode, dist_bucket, cull_key, slot, mesh_ptr, obj_idx)
                         },
                     );
                     let opaque_custom_count = self
@@ -8248,6 +8261,12 @@ impl VulkanLiveRenderer {
             } else {
                 hash_sdfgi_geometry_only(&self.params)
             };
+            let geom_hash = geom_hash
+                ^ (self.texture_cache.cached_count() as u64)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let geom_hash = geom_hash
+                ^ (self.texture_cache.cached_count() as u64)
+                    .wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let key = hash_sdfgi_scene_fast(
                 &self.params,
                 geom_hash,
@@ -9427,7 +9446,9 @@ fn extract_sdf_triangles(mesh: &CpuMesh) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
                 let p1 = Vec3::from_array(mesh.positions[i1]);
                 let p2 = Vec3::from_array(mesh.positions[i2]);
                 let area_sq = (p1 - p0).cross(p2 - p0).length_squared();
-                weighted.push((i0, i1, i2, area_sq));
+                if area_sq.is_finite() {
+                    weighted.push((i0, i1, i2, area_sq));
+                }
             }
         }
         if weighted.len() > MAX_SDF_TRIS {
@@ -11365,18 +11386,25 @@ fn find_memory_type(
     properties: vk::MemoryPropertyFlags,
 ) -> Result<u32, RenderError> {
     let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    let forbid_lazy = !properties.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED);
     let preferred = properties | vk::MemoryPropertyFlags::DEVICE_LOCAL;
     for i in 0..mem_props.memory_type_count {
         let supported = (type_filter & (1 << i)) != 0;
         let flags = mem_props.memory_types[i as usize].property_flags;
-        if supported && flags.contains(preferred) {
+        if supported
+            && flags.contains(preferred)
+            && (!forbid_lazy || !flags.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED))
+        {
             return Ok(i);
         }
     }
     for i in 0..mem_props.memory_type_count {
         let supported = (type_filter & (1 << i)) != 0;
         let flags = mem_props.memory_types[i as usize].property_flags;
-        if supported && flags.contains(properties) {
+        if supported
+            && flags.contains(properties)
+            && (!forbid_lazy || !flags.contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED))
+        {
             return Ok(i);
         }
     }
@@ -12609,9 +12637,15 @@ fn create_shadow_render_pass_load(
         vk::SubpassDependency::default()
             .src_subpass(vk::SUBPASS_EXTERNAL)
             .dst_subpass(0)
-            .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+            .src_stage_mask(
+                vk::PipelineStageFlags::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS,
+            )
             .dst_stage_mask(vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS)
-            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
+            )
             .dst_access_mask(
                 vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
                     | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE,
