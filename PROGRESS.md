@@ -90,6 +90,14 @@
     - Upgraded GPU `sdfgi_evaluate` from 1-tap hardware trilinear to true 8-corner DDGI cage evaluation via exact `textureLoad` with relocated probe positions, smooth backface wrap, Chebyshev variance visibility, SDF segment wall-occlusion, crush threshold, and valid-probe fallback; raised `sdfgi_sample_ao` floor to `0.52`.
     - Exposed every GI parameter in the Properties panel (`Rays Per Probe`, `Bounce Intensity`, `Contact AO`, `Bounces`, `Probe Density` up to `24`, `Voxel Grid` up to `128`, `Volume Extent` up to `80m`, `Sky Bounce`, `Emissive Boost`, `Normal Bias`, `View Bias`, `Bleed Reduction`, `Probe Relocation`, `Glossy GI`, `Glossy Cutoff`, `Glossy Steps`, `Update Delay`) with full backwards-compatible `serde(default)` serialization.
 
+- [x] `TESTED` (Phase 10 — GoyGI 3-Band Channel-Wise L1 SH Volume Port, 409/409 workspace lib tests, `aarch64-linux-android` check green, **0** code comments):
+  - **Root Cause Fixed**: Phase 9's 8-corner per-pixel DDGI `textureLoad` loop issued ~56 texture fetches/pixel (dropping Android FPS from 30 → 10) and its SDF segment occlusion + Chebyshev weights crushed floors, walls, and exteriors to pitch black.
+  - **GoyGI Storage & Baker (`sdfgi.rs`, `vulkan_live.rs`, `model.rs`)**:
+    - Replaced the 5-band probe atlas (`40 bytes/probe`) with GoyGI's exact 3-band channel-wise `RGBA16F` L1 SH layout (`24 bytes/probe`, 40% less probe VRAM): Band 0 `R: (A_r, Bx_r, By_r, Bz_r)`, Band 1 `G`, Band 2 `B` storing `E / π`.
+    - Added per-voxel deterministic jittered Spherical Fibonacci rays (eliminating directional banding across adjacent probes), GoyGI's 2D downward `roof_map`, wall-aware 6-neighbour spatial denoising (`dw = 0.35`), and GoyGI's indoor-first solid-cell neighbour fill (6 face-adjacent indoor neighbours → 12 diagonal indoor neighbours → outdoor neighbours).
+  - **GoyGI Fragment Evaluator (`pbr_shader.rs`)**:
+    - Replaced the 56-fetch 8-corner loop in `sdfgi_evaluate` with GoyGI's 3-fetch `C⁰` hardware trilinear sampler (`textureSampleLevel` with exact texel-center mapping and Z band isolation) plus continuous `smoothstep` leak attenuation (`1.0 - smoothstep(0.35, 0.85, occ) * (bleed_red * 0.78)`) using 1–2 SDF taps without warping sample coordinates.
+
 ### Next Step
 - Push `feat/phase5-model-import-hardening` for GitHub Actions CI + Android APK build, then run on-device verification on MediaTek Helio G85 / ARM Mali-G52 MC2.
 

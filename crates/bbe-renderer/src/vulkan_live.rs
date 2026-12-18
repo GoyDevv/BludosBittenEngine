@@ -2618,7 +2618,7 @@ impl VulkanLiveRenderer {
             &instance,
             physical_device,
             &device,
-            [2, 2, 10],
+            [2, 2, 6],
             vk::Format::R16G16B16A16_SFLOAT,
         )?;
         upload_image_3d_data(
@@ -2628,13 +2628,13 @@ impl VulkanLiveRenderer {
             graphics_queue,
             command_pool,
             &probe_atlas_3d,
-            &[0u8; 32 * 10],
+            &[0u8; 32 * 6],
         )?;
         let probe_atlas_prev_3d = create_image_3d(
             &instance,
             physical_device,
             &device,
-            [2, 2, 10],
+            [2, 2, 6],
             vk::Format::R16G16B16A16_SFLOAT,
         )?;
         upload_image_3d_data(
@@ -2644,7 +2644,7 @@ impl VulkanLiveRenderer {
             graphics_queue,
             command_pool,
             &probe_atlas_prev_3d,
-            &[0u8; 32 * 10],
+            &[0u8; 32 * 6],
         )?;
 
         let shadow_sampler = create_shadow_sampler(&device)?;
@@ -8846,7 +8846,7 @@ impl VulkanLiveRenderer {
         let atlas_extent = [
             upload.probe_dims[0],
             upload.probe_dims[1],
-            upload.probe_dims[2] * 5,
+            upload.probe_dims[2] * 3,
         ];
         let same_probe_dims = self.probe_atlas_3d.extent == atlas_extent
             && self.probe_atlas_prev_3d.extent == atlas_extent;

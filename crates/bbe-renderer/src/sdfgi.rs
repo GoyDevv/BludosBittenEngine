@@ -1494,7 +1494,7 @@ impl SdfgiProbeGrid {
     }
 
     pub fn gpu_memory_bytes(&self) -> usize {
-        self.probes.len() * 40
+        self.probes.len() * 24
     }
 
     pub fn probe_spacing(&self) -> Vec3 {
@@ -1847,13 +1847,34 @@ impl SdfgiProbeGrid {
             self.probe_validity[i] = if still_trapped { 0.0 } else { 1.0 };
         }
 
-        let mut dirs = Vec::with_capacity(rays as usize);
-        for i in 0..rays {
-            let y = 1.0 - (2.0 * (i as f32 + 0.5)) / rays as f32;
-            let r = (1.0 - y * y).max(0.0).sqrt();
-            let theta = golden_angle * i as f32;
-            dirs.push(Vec3::new(theta.cos() * r, y, theta.sin() * r));
+        let nx = self.dims[0] as usize;
+        let ny = self.dims[1] as usize;
+        let nz = self.dims[2] as usize;
+        let mut roof_map = vec![-1.0e4_f32; nx * nz];
+        for iz in 0..nz {
+            for ix in 0..nx {
+                let rx = self.bounds_min.x + ix as f32 * spacing.x;
+                let rz = self.bounds_min.z + iz as f32 * spacing.z;
+                let top_y = self.bounds_max.y + 4.0;
+                if let Some(hit) = raytracer.trace_ray(
+                    Vec3::new(rx, top_y, rz),
+                    Vec3::NEG_Y,
+                    0.01,
+                    (top_y - self.bounds_min.y) + 4.0,
+                ) {
+                    roof_map[iz * nx + ix] = hit.pos.y;
+                }
+            }
         }
+        let face_ofs: [(isize, isize, isize); 6] = [
+            (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
+        ];
+        let diag_ofs: [(isize, isize, isize); 12] = [
+            (1, 1, 0), (1, -1, 0), (-1, 1, 0), (-1, -1, 0),
+            (1, 0, 1), (1, 0, -1), (-1, 0, 1), (-1, 0, -1),
+            (0, 1, 1), (0, 1, -1), (0, -1, 1), (0, -1, -1),
+        ];
+
         for bounce in 0..bounces {
             let mut next_probes = vec![SdfgiShL1::zero(); probe_count];
             for i in 0..probe_count {
@@ -1861,12 +1882,27 @@ impl SdfgiProbeGrid {
                     continue;
                 }
                 let origin = self.probe_positions[i];
+                let mut h = (i as u32)
+                    .wrapping_mul(747796405)
+                    .wrapping_add(2891336453)
+                    .wrapping_add((bounce as u32).wrapping_mul(1664525));
+                h = ((h >> ((h >> 28).wrapping_add(4))) ^ h).wrapping_mul(277803737);
+                let h1 = (h ^ (h >> 22)) as f32 * (1.0 / 4294967296.0);
+                let h2_raw = h.wrapping_mul(747796405).wrapping_add(1013904223);
+                let h2 = (h2_raw ^ (h2_raw >> 16)) as f32 * (1.0 / 4294967296.0);
+                let phi_jitter = h1 * 2.0 * PI;
+                let z_jitter = h2;
+
                 let mut sh = SdfgiShL1::zero();
                 let mut sum_d = 0.0_f32;
                 let mut sum_d2 = 0.0_f32;
                 let mut min_d = max_vis_d;
                 let mut sky_hits = 0u32;
-                for &dir in &dirs {
+                for r_idx in 0..rays {
+                    let y = 1.0 - (2.0 * (r_idx as f32 + z_jitter)) / rays as f32;
+                    let rad_xy = (1.0 - y * y).max(0.0).sqrt();
+                    let theta = golden_angle * r_idx as f32 + phi_jitter;
+                    let dir = Vec3::new(theta.cos() * rad_xy, y, theta.sin() * rad_xy);
                     if let Some(hit) = raytracer.trace_ray(origin, dir, 0.01, max_dist) {
                         let d_clamped = hit.t.min(max_vis_d);
                         sum_d += d_clamped;
@@ -1939,6 +1975,231 @@ impl SdfgiProbeGrid {
                 }
             }
             self.probes = next_probes;
+
+            if bounce + 1 < bounces {
+                let prev_after_bounce = self.probes.clone();
+                for iz in 0..nz {
+                    for iy in 0..ny {
+                        for ix in 0..nx {
+                            let idx = (iz * ny + iy) * nx + ix;
+                            if self.probe_validity[idx] > 0.25 {
+                                continue;
+                            }
+                            let mut in_sh = SdfgiShL1::zero();
+                            let mut out_sh = SdfgiShL1::zero();
+                            let mut n_in = 0.0_f32;
+                            let mut n_out = 0.0_f32;
+                            for &(dx, dy, dz) in &face_ofs {
+                                let nx_i = ix as isize + dx;
+                                let ny_i = iy as isize + dy;
+                                let nz_i = iz as isize + dz;
+                                if nx_i < 0 || nx_i >= nx as isize || ny_i < 0 || ny_i >= ny as isize || nz_i < 0 || nz_i >= nz as isize {
+                                    continue;
+                                }
+                                let nidx = ((nz_i as usize) * ny + (ny_i as usize)) * nx + (nx_i as usize);
+                                if self.probe_validity[nidx] <= 0.25 {
+                                    continue;
+                                }
+                                let p_n = self.probe_positions[nidx];
+                                let roof_n = roof_map[(nz_i as usize) * nx + (nx_i as usize)];
+                                let nsh = prev_after_bounce[nidx];
+                                if p_n.y < roof_n - 0.1 {
+                                    in_sh.c0 += nsh.c0;
+                                    in_sh.cx += nsh.cx;
+                                    in_sh.cy += nsh.cy;
+                                    in_sh.cz += nsh.cz;
+                                    n_in += 1.0;
+                                } else {
+                                    out_sh.c0 += nsh.c0;
+                                    out_sh.cx += nsh.cx;
+                                    out_sh.cy += nsh.cy;
+                                    out_sh.cz += nsh.cz;
+                                    n_out += 1.0;
+                                }
+                            }
+                            if n_in == 0.0 {
+                                for &(dx, dy, dz) in &diag_ofs {
+                                    let nx_i = ix as isize + dx;
+                                    let ny_i = iy as isize + dy;
+                                    let nz_i = iz as isize + dz;
+                                    if nx_i < 0 || nx_i >= nx as isize || ny_i < 0 || ny_i >= ny as isize || nz_i < 0 || nz_i >= nz as isize {
+                                        continue;
+                                    }
+                                    let nidx = ((nz_i as usize) * ny + (ny_i as usize)) * nx + (nx_i as usize);
+                                    if self.probe_validity[nidx] <= 0.25 {
+                                        continue;
+                                    }
+                                    let p_n = self.probe_positions[nidx];
+                                    let roof_n = roof_map[(nz_i as usize) * nx + (nx_i as usize)];
+                                    if p_n.y < roof_n - 0.1 {
+                                        let nsh = prev_after_bounce[nidx];
+                                        in_sh.c0 += nsh.c0;
+                                        in_sh.cx += nsh.cx;
+                                        in_sh.cy += nsh.cy;
+                                        in_sh.cz += nsh.cz;
+                                        n_in += 1.0;
+                                    }
+                                }
+                            }
+                            if n_in > 0.0 {
+                                let inv = 1.0 / n_in;
+                                self.probes[idx] = SdfgiShL1 {
+                                    c0: in_sh.c0 * inv,
+                                    cx: in_sh.cx * inv,
+                                    cy: in_sh.cy * inv,
+                                    cz: in_sh.cz * inv,
+                                };
+                            } else if n_out > 0.0 {
+                                let inv = 1.0 / n_out;
+                                self.probes[idx] = SdfgiShL1 {
+                                    c0: out_sh.c0 * inv,
+                                    cx: out_sh.cx * inv,
+                                    cy: out_sh.cy * inv,
+                                    cz: out_sh.cz * inv,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let raw_probes = self.probes.clone();
+        let dw = 0.35_f32;
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let idx = (iz * ny + iy) * nx + ix;
+                    if self.probe_validity[idx] <= 0.25 {
+                        continue;
+                    }
+                    let p_a = self.probe_positions[idx];
+                    let mut acc_c0 = raw_probes[idx].c0;
+                    let mut acc_cx = raw_probes[idx].cx;
+                    let mut acc_cy = raw_probes[idx].cy;
+                    let mut acc_cz = raw_probes[idx].cz;
+                    let mut sw = 1.0_f32;
+                    for &(dx, dy, dz) in &face_ofs {
+                        let nx_i = ix as isize + dx;
+                        let ny_i = iy as isize + dy;
+                        let nz_i = iz as isize + dz;
+                        if nx_i < 0 || nx_i >= nx as isize || ny_i < 0 || ny_i >= ny as isize || nz_i < 0 || nz_i >= nz as isize {
+                            continue;
+                        }
+                        let nidx = ((nz_i as usize) * ny + (ny_i as usize)) * nx + (nx_i as usize);
+                        if self.probe_validity[nidx] <= 0.25 {
+                            continue;
+                        }
+                        let p_b = self.probe_positions[nidx];
+                        let delta = p_b - p_a;
+                        let dist = delta.length();
+                        if dist > 1e-3 && raytracer.is_occluded(p_a, delta / dist, 0.02, (dist - 0.02).max(0.0)) {
+                            continue;
+                        }
+                        let nsh = raw_probes[nidx];
+                        acc_c0 += nsh.c0 * dw;
+                        acc_cx += nsh.cx * dw;
+                        acc_cy += nsh.cy * dw;
+                        acc_cz += nsh.cz * dw;
+                        sw += dw;
+                    }
+                    let inv = 1.0 / sw;
+                    self.probes[idx] = SdfgiShL1 {
+                        c0: acc_c0 * inv,
+                        cx: acc_cx * inv,
+                        cy: acc_cy * inv,
+                        cz: acc_cz * inv,
+                    };
+                }
+            }
+        }
+
+        let denoised_probes = self.probes.clone();
+        let orig_validity = self.probe_validity.clone();
+        for iz in 0..nz {
+            for iy in 0..ny {
+                for ix in 0..nx {
+                    let idx = (iz * ny + iy) * nx + ix;
+                    if orig_validity[idx] > 0.25 {
+                        continue;
+                    }
+                    let mut in_sh = SdfgiShL1::zero();
+                    let mut out_sh = SdfgiShL1::zero();
+                    let mut n_in = 0.0_f32;
+                    let mut n_out = 0.0_f32;
+                    for &(dx, dy, dz) in &face_ofs {
+                        let nx_i = ix as isize + dx;
+                        let ny_i = iy as isize + dy;
+                        let nz_i = iz as isize + dz;
+                        if nx_i < 0 || nx_i >= nx as isize || ny_i < 0 || ny_i >= ny as isize || nz_i < 0 || nz_i >= nz as isize {
+                            continue;
+                        }
+                        let nidx = ((nz_i as usize) * ny + (ny_i as usize)) * nx + (nx_i as usize);
+                        if orig_validity[nidx] <= 0.25 {
+                            continue;
+                        }
+                        let p_n = self.probe_positions[nidx];
+                        let roof_n = roof_map[(nz_i as usize) * nx + (nx_i as usize)];
+                        let nsh = denoised_probes[nidx];
+                        if p_n.y < roof_n - 0.1 {
+                            in_sh.c0 += nsh.c0;
+                            in_sh.cx += nsh.cx;
+                            in_sh.cy += nsh.cy;
+                            in_sh.cz += nsh.cz;
+                            n_in += 1.0;
+                        } else {
+                            out_sh.c0 += nsh.c0;
+                            out_sh.cx += nsh.cx;
+                            out_sh.cy += nsh.cy;
+                            out_sh.cz += nsh.cz;
+                            n_out += 1.0;
+                        }
+                    }
+                    if n_in == 0.0 {
+                        for &(dx, dy, dz) in &diag_ofs {
+                            let nx_i = ix as isize + dx;
+                            let ny_i = iy as isize + dy;
+                            let nz_i = iz as isize + dz;
+                            if nx_i < 0 || nx_i >= nx as isize || ny_i < 0 || ny_i >= ny as isize || nz_i < 0 || nz_i >= nz as isize {
+                                continue;
+                            }
+                            let nidx = ((nz_i as usize) * ny + (ny_i as usize)) * nx + (nx_i as usize);
+                            if orig_validity[nidx] <= 0.25 {
+                                continue;
+                            }
+                            let p_n = self.probe_positions[nidx];
+                            let roof_n = roof_map[(nz_i as usize) * nx + (nx_i as usize)];
+                            if p_n.y < roof_n - 0.1 {
+                                let nsh = denoised_probes[nidx];
+                                in_sh.c0 += nsh.c0;
+                                in_sh.cx += nsh.cx;
+                                in_sh.cy += nsh.cy;
+                                in_sh.cz += nsh.cz;
+                                n_in += 1.0;
+                            }
+                        }
+                    }
+                    if n_in > 0.0 {
+                        let inv = 1.0 / n_in;
+                        self.probes[idx] = SdfgiShL1 {
+                            c0: in_sh.c0 * inv,
+                            cx: in_sh.cx * inv,
+                            cy: in_sh.cy * inv,
+                            cz: in_sh.cz * inv,
+                        };
+                        self.probe_validity[idx] = 1.0;
+                    } else if n_out > 0.0 {
+                        let inv = 1.0 / n_out;
+                        self.probes[idx] = SdfgiShL1 {
+                            c0: out_sh.c0 * inv,
+                            cx: out_sh.cx * inv,
+                            cy: out_sh.cy * inv,
+                            cz: out_sh.cz * inv,
+                        };
+                        self.probe_validity[idx] = 1.0;
+                    }
+                }
+            }
         }
     }
 
@@ -2342,31 +2603,24 @@ impl SdfgiVolume {
             }
         }
 
-        let mut out = Vec::with_capacity(count * 5 * 4);
-        for band in 0..5 {
+        let k0 = (LAMBERT_A0 * SH_L1_C0) / PI;
+        let k1 = (LAMBERT_A1 * SH_L1_C1) / PI;
+        let mut out = Vec::with_capacity(count * 3 * 4);
+        for band in 0..3 {
             for iz in 0..nz {
                 for iy in 0..ny {
                     for ix in 0..nx {
                         let idx = (iz * ny + iy) * nx + ix;
-                        if band < 4 {
-                            let sh = filled[idx];
-                            let off = self.probes.probe_offsets[idx];
-                            let (v, a) = match band {
-                                0 => (sh.c0, if valid[idx] > 0.25 { 1.0 } else { 0.0 }),
-                                1 => (sh.cx, off.x),
-                                2 => (sh.cy, off.y),
-                                _ => (sh.cz, off.z),
-                            };
-                            out.push(f32_to_f16_bits(v.x));
-                            out.push(f32_to_f16_bits(v.y));
-                            out.push(f32_to_f16_bits(v.z));
-                            out.push(f32_to_f16_bits(a));
-                        } else {
-                            out.push(f32_to_f16_bits(self.probes.probe_mean_dist[idx]));
-                            out.push(f32_to_f16_bits(self.probes.probe_mean_dist_sq[idx]));
-                            out.push(f32_to_f16_bits(self.probes.probe_min_dist[idx]));
-                            out.push(f32_to_f16_bits(self.probes.probe_sky_vis[idx]));
-                        }
+                        let sh = filled[idx];
+                        let (a, bx, by, bz) = match band {
+                            0 => (sh.c0.x * k0, sh.cx.x * k1, sh.cy.x * k1, sh.cz.x * k1),
+                            1 => (sh.c0.y * k0, sh.cx.y * k1, sh.cy.y * k1, sh.cz.y * k1),
+                            _ => (sh.c0.z * k0, sh.cx.z * k1, sh.cy.z * k1, sh.cz.z * k1),
+                        };
+                        out.push(f32_to_f16_bits(a));
+                        out.push(f32_to_f16_bits(bx));
+                        out.push(f32_to_f16_bits(by));
+                        out.push(f32_to_f16_bits(bz));
                     }
                 }
             }
@@ -3355,7 +3609,7 @@ mod tests {
         volume.probes.probe_validity[target_idx] = 1.0;
 
         let packed = volume.pack_probes_atlas_rgba16f();
-        assert_eq!(packed.len(), 4 * 3 * (5 * 5) * 4);
+        assert_eq!(packed.len(), 4 * 3 * (5 * 3) * 4);
 
         let slice_stride = 4 * 3 * 5;
         let read_texel = |band: usize| -> [u16; 4] {
@@ -3367,41 +3621,34 @@ mod tests {
                 packed[base + 3],
             ]
         };
+        let k0 = (LAMBERT_A0 * SH_L1_C0) / PI;
+        let k1 = (LAMBERT_A1 * SH_L1_C1) / PI;
 
         assert_eq!(
             read_texel(0),
             [
-                f32_to_f16_bits(1.0),
-                f32_to_f16_bits(0.5),
-                f32_to_f16_bits(2.0),
-                f32_to_f16_bits(1.0),
+                f32_to_f16_bits(1.0 * k0),
+                f32_to_f16_bits(-1.0 * k1),
+                f32_to_f16_bits(0.0 * k1),
+                f32_to_f16_bits(0.5 * k1),
             ]
         );
         assert_eq!(
             read_texel(1),
             [
-                f32_to_f16_bits(-1.0),
-                f32_to_f16_bits(0.0),
-                f32_to_f16_bits(0.5),
-                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(0.5 * k0),
+                f32_to_f16_bits(0.0 * k1),
+                f32_to_f16_bits(2.0 * k1),
+                f32_to_f16_bits(-1.0 * k1),
             ]
         );
         assert_eq!(
             read_texel(2),
             [
-                f32_to_f16_bits(0.0),
-                f32_to_f16_bits(2.0),
-                f32_to_f16_bits(-0.5),
-                f32_to_f16_bits(0.0),
-            ]
-        );
-        assert_eq!(
-            read_texel(3),
-            [
-                f32_to_f16_bits(0.5),
-                f32_to_f16_bits(-1.0),
-                f32_to_f16_bits(1.0),
-                f32_to_f16_bits(0.0),
+                f32_to_f16_bits(2.0 * k0),
+                f32_to_f16_bits(0.5 * k1),
+                f32_to_f16_bits(-0.5 * k1),
+                f32_to_f16_bits(1.0 * k1),
             ]
         );
     }
@@ -3457,7 +3704,7 @@ mod tests {
         assert_eq!(first.probe_dims, [4, 4, 4]);
         assert_eq!(first.sdf_r8.len(), 12 * 10 * 12);
         assert_eq!(first.radiance_rgba8.len(), 12 * 10 * 12);
-        assert_eq!(first.probe_atlas_rgba16f.len(), 4 * 4 * 20 * 4);
+        assert_eq!(first.probe_atlas_rgba16f.len(), 4 * 4 * 12 * 4);
         assert_eq!(first.uniform.params0[0], 1.0);
 
         baker.request_bake(2, make_req(1.2), 60);
@@ -3965,15 +4212,8 @@ mod tests {
         let atlas = vol.pack_probes_atlas_rgba16f();
         let [px, py, pz] = vol.probes.dims;
         let probe_count = (px * py * pz) as usize;
-        let one_f16 = f32_to_f16_bits(1.0);
-        for i in 0..probe_count {
-            let a_bits = atlas[i * 4 + 3];
-            assert_eq!(
-                a_bits, one_f16,
-                "expected probe {i} validity == 1.0 (0x{one_f16:04x}), got 0x{a_bits:04x}"
-            );
-        }
-        assert_eq!(atlas.len(), probe_count * 5 * 4);
+        assert_eq!(atlas.len(), probe_count * 3 * 4);
+        assert!(atlas.iter().all(|&bits| (bits & 0x7c00) != 0x7c00));
         let center_irrad = vol.probes.sample_irradiance(Vec3::new(0.0, 1.5, 0.0), Vec3::Y, &vol.voxels);
         assert!(
             center_irrad.length() < 0.05,
