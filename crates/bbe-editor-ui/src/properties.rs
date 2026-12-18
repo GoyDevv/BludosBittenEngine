@@ -6594,7 +6594,7 @@ mod properties_tests {
         assert!(texts_on.iter().any(|t| t == "Preset"));
         assert!(texts_on.iter().any(|t| t == "High"));
         assert!(texts_on.iter().any(|t| t == "Est. VRAM"));
-        assert!(texts_on.iter().any(|t| t == "506 KB"));
+        assert!(texts_on.iter().any(|t| t == "466 KB"));
         assert!(texts_on.iter().any(|t| t == "Bounce Intensity"));
         assert!(texts_on.iter().any(|t| t == "Contact AO"));
         assert!(texts_on.iter().any(|t| t == "Bounces"));
