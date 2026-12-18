@@ -1711,8 +1711,32 @@ pub fn render_explorer_card_with_state(
                     let mut content_w = viewport_w;
                     let font_id = FontId::proportional(10.5);
                     let multi_extra = if state.multi_select_mode { 20.0 } else { 0.0 };
+                    let mut top_candidates: [(f32, usize); 3] = [(-1.0, 0); 3];
+                    for (ri, row) in flat_rows.iter().enumerate() {
+                        if let Some(node) = cache.node(&studio.scene, row.id) {
+                            let indent_px = if row.depth > 0 {
+                                ((row.depth as f32) * 8.0).min(48.0)
+                            } else {
+                                0.0
+                            };
+                            let est_w = indent_px + (node.name.len() as f32) * 6.5;
+                            if est_w > top_candidates[2].0 {
+                                top_candidates[2] = (est_w, ri);
+                                if top_candidates[2].0 > top_candidates[1].0 {
+                                    top_candidates.swap(1, 2);
+                                }
+                                if top_candidates[1].0 > top_candidates[0].0 {
+                                    top_candidates.swap(0, 1);
+                                }
+                            }
+                        }
+                    }
                     ui.fonts(|f| {
-                        for row in &flat_rows {
+                        for &(est_w, ri) in &top_candidates {
+                            if est_w < 0.0 {
+                                continue;
+                            }
+                            let row = &flat_rows[ri];
                             if let Some(node) = cache.node(&studio.scene, row.id) {
                                 let indent_px = if row.depth > 0 {
                                     ((row.depth as f32) * 8.0).min(48.0)

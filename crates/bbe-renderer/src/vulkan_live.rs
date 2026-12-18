@@ -34,7 +34,7 @@ use crate::skybox::{
     AtmosphereParams, AtmosphereUniform, SKYBOX_LUT_WGSL, bake_atmosphere_sh,
     evaluate_sky_radiance,
 };
-use crate::vulkan::{pick_pre_transform, select_depth_format, select_present_mode};
+use crate::vulkan::{pick_pre_transform, select_depth_format, select_present_mode, select_present_mode_mobile};
 use crate::{BackendKind, RenderBackend, RenderError, compile_wgsl};
 use ash::vk;
 use bbe_core::{Mat4, Quat, Vec3, Vec4};
@@ -11285,7 +11285,11 @@ fn create_swapchain_bundle(
         surface_loader.get_physical_device_surface_present_modes(physical_device, surface)
     }
     .unwrap_or_default();
-    let present_mode = select_present_mode(&present_modes);
+    let present_mode = if cfg!(target_os = "android") {
+        select_present_mode_mobile(&present_modes)
+    } else {
+        select_present_mode(&present_modes)
+    };
 
     let swapchain_ci = vk::SwapchainCreateInfoKHR::default()
         .surface(surface)
@@ -11361,12 +11365,18 @@ fn find_memory_type(
     properties: vk::MemoryPropertyFlags,
 ) -> Result<u32, RenderError> {
     let mem_props = unsafe { instance.get_physical_device_memory_properties(physical_device) };
+    let preferred = properties | vk::MemoryPropertyFlags::DEVICE_LOCAL;
     for i in 0..mem_props.memory_type_count {
         let supported = (type_filter & (1 << i)) != 0;
-        let has_props = mem_props.memory_types[i as usize]
-            .property_flags
-            .contains(properties);
-        if supported && has_props {
+        let flags = mem_props.memory_types[i as usize].property_flags;
+        if supported && flags.contains(preferred) {
+            return Ok(i);
+        }
+    }
+    for i in 0..mem_props.memory_type_count {
+        let supported = (type_filter & (1 << i)) != 0;
+        let flags = mem_props.memory_types[i as usize].property_flags;
+        if supported && flags.contains(properties) {
             return Ok(i);
         }
     }

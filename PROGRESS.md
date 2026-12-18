@@ -1,6 +1,6 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 Complete — Interactive 3D Vulkan Editor, Live `.bb` Playtest & 16 KB `.bbpak` Exporter (`TESTED` Locally — 81/81 Tests)
+## Current Status: M0–M5 + Perf Phases 1–4 Complete (`TESTED` Locally — 398/398 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
@@ -38,6 +38,11 @@
   - Upgraded `VOLUMETRIC_MARCH_WGSL` to hardware `LINEAR` `sampler_comparison` (`textureSampleCompareLevel`) bound to `shadow_compare_sampler`, animated IGN raymarch jitter via `near_far_ortho.w`, and scaled volumetric fog ambient by sky SH DC irradiance (`sh_irradiance[0]`) so night fog stays dark and sunset/day fog matches sky tint.
   - Replaced bilinear `textureSampleLevel` fetches in `VOLUMETRIC_BLUR_WGSL` and silhouette edges of `POSTFX_WGSL::upsample_volumetric_fog` with integer `textureLoad` + nearest-depth corner fallback to eliminate halo bleeding around roofs and walls.
 
+- [x] `TESTED` (Phase 4 — Android Thermal/Memory & Editor UI Churn, 398/398 workspace lib tests):
+  - Added `select_present_mode_mobile` preferring `FIFO` on Android for thermal-safe vsync pacing on Mali-G52 instead of uncapped `MAILBOX` burning battery and throttling clocks.
+  - Upgraded `find_memory_type` with a two-pass preference favoring `DEVICE_LOCAL` + required host-visible properties first (zero-copy `DEVICE_LOCAL` UMA buffers on Mali-G52) before falling back to non-local host memory.
+  - Replaced per-frame `f.layout_no_wrap` across all `flat_rows` in `explorer.rs` (237 glyph shapings/frame) with an allocation-free O(N) top-3 widest-row prefilter shaping at most 3 rows per frame.
+
 ### Unverified / Remaining
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
-- `UNVERIFIED`: Remote GitHub push from sandbox (awaiting `GoyDevv/BludosBittenEngine` in MCP `ALLOWED_REPOS`).
+- `UNVERIFIED`: Remote GitHub push from sandbox (awaiting user confirmation for private repo `GoyDevv/BludosBittenEngine`).
