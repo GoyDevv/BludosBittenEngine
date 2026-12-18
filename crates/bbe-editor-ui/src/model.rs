@@ -1488,11 +1488,24 @@ impl AnimationClipEntry {
         }
     }
 
+    pub fn sanitize_non_finite_floats(&mut self) {
+        sanitize_f32(&mut self.duration_secs, 0.0);
+        for track in &mut self.tracks {
+            for kf in &mut track.keyframes {
+                sanitize_f32_slice(&mut kf.position, 0.0);
+                sanitize_f32_slice(&mut kf.rotation_deg, 0.0);
+                sanitize_f32_slice(&mut kf.scale, 1.0);
+            }
+        }
+    }
+
     pub fn save_anim_file(&self, path: &Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
         }
-        let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        let mut sanitized = self.clone();
+        sanitized.sanitize_non_finite_floats();
+        let json = serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())?;
         bbe_engine::write_atomic_bytes(path, json.as_bytes())
             .map_err(|e| format!("write .anim failed: {e}"))
     }
@@ -2126,6 +2139,187 @@ pub struct SceneNode {
     pub custom_properties: std::collections::BTreeMap<String, String>,
 }
 
+fn sanitize_f32(v: &mut f32, default: f32) {
+    if !v.is_finite() {
+        *v = default;
+    }
+}
+
+fn sanitize_f32_slice(slice: &mut [f32], default: f32) {
+    for v in slice {
+        if !v.is_finite() {
+            *v = default;
+        }
+    }
+}
+
+fn sanitize_mat4(mat: &mut [f32; 16]) {
+    let identity = default_identity_mat4();
+    for (v, fallback) in mat.iter_mut().zip(identity.iter()) {
+        if !v.is_finite() {
+            *v = *fallback;
+        }
+    }
+}
+
+fn sanitize_material_props(m: &mut MaterialProps) {
+    sanitize_f32_slice(&mut m.base_color, 1.0);
+    sanitize_f32(&mut m.metallic, 0.0);
+    sanitize_f32(&mut m.roughness, 0.5);
+    sanitize_f32(&mut m.emissive, 0.0);
+    sanitize_f32(&mut m.ao_strength, 1.0);
+    sanitize_f32_slice(&mut m.emission_color, 0.0);
+    sanitize_f32(&mut m.emission_strength, 0.0);
+    sanitize_f32(&mut m.opacity, 1.0);
+    sanitize_f32(&mut m.alpha_cutoff, 0.5);
+    sanitize_f32_slice(&mut m.uv_scale, 1.0);
+    sanitize_f32_slice(&mut m.uv_offset, 0.0);
+    sanitize_f32(&mut m.normal_scale, 1.0);
+    sanitize_f32(&mut m.specular, 0.5);
+}
+
+impl SceneNode {
+    pub fn sanitize_non_finite_floats(&mut self) {
+        sanitize_f32_slice(&mut self.transform.position, 0.0);
+        sanitize_f32_slice(&mut self.transform.rotation_deg, 0.0);
+        sanitize_f32_slice(&mut self.transform.scale, 1.0);
+        if let Some(ref mut mat) = self.geometry.material_override {
+            sanitize_material_props(mat);
+        }
+        sanitize_f32(&mut self.geometry.transparency, 0.0);
+        sanitize_f32(&mut self.geometry.visibility_range_begin, 0.0);
+        sanitize_f32(&mut self.geometry.visibility_range_end, 0.0);
+        sanitize_f32(&mut self.geometry.lod_bias, 1.0);
+        sanitize_f32(&mut self.geometry.extra_cull_margin, 0.0);
+        sanitize_material_props(&mut self.material);
+        sanitize_f32_slice(&mut self.collider.size, 1.0);
+        sanitize_f32(&mut self.collider.radius, 0.5);
+        sanitize_f32(&mut self.collider.height, 1.0);
+        sanitize_f32_slice(&mut self.collider.offset, 0.0);
+        sanitize_f32(&mut self.collider.friction, 0.5);
+        sanitize_f32(&mut self.physics.mass, 1.0);
+        sanitize_f32(&mut self.physics.restitution, 0.0);
+        sanitize_f32(&mut self.physics.gravity_scale, 1.0);
+        sanitize_f32(&mut self.physics.linear_damping, 0.0);
+        sanitize_f32(&mut self.physics.angular_damping, 0.0);
+        sanitize_f32_slice(&mut self.light.color, 1.0);
+        sanitize_f32(&mut self.light.intensity, 1.0);
+        sanitize_f32(&mut self.light.range, 10.0);
+        sanitize_f32(&mut self.light.spot_angle_deg, 45.0);
+        sanitize_f32(&mut self.light.shadow_bias, 0.0);
+        sanitize_f32(&mut self.light.shadow_distance, 0.0);
+        sanitize_f32(&mut self.camera.fov_deg, 60.0);
+        sanitize_f32(&mut self.camera.near_clip, 0.1);
+        sanitize_f32(&mut self.camera.far_clip, 1000.0);
+        sanitize_f32(&mut self.camera.ortho_size, 10.0);
+        sanitize_f32_slice(&mut self.camera.clear_color, 0.0);
+        sanitize_f32_slice(&mut self.trigger.half_extents, 1.0);
+        sanitize_f32(&mut self.audio.volume, 1.0);
+        sanitize_f32(&mut self.audio.pitch, 1.0);
+        sanitize_f32(&mut self.audio.max_distance, 25.0);
+        sanitize_f32(&mut self.audio.min_distance, 1.0);
+        sanitize_f32(&mut self.audio.spatial_blend, 1.0);
+        sanitize_f32_slice(&mut self.node_2d.position, 0.0);
+        sanitize_f32(&mut self.node_2d.rotation_deg, 0.0);
+        sanitize_f32_slice(&mut self.node_2d.size, 1.0);
+        sanitize_f32_slice(&mut self.node_2d.color, 1.0);
+        sanitize_f32(&mut self.node_2d.mass, 1.0);
+        sanitize_f32(&mut self.node_2d.gravity_scale, 1.0);
+        sanitize_f32_slice(&mut self.node_2d.velocity, 0.0);
+        sanitize_f32(&mut self.node_2d.camera_zoom, 1.0);
+        sanitize_f32_slice(&mut self.tilemap_2d.origin, 0.0);
+        sanitize_f32(&mut self.tilemap_2d.tile_size, 1.0);
+        sanitize_f32_slice(&mut self.tilemap_2d.color, 1.0);
+        sanitize_f32(&mut self.particles.emission_rate, 0.0);
+        sanitize_f32(&mut self.particles.lifetime, 1.0);
+        sanitize_f32(&mut self.particles.speed, 0.0);
+        sanitize_f32(&mut self.particles.size, 1.0);
+        sanitize_f32(&mut self.particles.spread_deg, 0.0);
+        sanitize_f32(&mut self.particles.gravity, 0.0);
+        sanitize_f32_slice(&mut self.particles.color, 1.0);
+        sanitize_f32(&mut self.particles.flipbook_fps, 0.0);
+        sanitize_f32_slice(&mut self.decal.color, 1.0);
+        sanitize_f32(&mut self.decal.opacity, 1.0);
+        sanitize_f32_slice(&mut self.decal.size, 1.0);
+        sanitize_f32(&mut self.decal.fade_angle_deg, 0.0);
+        sanitize_f32_slice(&mut self.reflection_probe.box_size, 1.0);
+        sanitize_f32(&mut self.reflection_probe.intensity, 1.0);
+        sanitize_f32(&mut self.reflection_probe.blend_distance, 0.0);
+        sanitize_f32(&mut self.bone.length, 0.25);
+        sanitize_f32_slice(&mut self.bone.bind_position, 0.0);
+        sanitize_f32_slice(&mut self.bone.bind_rotation_deg, 0.0);
+        sanitize_f32_slice(&mut self.bone.bind_scale, 1.0);
+        sanitize_mat4(&mut self.bone.inverse_bind_matrix);
+        sanitize_f32(&mut self.animation_player.speed_scale, 1.0);
+        sanitize_f32(&mut self.animation_player.blend_time, 0.0);
+        for clip in &mut self.animation_player.clips {
+            clip.sanitize_non_finite_floats();
+        }
+        sanitize_f32(&mut self.character_body.capsule_radius, 0.5);
+        sanitize_f32(&mut self.character_body.capsule_height, 1.8);
+        sanitize_f32(&mut self.character_body.move_speed, 0.0);
+        sanitize_f32(&mut self.character_body.sprint_multiplier, 1.0);
+        sanitize_f32(&mut self.character_body.jump_velocity, 0.0);
+        sanitize_f32(&mut self.character_body.gravity_scale, 1.0);
+        sanitize_f32(&mut self.character_body.max_slope_deg, 45.0);
+        sanitize_f32(&mut self.character_body.step_height, 0.0);
+        sanitize_f32_slice(&mut self.joint.axis, 0.0);
+        sanitize_f32(&mut self.joint.lower_limit, 0.0);
+        sanitize_f32(&mut self.joint.upper_limit, 0.0);
+        sanitize_f32(&mut self.joint.stiffness, 0.0);
+        sanitize_f32(&mut self.joint.damping, 0.0);
+        sanitize_f32(&mut self.joint.break_force, 0.0);
+        sanitize_f32(&mut self.spawn_point.spawn_radius, 0.0);
+        sanitize_f32(&mut self.spawn_point.facing_yaw_deg, 0.0);
+        sanitize_f32_slice(&mut self.navigation_region.bounds_size, 1.0);
+        sanitize_f32(&mut self.navigation_region.agent_radius, 0.5);
+        sanitize_f32(&mut self.navigation_region.agent_height, 1.8);
+        sanitize_f32(&mut self.navigation_region.max_slope_deg, 45.0);
+        sanitize_f32(&mut self.navigation_region.max_climb, 0.0);
+        sanitize_f32(&mut self.navigation_region.cell_size, 0.25);
+        sanitize_f32(&mut self.audio_listener.master_gain, 1.0);
+        sanitize_f32(&mut self.audio_listener.doppler_scale, 1.0);
+        sanitize_f32(&mut self.billboard.font_size, 14.0);
+        sanitize_f32_slice(&mut self.billboard.color, 1.0);
+        sanitize_f32(&mut self.billboard.max_distance, 0.0);
+        sanitize_f32(&mut self.terrain.size_x, 1.0);
+        sanitize_f32(&mut self.terrain.size_z, 1.0);
+        sanitize_f32(&mut self.terrain.max_height, 1.0);
+        sanitize_f32_slice(&mut self.water_volume.size, 1.0);
+        sanitize_f32_slice(&mut self.water_volume.shallow_color, 0.0);
+        sanitize_f32_slice(&mut self.water_volume.deep_color, 0.0);
+        sanitize_f32(&mut self.water_volume.clarity, 1.0);
+        sanitize_f32(&mut self.water_volume.wave_height, 0.0);
+        sanitize_f32(&mut self.water_volume.wave_speed, 0.0);
+        sanitize_f32(&mut self.water_volume.buoyancy_density, 1.0);
+        sanitize_f32(&mut self.water_volume.drag, 0.0);
+        sanitize_f32(&mut self.spline.tension, 0.0);
+        for pt in &mut self.spline.points {
+            sanitize_f32_slice(pt, 0.0);
+        }
+        sanitize_f32_slice(&mut self.fog_volume.extents, 1.0);
+        sanitize_f32(&mut self.fog_volume.density, 0.0);
+        sanitize_f32_slice(&mut self.fog_volume.albedo, 1.0);
+        sanitize_f32_slice(&mut self.fog_volume.emission, 0.0);
+        sanitize_f32(&mut self.fog_volume.edge_fade, 0.0);
+        sanitize_f32_slice(&mut self.occluder.extents, 1.0);
+        sanitize_f32_slice(&mut self.wind_zone.direction, 0.0);
+        sanitize_f32(&mut self.wind_zone.strength, 0.0);
+        sanitize_f32(&mut self.wind_zone.turbulence, 0.0);
+        sanitize_f32(&mut self.wind_zone.gust_frequency, 0.0);
+        sanitize_f32(&mut self.wind_zone.radius, 0.0);
+        sanitize_f32(&mut self.area_light.width, 1.0);
+        sanitize_f32(&mut self.area_light.height, 1.0);
+        sanitize_f32(&mut self.area_light.specular_scale, 1.0);
+        sanitize_f32(&mut self.ui.offset_x_pct, 0.0);
+        sanitize_f32(&mut self.ui.offset_y_pct, 0.0);
+        sanitize_f32(&mut self.ui.width_pct, 0.0);
+        sanitize_f32(&mut self.ui.height_pct, 0.0);
+        sanitize_f32(&mut self.ui.value, 0.0);
+        sanitize_f32_slice(&mut self.ui.color, 1.0);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ImportProgressState {
     pub active: bool,
@@ -2724,6 +2918,12 @@ impl Default for ProjectSettings {
 }
 
 impl ProjectSettings {
+    pub fn sanitize_non_finite_floats(&mut self) {
+        sanitize_f32(&mut self.shadow_distance, default_shadow_distance());
+        sanitize_f32(&mut self.shadow_bias, default_shadow_bias());
+        sanitize_f32(&mut self.gravity_y, -9.81);
+    }
+
     pub fn ensure_physics_layers_initialized(&mut self) {
         if self.physics_layer_names.len() < PHYSICS_LAYER_COUNT {
             let defaults = default_physics_layer_names();
@@ -2958,8 +3158,52 @@ impl SceneDocument {
         })
     }
 
+    pub fn sanitize_non_finite_floats(&mut self) {
+        sanitize_f32(&mut self.environment.time_of_day, 10.5);
+        sanitize_f32(&mut self.environment.turbidity, 2.0);
+        sanitize_f32(&mut self.environment.atmosphere, 0.45);
+        sanitize_f32(&mut self.environment.sun_angle, 38.0);
+        sanitize_f32(&mut self.environment.exposure, 0.95);
+        sanitize_f32_slice(&mut self.environment.fog_color, 0.0);
+        sanitize_f32(&mut self.environment.fog_density, 0.0);
+        sanitize_f32(&mut self.environment.volumetric_fog.density, 0.0);
+        sanitize_f32(&mut self.environment.volumetric_fog.anisotropy, 0.0);
+        sanitize_f32(&mut self.environment.volumetric_fog.shaft_intensity, 0.0);
+        sanitize_f32(&mut self.environment.volumetric_fog.max_distance, 0.0);
+        sanitize_f32(&mut self.environment.volumetric_fog.height_falloff, 0.0);
+        sanitize_f32_slice(&mut self.environment.volumetric_fog.color, 1.0);
+        sanitize_f32(&mut self.post_process.exposure, 1.0);
+        sanitize_f32(&mut self.post_process.contrast, 1.0);
+        sanitize_f32(&mut self.post_process.saturation, 1.0);
+        sanitize_f32(&mut self.post_process.bloom_intensity, 0.0);
+        sanitize_f32(&mut self.post_process.bloom_threshold, 1.0);
+        sanitize_f32(&mut self.post_process.vignette_intensity, 0.0);
+        sanitize_f32(&mut self.post_process.vignette_smoothness, 0.5);
+        sanitize_f32(&mut self.post_process.ao_intensity, 0.0);
+        sanitize_f32(&mut self.post_process.ao_radius, 0.5);
+        sanitize_f32(&mut self.post_process.ao_bias, 0.0);
+        sanitize_f32(&mut self.post_process.ao_power, 1.0);
+        sanitize_f32(&mut self.post_process.chroma_intensity, 0.0);
+        sanitize_f32(&mut self.post_process.grain_intensity, 0.0);
+        sanitize_f32(&mut self.post_process.dof_focus_dist, 10.0);
+        sanitize_f32(&mut self.post_process.dof_aperture, 0.0);
+        sanitize_f32(&mut self.post_process.temperature, 0.0);
+        sanitize_f32(&mut self.post_process.tint, 0.0);
+        sanitize_f32(&mut self.post_process.motion_blur_intensity, 0.0);
+        sanitize_f32(&mut self.post_process.motion_blur_shutter, 0.0);
+        sanitize_f32(&mut self.post_process.sharpen_strength, 0.0);
+        for pass in &mut self.post_process.custom_passes {
+            sanitize_f32_slice(&mut pass.params, 0.0);
+        }
+        for node in &mut self.nodes {
+            node.sanitize_non_finite_floats();
+        }
+    }
+
     pub fn to_json_pretty(&self) -> Result<String, String> {
-        serde_json::to_string_pretty(self).map_err(|e| e.to_string())
+        let mut sanitized = self.clone();
+        sanitized.sanitize_non_finite_floats();
+        serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())
     }
 
     pub fn default_3d() -> Self {
@@ -4051,6 +4295,7 @@ fn scene_content_eq(a: &SceneDocument, b: &SceneDocument) -> bool {
         && a.environment == b.environment
         && a.post_process == b.post_process
         && a.nodes == b.nodes
+        && a.occupied_anim_ids == b.occupied_anim_ids
 }
 
 #[derive(Clone, Debug, Default)]
@@ -4999,7 +5244,9 @@ impl StorageManager {
     ) -> Result<(), String> {
         let dir = self.project_dir(project);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+        let mut sanitized = settings.clone();
+        sanitized.sanitize_non_finite_floats();
+        let json = serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())?;
         Self::write_atomic(&dir.join("project.json"), &json)
     }
 
@@ -5016,7 +5263,9 @@ impl StorageManager {
         let dir = self.scenes_dir(project);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let safe = Self::sanitize_name(scene_name);
-        let json = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
+        let mut sanitized = doc.clone();
+        sanitized.sanitize_non_finite_floats();
+        let json = serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())?;
         Self::write_atomic(&dir.join(format!("{safe}.json")), &json)?;
         self.touch_project_updated(project);
         Ok(())
@@ -5076,7 +5325,9 @@ impl StorageManager {
         let dir = self.prefabs_dir(project);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let safe = Self::sanitize_name(name);
-        let json = serde_json::to_string_pretty(node).map_err(|e| e.to_string())?;
+        let mut sanitized = node.clone();
+        sanitized.sanitize_non_finite_floats();
+        let json = serde_json::to_string_pretty(&sanitized).map_err(|e| e.to_string())?;
         Self::write_atomic(&dir.join(format!("{safe}.json")), &json)
     }
 
@@ -5104,9 +5355,12 @@ impl StorageManager {
         scene: &SceneDocument,
         root_id: u32,
     ) -> Result<(), String> {
-        let subtree = scene
+        let mut subtree = scene
             .extract_prefab_subtree(root_id)
             .ok_or_else(|| "Node not found or cannot be saved as prefab".to_string())?;
+        for node in &mut subtree.nodes {
+            node.sanitize_non_finite_floats();
+        }
         let dir = self.prefabs_dir(project);
         fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let safe = Self::sanitize_name(name);
@@ -6394,5 +6648,79 @@ mod wave1d_tests {
         assert_eq!(loaded.nodes, doc.nodes);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_finite_float_sanitization_round_trips_json() {
+        let mut doc = SceneDocument::from_template("SanitizeScene", "3D");
+        let bone_id = doc.add_node(NodeKind::Bone3D, None);
+        {
+            let node = doc.node_by_id_mut(bone_id).unwrap();
+            node.transform.position = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+            node.transform.scale = [f32::NAN, 2.0, f32::INFINITY];
+            node.bone.inverse_bind_matrix[0] = f32::NAN;
+            node.bone.inverse_bind_matrix[1] = f32::INFINITY;
+            node.bone.inverse_bind_matrix[15] = f32::NEG_INFINITY;
+            let mut clip = AnimationClipEntry::new_empty("anm_01".to_string(), "Walk");
+            clip.duration_secs = f32::NAN;
+            clip.tracks.push(AnimTrackData {
+                target_node_id: Some(bone_id),
+                target_name: node.name.clone(),
+                keyframes: vec![AnimKeyframeData {
+                    frame: 0,
+                    position: [f32::INFINITY, 1.0, f32::NAN],
+                    rotation_deg: [f32::NEG_INFINITY, 0.0, 0.0],
+                    scale: [f32::NAN, f32::INFINITY, 1.0],
+                    easing: AnimEasing::Linear,
+                }],
+                expanded: true,
+            });
+            node.animation_player.clips.push(clip);
+        }
+        doc.environment.exposure = f32::NAN;
+        doc.post_process.bloom_intensity = f32::INFINITY;
+
+        let encoded = doc.to_json_pretty().expect("serialize sanitized scene");
+        let decoded: SceneDocument =
+            serde_json::from_str(&encoded).expect("round-trip sanitized scene");
+        let decoded_node = decoded.node_by_id(bone_id).unwrap();
+        assert_eq!(decoded_node.transform.position, [0.0, 0.0, 0.0]);
+        assert_eq!(decoded_node.transform.scale, [1.0, 2.0, 1.0]);
+        assert_eq!(decoded_node.bone.inverse_bind_matrix[0], 1.0);
+        assert_eq!(decoded_node.bone.inverse_bind_matrix[1], 0.0);
+        assert_eq!(decoded_node.bone.inverse_bind_matrix[15], 1.0);
+        assert_eq!(decoded_node.animation_player.clips[0].duration_secs, 0.0);
+        assert_eq!(
+            decoded_node.animation_player.clips[0].tracks[0].keyframes[0].scale,
+            [1.0, 1.0, 1.0]
+        );
+        assert!(decoded.environment.exposure.is_finite());
+        assert!(decoded.post_process.bloom_intensity.is_finite());
+
+        let mut settings = ProjectSettings::default();
+        settings.shadow_distance = f32::NAN;
+        settings.gravity_y = f32::NEG_INFINITY;
+        settings.sanitize_non_finite_floats();
+        assert!(settings.shadow_distance.is_finite());
+        assert!(settings.gravity_y.is_finite());
+    }
+
+    #[test]
+    fn occupied_anim_ids_triggers_undo_push() {
+        let mut stack = UndoStack::new();
+        let s0 = SceneDocument::from_template("AnimUndo", "3D");
+        stack.push(s0.clone());
+        assert_eq!(stack.len(), 1);
+
+        let mut s1 = s0.clone();
+        s1.occupied_anim_ids.insert("anm_deadbeef".to_string());
+        stack.push(s1.clone());
+        assert_eq!(stack.len(), 2);
+
+        let mut s2 = s1.clone();
+        s2.occupied_anim_ids.insert("anm_cafebabe".to_string());
+        let restored = stack.undo(s2).expect("undo occupied_anim_ids change");
+        assert!(restored.occupied_anim_ids.contains("anm_deadbeef"));
+        assert!(!restored.occupied_anim_ids.contains("anm_cafebabe"));
     }
 }

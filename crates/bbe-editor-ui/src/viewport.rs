@@ -59,13 +59,9 @@ pub fn set_camera_focus_lock(ctx: &egui::Context, enabled: bool) {
 }
 
 fn selected_node_pos_bits(studio: &BbeStudioUi, id: u32) -> Option<[u32; 3]> {
-    studio.scene.node_by_id(id).map(|n| {
-        [
-            n.transform.position[0].to_bits(),
-            n.transform.position[1].to_bits(),
-            n.transform.position[2].to_bits(),
-        ]
-    })
+    studio.scene.node_by_id(id)?;
+    let pos = studio.scene.world_transform(id).position;
+    Some([pos[0].to_bits(), pos[1].to_bits(), pos[2].to_bits()])
 }
 
 pub fn ui_control_rect(viewport: Rect, props: &UiControlProps) -> Rect {
@@ -1649,8 +1645,11 @@ fn render_profiler_card(
     let card_rect = Rect::from_min_size(
         card_pos,
         vec2(card_w + 18.0, (vp_rect.bottom() - card_pos.y - 8.0).max(120.0)),
-    );
+    )
+    .intersect(vp_rect);
     ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+            ui.style_mut().interaction.selectable_labels = false;
+            ui.shrink_clip_rect(vp_rect);
             Frame::new()
                 .fill(capsule_fill())
                 .stroke(Stroke::new(1.0_f32, capsule_border()))
@@ -1687,7 +1686,8 @@ fn render_profiler_card(
                         .color(Palette::TEXT_MUTED),
                     );
 
-                    let (graph_rect, _) = ui.allocate_exact_size(vec2(156.0, 32.0), Sense::hover());
+                    let spark_w = ui.available_width().min(156.0);
+                    let (graph_rect, _) = ui.allocate_exact_size(vec2(spark_w, 32.0), Sense::hover());
                     let painter = ui.painter_at(graph_rect);
                     painter.rect_filled(graph_rect, CornerRadius::same(2), Palette::BG_PANEL);
                     let count = studio.fps_history.len();
@@ -1730,7 +1730,7 @@ fn render_profiler_card(
                             .map(|name| studio.storage.project_dir(name))
                             .unwrap_or_else(|| studio.storage.root().to_path_buf());
                         let out_path = out_dir.join("perf_timings.json");
-                        match std::fs::write(&out_path, json) {
+                        match bbe_engine::write_atomic_bytes(&out_path, json.as_bytes()) {
                             Ok(()) => studio.log_info(format!("Exported timings to {}", out_path.display())),
                             Err(e) => studio.log_error(format!("Failed exporting timings: {e}")),
                         }

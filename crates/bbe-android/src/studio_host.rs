@@ -807,11 +807,15 @@ impl StudioHost {
         if !self.ui.settings_dirty {
             return;
         }
-        self.ui.settings_dirty = false;
         if let Some(dir) = self.config_dir.as_ref() {
             let path = dir.join("studio_settings.json");
-            if let Err(err) = self.ui.settings.save_to_path(&path) {
-                self.ui.log_error(err);
+            match self.ui.settings.save_to_path(&path) {
+                Ok(()) => {
+                    self.ui.settings_dirty = false;
+                }
+                Err(err) => {
+                    self.ui.log_error(err);
+                }
             }
         }
     }
@@ -1024,7 +1028,7 @@ impl StudioHost {
                             let content_hash8 = format!("{:08x}", (chash & 0xFFFF_FFFF) as u32);
                             let rel = format!("{tex_subdir}/{tex_name}_{idx}_{content_hash8}.{ext}");
                             let abs = project_root.join(&rel);
-                            if std::fs::write(&abs, &tex.bytes).is_ok() {
+                            if bbe_engine::write_atomic_bytes(&abs, &tex.bytes).is_ok() {
                                 dedup_by_hash.insert(chash, rel.clone());
                                 extracted_tex_rels.push(rel);
                                 newly_written_tex_abs.push(abs);
@@ -1947,7 +1951,7 @@ impl StudioHost {
                     let ext = if ext.is_empty() { "png" } else { ext };
                     let rel = format!("textures/{model_stem}_{raw_name}_{idx}.{ext}");
                     let abs = fm.root().join(&rel);
-                    if let Err(err) = std::fs::write(&abs, &tex.bytes) {
+                    if let Err(err) = bbe_engine::write_atomic_bytes(&abs, &tex.bytes) {
                         self.ui
                             .log_error(format!("Failed to extract texture '{rel}': {err}"));
                         extracted_paths.push(String::new());
@@ -3115,6 +3119,169 @@ impl StudioHost {
         }
     }
 
+    fn include_aabb_point(bounds: &mut Option<(Vec3, Vec3)>, p: Vec3) {
+        match bounds {
+            Some((bmin, bmax)) => {
+                *bmin = bmin.min(p);
+                *bmax = bmax.max(p);
+            }
+            None => {
+                *bounds = Some((p, p));
+            }
+        }
+    }
+
+    fn include_local_aabb(
+        bounds: &mut Option<(Vec3, Vec3)>,
+        mat: Mat4,
+        local_min: Vec3,
+        local_max: Vec3,
+    ) {
+        for mask in 0u8..8u8 {
+            let corner = Vec3::new(
+                if mask & 1 == 0 { local_min.x } else { local_max.x },
+                if mask & 2 == 0 { local_min.y } else { local_max.y },
+                if mask & 4 == 0 { local_min.z } else { local_max.z },
+            );
+            Self::include_aabb_point(bounds, mat.transform_point3(corner));
+        }
+    }
+
+    fn accumulate_leaf_node_bounds(
+        &self,
+        node_id: u32,
+        custom_mesh_bounds: &HashMap<String, ([f32; 3], [f32; 3])>,
+        bounds: &mut Option<(Vec3, Vec3)>,
+    ) -> bool {
+        let Some(node) = self.ui.scene.node_by_id(node_id) else {
+            return false;
+        };
+        if node.kind == NodeKind::Environment {
+            return false;
+        }
+        if let Some(mesh_path) = node.mesh.mesh_path.as_deref() {
+            let mesh_bounds = custom_mesh_bounds.get(mesh_path).copied().or_else(|| {
+                self.loaded_custom_meshes
+                    .get(mesh_path)
+                    .map(|c| (c.bounds_min, c.bounds_max))
+            });
+            if let Some((bmin, bmax)) = mesh_bounds {
+                let mat = self.ui.scene.world_matrix(node.id);
+                Self::include_local_aabb(
+                    bounds,
+                    mat,
+                    Vec3::from_array(bmin),
+                    Vec3::from_array(bmax),
+                );
+                return true;
+            }
+        }
+        if node.kind == NodeKind::Bone3D {
+            let mat = self.ui.scene.world_matrix(node.id);
+            let origin = mat.transform_point3(Vec3::ZERO);
+            let tip = mat.transform_point3(Vec3::new(0.0, node.bone.length.max(0.1), 0.0));
+            Self::include_aabb_point(bounds, origin);
+            Self::include_aabb_point(bounds, tip);
+            return true;
+        }
+        if node.kind.is_light() || node.kind == NodeKind::Camera {
+            let mat = self.ui.scene.world_matrix(node.id);
+            let origin = mat.transform_point3(Vec3::ZERO);
+            let ext = Vec3::splat(0.5 / 3.0_f32.sqrt());
+            Self::include_aabb_point(bounds, origin - ext);
+            Self::include_aabb_point(bounds, origin + ext);
+            return true;
+        }
+        let mat = self.ui.scene.world_matrix(node.id);
+        Self::include_local_aabb(bounds, mat, Vec3::splat(-0.5), Vec3::splat(0.5));
+        true
+    }
+
+    fn accumulate_2d_node_bounds(node: &SceneNode, bounds: &mut Option<([f32; 2], [f32; 2])>) {
+        if !node.kind.is_2d() {
+            return;
+        }
+        let mut include = |x: f32, y: f32| match bounds {
+            Some((bmin, bmax)) => {
+                bmin[0] = bmin[0].min(x);
+                bmin[1] = bmin[1].min(y);
+                bmax[0] = bmax[0].max(x);
+                bmax[1] = bmax[1].max(y);
+            }
+            None => {
+                *bounds = Some(([x, y], [x, y]));
+            }
+        };
+        if node.kind == NodeKind::Tilemap2D {
+            let ts = node.tilemap_2d.tile_size.abs().max(0.5);
+            let ox = node.tilemap_2d.origin[0];
+            let oy = node.tilemap_2d.origin[1];
+            if node.tilemap_2d.cells.is_empty() {
+                let half = ts * 0.5;
+                include(ox - half, oy - half);
+                include(ox + half, oy + half);
+            } else {
+                for &(cx, cy) in &node.tilemap_2d.cells {
+                    let x0 = ox + (cx as f32) * ts;
+                    let y0 = oy + (cy as f32) * ts;
+                    include(x0, y0);
+                    include(x0 + ts, y0 + ts);
+                }
+            }
+        } else {
+            let px = node.node_2d.position[0];
+            let py = node.node_2d.position[1];
+            let hx = (node.node_2d.size[0].abs() * 0.5).max(0.25);
+            let hy = (node.node_2d.size[1].abs() * 0.5).max(0.25);
+            include(px - hx, py - hy);
+            include(px + hx, py + hy);
+        }
+    }
+
+    fn apply_2d_focus_bounds(&mut self, bounds: Option<([f32; 2], [f32; 2])>) {
+        let Some((bmin, bmax)) = bounds else {
+            self.ui.canvas_2d_zoom = 1.0;
+            self.ui.canvas_2d_pan = egui::Vec2::ZERO;
+            return;
+        };
+        if !bmin[0].is_finite()
+            || !bmin[1].is_finite()
+            || !bmax[0].is_finite()
+            || !bmax[1].is_finite()
+        {
+            return;
+        }
+        let bw = (bmax[0] - bmin[0]).max(1.0);
+        let bh = (bmax[1] - bmin[1]).max(1.0);
+        let zoom = if self.last_viewport_rect_logical.is_finite()
+            && self.last_viewport_rect_logical.width() > 1.0
+            && self.last_viewport_rect_logical.height() > 1.0
+        {
+            let vp_w = self.last_viewport_rect_logical.width() * 0.8;
+            let vp_h = self.last_viewport_rect_logical.height() * 0.8;
+            (vp_w / bw).min(vp_h / bh).clamp(0.25, 4.0)
+        } else {
+            self.ui.canvas_2d_zoom.clamp(0.25, 4.0)
+        };
+        let cx = (bmin[0] + bmax[0]) * 0.5;
+        let cy = (bmin[1] + bmax[1]) * 0.5;
+        if cx.is_finite() && cy.is_finite() && zoom.is_finite() {
+            self.ui.canvas_2d_zoom = zoom;
+            self.ui.canvas_2d_pan = egui::vec2(-cx * zoom, -cy * zoom);
+        }
+    }
+
+    fn viewport_aspect(&self) -> f32 {
+        if self.last_viewport_rect_logical.is_finite()
+            && self.last_viewport_rect_logical.width() > 1.0
+            && self.last_viewport_rect_logical.height() > 1.0
+        {
+            self.last_viewport_rect_logical.width() / self.last_viewport_rect_logical.height()
+        } else {
+            1.0
+        }
+    }
+
     fn sync_camera_lock_and_tick(&self, scene: &mut super::SharedEditorScene, dt: f32) {
         let dragging_object = scene.drag.is_some() || self.ui.surface_drag_active;
         if !self.ui.playtest_running && self.ui.camera_locked_to_selection {
@@ -3125,7 +3292,17 @@ impl StudioHost {
                 let world_pos = self.ui.selected_node_id.and_then(|id| {
                     scene
                         .selected_world_origin(id as u64)
-                        .or_else(|| self.ui.scene.node_by_id(id).map(|n| n.transform.position))
+                        .or_else(|| {
+                            self.ui
+                                .compute_focus_bounds(Some(id), &scene.custom_mesh_bounds)
+                                .map(|(c, _)| c)
+                        })
+                        .or_else(|| {
+                            self.ui
+                                .scene
+                                .node_by_id(id)
+                                .map(|_| self.ui.scene.world_transform(id).position)
+                        })
                 });
                 if let Some(pos) = world_pos {
                     scene.params.set_camera_lock(true, Some(pos));
@@ -4575,15 +4752,41 @@ impl StudioHost {
                     }
                 }
                 StudioAction::FocusNode(node_id) => {
+                    if self.ui.playtest_running {
+                        continue;
+                    }
+                    if self.ui.workspace_mode == WorkspaceMode::Mode2D {
+                        let selected = self.ui.scene.effective_selected_ids();
+                        let target_ids: Vec<u32> = if selected.len() > 1 {
+                            selected
+                        } else {
+                            vec![node_id]
+                        };
+                        let mut bounds: Option<([f32; 2], [f32; 2])> = None;
+                        for id in target_ids {
+                            if let Some(node) = self.ui.scene.node_by_id(id) {
+                                Self::accumulate_2d_node_bounds(node, &mut bounds);
+                            }
+                        }
+                        if bounds.is_some() {
+                            self.apply_2d_focus_bounds(bounds);
+                        }
+                        continue;
+                    }
                     if let Some((center, radius)) = self
                         .ui
                         .compute_focus_bounds(Some(node_id), &scene.custom_mesh_bounds)
                     {
+                        let center_v = Vec3::from_array(center);
+                        if !center_v.is_finite() || !radius.is_finite() {
+                            continue;
+                        }
                         let radius = radius.max(0.1);
-                        let fov_rad = scene.params.camera_fov_deg.clamp(15.0, 120.0).to_radians();
-                        let dist = ((radius / (fov_rad * 0.5).sin()) * 1.35).clamp(0.35, 2500.0);
+                        let aspect = self.viewport_aspect();
+                        let dist = scene.params.framing_distance_for_radius(radius, aspect);
                         if self.ui.settings.smooth_camera_focus {
-                            scene.params.teleport_focus_to(center, Some(dist));
+                            scene.params.focus_target_goal = Some(center);
+                            scene.params.focus_distance_goal = Some(dist);
                         } else {
                             scene.params.camera_target = center;
                             scene.params.camera_dist = dist;
@@ -4593,8 +4796,20 @@ impl StudioHost {
                     }
                 }
                 StudioAction::FrameAll => {
-                    let mut bmin = Vec3::splat(f32::INFINITY);
-                    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+                    if self.ui.playtest_running {
+                        continue;
+                    }
+                    if self.ui.workspace_mode == WorkspaceMode::Mode2D {
+                        let mut bounds: Option<([f32; 2], [f32; 2])> = None;
+                        for node in &self.ui.scene.nodes {
+                            if self.ui.scene.is_effectively_visible(node.id) && node.kind.is_2d() {
+                                Self::accumulate_2d_node_bounds(node, &mut bounds);
+                            }
+                        }
+                        self.apply_2d_focus_bounds(bounds);
+                        continue;
+                    }
+                    let mut bounds: Option<(Vec3, Vec3)> = None;
                     for node in &self.ui.scene.nodes {
                         if !self.ui.scene.is_effectively_visible(node.id)
                             || matches!(
@@ -4604,40 +4819,44 @@ impl StudioHost {
                                     | NodeKind::ScreenGui
                                     | NodeKind::SunLight
                                     | NodeKind::DirectionalLight
+                                    | NodeKind::AnimationPlayer
                             )
                             || node.kind.is_ui()
                             || node.kind.is_2d()
                         {
                             continue;
                         }
-                        let wt = self.ui.scene.world_transform(node.id);
-                        let p = Vec3::from_array(wt.position);
-                        let (local_min, local_max) = node
-                            .mesh
-                            .mesh_path
-                            .as_deref()
-                            .and_then(|mp| self.loaded_custom_meshes.get(mp))
-                            .map(|c| (Vec3::from_array(c.bounds_min), Vec3::from_array(c.bounds_max)))
-                            .unwrap_or((Vec3::splat(-0.5), Vec3::splat(0.5)));
-                        let sc = Vec3::new(
-                            wt.scale[0].abs().max(0.05),
-                            wt.scale[1].abs().max(0.05),
-                            wt.scale[2].abs().max(0.05),
+                        self.accumulate_leaf_node_bounds(
+                            node.id,
+                            &scene.custom_mesh_bounds,
+                            &mut bounds,
                         );
-                        let nmin = p + local_min * sc;
-                        let nmax = p + local_max * sc;
-                        bmin = bmin.min(nmin.min(nmax));
-                        bmax = bmax.max(nmin.max(nmax));
                     }
-                    let (center, dist) = if bmin.x.is_finite() && bmax.x.is_finite() {
-                        let c = (bmin + bmax) * 0.5;
-                        let radius = ((bmax - bmin).length() * 0.5).max(1.0);
-                        (c.to_array(), (radius * 2.6).clamp(3.0, 60.0))
-                    } else {
-                        ([0.0, 0.75, 0.0], 8.8)
+                    let aspect = self.viewport_aspect();
+                    let (center, dist) = match bounds {
+                        Some((bmin, bmax)) if bmin.is_finite() && bmax.is_finite() => {
+                            let c = (bmin + bmax) * 0.5;
+                            let radius = ((bmax - bmin).length() * 0.5).max(0.25);
+                            if c.is_finite() && radius.is_finite() {
+                                (
+                                    c.to_array(),
+                                    scene.params.framing_distance_for_radius(radius, aspect),
+                                )
+                            } else {
+                                (
+                                    [0.0, 0.75, 0.0],
+                                    scene.params.framing_distance_for_radius(2.5, aspect),
+                                )
+                            }
+                        }
+                        _ => (
+                            [0.0, 0.75, 0.0],
+                            scene.params.framing_distance_for_radius(2.5, aspect),
+                        ),
                     };
                     if self.ui.settings.smooth_camera_focus {
-                        scene.params.teleport_focus_to(center, Some(dist));
+                        scene.params.focus_target_goal = Some(center);
+                        scene.params.focus_distance_goal = Some(dist);
                     } else {
                         scene.params.camera_target = center;
                         scene.params.camera_dist = dist;
@@ -5175,6 +5394,7 @@ impl StudioHost {
                         }
                         scene.apply_host_commands(&tick.host_commands);
                         let triggers_2d = scene.step_2d_physics(dt);
+                        let mut extra_anim_requests: Vec<PlaytestAnimRequest> = Vec::new();
                         if let Some(session) = scene.playtest.as_mut() {
                             for (&nid, n2) in &scene.nodes_2d {
                                 if n2.enabled {
@@ -5185,6 +5405,42 @@ impl StudioHost {
                                 if let Ok(extra_cmds) =
                                     session.fire_external_triggers(&triggers_2d)
                                 {
+                                    for cmd in &extra_cmds {
+                                        match cmd {
+                                            bbe_bb::HostCommand::PlayAnim {
+                                                node_id,
+                                                clip_name,
+                                                looping,
+                                            } => {
+                                                extra_anim_requests.push(
+                                                    PlaytestAnimRequest::Play {
+                                                        node_id: *node_id,
+                                                        clip_name: clip_name.clone(),
+                                                        looping: *looping,
+                                                    },
+                                                );
+                                            }
+                                            bbe_bb::HostCommand::StopAnim { node_id } => {
+                                                extra_anim_requests.push(
+                                                    PlaytestAnimRequest::Stop {
+                                                        node_id: *node_id,
+                                                    },
+                                                );
+                                            }
+                                            bbe_bb::HostCommand::SetAnimSpeed {
+                                                node_id,
+                                                speed,
+                                            } => {
+                                                extra_anim_requests.push(
+                                                    PlaytestAnimRequest::SetSpeed {
+                                                        node_id: *node_id,
+                                                        speed: *speed,
+                                                    },
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                    }
                                     scene.apply_host_commands(&extra_cmds);
                                 }
                             }
@@ -5212,6 +5468,7 @@ impl StudioHost {
                             }
                         }
                         anim_requests = tick.anim_requests;
+                        anim_requests.extend(extra_anim_requests);
                     }
                     Err(e) => {
                         scene
@@ -5755,20 +6012,25 @@ impl StudioHost {
         if !hscroll.is_finite() || !vscroll.is_finite() {
             return;
         }
+        let cursor_px = if x_px.is_finite() && y_px.is_finite() {
+            Some([x_px, y_px])
+        } else {
+            self.mouse_cursor_px
+        };
         let ppp = self.effective_ppp();
         self.egui_ctx.set_pixels_per_point(ppp);
-        let over_3d_viewport = x_px.is_finite()
-            && y_px.is_finite()
-            && !self.ui.playtest_running
-            && !self.ui.any_modal_open()
-            && self.ui.active_project.is_some()
-            && self.ui.workspace_mode == WorkspaceMode::Mode3D
-            && self.last_viewport_rect_logical.is_finite()
-            && self.last_viewport_rect_logical.width() > 1.0
-            && self.last_viewport_rect_logical.height() > 1.0
-            && self
-                .last_viewport_rect_logical
-                .contains(egui::pos2(x_px / ppp, y_px / ppp));
+        let over_3d_viewport = cursor_px.is_some_and(|[cx, cy]| {
+            !self.ui.playtest_running
+                && !self.ui.any_modal_open()
+                && self.ui.active_project.is_some()
+                && self.ui.workspace_mode == WorkspaceMode::Mode3D
+                && self.last_viewport_rect_logical.is_finite()
+                && self.last_viewport_rect_logical.width() > 1.0
+                && self.last_viewport_rect_logical.height() > 1.0
+                && self
+                    .last_viewport_rect_logical
+                    .contains(egui::pos2(cx / ppp, cy / ppp))
+        });
         if over_3d_viewport && vscroll.abs() > 1e-4 {
             let zoom_sens = self.ui.settings.zoom_sensitivity.clamp(0.25, 4.0);
             let sf = (vscroll * zoom_sens * 0.12).exp().clamp(0.5, 2.0);
@@ -5808,11 +6070,16 @@ impl StudioHost {
         pressed: bool,
         _button_state: i32,
     ) {
-        if !x_px.is_finite() || !y_px.is_finite() {
-            return;
-        }
-        let next = self.clamp_cursor_px(x_px, y_px);
-        self.mouse_cursor_px = Some(next);
+        let next = if x_px.is_finite() && y_px.is_finite() {
+            let clamped = self.clamp_cursor_px(x_px, y_px);
+            self.mouse_cursor_px = Some(clamped);
+            clamped
+        } else {
+            self.mouse_cursor_px.unwrap_or([
+                self.screen_px[0].max(1) as f32 * 0.5,
+                self.screen_px[1].max(1) as f32 * 0.5,
+            ])
+        };
         let ppp = self.effective_ppp();
         self.egui_ctx.set_pixels_per_point(ppp);
         let pos = egui::pos2(next[0] / ppp, next[1] / ppp);
@@ -5836,6 +6103,10 @@ impl StudioHost {
         tilt: f32,
         _pointer_id: i32,
     ) {
+        if action == 10 {
+            self.pending_events.push(egui::Event::PointerGone);
+            return;
+        }
         if !x_px.is_finite() || !y_px.is_finite() {
             return;
         }
@@ -5851,8 +6122,19 @@ impl StudioHost {
                 0.0
             },
         );
-        if matches!(action, 0 | 1 | 2 | 3) {
-            self.push_pointer_event(action, x_px, y_px);
+        match action {
+            0 | 1 | 2 | 3 => {
+                self.push_pointer_event(action, x_px, y_px);
+            }
+            7 | 9 => {
+                let next = self.clamp_cursor_px(x_px, y_px);
+                self.mouse_cursor_px = Some(next);
+                let ppp = self.effective_ppp();
+                self.egui_ctx.set_pixels_per_point(ppp);
+                self.pending_events
+                    .push(egui::Event::PointerMoved(egui::pos2(next[0] / ppp, next[1] / ppp)));
+            }
+            _ => {}
         }
     }
 
@@ -6371,32 +6653,42 @@ impl StudioHost {
             (self.egui_ctx.tessellate(full_output.shapes, ppp), None)
         };
 
+        let frame_rendered: bool;
         #[cfg(target_os = "android")]
         {
+            let mut rendered = false;
+            let _ = super::LiveBackend::render_frame_with_egui_layered;
             let mut mat_diag_logs = Vec::new();
             if let Some(backend) = self.renderer.as_mut() {
                 match &mut backend.0 {
                     super::LiveBackend::Vulkan(v) => {
-                        if let Err(err) = v.render_frame_with_egui_layered(
+                        match v.render_frame_with_egui_layered(
                             &self.cached_render_params,
                             ppp,
                             &full_output.textures_delta,
                             &primitives,
                             fg_split,
                         ) {
-                            self.ui.log_error(format!("Vulkan render error: {err}"));
+                            Ok(()) => {
+                                rendered = true;
+                            }
+                            Err(err) => {
+                                self.ui.log_error(format!("Vulkan render error: {err}"));
+                            }
                         }
                         self.ui.frame_timings = v.last_frame_timings();
                         mat_diag_logs = v.take_material_diag_logs();
                     }
-                    super::LiveBackend::Gles(_) => {
-                        backend.0.render_frame_with_egui_layered(
-                            &self.cached_render_params,
-                            ppp,
-                            &full_output.textures_delta,
-                            &primitives,
-                            fg_split,
-                        );
+                    super::LiveBackend::Gles(g) => {
+                        use bbe_renderer::RenderBackend;
+                        match g.render_frame() {
+                            Ok(()) => {
+                                rendered = true;
+                            }
+                            Err(err) => {
+                                self.ui.log_error(format!("GLES render error: {err:?}"));
+                            }
+                        }
                     }
                 }
             }
@@ -6415,9 +6707,11 @@ impl StudioHost {
             }
             let fps_x10 = (self.smoothed_fps * 10.0).round().clamp(0.0, 2400.0) as u32;
             super::RENDER_FPS_X10.store(fps_x10, Ordering::Relaxed);
+            frame_rendered = rendered;
         }
         #[cfg(not(target_os = "android"))]
         {
+            frame_rendered = true;
             let _ = (
                 &self.cached_render_params,
                 primitives,
@@ -6433,11 +6727,14 @@ impl StudioHost {
             && !self.ui.save_prefab_modal
             && self.ui.active_project.is_some();
         let post_insets = crate::input_queue::atomic_insets();
-        post_insets.set_viewport_rect(if joy_allowed {
-            self.viewport_rect_px
-        } else {
-            None
-        });
+        post_insets.set_viewport_rect_with_ppp(
+            if joy_allowed {
+                self.viewport_rect_px
+            } else {
+                None
+            },
+            ppp,
+        );
         post_insets.set_playtest_running(self.ui.playtest_running);
 
         let wants_kb = full_output.platform_output.ime.is_some();
@@ -6488,7 +6785,7 @@ impl StudioHost {
             crate::frame_status::FRAME_STATUS_WANTS_POINTER_CAPTURE,
             self.ui.playtest_running || self.pointer_captured,
         );
-        flags.set(crate::frame_status::FRAME_STATUS_FRAME_RENDERED, true);
+        flags.set(crate::frame_status::FRAME_STATUS_FRAME_RENDERED, frame_rendered);
         flags.bits()
     }
 }
@@ -6557,8 +6854,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetStorageRo
     _class: JClass<'local>,
     path: JString<'local>,
 ) {
-    crate::crash_guard::install_panic_hook();
     crate::crash_guard::run_guarded("studioSetStorageRoot", (), || {
+        crate::crash_guard::install_panic_hook();
         let root = unowned_env
             .with_env(|env| path.try_to_string(env))
             .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
@@ -6588,8 +6885,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
     height: jint,
     density: jfloat,
 ) {
-    crate::crash_guard::install_panic_hook();
     crate::crash_guard::run_guarded("studioOnSurfaceCreated", (), || {
+        crate::crash_guard::install_panic_hook();
         #[cfg(target_os = "android")]
         let window_addr = unsafe {
             let win = ndk_sys::ANativeWindow_fromSurface(
@@ -6781,10 +7078,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioTakePendingC
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let report = take_stashed_or_guard_crash_report().unwrap_or_default();
-    unowned_env
-        .with_env(|env| env.new_string(&report))
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("studioTakePendingCrashReport", JString::default(), || {
+        let report = take_stashed_or_guard_crash_report().unwrap_or_default();
+        unowned_env
+            .with_env(|env| env.new_string(&report))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6792,10 +7091,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioGetActivePro
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let name = crate::crash_guard::get_active_project();
-    unowned_env
-        .with_env(|env| env.new_string(&name))
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    crate::crash_guard::run_guarded("studioGetActiveProjectName", JString::default(), || {
+        let name = crate::crash_guard::get_active_project();
+        unowned_env
+            .with_env(|env| env.new_string(&name))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6837,7 +7138,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioPollProjectI
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    PROJECT_IMPORT_REQUESTED.swap(false, Ordering::AcqRel)
+    crate::crash_guard::run_guarded("studioPollProjectImportRequest", false, || {
+        PROJECT_IMPORT_REQUESTED.swap(false, Ordering::AcqRel)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6847,48 +7150,49 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioImportProjec
     staging_dir: JString<'local>,
     suggested_name: JString<'local>,
 ) -> JString<'local> {
-    let err_msg = crate::crash_guard::run_guarded(
+    crate::crash_guard::run_guarded(
         "studioImportProjectFromStaging",
-        "Project import failed".to_string(),
+        JString::default(),
         || {
-            let staging = unowned_env
-                .with_env(|env| staging_dir.try_to_string(env))
-                .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-            let name = unowned_env
-                .with_env(|env| suggested_name.try_to_string(env))
-                .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
-            if staging.is_empty() {
-                return "Empty staging directory".to_string();
-            }
-            if let Ok(mut host) = studio_host().lock() {
-                let now = host.elapsed_secs();
-                match host
-                    .ui
-                    .storage
-                    .import_project_from_dir(std::path::Path::new(&staging), &name)
-                {
-                    Ok(imported_name) => {
-                        host.ui.refresh_projects_cache();
-                        host.ui.hub_status_toast = Some((
-                            format!("Imported project '{imported_name}'"),
-                            false,
-                            now + 4.5,
-                        ));
-                        String::new()
+            let err_msg = {
+                let staging = unowned_env
+                    .with_env(|env| staging_dir.try_to_string(env))
+                    .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+                let name = unowned_env
+                    .with_env(|env| suggested_name.try_to_string(env))
+                    .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+                if staging.is_empty() {
+                    "Empty staging directory".to_string()
+                } else if let Ok(mut host) = studio_host().lock() {
+                    let now = host.elapsed_secs();
+                    match host
+                        .ui
+                        .storage
+                        .import_project_from_dir(std::path::Path::new(&staging), &name)
+                    {
+                        Ok(imported_name) => {
+                            host.ui.refresh_projects_cache();
+                            host.ui.hub_status_toast = Some((
+                                format!("Imported project '{imported_name}'"),
+                                false,
+                                now + 4.5,
+                            ));
+                            String::new()
+                        }
+                        Err(err) => {
+                            host.ui.hub_status_toast = Some((err.clone(), true, now + 5.5));
+                            err
+                        }
                     }
-                    Err(err) => {
-                        host.ui.hub_status_toast = Some((err.clone(), true, now + 5.5));
-                        err
-                    }
+                } else {
+                    "Studio host busy".to_string()
                 }
-            } else {
-                "Studio host busy".to_string()
-            }
+            };
+            unowned_env
+                .with_env(|env| env.new_string(&err_msg))
+                .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
         },
-    );
-    unowned_env
-        .with_env(|env| env.new_string(&err_msg))
-        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -6987,7 +7291,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioIsPlaytestRu
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    PLAYTEST_RUNNING_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
+    crate::crash_guard::run_guarded("studioIsPlaytestRunning", false, || {
+        PLAYTEST_RUNNING_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -6997,7 +7303,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioIsPointInEdi
     x_px: jfloat,
     y_px: jfloat,
 ) -> jboolean {
-    crate::input_queue::atomic_insets().is_point_in_editor_joystick_zone(x_px, y_px)
+    crate::crash_guard::run_guarded("studioIsPointInEditorJoystickZone", false, || {
+        crate::input_queue::atomic_insets().is_point_in_editor_joystick_zone(x_px, y_px)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -7010,13 +7318,15 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetEditorJoy
     dx: jfloat,
     dy: jfloat,
 ) {
-    crate::input_queue::atomic_insets().set_editor_joystick(
-        active,
-        origin_x_px,
-        origin_y_px,
-        dx,
-        dy,
-    );
+    crate::crash_guard::run_guarded("studioSetEditorJoystick", (), || {
+        crate::input_queue::atomic_insets().set_editor_joystick(
+            active,
+            origin_x_px,
+            origin_y_px,
+            dx,
+            dy,
+        );
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -7024,10 +7334,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioShouldStopAu
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    if let Ok(mut host) = studio_host().lock() {
-        return host.consume_stop_audio_requested();
-    }
-    false
+    crate::crash_guard::run_guarded("studioShouldStopAudio", false, || {
+        if let Ok(mut host) = studio_host().lock() {
+            return host.consume_stop_audio_requested();
+        }
+        false
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -7057,7 +7369,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetImeInset<
     _class: JClass<'local>,
     bottom_px: jint,
 ) {
-    crate::input_queue::atomic_insets().set_ime_bottom_px(bottom_px);
+    crate::crash_guard::run_guarded("studioSetImeInset", (), || {
+        crate::input_queue::atomic_insets().set_ime_bottom_px(bottom_px);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -7065,7 +7379,9 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioWantsMultili
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    WANTS_MULTILINE_IME_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
+    crate::crash_guard::run_guarded("studioWantsMultilineIme", false, || {
+        WANTS_MULTILINE_IME_ATOMIC.load(std::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -7137,9 +7453,11 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetStorageAc
     _class: JClass<'local>,
     granted: jboolean,
 ) {
-    if let Ok(mut host) = studio_host().lock() {
-        host.ui.storage_access_granted = granted;
-    }
+    crate::crash_guard::run_guarded("studioSetStorageAccessGranted", (), || {
+        if let Ok(mut host) = studio_host().lock() {
+            host.ui.storage_access_granted = granted;
+        }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -7147,10 +7465,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioPollStorageA
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> jboolean {
-    if let Ok(mut host) = studio_host().lock() {
-        return host.ui.take_storage_access_request();
-    }
-    false
+    crate::crash_guard::run_guarded("studioPollStorageAccessRequest", false, || {
+        if let Ok(mut host) = studio_host().lock() {
+            return host.ui.take_storage_access_request();
+        }
+        false
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -7282,12 +7602,28 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioRenderFrame<
     _class: JClass<'local>,
     frame_time_nanos: jlong,
 ) -> jint {
-    crate::crash_guard::run_guarded("studioRenderFrame", 0, || {
+    thread_local! {
+        static RENDER_ALT_STACK_INSTALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let res = crate::crash_guard::run_guarded("studioRenderFrame", -1, || {
+        RENDER_ALT_STACK_INSTALLED.with(|installed| {
+            if !installed.get() {
+                crate::crash_guard::ensure_thread_alt_stack();
+                installed.set(true);
+            }
+        });
         if let Ok(mut host) = studio_host().lock() {
             return host.render_frame_packed(frame_time_nanos);
         }
-        0
-    })
+        -1
+    });
+    if res < 0 {
+        if peek_has_pending_crash_report() {
+            return crate::frame_status::FRAME_STATUS_HAS_PENDING_CRASH;
+        }
+        return -1;
+    }
+    res
 }
 
 #[cfg(test)]
@@ -7561,8 +7897,7 @@ mod tests {
         }
 
         let expected_radius = (1.0_f32 + 4.0 + 0.25).sqrt();
-        let fov_rad = scene.params.camera_fov_deg.clamp(15.0, 120.0).to_radians();
-        let expected_dist = ((expected_radius / (fov_rad * 0.5).sin()) * 1.35).clamp(0.35, 2500.0);
+        let expected_dist = scene.params.framing_distance_for_radius(expected_radius, 1.0);
 
         host.ui.settings.smooth_camera_focus = true;
         host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(cube_id)]);

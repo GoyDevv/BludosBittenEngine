@@ -194,6 +194,7 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
     }
 
     let mut applied = false;
+    let mut non_bone_modified = false;
     for (tid_opt, tname, pos, rot, scl) in samples {
         let resolved_id = tid_opt
             .filter(|id| studio.scene.node_by_id(*id).is_some())
@@ -211,13 +212,16 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
                 target.transform.rotation_deg = rot;
                 target.transform.scale = scl;
                 applied = true;
+                if target.kind != NodeKind::Bone3D {
+                    non_bone_modified = true;
+                }
             }
         }
     }
 
     studio.animator.last_evaluated_frame = Some(frame);
     studio.animator.last_evaluated_clip_id = Some(clip_id);
-    if applied {
+    if non_bone_modified {
         studio.bump_scene_revision();
     }
     applied

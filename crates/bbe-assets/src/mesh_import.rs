@@ -4305,8 +4305,22 @@ fn build_imported_skeletons(
             let world_m = node_worlds.get(ni).copied().unwrap_or(Mat4::IDENTITY);
             let local_m = if let Some(pbi) = parent_bones[bi] {
                 let p_world = node_worlds.get(skin.joints[pbi]).copied().unwrap_or(Mat4::IDENTITY);
-                if p_world.determinant().abs() > 1e-8 {
-                    p_world.inverse() * world_m
+                let sx = p_world.x_axis.truncate().length();
+                let sy = p_world.y_axis.truncate().length();
+                let sz = p_world.z_axis.truncate().length();
+                let scale_cube = sx * sy * sz;
+                let det_abs = p_world.determinant().abs();
+                if scale_cube.is_finite()
+                    && scale_cube > 0.0
+                    && det_abs > 1e-24
+                    && (det_abs / scale_cube) > 1e-6
+                {
+                    let inv = p_world.inverse();
+                    if inv.is_finite() {
+                        inv * world_m
+                    } else {
+                        world_m
+                    }
                 } else {
                     world_m
                 }
@@ -5157,16 +5171,32 @@ fn apply_gltf_bind_pose_skinning(
             .to_array();
         let m3 = Mat3::from_mat4(m_skin) * bind_scale_mat;
         let det = m3.determinant();
-        if det < 0.0 {
+        let max_col_len = m3
+            .x_axis
+            .length()
+            .max(m3.y_axis.length())
+            .max(m3.z_axis.length());
+        let (m3_norm, norm_det) = if max_col_len.is_finite() && max_col_len > 0.0 {
+            let inv_s = max_col_len.recip();
+            let mn = Mat3::from_cols(m3.x_axis * inv_s, m3.y_axis * inv_s, m3.z_axis * inv_s);
+            (mn, mn.determinant())
+        } else {
+            (m3, 0.0)
+        };
+        if norm_det < 0.0 || det < 0.0 {
             neg_det_verts[v] = true;
         }
         if let Some(ref mut norms) = normals {
-            let normal_mat = if det.abs() > 1e-10 {
-                let inv_t = m3.inverse().transpose();
-                if det < 0.0 {
-                    inv_t * -1.0
+            let normal_mat = if norm_det.abs() > 1e-6 && det.abs() > 1e-24 {
+                let inv_t = m3_norm.inverse().transpose();
+                if inv_t.is_finite() {
+                    if norm_det < 0.0 || det < 0.0 {
+                        inv_t * -1.0
+                    } else {
+                        inv_t
+                    }
                 } else {
-                    inv_t
+                    m3
                 }
             } else {
                 m3
@@ -12840,11 +12870,12 @@ Connections: {
             assert_eq!(merged.bind_normals[i], merged.normals[i]);
         }
 
-        let granny_path = std::path::Path::new(
-            "/working_dir/c_faf722887b3feb68/user_uploaded_files/ttl=63d/user_uploaded/granny_7.glb",
-        );
-        if granny_path.exists() {
-            let g_scene = load_model_scene(granny_path).unwrap();
+        if let Some(granny_path) = std::env::var("BBE_GRANNY_GLB")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.exists())
+        {
+            let g_scene = load_model_scene(&granny_path).unwrap();
             let mut found_skinned = false;
             for sub in &g_scene.submeshes {
                 if !sub.mesh.skin_joints.is_empty() {

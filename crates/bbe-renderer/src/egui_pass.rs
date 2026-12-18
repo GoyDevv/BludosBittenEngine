@@ -103,6 +103,7 @@ struct EguiTexture {
     width: u32,
     height: u32,
     format: vk::Format,
+    r8_pixels: Option<Vec<u8>>,
 }
 
 struct HostBuffer {
@@ -395,9 +396,19 @@ impl EguiVulkanPass {
             if width == 0 || height == 0 {
                 continue;
             }
+            let mut promote_partial = false;
             let target_format = if image_delta.pos.is_some() {
                 match self.textures.get(id) {
-                    Some(existing) => existing.format,
+                    Some(existing) => {
+                        if existing.format == vk::Format::R8_UNORM
+                            && !is_alpha_mask_delta_compatible(&image_delta.image)
+                        {
+                            promote_partial = true;
+                            vk::Format::R8G8B8A8_UNORM
+                        } else {
+                            existing.format
+                        }
+                    }
                     None => {
                         return Err(format!("partial update for unknown egui texture {:?}", id));
                     }
@@ -407,6 +418,86 @@ impl EguiVulkanPass {
             } else {
                 vk::Format::R8G8B8A8_UNORM
             };
+
+            if promote_partial {
+                let Some([px, py]) = image_delta.pos else {
+                    continue;
+                };
+                let (existing_w, existing_h, r8_src) = match self.textures.get(id) {
+                    Some(existing) => (
+                        existing.width,
+                        existing.height,
+                        existing.r8_pixels.as_deref().unwrap_or(&[]),
+                    ),
+                    None => {
+                        return Err(format!("partial update for unknown egui texture {:?}", id));
+                    }
+                };
+                let ox = px as u32;
+                let oy = py as u32;
+                if ox.saturating_add(width) > existing_w || oy.saturating_add(height) > existing_h {
+                    return Err(format!(
+                        "egui sub-rect [{}, {}, {}, {}] out of bounds for {}x{}",
+                        ox, oy, width, height, existing_w, existing_h
+                    ));
+                }
+                let patch_rgba = image_data_to_rgba8(&image_delta.image);
+                let promoted_rgba = promote_r8_to_rgba8_with_patch(
+                    r8_src,
+                    [existing_w, existing_h],
+                    [ox, oy],
+                    [width, height],
+                    &patch_rgba,
+                );
+                let staging = allocate_host_buffer(
+                    device,
+                    &self.mem_props,
+                    promoted_rgba.len() as u64,
+                    vk::BufferUsageFlags::TRANSFER_SRC,
+                )?;
+                if let Err(e) = write_host_bytes(&staging, &promoted_rgba) {
+                    destroy_host_buffer(device, &staging);
+                    return Err(e);
+                }
+                let upload_res = match create_texture(
+                    device,
+                    &self.mem_props,
+                    self.descriptor_pool,
+                    self.descriptor_set_layout,
+                    self.sampler,
+                    existing_w,
+                    existing_h,
+                    vk::Format::R8G8B8A8_UNORM,
+                ) {
+                    Ok(tex) => {
+                        let res = upload_image_region(
+                            device,
+                            command_pool,
+                            queue,
+                            staging.buffer,
+                            tex.image,
+                            vk::ImageLayout::UNDEFINED,
+                            0,
+                            0,
+                            existing_w,
+                            existing_h,
+                        );
+                        if res.is_ok() {
+                            if let Some(old) = self.textures.insert(*id, tex) {
+                                self.pending_replaced[slot].push(old);
+                            }
+                        } else {
+                            destroy_texture(device, self.descriptor_pool, &tex);
+                        }
+                        res
+                    }
+                    Err(e) => Err(e),
+                };
+                destroy_host_buffer(device, &staging);
+                upload_res?;
+                continue;
+            }
+
             let pixels = if target_format == vk::Format::R8_UNORM {
                 image_data_to_r8(&image_delta.image)
             } else {
@@ -425,7 +516,7 @@ impl EguiVulkanPass {
             }
 
             let upload_res = if let Some([px, py]) = image_delta.pos {
-                if let Some(existing) = self.textures.get(id) {
+                if let Some(existing) = self.textures.get_mut(id) {
                     let ox = px as u32;
                     let oy = py as u32;
                     if ox.saturating_add(width) > existing.width
@@ -436,7 +527,7 @@ impl EguiVulkanPass {
                             ox, oy, width, height, existing.width, existing.height
                         ))
                     } else {
-                        upload_image_region(
+                        let res = upload_image_region(
                             device,
                             command_pool,
                             queue,
@@ -447,7 +538,19 @@ impl EguiVulkanPass {
                             oy as i32,
                             width,
                             height,
-                        )
+                        );
+                        if res.is_ok() {
+                            if let Some(ref mut r8_buf) = existing.r8_pixels {
+                                patch_r8_buffer(
+                                    r8_buf,
+                                    existing.width,
+                                    [ox, oy],
+                                    [width, height],
+                                    &pixels,
+                                );
+                            }
+                        }
+                        res
                     }
                 } else {
                     Err(format!("partial update for unknown egui texture {:?}", id))
@@ -463,7 +566,7 @@ impl EguiVulkanPass {
                     height,
                     target_format,
                 ) {
-                    Ok(tex) => {
+                    Ok(mut tex) => {
                         let res = upload_image_region(
                             device,
                             command_pool,
@@ -477,6 +580,9 @@ impl EguiVulkanPass {
                             height,
                         );
                         if res.is_ok() {
+                            if target_format == vk::Format::R8_UNORM {
+                                tex.r8_pixels = Some(pixels);
+                            }
                             if let Some(old) = self.textures.insert(*id, tex) {
                                 self.pending_replaced[slot].push(old);
                             }
@@ -810,18 +916,79 @@ impl EguiVulkanPass {
     }
 }
 
+fn is_alpha_mask_delta_compatible(image: &egui::ImageData) -> bool {
+    match image {
+        egui::ImageData::Font(_) => true,
+        egui::ImageData::Color(color_image) => color_image.pixels.iter().all(|c| {
+            let [r, g, b, a] = c.to_array();
+            r == a && g == a && b == a
+        }),
+    }
+}
+
 fn is_alpha_mask_image(image: &egui::ImageData) -> bool {
     match image {
         egui::ImageData::Font(_) => true,
         egui::ImageData::Color(color_image) => {
             !color_image.pixels.is_empty()
                 && color_image.pixels.iter().any(|c| c.a() > 0)
-                && color_image.pixels.iter().all(|c| {
-                    let [r, g, b, a] = c.to_array();
-                    (r == a && g == a && b == a) || (r == 255 && g == 255 && b == 255)
-                })
+                && is_alpha_mask_delta_compatible(image)
         }
     }
+}
+
+fn patch_r8_buffer(
+    dst: &mut [u8],
+    dst_width: u32,
+    offset: [u32; 2],
+    patch_size: [u32; 2],
+    patch: &[u8],
+) {
+    let dw = dst_width as usize;
+    let pw = patch_size[0] as usize;
+    let ph = patch_size[1] as usize;
+    let x0 = offset[0] as usize;
+    let y0 = offset[1] as usize;
+    for row in 0..ph {
+        let dst_start = (y0 + row) * dw + x0;
+        let src_start = row * pw;
+        if dst_start + pw <= dst.len() && src_start + pw <= patch.len() {
+            dst[dst_start..dst_start + pw].copy_from_slice(&patch[src_start..src_start + pw]);
+        }
+    }
+}
+
+fn promote_r8_to_rgba8_with_patch(
+    r8_src: &[u8],
+    tex_size: [u32; 2],
+    offset: [u32; 2],
+    patch_size: [u32; 2],
+    patch_rgba: &[u8],
+) -> Vec<u8> {
+    let tw = tex_size[0] as usize;
+    let th = tex_size[1] as usize;
+    let mut out = vec![0u8; tw * th * 4];
+    for (i, &a) in r8_src.iter().take(tw * th).enumerate() {
+        let base = i * 4;
+        out[base] = a;
+        out[base + 1] = a;
+        out[base + 2] = a;
+        out[base + 3] = a;
+    }
+    let pw = patch_size[0] as usize;
+    let ph = patch_size[1] as usize;
+    let x0 = offset[0] as usize;
+    let y0 = offset[1] as usize;
+    let row_bytes = pw * 4;
+    for row in 0..ph {
+        let dst_start = ((y0 + row) * tw + x0) * 4;
+        let src_start = row * row_bytes;
+        if dst_start + row_bytes <= out.len() && src_start + row_bytes <= patch_rgba.len() {
+            out[dst_start..dst_start + row_bytes]
+                .copy_from_slice(&patch_rgba[src_start..src_start + row_bytes]);
+        }
+    }
+    out
 }
 
 fn image_data_to_r8(image: &egui::ImageData) -> Vec<u8> {
@@ -838,9 +1005,9 @@ fn image_data_to_r8(image: &egui::ImageData) -> Vec<u8> {
 fn component_mapping_for_format(format: vk::Format) -> vk::ComponentMapping {
     if format == vk::Format::R8_UNORM {
         vk::ComponentMapping {
-            r: vk::ComponentSwizzle::ONE,
-            g: vk::ComponentSwizzle::ONE,
-            b: vk::ComponentSwizzle::ONE,
+            r: vk::ComponentSwizzle::R,
+            g: vk::ComponentSwizzle::R,
+            b: vk::ComponentSwizzle::R,
             a: vk::ComponentSwizzle::R,
         }
     } else {
@@ -1071,6 +1238,7 @@ fn create_texture(
         width,
         height,
         format,
+        r8_pixels: None,
     })
 }
 
@@ -1221,7 +1389,8 @@ fn upload_image_region(
 mod tests {
     use super::{
         EGUI_WGSL, EguiPushConstants, component_mapping_for_format, image_data_to_r8,
-        image_data_to_rgba8, is_alpha_mask_image,
+        image_data_to_rgba8, is_alpha_mask_delta_compatible, is_alpha_mask_image, patch_r8_buffer,
+        promote_r8_to_rgba8_with_patch,
     };
     use crate::compile_wgsl;
     use ash::vk;
@@ -1282,10 +1451,58 @@ mod tests {
             std::sync::Arc::new(color_img)
         )));
 
+        let additive_white = egui::ColorImage::new(
+            [2, 1],
+            egui::Color32::from_rgba_premultiplied(255, 255, 255, 0),
+        );
+        let additive_white_data = egui::ImageData::Color(std::sync::Arc::new(additive_white));
+        assert!(!is_alpha_mask_image(&additive_white_data));
+        assert!(!is_alpha_mask_delta_compatible(&additive_white_data));
+
+        let non_premul_white = egui::ColorImage::new(
+            [2, 1],
+            egui::Color32::from_rgba_premultiplied(255, 255, 255, 128),
+        );
+        let non_premul_white_data = egui::ImageData::Color(std::sync::Arc::new(non_premul_white));
+        assert!(!is_alpha_mask_image(&non_premul_white_data));
+        assert!(!is_alpha_mask_delta_compatible(&non_premul_white_data));
+
+        let clear_img = egui::ColorImage::new(
+            [2, 1],
+            egui::Color32::from_rgba_premultiplied(0, 0, 0, 0),
+        );
+        let clear_data = egui::ImageData::Color(std::sync::Arc::new(clear_img));
+        assert!(!is_alpha_mask_image(&clear_data));
+        assert!(is_alpha_mask_delta_compatible(&clear_data));
+
         let r8_map = component_mapping_for_format(vk::Format::R8_UNORM);
-        assert_eq!(r8_map.r, vk::ComponentSwizzle::ONE);
-        assert_eq!(r8_map.g, vk::ComponentSwizzle::ONE);
-        assert_eq!(r8_map.b, vk::ComponentSwizzle::ONE);
+        assert_eq!(r8_map.r, vk::ComponentSwizzle::R);
+        assert_eq!(r8_map.g, vk::ComponentSwizzle::R);
+        assert_eq!(r8_map.b, vk::ComponentSwizzle::R);
         assert_eq!(r8_map.a, vk::ComponentSwizzle::R);
+    }
+
+    #[test]
+    fn r8_partial_patch_and_rgba8_promotion_preserve_pixels() {
+        let mut r8 = vec![10, 20, 30, 40];
+        patch_r8_buffer(&mut r8, 2, [1, 0], [1, 2], &[99, 111]);
+        assert_eq!(r8, vec![10, 99, 30, 111]);
+
+        let promoted = promote_r8_to_rgba8_with_patch(
+            &r8,
+            [2, 2],
+            [0, 1],
+            [1, 1],
+            &[255, 12, 34, 200],
+        );
+        assert_eq!(
+            promoted,
+            vec![
+                10, 10, 10, 10,
+                99, 99, 99, 99,
+                255, 12, 34, 200,
+                111, 111, 111, 111,
+            ]
+        );
     }
 }

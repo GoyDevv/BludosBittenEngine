@@ -17,6 +17,52 @@ use crate::mesh_import::{
 
 const FBX_BINARY_MAGIC: &[u8; 21] = b"Kaydara FBX Binary  \0";
 const FBX_TICKS_PER_SECOND: f64 = 46_186_158_000.0;
+const MAX_TOTAL_DECOMPRESSED_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TOTAL_NODES: usize = 250_000;
+
+struct FbxParseBudget {
+    total_nodes: usize,
+    total_decompressed_bytes: u64,
+}
+
+impl FbxParseBudget {
+    fn new() -> Self {
+        Self {
+            total_nodes: 0,
+            total_decompressed_bytes: 0,
+        }
+    }
+
+    fn record_node(&mut self) -> Result<(), String> {
+        self.total_nodes = self
+            .total_nodes
+            .checked_add(1)
+            .ok_or_else(|| "FBX node count overflow".to_string())?;
+        if self.total_nodes > MAX_TOTAL_NODES {
+            return Err(format!(
+                "FBX total node count exceeds limit of {MAX_TOTAL_NODES}"
+            ));
+        }
+        Ok(())
+    }
+
+    fn remaining_decompressed_bytes(&self) -> u64 {
+        MAX_TOTAL_DECOMPRESSED_BYTES.saturating_sub(self.total_decompressed_bytes)
+    }
+
+    fn record_decompressed_bytes(&mut self, added: u64) -> Result<(), String> {
+        self.total_decompressed_bytes = self
+            .total_decompressed_bytes
+            .checked_add(added)
+            .ok_or_else(|| "FBX cumulative decompressed byte count overflow".to_string())?;
+        if self.total_decompressed_bytes > MAX_TOTAL_DECOMPRESSED_BYTES {
+            return Err(format!(
+                "FBX cumulative decompressed bytes exceed limit of {MAX_TOTAL_DECOMPRESSED_BYTES}"
+            ));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone, Debug)]
 enum FbxProp {
@@ -194,9 +240,10 @@ fn parse_fbx_binary(bytes: &[u8]) -> Result<Vec<FbxNode>, String> {
     }
     let is_64bit = version >= 7500;
     let mut cursor = 27usize;
+    let mut budget = FbxParseBudget::new();
     let mut nodes = Vec::new();
     while cursor < bytes.len() {
-        match parse_fbx_binary_node(bytes, &mut cursor, bytes.len(), is_64bit, 0)? {
+        match parse_fbx_binary_node(bytes, &mut cursor, bytes.len(), is_64bit, 0, &mut budget)? {
             Some(node) => nodes.push(node),
             None => break,
         }
@@ -210,6 +257,7 @@ fn parse_fbx_binary_node(
     limit: usize,
     is_64bit: bool,
     depth: usize,
+    budget: &mut FbxParseBudget,
 ) -> Result<Option<FbxNode>, String> {
     if depth > MAX_NESTING_DEPTH {
         return Err(format!(
@@ -241,6 +289,7 @@ fn parse_fbx_binary_node(
     if end_offset == 0 && num_props == 0 && prop_list_len == 0 && name_len == 0 {
         return Ok(None);
     }
+    budget.record_node()?;
     if end_offset < *cursor || end_offset > limit {
         return Err(format!("FBX binary node end_offset {end_offset} out of bounds"));
     }
@@ -269,13 +318,13 @@ fn parse_fbx_binary_node(
     )?;
     let mut props = Vec::with_capacity(checked_props.min(1024));
     for _ in 0..checked_props {
-        props.push(parse_fbx_binary_prop(bytes, cursor, props_end)?);
+        props.push(parse_fbx_binary_prop(bytes, cursor, props_end, budget)?);
     }
     *cursor = props_end;
 
     let mut children = Vec::new();
     while *cursor < end_offset {
-        match parse_fbx_binary_node(bytes, cursor, end_offset, is_64bit, depth + 1)? {
+        match parse_fbx_binary_node(bytes, cursor, end_offset, is_64bit, depth + 1, budget)? {
             Some(child) => children.push(child),
             None => break,
         }
@@ -293,6 +342,7 @@ fn parse_fbx_binary_prop(
     bytes: &[u8],
     cursor: &mut usize,
     limit: usize,
+    budget: &mut FbxParseBudget,
 ) -> Result<FbxProp, String> {
     if *cursor >= limit {
         return Err("FBX property truncated".to_string());
@@ -412,10 +462,24 @@ fn parse_fbx_binary_prop(
                 "fbx array",
             )?;
             let expected_bytes = array_len * elem_size;
+            let remaining = budget.remaining_decompressed_bytes();
+            if (expected_bytes as u64) > remaining {
+                return Err(format!(
+                    "FBX cumulative decompressed bytes exceed limit of {MAX_TOTAL_DECOMPRESSED_BYTES}"
+                ));
+            }
+            let max_for_this = MAX_DECOMPRESSED_BYTES.min(remaining);
 
             let decoded: Vec<u8> = match encoding {
-                0 => raw_slice.to_vec(),
-                1 => read_bounded_zlib(raw_slice, MAX_DECOMPRESSED_BYTES)?,
+                0 => {
+                    budget.record_decompressed_bytes(raw_slice.len() as u64)?;
+                    raw_slice.to_vec()
+                }
+                1 => {
+                    let buf = read_bounded_zlib(raw_slice, max_for_this)?;
+                    budget.record_decompressed_bytes(buf.len() as u64)?;
+                    buf
+                }
                 other => return Err(format!("unsupported FBX array encoding: {other}")),
             };
 
@@ -466,11 +530,16 @@ fn parse_fbx_binary_prop(
 struct FbxAsciiParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    budget: FbxParseBudget,
 }
 
 impl<'a> FbxAsciiParser<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            budget: FbxParseBudget::new(),
+        }
     }
 
     fn skip_ws_and_comments(&mut self) {
@@ -528,6 +597,7 @@ impl<'a> FbxAsciiParser<'a> {
                 }
                 _ => {}
             }
+            self.budget.record_node()?;
             let name = self.parse_identifier()?;
             self.skip_horizontal_ws();
             if self.peek() != Some(b':') {
@@ -705,10 +775,45 @@ fn clean_fbx_name(raw: &str) -> String {
     after_scope.trim().to_string()
 }
 
+fn safe_mat4_inverse(m: Mat4) -> Mat4 {
+    let sx = m.x_axis.truncate().length();
+    let sy = m.y_axis.truncate().length();
+    let sz = m.z_axis.truncate().length();
+    let scale_cube = sx * sy * sz;
+    let det_abs = m.determinant().abs();
+    if scale_cube.is_finite()
+        && scale_cube > 0.0
+        && det_abs > 1e-24
+        && (det_abs / scale_cube) > 1e-6
+    {
+        let inv = m.inverse();
+        if inv.is_finite() {
+            return inv;
+        }
+    }
+    Mat4::IDENTITY
+}
+
+fn safe_quat_from_mat4(m: &Mat4) -> Quat {
+    if !m.is_finite() {
+        return Quat::IDENTITY;
+    }
+    let q = Quat::from_mat4(m);
+    let len_sq = q.length_squared();
+    if q.is_finite() && len_sq.is_finite() && len_sq > 1e-12 {
+        q.normalize()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
 fn fbx_euler_matrix(deg: Vec3, order: i32) -> Mat4 {
-    let rx = Mat4::from_rotation_x(deg.x.to_radians());
-    let ry = Mat4::from_rotation_y(deg.y.to_radians());
-    let rz = Mat4::from_rotation_z(deg.z.to_radians());
+    let dx = if deg.x.is_finite() { deg.x } else { 0.0 };
+    let dy = if deg.y.is_finite() { deg.y } else { 0.0 };
+    let dz = if deg.z.is_finite() { deg.z } else { 0.0 };
+    let rx = Mat4::from_rotation_x(dx.to_radians());
+    let ry = Mat4::from_rotation_y(dy.to_radians());
+    let rz = Mat4::from_rotation_z(dz.to_radians());
     match order {
         1 => ry * rz * rx,
         2 => rx * rz * ry,
@@ -829,6 +934,13 @@ fn parse_global_settings_matrix(nodes: &[FbxNode]) -> Mat4 {
                     Mat4::from_rotation_z(-FRAC_PI_2)
                 }
             }
+            1 => {
+                if up_sign < 0 {
+                    Mat4::from_rotation_x(std::f32::consts::PI)
+                } else {
+                    Mat4::IDENTITY
+                }
+            }
             _ => Mat4::IDENTITY,
         }
     };
@@ -936,7 +1048,7 @@ impl FbxModel {
         let r_piv_inv = Mat4::from_translation(-self.rotation_pivot);
         let r_pre = fbx_euler_matrix(self.pre_rotation_deg, 0);
         let r_lcl = fbx_euler_matrix(self.lcl_rotation_deg, self.rotation_order);
-        let r_post_inv = fbx_euler_matrix(self.post_rotation_deg, 0).inverse();
+        let r_post_inv = safe_mat4_inverse(fbx_euler_matrix(self.post_rotation_deg, 0));
         let s_off = Mat4::from_translation(self.scaling_offset);
         let s_piv = Mat4::from_translation(self.scaling_pivot);
         let s_piv_inv = Mat4::from_translation(-self.scaling_pivot);
@@ -990,6 +1102,7 @@ struct FbxAnimStack {
 struct FbxAnimCurveNode {
     id: i64,
     default_xyz: [f32; 3],
+    has_default: [bool; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -1489,7 +1602,15 @@ fn parse_fbx_anim_curve_node(node: &FbxNode, fallback_id: i64) -> FbxAnimCurveNo
         .first()
         .and_then(FbxProp::as_i64)
         .unwrap_or(fallback_id);
-    let mut default_xyz = [0.0f32; 3];
+    let node_name = node
+        .props
+        .get(1)
+        .and_then(FbxProp::as_str)
+        .map(clean_fbx_name)
+        .unwrap_or_default();
+    let is_scale = matches!(node_name.as_str(), "S" | "Lcl Scaling");
+    let mut default_xyz = if is_scale { [1.0f32; 3] } else { [0.0f32; 3] };
+    let mut has_default = [false; 3];
     if let Some(pb) = node
         .child("Properties70")
         .or_else(|| node.child("Properties60"))
@@ -1500,16 +1621,32 @@ fn parse_fbx_anim_curve_node(node: &FbxNode, fallback_id: i64) -> FbxAnimCurveNo
                 continue;
             }
             if let Some(v) = p.props[val_idx].as_f64() {
-                match p.props[0].as_str() {
-                    Some("d|X") => default_xyz[0] = v as f32,
-                    Some("d|Y") => default_xyz[1] = v as f32,
-                    Some("d|Z") => default_xyz[2] = v as f32,
-                    _ => {}
+                let fv = v as f32;
+                if fv.is_finite() {
+                    match p.props[0].as_str() {
+                        Some("d|X") => {
+                            default_xyz[0] = fv;
+                            has_default[0] = true;
+                        }
+                        Some("d|Y") => {
+                            default_xyz[1] = fv;
+                            has_default[1] = true;
+                        }
+                        Some("d|Z") => {
+                            default_xyz[2] = fv;
+                            has_default[2] = true;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
     }
-    FbxAnimCurveNode { id, default_xyz }
+    FbxAnimCurveNode {
+        id,
+        default_xyz,
+        has_default,
+    }
 }
 
 fn parse_fbx_anim_curve(node: &FbxNode, fallback_id: i64) -> Option<FbxAnimCurve> {
@@ -1529,8 +1666,15 @@ fn parse_fbx_anim_curve(node: &FbxNode, fallback_id: i64) -> Option<FbxAnimCurve
     let mut times_secs = Vec::with_capacity(count);
     let mut values = Vec::with_capacity(count);
     for i in 0..count {
-        times_secs.push(((key_times[i] as f64) / FBX_TICKS_PER_SECOND) as f32);
-        values.push(key_values[i] as f32);
+        let t = ((key_times[i] as f64) / FBX_TICKS_PER_SECOND) as f32;
+        let v = key_values[i] as f32;
+        if t.is_finite() {
+            times_secs.push(t);
+            values.push(if v.is_finite() { v } else { 0.0 });
+        }
+    }
+    if times_secs.is_empty() {
+        return None;
     }
     Some(FbxAnimCurve {
         id,
@@ -1543,26 +1687,32 @@ fn sample_anim_curve(curve: &FbxAnimCurve, t: f32) -> f32 {
     if curve.times_secs.is_empty() {
         return 0.0;
     }
-    if t <= curve.times_secs[0] {
-        return curve.values[0];
-    }
-    let last = curve.times_secs.len() - 1;
-    if t >= curve.times_secs[last] {
-        return curve.values[last];
-    }
-    for i in 0..last {
-        let t0 = curve.times_secs[i];
-        let t1 = curve.times_secs[i + 1];
-        if t >= t0 && t <= t1 {
-            let dt = t1 - t0;
-            if dt <= 1e-8 {
-                return curve.values[i];
+    let raw = if t <= curve.times_secs[0] {
+        curve.values[0]
+    } else {
+        let last = curve.times_secs.len() - 1;
+        if t >= curve.times_secs[last] {
+            curve.values[last]
+        } else {
+            let mut res = curve.values[last];
+            for i in 0..last {
+                let t0 = curve.times_secs[i];
+                let t1 = curve.times_secs[i + 1];
+                if t >= t0 && t <= t1 {
+                    let dt = t1 - t0;
+                    if dt <= 1e-8 {
+                        res = curve.values[i];
+                    } else {
+                        let alpha = (t - t0) / dt;
+                        res = curve.values[i] + (curve.values[i + 1] - curve.values[i]) * alpha;
+                    }
+                    break;
+                }
             }
-            let alpha = (t - t0) / dt;
-            return curve.values[i] + (curve.values[i + 1] - curve.values[i]) * alpha;
+            res
         }
-    }
-    curve.values[last]
+    };
+    if raw.is_finite() { raw } else { 0.0 }
 }
 
 fn sample_layer_vec3(
@@ -2383,7 +2533,9 @@ pub(crate) fn load_fbx_scene_bytes(
     let mut bone_ibms: HashMap<i64, [f32; 16]> = HashMap::new();
     for (&cluster_id, &bone_mid) in &cluster_bone {
         if let Some(cluster) = clusters.get(&cluster_id) {
-            let ibm = cluster.transform_link.inverse() * cluster.transform;
+            let link_inv = safe_mat4_inverse(cluster.transform_link);
+            let ibm = link_inv * cluster.transform;
+            let ibm = if ibm.is_finite() { ibm } else { Mat4::IDENTITY };
             bone_ibms.insert(bone_mid, ibm.to_cols_array());
         }
     }
@@ -2623,22 +2775,71 @@ pub(crate) fn load_fbx_scene_bytes(
                 }
             }
 
+            let global_unit_scale = {
+                let s = global_xform.x_axis.truncate().length();
+                if s.is_finite() && s > 1e-12 { s } else { 1.0 }
+            };
+            let global_axis_mat =
+                global_xform * Mat4::from_scale(Vec3::splat(global_unit_scale.recip()));
             let model = &models[target_mid];
+            let is_root = scene_nodes[target_node].parent.is_none();
+            let r_pre = fbx_euler_matrix(model.pre_rotation_deg, 0);
+            let r_post_inv = safe_mat4_inverse(fbx_euler_matrix(model.post_rotation_deg, 0));
+            let default_fallback = if property == "scale" { 1.0 } else { 0.0 };
             let mut values: Vec<[f32; 3]> = Vec::with_capacity(times.len());
             for &t in &times {
-                let x = curve_x
-                    .map(|c| sample_anim_curve(c, t))
-                    .unwrap_or(cn.default_xyz[0]);
-                let y = curve_y
-                    .map(|c| sample_anim_curve(c, t))
-                    .unwrap_or(cn.default_xyz[1]);
-                let z = curve_z
-                    .map(|c| sample_anim_curve(c, t))
-                    .unwrap_or(cn.default_xyz[2]);
+                let raw_x = curve_x.map(|c| sample_anim_curve(c, t)).unwrap_or(
+                    if property == "scale" && !cn.has_default[0] {
+                        1.0
+                    } else {
+                        cn.default_xyz[0]
+                    },
+                );
+                let raw_y = curve_y.map(|c| sample_anim_curve(c, t)).unwrap_or(
+                    if property == "scale" && !cn.has_default[1] {
+                        1.0
+                    } else {
+                        cn.default_xyz[1]
+                    },
+                );
+                let raw_z = curve_z.map(|c| sample_anim_curve(c, t)).unwrap_or(
+                    if property == "scale" && !cn.has_default[2] {
+                        1.0
+                    } else {
+                        cn.default_xyz[2]
+                    },
+                );
+                let x = if raw_x.is_finite() { raw_x } else { default_fallback };
+                let y = if raw_y.is_finite() { raw_y } else { default_fallback };
+                let z = if raw_z.is_finite() { raw_z } else { default_fallback };
                 if property == "rotation" {
-                    let rot_m = fbx_euler_matrix(Vec3::new(x, y, z), model.rotation_order);
-                    let q = Quat::from_mat4(&rot_m).normalize();
+                    let r_lcl = fbx_euler_matrix(Vec3::new(x, y, z), model.rotation_order);
+                    let composed = r_pre * r_lcl * r_post_inv;
+                    let final_rot = if is_root {
+                        global_axis_mat * composed
+                    } else {
+                        composed
+                    };
+                    let q = safe_quat_from_mat4(&final_rot);
                     values.push(quat_to_euler_yxz_deg(q));
+                } else if property == "translation" {
+                    if is_root {
+                        let p = global_xform.transform_point3(Vec3::new(x, y, z));
+                        values.push(if p.is_finite() { p.to_array() } else { [0.0; 3] });
+                    } else {
+                        values.push([x, y, z]);
+                    }
+                } else if is_root {
+                    let s = [
+                        x * global_unit_scale,
+                        y * global_unit_scale,
+                        z * global_unit_scale,
+                    ];
+                    values.push(if s[0].is_finite() && s[1].is_finite() && s[2].is_finite() {
+                        s
+                    } else {
+                        [1.0; 3]
+                    });
                 } else {
                     values.push([x, y, z]);
                 }
@@ -3516,5 +3717,356 @@ Connections: {
         assert!(scene.nodes[0].translation[2].abs() < 1e-4);
         assert_eq!(scene.submeshes.len(), 1);
         assert_eq!(scene.submeshes[0].mesh.indices.len(), 3);
+    }
+
+    #[test]
+    fn singular_cluster_matrix_falls_back_without_panic() {
+        let id_vals: Vec<f64> = Mat4::IDENTITY
+            .to_cols_array()
+            .into_iter()
+            .map(f64::from)
+            .collect();
+        let singular_vals = vec![0.0f64; 16];
+        let fbx = build_binary_fbx(
+            7400,
+            &[
+                BinNode::new(
+                    "Objects",
+                    vec![],
+                    vec![
+                        BinNode::new(
+                            "Geometry",
+                            vec![
+                                BinProp::I64(10),
+                                BinProp::Str("Tri\0\x01Geometry".to_string()),
+                                BinProp::Str("Mesh".to_string()),
+                            ],
+                            vec![
+                                BinNode::new(
+                                    "Vertices",
+                                    vec![BinProp::F64Array(
+                                        vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                                        false,
+                                    )],
+                                    vec![],
+                                ),
+                                BinNode::new(
+                                    "PolygonVertexIndex",
+                                    vec![BinProp::I32Array(vec![0, 1, -3], false)],
+                                    vec![],
+                                ),
+                            ],
+                        ),
+                        BinNode::new(
+                            "Model",
+                            vec![
+                                BinProp::I64(20),
+                                BinProp::Str("MeshNode\0\x01Model".to_string()),
+                                BinProp::Str("Mesh".to_string()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "Model",
+                            vec![
+                                BinProp::I64(30),
+                                BinProp::Str("RootBone\0\x01Model".to_string()),
+                                BinProp::Str("LimbNode".to_string()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "Deformer",
+                            vec![
+                                BinProp::I64(40),
+                                BinProp::Str("Skin\0\x01Deformer".to_string()),
+                                BinProp::Str("Skin".to_string()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "Deformer",
+                            vec![
+                                BinProp::I64(41),
+                                BinProp::Str("ClusterSingular\0\x01SubDeformer".to_string()),
+                                BinProp::Str("Cluster".to_string()),
+                            ],
+                            vec![
+                                BinNode::new(
+                                    "Indexes",
+                                    vec![BinProp::I32Array(vec![0, 1, 2], false)],
+                                    vec![],
+                                ),
+                                BinNode::new(
+                                    "Weights",
+                                    vec![BinProp::F64Array(vec![1.0, 1.0, 1.0], false)],
+                                    vec![],
+                                ),
+                                BinNode::new(
+                                    "Transform",
+                                    vec![BinProp::F64Array(id_vals, false)],
+                                    vec![],
+                                ),
+                                BinNode::new(
+                                    "TransformLink",
+                                    vec![BinProp::F64Array(singular_vals, false)],
+                                    vec![],
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                BinNode::new(
+                    "Connections",
+                    vec![],
+                    vec![
+                        conn_oo(10, 20),
+                        conn_oo(40, 10),
+                        conn_oo(41, 40),
+                        conn_oo(30, 41),
+                    ],
+                ),
+            ],
+        );
+
+        let scene = load_fbx_scene_bytes(&fbx, None).expect("singular cluster FBX should parse");
+        assert_eq!(scene.skeletons.len(), 1);
+        let ibm = scene.skeletons[0].bones[0].inverse_bind_matrix;
+        assert!(ibm.iter().all(|v| v.is_finite()));
+        assert_eq!(ibm, Mat4::IDENTITY.to_cols_array());
+    }
+
+    #[test]
+    fn non_finite_animation_keyframes_are_sanitized() {
+        let fbx = build_binary_fbx(
+            7400,
+            &[
+                BinNode::new(
+                    "GlobalSettings",
+                    vec![],
+                    vec![BinNode::new(
+                        "Properties70",
+                        vec![],
+                        vec![p70_f64("UnitScaleFactor", 100.0)],
+                    )],
+                ),
+                BinNode::new(
+                    "Objects",
+                    vec![],
+                    vec![
+                        BinNode::new(
+                            "Model",
+                            vec![
+                                BinProp::I64(30),
+                                BinProp::Str("BoneA\0\x01Model".to_string()),
+                                BinProp::Str("LimbNode".to_string()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "AnimationStack",
+                            vec![
+                                BinProp::I64(50),
+                                BinProp::Str("Clip\0\x01AnimStack".to_string()),
+                                BinProp::Str(String::new()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "AnimationLayer",
+                            vec![
+                                BinProp::I64(51),
+                                BinProp::Str("Base\0\x01AnimLayer".to_string()),
+                                BinProp::Str(String::new()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "AnimationCurveNode",
+                            vec![
+                                BinProp::I64(52),
+                                BinProp::Str("R\0\x01AnimCurveNode".to_string()),
+                                BinProp::Str(String::new()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "AnimationCurve",
+                            vec![
+                                BinProp::I64(53),
+                                BinProp::Str("\0\x01AnimCurve".to_string()),
+                                BinProp::Str(String::new()),
+                            ],
+                            vec![
+                                BinNode::new(
+                                    "KeyTime",
+                                    vec![BinProp::I64Array(
+                                        vec![0, 46_186_158_000, 92_372_316_000],
+                                        false,
+                                    )],
+                                    vec![],
+                                ),
+                                BinNode::new(
+                                    "KeyValueFloat",
+                                    vec![BinProp::F64Array(
+                                        vec![f64::NAN, f64::INFINITY, 90.0],
+                                        false,
+                                    )],
+                                    vec![],
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                BinNode::new(
+                    "Connections",
+                    vec![],
+                    vec![
+                        conn_oo(51, 50),
+                        conn_oo(52, 51),
+                        conn_op(52, 30, "Lcl Rotation"),
+                        conn_op(53, 52, "d|Y"),
+                    ],
+                ),
+            ],
+        );
+
+        let scene = load_fbx_scene_bytes(&fbx, None).expect("non-finite keyframe FBX should parse");
+        assert_eq!(scene.animations.len(), 1);
+        let ch = &scene.animations[0].channels[0];
+        assert_eq!(ch.property, "rotation");
+        assert_eq!(ch.values.len(), 3);
+        for v in &ch.values {
+            assert!(v[0].is_finite() && v[1].is_finite() && v[2].is_finite());
+        }
+        assert!((ch.values[2][1] - 90.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn negative_y_up_axis_rotates_180_degrees() {
+        let ascii = r#"
+; FBX 7.4.0 project file
+GlobalSettings: {
+    Properties70: {
+        P: "UpAxis", "int", "Integer", "", 1
+        P: "UpAxisSign", "int", "Integer", "", -1
+        P: "UnitScaleFactor", "double", "Number", "", 100.0
+    }
+}
+Objects: {
+    Model: 2001, "Model::Root", "Null" {
+        Properties70: {
+            P: "Lcl Translation", "Lcl Translation", "", "A", 0.0, -3.0, 0.0
+        }
+    }
+}
+"#;
+        let scene = load_fbx_scene_bytes(ascii.as_bytes(), None).expect("ASCII -Y up FBX should parse");
+        assert_eq!(scene.nodes.len(), 1);
+        assert!(scene.nodes[0].translation[0].abs() < 1e-4);
+        assert!((scene.nodes[0].translation[1] - 3.0).abs() < 1e-4);
+        assert!(scene.nodes[0].translation[2].abs() < 1e-4);
+    }
+
+    #[test]
+    fn scale_channel_defaults_unanimated_axes_to_one() {
+        let fbx = build_binary_fbx(
+            7400,
+            &[
+                BinNode::new(
+                    "GlobalSettings",
+                    vec![],
+                    vec![BinNode::new(
+                        "Properties70",
+                        vec![],
+                        vec![p70_f64("UnitScaleFactor", 100.0)],
+                    )],
+                ),
+                BinNode::new(
+                    "Objects",
+                    vec![],
+                    vec![
+                        BinNode::new(
+                            "Model",
+                            vec![
+                                BinProp::I64(30),
+                                BinProp::Str("BoneScale\0\x01Model".to_string()),
+                                BinProp::Str("LimbNode".to_string()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "AnimationStack",
+                            vec![
+                                BinProp::I64(50),
+                                BinProp::Str("ScaleClip\0\x01AnimStack".to_string()),
+                                BinProp::Str(String::new()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "AnimationLayer",
+                            vec![
+                                BinProp::I64(51),
+                                BinProp::Str("Base\0\x01AnimLayer".to_string()),
+                                BinProp::Str(String::new()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "AnimationCurveNode",
+                            vec![
+                                BinProp::I64(52),
+                                BinProp::Str("S\0\x01AnimCurveNode".to_string()),
+                                BinProp::Str(String::new()),
+                            ],
+                            vec![],
+                        ),
+                        BinNode::new(
+                            "AnimationCurve",
+                            vec![
+                                BinProp::I64(53),
+                                BinProp::Str("\0\x01AnimCurve".to_string()),
+                                BinProp::Str(String::new()),
+                            ],
+                            vec![
+                                BinNode::new(
+                                    "KeyTime",
+                                    vec![BinProp::I64Array(vec![0, 46_186_158_000], false)],
+                                    vec![],
+                                ),
+                                BinNode::new(
+                                    "KeyValueFloat",
+                                    vec![BinProp::F64Array(vec![2.0, 3.0], false)],
+                                    vec![],
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+                BinNode::new(
+                    "Connections",
+                    vec![],
+                    vec![
+                        conn_oo(51, 50),
+                        conn_oo(52, 51),
+                        conn_op(52, 30, "Lcl Scaling"),
+                        conn_op(53, 52, "d|X"),
+                    ],
+                ),
+            ],
+        );
+
+        let scene = load_fbx_scene_bytes(&fbx, None).expect("scale channel FBX should parse");
+        assert_eq!(scene.animations.len(), 1);
+        let ch = &scene.animations[0].channels[0];
+        assert_eq!(ch.property, "scale");
+        assert_eq!(ch.values.len(), 2);
+        assert!((ch.values[0][0] - 2.0).abs() < 1e-5);
+        assert!((ch.values[0][1] - 1.0).abs() < 1e-5);
+        assert!((ch.values[0][2] - 1.0).abs() < 1e-5);
+        assert!((ch.values[1][0] - 3.0).abs() < 1e-5);
+        assert!((ch.values[1][1] - 1.0).abs() < 1e-5);
+        assert!((ch.values[1][2] - 1.0).abs() < 1e-5);
     }
 }

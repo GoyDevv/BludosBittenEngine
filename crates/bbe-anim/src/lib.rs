@@ -704,9 +704,16 @@ pub fn compute_skin_matrices_flat_vec4(
 }
 
 pub fn skin_normal_cofactor(m_rows: [[f32; 4]; 3], n: Vec3) -> Vec3 {
-    let r0 = Vec3::new(m_rows[0][0], m_rows[0][1], m_rows[0][2]);
-    let r1 = Vec3::new(m_rows[1][0], m_rows[1][1], m_rows[1][2]);
-    let r2 = Vec3::new(m_rows[2][0], m_rows[2][1], m_rows[2][2]);
+    let mut r0 = Vec3::new(m_rows[0][0], m_rows[0][1], m_rows[0][2]);
+    let mut r1 = Vec3::new(m_rows[1][0], m_rows[1][1], m_rows[1][2]);
+    let mut r2 = Vec3::new(m_rows[2][0], m_rows[2][1], m_rows[2][2]);
+    let s = r0.length().max(r1.length()).max(r2.length());
+    if !s.is_finite() || s <= 1e-12 {
+        return Vec3::Y;
+    }
+    r0 /= s;
+    r1 /= s;
+    r2 /= s;
     let c0 = r1.cross(r2);
     let c1 = r2.cross(r0);
     let c2 = r0.cross(r1);
@@ -1015,5 +1022,33 @@ mod tests {
 
         let zero_rows = [[0.0; 4]; 3];
         approx_vec3(skin_normal_cofactor(zero_rows, Vec3::X), Vec3::Y, 1e-6);
+    }
+
+    #[test]
+    fn skin_normal_cofactor_tiny_uniform_scale_and_negative_det() {
+        let s = 2.037e-4_f32;
+        let rot = Quat::from_rotation_y(FRAC_PI_2);
+        let tiny_pos = Mat4::from_scale_rotation_translation(Vec3::splat(s), rot, Vec3::ZERO);
+        let pos_rows = pack_skin_mat3x4(tiny_pos);
+
+        let n_x = skin_normal_cofactor(pos_rows, Vec3::X);
+        approx_vec3(n_x, rot * Vec3::X, 1e-5);
+        assert!((n_x.length() - 1.0).abs() <= 1e-5);
+
+        let n_diag = Vec3::new(0.3, -0.5, 0.8).normalize();
+        let skinned_diag = skin_normal_cofactor(pos_rows, n_diag);
+        approx_vec3(skinned_diag, (rot * n_diag).normalize(), 1e-5);
+        assert!((skinned_diag.length() - 1.0).abs() <= 1e-5);
+
+        let tiny_neg = Mat4::from_scale(Vec3::new(-s, s, s));
+        let neg_rows = pack_skin_mat3x4(tiny_neg);
+        approx_vec3(skin_normal_cofactor(neg_rows, Vec3::X), -Vec3::X, 1e-5);
+        approx_vec3(skin_normal_cofactor(neg_rows, Vec3::Z), Vec3::Z, 1e-5);
+
+        let tiny_neg_all = Mat4::from_scale(Vec3::splat(-s));
+        let neg_all_rows = pack_skin_mat3x4(tiny_neg_all);
+        let skinned_neg = skin_normal_cofactor(neg_all_rows, n_diag);
+        approx_vec3(skinned_neg, -n_diag, 1e-5);
+        assert!((skinned_neg.length() - 1.0).abs() <= 1e-5);
     }
 }

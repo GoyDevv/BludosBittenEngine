@@ -1880,16 +1880,21 @@ fn skin_vertex(
     let m0 = r0.xyz;
     let m1 = r1.xyz;
     let m2 = r2.xyz;
-    let c0 = cross(m1, m2);
-    let c1 = cross(m2, m0);
-    let c2 = cross(m0, m1);
-    let det = dot(m0, c0);
+    let row_scale = max(length(m0), max(length(m1), length(m2)));
+    let inv_scale = select(1.0, 1.0 / max(row_scale, 1e-12), row_scale > 1e-12);
+    let s0 = m0 * inv_scale;
+    let s1 = m1 * inv_scale;
+    let s2 = m2 * inv_scale;
+    let c0 = cross(s1, s2);
+    let c1 = cross(s2, s0);
+    let c2 = cross(s0, s1);
+    let det = dot(s0, c0);
     var sn = vec3<f32>(dot(c0, normal), dot(c1, normal), dot(c2, normal));
     if (det < 0.0) {
         sn = -sn;
     }
     let sn_len2 = dot(sn, sn);
-    let skinned_normal = select(vec3<f32>(0.0, 1.0, 0.0), sn * inverseSqrt(sn_len2), sn_len2 > 1e-12);
+    let skinned_normal = select(vec3<f32>(0.0, 1.0, 0.0), sn * inverseSqrt(max(sn_len2, 1e-12)), sn_len2 > 1e-12);
     var out: SkinnedVertex;
     out.pos = skinned_pos;
     out.normal = skinned_normal;
@@ -2883,16 +2888,21 @@ fn skin_vertex(
     let m0 = r0.xyz;
     let m1 = r1.xyz;
     let m2 = r2.xyz;
-    let c0 = cross(m1, m2);
-    let c1 = cross(m2, m0);
-    let c2 = cross(m0, m1);
-    let det = dot(m0, c0);
+    let row_scale = max(length(m0), max(length(m1), length(m2)));
+    let inv_scale = select(1.0, 1.0 / max(row_scale, 1e-12), row_scale > 1e-12);
+    let s0 = m0 * inv_scale;
+    let s1 = m1 * inv_scale;
+    let s2 = m2 * inv_scale;
+    let c0 = cross(s1, s2);
+    let c1 = cross(s2, s0);
+    let c2 = cross(s0, s1);
+    let det = dot(s0, c0);
     var sn = vec3<f32>(dot(c0, normal), dot(c1, normal), dot(c2, normal));
     if (det < 0.0) {
         sn = -sn;
     }
     let sn_len2 = dot(sn, sn);
-    let skinned_normal = select(vec3<f32>(0.0, 1.0, 0.0), sn * inverseSqrt(sn_len2), sn_len2 > 1e-12);
+    let skinned_normal = select(vec3<f32>(0.0, 1.0, 0.0), sn * inverseSqrt(max(sn_len2, 1e-12)), sn_len2 > 1e-12);
     var out: SkinnedVertex;
     out.pos = skinned_pos;
     out.normal = skinned_normal;
@@ -3030,16 +3040,21 @@ fn skin_vertex(
     let m0 = r0.xyz;
     let m1 = r1.xyz;
     let m2 = r2.xyz;
-    let c0 = cross(m1, m2);
-    let c1 = cross(m2, m0);
-    let c2 = cross(m0, m1);
-    let det = dot(m0, c0);
+    let row_scale = max(length(m0), max(length(m1), length(m2)));
+    let inv_scale = select(1.0, 1.0 / max(row_scale, 1e-12), row_scale > 1e-12);
+    let s0 = m0 * inv_scale;
+    let s1 = m1 * inv_scale;
+    let s2 = m2 * inv_scale;
+    let c0 = cross(s1, s2);
+    let c1 = cross(s2, s0);
+    let c2 = cross(s0, s1);
+    let det = dot(s0, c0);
     var sn = vec3<f32>(dot(c0, normal), dot(c1, normal), dot(c2, normal));
     if (det < 0.0) {
         sn = -sn;
     }
     let sn_len2 = dot(sn, sn);
-    let skinned_normal = select(vec3<f32>(0.0, 1.0, 0.0), sn * inverseSqrt(sn_len2), sn_len2 > 1e-12);
+    let skinned_normal = select(vec3<f32>(0.0, 1.0, 0.0), sn * inverseSqrt(max(sn_len2, 1e-12)), sn_len2 > 1e-12);
     var out: SkinnedVertex;
     out.pos = skinned_pos;
     out.normal = skinned_normal;
@@ -3152,16 +3167,21 @@ fn skin_vertex(
     let m0 = r0.xyz;
     let m1 = r1.xyz;
     let m2 = r2.xyz;
-    let c0 = cross(m1, m2);
-    let c1 = cross(m2, m0);
-    let c2 = cross(m0, m1);
-    let det = dot(m0, c0);
+    let row_scale = max(length(m0), max(length(m1), length(m2)));
+    let inv_scale = select(1.0, 1.0 / max(row_scale, 1e-12), row_scale > 1e-12);
+    let s0 = m0 * inv_scale;
+    let s1 = m1 * inv_scale;
+    let s2 = m2 * inv_scale;
+    let c0 = cross(s1, s2);
+    let c1 = cross(s2, s0);
+    let c2 = cross(s0, s1);
+    let det = dot(s0, c0);
     var sn = vec3<f32>(dot(c0, normal), dot(c1, normal), dot(c2, normal));
     if (det < 0.0) {
         sn = -sn;
     }
     let sn_len2 = dot(sn, sn);
-    let skinned_normal = select(vec3<f32>(0.0, 1.0, 0.0), sn * inverseSqrt(sn_len2), sn_len2 > 1e-12);
+    let skinned_normal = select(vec3<f32>(0.0, 1.0, 0.0), sn * inverseSqrt(max(sn_len2, 1e-12)), sn_len2 > 1e-12);
     var out: SkinnedVertex;
     out.pos = skinned_pos;
     out.normal = skinned_normal;

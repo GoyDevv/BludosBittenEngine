@@ -59,7 +59,13 @@ internal class PointerCaptureBridge(
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && targetView.hasPointerCapture()) {
             targetView.releasePointerCapture()
         }
-        releaseHeldButtons(0f, 0f)
+        releaseHeldButtons(Float.NaN, Float.NaN)
+    }
+
+    fun onPointerCaptureChanged(hasCapture: Boolean) {
+        if (!hasCapture) {
+            releaseHeldButtons(Float.NaN, Float.NaN)
+        }
     }
 
     fun isCaptured(): Boolean {
@@ -74,6 +80,40 @@ internal class PointerCaptureBridge(
                 MotionEvent.ACTION_HOVER_EXIT -> {
                     dispatchStylus(event)
                     true
+                }
+                MotionEvent.ACTION_BUTTON_PRESS -> {
+                    val button = event.actionButton
+                    if (button == MotionEvent.BUTTON_STYLUS_PRIMARY ||
+                        button == MotionEvent.BUTTON_STYLUS_SECONDARY
+                    ) {
+                        callbacks.onMouseButton(
+                            event.x,
+                            event.y,
+                            button,
+                            true,
+                            event.buttonState or button
+                        )
+                        true
+                    } else {
+                        false
+                    }
+                }
+                MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    val button = event.actionButton
+                    if (button == MotionEvent.BUTTON_STYLUS_PRIMARY ||
+                        button == MotionEvent.BUTTON_STYLUS_SECONDARY
+                    ) {
+                        callbacks.onMouseButton(
+                            event.x,
+                            event.y,
+                            button,
+                            false,
+                            event.buttonState and button.inv()
+                        )
+                        true
+                    } else {
+                        false
+                    }
                 }
                 else -> false
             }
@@ -170,7 +210,7 @@ internal class PointerCaptureBridge(
         return when (event.actionMasked) {
             MotionEvent.ACTION_MOVE,
             MotionEvent.ACTION_HOVER_MOVE -> {
-                syncButtonTransitions(event.x, event.y, event.buttonState)
+                syncButtonTransitions(Float.NaN, Float.NaN, event.buttonState)
                 var dx = event.x
                 var dy = event.y
                 for (i in 0 until event.historySize) {
@@ -181,31 +221,31 @@ internal class PointerCaptureBridge(
                 true
             }
             MotionEvent.ACTION_SCROLL -> {
-                syncButtonTransitions(event.x, event.y, event.buttonState)
+                syncButtonTransitions(Float.NaN, Float.NaN, event.buttonState)
                 callbacks.onMouseScroll(
                     event.getAxisValue(MotionEvent.AXIS_HSCROLL),
                     event.getAxisValue(MotionEvent.AXIS_VSCROLL),
-                    event.x,
-                    event.y
+                    Float.NaN,
+                    Float.NaN
                 )
                 true
             }
             MotionEvent.ACTION_BUTTON_PRESS,
             MotionEvent.ACTION_DOWN -> {
-                handleButtonPress(event)
+                handleButtonPress(event, Float.NaN, Float.NaN)
                 true
             }
             MotionEvent.ACTION_BUTTON_RELEASE,
             MotionEvent.ACTION_UP -> {
-                handleButtonRelease(event)
+                handleButtonRelease(event, Float.NaN, Float.NaN)
                 true
             }
             MotionEvent.ACTION_CANCEL -> {
-                releaseHeldButtons(event.x, event.y)
+                releaseHeldButtons(Float.NaN, Float.NaN)
                 true
             }
             else -> {
-                syncButtonTransitions(event.x, event.y, event.buttonState)
+                syncButtonTransitions(Float.NaN, Float.NaN, event.buttonState)
                 true
             }
         }
@@ -225,33 +265,34 @@ internal class PointerCaptureBridge(
                 targetView.requestPointerCapture()
             }
         } else {
-            if (targetView.hasPointerCapture()) {
+            val hadCapture = targetView.hasPointerCapture()
+            if (hadCapture) {
                 targetView.releasePointerCapture()
             }
-            if (!hasWindowFocus) {
-                releaseHeldButtons(0f, 0f)
+            if (hadCapture || !hasWindowFocus) {
+                releaseHeldButtons(Float.NaN, Float.NaN)
             }
         }
     }
 
-    private fun handleButtonPress(event: MotionEvent) {
+    private fun handleButtonPress(event: MotionEvent, xPx: Float = event.x, yPx: Float = event.y) {
         val button = resolveButton(event, pressed = true)
         val newState = event.buttonState or button
         if (button != 0 && (lastButtonState and button) == 0) {
             lastButtonState = lastButtonState or button
-            callbacks.onMouseButton(event.x, event.y, button, true, event.buttonState)
+            callbacks.onMouseButton(xPx, yPx, button, true, newState)
         }
-        syncButtonTransitions(event.x, event.y, newState)
+        syncButtonTransitions(xPx, yPx, newState)
     }
 
-    private fun handleButtonRelease(event: MotionEvent) {
+    private fun handleButtonRelease(event: MotionEvent, xPx: Float = event.x, yPx: Float = event.y) {
         val button = resolveButton(event, pressed = false)
         val newState = event.buttonState and button.inv()
         if (button != 0 && (lastButtonState and button) != 0) {
             lastButtonState = lastButtonState and button.inv()
-            callbacks.onMouseButton(event.x, event.y, button, false, event.buttonState)
+            callbacks.onMouseButton(xPx, yPx, button, false, newState)
         }
-        syncButtonTransitions(event.x, event.y, newState)
+        syncButtonTransitions(xPx, yPx, newState)
     }
 
     private fun syncButtonTransitions(xPx: Float, yPx: Float, currentButtonState: Int) {

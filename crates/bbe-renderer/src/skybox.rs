@@ -271,26 +271,26 @@ pub fn dir_to_oct_uv(dir: Vec3) -> (f32, f32) {
         return (0.5, 0.5);
     }
     let mut ox = d.x / l1;
-    let mut oy = d.y / l1;
-    if d.z < 0.0 {
-        let nx = (1.0 - oy.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
-        let ny = (1.0 - ox.abs()) * if oy >= 0.0 { 1.0 } else { -1.0 };
+    let mut oz = d.z / l1;
+    if d.y < 0.0 {
+        let nx = (1.0 - oz.abs()) * if ox >= 0.0 { 1.0 } else { -1.0 };
+        let nz = (1.0 - ox.abs()) * if oz >= 0.0 { 1.0 } else { -1.0 };
         ox = nx;
-        oy = ny;
+        oz = nz;
     }
     (
         (ox * 0.5 + 0.5).clamp(0.0, 1.0),
-        (oy * 0.5 + 0.5).clamp(0.0, 1.0),
+        (oz * 0.5 + 0.5).clamp(0.0, 1.0),
     )
 }
 
 pub fn oct_uv_to_dir(u: f32, v: f32) -> Vec3 {
     let fx = u * 2.0 - 1.0;
-    let fy = v * 2.0 - 1.0;
-    let z = 1.0 - fx.abs() - fy.abs();
-    let t = (-z).max(0.0);
+    let fz = v * 2.0 - 1.0;
+    let y = 1.0 - fx.abs() - fz.abs();
+    let t = (-y).max(0.0);
     let x = fx + if fx >= 0.0 { -t } else { t };
-    let y = fy + if fy >= 0.0 { -t } else { t };
+    let z = fz + if fz >= 0.0 { -t } else { t };
     Vec3::new(x, y, z).normalize_or_zero()
 }
 
@@ -1072,6 +1072,22 @@ mod tests {
             }
         }
 
+        let cardinal_uvs = [
+            (Vec3::Y, (0.5, 0.5)),
+            (-Vec3::Y, (1.0, 1.0)),
+            (Vec3::X, (1.0, 0.5)),
+            (-Vec3::X, (0.0, 0.5)),
+            (Vec3::Z, (0.5, 1.0)),
+            (-Vec3::Z, (0.5, 0.0)),
+        ];
+        for (dir, (eu, ev)) in cardinal_uvs {
+            let (u, v) = dir_to_oct_uv(dir);
+            assert!((u - eu).abs() < 1e-5);
+            assert!((v - ev).abs() < 1e-5);
+            let rt = oct_uv_to_dir(u, v);
+            assert!((rt - dir).length() < 1e-5);
+        }
+
         let dirs = [
             Vec3::X,
             -Vec3::X,
@@ -1079,6 +1095,14 @@ mod tests {
             -Vec3::Y,
             Vec3::Z,
             -Vec3::Z,
+            Vec3::new(1.0, 1.0, 1.0).normalize(),
+            Vec3::new(-1.0, 1.0, 1.0).normalize(),
+            Vec3::new(1.0, 1.0, -1.0).normalize(),
+            Vec3::new(-1.0, 1.0, -1.0).normalize(),
+            Vec3::new(1.0, -1.0, 1.0).normalize(),
+            Vec3::new(-1.0, -1.0, 1.0).normalize(),
+            Vec3::new(1.0, -1.0, -1.0).normalize(),
+            Vec3::new(-1.0, -1.0, -1.0).normalize(),
             Vec3::new(0.35, 0.72, 0.59).normalize(),
             Vec3::new(-0.42, 0.61, -0.67).normalize(),
             Vec3::new(0.55, -0.48, -0.68).normalize(),

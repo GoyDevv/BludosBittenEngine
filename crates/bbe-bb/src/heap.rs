@@ -61,6 +61,13 @@ impl Heap {
 
     pub fn alloc_string(&mut self, s: &str) -> ObjHandle {
         if let Some(&h) = self.interned.get(s) {
+            if matches!(self.phase, GcPhase::Marking | GcPhase::Sweeping) {
+                if let Some(slot) = self.slots.get_mut(h.index as usize) {
+                    if slot.alive && slot.generation == h.generation && slot.color == Color::White {
+                        slot.color = Color::Black;
+                    }
+                }
+            }
             return h;
         }
         let owned = s.to_string();
@@ -233,5 +240,39 @@ impl Heap {
                 self.gray_stack.push(h.index);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interned_string_lookup_during_marking_and_sweeping_survives_gc() {
+        let mut heap = Heap::new();
+        let h_mark = heap.alloc_string("interned_marking");
+        heap.phase = GcPhase::Marking;
+        assert_eq!(heap.slots[h_mark.index as usize].color, Color::White);
+
+        let h_mark_lookup = heap.alloc_string("interned_marking");
+        assert_eq!(h_mark_lookup, h_mark);
+        assert_eq!(heap.slots[h_mark.index as usize].color, Color::Black);
+
+        heap.gc_step(&[], Duration::from_secs(1));
+        assert_eq!(heap.phase, GcPhase::Idle);
+        assert!(matches!(heap.get(h_mark), Some(ObjKind::String(s)) if s == "interned_marking"));
+
+        let h_sweep = heap.alloc_string("interned_sweeping");
+        heap.phase = GcPhase::Sweeping;
+        heap.sweep_cursor = 0;
+        assert_eq!(heap.slots[h_sweep.index as usize].color, Color::White);
+
+        let h_sweep_lookup = heap.alloc_string("interned_sweeping");
+        assert_eq!(h_sweep_lookup, h_sweep);
+        assert_eq!(heap.slots[h_sweep.index as usize].color, Color::Black);
+
+        heap.gc_step(&[], Duration::from_secs(1));
+        assert_eq!(heap.phase, GcPhase::Idle);
+        assert!(matches!(heap.get(h_sweep), Some(ObjKind::String(s)) if s == "interned_sweeping"));
     }
 }

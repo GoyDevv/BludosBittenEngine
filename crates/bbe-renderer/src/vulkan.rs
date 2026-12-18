@@ -212,6 +212,21 @@ fn pipeline_cache_filename(props: &vk::PhysicalDeviceProperties) -> String {
     )
 }
 
+fn is_valid_pipeline_cache_header(bytes: &[u8], props: &vk::PhysicalDeviceProperties) -> bool {
+    if bytes.len() < 32 {
+        return false;
+    }
+    let header_size = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let header_version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let vendor_id = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let device_id = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    header_size == 32
+        && header_version == vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32
+        && vendor_id == props.vendor_id
+        && device_id == props.device_id
+        && bytes[16..32] == props.pipeline_cache_uuid[..]
+}
+
 pub fn load_pipeline_cache(
     device: &ash::Device,
     props: &vk::PhysicalDeviceProperties,
@@ -220,7 +235,7 @@ pub fn load_pipeline_cache(
     let initial_data = cache_dir
         .map(|dir| dir.join(pipeline_cache_filename(props)))
         .and_then(|path| std::fs::read(path).ok())
-        .filter(|bytes| !bytes.is_empty());
+        .filter(|bytes| is_valid_pipeline_cache_header(bytes, props));
 
     if let Some(ref bytes) = initial_data {
         let ci = vk::PipelineCacheCreateInfo::default().initial_data(bytes);
@@ -229,7 +244,7 @@ pub fn load_pipeline_cache(
         }
     }
 
-    let empty_ci = vk::PipelineCacheCreateInfo::default();
+    let empty_ci = vk::PipelineCacheCreateInfo::default().initial_data(&[]);
     unsafe { device.create_pipeline_cache(&empty_ci, None) }.unwrap_or(vk::PipelineCache::null())
 }
 
@@ -1099,5 +1114,49 @@ mod tests {
             super::pipeline_cache_filename(&props),
             "bbe_vk_pc_13b5_7212_00260001_0123456789abcdef1032547698badcfe.bin"
         );
+    }
+
+    #[test]
+    fn pipeline_cache_header_validation_checks_all_fields() {
+        let mut props = vk::PhysicalDeviceProperties::default();
+        props.vendor_id = 0x13b5;
+        props.device_id = 0x7212;
+        props.pipeline_cache_uuid = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+            0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe,
+        ];
+
+        let mut valid = Vec::with_capacity(40);
+        valid.extend_from_slice(&32u32.to_le_bytes());
+        valid.extend_from_slice(&(vk::PipelineCacheHeaderVersion::ONE.as_raw() as u32).to_le_bytes());
+        valid.extend_from_slice(&props.vendor_id.to_le_bytes());
+        valid.extend_from_slice(&props.device_id.to_le_bytes());
+        valid.extend_from_slice(&props.pipeline_cache_uuid);
+        assert!(super::is_valid_pipeline_cache_header(&valid, &props));
+
+        valid.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        assert!(super::is_valid_pipeline_cache_header(&valid, &props));
+
+        assert!(!super::is_valid_pipeline_cache_header(&valid[..31], &props));
+
+        let mut bad_size = valid.clone();
+        bad_size[0..4].copy_from_slice(&16u32.to_le_bytes());
+        assert!(!super::is_valid_pipeline_cache_header(&bad_size, &props));
+
+        let mut bad_version = valid.clone();
+        bad_version[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!super::is_valid_pipeline_cache_header(&bad_version, &props));
+
+        let mut bad_vendor = valid.clone();
+        bad_vendor[8..12].copy_from_slice(&0x10deu32.to_le_bytes());
+        assert!(!super::is_valid_pipeline_cache_header(&bad_vendor, &props));
+
+        let mut bad_device = valid.clone();
+        bad_device[12..16].copy_from_slice(&0x9999u32.to_le_bytes());
+        assert!(!super::is_valid_pipeline_cache_header(&bad_device, &props));
+
+        let mut bad_uuid = valid.clone();
+        bad_uuid[31] ^= 0xff;
+        assert!(!super::is_valid_pipeline_cache_header(&bad_uuid, &props));
     }
 }

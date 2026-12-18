@@ -665,6 +665,9 @@ impl BbeStudioUi {
     }
 
     fn include_aabb_point(bounds: &mut Option<(Vec3, Vec3)>, p: Vec3) {
+        if !p.is_finite() {
+            return;
+        }
         match bounds {
             Some((bmin, bmax)) => {
                 *bmin = bmin.min(p);
@@ -1713,11 +1716,22 @@ impl BbeStudioUi {
     }
 
     fn revalidate_selection_and_script(&mut self) {
-        if let Some(sel) = self.selected_node_id {
-            if self.scene.node_by_id(sel).is_none() {
-                self.selected_node_id = self.scene.environment_id();
-            }
-        }
+        self.selected_node_id = self
+            .scene
+            .selected_id
+            .filter(|id| self.scene.node_by_id(*id).is_some())
+            .or_else(|| self.scene.environment_id());
+        let valid_selected: Vec<u32> = self
+            .scene
+            .selected_ids
+            .iter()
+            .copied()
+            .filter(|id| self.scene.node_by_id(*id).is_some())
+            .collect();
+        self.scene.selected_ids = valid_selected;
+        self.explorer_state.multi_selected_ids =
+            self.scene.selected_ids.iter().copied().collect();
+        self.explorer_state.multi_select_mode = self.explorer_state.multi_selected_ids.len() > 1;
         if let ScriptTab::Node(nid) = self.active_script_tab {
             if self.scene.node_by_id(nid).is_none() {
                 self.active_script_tab = ScriptTab::Main;
@@ -2898,11 +2912,23 @@ impl BbeStudioUi {
             self.bump_scene_revision();
         }
         if f {
-            let target = self.selected_node_id.filter(|id| {
-                self.scene
-                    .node_by_id(*id)
-                    .is_some_and(|n| n.kind != NodeKind::Environment)
-            });
+            let target = self
+                .selected_node_id
+                .filter(|id| {
+                    self.scene
+                        .node_by_id(*id)
+                        .is_some_and(|n| n.kind != NodeKind::Environment)
+                })
+                .or_else(|| {
+                    self.scene
+                        .effective_selected_ids()
+                        .into_iter()
+                        .find(|id| {
+                            self.scene
+                                .node_by_id(*id)
+                                .is_some_and(|n| n.kind != NodeKind::Environment)
+                        })
+                });
             if let Some(id) = target {
                 actions.push(StudioAction::FocusNode(id));
             } else {
@@ -6467,6 +6493,7 @@ impl BbeStudioUi {
             .order(Order::Foreground)
             .pivot(Align2::RIGHT_BOTTOM)
             .fixed_pos(anchor_pos)
+            .interactable(completed || error.is_some())
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(Palette::BG_ELEVATED)

@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::backtrace::Backtrace;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs;
@@ -8,7 +8,7 @@ use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, PanicHookInfo, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Mutex, MutexGuard, Once, OnceLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT_LOGS: usize = 250;
@@ -23,6 +23,30 @@ static PENDING_CRASH_DIR_BUF: SyncUnsafeBuf<PENDING_DIR_BUF_SIZE> =
 static PENDING_CRASH_DIR_LEN: AtomicUsize = AtomicUsize::new(0);
 static PENDING_CRASH_DIR_WRITING: AtomicBool = AtomicBool::new(false);
 static PENDING_CRASH_DIR_EXPLICIT: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PanicHookReentrancyGuard;
+
+impl PanicHookReentrancyGuard {
+    fn try_enter() -> Option<Self> {
+        IN_PANIC_HOOK.with(|flag| {
+            if flag.replace(true) {
+                None
+            } else {
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for PanicHookReentrancyGuard {
+    fn drop(&mut self) {
+        IN_PANIC_HOOK.with(|flag| flag.set(false));
+    }
+}
 
 struct CrashState {
     storage_root: Option<PathBuf>,
@@ -47,6 +71,14 @@ static HOOK_ONCE: Once = Once::new();
 
 fn crash_state() -> &'static Mutex<CrashState> {
     CRASH_STATE.get_or_init(|| Mutex::new(CrashState::default()))
+}
+
+fn try_lock_crash_state() -> Option<MutexGuard<'static, CrashState>> {
+    match crash_state().try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
 }
 
 fn unix_secs_now() -> u64 {
@@ -229,20 +261,98 @@ impl<'a> StackWriter<'a> {
 #[cfg(unix)]
 mod unix_signals {
     use super::{StackWriter, copy_pending_crash_dir, PENDING_DIR_BUF_SIZE};
-    use std::cell::UnsafeCell;
+    use std::cell::{Cell, UnsafeCell};
+    use std::mem::MaybeUninit;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     const ALT_STACK_SIZE: usize = 32 * 1024;
 
-    #[repr(C, align(16))]
-    struct AlignedAltStack(UnsafeCell<[u8; ALT_STACK_SIZE]>);
+    const HANDLED_SIGNALS: [libc::c_int; 5] = [
+        libc::SIGSEGV,
+        libc::SIGABRT,
+        libc::SIGBUS,
+        libc::SIGFPE,
+        libc::SIGILL,
+    ];
 
-    unsafe impl Sync for AlignedAltStack {}
+    struct PrevActionSlot {
+        valid: AtomicBool,
+        action: UnsafeCell<MaybeUninit<libc::sigaction>>,
+    }
 
-    static ALT_SIGNAL_STACK: AlignedAltStack =
-        AlignedAltStack(UnsafeCell::new([0u8; ALT_STACK_SIZE]));
+    unsafe impl Sync for PrevActionSlot {}
+
+    impl PrevActionSlot {
+        const fn empty() -> Self {
+            Self {
+                valid: AtomicBool::new(false),
+                action: UnsafeCell::new(MaybeUninit::uninit()),
+            }
+        }
+    }
+
+    static PREV_ACTIONS: [PrevActionSlot; 5] = [
+        PrevActionSlot::empty(),
+        PrevActionSlot::empty(),
+        PrevActionSlot::empty(),
+        PrevActionSlot::empty(),
+        PrevActionSlot::empty(),
+    ];
+
     static SIGNAL_HANDLERS_INSTALLED: AtomicBool = AtomicBool::new(false);
     static IN_SIGNAL_HANDLER: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static THREAD_ALT_STACK_INSTALLED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn signal_slot(sig: libc::c_int) -> Option<usize> {
+        match sig {
+            libc::SIGSEGV => Some(0),
+            libc::SIGABRT => Some(1),
+            libc::SIGBUS => Some(2),
+            libc::SIGFPE => Some(3),
+            libc::SIGILL => Some(4),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    unsafe fn current_errno() -> libc::c_int {
+        unsafe { *libc::__errno() }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "l4re"))]
+    unsafe fn current_errno() -> libc::c_int {
+        unsafe { *libc::__errno_location() }
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    unsafe fn current_errno() -> libc::c_int {
+        unsafe { *libc::__error() }
+    }
+
+    #[cfg(not(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    unsafe fn current_errno() -> libc::c_int {
+        0
+    }
 
     fn signal_name(sig: libc::c_int) -> &'static [u8] {
         match sig {
@@ -319,6 +429,8 @@ mod unix_signals {
                 );
                 if n > 0 {
                     written += n as usize;
+                } else if n < 0 && current_errno() == libc::EINTR {
+                    continue;
                 } else {
                     break;
                 }
@@ -361,39 +473,72 @@ mod unix_signals {
             }
         }
         unsafe {
-            libc::signal(sig, libc::SIG_DFL);
+            let mut restored = false;
+            if let Some(idx) = signal_slot(sig) {
+                if PREV_ACTIONS[idx].valid.load(Ordering::Acquire) {
+                    let prev_ptr = (*PREV_ACTIONS[idx].action.get()).as_ptr();
+                    if (*prev_ptr).sa_sigaction != native_signal_handler as *const () as usize
+                        && libc::sigaction(sig, prev_ptr, std::ptr::null_mut()) == 0
+                    {
+                        restored = true;
+                    }
+                }
+            }
+            if !restored {
+                libc::signal(sig, libc::SIG_DFL);
+            }
             libc::raise(sig);
         }
     }
 
+    pub(super) fn ensure_thread_alt_stack_impl() {
+        THREAD_ALT_STACK_INSTALLED.with(|installed| {
+            if installed.get() {
+                return;
+            }
+            let mut stack =
+                vec![0u128; ALT_STACK_SIZE / std::mem::size_of::<u128>()].into_boxed_slice();
+            let ss = libc::stack_t {
+                ss_sp: stack.as_mut_ptr().cast::<libc::c_void>(),
+                ss_flags: 0,
+                ss_size: ALT_STACK_SIZE,
+            };
+            let rc = unsafe { libc::sigaltstack(&ss, std::ptr::null_mut()) };
+            if rc == 0 {
+                let _ = Box::leak(stack);
+                installed.set(true);
+            }
+        });
+    }
+
     pub(super) fn install_signal_handlers_impl() {
+        ensure_thread_alt_stack_impl();
         if SIGNAL_HANDLERS_INSTALLED.swap(true, Ordering::AcqRel) {
             return;
         }
-        let ss = libc::stack_t {
-            ss_sp: ALT_SIGNAL_STACK.0.get().cast::<libc::c_void>(),
-            ss_flags: 0,
-            ss_size: ALT_STACK_SIZE,
-        };
-        let signals = [
-            libc::SIGSEGV,
-            libc::SIGABRT,
-            libc::SIGBUS,
-            libc::SIGFPE,
-            libc::SIGILL,
-        ];
         unsafe {
-            let _ = libc::sigaltstack(&ss, std::ptr::null_mut());
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = native_signal_handler as *const () as usize;
             sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESETHAND;
             libc::sigemptyset(&mut sa.sa_mask);
-            for sig in signals {
-                let _ = libc::sigaction(sig, &sa, std::ptr::null_mut());
+            for (idx, &sig) in HANDLED_SIGNALS.iter().enumerate() {
+                let mut prev: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(sig, &sa, &mut prev) == 0 {
+                    (*PREV_ACTIONS[idx].action.get()).write(prev);
+                    PREV_ACTIONS[idx].valid.store(true, Ordering::Release);
+                }
             }
         }
     }
 }
+
+#[cfg(unix)]
+pub fn ensure_thread_alt_stack() {
+    unix_signals::ensure_thread_alt_stack_impl();
+}
+
+#[cfg(not(unix))]
+pub fn ensure_thread_alt_stack() {}
 
 #[cfg(unix)]
 pub fn install_signal_handlers() {
@@ -510,13 +655,13 @@ fn record_crash_report(
     location: &str,
     backtrace: &str,
 ) {
-    let (storage_root, active_project, logs_snapshot) = {
-        let state = crash_state().lock().unwrap_or_else(|e| e.into_inner());
-        (
+    let (storage_root, active_project, logs_snapshot) = match try_lock_crash_state() {
+        Some(state) => (
             state.storage_root.clone(),
             state.active_project.clone(),
             state.recent_logs.iter().cloned().collect::<Vec<String>>(),
-        )
+        ),
+        None => (None, None, Vec::new()),
     };
 
     let report = build_and_write_report(
@@ -530,13 +675,17 @@ fn record_crash_report(
         backtrace,
     );
 
-    let mut state = crash_state().lock().unwrap_or_else(|e| e.into_inner());
-    state.pending_crash_report = Some(report);
+    if let Some(mut state) = try_lock_crash_state() {
+        state.pending_crash_report = Some(report);
+    }
 }
 
 pub fn install_panic_hook() {
     HOOK_ONCE.call_once(|| {
         std::panic::set_hook(Box::new(|info| {
+            let Some(_reentrancy_guard) = PanicHookReentrancyGuard::try_enter() else {
+                return;
+            };
             let thread_name = std::thread::current()
                 .name()
                 .unwrap_or("unnamed")
@@ -808,6 +957,53 @@ mod tests {
         assert_eq!(tw.len(), 4);
         assert!(!tw.finish_cstr());
         assert_eq!(&tiny, b"abcd");
+    }
+
+    #[test]
+    fn reentrancy_guard_and_try_lock_prevent_panic_deadlock() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_pending_crash_dir_for_test();
+
+        {
+            let first = PanicHookReentrancyGuard::try_enter();
+            assert!(first.is_some());
+            assert!(PanicHookReentrancyGuard::try_enter().is_none());
+        }
+        assert!(PanicHookReentrancyGuard::try_enter().is_some());
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bbe_deadlock_guard_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        set_pending_crash_dir(&tmp.to_string_lossy());
+
+        {
+            let _held = crash_state().lock().unwrap_or_else(|e| e.into_inner());
+            record_crash_report(
+                Some("locked_op"),
+                "worker",
+                "locked panic",
+                "src/lib.rs:1:1",
+                "bt",
+            );
+        }
+
+        let panic_files = fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("rust_panic_") && name.ends_with(".txt")
+            })
+            .count();
+        assert!(panic_files >= 1);
+
+        ensure_thread_alt_stack();
+        ensure_thread_alt_stack();
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]

@@ -10,6 +10,7 @@ use std::io::{BufReader, Cursor, Read, Seek};
 use std::sync::Arc;
 
 const MAX_WAV_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_ACTIVE_VOICES: usize = 32;
 
 #[inline]
 fn sanitize_gain(g: f32) -> f32 {
@@ -305,11 +306,22 @@ pub enum AudioCommand {
 
 pub struct AudioCommandProducer {
     producer: Producer<AudioCommand>,
+    retired_clips: Consumer<Arc<AudioClip>>,
     next_voice_id: u64,
 }
 
 impl AudioCommandProducer {
+    pub fn drain_retired_clips(&mut self) -> usize {
+        let mut drained = 0;
+        while let Ok(clip) = self.retired_clips.pop() {
+            drop(clip);
+            drained += 1;
+        }
+        drained
+    }
+
     pub fn try_send(&mut self, command: AudioCommand) -> Result<(), AudioError> {
+        self.drain_retired_clips();
         self.producer.push(command).map_err(|_| AudioError::QueueFull)
     }
 
@@ -365,8 +377,15 @@ impl AudioCommandProducer {
     }
 }
 
+impl Drop for AudioCommandProducer {
+    fn drop(&mut self) {
+        self.drain_retired_clips();
+    }
+}
+
 struct ActiveVoice {
     id: VoiceId,
+    order: u64,
     clip: Arc<AudioClip>,
     frame_cursor: f64,
     gain: f32,
@@ -376,9 +395,11 @@ struct ActiveVoice {
 
 pub struct AudioMixer {
     consumer: Consumer<AudioCommand>,
+    retired_clips: Producer<Arc<AudioClip>>,
     sample_rate: u32,
     listener: AudioListener,
     master_gain: f32,
+    next_voice_order: u64,
     voices: Vec<ActiveVoice>,
 }
 
@@ -389,17 +410,22 @@ pub fn create_mixer_channel(
     assert!(sample_rate > 0);
     assert!(queue_capacity > 0);
     let (producer, consumer) = RingBuffer::new(queue_capacity);
+    let retired_capacity = queue_capacity.saturating_add(MAX_ACTIVE_VOICES).max(64);
+    let (retired_producer, retired_consumer) = RingBuffer::new(retired_capacity);
     (
         AudioCommandProducer {
             producer,
+            retired_clips: retired_consumer,
             next_voice_id: 1,
         },
         AudioMixer {
             consumer,
+            retired_clips: retired_producer,
             sample_rate,
             listener: AudioListener::default(),
             master_gain: 1.0,
-            voices: Vec::with_capacity(32),
+            next_voice_order: 1,
+            voices: Vec::with_capacity(MAX_ACTIVE_VOICES),
         },
     )
 }
@@ -421,6 +447,22 @@ impl AudioMixer {
         self.master_gain
     }
 
+    fn retire_clip(&mut self, clip: Arc<AudioClip>) {
+        let _ = self.retired_clips.push(clip);
+    }
+
+    fn remove_voice_by_id(&mut self, voice_id: VoiceId) {
+        let mut i = 0;
+        while i < self.voices.len() {
+            if self.voices[i].id == voice_id {
+                let removed = self.voices.swap_remove(i);
+                self.retire_clip(removed.clip);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     fn drain_commands(&mut self) {
         while let Ok(cmd) = self.consumer.pop() {
             match cmd {
@@ -431,23 +473,41 @@ impl AudioMixer {
                     looping,
                     spatial,
                 } => {
-                    self.voices.retain(|v| v.id != voice_id);
+                    self.remove_voice_by_id(voice_id);
                     if clip.frame_count() > 0 {
+                        if self.voices.len() >= MAX_ACTIVE_VOICES {
+                            if let Some((evict_idx, _)) = self
+                                .voices
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, v)| v.order)
+                            {
+                                let evicted = self.voices.swap_remove(evict_idx);
+                                self.retire_clip(evicted.clip);
+                            }
+                        }
+                        let order = self.next_voice_order;
+                        self.next_voice_order = self.next_voice_order.wrapping_add(1);
                         self.voices.push(ActiveVoice {
                             id: voice_id,
+                            order,
                             clip,
                             frame_cursor: 0.0,
                             gain: sanitize_gain(gain),
                             looping,
                             spatial,
                         });
+                    } else {
+                        self.retire_clip(clip);
                     }
                 }
                 AudioCommand::Stop { voice_id } => {
-                    self.voices.retain(|v| v.id != voice_id);
+                    self.remove_voice_by_id(voice_id);
                 }
                 AudioCommand::StopAll => {
-                    self.voices.clear();
+                    while let Some(removed) = self.voices.pop() {
+                        self.retire_clip(removed.clip);
+                    }
                 }
                 AudioCommand::SetVoiceGain { voice_id, gain } => {
                     if let Some(voice) = self.voices.iter_mut().find(|v| v.id == voice_id) {
@@ -559,7 +619,8 @@ impl AudioMixer {
                 voice.frame_cursor = cursor;
             }
             if finished {
-                self.voices.swap_remove(i);
+                let removed = self.voices.swap_remove(i);
+                self.retire_clip(removed.clip);
             } else {
                 i += 1;
             }
@@ -788,5 +849,70 @@ mod tests {
         assert!((out[2] - 0.5).abs() < 1e-5);
         assert!(out[4].abs() < 1e-5);
         assert!((out[6] - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn voice_cap_enforces_max_active_voices_without_reallocation() {
+        let (mut producer, mut mixer) = create_mixer_channel(48_000, 64);
+        let clip = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.1; 32], 48_000, 1).expect("valid mono clip"),
+        );
+
+        let mut ids = Vec::new();
+        for _ in 0..(MAX_ACTIVE_VOICES + 8) {
+            let id = producer
+                .play(Arc::clone(&clip), 0.1, true, None)
+                .expect("enqueue play");
+            ids.push(id);
+        }
+
+        let mut out = vec![0.0f32; 8];
+        mixer.mix_interleaved_f32(&mut out);
+
+        assert_eq!(mixer.active_voice_count(), MAX_ACTIVE_VOICES);
+        assert_eq!(mixer.voices.capacity(), MAX_ACTIVE_VOICES);
+        for evicted_id in &ids[..8] {
+            assert!(!mixer.voices.iter().any(|v| v.id == *evicted_id));
+        }
+        for kept_id in &ids[8..] {
+            assert!(mixer.voices.iter().any(|v| v.id == *kept_id));
+        }
+        assert_eq!(producer.drain_retired_clips(), 8);
+    }
+
+    #[test]
+    fn retired_clips_are_deferred_off_audio_thread() {
+        let (mut producer, mut mixer) = create_mixer_channel(48_000, 16);
+        let clip1 = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.5; 4], 48_000, 1).expect("valid mono clip"),
+        );
+        let weak1 = Arc::downgrade(&clip1);
+        producer
+            .play(clip1, 1.0, false, None)
+            .expect("enqueue play");
+
+        let mut out = vec![0.0f32; 16];
+        mixer.mix_interleaved_f32(&mut out);
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert_eq!(weak1.strong_count(), 1);
+
+        assert_eq!(producer.drain_retired_clips(), 1);
+        assert_eq!(weak1.strong_count(), 0);
+
+        let clip2 = Arc::new(
+            AudioClip::from_pcm_f32(vec![0.5; 16], 48_000, 1).expect("valid mono clip"),
+        );
+        let weak2 = Arc::downgrade(&clip2);
+        producer
+            .play(clip2, 1.0, true, None)
+            .expect("enqueue looping play");
+        mixer.mix_interleaved_f32(&mut out[..4]);
+        producer.stop_all().expect("enqueue stop_all");
+        mixer.mix_interleaved_f32(&mut out[..4]);
+        assert_eq!(mixer.active_voice_count(), 0);
+        assert_eq!(weak2.strong_count(), 1);
+
+        producer.set_master_gain(1.0).expect("enqueue control cmd");
+        assert_eq!(weak2.strong_count(), 0);
     }
 }
