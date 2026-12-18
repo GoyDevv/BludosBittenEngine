@@ -1,6 +1,6 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Phases 1–7 Complete (`TESTED` Locally — 408/408 Workspace Lib Tests)
+## Current Status: M0–M5 + Phases 1–8 Complete (`TESTED` Locally — 409/409 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
@@ -69,8 +69,14 @@
   - Replaced bounding-sphere inflation with Arvo's exact affine OBB→AABB transform (`transform_bounds_aabb`) in `CachedCustomDrawMeta` and `BvhEntry`, and wired `CoarseOccluderGrid::rasterize_inner_aabb` for up to 16 opaque axis-aligned solid `PrimitiveShape::Cube` occluders ahead of `custom_bvh.query_frustum_with_occlusion`.
   - Added idle-triggered big-model static custom mesh batching (`plan_static_custom_batches` → `GpuStaticCustomBatch` after 8 stable frames, grouping eligible opaque non-vertex-colored custom objects by `(slot, cull_mode, cast_shadows, render_layers)` into `<= 65_535`-vertex `UINT16` batches via `SplitMesh::append_transformed_custom`) with deferred safe GPU buffer retirement on edits/selection and full directional shadow, local shadow, and main PBR pass integration.
 
+- [x] `TESTED` (Phase 8 — CPU/UI Hot-Path & Folded Bloom PostFX, 409/409 workspace lib tests, `aarch64-linux-android` check green, **0** code comments):
+  - Added `SceneDocument::collect_effectively_locked_ids` in `model.rs` (O(N) with zero-allocation early exit when no nodes are locked, plus ancestor propagation and cycle safety) and gated both `scene.locked_ids` and `sync_selection_highlight` on `scene_revision` in `studio_host.rs` (with O(1) `highlight_selected` toggle sync on the fast path).
+  - Cached `ExplorerTreeCache` inside `ExplorerInteractionState` via `Arc<ExplorerTreeCache>` keyed by a zero-allocation FNV-1a structural fingerprint of `(id, parent_id, visible, locked)`, eliminating per-frame `HashMap`/DFS rebuilds across both the Explorer panel and its context menu.
+  - Replaced per-frame `Vec<String>` clones of `available_textures`, `available_meshes`, and `available_audio` in `studio.rs` (`DockPanelId::Properties`) with zero-allocation `std::mem::take` + restore.
+  - Folded the half-resolution `bloom_up_fbs[0]` upsample pass directly into `POSTFX_FAST_WGSL` and `POSTFX_WGSL` (binding 4 = half-res `bloom_imgs[0]`, binding 8 = quarter-res `bloom_up_imgs[0]`, matching `0.5 * 1.15 = 0.575` tent filter), eliminating one half-res `RGBA16F` render target, framebuffer, render pass, and full tile-store/readback per frame.
+
 ### Next Step
-- Proceed to Phase 8 (O(N) `locked_ids` & `sync_selection_highlight` inside `needs_full_sync`, cached `ExplorerTreeCache`, remove per-frame `Vec<String>` asset clones, and fold `bloom_up_fbs[0]` into PostFX) or push for a CI APK build.
+- Push `feat/phase5-model-import-hardening` for GitHub Actions CI + Android APK build, then run on-device verification on MediaTek Helio G85 / ARM Mali-G52 MC2.
 
 ### What to Test on Device (MediaTek Helio G85 / ARM Mali-G52 MC2)
 - Import `teen_hoodie_player_v3.glb` and verify all 42 submeshes (eyes, eyebrows, hair, head, hoodie, joggers, socks, sneakers) align cleanly with zero teleported or crushed parts, clean Explorer hierarchy without empty bone nodes, and proper fabric/hair bump-to-normal shading.
@@ -80,8 +86,9 @@
 - Enclosed dark room and night scene with SDFGI on `Super Light` (preset 0) and `High` (preset 5): verify zero outdoor sky/sun leak through walls/ceilings, small emissive lamps cast clean bounce light, and fast diffuse-only GI FPS on Mali-G52 when glossy reflections + SDF contact shadows are off.
 - Toggling volumetric fog/DoF/sharpen shows consistent AgX shadow contrast and no top/left edge halo skew.
 - Multi-submesh GLB scenes (e.g. house/room/character imports): verify shadow map stability during small camera pans/orbits, smooth gizmo drag with zero stutter, lower draw-call count once idle (~8 frames) via static batching, crisp selection outlines appearing on demand, and solid cube walls occluding hidden meshes behind them.
+- Bloom enabled in both fast and full PostFX paths: verify identical glow radius/intensity with one fewer bloom render pass, plus smooth Explorer scrolling/context menus and zero selection-highlight lag when toggling `highlight_selected_outline` or node locks.
 
 ### Unverified / Remaining
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
-- `TESTED` (CI Host + Android Rust Cross-Check): Exact CI zero-comment `grep` clean, `cargo test --workspace --lib` (408/408), `cargo bench -p bbe-bb-bench -- --test` (7/7), `cargo check --target aarch64-linux-android -p bbe-android` (0 warnings), `cargo check --target armv7-linux-androideabi -p bbe-android` (0 warnings).
+- `TESTED` (CI Host + Android Rust Cross-Check): Exact CI zero-comment `grep` clean, `cargo test --workspace --lib` (409/409), `cargo bench -p bbe-bb-bench -- --test` (7/7), `cargo check --target aarch64-linux-android -p bbe-android` (0 warnings), `cargo check --target armv7-linux-androideabi -p bbe-android` (0 warnings).
 - `UNVERIFIED`: Full Android NDK + Gradle APK assembly in sandbox (no Android SDK/NDK/Gradle installed and 2.4 GB disk limit; zero `.kt`/`.kts` files modified; verified via GitHub Actions `android-release` on PR/push).
