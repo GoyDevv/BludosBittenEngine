@@ -4494,6 +4494,7 @@ impl VulkanLiveRenderer {
                 self.params.lights.clone_from(&params.lights);
             }
             self.params.sdfgi = params.sdfgi.clone();
+            self.params.sdf = params.sdf.clone();
             self.params.volumetric_fog = params.volumetric_fog.clone();
             return;
         }
@@ -5121,8 +5122,15 @@ impl VulkanLiveRenderer {
             &self.atmo_ubos[fi],
             std::slice::from_ref(&atmo_u),
         )?;
+        let effective_sdf_ao_str = if self.params.sdf.enabled {
+            self.params.sdf.ao_strength
+        } else if self.params.sdfgi.enabled {
+            self.params.sdfgi.ao_strength
+        } else {
+            0.0
+        };
         let gi_ao_blend = self.sdfgi_fade_weight
-            * ((self.params.sdfgi.ao_strength - 0.05) / 0.20).clamp(0.0, 1.0);
+            * ((effective_sdf_ao_str - 0.05) / 0.20).clamp(0.0, 1.0);
         let mut postfx_u = postfx_u;
         postfx_u.post_params_c[0] *= 1.0 - gi_ao_blend;
         write_buffer_data(

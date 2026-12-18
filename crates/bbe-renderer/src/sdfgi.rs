@@ -1804,18 +1804,27 @@ impl SdfgiGpuUniform {
         let sf = if sdf.enabled { sdf_fade.clamp(0.0, 1.0) } else { 0.0 };
         self.params0[0] = gf;
         self.params0[1] = gi.intensity.max(0.0);
-        self.params0[2] = if sdf.enabled {
-            (sdf.ao_strength * sf).clamp(0.0, 1.5)
+        let ao_str = if sdf.enabled {
+            sdf.ao_strength * sf
+        } else if gi.enabled {
+            gi.ao_strength * gf
         } else {
             0.0
         };
-        self.params1[0] = if sdf.enabled && sdf.glossy_reflections && sf > 0.01 {
-            1.0
+        self.params0[2] = ao_str.clamp(0.0, 1.5);
+        if sdf.enabled && sdf.glossy_reflections && sf > 0.01 {
+            self.params1[0] = 1.0;
+            self.params1[1] = sdf.roughness_cutoff.clamp(0.04, 1.0);
+            self.params1[2] = sdf.effective_trace_steps() as f32;
+        } else if gi.enabled && gi.glossy_reflections && gf > 0.01 {
+            self.params1[0] = 1.0;
+            self.params1[1] = gi.roughness_cutoff.clamp(0.04, 1.0);
+            self.params1[2] = gi.effective_cone_steps() as f32;
         } else {
-            0.0
-        };
-        self.params1[1] = sdf.roughness_cutoff.clamp(0.04, 1.0);
-        self.params1[2] = sdf.effective_trace_steps() as f32;
+            self.params1[0] = 0.0;
+            self.params1[1] = sdf.roughness_cutoff.clamp(0.04, 1.0);
+            self.params1[2] = 0.0;
+        }
         self.params1[3] = if sdf.enabled && sdf.contact_shadows {
             (sdf.contact_shadow_strength * sf).clamp(0.0, 1.0)
         } else {
