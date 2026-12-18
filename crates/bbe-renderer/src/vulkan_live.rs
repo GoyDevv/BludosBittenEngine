@@ -1617,6 +1617,7 @@ pub struct VulkanLiveRenderer {
     last_sdfgi_time: Option<Instant>,
     last_sdfgi_volume_center: Option<Vec3>,
     shadow_sampler: vk::Sampler,
+    shadow_compare_sampler: vk::Sampler,
     dfg_sampler: vk::Sampler,
     postfx_sampler: vk::Sampler,
     command_pool: vk::CommandPool,
@@ -1933,7 +1934,11 @@ impl VulkanLiveRenderer {
             },
         };
 
-        let shadow_depth_format = select_shadow_depth_format(&instance, physical_device);
+        let shadow_depth_format = select_shadow_depth_format(
+            &instance,
+            physical_device,
+            quirks.tier == DeviceTier::Low,
+        );
         let hdr_format = select_hdr_format(&instance, physical_device, quirks.use_r11g11b10f_hdr);
         let ao_format = select_ao_format(&instance, physical_device);
         let vol_format = select_volumetric_format(&instance, physical_device);
@@ -2589,6 +2594,7 @@ impl VulkanLiveRenderer {
         )?;
 
         let shadow_sampler = create_shadow_sampler(&device)?;
+        let shadow_compare_sampler = create_shadow_compare_sampler(&device)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
 
@@ -3285,7 +3291,7 @@ impl VulkanLiveRenderer {
             let shadow_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(shadow_img.view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
-            let shadow_smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_sampler)];
+            let shadow_smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_compare_sampler)];
             let dfg_img_info = [vk::DescriptorImageInfo::default()
                 .image_view(dfg_img.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -4177,6 +4183,7 @@ impl VulkanLiveRenderer {
             last_sdfgi_time: None,
             last_sdfgi_volume_center: None,
             shadow_sampler,
+            shadow_compare_sampler,
             dfg_sampler,
             postfx_sampler,
             command_pool,
@@ -8007,6 +8014,7 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_render_pass(self.shadow_rp, None);
             self.device.destroy_sampler(self.postfx_sampler, None);
             self.device.destroy_sampler(self.dfg_sampler, None);
+            self.device.destroy_sampler(self.shadow_compare_sampler, None);
             self.device.destroy_sampler(self.shadow_sampler, None);
             destroy_image(&self.device, &self.vol_blur_img);
             destroy_image(&self.device, &self.vol_raw_img);
@@ -8928,21 +8936,41 @@ fn push_constants_bytes<T>(value: &T) -> &[u8] {
 fn select_shadow_depth_format(
     instance: &ash::Instance,
     physical_device: vk::PhysicalDevice,
+    prefer_16bit: bool,
 ) -> vk::Format {
     let required = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR;
+    let fallback_required = vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT
         | vk::FormatFeatureFlags::SAMPLED_IMAGE;
-    for fmt in [
-        vk::Format::D32_SFLOAT,
-        vk::Format::D24_UNORM_S8_UINT,
-        vk::Format::D16_UNORM,
-    ] {
+    let order = if prefer_16bit {
+        [
+            vk::Format::D16_UNORM,
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D32_SFLOAT,
+        ]
+    } else {
+        [
+            vk::Format::D32_SFLOAT,
+            vk::Format::D24_UNORM_S8_UINT,
+            vk::Format::D16_UNORM,
+        ]
+    };
+    for fmt in order {
         let props =
             unsafe { instance.get_physical_device_format_properties(physical_device, fmt) };
         if props.optimal_tiling_features.contains(required) {
             return fmt;
         }
     }
-    select_depth_format(instance, physical_device, false)
+    for fmt in order {
+        let props =
+            unsafe { instance.get_physical_device_format_properties(physical_device, fmt) };
+        if props.optimal_tiling_features.contains(fallback_required) {
+            return fmt;
+        }
+    }
+    select_depth_format(instance, physical_device, prefer_16bit)
 }
 
 fn is_valid_custom_mesh_object(
@@ -10168,7 +10196,7 @@ fn build_uniforms_with_local_shadows_into(
             light_dir.x,
             light_dir.y,
             light_dir.z,
-            if params.soft_shadows { 1.0 / shadow_res as f32 } else { 1.0e-5 },
+            if params.soft_shadows { 1.0 / shadow_res as f32 } else { 0.0 },
         ],
         sun_color: [
             sun_col.x,
@@ -12281,6 +12309,19 @@ fn create_shadow_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderErro
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE);
+    unsafe { device.create_sampler(&info, None) }.map_err(RenderError::Vulkan)
+}
+
+fn create_shadow_compare_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderError> {
+    let info = vk::SamplerCreateInfo::default()
+        .mag_filter(vk::Filter::LINEAR)
+        .min_filter(vk::Filter::LINEAR)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_BORDER)
+        .compare_enable(true)
+        .compare_op(vk::CompareOp::LESS_OR_EQUAL)
         .border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE);
     unsafe { device.create_sampler(&info, None) }.map_err(RenderError::Vulkan)
 }

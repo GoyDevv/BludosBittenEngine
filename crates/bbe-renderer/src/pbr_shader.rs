@@ -99,7 +99,7 @@ fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
     let dir = rel / max(dist, 1e-5);
     let dir_z = dir.z * hemi;
     let denom = max(dir_z + 1.0, 0.1);
-    let p_xy = dir.xy / denom;
+    let p_xy = vec2<f32>(dir.x * hemi, dir.y) / denom;
     let params = local_shadows.tile_params[tile_idx];
     let lin_depth = clamp((dist - params.z) / max(params.w - params.z, 1e-4), 0.0, 1.0);
     let out_z = select(lin_depth, -2.0, dir_z < -0.15);
@@ -272,7 +272,7 @@ fn vs_shadow_alpha(
             let dir = rel / max(dist, 1e-5);
             let dir_z = dir.z * hemi;
             let denom = max(dir_z + 1.0, 0.1);
-            let p_xy = dir.xy / denom;
+            let p_xy = vec2<f32>(dir.x * hemi, dir.y) / denom;
             let params = local_shadows.tile_params[tile_idx];
             let lin_depth = clamp((dist - params.z) / max(params.w - params.z, 1e-4), 0.0, 1.0);
             let out_z = select(lin_depth, -2.0, dir_z < -0.15);
@@ -781,7 +781,7 @@ var<uniform> scene: SceneUniform;
 var shadow_tex: texture_depth_2d;
 
 @group(0) @binding(2)
-var shadow_sampler: sampler;
+var shadow_sampler: sampler_comparison;
 
 @group(0) @binding(3)
 var dfg_lut_tex: texture_2d<f32>;
@@ -1015,22 +1015,6 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     return mix(env, hemi_ambient + scene.sun_color.xyz * (sun_halo * 0.22 * (1.0 - rough_mix * 0.65)), rough_mix);
 }
 
-fn sample_shadow_bilinear(uv: vec2<f32>, texel: f32, ref_depth: f32) -> f32 {
-    let size = 1.0 / texel;
-    let tex_pos = uv * size - vec2<f32>(0.5);
-    let base = floor(tex_pos);
-    let f = tex_pos - base;
-    let uv00 = (base + vec2<f32>(0.5, 0.5)) * texel;
-    let uv10 = uv00 + vec2<f32>(texel, 0.0);
-    let uv01 = uv00 + vec2<f32>(0.0, texel);
-    let uv11 = uv00 + vec2<f32>(texel, texel);
-    let s00 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv00, 0));
-    let s10 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv10, 0));
-    let s01 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv01, 0));
-    let s11 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv11, 0));
-    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
-}
-
 fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
@@ -1047,42 +1031,22 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     }
     let border_fade = 1.0 - smoothstep(0.85, 1.0, edge_dist);
 
-    let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
     let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
     let slope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.05), 0.0, 4.0);
     let bias = max(base_bias * (0.5 + slope * 0.75), base_bias * 0.5);
-    let ref_depth = depth - bias;
-    let spread = texel * 1.15;
+    let ref_depth = clamp(depth - bias, 0.0, 1.0);
+    if (scene.sun_dir.w <= 1e-6) {
+        let raw_vis = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth);
+        return mix(1.0, raw_vis, horizon_fade * border_fade);
+    }
+    let spread = scene.sun_dir.w * 1.15;
     let raw_vis = (
-        sample_shadow_bilinear(uv + vec2<f32>(-spread, -spread * 0.5), texel, ref_depth) +
-        sample_shadow_bilinear(uv + vec2<f32>(spread * 0.5, -spread), texel, ref_depth) +
-        sample_shadow_bilinear(uv + vec2<f32>(spread, spread * 0.5), texel, ref_depth) +
-        sample_shadow_bilinear(uv + vec2<f32>(-spread * 0.5, spread), texel, ref_depth)
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-spread, -spread * 0.5), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(spread * 0.5, -spread), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(spread, spread * 0.5), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-spread * 0.5, spread), ref_depth)
     ) * 0.25;
     return mix(1.0, raw_vis, horizon_fade * border_fade);
-}
-
-fn sample_local_shadow_bilinear(
-    uv: vec2<f32>,
-    inv_atlas: f32,
-    uv_min: vec2<f32>,
-    uv_max: vec2<f32>,
-    ref_depth: f32,
-) -> f32 {
-    let size = 1.0 / inv_atlas;
-    let tex_pos = uv * size - vec2<f32>(0.5);
-    let base = floor(tex_pos);
-    let f = tex_pos - base;
-    let uv00_raw = (base + vec2<f32>(0.5, 0.5)) * inv_atlas;
-    let uv00 = clamp(uv00_raw, uv_min, uv_max);
-    let uv10 = clamp(uv00_raw + vec2<f32>(inv_atlas, 0.0), uv_min, uv_max);
-    let uv01 = clamp(uv00_raw + vec2<f32>(0.0, inv_atlas), uv_min, uv_max);
-    let uv11 = clamp(uv00_raw + vec2<f32>(inv_atlas, inv_atlas), uv_min, uv_max);
-    let s00 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv00, 0));
-    let s10 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv10, 0));
-    let s01 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv01, 0));
-    let s11 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv11, 0));
-    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 
 fn sample_local_shadow(
@@ -1120,7 +1084,7 @@ fn sample_local_shadow(
         let rel = raw_rel + n * n_off;
         let dist = length(rel);
         let dir = rel / max(dist, 1e-5);
-        let p_xy = dir.xy / max(dir.z * hemi + 1.0, 1e-4);
+        let p_xy = vec2<f32>(dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
         local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         depth = (dist - params.z) / max(params.w - params.z, 1e-4);
         if (depth <= 0.0 || depth >= 1.0) {
@@ -1135,13 +1099,13 @@ fn sample_local_shadow(
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = max(params.x, 0.0012) * (1.0 + 2.2 * (1.0 - ndl));
-    let ref_depth = depth - bias;
+    let ref_depth = clamp(depth - bias, 0.0, 1.0);
     let spread = inv_atlas * 1.05;
     let vis = (
-        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
-        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(spread * 0.5, -spread), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
-        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
-        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth)
+        textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), ref_depth) +
+        textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(spread * 0.5, -spread), uv_min, uv_max), ref_depth) +
+        textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), ref_depth) +
+        textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), ref_depth)
     ) * 0.25;
     return vis;
 }
@@ -1180,7 +1144,7 @@ fn sample_local_shadow_fast(
         let rel = raw_rel + n * n_off;
         let dist = length(rel);
         let dir = rel / max(dist, 1e-5);
-        let p_xy = dir.xy / max(dir.z * hemi + 1.0, 1e-4);
+        let p_xy = vec2<f32>(dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
         local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         depth = (dist - params.z) / max(params.w - params.z, 1e-4);
         if (depth <= 0.0 || depth >= 1.0) {
@@ -1194,8 +1158,7 @@ fn sample_local_shadow_fast(
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = max(params.x, 0.0012) * (1.0 + 2.2 * (1.0 - ndl));
-    let s_depth = textureSampleLevel(local_shadow_atlas, shadow_sampler, atlas_uv, 0);
-    return select(0.0, 1.0, depth - bias <= s_depth);
+    return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, clamp(depth - bias, 0.0, 1.0));
 }
 
 @fragment
@@ -1536,7 +1499,7 @@ var<uniform> scene: SceneUniform;
 var shadow_tex: texture_depth_2d;
 
 @group(0) @binding(2)
-var shadow_sampler: sampler;
+var shadow_sampler: sampler_comparison;
 
 @group(0) @binding(3)
 var dfg_lut_tex: texture_2d<f32>;
@@ -1794,22 +1757,6 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     return mix(env, hemi_ambient + scene.sun_color.xyz * (sun_halo * 0.22 * (1.0 - rough_mix * 0.65)), rough_mix);
 }
 
-fn sample_shadow_bilinear(uv: vec2<f32>, texel: f32, ref_depth: f32) -> f32 {
-    let size = 1.0 / texel;
-    let tex_pos = uv * size - vec2<f32>(0.5);
-    let base = floor(tex_pos);
-    let f = tex_pos - base;
-    let uv00 = (base + vec2<f32>(0.5, 0.5)) * texel;
-    let uv10 = uv00 + vec2<f32>(texel, 0.0);
-    let uv01 = uv00 + vec2<f32>(0.0, texel);
-    let uv11 = uv00 + vec2<f32>(texel, texel);
-    let s00 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv00, 0));
-    let s10 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv10, 0));
-    let s01 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv01, 0));
-    let s11 = select(0.0, 1.0, ref_depth <= textureSampleLevel(shadow_tex, shadow_sampler, uv11, 0));
-    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
-}
-
 fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
@@ -1826,42 +1773,22 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     }
     let border_fade = 1.0 - smoothstep(0.85, 1.0, edge_dist);
 
-    let texel = select(1.0 / 2048.0, scene.sun_dir.w, scene.sun_dir.w > 1e-6);
     let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
     let slope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.05), 0.0, 4.0);
     let bias = max(base_bias * (0.5 + slope * 0.75), base_bias * 0.5);
-    let ref_depth = depth - bias;
-    let spread = texel * 1.15;
+    let ref_depth = clamp(depth - bias, 0.0, 1.0);
+    if (scene.sun_dir.w <= 1e-6) {
+        let raw_vis = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth);
+        return mix(1.0, raw_vis, horizon_fade * border_fade);
+    }
+    let spread = scene.sun_dir.w * 1.15;
     let raw_vis = (
-        sample_shadow_bilinear(uv + vec2<f32>(-spread, -spread * 0.5), texel, ref_depth) +
-        sample_shadow_bilinear(uv + vec2<f32>(spread * 0.5, -spread), texel, ref_depth) +
-        sample_shadow_bilinear(uv + vec2<f32>(spread, spread * 0.5), texel, ref_depth) +
-        sample_shadow_bilinear(uv + vec2<f32>(-spread * 0.5, spread), texel, ref_depth)
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-spread, -spread * 0.5), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(spread * 0.5, -spread), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(spread, spread * 0.5), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-spread * 0.5, spread), ref_depth)
     ) * 0.25;
     return mix(1.0, raw_vis, horizon_fade * border_fade);
-}
-
-fn sample_local_shadow_bilinear(
-    uv: vec2<f32>,
-    inv_atlas: f32,
-    uv_min: vec2<f32>,
-    uv_max: vec2<f32>,
-    ref_depth: f32,
-) -> f32 {
-    let size = 1.0 / inv_atlas;
-    let tex_pos = uv * size - vec2<f32>(0.5);
-    let base = floor(tex_pos);
-    let f = tex_pos - base;
-    let uv00_raw = (base + vec2<f32>(0.5, 0.5)) * inv_atlas;
-    let uv00 = clamp(uv00_raw, uv_min, uv_max);
-    let uv10 = clamp(uv00_raw + vec2<f32>(inv_atlas, 0.0), uv_min, uv_max);
-    let uv01 = clamp(uv00_raw + vec2<f32>(0.0, inv_atlas), uv_min, uv_max);
-    let uv11 = clamp(uv00_raw + vec2<f32>(inv_atlas, inv_atlas), uv_min, uv_max);
-    let s00 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv00, 0));
-    let s10 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv10, 0));
-    let s01 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv01, 0));
-    let s11 = select(0.0, 1.0, ref_depth <= textureSampleLevel(local_shadow_atlas, shadow_sampler, uv11, 0));
-    return mix(mix(s00, s10, f.x), mix(s01, s11, f.x), f.y);
 }
 
 fn sample_local_shadow(
@@ -1899,7 +1826,7 @@ fn sample_local_shadow(
         let rel = raw_rel + n * n_off;
         let dist = length(rel);
         let dir = rel / max(dist, 1e-5);
-        let p_xy = dir.xy / max(dir.z * hemi + 1.0, 1e-4);
+        let p_xy = vec2<f32>(dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
         local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         depth = (dist - params.z) / max(params.w - params.z, 1e-4);
         if (depth <= 0.0 || depth >= 1.0) {
@@ -1914,13 +1841,13 @@ fn sample_local_shadow(
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = max(params.x, 0.0012) * (1.0 + 2.2 * (1.0 - ndl));
-    let ref_depth = depth - bias;
+    let ref_depth = clamp(depth - bias, 0.0, 1.0);
     let spread = inv_atlas * 1.05;
     let vis = (
-        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
-        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(spread * 0.5, -spread), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
-        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth) +
-        sample_local_shadow_bilinear(clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), inv_atlas, uv_min, uv_max, ref_depth)
+        textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), ref_depth) +
+        textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(spread * 0.5, -spread), uv_min, uv_max), ref_depth) +
+        textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), ref_depth) +
+        textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), ref_depth)
     ) * 0.25;
     return vis;
 }
@@ -1959,7 +1886,7 @@ fn sample_local_shadow_fast(
         let rel = raw_rel + n * n_off;
         let dist = length(rel);
         let dir = rel / max(dist, 1e-5);
-        let p_xy = dir.xy / max(dir.z * hemi + 1.0, 1e-4);
+        let p_xy = vec2<f32>(dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
         local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
         depth = (dist - params.z) / max(params.w - params.z, 1e-4);
         if (depth <= 0.0 || depth >= 1.0) {
@@ -1973,8 +1900,7 @@ fn sample_local_shadow_fast(
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = max(params.x, 0.0012) * (1.0 + 2.2 * (1.0 - ndl));
-    let s_depth = textureSampleLevel(local_shadow_atlas, shadow_sampler, atlas_uv, 0);
-    return select(0.0, 1.0, depth - bias <= s_depth);
+    return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, clamp(depth - bias, 0.0, 1.0));
 }
 
 fn sdfgi_world_to_uvw(world_pos: vec3<f32>) -> vec3<f32> {
@@ -2802,8 +2728,10 @@ mod tests {
         assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_evaluate"));
         assert!(PBR_TEXTURED_GI_WGSL.contains("sdfgi_trace_glossy"));
         assert!(PBR_TEXTURED_GI_WGSL.contains("probe_atlas_prev_tex"));
-        assert!(PBR_TEXTURED_WGSL.contains("sample_shadow_bilinear"));
-        assert!(PBR_TEXTURED_GI_WGSL.contains("sample_shadow_bilinear"));
+        assert!(PBR_TEXTURED_WGSL.contains("textureSampleCompareLevel"));
+        assert!(!super::pbr_opaque_wgsl(PBR_TEXTURED_WGSL).contains("discard"));
+        assert!(!super::pbr_opaque_wgsl(PBR_TEXTURED_GI_WGSL).contains("discard"));
+        assert!(PBR_TEXTURED_GI_WGSL.contains("textureSampleCompareLevel"));
     }
 
     #[test]
