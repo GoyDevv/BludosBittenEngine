@@ -520,25 +520,26 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     let crisp = 1.0 - smoothstep(0.04, 0.45, r);
     let rough_mix = smoothstep(0.42, 0.88, r);
 
-    let zenith = zenith_sh * mix(0.28, 0.44, crisp);
-    let horizon = horizon_sh * mix(0.32, 0.52, crisp);
-    let ground = ground_sh * mix(0.28, 0.16, crisp);
+    let zenith = zenith_sh * mix(0.30, 0.62, crisp);
+    let horizon = horizon_sh * mix(0.34, 0.76, crisp);
+    let ground = ground_sh * mix(0.26, 0.14, crisp);
 
-    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.38, 1.15, blur)));
-    let down_col = mix(horizon * mix(0.22, 0.45, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.32));
-    let band_edge = mix(0.018, 0.42, blur);
+    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.34, 1.12, blur)));
+    let down_col = mix(horizon * mix(0.18, 0.42, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.28));
+    let band_edge = mix(0.012, 0.38, blur);
     let blend = smoothstep(-band_edge, band_edge, y);
     var env = mix(down_col, up_col, blend);
 
-    let horizon_band = exp(-abs(y) * mix(16.0, 2.2, blur)) * crisp;
-    env = env + horizon * horizon_band * 0.65;
+    let horizon_band = exp(-abs(y) * mix(22.0, 2.4, blur)) * crisp;
+    let sky_sheen = smoothstep(0.15, 0.85, y) * crisp * 0.22;
+    env = env + horizon * horizon_band * 0.95 + zenith * sky_sheen;
 
     let sun_dot = max(dot(dir, sun_dir), 0.0);
-    let disk_pow = mix(420.0, 10.0, pow(r, 0.72));
-    let halo_pow = mix(34.0, 3.0, r);
-    let sun_disk = pow(sun_dot, disk_pow) * mix(9.5, 0.18, smoothstep(0.04, 0.52, r));
-    let sun_halo = pow(sun_dot, halo_pow) * mix(1.35, 0.16, r);
-    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.42;
+    let disk_pow = mix(520.0, 10.0, pow(r, 0.72));
+    let halo_pow = mix(38.0, 3.0, r);
+    let sun_disk = pow(sun_dot, disk_pow) * mix(11.5, 0.18, smoothstep(0.04, 0.52, r));
+    let sun_halo = pow(sun_dot, halo_pow) * mix(1.55, 0.16, r);
+    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.48;
 
     return mix(env, hemi_ambient + scene.sun_color.xyz * sun_halo * 0.22, rough_mix);
 }
@@ -990,25 +991,26 @@ fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f3
     let crisp = 1.0 - smoothstep(0.04, 0.45, r);
     let rough_mix = smoothstep(0.42, 0.88, r);
 
-    let zenith = zenith_sh * mix(0.28, 0.44, crisp);
-    let horizon = horizon_sh * mix(0.32, 0.52, crisp);
-    let ground = ground_sh * mix(0.28, 0.16, crisp);
+    let zenith = zenith_sh * mix(0.30, 0.62, crisp);
+    let horizon = horizon_sh * mix(0.34, 0.76, crisp);
+    let ground = ground_sh * mix(0.26, 0.14, crisp);
 
-    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.38, 1.15, blur)));
-    let down_col = mix(horizon * mix(0.22, 0.45, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.32));
-    let band_edge = mix(0.018, 0.42, blur);
+    let up_col = mix(horizon, zenith, pow(clamp(y, 0.0, 1.0), mix(0.34, 1.12, blur)));
+    let down_col = mix(horizon * mix(0.18, 0.42, blur), ground, pow(clamp(-y, 0.0, 1.0), 0.28));
+    let band_edge = mix(0.012, 0.38, blur);
     let blend = smoothstep(-band_edge, band_edge, y);
     var env = mix(down_col, up_col, blend);
 
-    let horizon_band = exp(-abs(y) * mix(16.0, 2.2, blur)) * crisp;
-    env = env + horizon * horizon_band * 0.65;
+    let horizon_band = exp(-abs(y) * mix(22.0, 2.4, blur)) * crisp;
+    let sky_sheen = smoothstep(0.15, 0.85, y) * crisp * 0.22;
+    env = env + horizon * horizon_band * 0.95 + zenith * sky_sheen;
 
     let sun_dot = max(dot(dir, sun_dir), 0.0);
-    let disk_pow = mix(420.0, 10.0, pow(r, 0.72));
-    let halo_pow = mix(34.0, 3.0, r);
-    let sun_disk = pow(sun_dot, disk_pow) * mix(9.5, 0.18, smoothstep(0.04, 0.52, r));
-    let sun_halo = pow(sun_dot, halo_pow) * mix(1.35, 0.16, r);
-    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.42;
+    let disk_pow = mix(520.0, 10.0, pow(r, 0.72));
+    let halo_pow = mix(38.0, 3.0, r);
+    let sun_disk = pow(sun_dot, disk_pow) * mix(11.5, 0.18, smoothstep(0.04, 0.52, r));
+    let sun_halo = pow(sun_dot, halo_pow) * mix(1.55, 0.16, r);
+    env = env + scene.sun_color.xyz * (sun_disk + sun_halo) * 0.48;
 
     return mix(env, hemi_ambient + scene.sun_color.xyz * (sun_halo * 0.22 * (1.0 - rough_mix * 0.65)), rough_mix);
 }
@@ -1408,16 +1410,26 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let r_dir = reflect(-v, n);
     let prefiltered = sample_sky_ibl(r_dir, rough, l);
-    let f_env = clamp(f0 * dfg.x + vec3<f32>(dfg.y), vec3<f32>(0.0), vec3<f32>(1.0));
-    let spec_rough_atten = mix(1.0, 0.45, rough * rough);
-    let spec_cavity = mix(0.55, 1.0, sun_shadow);
-    var spec_ibl = prefiltered * f_env * energy_comp * (spec_rough_atten * spec_cavity);
+    let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
+    let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
+    let gf_x2 = gf_x * gf_x;
+    let grazing_fresnel = gf_x2 * gf_x2 * gf_x;
+    let smooth_gloss = clamp(1.0 - rough, 0.0, 1.0);
+    let f_env = clamp(
+        f_env_base + (vec3<f32>(1.0) - f_env_base) * (0.38 * smooth_gloss * smooth_gloss * smooth_gloss * grazing_fresnel),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0)
+    );
+    let spec_occ = clamp(pow(n_dot_v + mat_ao, exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
+    let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
+    let horizon_occ = horiz_r * horiz_r;
+    var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
 
     var irradiance = eval_sh_irradiance(n) * 0.62;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
-    let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
+    let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance * mat_ao;
 
-    let ibl = (diff_ibl + spec_ibl) * mat_ao;
+    let ibl = diff_ibl + spec_ibl;
     var color = (direct + ibl) * 0.95 + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);

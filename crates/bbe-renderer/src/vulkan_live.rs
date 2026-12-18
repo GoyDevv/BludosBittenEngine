@@ -508,6 +508,9 @@ pub struct LiveSceneParams {
     pub bloom_intensity: f32,
     pub bloom_threshold: f32,
     pub ao_intensity: f32,
+    pub ao_radius: f32,
+    pub ao_bias: f32,
+    pub ao_power: f32,
     pub grain_intensity: f32,
     pub temperature: f32,
     pub tint: f32,
@@ -591,6 +594,9 @@ impl PartialEq for LiveSceneParams {
             && self.bloom_intensity == other.bloom_intensity
             && self.bloom_threshold == other.bloom_threshold
             && self.ao_intensity == other.ao_intensity
+            && self.ao_radius == other.ao_radius
+            && self.ao_bias == other.ao_bias
+            && self.ao_power == other.ao_power
             && self.grain_intensity == other.grain_intensity
             && self.temperature == other.temperature
             && self.tint == other.tint
@@ -680,6 +686,9 @@ impl Default for LiveSceneParams {
             bloom_intensity: 0.08,
             bloom_threshold: 1.05,
             ao_intensity: 0.50,
+            ao_radius: 0.75,
+            ao_bias: 0.03,
+            ao_power: 1.50,
             grain_intensity: 0.0,
             temperature: 0.0,
             tint: 0.0,
@@ -4204,6 +4213,9 @@ impl VulkanLiveRenderer {
             self.params.bloom_intensity = params.bloom_intensity;
             self.params.bloom_threshold = params.bloom_threshold;
             self.params.ao_intensity = params.ao_intensity;
+            self.params.ao_radius = params.ao_radius;
+            self.params.ao_bias = params.ao_bias;
+            self.params.ao_power = params.ao_power;
             self.params.grain_intensity = params.grain_intensity;
             self.params.temperature = params.temperature;
             self.params.tint = params.tint;
@@ -10316,13 +10328,15 @@ fn build_ao_uniform(
     };
     let ao_w = ao_extent.width.max(1) as f32;
     let ao_h = ao_extent.height.max(1) as f32;
-    let radius = 0.65_f32;
+    let radius = params.ao_radius.clamp(0.1, 3.0);
+    let bias = params.ao_bias.clamp(0.0, 0.25);
+    let power = params.ao_power.clamp(0.25, 4.0);
     AoUniform {
         viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
         texel_size: [1.0 / w, 1.0 / h],
         ao_texel_size: [1.0 / ao_w, 1.0 / ao_h],
         proj_params: [near_p, far_p, proj_x, proj_y],
-        ao_params: [radius, 0.025, 1.45, is_ortho],
+        ao_params: [radius, bias, power, is_ortho],
         blur_dir: [1.0, 1.0, 0.15, 1.0 / (radius * radius)],
     }
 }
@@ -13405,7 +13419,7 @@ mod tests {
             sub_vp,
         );
         assert_eq!(ao_u.viewport_uv_min_max, [0.0, 0.0, 1.0, 1.0]);
-        assert!((ao_u.blur_dir[3] - 1.0 / (0.65 * 0.65)).abs() < 1e-5);
+        assert!((ao_u.blur_dir[3] - 1.0 / (0.75 * 0.75)).abs() < 1e-5);
     }
 
     #[test]

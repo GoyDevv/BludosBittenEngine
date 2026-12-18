@@ -1698,6 +1698,12 @@ pub struct PostProcessSettings {
     pub vignette_smoothness: f32,
     pub ao_enabled: bool,
     pub ao_intensity: f32,
+    #[serde(default = "default_ao_radius")]
+    pub ao_radius: f32,
+    #[serde(default = "default_ao_bias")]
+    pub ao_bias: f32,
+    #[serde(default = "default_ao_power")]
+    pub ao_power: f32,
     pub chroma_enabled: bool,
     pub chroma_intensity: f32,
     pub grain_enabled: bool,
@@ -1731,7 +1737,10 @@ impl Default for PostProcessSettings {
             vignette_intensity: 1.00,
             vignette_smoothness: 0.68,
             ao_enabled: true,
-            ao_intensity: 0.65,
+            ao_intensity: 0.85,
+            ao_radius: default_ao_radius(),
+            ao_bias: default_ao_bias(),
+            ao_power: default_ao_power(),
             chroma_enabled: false,
             chroma_intensity: 0.15,
             grain_enabled: false,
@@ -1750,6 +1759,18 @@ impl Default for PostProcessSettings {
             custom_passes: Vec::new(),
         }
     }
+}
+
+fn default_ao_radius() -> f32 {
+    0.75
+}
+
+fn default_ao_bias() -> f32 {
+    0.03
+}
+
+fn default_ao_power() -> f32 {
+    1.5
 }
 
 fn default_shadows_enabled() -> bool {
@@ -4203,7 +4224,10 @@ mod wave1d_tests {
         assert!((pp.vignette_intensity - 1.00).abs() < 1e-5);
         assert!((pp.vignette_smoothness - 0.68).abs() < 1e-5);
         assert!(pp.ao_enabled);
-        assert!((pp.ao_intensity - 0.65).abs() < 1e-5);
+        assert!((pp.ao_intensity - 0.85).abs() < 1e-5);
+        assert!((pp.ao_radius - 0.75).abs() < 1e-5);
+        assert!((pp.ao_bias - 0.03).abs() < 1e-5);
+        assert!((pp.ao_power - 1.5).abs() < 1e-5);
         assert!(pp.custom_passes.is_empty());
 
         assert!(SceneDocument::default_main_script().is_empty());

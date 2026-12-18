@@ -4305,13 +4305,47 @@ fn render_fx_cards(
         }));
     }
     if pp.ao_enabled
-        && (matches_filter(filter, "Ambient Occlusion") || matches_filter(filter, "AO"))
+        && (matches_filter(filter, "Ambient Occlusion")
+            || matches_filter(filter, "AO")
+            || matches_filter(filter, "SSAO")
+            || matches_filter(filter, "GTAO"))
     {
         track.merge(fx_card(
             ui,
-            "Ambient Occlusion",
+            "Ambient Occlusion (SSAO)",
             &mut pp.ao_enabled,
-            |ui| fx_slider(ui, split_x, "Intensity", &mut pp.ao_intensity, 0.0..=2.0),
+            |ui| {
+                let mut t = EditTrack::default();
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Intensity",
+                    &mut pp.ao_intensity,
+                    0.0..=2.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Radius",
+                    &mut pp.ao_radius,
+                    0.1..=3.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Bias",
+                    &mut pp.ao_bias,
+                    0.0..=0.25,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Contrast",
+                    &mut pp.ao_power,
+                    0.25..=4.0,
+                ));
+                t
+            },
         ));
     }
     if pp.chroma_enabled && matches_filter(filter, "Chromatic Aberration") {

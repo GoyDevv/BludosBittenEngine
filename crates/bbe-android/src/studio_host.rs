@@ -2864,6 +2864,9 @@ impl StudioHost {
         };
         params.vignette_smoothness = pp.vignette_smoothness;
         params.ao_intensity = if pp.ao_enabled { pp.ao_intensity } else { 0.0 };
+        params.ao_radius = pp.ao_radius.clamp(0.1, 3.0);
+        params.ao_bias = pp.ao_bias.clamp(0.0, 0.25);
+        params.ao_power = pp.ao_power.clamp(0.25, 4.0);
         params.chromatic_intensity = if pp.chroma_enabled {
             pp.chroma_intensity
         } else {
