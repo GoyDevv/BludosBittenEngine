@@ -351,7 +351,7 @@ pub fn clamp_popup_pos(anchor: Pos2, popup_size: Vec2, screen: Rect) -> Pos2 {
 
 pub const CREATE_NODE_CATEGORIES: &[(&str, &[NodeKind])] = &[
     (
-        "3D / Environment",
+        "3D / Geometry",
         &[
             NodeKind::Node3D,
             NodeKind::Mesh3D,
@@ -360,12 +360,42 @@ pub const CREATE_NODE_CATEGORIES: &[(&str, &[NodeKind])] = &[
             NodeKind::Cylinder,
             NodeKind::Capsule,
             NodeKind::Plane,
+            NodeKind::Terrain3D,
+            NodeKind::Spline3D,
+            NodeKind::Decal,
+            NodeKind::Billboard3D,
+        ],
+    ),
+    (
+        "Animation & Rigging",
+        &[
+            NodeKind::Skeleton3D,
+            NodeKind::Bone3D,
+            NodeKind::AnimationPlayer,
+        ],
+    ),
+    (
+        "Physics & Gameplay",
+        &[
+            NodeKind::CharacterBody3D,
+            NodeKind::Joint3D,
+            NodeKind::TriggerZone,
+            NodeKind::SpawnPoint,
+            NodeKind::NavigationRegion3D,
+            NodeKind::WindZone3D,
+        ],
+    ),
+    (
+        "World & FX",
+        &[
             NodeKind::Camera,
             NodeKind::AudioSource,
-            NodeKind::TriggerZone,
+            NodeKind::AudioListener3D,
             NodeKind::ParticleEmitter,
-            NodeKind::Decal,
             NodeKind::ReflectionProbe,
+            NodeKind::FogVolume3D,
+            NodeKind::WaterVolume3D,
+            NodeKind::Occluder3D,
         ],
     ),
     (
@@ -375,6 +405,7 @@ pub const CREATE_NODE_CATEGORIES: &[(&str, &[NodeKind])] = &[
             NodeKind::DirectionalLight,
             NodeKind::PointLight,
             NodeKind::SpotLight,
+            NodeKind::AreaLight,
             NodeKind::PointLightLite,
             NodeKind::SpotLightLite,
         ],
@@ -413,6 +444,22 @@ pub fn node_kind_description(kind: NodeKind) -> &'static str {
         NodeKind::ParticleEmitter => "Real-time 3D particle emitter for sparks, smoke, and bursts.",
         NodeKind::Decal => "Projected surface decal for signage, grime, and detail overlays.",
         NodeKind::ReflectionProbe => "Local environment probe for crisp specular reflections.",
+        NodeKind::Skeleton3D => "Hierarchical 3D bone rig container bound to skinned meshes.",
+        NodeKind::Bone3D => "Individual skeleton joint with bind-pose transform and length.",
+        NodeKind::AnimationPlayer => "Animation clip controller for rigged skeletons and scene nodes.",
+        NodeKind::CharacterBody3D => "Kinematic 3D character controller with slope, step, and jump tuning.",
+        NodeKind::Joint3D => "Physical 3D constraint linking rigid bodies via hinge, ball, slider, or spring.",
+        NodeKind::SpawnPoint => "Player or actor spawn marker with team, radius, and facing direction.",
+        NodeKind::NavigationRegion3D => "Walkable 3D navigation mesh volume for pathfinding agents.",
+        NodeKind::AudioListener3D => "Spatial audio receiver anchoring 3D sound attenuation and doppler.",
+        NodeKind::Billboard3D => "Camera-facing 3D text label or world-space callout marker.",
+        NodeKind::Terrain3D => "Heightmap 3D landscape surface with chunked LOD and splat layers.",
+        NodeKind::WaterVolume3D => "3D liquid volume with wave ripples, depth tint, and buoyancy.",
+        NodeKind::Spline3D => "Smooth 3D curve path for rails, roads, cameras, and patrol routes.",
+        NodeKind::FogVolume3D => "Localized volumetric fog box with density, tint, and edge falloff.",
+        NodeKind::Occluder3D => "Occlusion culling volume that hides obscured geometry for higher FPS.",
+        NodeKind::WindZone3D => "Directional or spherical wind field driving particles and foliage.",
+        NodeKind::AreaLight => "Rectangular, disk, or tube area light for soft architectural lighting.",
         NodeKind::SunLight => "Directional sunlight casting shadows across the scene.",
         NodeKind::DirectionalLight => "Directional light source with configurable shadow range and bias.",
         NodeKind::PointLight => "Omnidirectional point light illuminating nearby surfaces.",
@@ -456,6 +503,22 @@ pub fn node_icon_and_color(kind: NodeKind) -> (&'static str, Color32) {
         NodeKind::ParticleEmitter => (icons::SPARKLES, Color32::from_rgb(0xE8, 0x8B, 0x5A)),
         NodeKind::Decal => (icons::LAYERS, Color32::from_rgb(0xE8, 0x8B, 0x5A)),
         NodeKind::ReflectionProbe => (icons::ORBIT, Color32::from_rgb(0x5E, 0xC2, 0xD6)),
+        NodeKind::Skeleton3D => (icons::GIT_BRANCH, Color32::from_rgb(0xE0, 0x7A, 0xC8)),
+        NodeKind::Bone3D => (icons::LINK_2, Color32::from_rgb(0xE0, 0x7A, 0xC8)),
+        NodeKind::AnimationPlayer => (icons::CLAPPERBOARD, Color32::from_rgb(0xE0, 0x7A, 0xC8)),
+        NodeKind::CharacterBody3D => (icons::USER, Color32::from_rgb(0xE8, 0x8B, 0x5A)),
+        NodeKind::Joint3D => (icons::LINK, Color32::from_rgb(0xE8, 0x8B, 0x5A)),
+        NodeKind::SpawnPoint => (icons::FLAG, Color32::from_rgb(0xE8, 0x8B, 0x5A)),
+        NodeKind::NavigationRegion3D => (icons::COMPASS, Color32::from_rgb(0x5E, 0xC2, 0xD6)),
+        NodeKind::AudioListener3D => (icons::HEADPHONES, Color32::from_rgb(0xE8, 0x8B, 0x5A)),
+        NodeKind::Billboard3D => (icons::TAG, Color32::from_rgb(0x7C, 0xA8, 0xF0)),
+        NodeKind::Terrain3D => (icons::MOUNTAIN, Color32::from_rgb(0x5E, 0xC2, 0xD6)),
+        NodeKind::WaterVolume3D => (icons::WAVES, Color32::from_rgb(0x5E, 0xC2, 0xD6)),
+        NodeKind::Spline3D => (icons::ACTIVITY, Color32::from_rgb(0x7C, 0xA8, 0xF0)),
+        NodeKind::FogVolume3D => (icons::CLOUD_FOG, Color32::from_rgb(0x5E, 0xC2, 0xD6)),
+        NodeKind::Occluder3D => (icons::SHIELD, Color32::from_rgb(0x5E, 0xC2, 0xD6)),
+        NodeKind::WindZone3D => (icons::WIND, Color32::from_rgb(0x5E, 0xC2, 0xD6)),
+        NodeKind::AreaLight => (icons::RECTANGLE_HORIZONTAL, Color32::from_rgb(0xF0, 0xB8, 0x4C)),
         NodeKind::Sprite2D => (icons::IMAGE, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
         NodeKind::Camera2D => (icons::CAMERA, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
         NodeKind::Tilemap2D => (icons::GRID_3X3, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
@@ -1016,7 +1079,7 @@ fn render_explorer_context_menu_inner(
     let is_eff_locked = cache.is_effectively_locked(node_id);
     let is_deletable = node.kind.is_deletable() && !is_eff_locked;
     let env_id = studio.scene.environment_id();
-    let can_unparent = !is_env && node.parent_id.is_some_and(|pid| Some(pid) != env_id);
+    let can_unparent = !is_env && !is_eff_locked && node.parent_id.is_some_and(|pid| Some(pid) != env_id);
     let can_group = if state.multi_select_mode && !state.multi_selected_ids.is_empty() {
         state.multi_selected_ids.iter().any(|&id| {
             cache
@@ -1034,7 +1097,7 @@ fn render_explorer_context_menu_inner(
                 n.kind != NodeKind::Environment && !cache.is_effectively_locked(n.id)
             })
     };
-    let can_ungroup = !is_env && cache.has_children(node_id);
+    let can_ungroup = !is_env && !is_eff_locked && cache.has_children(node_id);
     let is_prefab = node.prefab_source.is_some();
     let has_clipboard = state.clipboard_has_node;
     let (node_ic, node_ic_col) = node_icon_and_color(node.kind);
@@ -1069,9 +1132,11 @@ fn render_explorer_context_menu_inner(
         });
     let any_multi_unparentable = is_multi_ctx
         && state.multi_selected_ids.iter().any(|&id| {
-            cache.node(&studio.scene, id).is_some_and(|n| {
-                n.kind != NodeKind::Environment && n.parent_id.is_some_and(|pid| Some(pid) != env_id)
-            })
+            !cache.is_effectively_locked(id)
+                && cache.node(&studio.scene, id).is_some_and(|n| {
+                    n.kind != NodeKind::Environment
+                        && n.parent_id.is_some_and(|pid| Some(pid) != env_id)
+                })
         });
 
     let mut emitted: Option<ExplorerContextAction> = None;
@@ -1739,7 +1804,6 @@ pub fn render_explorer_card_with_state(
                     pointer_pos: i.pointer.interact_pos(),
                     pointer_released: i.pointer.primary_released(),
                 });
-                let mut rendered_renaming_row = false;
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
                     let viewport_w = ui.available_width().max(40.0);
@@ -1803,9 +1867,6 @@ pub fn render_explorer_card_with_state(
                             ui.set_width(content_w);
                             ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
                             for row in &flat_rows[row_range] {
-                                if renaming_id == Some(row.id) {
-                                    rendered_renaming_row = true;
-                                }
                                 ui.push_id(row.id, |ui| {
                                     render_tree_node(
                                         studio,
@@ -1827,7 +1888,11 @@ pub fn render_explorer_card_with_state(
 
                 studio.rename_node_buf = rename_buf;
                 if let Some(rename_id) = renaming_id {
-                    if !rendered_renaming_row || !cache.contains(rename_id) {
+                    let still_in_tree = flat_rows.iter().any(|r| r.id == rename_id);
+                    if !still_in_tree
+                        || !cache.contains(rename_id)
+                        || cache.is_effectively_locked(rename_id)
+                    {
                         studio.renaming_node_id = None;
                     }
                 }

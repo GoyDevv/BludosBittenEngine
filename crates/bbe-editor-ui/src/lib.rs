@@ -133,9 +133,25 @@ mod tests {
         for (_, kinds) in CREATE_NODE_CATEGORIES {
             all_listed.extend_from_slice(kinds);
         }
-        assert_eq!(CREATE_NODE_CATEGORIES.len(), 5);
+        assert_eq!(CREATE_NODE_CATEGORIES.len(), 8);
         for kind in [
             NodeKind::Node3D,
+            NodeKind::Skeleton3D,
+            NodeKind::Bone3D,
+            NodeKind::AnimationPlayer,
+            NodeKind::CharacterBody3D,
+            NodeKind::Joint3D,
+            NodeKind::SpawnPoint,
+            NodeKind::NavigationRegion3D,
+            NodeKind::AudioListener3D,
+            NodeKind::Billboard3D,
+            NodeKind::Terrain3D,
+            NodeKind::WaterVolume3D,
+            NodeKind::Spline3D,
+            NodeKind::FogVolume3D,
+            NodeKind::Occluder3D,
+            NodeKind::WindZone3D,
+            NodeKind::AreaLight,
             NodeKind::Cube,
             NodeKind::Sphere,
             NodeKind::Cylinder,

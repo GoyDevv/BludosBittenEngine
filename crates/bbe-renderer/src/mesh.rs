@@ -174,7 +174,7 @@ impl Default for LiveLight {
             range: 10.0,
             direction: [0.0, -1.0, 0.0],
             spot_angle_deg: 0.0,
-            inner_cone_cos: 0.0,
+            inner_cone_cos: -1.0,
             is_lite: false,
             cast_shadows: false,
             shadow_bias: 0.002,
@@ -1098,7 +1098,7 @@ mod tests {
         let def_light = LiveLight::default();
         assert_eq!(def_light.direction, [0.0, -1.0, 0.0]);
         assert_eq!(def_light.spot_angle_deg, 0.0);
-        assert_eq!(def_light.inner_cone_cos, 0.0);
+        assert_eq!(def_light.inner_cone_cos, -1.0);
     }
 
     #[test]

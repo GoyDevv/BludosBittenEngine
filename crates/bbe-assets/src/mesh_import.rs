@@ -165,6 +165,48 @@ pub struct ImportedSubMesh {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ImportedBone {
+    pub name: String,
+    pub node_index: usize,
+    pub parent_bone: Option<usize>,
+    pub translation: [f32; 3],
+    pub rotation_deg: [f32; 3],
+    pub scale: [f32; 3],
+    pub length: f32,
+    pub inverse_bind_matrix: [f32; 16],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedSkeleton {
+    pub name: String,
+    pub bones: Vec<ImportedBone>,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ImportedAnimInterpolation {
+    Linear,
+    Step,
+    CubicSpline,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedAnimChannel {
+    pub target_node: usize,
+    pub target_name: String,
+    pub property: String,
+    pub interpolation: ImportedAnimInterpolation,
+    pub keyframe_count: usize,
+    pub duration_secs: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportedAnimationClip {
+    pub name: String,
+    pub duration_secs: f32,
+    pub channels: Vec<ImportedAnimChannel>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct ImportedSceneNode {
     pub name: String,
     pub parent: Option<usize>,
@@ -173,6 +215,7 @@ pub struct ImportedSceneNode {
     pub scale: [f32; 3],
     pub submesh_indices: Vec<usize>,
     pub light_index: Option<usize>,
+    pub skin_index: Option<usize>,
     pub custom_properties: BTreeMap<String, String>,
 }
 
@@ -184,6 +227,8 @@ pub struct ImportedScene {
     pub materials: Vec<ImportedMaterial>,
     pub textures: Vec<ExtractedTexture>,
     pub lights: Vec<ImportedLight>,
+    pub skeletons: Vec<ImportedSkeleton>,
+    pub animations: Vec<ImportedAnimationClip>,
     pub bounds_min: [f32; 3],
     pub bounds_max: [f32; 3],
     pub root_scale: f32,
@@ -1139,6 +1184,7 @@ fn wrap_single_mesh_as_scene(root_name: String, mut mesh: ImportedMesh) -> Impor
         scale: [1.0, 1.0, 1.0],
         submesh_indices: vec![0],
         light_index: None,
+        skin_index: None,
         custom_properties: BTreeMap::new(),
     }];
 
@@ -1149,6 +1195,8 @@ fn wrap_single_mesh_as_scene(root_name: String, mut mesh: ImportedMesh) -> Impor
         materials,
         textures,
         lights: Vec::new(),
+        skeletons: Vec::new(),
+        animations: Vec::new(),
         bounds_min,
         bounds_max,
         root_scale,
@@ -1450,6 +1498,7 @@ pub fn load_obj_scene_str_with_base(
             scale: [1.0, 1.0, 1.0],
             submesh_indices: vec![sub_idx],
             light_index: None,
+            skin_index: None,
             custom_properties: BTreeMap::new(),
         });
     }
@@ -1470,6 +1519,8 @@ pub fn load_obj_scene_str_with_base(
         materials,
         textures,
         lights: Vec::new(),
+        skeletons: Vec::new(),
+        animations: Vec::new(),
         bounds_min,
         bounds_max,
         root_scale,
@@ -2706,6 +2757,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
     let mut has_bounds = false;
 
     let skins = parse_gltf_skins(root, &accessors, &buffer_views, buffers)?;
+    let mut imported_skeletons = Vec::new();
 
     let mut skin_joint_nodes = HashSet::new();
     for s in &skins {
@@ -2753,6 +2805,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 0,
             )?;
         }
+        imported_skeletons = build_imported_skeletons(root, nodes_arr, &skins, &node_worlds);
     } else if !meshes.is_empty() {
         for (mesh_idx, mesh_val) in meshes.iter().enumerate() {
             let (sub_indices, _) = emit_gltf_mesh_submeshes(
@@ -2796,6 +2849,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 scale: [1.0, 1.0, 1.0],
                 submesh_indices: sub_indices,
                 light_index: None,
+                skin_index: None,
                 custom_properties,
             });
         }
@@ -2814,6 +2868,8 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
         compute_scene_root_normalization(bounds_min, bounds_max, has_bounds);
     recenter_scene_submesh_pivots(&mut nodes, &mut submeshes);
 
+    let imported_animations = parse_gltf_animations(root, root.get_array("nodes").unwrap_or(&[]), &accessors, &buffer_views, buffers);
+
     on_progress(0.90, "Finalizing imported scene");
     Ok(ImportedScene {
         root_name: root_name.to_string(),
@@ -2822,6 +2878,8 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
         materials,
         textures,
         lights,
+        skeletons: imported_skeletons,
+        animations: imported_animations,
         bounds_min,
         bounds_max,
         root_scale,
@@ -2987,6 +3045,7 @@ fn traverse_gltf_scene_node(
         None
     };
 
+    let node_skin_index = node.get_usize("skin").filter(|&si| si < skins.len());
     let my_scene_idx = if is_skinned && !has_children && light_index.is_none() {
         let idx = out_nodes.len();
         out_nodes.push(ImportedSceneNode {
@@ -2997,6 +3056,7 @@ fn traverse_gltf_scene_node(
             scale: [1.0, 1.0, 1.0],
             submesh_indices,
             light_index: None,
+            skin_index: node_skin_index,
             custom_properties,
         });
         idx
@@ -3010,6 +3070,7 @@ fn traverse_gltf_scene_node(
             scale,
             submesh_indices: Vec::new(),
             light_index,
+            skin_index: None,
             custom_properties: custom_properties.clone(),
         });
         out_nodes.push(ImportedSceneNode {
@@ -3020,6 +3081,7 @@ fn traverse_gltf_scene_node(
             scale: [1.0, 1.0, 1.0],
             submesh_indices,
             light_index: None,
+            skin_index: node_skin_index,
             custom_properties,
         });
         idx
@@ -3033,6 +3095,7 @@ fn traverse_gltf_scene_node(
             scale,
             submesh_indices,
             light_index,
+            skin_index: None,
             custom_properties,
         });
         idx
@@ -3889,6 +3952,216 @@ fn compute_gltf_node_world_matrices(root: &JsonValue, nodes_arr: &[JsonValue]) -
         }
     }
     worlds
+}
+
+
+fn build_imported_skeletons(
+    root: &JsonValue,
+    nodes_arr: &[JsonValue],
+    skins: &[SkinDef],
+    node_worlds: &[Mat4],
+) -> Vec<ImportedSkeleton> {
+    if skins.is_empty() {
+        return Vec::new();
+    }
+    let mut gltf_parent: Vec<Option<usize>> = vec![None; nodes_arr.len()];
+    for (pi, node) in nodes_arr.iter().enumerate() {
+        if let Some(children) = node.get_array("children") {
+            for ch in children {
+                if let Some(ci) = ch.as_usize() {
+                    if ci < gltf_parent.len() {
+                        gltf_parent[ci] = Some(pi);
+                    }
+                }
+            }
+        }
+    }
+    let skins_json = root.get_array("skins");
+    let mut out = Vec::with_capacity(skins.len());
+    for (skin_idx, skin) in skins.iter().enumerate() {
+        let skin_name = skins_json
+            .and_then(|arr| arr.get(skin_idx))
+            .and_then(|v| v.get_str("name"))
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Skeleton_{skin_idx}"));
+        let mut node_to_bone = HashMap::with_capacity(skin.joints.len());
+        for (bi, &ni) in skin.joints.iter().enumerate() {
+            node_to_bone.insert(ni, bi);
+        }
+        let mut parent_bones: Vec<Option<usize>> = Vec::with_capacity(skin.joints.len());
+        let mut first_child_pos: Vec<Option<Vec3>> = vec![None; skin.joints.len()];
+        for &ni in &skin.joints {
+            let mut cur = gltf_parent.get(ni).copied().flatten();
+            let mut found = None;
+            let mut depth = 0usize;
+            while let Some(p) = cur {
+                if depth > 256 {
+                    break;
+                }
+                if let Some(&pbi) = node_to_bone.get(&p) {
+                    found = Some(pbi);
+                    break;
+                }
+                cur = gltf_parent.get(p).copied().flatten();
+                depth += 1;
+            }
+            parent_bones.push(found);
+        }
+        for (bi, &pb_opt) in parent_bones.iter().enumerate() {
+            if let Some(pbi) = pb_opt {
+                if first_child_pos[pbi].is_none() {
+                    let child_w = node_worlds.get(skin.joints[bi]).copied().unwrap_or(Mat4::IDENTITY);
+                    first_child_pos[pbi] = Some(child_w.w_axis.truncate());
+                }
+            }
+        }
+        let mut bones = Vec::with_capacity(skin.joints.len());
+        for (bi, &ni) in skin.joints.iter().enumerate() {
+            let bone_name = nodes_arr
+                .get(ni)
+                .and_then(|v| v.get_str("name"))
+                .filter(|n| !n.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Bone_{bi}"));
+            let world_m = node_worlds.get(ni).copied().unwrap_or(Mat4::IDENTITY);
+            let local_m = if let Some(pbi) = parent_bones[bi] {
+                let p_world = node_worlds.get(skin.joints[pbi]).copied().unwrap_or(Mat4::IDENTITY);
+                if p_world.determinant().abs() > 1e-8 {
+                    p_world.inverse() * world_m
+                } else {
+                    world_m
+                }
+            } else {
+                world_m
+            };
+            let (translation, rotation_deg, scale) = decompose_mat4_trs_yxz_deg(local_m);
+            let length = first_child_pos[bi]
+                .map(|cp| (cp - world_m.w_axis.truncate()).length())
+                .filter(|&d| d.is_finite() && d > 1e-3)
+                .unwrap_or(0.25);
+            let ibm = skin
+                .inverse_bind_matrices
+                .get(bi)
+                .copied()
+                .unwrap_or(Mat4::IDENTITY)
+                .to_cols_array();
+            bones.push(ImportedBone {
+                name: bone_name,
+                node_index: ni,
+                parent_bone: parent_bones[bi],
+                translation,
+                rotation_deg,
+                scale,
+                length,
+                inverse_bind_matrix: ibm,
+            });
+        }
+        out.push(ImportedSkeleton {
+            name: skin_name,
+            bones,
+        });
+    }
+    out
+}
+
+fn read_scalar_f32_accessor(
+    acc_idx: usize,
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Option<Vec<f32>> {
+    let acc = accessors.get(acc_idx)?;
+    if acc.accessor_type != "SCALAR" || acc.component_type != 5126 {
+        return None;
+    }
+    let bv = buffer_views.get(acc.buffer_view?)?;
+    let buf = buffers.get(bv.buffer)?;
+    let stride = bv.byte_stride.unwrap_or(4).max(4);
+    let base = bv.byte_offset.checked_add(acc.byte_offset)?;
+    let mut vals = Vec::with_capacity(acc.count);
+    for i in 0..acc.count {
+        let off = base.checked_add(i.checked_mul(stride)?)?;
+        if off + 4 > buf.len() {
+            break;
+        }
+        vals.push(f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]));
+    }
+    Some(vals)
+}
+
+fn parse_gltf_animations(
+    root: &JsonValue,
+    nodes_arr: &[JsonValue],
+    accessors: &[AccessorDef],
+    buffer_views: &[BufferViewDef],
+    buffers: &[Vec<u8>],
+) -> Vec<ImportedAnimationClip> {
+    let Some(anims_arr) = root.get_array("animations") else {
+        return Vec::new();
+    };
+    let mut clips = Vec::with_capacity(anims_arr.len());
+    for (ai, anim_val) in anims_arr.iter().enumerate() {
+        let name = anim_val
+            .get_str("name")
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Animation_{ai}"));
+        let samplers = anim_val.get_array("samplers").unwrap_or(&[]);
+        let raw_channels = anim_val.get_array("channels").unwrap_or(&[]);
+        let mut channels = Vec::with_capacity(raw_channels.len());
+        let mut clip_duration = 0.0f32;
+        for ch in raw_channels {
+            let Some(target) = ch.get_object("target") else {
+                continue;
+            };
+            let Some(target_node) = target.get_usize("node") else {
+                continue;
+            };
+            let property = target.get_str("path").unwrap_or("translation").to_string();
+            let sampler_idx = ch.get_usize("sampler").unwrap_or(usize::MAX);
+            let Some(sampler) = samplers.get(sampler_idx) else {
+                continue;
+            };
+            let interpolation = match sampler.get_str("interpolation") {
+                Some("STEP") => ImportedAnimInterpolation::Step,
+                Some("CUBICSPLINE") => ImportedAnimInterpolation::CubicSpline,
+                _ => ImportedAnimInterpolation::Linear,
+            };
+            let times = sampler
+                .get_usize("input")
+                .and_then(|idx| read_scalar_f32_accessor(idx, accessors, buffer_views, buffers))
+                .unwrap_or_default();
+            let ch_dur = times
+                .iter()
+                .copied()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .fold(0.0f32, f32::max);
+            clip_duration = clip_duration.max(ch_dur);
+            let target_name = nodes_arr
+                .get(target_node)
+                .and_then(|n| n.get_str("name"))
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("Node_{target_node}"));
+            channels.push(ImportedAnimChannel {
+                target_node,
+                target_name,
+                property,
+                interpolation,
+                keyframe_count: times.len(),
+                duration_secs: ch_dur,
+            });
+        }
+        if !channels.is_empty() {
+            clips.push(ImportedAnimationClip {
+                name,
+                duration_secs: clip_duration,
+                channels,
+            });
+        }
+    }
+    clips
 }
 
 fn parse_gltf_skins(
@@ -11640,5 +11913,88 @@ Connections: {
         let draco_root = parse_json(draco_json).unwrap();
         let err = load_gltf_scene_document(&draco_root, &[], None, "Draco", &mut |_, _| {}).unwrap_err();
         assert!(err.contains("KHR_draco_mesh_compression"));
+    }
+
+    #[test]
+    fn gltf_rigged_and_animated_model_imports_skeleton_bones_and_clips() {
+        let mut bin = Vec::new();
+        for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let joints_off = bin.len();
+        for j in [0u16, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0] {
+            bin.extend_from_slice(&j.to_le_bytes());
+        }
+        let weights_off = bin.len();
+        for w in [1.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+            bin.extend_from_slice(&w.to_le_bytes());
+        }
+        let times_off = bin.len();
+        for t in [0.0f32, 0.5, 1.25] {
+            bin.extend_from_slice(&t.to_le_bytes());
+        }
+        let trans_off = bin.len();
+        for v in [0.0f32, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":12}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"SCALAR"}},
+                    {{"bufferView":4,"componentType":5126,"count":3,"type":"VEC3"}}
+                ],
+                "meshes":[{{"name":"HeroMesh","primitives":[{{"attributes":{{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}}}}]}}],
+                "skins":[{{"name":"HeroRig","joints":[1,2]}}],
+                "nodes":[
+                    {{"name":"CharacterRoot","children":[1,3]}},
+                    {{"name":"Hips","translation":[0,1,0],"children":[2]}},
+                    {{"name":"Spine","translation":[0,0.6,0]}},
+                    {{"name":"Body","mesh":0,"skin":0}}
+                ],
+                "animations":[{{
+                    "name":"Walk",
+                    "samplers":[{{"input":3,"output":4,"interpolation":"LINEAR"}}],
+                    "channels":[{{"sampler":0,"target":{{"node":1,"path":"translation"}}}}]
+                }}],
+                "scenes":[{{"nodes":[0]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            joints_off,
+            weights_off,
+            times_off,
+            trans_off
+        );
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin], None, "Hero", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.skeletons.len(), 1);
+        let skel = &scene.skeletons[0];
+        assert_eq!(skel.name, "HeroRig");
+        assert_eq!(skel.bones.len(), 2);
+        assert_eq!(skel.bones[0].name, "Hips");
+        assert_eq!(skel.bones[0].parent_bone, None);
+        assert!((skel.bones[0].length - 0.6).abs() < 1e-3);
+        assert_eq!(skel.bones[1].name, "Spine");
+        assert_eq!(skel.bones[1].parent_bone, Some(0));
+        assert!(scene.nodes.iter().any(|n| n.name == "Body" && n.skin_index == Some(0)));
+        assert_eq!(scene.animations.len(), 1);
+        assert_eq!(scene.animations[0].name, "Walk");
+        assert!((scene.animations[0].duration_secs - 1.25).abs() < 1e-4);
+        assert_eq!(scene.animations[0].channels.len(), 1);
+        assert_eq!(scene.animations[0].channels[0].target_name, "Hips");
+        assert_eq!(scene.animations[0].channels[0].property, "translation");
+        assert_eq!(scene.animations[0].channels[0].keyframe_count, 3);
     }
 }

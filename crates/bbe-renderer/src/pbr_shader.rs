@@ -1069,15 +1069,22 @@ fn sample_local_shadow(
     ndl: f32,
     frag_xy: vec2<f32>,
 ) -> f32 {
-    var tile_idx = min(base_tile, 23u);
+    let base_idx = min(base_tile, 23u);
+    let base_params = local_shadows.tile_params[base_idx];
+    let s_range = max(base_params.w, 0.25);
+    let dist = length(world_pos - light_pos);
+    if (dist >= s_range) {
+        return 1.0;
+    }
+    let texel_scale = max(base_params.z, 1e-4);
+    let n_off = dist * texel_scale * (0.45 + 1.35 * (1.0 - ndl));
+    let sample_pos = world_pos + n * n_off;
+    var tile_idx = base_idx;
     if (kind == 0u) {
-        let face = select_point_shadow_face(world_pos - light_pos);
+        let face = select_point_shadow_face(sample_pos - light_pos);
         tile_idx = min(base_tile + face, 23u);
     }
-    let params0 = local_shadows.tile_params[tile_idx];
-    let inv_a = max(params0.y, 1.0 / 2048.0);
-    let n_off = max(params0.x * 3.5, (params0.w - params0.z) * inv_a * 0.55 * (1.0 - ndl));
-    let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
+    let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(sample_pos, 1.0);
     if (clip.w <= 1e-4) {
         return 1.0;
     }
@@ -1094,19 +1101,17 @@ fn sample_local_shadow(
     let uv_min = uv_rect.xy + vec2<f32>(half_texel);
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
-    let bias = max(params.x, 0.0012) * (1.0 + 2.2 * (1.0 - ndl));
+    let bias = min(params.x, 0.0005) * (1.0 + 0.8 * (1.0 - ndl));
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
-    if (scene.sun_dir.w <= 1e-6) {
-        return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, ref_depth);
-    }
-    let spread = inv_atlas * 1.05;
+    let spread = inv_atlas * 1.15;
     let vis = (
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), ref_depth) +
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(spread * 0.5, -spread), uv_min, uv_max), ref_depth) +
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), ref_depth) +
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), ref_depth)
     ) * 0.25;
-    return vis;
+    let fade = smoothstep(s_range * 0.90, s_range, dist);
+    return mix(vis, 1.0, fade);
 }
 
 fn sample_local_shadow_fast(
@@ -1117,15 +1122,22 @@ fn sample_local_shadow_fast(
     n: vec3<f32>,
     ndl: f32,
 ) -> f32 {
-    var tile_idx = min(base_tile, 23u);
+    let base_idx = min(base_tile, 23u);
+    let base_params = local_shadows.tile_params[base_idx];
+    let s_range = max(base_params.w, 0.25);
+    let dist = length(world_pos - light_pos);
+    if (dist >= s_range) {
+        return 1.0;
+    }
+    let texel_scale = max(base_params.z, 1e-4);
+    let n_off = dist * texel_scale * (0.45 + 1.35 * (1.0 - ndl));
+    let sample_pos = world_pos + n * n_off;
+    var tile_idx = base_idx;
     if (kind == 0u) {
-        let face = select_point_shadow_face(world_pos - light_pos);
+        let face = select_point_shadow_face(sample_pos - light_pos);
         tile_idx = min(base_tile + face, 23u);
     }
-    let params0 = local_shadows.tile_params[tile_idx];
-    let inv_a = max(params0.y, 1.0 / 2048.0);
-    let n_off = max(params0.x * 3.5, (params0.w - params0.z) * inv_a * 0.55 * (1.0 - ndl));
-    let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
+    let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(sample_pos, 1.0);
     if (clip.w <= 1e-4) {
         return 1.0;
     }
@@ -1141,8 +1153,10 @@ fn sample_local_shadow_fast(
     let uv_min = uv_rect.xy + vec2<f32>(half_texel);
     let uv_max = uv_rect.xy + uv_rect.zw - vec2<f32>(half_texel);
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
-    let bias = max(params.x, 0.0012) * (1.0 + 2.2 * (1.0 - ndl));
-    return textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, clamp(depth - bias, 0.0, 1.0));
+    let bias = min(params.x, 0.0005) * (1.0 + 0.8 * (1.0 - ndl));
+    let vis = textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, clamp(depth - bias, 0.0, 1.0));
+    let fade = smoothstep(s_range * 0.90, s_range, dist);
+    return mix(vis, 1.0, fade);
 }
 
 @fragment
@@ -1335,7 +1349,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
                 var l_shadow = 1.0;
                 if (receive_shadows && shadow_slot > 0u) {
-                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, pn_dot_l, in.clip_pos.xy);
+                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, max(dot(n_geom, pl), 0.0), in.clip_pos.xy);
                 }
                 if (l_shadow <= 1e-4) {
                     continue;
@@ -1395,7 +1409,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
                     var l_shadow = 1.0;
                     if (receive_shadows && shadow_slot > 0u) {
-                        l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, pn_dot_l);
+                        l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, max(dot(n_geom, pl), 0.0));
                     }
                     let ph = normalize(v + pl);
                     let nh = max(dot(n, ph), 0.0);

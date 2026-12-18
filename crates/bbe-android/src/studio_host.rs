@@ -1136,7 +1136,9 @@ impl StudioHost {
 
         let needs_root = import.scene.nodes.len() > 1
             || import.scene.submeshes.len() > 1
-            || !import.scene.lights.is_empty();
+            || !import.scene.lights.is_empty()
+            || !import.scene.skeletons.is_empty()
+            || !import.scene.animations.is_empty();
         let mut nodes_created = 0usize;
         let mut meshes_created = 0usize;
         let mut materials_applied = 0usize;
@@ -1163,6 +1165,76 @@ impl StudioHost {
         } else {
             None
         };
+
+        let mut spawned_skeleton_ids: Vec<u32> = Vec::with_capacity(import.scene.skeletons.len());
+        let mut bones_created = 0usize;
+        for skel in &import.scene.skeletons {
+            let sid = self.ui.scene.add_node(NodeKind::Skeleton3D, root_id_opt);
+            let root_bone_name = skel
+                .bones
+                .iter()
+                .find(|b| b.parent_bone.is_none())
+                .or_else(|| skel.bones.first())
+                .map(|b| b.name.clone())
+                .unwrap_or_default();
+            if let Some(snode) = self.ui.scene.node_by_id_mut(sid) {
+                snode.name = skel.name.clone();
+                snode.skeleton.skin_name = skel.name.clone();
+                snode.skeleton.root_bone_name = root_bone_name;
+                snode.skeleton.bone_count = skel.bones.len() as u32;
+                snode.skeleton.show_bones = true;
+            }
+            spawned_skeleton_ids.push(sid);
+            nodes_created += 1;
+
+            let mut bone_node_ids: Vec<Option<u32>> = vec![None; skel.bones.len()];
+            let mut remaining = skel.bones.len();
+            let mut passes = 0usize;
+            while remaining > 0 && passes <= skel.bones.len() {
+                passes += 1;
+                let mut progressed = false;
+                for (bi, bone) in skel.bones.iter().enumerate() {
+                    if bone_node_ids[bi].is_some() {
+                        continue;
+                    }
+                    let parent_node_id = match bone.parent_bone {
+                        None => Some(sid),
+                        Some(pbi) => {
+                            if let Some(pid) = bone_node_ids.get(pbi).copied().flatten() {
+                                Some(pid)
+                            } else if passes == skel.bones.len() {
+                                Some(sid)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(pid) = parent_node_id {
+                        let bid = self.ui.scene.add_node(NodeKind::Bone3D, Some(pid));
+                        if let Some(bnode) = self.ui.scene.node_by_id_mut(bid) {
+                            bnode.name = bone.name.clone();
+                            bnode.transform.position = bone.translation;
+                            bnode.transform.rotation_deg = bone.rotation_deg;
+                            bnode.transform.scale = bone.scale;
+                            bnode.bone.bone_index = bi as u32;
+                            bnode.bone.parent_bone_index = bone.parent_bone.map(|p| p as i32).unwrap_or(-1);
+                            bnode.bone.length = bone.length;
+                            bnode.bone.bind_position = bone.translation;
+                            bnode.bone.bind_rotation_deg = bone.rotation_deg;
+                            bnode.bone.bind_scale = bone.scale;
+                        }
+                        bone_node_ids[bi] = Some(bid);
+                        remaining -= 1;
+                        nodes_created += 1;
+                        bones_created += 1;
+                        progressed = true;
+                    }
+                }
+                if !progressed {
+                    break;
+                }
+            }
+        }
 
         let mut node_has_children = vec![false; import.scene.nodes.len()];
         for imp_node in &import.scene.nodes {
@@ -1245,6 +1317,10 @@ impl StudioHost {
                         mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
                         mnode.transform.scale = [1.0, 1.0, 1.0];
                         mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        if let Some(si) = imp_node.skin_index {
+                            mnode.mesh.skin_index = Some(si);
+                            mnode.mesh.skeleton_id = spawned_skeleton_ids.get(si).copied();
+                        }
                         mnode.collider.shape = ColliderShapeKind::Model;
                         mnode.collider.enabled = false;
                     }
@@ -1293,6 +1369,10 @@ impl StudioHost {
                         node.transform.rotation_deg = imp_node.rotation_deg;
                         node.transform.scale = spawn_scale;
                         node.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        if let Some(si) = imp_node.skin_index {
+                            node.mesh.skin_index = Some(si);
+                            node.mesh.skeleton_id = spawned_skeleton_ids.get(si).copied();
+                        }
                         node.collider.shape = ColliderShapeKind::Model;
                         node.collider.enabled = !needs_root;
                         for (k, v) in &imp_node.custom_properties {
@@ -1487,6 +1567,32 @@ impl StudioHost {
             }
         }
 
+        let anim_clips_count = import.scene.animations.len();
+        if anim_clips_count > 0 {
+            let aid = self.ui.scene.add_node(NodeKind::AnimationPlayer, root_id_opt);
+            if let Some(anode) = self.ui.scene.node_by_id_mut(aid) {
+                anode.name = "AnimationPlayer".to_string();
+                anode.animation_player.target_skeleton_id = spawned_skeleton_ids.first().copied();
+                anode.animation_player.autoplay = true;
+                anode.animation_player.looping = true;
+                anode.animation_player.clips = import
+                    .scene
+                    .animations
+                    .iter()
+                    .map(|clip| bbe_editor_ui::model::AnimationClipEntry {
+                        name: clip.name.clone(),
+                        duration_secs: clip.duration_secs,
+                        channel_count: clip.channels.len() as u32,
+                        looping: true,
+                    })
+                    .collect();
+                if let Some(first) = anode.animation_player.clips.first() {
+                    anode.animation_player.active_clip = first.name.clone();
+                }
+            }
+            nodes_created += 1;
+        }
+
         if let Some(sel_id) = first_spawned_id {
             self.ui.selected_node_id = Some(sel_id);
             self.ui.scene.select_node(Some(sel_id));
@@ -1525,10 +1631,13 @@ impl StudioHost {
             toast_exp,
         );
         self.ui.log_info(format!(
-            "Imported 3D model '{}': {} nodes, {} meshes, {} materials, {}/{} textures, {} lights, {} custom props",
+            "Imported 3D model '{}': {} nodes, {} meshes, {} skeletons ({} bones), {} animations, {} materials, {}/{} textures, {} lights, {} custom props",
             import.rel_path,
             nodes_created,
             meshes_created,
+            spawned_skeleton_ids.len(),
+            bones_created,
+            anim_clips_count,
             materials_applied,
             textures_applied,
             import.scene.textures.len(),
@@ -4069,12 +4178,8 @@ impl StudioHost {
                 StudioAction::OrbitCamera(dx, dy) => {
                     let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
                     let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
-                    let [editor_joy_x, editor_joy_y] = self.ui.editor_joystick_axis;
-                    if !self.ui.editor_joystick_active
-                        && editor_joy_x.abs() < 1e-4
-                        && editor_joy_y.abs() < 1e-4
-                    {
-                        self.fps_look_drag_active = false;
+                    if self.ui.editor_joystick_active {
+                        self.fps_look_drag_active = true;
                     }
                     if (self.ui.editor_joystick_active || self.fps_look_drag_active)
                         && !self.ui.camera_locked_to_selection
@@ -4735,6 +4840,19 @@ impl StudioHost {
         requested
     }
 
+    fn reanchor_camera_for_joystick(params: &mut bbe_renderer::LiveSceneParams) {
+        if params.camera_dist > 12.0 {
+            let eye = params.camera_position();
+            let forward = (params.camera_target() - eye).normalize_or_zero();
+            if forward.length_squared() > 1e-6 {
+                params.camera_dist = 8.0;
+                params.camera_target = (eye + forward * params.camera_dist).to_array();
+                params.focus_distance_goal = None;
+                params.focus_target_goal = None;
+            }
+        }
+    }
+
     fn end_pinch_gesture(&mut self) {
         self.pinch_in_viewport = None;
     }
@@ -4971,9 +5089,10 @@ impl StudioHost {
             self.ui.editor_joystick_active = true;
             self.ui.editor_joystick_origin_logical = [joy_ox / ppp_joy, joy_oy / ppp_joy];
             self.ui.editor_joystick_axis = [joy_dx, joy_dy];
-            let mag = (joy_dx * joy_dx + joy_dy * joy_dy).sqrt().min(1.0);
-            if mag > 0.03 {
-                if let Ok(mut scene) = super::scene_state().lock() {
+            if let Ok(mut scene) = super::scene_state().lock() {
+                Self::reanchor_camera_for_joystick(&mut scene.params);
+                let mag = (joy_dx * joy_dx + joy_dy * joy_dy).sqrt().min(1.0);
+                if mag > 0.03 {
                     let yaw = scene.params.camera_yaw;
                     let pitch = scene.params.camera_pitch.clamp(-1.553, 1.553);
                     let cp = pitch.cos();
@@ -4989,15 +5108,15 @@ impl StudioHost {
                     scene.params.focus_target_goal = None;
                     scene.params.camera_locked_to_selection = false;
                 }
-                if self.ui.camera_locked_to_selection {
-                    self.ui.camera_locked_to_selection = false;
-                    bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
-                }
+            }
+            let mag = (joy_dx * joy_dx + joy_dy * joy_dy).sqrt().min(1.0);
+            if mag > 0.03 && self.ui.camera_locked_to_selection {
+                self.ui.camera_locked_to_selection = false;
+                bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
             }
         } else {
             self.ui.editor_joystick_active = false;
             self.ui.editor_joystick_axis = [0.0, 0.0];
-            self.fps_look_drag_active = false;
         }
         self.was_editor_joystick_active = joy_allowed_now;
         if PENDING_CLEAR_TEXT_FOCUS.swap(false, Ordering::AcqRel) {
@@ -7592,5 +7711,40 @@ f 5 7 8
         assert!(host.surface_drag_node_id.is_none());
         assert_eq!(host.surface_drag_half_extents, super::Vec3::ZERO);
         assert_eq!(host.surface_drag_center_offset, super::Vec3::ZERO);
+    }
+
+    #[test]
+    fn joystick_reanchor_prevents_post_zoom_orbit_swing_and_preserves_fps_look() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        scene.params.camera_dist = 150.0;
+        let eye_before = scene.params.camera_position();
+        let fwd_before = (scene.params.camera_target() - eye_before).normalize_or_zero();
+
+        StudioHost::reanchor_camera_for_joystick(&mut scene.params);
+        let eye_after = scene.params.camera_position();
+        let fwd_after = (scene.params.camera_target() - eye_after).normalize_or_zero();
+        assert!((scene.params.camera_dist - 8.0).abs() < 1e-5);
+        assert!((eye_after - eye_before).length() < 1e-3);
+        assert!((fwd_after - fwd_before).length() < 1e-4);
+
+        host.ui.editor_joystick_active = true;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::OrbitCamera(10.0, -5.0)]);
+        assert!(host.fps_look_drag_active);
+        let eye_fps = scene.params.camera_position();
+        assert!((eye_fps - eye_after).length() < 1e-3);
+
+        host.ui.editor_joystick_active = false;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::OrbitCamera(10.0, 5.0)]);
+        assert!(host.fps_look_drag_active);
+        let eye_still_fps = scene.params.camera_position();
+        assert!((eye_still_fps - eye_fps).length() < 1e-3);
+
+        host.push_pointer_event(1, 300.0, 200.0);
+        assert!(!host.fps_look_drag_active);
+        let eye_before_orbit = scene.params.camera_position();
+        host.apply_studio_actions(&mut scene, vec![StudioAction::OrbitCamera(20.0, 0.0)]);
+        let eye_after_orbit = scene.params.camera_position();
+        assert!((eye_after_orbit - eye_before_orbit).length() < 4.0);
     }
 }

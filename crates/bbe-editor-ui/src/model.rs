@@ -29,6 +29,22 @@ pub enum NodeKind {
     Node3D,
     Decal,
     ReflectionProbe,
+    Skeleton3D,
+    Bone3D,
+    AnimationPlayer,
+    CharacterBody3D,
+    Joint3D,
+    SpawnPoint,
+    NavigationRegion3D,
+    AudioListener3D,
+    Billboard3D,
+    Terrain3D,
+    WaterVolume3D,
+    Spline3D,
+    FogVolume3D,
+    Occluder3D,
+    WindZone3D,
+    AreaLight,
     Sprite2D,
     Camera2D,
     Tilemap2D,
@@ -64,6 +80,22 @@ impl NodeKind {
             Self::Node3D => "Node3D",
             Self::Decal => "Decal",
             Self::ReflectionProbe => "ReflectionProbe",
+            Self::Skeleton3D => "Skeleton3D",
+            Self::Bone3D => "Bone3D",
+            Self::AnimationPlayer => "AnimationPlayer",
+            Self::CharacterBody3D => "CharacterBody3D",
+            Self::Joint3D => "Joint3D",
+            Self::SpawnPoint => "SpawnPoint",
+            Self::NavigationRegion3D => "NavigationRegion3D",
+            Self::AudioListener3D => "AudioListener3D",
+            Self::Billboard3D => "Billboard3D",
+            Self::Terrain3D => "Terrain3D",
+            Self::WaterVolume3D => "WaterVolume3D",
+            Self::Spline3D => "Spline3D",
+            Self::FogVolume3D => "FogVolume3D",
+            Self::Occluder3D => "Occluder3D",
+            Self::WindZone3D => "WindZone3D",
+            Self::AreaLight => "AreaLight",
             Self::Sprite2D => "Sprite2D",
             Self::Camera2D => "Camera2D",
             Self::Tilemap2D => "Tilemap2D",
@@ -99,6 +131,22 @@ impl NodeKind {
             Self::Node3D => "N3D",
             Self::Decal => "DEC",
             Self::ReflectionProbe => "PRB",
+            Self::Skeleton3D => "SKL",
+            Self::Bone3D => "BON",
+            Self::AnimationPlayer => "ANM",
+            Self::CharacterBody3D => "CHR",
+            Self::Joint3D => "JNT",
+            Self::SpawnPoint => "SPN",
+            Self::NavigationRegion3D => "NAV",
+            Self::AudioListener3D => "LIS",
+            Self::Billboard3D => "LBL",
+            Self::Terrain3D => "TER",
+            Self::WaterVolume3D => "WTR",
+            Self::Spline3D => "SPL",
+            Self::FogVolume3D => "FOG",
+            Self::Occluder3D => "OCC",
+            Self::WindZone3D => "WND",
+            Self::AreaLight => "ARL",
             Self::Sprite2D => "S2D",
             Self::Camera2D => "C2D",
             Self::Tilemap2D => "TIL",
@@ -162,6 +210,7 @@ impl NodeKind {
                 | Self::SpotLight
                 | Self::PointLightLite
                 | Self::SpotLightLite
+                | Self::AreaLight
         )
     }
 
@@ -619,6 +668,10 @@ pub struct MeshProps {
     pub double_sided: bool,
     #[serde(default)]
     pub mesh_path: Option<String>,
+    #[serde(default)]
+    pub skeleton_id: Option<u32>,
+    #[serde(default)]
+    pub skin_index: Option<usize>,
 }
 
 impl Default for MeshProps {
@@ -628,6 +681,8 @@ impl Default for MeshProps {
             receive_shadows: true,
             double_sided: false,
             mesh_path: None,
+            skeleton_id: None,
+            skin_index: None,
         }
     }
 }
@@ -1142,6 +1197,465 @@ fn default_probe_blend_distance() -> f32 {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct SkeletonProps {
+    pub bone_count: u32,
+    pub show_bones: bool,
+    pub root_bone_name: String,
+    pub skin_name: String,
+}
+
+impl Default for SkeletonProps {
+    fn default() -> Self {
+        Self {
+            bone_count: 0,
+            show_bones: true,
+            root_bone_name: String::new(),
+            skin_name: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoneProps {
+    pub bone_index: u32,
+    pub parent_bone_index: i32,
+    pub length: f32,
+    pub bind_position: [f32; 3],
+    pub bind_rotation_deg: [f32; 3],
+    pub bind_scale: [f32; 3],
+}
+
+impl Default for BoneProps {
+    fn default() -> Self {
+        Self {
+            bone_index: 0,
+            parent_bone_index: -1,
+            length: 0.25,
+            bind_position: [0.0, 0.0, 0.0],
+            bind_rotation_deg: [0.0, 0.0, 0.0],
+            bind_scale: [1.0, 1.0, 1.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimationClipEntry {
+    pub name: String,
+    pub duration_secs: f32,
+    pub channel_count: u32,
+    pub looping: bool,
+}
+
+impl Default for AnimationClipEntry {
+    fn default() -> Self {
+        Self {
+            name: "Idle".to_string(),
+            duration_secs: 1.0,
+            channel_count: 0,
+            looping: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnimationPlayerProps {
+    pub target_skeleton_id: Option<u32>,
+    pub active_clip: String,
+    pub autoplay: bool,
+    pub looping: bool,
+    pub speed_scale: f32,
+    pub blend_time: f32,
+    pub clips: Vec<AnimationClipEntry>,
+}
+
+impl Default for AnimationPlayerProps {
+    fn default() -> Self {
+        Self {
+            target_skeleton_id: None,
+            active_clip: String::new(),
+            autoplay: true,
+            looping: true,
+            speed_scale: 1.0,
+            blend_time: 0.15,
+            clips: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CharacterBody3DProps {
+    pub capsule_radius: f32,
+    pub capsule_height: f32,
+    pub move_speed: f32,
+    pub sprint_multiplier: f32,
+    pub jump_velocity: f32,
+    pub gravity_scale: f32,
+    pub max_slope_deg: f32,
+    pub step_height: f32,
+    pub ground_snap: bool,
+}
+
+impl Default for CharacterBody3DProps {
+    fn default() -> Self {
+        Self {
+            capsule_radius: 0.35,
+            capsule_height: 1.8,
+            move_speed: 6.0,
+            sprint_multiplier: 1.6,
+            jump_velocity: 7.5,
+            gravity_scale: 1.0,
+            max_slope_deg: 45.0,
+            step_height: 0.35,
+            ground_snap: true,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Joint3DKind {
+    Fixed,
+    Hinge,
+    Ball,
+    Slider,
+    Spring,
+}
+
+impl Joint3DKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fixed => "Fixed",
+            Self::Hinge => "Hinge",
+            Self::Ball => "Ball",
+            Self::Slider => "Slider",
+            Self::Spring => "Spring",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Joint3DProps {
+    pub joint_kind: Joint3DKind,
+    pub connected_node_id: Option<u32>,
+    pub axis: [f32; 3],
+    pub use_limits: bool,
+    pub lower_limit: f32,
+    pub upper_limit: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub breakable: bool,
+    pub break_force: f32,
+}
+
+impl Default for Joint3DProps {
+    fn default() -> Self {
+        Self {
+            joint_kind: Joint3DKind::Hinge,
+            connected_node_id: None,
+            axis: [0.0, 1.0, 0.0],
+            use_limits: false,
+            lower_limit: -90.0,
+            upper_limit: 90.0,
+            stiffness: 120.0,
+            damping: 12.0,
+            breakable: false,
+            break_force: 500.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpawnPointProps {
+    pub team_id: u32,
+    pub spawn_radius: f32,
+    pub facing_yaw_deg: f32,
+    pub enabled: bool,
+    pub priority: i32,
+}
+
+impl Default for SpawnPointProps {
+    fn default() -> Self {
+        Self {
+            team_id: 0,
+            spawn_radius: 1.0,
+            facing_yaw_deg: 0.0,
+            enabled: true,
+            priority: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NavigationRegion3DProps {
+    pub bounds_size: [f32; 3],
+    pub agent_radius: f32,
+    pub agent_height: f32,
+    pub max_slope_deg: f32,
+    pub max_climb: f32,
+    pub cell_size: f32,
+    pub auto_bake: bool,
+}
+
+impl Default for NavigationRegion3DProps {
+    fn default() -> Self {
+        Self {
+            bounds_size: [32.0, 8.0, 32.0],
+            agent_radius: 0.4,
+            agent_height: 1.8,
+            max_slope_deg: 45.0,
+            max_climb: 0.4,
+            cell_size: 0.25,
+            auto_bake: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AudioListener3DProps {
+    pub active: bool,
+    pub master_gain: f32,
+    pub doppler_scale: f32,
+}
+
+impl Default for AudioListener3DProps {
+    fn default() -> Self {
+        Self {
+            active: true,
+            master_gain: 1.0,
+            doppler_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Billboard3DProps {
+    pub text: String,
+    pub font_size: f32,
+    pub color: [f32; 4],
+    pub face_camera: bool,
+    pub fixed_screen_size: bool,
+    pub max_distance: f32,
+}
+
+impl Default for Billboard3DProps {
+    fn default() -> Self {
+        Self {
+            text: "Label".to_string(),
+            font_size: 24.0,
+            color: [1.0, 1.0, 1.0, 1.0],
+            face_camera: true,
+            fixed_screen_size: false,
+            max_distance: 40.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Terrain3DProps {
+    pub size_x: f32,
+    pub size_z: f32,
+    pub max_height: f32,
+    pub resolution: u32,
+    pub chunk_size: u32,
+    pub splat_layers: u32,
+    pub cast_shadows: bool,
+}
+
+impl Default for Terrain3DProps {
+    fn default() -> Self {
+        Self {
+            size_x: 128.0,
+            size_z: 128.0,
+            max_height: 24.0,
+            resolution: 129,
+            chunk_size: 32,
+            splat_layers: 4,
+            cast_shadows: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WaterVolume3DProps {
+    pub size: [f32; 3],
+    pub shallow_color: [f32; 3],
+    pub deep_color: [f32; 3],
+    pub clarity: f32,
+    pub wave_height: f32,
+    pub wave_speed: f32,
+    pub buoyancy_density: f32,
+    pub drag: f32,
+}
+
+impl Default for WaterVolume3DProps {
+    fn default() -> Self {
+        Self {
+            size: [16.0, 4.0, 16.0],
+            shallow_color: [0.14, 0.62, 0.72],
+            deep_color: [0.03, 0.16, 0.28],
+            clarity: 0.65,
+            wave_height: 0.12,
+            wave_speed: 1.0,
+            buoyancy_density: 1.0,
+            drag: 0.45,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spline3DProps {
+    pub closed: bool,
+    pub tension: f32,
+    pub subdivisions: u32,
+    pub points: Vec<[f32; 3]>,
+}
+
+impl Default for Spline3DProps {
+    fn default() -> Self {
+        Self {
+            closed: false,
+            tension: 0.5,
+            subdivisions: 16,
+            points: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 2.0], [4.0, 0.0, 0.0]],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FogVolume3DProps {
+    pub extents: [f32; 3],
+    pub density: f32,
+    pub albedo: [f32; 3],
+    pub emission: [f32; 3],
+    pub edge_fade: f32,
+}
+
+impl Default for FogVolume3DProps {
+    fn default() -> Self {
+        Self {
+            extents: [8.0, 4.0, 8.0],
+            density: 0.35,
+            albedo: [0.82, 0.88, 0.96],
+            emission: [0.0, 0.0, 0.0],
+            edge_fade: 0.25,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OccluderShapeKind {
+    Box,
+    Quad,
+    Sphere,
+    Mesh,
+}
+
+impl OccluderShapeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Box => "Box",
+            Self::Quad => "Quad",
+            Self::Sphere => "Sphere",
+            Self::Mesh => "Mesh",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Occluder3DProps {
+    pub shape: OccluderShapeKind,
+    pub extents: [f32; 3],
+    pub double_sided: bool,
+}
+
+impl Default for Occluder3DProps {
+    fn default() -> Self {
+        Self {
+            shape: OccluderShapeKind::Box,
+            extents: [4.0, 3.0, 0.5],
+            double_sided: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindZone3DProps {
+    pub direction: [f32; 3],
+    pub strength: f32,
+    pub turbulence: f32,
+    pub gust_frequency: f32,
+    pub radius: f32,
+    pub directional: bool,
+}
+
+impl Default for WindZone3DProps {
+    fn default() -> Self {
+        Self {
+            direction: [1.0, 0.0, 0.0],
+            strength: 4.0,
+            turbulence: 0.35,
+            gust_frequency: 0.5,
+            radius: 12.0,
+            directional: true,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AreaLightShape {
+    Rectangle,
+    Disk,
+    Tube,
+}
+
+impl AreaLightShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rectangle => "Rectangle",
+            Self::Disk => "Disk",
+            Self::Tube => "Tube",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AreaLightProps {
+    pub shape: AreaLightShape,
+    pub width: f32,
+    pub height: f32,
+    pub two_sided: bool,
+    pub specular_scale: f32,
+}
+
+impl Default for AreaLightProps {
+    fn default() -> Self {
+        Self {
+            shape: AreaLightShape::Rectangle,
+            width: 2.0,
+            height: 1.0,
+            two_sided: false,
+            specular_scale: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReflectionProbeProps {
     #[serde(default = "default_probe_box_size")]
     pub box_size: [f32; 3],
@@ -1327,6 +1841,38 @@ pub struct SceneNode {
     pub decal: DecalProps,
     #[serde(default)]
     pub reflection_probe: ReflectionProbeProps,
+    #[serde(default)]
+    pub skeleton: SkeletonProps,
+    #[serde(default)]
+    pub bone: BoneProps,
+    #[serde(default)]
+    pub animation_player: AnimationPlayerProps,
+    #[serde(default)]
+    pub character_body: CharacterBody3DProps,
+    #[serde(default)]
+    pub joint: Joint3DProps,
+    #[serde(default)]
+    pub spawn_point: SpawnPointProps,
+    #[serde(default)]
+    pub navigation_region: NavigationRegion3DProps,
+    #[serde(default)]
+    pub audio_listener: AudioListener3DProps,
+    #[serde(default)]
+    pub billboard: Billboard3DProps,
+    #[serde(default)]
+    pub terrain: Terrain3DProps,
+    #[serde(default)]
+    pub water_volume: WaterVolume3DProps,
+    #[serde(default)]
+    pub spline: Spline3DProps,
+    #[serde(default)]
+    pub fog_volume: FogVolume3DProps,
+    #[serde(default)]
+    pub occluder: Occluder3DProps,
+    #[serde(default)]
+    pub wind_zone: WindZone3DProps,
+    #[serde(default)]
+    pub area_light: AreaLightProps,
     pub ui: UiControlProps,
     #[serde(default)]
     pub custom_properties: std::collections::BTreeMap<String, String>,
@@ -1383,6 +1929,22 @@ impl SceneNode {
             particles: ParticleEmitterProps::default(),
             decal: DecalProps::default(),
             reflection_probe: ReflectionProbeProps::default(),
+            skeleton: SkeletonProps::default(),
+            bone: BoneProps::default(),
+            animation_player: AnimationPlayerProps::default(),
+            character_body: CharacterBody3DProps::default(),
+            joint: Joint3DProps::default(),
+            spawn_point: SpawnPointProps::default(),
+            navigation_region: NavigationRegion3DProps::default(),
+            audio_listener: AudioListener3DProps::default(),
+            billboard: Billboard3DProps::default(),
+            terrain: Terrain3DProps::default(),
+            water_volume: WaterVolume3DProps::default(),
+            spline: Spline3DProps::default(),
+            fog_volume: FogVolume3DProps::default(),
+            occluder: Occluder3DProps::default(),
+            wind_zone: WindZone3DProps::default(),
+            area_light: AreaLightProps::default(),
             ui: UiControlProps::default(),
             custom_properties: std::collections::BTreeMap::new(),
         };
@@ -1437,6 +1999,56 @@ impl SceneNode {
             NodeKind::ReflectionProbe => {
                 node.transform.position = [0.0, 1.5, 0.0];
                 node.transform.scale = [4.0, 4.0, 4.0];
+            }
+            NodeKind::Skeleton3D | NodeKind::Bone3D | NodeKind::AnimationPlayer => {
+                node.transform.position = [0.0, 0.0, 0.0];
+            }
+            NodeKind::CharacterBody3D => {
+                node.transform.position = [0.0, 1.0, 0.0];
+                node.collider.enabled = true;
+                node.collider.shape = ColliderShapeKind::Capsule;
+            }
+            NodeKind::Joint3D => {
+                node.transform.position = [0.0, 1.0, 0.0];
+            }
+            NodeKind::SpawnPoint => {
+                node.transform.position = [0.0, 0.1, 0.0];
+            }
+            NodeKind::NavigationRegion3D => {
+                node.transform.position = [0.0, 0.0, 0.0];
+            }
+            NodeKind::AudioListener3D => {
+                node.transform.position = [0.0, 1.6, 0.0];
+            }
+            NodeKind::Billboard3D => {
+                node.transform.position = [0.0, 2.0, 0.0];
+            }
+            NodeKind::Terrain3D => {
+                node.transform.position = [0.0, 0.0, 0.0];
+                node.physics.is_static = true;
+                node.physics.body_type = BodyType3D::Static;
+            }
+            NodeKind::WaterVolume3D => {
+                node.transform.position = [0.0, -1.0, 0.0];
+            }
+            NodeKind::Spline3D => {
+                node.transform.position = [0.0, 0.5, 0.0];
+            }
+            NodeKind::FogVolume3D => {
+                node.transform.position = [0.0, 2.0, 0.0];
+            }
+            NodeKind::Occluder3D => {
+                node.transform.position = [0.0, 1.5, 0.0];
+            }
+            NodeKind::WindZone3D => {
+                node.transform.position = [0.0, 2.0, 0.0];
+            }
+            NodeKind::AreaLight => {
+                node.transform.position = [0.0, 3.0, 0.0];
+                node.transform.rotation_deg = [-90.0, 0.0, 0.0];
+                node.light.intensity = 2.0;
+                node.light.range = 12.0;
+                node.light.cast_shadows = false;
             }
             NodeKind::PointLight | NodeKind::SpotLight => {
                 node.transform.position = [2.0, 3.0, 2.0];
@@ -2531,7 +3143,7 @@ impl SceneDocument {
                 continue;
             }
             if let Some(node) = self.node_by_id(id) {
-                if node.kind != NodeKind::Environment {
+                if node.kind != NodeKind::Environment && !self.is_effectively_locked(id) {
                     valid_ids.push(id);
                 }
             }

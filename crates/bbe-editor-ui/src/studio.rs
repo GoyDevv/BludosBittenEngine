@@ -1713,7 +1713,8 @@ impl BbeStudioUi {
                 if self
                     .scene
                     .node_by_id(id)
-                    .is_some_and(|n| n.kind != NodeKind::Environment && !n.locked)
+                    .is_some_and(|n| n.kind != NodeKind::Environment)
+                    && !self.scene.is_effectively_locked(id)
                 {
                     if let Some(subtree) = self.scene.extract_prefab_subtree(id) {
                         self.node_clipboard = Some((subtree, true, Some(id)));
@@ -1727,10 +1728,7 @@ impl BbeStudioUi {
                     if self.scene.node_by_id(target_parent_id).is_some() {
                         if is_cut {
                             if let Some(src_id) = src_id_opt {
-                                let locked = self
-                                    .scene
-                                    .node_by_id(src_id)
-                                    .is_some_and(|n| n.locked);
+                                let locked = self.scene.is_effectively_locked(src_id);
                                 if !locked && self.scene.node_by_id(src_id).is_some() {
                                     let snapshot = self.scene.clone();
                                     if self.scene.reparent_node(src_id, target_parent_id) {
@@ -1806,7 +1804,7 @@ impl BbeStudioUi {
                 }
             }
             ExplorerContextAction::UnparentToRoot(id) => {
-                if self.scene.node_by_id(id).is_some_and(|n| n.locked) {
+                if self.scene.is_effectively_locked(id) {
                     self.log_warn("Cannot unparent a locked node.");
                     return;
                 }
@@ -1823,11 +1821,14 @@ impl BbeStudioUi {
             }
             ExplorerContextAction::GroupSelected => {
                 self.sync_selection_with_explorer();
-                let target_ids = if !self.scene.selected_ids.is_empty() {
+                let target_ids: Vec<u32> = if !self.scene.selected_ids.is_empty() {
                     self.scene.selected_ids.clone()
                 } else {
                     self.selected_node_id.into_iter().collect::<Vec<_>>()
-                };
+                }
+                .into_iter()
+                .filter(|&id| !self.scene.is_effectively_locked(id))
+                .collect();
                 if target_ids.is_empty() {
                     return;
                 }
@@ -1844,7 +1845,7 @@ impl BbeStudioUi {
                 }
             }
             ExplorerContextAction::Ungroup(id) => {
-                if self.scene.node_by_id(id).is_some_and(|n| n.locked) {
+                if self.scene.is_effectively_locked(id) {
                     self.log_warn("Cannot ungroup a locked node.");
                     return;
                 }
@@ -1877,7 +1878,8 @@ impl BbeStudioUi {
                     .filter(|id| {
                         self.scene
                             .node_by_id(*id)
-                            .is_some_and(|n| n.kind != NodeKind::Environment && !n.locked)
+                            .is_some_and(|n| n.kind != NodeKind::Environment)
+                            && !self.scene.is_effectively_locked(*id)
                     })
                     .collect();
                 if !ids.is_empty() {
@@ -1901,7 +1903,7 @@ impl BbeStudioUi {
             }
             ExplorerContextAction::DuplicateSelected => {
                 self.sync_selection_with_explorer();
-                let ids: Vec<u32> = self
+                let raw_ids: Vec<u32> = self
                     .scene
                     .effective_selected_ids()
                     .into_iter()
@@ -1909,6 +1911,29 @@ impl BbeStudioUi {
                         self.scene
                             .node_by_id(*id)
                             .is_some_and(|n| n.kind != NodeKind::Environment)
+                    })
+                    .collect();
+                let selected_set: HashSet<u32> = raw_ids.iter().copied().collect();
+                let mut seen = HashSet::new();
+                let ids: Vec<u32> = raw_ids
+                    .into_iter()
+                    .filter(|&id| {
+                        if !seen.insert(id) {
+                            return false;
+                        }
+                        let mut cur = self.scene.node_by_id(id).and_then(|n| n.parent_id);
+                        let mut steps = 0usize;
+                        while let Some(pid) = cur {
+                            if steps > self.scene.nodes.len() {
+                                break;
+                            }
+                            steps += 1;
+                            if selected_set.contains(&pid) {
+                                return false;
+                            }
+                            cur = self.scene.node_by_id(pid).and_then(|n| n.parent_id);
+                        }
+                        true
                     })
                     .collect();
                 if !ids.is_empty() {
@@ -1984,7 +2009,8 @@ impl BbeStudioUi {
                         .filter(|id| {
                             self.scene
                                 .node_by_id(*id)
-                                .is_some_and(|n| n.kind != NodeKind::Environment && !n.locked)
+                                .is_some_and(|n| n.kind != NodeKind::Environment)
+                                && !self.scene.is_effectively_locked(*id)
                         })
                         .collect();
                     if !ids.is_empty() {
@@ -2021,7 +2047,8 @@ impl BbeStudioUi {
         if self
             .scene
             .node_by_id(id)
-            .is_some_and(|n| n.kind == NodeKind::Environment || n.locked)
+            .is_some_and(|n| n.kind == NodeKind::Environment)
+            || self.scene.is_effectively_locked(id)
         {
             self.log_warn("Cannot delete locked or root node.");
             return;
