@@ -745,6 +745,22 @@ pub fn pbr_opaque_wgsl(source: &str) -> String {
     source.replacen(target, "", 1)
 }
 
+pub fn pbr_gi_fast_wgsl(source: &str) -> String {
+    let mut out = pbr_opaque_wgsl(source);
+    let glossy_eval_target = "    if (sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && roughness <= sdfgi.params1.y) {\n        spec = sdfgi_trace_glossy(world_pos, n_geom, refl, roughness, sky_vis);\n    } else {";
+    assert!(out.contains(glossy_eval_target));
+    out = out.replacen(glossy_eval_target, "    if (false) {\n        spec = vec3<f32>(0.0);\n    } else {", 1);
+
+    let glossy_only_target = "        } else if (sdf_glossy_req) {\n            let refl_dir = reflect(-v, n);\n            gi_spec = sdfgi_trace_glossy(in.world_pos, n_geom, refl_dir, rough, 1.0) * spec_scale;\n            gi_glossy_used = true;\n            blend_w = vol_w;\n        }";
+    assert!(out.contains(glossy_only_target));
+    out = out.replacen(glossy_only_target, "        }", 1);
+
+    let cs_target = "        if (sdf_cs_str > 0.001 && receive_shadows) {\n            sdf_cs = mix(1.0, sdf_contact_shadow(in.world_pos, n_geom, l, sdf_cs_str), vol_w);\n        }";
+    assert!(out.contains(cs_target));
+    out = out.replacen(cs_target, "", 1);
+    out
+}
+
 pub const PBR_TEXTURED_WGSL: &str = r#"
 struct SceneUniform {
     view_proj: mat4x4<f32>,
@@ -1987,21 +2003,40 @@ struct SdfgiEval {
     validity: f32,
 };
 
-fn sdfgi_sample_probe_band_rgba(uvw: vec3<f32>, band: f32) -> vec4<f32> {
-    let dims = max(vec3<f32>(textureDimensions(probe_atlas_tex)), vec3<f32>(2.0));
-    let nz = max(sdfgi.params0.w, 2.0);
-    let cu = clamp(uvw, vec3<f32>(0.0), vec3<f32>(1.0));
-    let px = (0.5 + cu.x * (dims.x - 1.0)) / dims.x;
-    let py = (0.5 + cu.y * (dims.y - 1.0)) / dims.y;
-    let pz = ((band * nz) + 0.5 + cu.z * (nz - 1.0)) / (4.0 * nz);
-    let coord = vec3<f32>(px, py, pz);
+fn sdfgi_sample_probe_band_coord(coord: vec3<f32>, do_blend: bool, blend_t: f32) -> vec4<f32> {
     let curr = textureSampleLevel(probe_atlas_tex, dfg_lut_sampler, coord, 0.0);
-    let blend_t = sdfgi.sky_horizon.w;
-    if (blend_t < 0.995) {
+    if (do_blend) {
         let prev = textureSampleLevel(probe_atlas_prev_tex, dfg_lut_sampler, coord, 0.0);
-        return mix(prev, curr, clamp(blend_t, 0.0, 1.0));
+        return mix(prev, curr, blend_t);
     }
     return curr;
+}
+
+fn eval_sh_l1_geomerics(
+    c0: vec3<f32>,
+    cx: vec3<f32>,
+    cy: vec3<f32>,
+    cz: vec3<f32>,
+    n: vec3<f32>,
+) -> vec3<f32> {
+    let r0 = max(c0 * 0.8862269, vec3<f32>(0.0));
+    let luma_w = vec3<f32>(0.2126, 0.7152, 0.0722);
+    let lum_r0 = dot(r0, luma_w);
+    if (lum_r0 <= 1e-5) {
+        return vec3<f32>(0.0);
+    }
+    let rx = cx * 1.0233267;
+    let ry = cy * 1.0233267;
+    let rz = cz * 1.0233267;
+    let l1_dir = vec3<f32>(dot(rx, luma_w), dot(ry, luma_w), dot(rz, luma_w));
+    let r1_len = length(l1_dir);
+    let dir_n = l1_dir / max(r1_len, 1e-5);
+    let q = clamp(0.5 * (1.0 + dot(dir_n, n)), 0.0, 1.0);
+    let ratio = clamp(r1_len / lum_r0, 0.0, 1.0);
+    let p = 1.0 + 2.0 * ratio;
+    let a = (1.0 - ratio) / (1.0 + ratio);
+    let factor = a + (1.0 - a) * (p + 1.0) * pow(q, p);
+    return max(r0 * factor, vec3<f32>(0.0));
 }
 
 fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
@@ -2042,26 +2077,32 @@ fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
 
 fn sdfgi_trace_glossy(
     world_pos: vec3<f32>,
-    n: vec3<f32>,
+    n_geom: vec3<f32>,
     refl: vec3<f32>,
     roughness: f32,
+    sky_vis: f32,
 ) -> vec3<f32> {
-    let max_steps = clamp(i32(sdfgi.params1.z + 0.5), 0, 24);
+    let max_steps = clamp(i32(sdfgi.params1.z + 0.5), 0, 12);
     if (max_steps <= 0) {
         return vec3<f32>(0.0);
     }
     let rough = clamp(roughness, 0.04, 1.0);
     let cone_tan = max(rough * rough * 1.15, 0.03);
     let min_voxel = max(sdfgi.bounds_max.w, 0.08);
+    let origin = world_pos + n_geom * (min_voxel * 0.45);
     var t: f32 = min_voxel * 0.65;
     var accum_rad: vec3<f32> = vec3<f32>(0.0);
     var accum_a: f32 = 0.0;
     let max_dist = max(sdfgi.sky_zenith.w, 1.0);
-    for (var s: i32 = 0; s < 24; s = s + 1) {
+    for (var s: i32 = 0; s < 12; s = s + 1) {
         if (s >= max_steps || t > max_dist || accum_a > 0.96) {
             break;
         }
-        let p = world_pos + n * (min_voxel * 0.45) + refl * t;
+        let p = origin + refl * t;
+        let p_uvw = sdfgi_world_to_uvw(p);
+        if (any(p_uvw < vec3<f32>(0.0)) || any(p_uvw > vec3<f32>(1.0))) {
+            break;
+        }
         let dist = sdfgi_sample_distance(p);
         let cone_r = max(t * cone_tan, min_voxel * 0.28);
         if (dist < cone_r) {
@@ -2071,14 +2112,14 @@ fn sdfgi_trace_glossy(
             accum_rad = accum_rad + rad * contrib;
             accum_a = accum_a + contrib;
         }
-        t = t + max(dist, max(cone_r * 0.42, min_voxel * 0.25));
+        t = t + max(dist, max(cone_r * 0.52, min_voxel * 0.35));
     }
     let up = clamp(refl.y, 0.0, 1.0);
     var sky = mix(sdfgi.sky_zenith.rgb, sdfgi.sky_horizon.rgb, pow(1.0 - up, 2.2));
     if (refl.y < 0.0) {
         sky = sky * (0.28 + 0.72 * clamp(1.0 + refl.y, 0.0, 1.0));
     }
-    return accum_rad + sky * (1.0 - accum_a);
+    return accum_rad + sky * (1.0 - accum_a) * sky_vis;
 }
 
 fn sdf_contact_shadow(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f32>, strength: f32) -> f32 {
@@ -2100,38 +2141,47 @@ fn sdf_contact_shadow(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f
 
 fn sdfgi_evaluate(
     world_pos: vec3<f32>,
-    normal: vec3<f32>,
-    view_dir: vec3<f32>,
+    n: vec3<f32>,
+    n_geom: vec3<f32>,
+    v_dir: vec3<f32>,
     roughness: f32,
 ) -> SdfgiEval {
-    let n_len = length(normal);
-    let n = select(vec3<f32>(0.0, 1.0, 0.0), normal / max(n_len, 1e-6), n_len > 1e-6);
-    let v_len = length(view_dir);
-    let v_dir = select(n, view_dir / max(v_len, 1e-6), v_len > 1e-6);
     let refl = reflect(-v_dir, n);
     let min_voxel = max(sdfgi.bounds_max.w, 0.06);
-    let bias_dir = normalize(n * 0.75 + v_dir * 0.25);
-    var bias = min_voxel * 0.85;
-    if (sdfgi_sample_distance(world_pos + bias_dir * bias) < 0.0) {
-        bias = min_voxel * 0.25;
+    var bias = min_voxel * 0.75;
+    if (sdfgi_sample_distance(world_pos + n_geom * bias) < 0.0) {
+        bias = min_voxel * 0.22;
     }
-    let uvw = sdfgi_world_to_uvw(world_pos + bias_dir * bias);
-    let c0_rgba = sdfgi_sample_probe_band_rgba(uvw, 0.0);
-    let c0 = c0_rgba.rgb;
-    let cx = sdfgi_sample_probe_band_rgba(uvw, 1.0).rgb;
-    let cy = sdfgi_sample_probe_band_rgba(uvw, 2.0).rgb;
-    let cz = sdfgi_sample_probe_band_rgba(uvw, 3.0).rgb;
+    let uvw = clamp(sdfgi_world_to_uvw(world_pos + n_geom * bias), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    let dc = c0 * 0.8862269;
-    let linear = (cx * n.x + cy * n.y + cz * n.z) * 1.0233267;
-    let irrad = max(dc + linear, dc * 0.04);
+    let dims = max(vec3<f32>(textureDimensions(probe_atlas_tex)), vec3<f32>(2.0));
+    let nz = max(sdfgi.params0.w, 2.0);
+    let px = (0.5 + uvw.x * (dims.x - 1.0)) / dims.x;
+    let py = (0.5 + uvw.y * (dims.y - 1.0)) / dims.y;
+    let inv_4nz = 0.25 / nz;
+    let z_base = (0.5 + uvw.z * (nz - 1.0)) * inv_4nz;
+    let z_step = 0.25;
+
+    let blend_t = clamp(sdfgi.sky_horizon.w, 0.0, 1.0);
+    let do_blend = blend_t < 0.995;
+
+    let c0_rgba = sdfgi_sample_probe_band_coord(vec3<f32>(px, py, z_base), do_blend, blend_t);
+    let c0 = c0_rgba.rgb;
+    let cx = sdfgi_sample_probe_band_coord(vec3<f32>(px, py, z_base + z_step), do_blend, blend_t).rgb;
+    let cy = sdfgi_sample_probe_band_coord(vec3<f32>(px, py, z_base + z_step * 2.0), do_blend, blend_t).rgb;
+    let cz = sdfgi_sample_probe_band_coord(vec3<f32>(px, py, z_base + z_step * 3.0), do_blend, blend_t).rgb;
+
+    let irrad = eval_sh_l1_geomerics(c0, cx, cy, cz, n);
+
+    let sky_ref = max(dot(sdfgi.sky_zenith.rgb * 0.4 + sdfgi.sky_horizon.rgb * 0.6, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.05);
+    let probe_lum = dot(c0 * 0.2820948, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let sky_vis = clamp(probe_lum / max(sky_ref * 0.65, 0.02), 0.0, 1.0);
 
     var spec: vec3<f32>;
     if (sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && roughness <= sdfgi.params1.y) {
-        spec = sdfgi_trace_glossy(world_pos, n, refl, roughness);
+        spec = sdfgi_trace_glossy(world_pos, n_geom, refl, roughness, sky_vis);
     } else {
-        let probe_rad = c0 * 0.2820948 + (cx * refl.x + cy * refl.y + cz * refl.z) * 0.48860252;
-        spec = max(probe_rad, c0 * 0.12);
+        spec = eval_sh_l1_geomerics(c0, cx, cy, cz, refl) * (1.0 / 3.14159265);
     }
 
     let validity = clamp(c0_rgba.a, 0.0, 1.0);
@@ -2423,31 +2473,34 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     var sdf_cs = 1.0;
     if (vol_w > 0.001) {
         if (sdf_ao_str > 0.001) {
-            sdf_ao = mix(1.0, sdfgi_sample_ao(in.world_pos, n), vol_w);
+            sdf_ao = mix(1.0, sdfgi_sample_ao(in.world_pos, n_geom), vol_w);
         }
         if (sdf_cs_str > 0.001 && receive_shadows) {
-            sdf_cs = mix(1.0, sdf_contact_shadow(in.world_pos, n, l, sdf_cs_str), vol_w);
+            sdf_cs = mix(1.0, sdf_contact_shadow(in.world_pos, n_geom, l, sdf_cs_str), vol_w);
         }
         if (gi_enable_w > 0.002) {
             let gi_scale = max(sdfgi.params0.y, 0.0);
-            let gi = sdfgi_evaluate(in.world_pos, n, v, rough);
+            let gi_spec_scale = min(gi_scale, 1.5);
+            let gi = sdfgi_evaluate(in.world_pos, n, n_geom, v, rough);
             blend_w = vol_w * clamp(gi.validity, 0.0, 1.0) * gi_enable_w;
             gi_diff = gi.diffuse * gi_scale;
             gi_glossy_used = sdf_glossy_req && gi_scale > 0.002;
-            gi_spec = gi.specular * gi_scale * spec_scale;
+            gi_spec = gi.specular * gi_spec_scale * spec_scale;
         } else if (sdf_glossy_req) {
             let refl_dir = reflect(-v, n);
-            gi_spec = sdfgi_trace_glossy(in.world_pos, n, refl_dir, rough) * spec_scale;
+            gi_spec = sdfgi_trace_glossy(in.world_pos, n_geom, refl_dir, rough, 1.0) * spec_scale;
             gi_glossy_used = true;
             blend_w = vol_w;
         }
     }
 
-    let sky_irrad = eval_sh_irradiance(n) * 0.62;
-    if (gi_enable_w > 0.002 && blend_w > 0.001) {
-        let gi_filled = gi_diff;
-        irradiance = mix(sky_irrad, gi_filled, blend_w) * sdf_ao;
+    if (gi_enable_w > 0.002 && blend_w >= 0.999) {
+        irradiance = gi_diff * sdf_ao;
+    } else if (gi_enable_w > 0.002 && blend_w > 0.001) {
+        let sky_irrad = eval_sh_irradiance(n) * 0.62;
+        irradiance = mix(sky_irrad, gi_diff, blend_w) * sdf_ao;
     } else {
+        let sky_irrad = eval_sh_irradiance(n) * 0.62;
         irradiance = sky_irrad * sdf_ao;
     }
 
@@ -2459,10 +2512,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let sky_spec = prefiltered * spec_scale;
             spec_ibl = mix(sky_spec, gi_spec, vol_w) * sdf_ao;
         }
+    } else if (gi_enable_w > 0.002 && blend_w >= 0.999) {
+        spec_ibl = gi_spec * sdf_ao;
     } else if (gi_enable_w > 0.002 && blend_w > 0.001) {
         let prefiltered = sample_sky_ibl(r_dir, rough, l);
         let sky_spec = prefiltered * spec_scale;
-        spec_ibl = mix(sky_spec, gi_spec, blend_w * 0.35) * sdf_ao;
+        spec_ibl = mix(sky_spec, gi_spec, blend_w) * sdf_ao;
     } else {
         spec_ibl = sample_sky_ibl(r_dir, rough, l) * spec_scale * sdf_ao;
     }
@@ -2810,6 +2865,11 @@ mod tests {
         let gi_op_res = compile_wgsl(&pbr_gi_opaque, "vs_pbr", "fs_pbr").expect("pbr_gi_opaque compiles");
         assert_eq!(gi_op_res.spirv[0], 0x0723_0203);
         assert!(gi_op_res.glsl_fs.contains("#version 300 es"));
+        let pbr_gi_fast = super::pbr_gi_fast_wgsl(PBR_TEXTURED_GI_WGSL);
+        let gi_fast_res = compile_wgsl(&pbr_gi_fast, "vs_pbr", "fs_pbr").expect("pbr_gi_fast compiles");
+        assert_eq!(gi_fast_res.spirv[0], 0x0723_0203);
+        assert!(gi_fast_res.glsl_fs.contains("#version 300 es"));
+        assert!(gi_fast_res.spirv.len() < gi_op_res.spirv.len());
         assert!(PBR_TEXTURED_GI_WGSL.contains("textureSampleCompareLevel"));
     }
 

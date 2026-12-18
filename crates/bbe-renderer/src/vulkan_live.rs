@@ -12,7 +12,8 @@ use crate::mesh::{
 use crate::pbr_shader::{
     DEBUG_LINE_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL,
     OUTLINE_ALPHA_WGSL,
-    pbr_opaque_wgsl, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL, PBR_TEXTURED_WGSL,
+    pbr_gi_fast_wgsl, pbr_opaque_wgsl, OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_GI_WGSL,
+    PBR_TEXTURED_WGSL,
 };
 use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
 use crate::postfx_pass::{
@@ -1554,6 +1555,9 @@ pub struct VulkanLiveRenderer {
     pbr_gi_pipeline: vk::Pipeline,
     pbr_gi_front_cull_pipeline: vk::Pipeline,
     pbr_gi_double_sided_pipeline: vk::Pipeline,
+    pbr_gi_fast_pipeline: vk::Pipeline,
+    pbr_gi_fast_front_cull_pipeline: vk::Pipeline,
+    pbr_gi_fast_double_sided_pipeline: vk::Pipeline,
     pbr_gi_mask_pipeline: vk::Pipeline,
     pbr_gi_mask_front_cull_pipeline: vk::Pipeline,
     pbr_gi_mask_double_sided_pipeline: vk::Pipeline,
@@ -1794,8 +1798,10 @@ impl VulkanLiveRenderer {
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
         let pbr_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_WGSL);
         let pbr_gi_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_GI_WGSL);
+        let pbr_gi_fast_src = pbr_gi_fast_wgsl(PBR_TEXTURED_GI_WGSL);
         let pbr_opaque_spv = compile_wgsl(&pbr_opaque_src, "vs_pbr", "fs_pbr")?;
         let pbr_gi_opaque_spv = compile_wgsl(&pbr_gi_opaque_src, "vs_pbr", "fs_pbr")?;
+        let pbr_gi_fast_spv = compile_wgsl(&pbr_gi_fast_src, "vs_pbr", "fs_pbr")?;
         let pbr_spv = compile_wgsl(PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr")?;
         let pbr_gi_spv = compile_wgsl(PBR_TEXTURED_GI_WGSL, "vs_pbr", "fs_pbr")?;
         let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
@@ -3608,6 +3614,7 @@ impl VulkanLiveRenderer {
         let sky_mod = create_shader_module(&device, &sky_spv.spirv)?;
         let pbr_opaque_mod = create_shader_module(&device, &pbr_opaque_spv.spirv)?;
         let pbr_gi_opaque_mod = create_shader_module(&device, &pbr_gi_opaque_spv.spirv)?;
+        let pbr_gi_fast_mod = create_shader_module(&device, &pbr_gi_fast_spv.spirv)?;
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
         let pbr_gi_mod = create_shader_module(&device, &pbr_gi_spv.spirv)?;
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
@@ -3768,6 +3775,33 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             pbr_pipeline_layout,
             pbr_gi_opaque_mod,
+            vk::CullModeFlags::NONE,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_fast_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_fast_mod,
+            vk::CullModeFlags::BACK,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_fast_front_cull_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_fast_mod,
+            vk::CullModeFlags::FRONT,
+            false,
+            vk::PolygonMode::FILL,
+        )?;
+        let pbr_gi_fast_double_sided_pipeline = create_pbr_pipeline(
+            &device,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_gi_fast_mod,
             vk::CullModeFlags::NONE,
             false,
             vk::PolygonMode::FILL,
@@ -3957,6 +3991,7 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(sky_mod, None);
             device.destroy_shader_module(pbr_opaque_mod, None);
             device.destroy_shader_module(pbr_gi_opaque_mod, None);
+            device.destroy_shader_module(pbr_gi_fast_mod, None);
             device.destroy_shader_module(pbr_mod, None);
             device.destroy_shader_module(pbr_gi_mod, None);
             device.destroy_shader_module(grid_mod, None);
@@ -4120,6 +4155,9 @@ impl VulkanLiveRenderer {
             pbr_gi_pipeline,
             pbr_gi_front_cull_pipeline,
             pbr_gi_double_sided_pipeline,
+            pbr_gi_fast_pipeline,
+            pbr_gi_fast_front_cull_pipeline,
+            pbr_gi_fast_double_sided_pipeline,
             pbr_gi_mask_pipeline,
             pbr_gi_mask_front_cull_pipeline,
             pbr_gi_mask_double_sided_pipeline,
@@ -7996,6 +8034,9 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.pbr_gi_mask_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_mask_front_cull_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_mask_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_fast_double_sided_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_fast_front_cull_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_gi_fast_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_front_cull_pipeline, None);
             self.device.destroy_pipeline(self.pbr_gi_pipeline, None);
@@ -8261,9 +8302,6 @@ impl VulkanLiveRenderer {
             } else {
                 hash_sdfgi_geometry_only(&self.params)
             };
-            let geom_hash = geom_hash
-                ^ (self.texture_cache.cached_count() as u64)
-                    .wrapping_mul(0x9e37_79b9_7f4a_7c15);
             let geom_hash = geom_hash
                 ^ (self.texture_cache.cached_count() as u64)
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -8656,11 +8694,27 @@ impl VulkanLiveRenderer {
                     MaterialCullMode::Front => self.pbr_gi_mask_front_cull_pipeline,
                     MaterialCullMode::Disabled => self.pbr_gi_mask_double_sided_pipeline,
                 },
-                _ => match cull_mode {
-                    MaterialCullMode::Back => self.pbr_gi_pipeline,
-                    MaterialCullMode::Front => self.pbr_gi_front_cull_pipeline,
-                    MaterialCullMode::Disabled => self.pbr_gi_double_sided_pipeline,
-                },
+                _ => {
+                    let gi_needs_glossy = (self.params.sdf.enabled
+                        && self.params.sdf.glossy_reflections)
+                        || (self.params.sdfgi.enabled && self.params.sdfgi.glossy_reflections);
+                    let gi_needs_cs = self.params.sdf.enabled
+                        && self.params.sdf.contact_shadows
+                        && self.params.sdf.contact_shadow_strength > 0.001;
+                    if !gi_needs_glossy && !gi_needs_cs {
+                        match cull_mode {
+                            MaterialCullMode::Back => self.pbr_gi_fast_pipeline,
+                            MaterialCullMode::Front => self.pbr_gi_fast_front_cull_pipeline,
+                            MaterialCullMode::Disabled => self.pbr_gi_fast_double_sided_pipeline,
+                        }
+                    } else {
+                        match cull_mode {
+                            MaterialCullMode::Back => self.pbr_gi_pipeline,
+                            MaterialCullMode::Front => self.pbr_gi_front_cull_pipeline,
+                            MaterialCullMode::Disabled => self.pbr_gi_double_sided_pipeline,
+                        }
+                    }
+                }
             }
         } else {
             match alpha_mode {
