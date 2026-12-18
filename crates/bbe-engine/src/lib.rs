@@ -5,6 +5,7 @@ pub mod gizmo;
 pub mod playtest;
 pub mod scene;
 
+pub use bbe_core::write_atomic_bytes;
 pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
 pub use gizmo::{
     CameraRay, GizmoAxis, GizmoMode, PickableNode, camera_ray_from_norm, drag_gizmo,

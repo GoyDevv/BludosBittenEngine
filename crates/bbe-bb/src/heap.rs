@@ -76,13 +76,16 @@ impl Heap {
     fn alloc_raw(&mut self, kind: ObjKind) -> ObjHandle {
         self.live_count += 1;
         if let Some(idx) = self.free_list.pop() {
-            let slot = &mut self.slots[idx as usize];
-            slot.alive = true;
-            slot.color = if self.phase == GcPhase::Marking {
+            let color = if self.phase == GcPhase::Marking
+                || (self.phase == GcPhase::Sweeping && (idx as usize) >= self.sweep_cursor)
+            {
                 Color::Black
             } else {
                 Color::White
             };
+            let slot = &mut self.slots[idx as usize];
+            slot.alive = true;
+            slot.color = color;
             slot.kind = Some(kind);
             ObjHandle {
                 index: idx,
@@ -90,9 +93,16 @@ impl Heap {
             }
         } else {
             let idx = self.slots.len() as u32;
+            let color = if self.phase == GcPhase::Marking
+                || (self.phase == GcPhase::Sweeping && (idx as usize) >= self.sweep_cursor)
+            {
+                Color::Black
+            } else {
+                Color::White
+            };
             self.slots.push(Slot {
                 generation: 1,
-                color: Color::White,
+                color,
                 alive: true,
                 kind: Some(kind),
             });
@@ -161,9 +171,17 @@ impl Heap {
                 return;
             }
             let Some(idx) = self.gray_stack.pop() else {
-                self.phase = GcPhase::Sweeping;
-                self.sweep_cursor = 0;
-                break;
+                for &r in roots {
+                    if let Some(h) = r.as_handle() {
+                        self.mark_handle(h);
+                    }
+                }
+                if self.gray_stack.is_empty() {
+                    self.phase = GcPhase::Sweeping;
+                    self.sweep_cursor = 0;
+                    break;
+                }
+                continue;
             };
             self.slots[idx as usize].color = Color::Black;
             let children: Vec<ObjHandle> = match &self.slots[idx as usize].kind {

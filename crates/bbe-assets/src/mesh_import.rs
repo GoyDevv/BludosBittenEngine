@@ -176,20 +176,41 @@ pub struct ImportedBone {
     pub inverse_bind_matrix: [f32; 16],
 }
 
+impl Default for ImportedBone {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            node_index: 0,
+            parent_bone: None,
+            translation: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            length: 0.0,
+            inverse_bind_matrix: [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            ],
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedSkeleton {
     pub name: String,
     pub bones: Vec<ImportedBone>,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
 pub enum ImportedAnimInterpolation {
+    #[default]
     Linear,
     Step,
     CubicSpline,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ImportedAnimChannel {
     pub target_node: usize,
     pub target_name: String,
@@ -221,6 +242,22 @@ pub struct ImportedSceneNode {
     pub custom_properties: BTreeMap<String, String>,
 }
 
+impl Default for ImportedSceneNode {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            parent: None,
+            translation: [0.0; 3],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            submesh_indices: Vec::new(),
+            light_index: None,
+            skin_index: None,
+            custom_properties: BTreeMap::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ImportedScene {
     pub root_name: String,
@@ -238,7 +275,7 @@ pub struct ImportedScene {
     pub warnings: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ImportedMesh {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
@@ -451,6 +488,7 @@ pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<Impo
         bounds_max,
         material,
         embedded_textures,
+        ..Default::default()
     })
 }
 
@@ -1188,6 +1226,7 @@ fn wrap_single_mesh_as_scene(root_name: String, mut mesh: ImportedMesh) -> Impor
         light_index: None,
         skin_index: None,
         custom_properties: BTreeMap::new(),
+        ..Default::default()
     }];
 
     ImportedScene {
@@ -1488,6 +1527,7 @@ pub fn load_obj_scene_str_with_base(
                 bounds_max,
                 material: None,
                 embedded_textures: Vec::new(),
+                ..Default::default()
             },
             material_index,
             pivot_offset: [0.0, 0.0, 0.0],
@@ -1502,6 +1542,7 @@ pub fn load_obj_scene_str_with_base(
             light_index: None,
             skin_index: None,
             custom_properties: BTreeMap::new(),
+            ..Default::default()
         });
     }
 
@@ -1717,6 +1758,7 @@ impl MeshBuilder {
             bounds_max,
             material: self.material,
             embedded_textures: self.embedded_textures,
+            ..Default::default()
         })
     }
 }
@@ -2853,6 +2895,7 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
                 light_index: None,
                 skin_index: None,
                 custom_properties,
+                ..Default::default()
             });
         }
     }
@@ -3060,6 +3103,7 @@ fn traverse_gltf_scene_node(
             light_index: None,
             skin_index: node_skin_index,
             custom_properties,
+            ..Default::default()
         });
         idx
     } else if is_skinned {
@@ -3074,6 +3118,7 @@ fn traverse_gltf_scene_node(
             light_index,
             skin_index: None,
             custom_properties: custom_properties.clone(),
+            ..Default::default()
         });
         out_nodes.push(ImportedSceneNode {
             name: node_name,
@@ -3085,6 +3130,7 @@ fn traverse_gltf_scene_node(
             light_index: None,
             skin_index: node_skin_index,
             custom_properties,
+            ..Default::default()
         });
         idx
     } else {
@@ -3099,6 +3145,7 @@ fn traverse_gltf_scene_node(
             light_index,
             skin_index: None,
             custom_properties,
+            ..Default::default()
         });
         idx
     };
@@ -3432,6 +3479,7 @@ fn emit_gltf_mesh_submeshes(
                 bounds_max,
                 material: None,
                 embedded_textures: Vec::new(),
+                ..Default::default()
             },
             material_index,
             pivot_offset: [0.0, 0.0, 0.0],
@@ -4057,6 +4105,7 @@ fn build_imported_skeletons(
                 scale,
                 length,
                 inverse_bind_matrix: ibm,
+                ..Default::default()
             });
         }
         out.push(ImportedSkeleton {
@@ -4198,6 +4247,7 @@ fn parse_gltf_animations(
                 duration_secs: ch_dur,
                 times,
                 values,
+                ..Default::default()
             });
         }
         if !channels.is_empty() {
@@ -7233,6 +7283,7 @@ fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, Stri
         bounds_max,
         material: None,
         embedded_textures: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -7313,6 +7364,7 @@ fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
         bounds_max,
         material: None,
         embedded_textures: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -7902,6 +7954,7 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
         bounds_max,
         material: None,
         embedded_textures: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -8106,6 +8159,7 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         bounds_max,
         material: None,
         embedded_textures: Vec::new(),
+        ..Default::default()
     })
 }
 

@@ -6,6 +6,4 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
-bbe-core = { workspace = true }
-bbe-ecs = { workspace = true }
 ariadne = { workspace = true }

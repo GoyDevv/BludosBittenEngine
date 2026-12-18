@@ -2535,6 +2535,7 @@ impl BbeStudioUi {
                     lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
                     extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
                     render_layers: node.geometry.render_layers,
+                    ..LiveSceneObject::default()
                 });
             } else if matches!(
                 node.kind,

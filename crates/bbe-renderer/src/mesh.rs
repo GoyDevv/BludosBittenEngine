@@ -1186,6 +1186,7 @@ mod tests {
                 uvs: Vec::new(),
                 colors: Vec::new(),
                 indices: vec![0, 1, 2],
+                ..CpuMesh::default()
             }),
         );
         let obj = LiveSceneObject {
@@ -1216,6 +1217,7 @@ mod tests {
                 uvs: vec![[0.5, 0.0], [0.0, 1.0], [1.0, 1.0]],
                 colors: Vec::new(),
                 indices: vec![0, 1, 2],
+                ..CpuMesh::default()
             }),
         );
         let uv_obj = LiveSceneObject {

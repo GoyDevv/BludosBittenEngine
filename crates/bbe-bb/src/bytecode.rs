@@ -55,6 +55,7 @@ pub enum Op {
     BuiltinSin = 48,
     BuiltinCos = 49,
     HostCall = 50,
+    LoadStr = 51,
 }
 
 #[repr(u8)]

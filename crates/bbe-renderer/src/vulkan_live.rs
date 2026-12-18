@@ -14146,6 +14146,7 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             colors: Vec::new(),
             indices: vec![0, 1, 2],
+            ..crate::mesh::CpuMesh::default()
         });
         let local_split = crate::mesh::SplitMesh::build_local_custom(&cpu);
         assert_eq!(local_split.positions.len(), 3);
@@ -14693,6 +14694,7 @@ mod tests {
             uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
             colors: Vec::new(),
             indices: vec![0, 1, 2],
+            ..crate::mesh::CpuMesh::default()
         });
         params.custom_meshes.insert("part.glb".to_string(), tri_mesh);
         params.objects.clear();

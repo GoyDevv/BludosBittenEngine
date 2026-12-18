@@ -377,42 +377,42 @@ impl PhysicsWorld {
     pub fn add_collider(&mut self, body: BodyHandle, desc: ColliderDesc) -> ColliderId {
         let mut fallback_offset = Vec3::ZERO;
         let mut builder = match desc.shape {
-            ColliderShape::Box { half_extents } => {
-                assert!(half_extents.x > 0.0 && half_extents.y > 0.0 && half_extents.z > 0.0);
-                ColliderBuilder::cuboid(half_extents.x, half_extents.y, half_extents.z)
-            }
+            ColliderShape::Box { half_extents } => ColliderBuilder::cuboid(
+                sanitize_pos(half_extents.x, 0.5),
+                sanitize_pos(half_extents.y, 0.5),
+                sanitize_pos(half_extents.z, 0.5),
+            ),
             ColliderShape::Sphere { radius } => {
-                assert!(radius > 0.0);
-                ColliderBuilder::ball(radius)
+                ColliderBuilder::ball(sanitize_pos(radius, 0.5))
             }
             ColliderShape::CapsuleY {
                 half_height,
                 radius,
-            } => {
-                assert!(half_height >= 0.0 && radius > 0.0);
-                ColliderBuilder::capsule_y(half_height, radius)
-            }
+            } => ColliderBuilder::capsule_y(
+                sanitize_nonneg(half_height),
+                sanitize_pos(radius, 0.5),
+            ),
             ColliderShape::CapsuleX {
                 half_height,
                 radius,
-            } => {
-                assert!(half_height >= 0.0 && radius > 0.0);
-                ColliderBuilder::capsule_x(half_height, radius)
-            }
+            } => ColliderBuilder::capsule_x(
+                sanitize_nonneg(half_height),
+                sanitize_pos(radius, 0.5),
+            ),
             ColliderShape::CapsuleZ {
                 half_height,
                 radius,
-            } => {
-                assert!(half_height >= 0.0 && radius > 0.0);
-                ColliderBuilder::capsule_z(half_height, radius)
-            }
+            } => ColliderBuilder::capsule_z(
+                sanitize_nonneg(half_height),
+                sanitize_pos(radius, 0.5),
+            ),
             ColliderShape::Cylinder {
                 half_height,
                 radius,
-            } => {
-                assert!(half_height > 0.0 && radius > 0.0);
-                ColliderBuilder::cylinder(half_height, radius)
-            }
+            } => ColliderBuilder::cylinder(
+                sanitize_pos(half_height, 0.5),
+                sanitize_pos(radius, 0.5),
+            ),
             ColliderShape::TriMesh { vertices, indices } => {
                 let rapier_verts: Vec<Vector> = vertices
                     .iter()
@@ -489,16 +489,39 @@ impl PhysicsWorld {
             Group::from_bits_truncate(desc.collision_mask),
             InteractionTestMode::And,
         );
+        let friction = if desc.friction.is_finite() && desc.friction >= 0.0 {
+            desc.friction
+        } else {
+            0.5
+        };
+        let restitution = sanitize_nonneg(desc.restitution);
+        let local_offset = Vec3::new(
+            if desc.local_offset.x.is_finite() {
+                desc.local_offset.x
+            } else {
+                0.0
+            },
+            if desc.local_offset.y.is_finite() {
+                desc.local_offset.y
+            } else {
+                0.0
+            },
+            if desc.local_offset.z.is_finite() {
+                desc.local_offset.z
+            } else {
+                0.0
+            },
+        );
         if let Some(m) = desc.mass_override.filter(|m| m.is_finite() && *m > 0.0) {
             builder = builder.mass(m);
         } else {
-            builder = builder.density(desc.density);
+            builder = builder.density(sanitize_pos(desc.density, 1.0));
         }
         builder = builder
-            .friction(desc.friction)
-            .restitution(desc.restitution)
+            .friction(friction)
+            .restitution(restitution)
             .sensor(desc.is_sensor)
-            .translation(to_rapier_vec(desc.local_offset + fallback_offset))
+            .translation(to_rapier_vec(local_offset + fallback_offset))
             .collision_groups(groups);
         if desc.is_sensor {
             builder = builder
@@ -739,16 +762,48 @@ impl PhysicsWorld {
         max_distance: f32,
         solid: bool,
     ) -> Option<RaycastHit> {
+        self.raycast_filtered(
+            origin,
+            direction,
+            max_distance,
+            solid,
+            0xFFFF_FFFF,
+            0xFFFF_FFFF,
+            false,
+        )
+    }
+
+    pub fn raycast_filtered(
+        &self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        solid: bool,
+        collision_layer: u32,
+        collision_mask: u32,
+        exclude_sensors: bool,
+    ) -> Option<RaycastHit> {
+        if !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
         let dir_norm = direction.try_normalize()?;
         if !max_distance.is_finite() || max_distance <= 0.0 {
             return None;
         }
         let ray = Ray::new(to_rapier_vec(origin), to_rapier_vec(dir_norm));
+        let mut filter = QueryFilter::default().groups(InteractionGroups::new(
+            Group::from_bits_truncate(collision_layer),
+            Group::from_bits_truncate(collision_mask),
+            InteractionTestMode::And,
+        ));
+        if exclude_sensors {
+            filter = filter.exclude_sensors();
+        }
         let (collider_handle, intersection) = self.inner.cast_ray_and_get_normal(
             &ray,
             max_distance,
             solid,
-            QueryFilter::default(),
+            filter,
         )?;
         let parent_body = self
             .inner
@@ -765,6 +820,22 @@ impl PhysicsWorld {
             point,
             normal: from_rapier_vec(intersection.normal),
         })
+    }
+}
+
+fn sanitize_pos(v: f32, default: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.max(1e-4)
+    } else {
+        default
+    }
+}
+
+fn sanitize_nonneg(v: f32) -> f32 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
     }
 }
 
@@ -1849,5 +1920,116 @@ mod tests {
             "expected unfrozen X position to advance, got {}",
             y_tr.position.x
         );
+    }
+
+    #[test]
+    fn add_collider_sanitizes_invalid_dimensions_and_properties_without_panicking() {
+        let mut world = PhysicsWorld::default();
+        let bad_values = [f32::NAN, f32::INFINITY, 0.0, -2.5];
+
+        for (i, &bad) in bad_values.iter().enumerate() {
+            let x = i as f32 * 4.0;
+            let shapes = [
+                ColliderShape::Box {
+                    half_extents: Vec3::new(bad, bad, bad),
+                },
+                ColliderShape::Sphere { radius: bad },
+                ColliderShape::CapsuleY {
+                    half_height: bad,
+                    radius: bad,
+                },
+                ColliderShape::CapsuleX {
+                    half_height: bad,
+                    radius: bad,
+                },
+                ColliderShape::CapsuleZ {
+                    half_height: bad,
+                    radius: bad,
+                },
+                ColliderShape::Cylinder {
+                    half_height: bad,
+                    radius: bad,
+                },
+            ];
+
+            for (j, shape) in shapes.into_iter().enumerate() {
+                let mut desc = ColliderDesc::new(shape);
+                desc.density = bad;
+                desc.friction = bad;
+                desc.restitution = bad;
+                desc.local_offset = Vec3::new(bad, f32::NEG_INFINITY, f32::NAN);
+                let (body, _) = world.add_body_with_collider(
+                    RigidBodyDesc::dynamic(Vec3::new(x, 2.0 + j as f32 * 2.0, 0.0)),
+                    desc,
+                );
+                let mass = world.body_mass(body).unwrap();
+                assert!(mass.is_finite() && mass > 0.0);
+            }
+        }
+
+        assert_eq!(world.collider_count(), 24);
+        world.step(1.0 / 60.0);
+        world.sync_queries();
+    }
+
+    #[test]
+    fn raycast_filtered_respects_collision_groups_and_exclude_sensors() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO, 1.0 / 60.0);
+
+        let mut layer2_desc = ColliderDesc::cuboid(Vec3::splat(0.5));
+        layer2_desc.collision_layer = 0b0010;
+        layer2_desc.collision_mask = 0b0010;
+        let (layer2_body, layer2_col) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, -3.0)),
+            layer2_desc,
+        );
+
+        let mut sensor_desc = ColliderDesc::cuboid(Vec3::splat(0.5));
+        sensor_desc.collision_layer = 0b0001;
+        sensor_desc.collision_mask = 0xFFFF_FFFF;
+        sensor_desc.is_sensor = true;
+        let (sensor_body, sensor_col) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, -5.0)),
+            sensor_desc,
+        );
+
+        let mut solid_desc = ColliderDesc::cuboid(Vec3::splat(0.5));
+        solid_desc.collision_layer = 0b0001;
+        solid_desc.collision_mask = 0xFFFF_FFFF;
+        let (solid_body, solid_col) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, -8.0)),
+            solid_desc,
+        );
+
+        world.sync_queries();
+        let origin = Vec3::ZERO;
+        let dir = Vec3::new(0.0, 0.0, -1.0);
+
+        let hit_layer2 = world
+            .raycast_filtered(origin, dir, 20.0, true, 0b0010, 0b0010, false)
+            .expect("expected layer 2 hit");
+        assert_eq!(hit_layer2.body, Some(layer2_body));
+        assert_eq!(hit_layer2.collider, layer2_col);
+
+        let hit_layer1_with_sensor = world
+            .raycast_filtered(origin, dir, 20.0, true, 0b0001, 0b0001, false)
+            .expect("expected layer 1 sensor hit");
+        assert_eq!(hit_layer1_with_sensor.body, Some(sensor_body));
+        assert_eq!(hit_layer1_with_sensor.collider, sensor_col);
+
+        let hit_layer1_no_sensor = world
+            .raycast_filtered(origin, dir, 20.0, true, 0b0001, 0b0001, true)
+            .expect("expected layer 1 solid hit when excluding sensors");
+        assert_eq!(hit_layer1_no_sensor.body, Some(solid_body));
+        assert_eq!(hit_layer1_no_sensor.collider, solid_col);
+
+        let hit_unmatched = world.raycast_filtered(origin, dir, 20.0, true, 0b0100, 0b0100, false);
+        assert!(hit_unmatched.is_none());
+
+        let hit_unfiltered = world
+            .raycast(origin, dir, 20.0, true)
+            .expect("expected unfiltered raycast hit");
+        assert_eq!(hit_unfiltered.body, Some(layer2_body));
+        assert_eq!(hit_unfiltered.collider, layer2_col);
     }
 }

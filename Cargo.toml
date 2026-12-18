@@ -42,9 +42,11 @@ bbe-assets = { path = "crates/bbe-assets" }
 bbe-anim = { path = "crates/bbe-anim" }
 bbe-input = { path = "crates/bbe-input" }
 bbe-engine = { path = "crates/bbe-engine" }
+bbe-editor-ui = { path = "crates/bbe-editor-ui" }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+panic = "unwind"

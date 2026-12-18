@@ -719,7 +719,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Minus => {
-                let inner = self.parse_expr(9)?;
+                let inner = self.parse_expr(13)?;
                 let span = tok.span.merge(inner.span);
                 Some(Expr {
                     kind: ExprKind::Unary {
@@ -730,7 +730,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Not => {
-                let inner = self.parse_expr(9)?;
+                let inner = self.parse_expr(13)?;
                 let span = tok.span.merge(inner.span);
                 Some(Expr {
                     kind: ExprKind::Unary {

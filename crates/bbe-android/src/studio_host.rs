@@ -1034,6 +1034,7 @@ impl StudioHost {
                         uvs: sub.mesh.uvs.clone(),
                         colors: sub.mesh.colors.clone(),
                         indices: sub.mesh.indices.clone(),
+                        ..CpuMesh::default()
                     });
                     let collider =
                         Arc::new(build_cached_model_collider(&sub.mesh.positions, &sub.mesh.indices));
@@ -2330,6 +2331,7 @@ impl StudioHost {
                                     uvs: imported.uvs.clone(),
                                     colors: imported.colors.clone(),
                                     indices: imported.indices.clone(),
+                                    ..CpuMesh::default()
                                 }),
                                 imported.bounds_min,
                                 imported.bounds_max,
@@ -2699,6 +2701,7 @@ impl StudioHost {
                             uvs: sub.mesh.uvs,
                             colors: sub.mesh.colors,
                             indices: sub.mesh.indices,
+                            ..CpuMesh::default()
                         });
                         let bmin = sub.mesh.bounds_min;
                         let bmax = sub.mesh.bounds_max;
@@ -2725,6 +2728,7 @@ impl StudioHost {
                                     uvs: merged.uvs,
                                     colors: merged.colors,
                                     indices: merged.indices,
+                                    ..CpuMesh::default()
                                 }),
                                 merged.bounds_min,
                                 merged.bounds_max,
@@ -4332,6 +4336,13 @@ impl StudioHost {
                         one_shot: node.trigger.one_shot,
                         enabled: self.ui.scene.is_effectively_visible(node.id)
                             && node.trigger.enabled,
+                        collision_layer: node.collider.collision_layer,
+                        collision_mask: node.collider.collision_mask
+                            & self
+                                .ui
+                                .project_settings
+                                .collision_matrix_mask_for_layer(node.collider.collision_layer),
+                        ..TriggerZoneConfig::default()
                     });
                 }
                 NodeKind::AudioSource => {
@@ -4940,6 +4951,7 @@ impl StudioHost {
                             lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
                             extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
                             render_layers: node.geometry.render_layers,
+                            ..LiveSceneObject::default()
                         });
                     }
                 }
@@ -7432,6 +7444,7 @@ f 5 7 8
             uvs: vec![[0.0, 0.0]; 3],
             colors: Vec::new(),
             indices: vec![0, 1, 2],
+            ..super::CpuMesh::default()
         });
         host.insert_cached_mesh(
             "models/offcenter.glb#sub=0".to_string(),
@@ -7624,6 +7637,7 @@ f 5 7 8
             bounds_max: [1.0, 1.0, 0.0],
             material: Some(mat),
             embedded_textures: Vec::new(),
+            ..ImportedMesh::default()
         };
         host.extract_and_apply_model_material("models/prop.glb", &imported_mesh, node_b);
 
