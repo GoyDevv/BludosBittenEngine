@@ -5,7 +5,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -13,10 +12,12 @@ import android.os.Build
 import android.os.Bundle
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -42,6 +43,8 @@ class CrashActivity : Activity() {
     private var reportText: String = ""
     private var projectName: String = "_no_project"
     private var reportPath: String = ""
+    private lateinit var statusView: TextView
+    private lateinit var saveDownloadsBtn: Button
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,11 +58,13 @@ class CrashActivity : Activity() {
 
         reportText = if (reportPath.isNotBlank()) {
             runCatching { File(reportPath).readText(Charsets.UTF_8) }.getOrElse {
-                "Failed to read crash report at $reportPath\n${it.message.orEmpty()}"
+                "Failed to read staged crash report\n${it.message.orEmpty()}"
             }
         } else {
             "No crash report path provided."
         }
+
+        val stagedInPrivate = isStagedPrivateReport(reportPath)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -91,15 +96,23 @@ class CrashActivity : Activity() {
             headerCard.addView(subtitleView)
         }
 
-        val savedPathDisplay = "Auto-saved: projects/crashes/$projectName/crash.txt"
-        val pathView = TextView(this).apply {
-            text = if (reportPath.isNotBlank()) "$savedPathDisplay ($reportPath)" else savedPathDisplay
+        val initialStatus = if (stagedInPrivate) {
+            "Staged in app-private storage (syncing to Downloads...)"
+        } else {
+            "Crash report ready for export (project: $projectName)"
+        }
+        statusView = TextView(this).apply {
+            text = initialStatus
             setTextColor(COLOR_TEXT_SECONDARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             typeface = Typeface.MONOSPACE
             setPadding(0, dp(4), 0, 0)
         }
-        headerCard.addView(pathView)
+        headerCard.addView(statusView)
+
+        val actionScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
 
         val actionBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -107,11 +120,19 @@ class CrashActivity : Activity() {
             setPadding(0, dp(12), 0, dp(12))
         }
 
-        val exportBtn = createButton(
-            label = "Export .txt (SAF)",
+        saveDownloadsBtn = createButton(
+            label = "Save to Downloads",
             bgColor = COLOR_PRIMARY_BTN_BG,
             textColor = COLOR_PRIMARY_BTN_TEXT,
             borderColor = COLOR_PRIMARY_BTN_BG
+        ) {
+            saveReportToDownloads()
+        }
+        val exportBtn = createButton(
+            label = "Export .txt (SAF)",
+            bgColor = COLOR_SECONDARY_BTN_BG,
+            textColor = COLOR_TEXT_PRIMARY,
+            borderColor = COLOR_BORDER
         ) {
             launchSafExport()
         }
@@ -132,9 +153,17 @@ class CrashActivity : Activity() {
             restartEngine()
         }
 
+        actionBar.addView(saveDownloadsBtn, buttonParams(endMarginDp = 10))
         actionBar.addView(exportBtn, buttonParams(endMarginDp = 10))
         actionBar.addView(copyBtn, buttonParams(endMarginDp = 10))
         actionBar.addView(restartBtn, buttonParams(endMarginDp = 0))
+        actionScroll.addView(
+            actionBar,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
 
         val logCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -177,7 +206,7 @@ class CrashActivity : Activity() {
             )
         )
         root.addView(
-            actionBar,
+            actionScroll,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -193,15 +222,90 @@ class CrashActivity : Activity() {
         )
 
         setContentView(root)
+        triggerPendingCrashSweep(stagedInPrivate)
+    }
+
+    private fun isStagedPrivateReport(path: String): Boolean {
+        if (path.isBlank()) return false
+        val filesRoot = filesDir.absolutePath
+        val noBackupRoot = noBackupFilesDir.absolutePath
+        return path.startsWith(filesRoot) ||
+            path.startsWith(noBackupRoot) ||
+            path.contains("pending_crashes")
+    }
+
+    private fun triggerPendingCrashSweep(stagedInPrivate: Boolean) {
+        Thread {
+            val sweepOutcome: Any? = runCatching {
+                CrashHandler.sweepPendingCrashes(this)
+            }.getOrNull()
+            val synced = when (sweepOutcome) {
+                is Int -> sweepOutcome > 0
+                is Boolean -> sweepOutcome
+                null -> false
+                else -> true
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (synced) {
+                    statusView.text = "Exported to Downloads (project: $projectName)"
+                } else if (stagedInPrivate) {
+                    statusView.text = "Staged in app-private storage — tap Save to Downloads"
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun saveReportToDownloads() {
+        val fileName = buildExportFileName()
+        saveDownloadsBtn.isEnabled = false
+        statusView.text = "Saving $fileName to Downloads..."
+        Thread {
+            val result: Any? = runCatching {
+                CrashHandler.exportToDownloads(this, fileName, reportText)
+            }.getOrNull()
+            val exported = when (result) {
+                is Boolean -> result
+                is String -> result.isNotBlank()
+                null -> false
+                else -> true
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                saveDownloadsBtn.isEnabled = true
+                if (exported) {
+                    statusView.text = "Saved to Downloads: $fileName"
+                    Toast.makeText(this, "Saved to Downloads: $fileName", Toast.LENGTH_SHORT).show()
+                } else {
+                    statusView.text = "Downloads export unavailable — use Export .txt (SAF)"
+                    Toast.makeText(
+                        this,
+                        "Unable to save to Downloads; use Export .txt (SAF)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun buildExportFileName(): String {
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        return "bbe_crash_${projectName}_${ts}.txt"
     }
 
     @Suppress("DEPRECATION")
     private fun launchSafExport() {
-        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val fileName = buildExportFileName()
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "text/plain"
-            putExtra(Intent.EXTRA_TITLE, "bbe_crash_${projectName}_${ts}.txt")
+            putExtra(Intent.EXTRA_TITLE, fileName)
         }
         val started = runCatching {
             startActivityForResult(intent, REQ_EXPORT_CRASH)
@@ -224,6 +328,7 @@ class CrashActivity : Activity() {
                     } ?: error("Output stream unavailable")
                 }.isSuccess
                 if (ok) {
+                    statusView.text = "Crash report exported via file picker"
                     Toast.makeText(this, "Crash report exported", Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(this, "Failed to write crash report", Toast.LENGTH_SHORT).show()
@@ -295,10 +400,19 @@ class CrashActivity : Activity() {
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
             }
         }
-        window.insetsController?.let { controller ->
-            controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
-            controller.systemBarsBehavior =
-                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.let { controller ->
+                controller.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                controller.systemBarsBehavior =
+                    WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                )
         }
     }
 

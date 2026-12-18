@@ -127,6 +127,7 @@ dependencies = [
  "bbe-renderer",
  "egui",
  "jni",
+ "libc",
  "ndk-sys",
 ]
 

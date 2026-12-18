@@ -1,19 +1,25 @@
 package com.bludosdev.bbe
 
+import android.Manifest
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
 import android.os.Process
+import android.provider.MediaStore
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.system.exitProcess
 
@@ -22,6 +28,8 @@ object CrashHandler {
     private const val KEY_LAST_STORAGE_ROOT = "last_storage_root"
     private const val KEY_LAST_ACTIVE_PROJECT = "last_active_project"
     private const val KEY_LAST_RECORDED_EXIT_TS = "last_recorded_exit_ts"
+    private const val PENDING_CRASHES_DIR = "pending_crashes"
+    private const val DOWNLOADS_SUBDIR = "BludosBittenEngine/crashes"
     private const val MAX_TRACE_BYTES = 256 * 1024
     private const val MAX_LOGCAT_BYTES = 512 * 1024
 
@@ -38,10 +46,109 @@ object CrashHandler {
     private val installed = AtomicBoolean(false)
     private val handlingCrash = AtomicBoolean(false)
     private val handlingRustCrash = AtomicBoolean(false)
+    private val sweepLock = Any()
     private var previousHandler: Thread.UncaughtExceptionHandler? = null
+    private val exportExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "BbeCrashExportThread").apply { isDaemon = true }
+    }
+
+    fun pendingCrashesDir(context: Context): File {
+        val baseContext = context.applicationContext ?: context
+        val dir = File(baseContext.noBackupFilesDir, PENDING_CRASHES_DIR)
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        return dir
+    }
+
+    fun exportToDownloads(context: Context, fileName: String, content: String): String? {
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        if (bytes.isEmpty()) {
+            return null
+        }
+        val appContext = context.applicationContext ?: context
+        val safeName = sanitizeFileName(fileName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = appContext.contentResolver
+            val relativePath = Environment.DIRECTORY_DOWNLOADS + "/" + DOWNLOADS_SUBDIR
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = runCatching {
+                resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            }.getOrNull() ?: return null
+            val written = runCatching {
+                val stream = resolver.openOutputStream(uri, "w") ?: error("Output stream unavailable")
+                stream.use { out ->
+                    out.write(bytes)
+                    out.flush()
+                }
+                true
+            }.getOrDefault(false)
+            if (!written) {
+                runCatching { resolver.delete(uri, null, null) }
+                return null
+            }
+            val finalizeValues = ContentValues().apply {
+                put(MediaStore.MediaColumns.IS_PENDING, 0)
+            }
+            val finalized = runCatching {
+                resolver.update(uri, finalizeValues, null, null) > 0
+            }.getOrDefault(false)
+            if (!finalized) {
+                runCatching { resolver.delete(uri, null, null) }
+                return null
+            }
+            return uri.toString()
+        }
+        val hasPermission = appContext.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!hasPermission) {
+            return null
+        }
+        @Suppress("DEPRECATION")
+        val downloadsRoot = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val targetDir = File(File(downloadsRoot, "BludosBittenEngine"), "crashes")
+        if (!targetDir.exists() && !targetDir.mkdirs()) {
+            return null
+        }
+        val outFile = File(targetDir, safeName)
+        val ok = writeBytesSynced(outFile, bytes)
+        return if (ok && outFile.length() > 0L) outFile.absolutePath else null
+    }
+
+    fun sweepPendingCrashes(context: Context): Int {
+        val appContext = context.applicationContext ?: context
+        synchronized(sweepLock) {
+            val dir = pendingCrashesDir(appContext)
+            val files = dir.listFiles { f ->
+                f.isFile && f.name.endsWith(".txt", ignoreCase = true)
+            } ?: return 0
+            files.sortBy { it.lastModified() }
+            var exportedCount = 0
+            for (file in files) {
+                if (!file.exists() || file.length() <= 0L) {
+                    continue
+                }
+                val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: continue
+                if (text.isEmpty()) {
+                    continue
+                }
+                val exported = exportToDownloads(appContext, file.name, text)
+                if (exported != null) {
+                    runCatching { file.delete() }
+                    exportedCount += 1
+                }
+            }
+            return exportedCount
+        }
+    }
 
     fun install(context: Context) {
-        val appContext = context.applicationContext
+        val appContext = context.applicationContext ?: context
         val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         if (storageRoot.isBlank()) {
             storageRoot = prefs.getString(KEY_LAST_STORAGE_ROOT, "").orEmpty()
@@ -49,9 +156,11 @@ object CrashHandler {
         if (activeProjectName.isBlank()) {
             activeProjectName = prefs.getString(KEY_LAST_ACTIVE_PROJECT, "").orEmpty()
         }
+        pendingCrashesDir(appContext)
         if (!installed.compareAndSet(false, true)) {
             return
         }
+        schedulePendingSweep(appContext)
         previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             if (handlingCrash.compareAndSet(false, true)) {
@@ -84,7 +193,7 @@ object CrashHandler {
     }
 
     fun updateContext(context: Context, rootPath: String, projectName: String) {
-        val appContext = context.applicationContext
+        val appContext = context.applicationContext ?: context
         val editor = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
         if (rootPath.isNotBlank()) {
             storageRoot = rootPath
@@ -99,9 +208,10 @@ object CrashHandler {
     }
 
     fun updateProject(context: Context, projectName: String) {
+        val appContext = context.applicationContext ?: context
         val trimmed = projectName.trim()
         activeProjectName = trimmed
-        context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_LAST_ACTIVE_PROJECT, trimmed)
             .apply()
@@ -111,7 +221,7 @@ object CrashHandler {
         if (!handlingRustCrash.compareAndSet(false, true)) {
             return
         }
-        val appContext = context.applicationContext
+        val appContext = context.applicationContext ?: context
         val resolvedProject = projectName.trim().ifEmpty { resolveActiveProject(appContext) }
         val root = resolveStorageRoot(appContext)
         val firstLine = rustReport.lineSequence().map { it.trim() }.firstOrNull { it.isNotEmpty() }
@@ -134,7 +244,11 @@ object CrashHandler {
     }
 
     fun checkPreviousUncleanExit(context: Context, storageRoot: String) {
-        val appContext = context.applicationContext
+        val appContext = context.applicationContext ?: context
+        schedulePendingSweep(appContext)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return
+        }
         val am = appContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return
         val reasons = runCatching {
             am.getHistoricalProcessExitReasons(appContext.packageName, 0, 5)
@@ -193,6 +307,44 @@ object CrashHandler {
         }
         val sanitized = trimmed.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('.')
         return if (sanitized.isEmpty()) "_no_project" else sanitized
+    }
+
+    private fun sanitizeFileName(name: String): String {
+        val trimmed = name.trim()
+        if (trimmed.isEmpty()) {
+            return "bbe_crash.txt"
+        }
+        val base = trimmed.replace(Regex("[^A-Za-z0-9._-]"), "_").trim('.')
+        val nonEmpty = if (base.isEmpty()) "bbe_crash" else base
+        return if (nonEmpty.endsWith(".txt", ignoreCase = true)) nonEmpty else "$nonEmpty.txt"
+    }
+
+    private fun schedulePendingSweep(context: Context) {
+        val appContext = context.applicationContext ?: context
+        runCatching {
+            exportExecutor.execute {
+                runCatching { sweepPendingCrashes(appContext) }
+            }
+        }
+    }
+
+    private fun writeBytesSynced(file: File, bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) {
+            return false
+        }
+        return runCatching {
+            file.parentFile?.let { parent ->
+                if (!parent.exists()) {
+                    parent.mkdirs()
+                }
+            }
+            FileOutputStream(file).use { fos ->
+                fos.write(bytes)
+                fos.flush()
+                fos.fd.sync()
+            }
+            file.exists() && file.length() > 0L
+        }.getOrDefault(false)
     }
 
     private fun resolveStorageRoot(context: Context): String {
@@ -269,7 +421,13 @@ object CrashHandler {
         val sb = StringBuilder()
         sb.appendLine("--- Device Information ---")
         if (pkgInfo != null) {
-            sb.appendLine("App Version: ${pkgInfo.versionName ?: "unknown"} (${pkgInfo.longVersionCode})")
+            val versionCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                pkgInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                pkgInfo.versionCode.toLong()
+            }
+            sb.appendLine("App Version: ${pkgInfo.versionName ?: "unknown"} ($versionCode)")
         }
         sb.appendLine("Manufacturer: ${Build.MANUFACTURER}")
         sb.appendLine("Brand: ${Build.BRAND}")
@@ -354,6 +512,9 @@ object CrashHandler {
     }
 
     private fun readExitTrace(exitInfo: ApplicationExitInfo): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return ""
+        }
         return runCatching {
             val stream = exitInfo.traceInputStream ?: return ""
             stream.use { input ->
@@ -378,22 +539,39 @@ object CrashHandler {
         projectName: String,
         report: String
     ): File {
+        val appContext = context.applicationContext ?: context
         val sanitized = sanitizeProjectName(projectName)
         val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val primaryDir = File(File(File(rootPath, "projects"), "crashes"), sanitized)
-        val targetDir = if ((primaryDir.exists() || primaryDir.mkdirs()) && primaryDir.canWrite()) {
-            primaryDir
+        val stagedFileName = "bbe_crash_${sanitized}_${ts}.txt"
+        val reportBytes = report.toByteArray(Charsets.UTF_8)
+        val stagedFile = File(pendingCrashesDir(appContext), stagedFileName)
+        writeBytesSynced(stagedFile, reportBytes)
+
+        val fallbackBase = File(appContext.getExternalFilesDir(null) ?: appContext.filesDir, "BBE")
+        val targetDir = if (rootPath.isNotBlank()) {
+            val primaryDir = File(File(File(rootPath, "projects"), "crashes"), sanitized)
+            if ((primaryDir.exists() || primaryDir.mkdirs()) && primaryDir.canWrite()) {
+                primaryDir
+            } else {
+                val fallbackDir = File(File(File(fallbackBase, "projects"), "crashes"), sanitized)
+                fallbackDir.mkdirs()
+                fallbackDir
+            }
         } else {
-            val fallbackBase = File(context.getExternalFilesDir(null) ?: context.filesDir, "BBE")
             val fallbackDir = File(File(File(fallbackBase, "projects"), "crashes"), sanitized)
             fallbackDir.mkdirs()
             fallbackDir
         }
         val latestFile = File(targetDir, "crash.txt")
         val timestampedFile = File(targetDir, "crash_$ts.txt")
-        runCatching { latestFile.writeText(report, Charsets.UTF_8) }
-        runCatching { timestampedFile.writeText(report, Charsets.UTF_8) }
-        return latestFile
+        val latestOk = writeBytesSynced(latestFile, reportBytes)
+        writeBytesSynced(timestampedFile, reportBytes)
+
+        val exported = exportToDownloads(appContext, stagedFileName, report)
+        if (exported != null && latestOk) {
+            runCatching { stagedFile.delete() }
+        }
+        return if (latestOk) latestFile else stagedFile
     }
 
     private fun launchCrashActivity(
@@ -414,6 +592,9 @@ object CrashHandler {
     }
 
     private fun exitReasonName(reason: Int): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            return "REASON_$reason"
+        }
         return when (reason) {
             ApplicationExitInfo.REASON_CRASH -> "REASON_CRASH"
             ApplicationExitInfo.REASON_CRASH_NATIVE -> "REASON_CRASH_NATIVE"

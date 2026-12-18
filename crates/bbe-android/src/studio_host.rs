@@ -27,7 +27,7 @@ use bbe_renderer::{
 };
 use jni::EnvUnowned;
 use jni::objects::{JClass, JObject, JString};
-use jni::sys::{jboolean, jfloat, jint};
+use jni::sys::{jboolean, jfloat, jint, jlong};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,7 +36,6 @@ use std::time::Instant;
 
 static IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
 static PROJECT_IMPORT_REQUESTED: AtomicBool = AtomicBool::new(false);
-static PENDING_CLEAR_TEXT_FOCUS: AtomicBool = AtomicBool::new(false);
 const MAX_CACHED_CUSTOM_MESHES: usize = 2048;
 
 fn editor_cull_to_renderer(cull: CullMode, legacy_double_sided: bool) -> MaterialCullMode {
@@ -651,6 +650,14 @@ struct StudioHost {
     fps_look_drag_active: bool,
     was_editor_joystick_active: bool,
     applied_ui_scale: f32,
+    input_scratch: Vec<crate::input_queue::QueuedInputEvent>,
+    last_frame_time_nanos: i64,
+    ime_bottom_px: i32,
+    viewport_rect_px: Option<[f32; 4]>,
+    editor_joystick_state: (bool, f32, f32, f32, f32),
+    last_reported_project_name: Option<String>,
+    mouse_cursor_px: Option<[f32; 2]>,
+    pointer_captured: bool,
     #[cfg(target_os = "android")]
     renderer: Option<SendBackend>,
     #[cfg(target_os = "android")]
@@ -718,6 +725,14 @@ impl StudioHost {
             fps_look_drag_active: false,
             was_editor_joystick_active: false,
             applied_ui_scale: 1.0,
+            input_scratch: Vec::with_capacity(64),
+            last_frame_time_nanos: 0,
+            ime_bottom_px: 0,
+            viewport_rect_px: None,
+            editor_joystick_state: (false, 0.0, 0.0, 0.0, 0.0),
+            last_reported_project_name: None,
+            mouse_cursor_px: None,
+            pointer_captured: false,
             #[cfg(target_os = "android")]
             renderer: None,
             #[cfg(target_os = "android")]
@@ -3362,7 +3377,7 @@ impl StudioHost {
                 self.pinch_in_viewport = None;
                 self.suppress_next_tap_pick = false;
                 self.fps_look_drag_active = self.ui.editor_joystick_active
-                    || editor_joystick_state().lock().map(|g| g.0).unwrap_or(false);
+                    || self.editor_joystick_state.0;
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -5672,29 +5687,353 @@ impl StudioHost {
         self.evaluate_playtest_pointers(scene);
     }
 
-    fn render_frame(&mut self) -> bool {
-        let now = Instant::now();
-        if let Ok(mut q) = pending_pointer_events().lock() {
-            if !q.is_empty() {
-                let drained: Vec<(i32, f32, f32)> = std::mem::take(&mut *q);
-                drop(q);
-                for (action, x_px, y_px) in drained {
-                    self.push_pointer_event(action, x_px, y_px);
+    fn clamp_cursor_px(&self, x_px: f32, y_px: f32) -> [f32; 2] {
+        let max_x = self.screen_px[0].max(1) as f32;
+        let max_y = self.screen_px[1].max(1) as f32;
+        [x_px.clamp(0.0, max_x), y_px.clamp(0.0, max_y)]
+    }
+
+    fn map_android_mouse_button(button: i32) -> Option<egui::PointerButton> {
+        match button {
+            1 => Some(egui::PointerButton::Primary),
+            2 => Some(egui::PointerButton::Secondary),
+            4 => Some(egui::PointerButton::Middle),
+            8 => Some(egui::PointerButton::Extra1),
+            16 => Some(egui::PointerButton::Extra2),
+            _ => None,
+        }
+    }
+
+    fn handle_mouse_relative(&mut self, dx: f32, dy: f32, button_state: i32) {
+        if !dx.is_finite() || !dy.is_finite() {
+            return;
+        }
+        if (button_state & 2) != 0 || self.ui.playtest_running {
+            let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0) * 0.005;
+            let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
+            if let Ok(mut scene) = super::scene_state().lock() {
+                let locked = !self.ui.playtest_running && self.ui.camera_locked_to_selection;
+                Self::rotate_editor_camera(
+                    &mut scene.params,
+                    dx * sens,
+                    dy * sens * y_sign,
+                    locked,
+                );
+            }
+            return;
+        }
+        if (button_state & 4) != 0 {
+            let ppp = self.effective_ppp();
+            let pan_sens = self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
+            if let Ok(mut scene) = super::scene_state().lock() {
+                if !scene.params.camera_locked_to_selection {
+                    let pan_scale =
+                        (scene.params.camera_dist * 0.0018).clamp(0.0005, 5.0) * pan_sens;
+                    let pdx = -(dx / ppp) * pan_scale;
+                    let pdy = (dy / ppp) * pan_scale;
+                    if pdx.abs() > 1e-5 || pdy.abs() > 1e-5 {
+                        scene.params.set_camera_lock(false, None);
+                        scene.params.pan_camera(pdx, pdy);
+                    }
                 }
             }
+            return;
         }
-        if PENDING_PINCH_END.swap(false, std::sync::atomic::Ordering::AcqRel) {
-            self.end_pinch_gesture();
+        let base = self.mouse_cursor_px.unwrap_or([
+            self.screen_px[0].max(1) as f32 * 0.5,
+            self.screen_px[1].max(1) as f32 * 0.5,
+        ]);
+        let next = self.clamp_cursor_px(base[0] + dx, base[1] + dy);
+        self.mouse_cursor_px = Some(next);
+        let ppp = self.effective_ppp();
+        self.egui_ctx.set_pixels_per_point(ppp);
+        self.pending_events
+            .push(egui::Event::PointerMoved(egui::pos2(next[0] / ppp, next[1] / ppp)));
+    }
+
+    fn handle_mouse_scroll(&mut self, hscroll: f32, vscroll: f32, x_px: f32, y_px: f32) {
+        if !hscroll.is_finite() || !vscroll.is_finite() {
+            return;
         }
+        let ppp = self.effective_ppp();
+        self.egui_ctx.set_pixels_per_point(ppp);
+        let over_3d_viewport = x_px.is_finite()
+            && y_px.is_finite()
+            && !self.ui.playtest_running
+            && !self.ui.any_modal_open()
+            && self.ui.active_project.is_some()
+            && self.ui.workspace_mode == WorkspaceMode::Mode3D
+            && self.last_viewport_rect_logical.is_finite()
+            && self.last_viewport_rect_logical.width() > 1.0
+            && self.last_viewport_rect_logical.height() > 1.0
+            && self
+                .last_viewport_rect_logical
+                .contains(egui::pos2(x_px / ppp, y_px / ppp));
+        if over_3d_viewport && vscroll.abs() > 1e-4 {
+            let zoom_sens = self.ui.settings.zoom_sensitivity.clamp(0.25, 4.0);
+            let sf = (vscroll * zoom_sens * 0.12).exp().clamp(0.5, 2.0);
+            if let Ok(mut scene) = super::scene_state().lock() {
+                scene.params.zoom_infinite(sf);
+                scene.params.camera_far = scene
+                    .params
+                    .camera_far
+                    .max((scene.params.camera_dist * 2.0).min(5000.0));
+            }
+            return;
+        }
+        self.pending_events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(hscroll, vscroll),
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+
+    fn handle_mouse_hover(&mut self, x_px: f32, y_px: f32, _button_state: i32) {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return;
+        }
+        let next = self.clamp_cursor_px(x_px, y_px);
+        self.mouse_cursor_px = Some(next);
+        let ppp = self.effective_ppp();
+        self.egui_ctx.set_pixels_per_point(ppp);
+        self.pending_events
+            .push(egui::Event::PointerMoved(egui::pos2(next[0] / ppp, next[1] / ppp)));
+    }
+
+    fn handle_mouse_button(
+        &mut self,
+        x_px: f32,
+        y_px: f32,
+        button: i32,
+        pressed: bool,
+        _button_state: i32,
+    ) {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return;
+        }
+        let next = self.clamp_cursor_px(x_px, y_px);
+        self.mouse_cursor_px = Some(next);
+        let ppp = self.effective_ppp();
+        self.egui_ctx.set_pixels_per_point(ppp);
+        let pos = egui::pos2(next[0] / ppp, next[1] / ppp);
+        self.pending_events.push(egui::Event::PointerMoved(pos));
+        if let Some(egui_button) = Self::map_android_mouse_button(button) {
+            self.pending_events.push(egui::Event::PointerButton {
+                pos,
+                button: egui_button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+
+    fn handle_stylus_event(
+        &mut self,
+        action: i32,
+        x_px: f32,
+        y_px: f32,
+        pressure: f32,
+        tilt: f32,
+        _pointer_id: i32,
+    ) {
+        if !x_px.is_finite() || !y_px.is_finite() {
+            return;
+        }
+        let _ = (
+            if pressure.is_finite() {
+                pressure.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            if tilt.is_finite() {
+                tilt.clamp(-1.5708, 1.5708)
+            } else {
+                0.0
+            },
+        );
+        if matches!(action, 0 | 1 | 2 | 3) {
+            self.push_pointer_event(action, x_px, y_px);
+        }
+    }
+
+    fn dispatch_queued_input_event(&mut self, ev: crate::input_queue::QueuedInputEvent) {
+        match ev {
+            crate::input_queue::QueuedInputEvent::Pointer {
+                action,
+                x_px,
+                y_px,
+                pointer_id: _,
+            } => {
+                self.push_pointer_event(action, x_px, y_px);
+            }
+            crate::input_queue::QueuedInputEvent::PinchZoom {
+                scale_factor,
+                pan_dx,
+                pan_dy,
+                focus_x,
+                focus_y,
+            } => {
+                if let Some((ppp, focus_offset, zoom_sens, pan_sens)) =
+                    self.resolve_pinch_zoom(scale_factor, pan_dx, pan_dy, focus_x, focus_y)
+                {
+                    if let Ok(mut scene) = super::scene_state().lock() {
+                        StudioHost::apply_pinch_to_scene(
+                            &mut scene,
+                            scale_factor,
+                            pan_dx,
+                            pan_dy,
+                            ppp,
+                            focus_offset,
+                            zoom_sens,
+                            pan_sens,
+                        );
+                    }
+                }
+            }
+            crate::input_queue::QueuedInputEvent::PinchEnd => {
+                self.end_pinch_gesture();
+            }
+            crate::input_queue::QueuedInputEvent::MultiTouch {
+                pointer_id,
+                action,
+                x,
+                y,
+            } => {
+                if let Ok(mut scene) = super::scene_state().lock() {
+                    self.handle_multi_touch(&mut scene, pointer_id, action, x, y);
+                }
+            }
+            crate::input_queue::QueuedInputEvent::TextInput(text) => {
+                self.push_text_input(&text);
+            }
+            crate::input_queue::QueuedInputEvent::KeyEvent { key_code, pressed } => {
+                self.push_key_event(key_code, pressed);
+            }
+            crate::input_queue::QueuedInputEvent::KeyWithMeta {
+                key_code,
+                is_down,
+                meta_state,
+            } => {
+                self.push_key_event_with_meta(key_code, is_down, meta_state);
+            }
+            crate::input_queue::QueuedInputEvent::ClearTextFocus => {
+                if let Some(focused_id) = self.egui_ctx.memory(|m| m.focused()) {
+                    self.egui_ctx.memory_mut(|m| m.surrender_focus(focused_id));
+                }
+                self.ui.script_editor_focused = false;
+            }
+            crate::input_queue::QueuedInputEvent::MouseRelative {
+                dx,
+                dy,
+                button_state,
+            } => {
+                self.handle_mouse_relative(dx, dy, button_state);
+            }
+            crate::input_queue::QueuedInputEvent::MouseScroll {
+                hscroll,
+                vscroll,
+                x_px,
+                y_px,
+            } => {
+                self.handle_mouse_scroll(hscroll, vscroll, x_px, y_px);
+            }
+            crate::input_queue::QueuedInputEvent::MouseHover {
+                x_px,
+                y_px,
+                button_state,
+            } => {
+                self.handle_mouse_hover(x_px, y_px, button_state);
+            }
+            crate::input_queue::QueuedInputEvent::MouseButton {
+                x_px,
+                y_px,
+                button,
+                pressed,
+                button_state,
+            } => {
+                self.handle_mouse_button(x_px, y_px, button, pressed, button_state);
+            }
+            crate::input_queue::QueuedInputEvent::Stylus {
+                action,
+                x_px,
+                y_px,
+                pressure,
+                tilt,
+                pointer_id,
+            } => {
+                self.handle_stylus_event(action, x_px, y_px, pressure, tilt, pointer_id);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn render_frame(&mut self) -> bool {
+        (self.render_frame_packed(0) & crate::frame_status::FRAME_STATUS_WANTS_KEYBOARD) != 0
+    }
+
+    pub fn render_frame_packed(&mut self, frame_time_nanos: i64) -> i32 {
+        let now = Instant::now();
+        let mut scratch = std::mem::take(&mut self.input_scratch);
+        scratch.clear();
+        crate::input_queue::global_input_queue().drain_into(&mut scratch);
+        for ev in scratch.drain(..) {
+            self.dispatch_queued_input_event(ev);
+        }
+        self.input_scratch = scratch;
         self.poll_pending_model_imports();
         self.sync_import_progress_from_bridge();
-        let dt = (now - self.last_frame).as_secs_f32().clamp(0.001, 0.1);
+        let dt = if frame_time_nanos > 0 {
+            let computed = if self.last_frame_time_nanos > 0
+                && frame_time_nanos > self.last_frame_time_nanos
+            {
+                ((frame_time_nanos - self.last_frame_time_nanos) as f64 * 1e-9) as f32
+            } else {
+                (now - self.last_frame).as_secs_f32()
+            };
+            self.last_frame_time_nanos = frame_time_nanos;
+            computed.clamp(1e-4, 0.1)
+        } else {
+            (now - self.last_frame).as_secs_f32().clamp(1e-4, 0.1)
+        };
         self.last_frame = now;
         let ppp_joy = self.effective_ppp();
-        let (joy_active, joy_ox, joy_oy, joy_dx, joy_dy) = editor_joystick_state()
-            .lock()
-            .map(|g| *g)
-            .unwrap_or((false, 0.0, 0.0, 0.0, 0.0));
+        let insets = crate::input_queue::atomic_insets();
+        self.ime_bottom_px = insets.ime_bottom_px();
+        self.ui.ime_inset_px = (self.ime_bottom_px.max(0) as f32) / ppp_joy;
+        if let Some((active, ox, oy, dx, dy)) = insets.take_editor_joystick_update() {
+            let (resolved_ox, resolved_oy, resolved_dx, resolved_dy) =
+                if active && dx == 0.0 && dy == 0.0 {
+                    if let Some([left, top, right, bottom]) = self.viewport_rect_px {
+                        let vw = right - left;
+                        let vh = bottom - top;
+                        if vw > 150.0 * ppp_joy && vh > 120.0 * ppp_joy {
+                            let cx = left + 86.0 * ppp_joy;
+                            let cy = bottom - 52.0 * ppp_joy;
+                            let max_r = (34.0 * ppp_joy).max(1.0);
+                            let rx = ox - cx;
+                            let ry = oy - cy;
+                            let dist = (rx * rx + ry * ry).sqrt();
+                            let (nx, ny) = if dist > max_r && dist > 1e-4 {
+                                (rx / dist, ry / dist)
+                            } else {
+                                (rx / max_r, ry / max_r)
+                            };
+                            (cx, cy, nx.clamp(-1.0, 1.0), ny.clamp(-1.0, 1.0))
+                        } else {
+                            (ox, oy, 0.0, 0.0)
+                        }
+                    } else {
+                        (ox, oy, 0.0, 0.0)
+                    }
+                } else if active {
+                    (ox, oy, dx.clamp(-1.0, 1.0), dy.clamp(-1.0, 1.0))
+                } else {
+                    (ox, oy, 0.0, 0.0)
+                };
+            self.editor_joystick_state =
+                (active, resolved_ox, resolved_oy, resolved_dx, resolved_dy);
+        }
+        let (joy_active, joy_ox, joy_oy, joy_dx, joy_dy) = self.editor_joystick_state;
         let joy_allowed_now =
             joy_active && !self.ui.playtest_running && self.ui.workspace_mode == WorkspaceMode::Mode3D;
         if joy_allowed_now {
@@ -5731,12 +6070,6 @@ impl StudioHost {
             self.ui.editor_joystick_axis = [0.0, 0.0];
         }
         self.was_editor_joystick_active = joy_allowed_now;
-        if PENDING_CLEAR_TEXT_FOCUS.swap(false, Ordering::AcqRel) {
-            if let Some(focused_id) = self.egui_ctx.memory(|m| m.focused()) {
-                self.egui_ctx.memory_mut(|m| m.surrender_focus(focused_id));
-            }
-            self.ui.script_editor_focused = false;
-        }
         let inst_fps = (1.0 / dt).clamp(1.0, 240.0);
         self.smoothed_fps = self.smoothed_fps * 0.9 + inst_fps * 0.1;
         if now.duration_since(self.last_fps_display_update).as_secs_f32() >= 0.25 {
@@ -5830,6 +6163,7 @@ impl StudioHost {
             self.last_autosave_time = now;
         }
 
+        let mut has_audio_cues = false;
         if let Ok(mut scene) = super::scene_state().lock() {
             if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
                 if vw > 1.0 && vh > 1.0 {
@@ -5837,13 +6171,16 @@ impl StudioHost {
                         egui::pos2(vx / ppp, vy / ppp),
                         egui::vec2(vw / ppp, vh / ppp),
                     );
+                    self.viewport_rect_px = Some([vx, vy, vx + vw, vy + vh]);
                     scene.aspect = vw / vh;
                 } else {
                     self.last_viewport_rect_logical = egui::Rect::NOTHING;
+                    self.viewport_rect_px = None;
                     scene.aspect = screen_w as f32 / screen_h as f32;
                 }
             } else {
                 self.last_viewport_rect_logical = egui::Rect::NOTHING;
+                self.viewport_rect_px = None;
                 scene.aspect = screen_w as f32 / screen_h as f32;
             }
             PLAYTEST_RUNNING_ATOMIC.store(
@@ -5854,31 +6191,6 @@ impl StudioHost {
                 self.ui.wants_multiline_ime(),
                 std::sync::atomic::Ordering::Relaxed,
             );
-            let joy_allowed = !self.ui.playtest_running
-                && self.ui.workspace_mode == WorkspaceMode::Mode3D
-                && !self.ui.settings_modal
-                && !self.ui.project_settings_open
-                && !self.ui.save_prefab_modal
-                && self.ui.active_project.is_some();
-            if let Ok(mut z) = editor_joystick_zone().lock() {
-                if joy_allowed {
-                    if let Some([vx, vy, vw, vh]) = frame_out.viewport_rect_px {
-                        if vw > 150.0 * ppp && vh > 120.0 * ppp {
-                            let cx = vx + 86.0 * ppp;
-                            let cy = vy + vh - 52.0 * ppp;
-                            let hit_r = 46.0 * ppp;
-                            let max_r = 34.0 * ppp;
-                            *z = (true, cx, cy, hit_r, max_r);
-                        } else {
-                            *z = (false, 0.0, 0.0, 0.0, 0.0);
-                        }
-                    } else {
-                        *z = (false, 0.0, 0.0, 0.0, 0.0);
-                    }
-                } else {
-                    *z = (false, 0.0, 0.0, 0.0, 0.0);
-                }
-            }
 
             scene.objects_in_world_space = true;
             scene.translate_snap = self.ui.settings.translate_snap;
@@ -6036,6 +6348,7 @@ impl StudioHost {
                     self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
                 }
             }
+            has_audio_cues = !scene.pending_audio_cues.is_empty();
         } else {
             self.cached_render_params = LiveSceneParams::default();
             self.cached_render_params_valid = false;
@@ -6113,8 +6426,70 @@ impl StudioHost {
             );
         }
 
-        self.wants_keyboard = full_output.platform_output.ime.is_some();
-        self.wants_keyboard
+        let joy_allowed = !self.ui.playtest_running
+            && self.ui.workspace_mode == WorkspaceMode::Mode3D
+            && !self.ui.settings_modal
+            && !self.ui.project_settings_open
+            && !self.ui.save_prefab_modal
+            && self.ui.active_project.is_some();
+        let post_insets = crate::input_queue::atomic_insets();
+        post_insets.set_viewport_rect(if joy_allowed {
+            self.viewport_rect_px
+        } else {
+            None
+        });
+        post_insets.set_playtest_running(self.ui.playtest_running);
+
+        let wants_kb = full_output.platform_output.ime.is_some();
+        self.wants_keyboard = wants_kb;
+        let active_project_changed = self.ui.active_project != self.last_reported_project_name;
+        if active_project_changed {
+            self.last_reported_project_name = self.ui.active_project.clone();
+        }
+        let mut flags = crate::frame_status::FrameStatusFlags::new();
+        flags.set(crate::frame_status::FRAME_STATUS_WANTS_KEYBOARD, wants_kb);
+        flags.set(
+            crate::frame_status::FRAME_STATUS_WANTS_MULTILINE_IME,
+            wants_kb && self.ui.wants_multiline_ime(),
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_HAS_PENDING_CRASH,
+            peek_has_pending_crash_report(),
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_SHOULD_STOP_AUDIO,
+            self.stop_audio_requested,
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_HAS_AUDIO_CUES,
+            has_audio_cues,
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_IMPORT_REQUESTED,
+            IMPORT_REQUESTED.load(Ordering::Acquire),
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_PROJECT_IMPORT_REQUESTED,
+            PROJECT_IMPORT_REQUESTED.load(Ordering::Acquire),
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_STORAGE_ACCESS_REQUESTED,
+            self.ui.pending_storage_access_request,
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_PLAYTEST_RUNNING,
+            self.ui.playtest_running,
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_ACTIVE_PROJECT_CHANGED,
+            active_project_changed,
+        );
+        flags.set(
+            crate::frame_status::FRAME_STATUS_WANTS_POINTER_CAPTURE,
+            self.ui.playtest_running || self.pointer_captured,
+        );
+        flags.set(crate::frame_status::FRAME_STATUS_FRAME_RENDERED, true);
+        flags.bits()
     }
 }
 
@@ -6128,22 +6503,35 @@ static PLAYTEST_RUNNING_ATOMIC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static WANTS_MULTILINE_IME_ATOMIC: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-static PENDING_PINCH_END: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static PENDING_POINTER_EVENTS: OnceLock<Mutex<Vec<(i32, f32, f32)>>> = OnceLock::new();
-static EDITOR_JOYSTICK_ZONE: OnceLock<Mutex<(bool, f32, f32, f32, f32)>> = OnceLock::new();
-static EDITOR_JOYSTICK_STATE: OnceLock<Mutex<(bool, f32, f32, f32, f32)>> = OnceLock::new();
+static STASHED_CRASH_REPORT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
-fn pending_pointer_events() -> &'static Mutex<Vec<(i32, f32, f32)>> {
-    PENDING_POINTER_EVENTS.get_or_init(|| Mutex::new(Vec::with_capacity(32)))
+fn stashed_crash_report() -> &'static Mutex<Option<String>> {
+    STASHED_CRASH_REPORT.get_or_init(|| Mutex::new(None))
 }
 
-fn editor_joystick_zone() -> &'static Mutex<(bool, f32, f32, f32, f32)> {
-    EDITOR_JOYSTICK_ZONE.get_or_init(|| Mutex::new((false, 0.0, 0.0, 0.0, 0.0)))
+fn peek_has_pending_crash_report() -> bool {
+    let mut guard = stashed_crash_report()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.is_some() {
+        return true;
+    }
+    if let Some(report) = crate::crash_guard::take_pending_crash_report() {
+        *guard = Some(report);
+        return true;
+    }
+    false
 }
 
-fn editor_joystick_state() -> &'static Mutex<(bool, f32, f32, f32, f32)> {
-    EDITOR_JOYSTICK_STATE.get_or_init(|| Mutex::new((false, 0.0, 0.0, 0.0, 0.0)))
+fn take_stashed_or_guard_crash_report() -> Option<String> {
+    let mut guard = stashed_crash_report()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(report) = guard.take() {
+        return Some(report);
+    }
+    drop(guard);
+    crate::crash_guard::take_pending_crash_report()
 }
 
 pub(crate) fn studio_set_config_dir(dir: PathBuf) {
@@ -6340,12 +6728,17 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPointerEve
     action: jint,
     x_px: jfloat,
     y_px: jfloat,
-    _pointer_id: jint,
+    pointer_id: jint,
 ) {
     crate::crash_guard::run_guarded("studioOnPointerEvent", (), || {
-        if let Ok(mut q) = pending_pointer_events().lock() {
-            q.push((action, x_px, y_px));
-        }
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::Pointer {
+                action,
+                x_px,
+                y_px,
+                pointer_id,
+            },
+        );
     });
 }
 
@@ -6360,26 +6753,15 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchZoom<
     focus_y_px: jfloat,
 ) {
     crate::crash_guard::run_guarded("studioOnPinchZoom", (), || {
-        let resolved = if let Ok(mut host) = studio_host().lock() {
-            host.resolve_pinch_zoom(scale_factor, pan_dx_px, pan_dy_px, focus_x_px, focus_y_px)
-        } else {
-            None
-        };
-        let Some((ppp, focus_offset, zoom_sens, pan_sens)) = resolved else {
-            return;
-        };
-        if let Ok(mut scene) = super::scene_state().lock() {
-            StudioHost::apply_pinch_to_scene(
-                &mut scene,
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::PinchZoom {
                 scale_factor,
-                pan_dx_px,
-                pan_dy_px,
-                ppp,
-                focus_offset,
-                zoom_sens,
-                pan_sens,
-            );
-        }
+                pan_dx: pan_dx_px,
+                pan_dy: pan_dy_px,
+                focus_x: focus_x_px,
+                focus_y: focus_y_px,
+            },
+        );
     });
 }
 
@@ -6388,7 +6770,10 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnPinchEnd<'
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) {
-    PENDING_PINCH_END.store(true, std::sync::atomic::Ordering::Release);
+    crate::crash_guard::run_guarded("studioOnPinchEnd", (), || {
+        crate::input_queue::global_input_queue()
+            .push(crate::input_queue::QueuedInputEvent::PinchEnd);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -6396,7 +6781,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioTakePendingC
     mut unowned_env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) -> JString<'local> {
-    let report = crate::crash_guard::take_pending_crash_report().unwrap_or_default();
+    let report = take_stashed_or_guard_crash_report().unwrap_or_default();
     unowned_env
         .with_env(|env| env.new_string(&report))
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
@@ -6441,7 +6826,10 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioClearTextFoc
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
 ) {
-    PENDING_CLEAR_TEXT_FOCUS.store(true, Ordering::Release);
+    crate::crash_guard::run_guarded("studioClearTextFocus", (), || {
+        crate::input_queue::global_input_queue()
+            .push(crate::input_queue::QueuedInputEvent::ClearTextFocus);
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -6533,9 +6921,8 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnTextInput<
         if s.is_empty() {
             return;
         }
-        if let Ok(mut host) = studio_host().lock() {
-            host.push_text_input(&s);
-        }
+        crate::input_queue::global_input_queue()
+            .push(crate::input_queue::QueuedInputEvent::TextInput(s));
     });
 }
 
@@ -6547,9 +6934,12 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnKeyEvent<'
     pressed: jboolean,
 ) {
     crate::crash_guard::run_guarded("studioOnKeyEvent", (), || {
-        if let Ok(mut host) = studio_host().lock() {
-            host.push_key_event(android_key_code, pressed);
-        }
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::KeyEvent {
+                key_code: android_key_code,
+                pressed,
+            },
+        );
     });
 }
 
@@ -6607,16 +6997,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioIsPointInEdi
     x_px: jfloat,
     y_px: jfloat,
 ) -> jboolean {
-    if let Ok(z) = editor_joystick_zone().lock() {
-        let (allowed, cx, cy, hit_r, _) = *z;
-        if !allowed || hit_r <= 0.0 {
-            return false;
-        }
-        let ddx = x_px - cx;
-        let ddy = y_px - cy;
-        return ddx * ddx + ddy * ddy <= hit_r * hit_r;
-    }
-    false
+    crate::input_queue::atomic_insets().is_point_in_editor_joystick_zone(x_px, y_px)
 }
 
 #[unsafe(no_mangle)]
@@ -6624,30 +7005,18 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetEditorJoy
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
     active: jboolean,
-    touch_x_px: jfloat,
-    touch_y_px: jfloat,
-    _dx: jfloat,
-    _dy: jfloat,
+    origin_x_px: jfloat,
+    origin_y_px: jfloat,
+    dx: jfloat,
+    dy: jfloat,
 ) {
-    let (cx, cy, max_r) = editor_joystick_zone()
-        .lock()
-        .map(|z| (z.1, z.2, z.4.max(1.0)))
-        .unwrap_or((touch_x_px, touch_y_px, 34.0));
-    let (nx, ny) = if active {
-        let rx = touch_x_px - cx;
-        let ry = touch_y_px - cy;
-        let dist = (rx * rx + ry * ry).sqrt();
-        if dist > max_r && dist > 1e-4 {
-            (rx / dist, ry / dist)
-        } else {
-            (rx / max_r, ry / max_r)
-        }
-    } else {
-        (0.0, 0.0)
-    };
-    if let Ok(mut st) = editor_joystick_state().lock() {
-        *st = (active, cx, cy, nx.clamp(-1.0, 1.0), ny.clamp(-1.0, 1.0));
-    }
+    crate::input_queue::atomic_insets().set_editor_joystick(
+        active,
+        origin_x_px,
+        origin_y_px,
+        dx,
+        dy,
+    );
 }
 
 #[unsafe(no_mangle)]
@@ -6671,11 +7040,14 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnMultiTouch
     y_px: jfloat,
 ) {
     crate::crash_guard::run_guarded("studioOnMultiTouch", (), || {
-        if let Ok(mut host) = studio_host().lock() {
-            if let Ok(mut scene) = super::scene_state().lock() {
-                host.handle_multi_touch(&mut scene, pointer_id, action, x_px, y_px);
-            }
-        }
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::MultiTouch {
+                pointer_id,
+                action,
+                x: x_px,
+                y: y_px,
+            },
+        );
     });
 }
 
@@ -6685,10 +7057,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetImeInset<
     _class: JClass<'local>,
     bottom_px: jint,
 ) {
-    if let Ok(mut host) = studio_host().lock() {
-        let ppp = host.effective_ppp();
-        host.ui.ime_inset_px = (bottom_px.max(0) as f32) / ppp;
-    }
+    crate::input_queue::atomic_insets().set_ime_bottom_px(bottom_px);
 }
 
 #[unsafe(no_mangle)]
@@ -6708,9 +7077,13 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnKeyWithMet
     meta_state: jint,
 ) {
     crate::crash_guard::run_guarded("studioOnKeyWithMeta", (), || {
-        if let Ok(mut host) = studio_host().lock() {
-            host.push_key_event_with_meta(key_code, is_down, meta_state);
-        }
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::KeyWithMeta {
+                key_code,
+                is_down,
+                meta_state,
+            },
+        );
     });
 }
 
@@ -6781,15 +7154,139 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioPollStorageA
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnMouseRelative<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    dx: jfloat,
+    dy: jfloat,
+    button_state: jint,
+) {
+    crate::crash_guard::run_guarded("studioOnMouseRelative", (), || {
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::MouseRelative {
+                dx,
+                dy,
+                button_state,
+            },
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnMouseScroll<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    hscroll: jfloat,
+    vscroll: jfloat,
+    x_px: jfloat,
+    y_px: jfloat,
+) {
+    crate::crash_guard::run_guarded("studioOnMouseScroll", (), || {
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::MouseScroll {
+                hscroll,
+                vscroll,
+                x_px,
+                y_px,
+            },
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnMouseHover<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    x_px: jfloat,
+    y_px: jfloat,
+    button_state: jint,
+) {
+    crate::crash_guard::run_guarded("studioOnMouseHover", (), || {
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::MouseHover {
+                x_px,
+                y_px,
+                button_state,
+            },
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnMouseButton<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    x_px: jfloat,
+    y_px: jfloat,
+    button: jint,
+    pressed: jboolean,
+    button_state: jint,
+) {
+    crate::crash_guard::run_guarded("studioOnMouseButton", (), || {
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::MouseButton {
+                x_px,
+                y_px,
+                button,
+                pressed,
+                button_state,
+            },
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnStylusEvent<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    action: jint,
+    x_px: jfloat,
+    y_px: jfloat,
+    pressure: jfloat,
+    tilt: jfloat,
+    pointer_id: jint,
+) {
+    crate::crash_guard::run_guarded("studioOnStylusEvent", (), || {
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::Stylus {
+                action,
+                x_px,
+                y_px,
+                pressure,
+                tilt,
+                pointer_id,
+            },
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioSetPendingCrashDir<'local>(
+    mut unowned_env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    path: JString<'local>,
+) {
+    crate::crash_guard::run_guarded("studioSetPendingCrashDir", (), || {
+        let path_str = unowned_env
+            .with_env(|env| path.try_to_string(env))
+            .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+        if !path_str.is_empty() {
+            crate::crash_guard::set_pending_crash_dir(&path_str);
+        }
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioRenderFrame<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
-) -> jboolean {
-    crate::crash_guard::run_guarded("studioRenderFrame", false, || {
+    frame_time_nanos: jlong,
+) -> jint {
+    crate::crash_guard::run_guarded("studioRenderFrame", 0, || {
         if let Ok(mut host) = studio_host().lock() {
-            return host.render_frame();
+            return host.render_frame_packed(frame_time_nanos);
         }
-        false
+        0
     })
 }
 
@@ -8887,5 +9384,157 @@ f 5 7 8
         host.handle_surface_drag(&mut scene, 0.72, 0.55, 0.0, 0.0, 1);
         host.handle_surface_drag(&mut scene, 0.0, 0.0, 0.0, 0.0, 2);
         assert!(!host.surface_drag_undo_pushed);
+    }
+
+    #[test]
+    fn render_frame_packed_sets_expected_status_bits() {
+        let mut host = StudioHost::new();
+        host.stop_audio_requested = true;
+        host.ui.pending_storage_access_request = true;
+        host.ui.active_project = Some("PackedTestProj".to_string());
+        host.pointer_captured = true;
+
+        let bits_first = host.render_frame_packed(1_000_000_000);
+        let flags_first = crate::frame_status::FrameStatusFlags::from_bits(bits_first);
+        assert!(flags_first.frame_rendered());
+        assert!(flags_first.should_stop_audio());
+        assert!(flags_first.storage_access_requested());
+        assert!(flags_first.active_project_changed());
+        assert!(flags_first.wants_pointer_capture());
+        assert!(!flags_first.playtest_running());
+
+        assert!(host.consume_stop_audio_requested());
+        assert!(host.ui.take_storage_access_request());
+        host.pointer_captured = false;
+        if let Ok(mut scene) = crate::scene_state().lock() {
+            let _ = scene.set_playtest_mode(true, "");
+        }
+        host.ui.playtest_running = true;
+
+        let bits_second = host.render_frame_packed(1_016_666_667);
+        if let Ok(mut scene) = crate::scene_state().lock() {
+            let _ = scene.set_playtest_mode(false, "");
+        }
+        let flags_second = crate::frame_status::FrameStatusFlags::from_bits(bits_second);
+        assert!(flags_second.frame_rendered());
+        assert!(!flags_second.should_stop_audio());
+        assert!(!flags_second.storage_access_requested());
+        assert!(!flags_second.active_project_changed());
+        assert!(flags_second.playtest_running());
+        assert!(flags_second.wants_pointer_capture());
+    }
+
+    #[test]
+    fn mouse_and_stylus_events_dispatch_cleanly() {
+        let mut host = StudioHost::new();
+        host.screen_px = [1280, 720];
+
+        host.handle_mouse_hover(640.0, 360.0, 0);
+        assert_eq!(host.mouse_cursor_px, Some([640.0, 360.0]));
+        assert!(host
+            .pending_events
+            .iter()
+            .any(|ev| matches!(ev, egui::Event::PointerMoved(_))));
+
+        host.pending_events.clear();
+        host.handle_mouse_relative(25.0, -15.0, 0);
+        assert_eq!(host.mouse_cursor_px, Some([665.0, 345.0]));
+        assert!(host
+            .pending_events
+            .iter()
+            .any(|ev| matches!(ev, egui::Event::PointerMoved(_))));
+
+        host.pending_events.clear();
+        host.handle_mouse_scroll(1.5, -2.0, 100.0, 100.0);
+        assert!(host.pending_events.iter().any(|ev| matches!(
+            ev,
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta,
+                ..
+            } if (delta.x - 1.5).abs() < 1e-4 && (delta.y + 2.0).abs() < 1e-4
+        )));
+
+        host.pending_events.clear();
+        for (android_btn, expected_btn) in [
+            (1, egui::PointerButton::Primary),
+            (2, egui::PointerButton::Secondary),
+            (4, egui::PointerButton::Middle),
+        ] {
+            host.handle_mouse_button(300.0, 200.0, android_btn, true, android_btn);
+            assert!(host.pending_events.iter().any(|ev| matches!(
+                ev,
+                egui::Event::PointerButton {
+                    button,
+                    pressed: true,
+                    ..
+                } if *button == expected_btn
+            )));
+        }
+
+        host.pending_events.clear();
+        host.handle_stylus_event(0, 400.0, 300.0, 0.75, 0.2, 5);
+        host.handle_stylus_event(2, 420.0, 310.0, 0.85, 0.25, 5);
+        host.handle_stylus_event(1, 420.0, 310.0, 0.0, 0.0, 5);
+        assert!(host
+            .pending_events
+            .iter()
+            .any(|ev| matches!(ev, egui::Event::PointerButton { pressed: true, .. })));
+        assert!(host
+            .pending_events
+            .iter()
+            .any(|ev| matches!(ev, egui::Event::PointerButton { pressed: false, .. })));
+
+        host.pending_events.clear();
+        host.handle_stylus_event(0, f32::NAN, 100.0, f32::INFINITY, f32::NAN, 6);
+        assert!(host.pending_events.is_empty());
+    }
+
+    #[test]
+    fn render_frame_packed_drains_global_input_queue() {
+        let mut host = StudioHost::new();
+        host.screen_px = [1280, 720];
+
+        let q = crate::input_queue::global_input_queue();
+        q.clear();
+        q.push(crate::input_queue::QueuedInputEvent::Pointer {
+            action: 0,
+            x_px: 200.0,
+            y_px: 150.0,
+            pointer_id: 0,
+        });
+        q.push(crate::input_queue::QueuedInputEvent::KeyEvent {
+            key_code: 51,
+            pressed: true,
+        });
+        q.push(crate::input_queue::QueuedInputEvent::MouseHover {
+            x_px: 500.0,
+            y_px: 250.0,
+            button_state: 0,
+        });
+        q.push(crate::input_queue::QueuedInputEvent::MouseRelative {
+            dx: 10.0,
+            dy: 20.0,
+            button_state: 0,
+        });
+        q.push(crate::input_queue::QueuedInputEvent::MouseScroll {
+            hscroll: 0.0,
+            vscroll: 1.0,
+            x_px: 510.0,
+            y_px: 270.0,
+        });
+        q.push(crate::input_queue::QueuedInputEvent::MouseButton {
+            x_px: 510.0,
+            y_px: 270.0,
+            button: 1,
+            pressed: true,
+            button_state: 1,
+        });
+        assert!(!q.is_empty());
+
+        let bits = host.render_frame_packed(2_000_000_000);
+        assert!(crate::frame_status::FrameStatusFlags::from_bits(bits).frame_rendered());
+        assert!(q.is_empty());
+        assert_eq!(host.mouse_cursor_px, Some([510.0, 270.0]));
     }
 }
