@@ -1016,7 +1016,7 @@ fn render_explorer_context_menu_inner(
     let is_eff_locked = cache.is_effectively_locked(node_id);
     let is_deletable = node.kind.is_deletable() && !is_eff_locked;
     let env_id = studio.scene.environment_id();
-    let can_unparent = !is_env && node.parent_id.is_some_and(|pid| Some(pid) != env_id);
+    let can_unparent = !is_env && !is_eff_locked && node.parent_id.is_some_and(|pid| Some(pid) != env_id);
     let can_group = if state.multi_select_mode && !state.multi_selected_ids.is_empty() {
         state.multi_selected_ids.iter().any(|&id| {
             cache
@@ -1034,7 +1034,7 @@ fn render_explorer_context_menu_inner(
                 n.kind != NodeKind::Environment && !cache.is_effectively_locked(n.id)
             })
     };
-    let can_ungroup = !is_env && cache.has_children(node_id);
+    let can_ungroup = !is_env && !is_eff_locked && cache.has_children(node_id);
     let is_prefab = node.prefab_source.is_some();
     let has_clipboard = state.clipboard_has_node;
     let (node_ic, node_ic_col) = node_icon_and_color(node.kind);
@@ -1069,9 +1069,11 @@ fn render_explorer_context_menu_inner(
         });
     let any_multi_unparentable = is_multi_ctx
         && state.multi_selected_ids.iter().any(|&id| {
-            cache.node(&studio.scene, id).is_some_and(|n| {
-                n.kind != NodeKind::Environment && n.parent_id.is_some_and(|pid| Some(pid) != env_id)
-            })
+            !cache.is_effectively_locked(id)
+                && cache.node(&studio.scene, id).is_some_and(|n| {
+                    n.kind != NodeKind::Environment
+                        && n.parent_id.is_some_and(|pid| Some(pid) != env_id)
+                })
         });
 
     let mut emitted: Option<ExplorerContextAction> = None;
@@ -1739,7 +1741,6 @@ pub fn render_explorer_card_with_state(
                     pointer_pos: i.pointer.interact_pos(),
                     pointer_released: i.pointer.primary_released(),
                 });
-                let mut rendered_renaming_row = false;
                 ui.scope(|ui| {
                     ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
                     let viewport_w = ui.available_width().max(40.0);
@@ -1803,9 +1804,6 @@ pub fn render_explorer_card_with_state(
                             ui.set_width(content_w);
                             ui.spacing_mut().item_spacing.y = TREE_ROW_SPACING;
                             for row in &flat_rows[row_range] {
-                                if renaming_id == Some(row.id) {
-                                    rendered_renaming_row = true;
-                                }
                                 ui.push_id(row.id, |ui| {
                                     render_tree_node(
                                         studio,
@@ -1827,7 +1825,11 @@ pub fn render_explorer_card_with_state(
 
                 studio.rename_node_buf = rename_buf;
                 if let Some(rename_id) = renaming_id {
-                    if !rendered_renaming_row || !cache.contains(rename_id) {
+                    let still_in_tree = flat_rows.iter().any(|r| r.id == rename_id);
+                    if !still_in_tree
+                        || !cache.contains(rename_id)
+                        || cache.is_effectively_locked(rename_id)
+                    {
                         studio.renaming_node_id = None;
                     }
                 }

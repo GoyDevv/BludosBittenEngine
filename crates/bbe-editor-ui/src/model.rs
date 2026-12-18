@@ -2531,7 +2531,7 @@ impl SceneDocument {
                 continue;
             }
             if let Some(node) = self.node_by_id(id) {
-                if node.kind != NodeKind::Environment {
+                if node.kind != NodeKind::Environment && !self.is_effectively_locked(id) {
                     valid_ids.push(id);
                 }
             }
