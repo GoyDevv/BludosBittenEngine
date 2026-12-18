@@ -22,6 +22,12 @@
   - `bbe-engine` (17/17): Godot-style `SceneTree` (`Environment`, `SunLight`, `PointLight`, `SpotLight`, `Cube`), 0–24h dynamic Sun/Moon cycle linked to `SunLight`, `gizmo.rs` (3D ray-picking & Translate/Rotate/Scale drag math), `playtest.rs` (live `.bb` Playtest runtime with transform snapshot/restore on Stop), and `export.rs` (16 KB page-aligned `.bbpak` project bundler with FNV-1a checksum verification and pre-export `.bb` compilation gate).
   - `android/` Compose M3 Expressive landscape editor (`MainActivity`, `EditorTheme`, `EditorState`, `SceneHierarchyPanel`, `ViewportPanel`, `InspectorPanel`, `ScriptEditorDrawer`, `ExportDialog`, `BbeEditorScreen`) wired to all 22 `BbeNativeBridge` JNI methods — `gradle assembleDebug` green, `zipalign -c -P 16 -v 4` verified (`Verification successful`), **0** code comments across `.rs`, `.kt`, `.kts`.
 
+- [x] `TESTED` (Phase 1 — Mali-G52 GPU FPS Unlock, 396/396 workspace lib tests):
+  - Split opaque vs. alpha-mask PBR pipelines (`pbr_opaque_wgsl`, zero `discard`/`OpKill` on opaque draws to restore Early-Z & FPK), 2m front-to-back opaque distance bucketing, skip in-pass depth prepass on `DeviceTier::Low`, vertex-only depth prepass on higher tiers.
+  - Hardware `LINEAR` `sampler_comparison` PCF (`textureSampleCompareLevel`: 16 → 4 taps, 1 tap for fast/hard shadows), fixed `soft_shadows == false` toggle, preferred `D16_UNORM` CSM on `DeviceTier::Low`, fixed dual-paraboloid `hemi = -1` winding inversion.
+  - Clip-space near-plane edge clipping in `build_light_tile_masks`, per-tile `render_area` + `LOAD_OP_CLEAR` local shadow caching with `SceneSpatialBvh::query_sphere`, guarded spotlight math in `lite` light loop, fixed shift-count UB in 64-light bitmask construction.
+  - Closed-form zenith/ground/horizon SH in `sample_sky_ibl`, skipped `sample_sky_ibl` when `gi_glossy_used && vol_w >= 0.999`, branchless `sample_channel`.
+
 ### Unverified / Remaining
 - `UNVERIFIED`: Physical device runtime on MediaTek Helio G85 / Mali-G52.
 - `UNVERIFIED`: Remote GitHub push from sandbox (awaiting `GoyDevv/BludosBittenEngine` in MCP `ALLOWED_REPOS`).

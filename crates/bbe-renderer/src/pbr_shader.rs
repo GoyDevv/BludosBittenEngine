@@ -521,9 +521,23 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
     let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
-    let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
-    let horizon_sh = eval_sh_irradiance(horiz_dir);
-    let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
+    let sh_y_base = scene.sh_irradiance[0].xyz * 0.2820948
+        - scene.sh_irradiance[6].xyz * 0.31539157
+        - scene.sh_irradiance[8].xyz * 0.54627424;
+    let sh_y_lin = scene.sh_irradiance[1].xyz * 0.48860252;
+    let zenith_sh = max(sh_y_base + sh_y_lin, vec3<f32>(0.0));
+    let ground_sh = max(sh_y_base - sh_y_lin, vec3<f32>(0.0));
+    let hx = horiz_dir.x;
+    let hz = horiz_dir.z;
+    let horizon_sh = max(
+        scene.sh_irradiance[0].xyz * 0.2820948
+            + scene.sh_irradiance[2].xyz * (0.48860252 * hz)
+            + scene.sh_irradiance[3].xyz * (0.48860252 * hx)
+            + scene.sh_irradiance[6].xyz * (0.31539157 * (3.0 * hz * hz - 1.0))
+            + scene.sh_irradiance[7].xyz * (1.0925485 * hx * hz)
+            + scene.sh_irradiance[8].xyz * (0.54627424 * hx * hx),
+        vec3<f32>(0.0),
+    );
     let hemi_ambient = eval_sh_irradiance(dir) * 0.48;
 
     let r = clamp(roughness, 0.04, 1.0);
@@ -887,16 +901,9 @@ fn vs_pbr(
 }
 
 fn sample_channel(c: vec4<f32>, ch: u32) -> f32 {
-    if (ch == 0u) {
-        return c.r;
-    }
-    if (ch == 1u) {
-        return c.g;
-    }
-    if (ch == 2u) {
-        return c.b;
-    }
-    return c.a;
+    let rg = select(c.g, c.r, ch == 0u);
+    let ba = select(c.a, c.b, ch == 2u);
+    return select(ba, rg, ch < 2u);
 }
 
 fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
@@ -982,9 +989,23 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
     let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
-    let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
-    let horizon_sh = eval_sh_irradiance(horiz_dir);
-    let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
+    let sh_y_base = scene.sh_irradiance[0].xyz * 0.2820948
+        - scene.sh_irradiance[6].xyz * 0.31539157
+        - scene.sh_irradiance[8].xyz * 0.54627424;
+    let sh_y_lin = scene.sh_irradiance[1].xyz * 0.48860252;
+    let zenith_sh = max(sh_y_base + sh_y_lin, vec3<f32>(0.0));
+    let ground_sh = max(sh_y_base - sh_y_lin, vec3<f32>(0.0));
+    let hx = horiz_dir.x;
+    let hz = horiz_dir.z;
+    let horizon_sh = max(
+        scene.sh_irradiance[0].xyz * 0.2820948
+            + scene.sh_irradiance[2].xyz * (0.48860252 * hz)
+            + scene.sh_irradiance[3].xyz * (0.48860252 * hx)
+            + scene.sh_irradiance[6].xyz * (0.31539157 * (3.0 * hz * hz - 1.0))
+            + scene.sh_irradiance[7].xyz * (1.0925485 * hx * hz)
+            + scene.sh_irradiance[8].xyz * (0.54627424 * hx * hx),
+        vec3<f32>(0.0),
+    );
     let hemi_ambient = eval_sh_irradiance(dir) * (0.62 / 3.14159265);
 
     let r = clamp(roughness, 0.04, 1.0);
@@ -1639,16 +1660,9 @@ fn vs_pbr(
 }
 
 fn sample_channel(c: vec4<f32>, ch: u32) -> f32 {
-    if (ch == 0u) {
-        return c.r;
-    }
-    if (ch == 1u) {
-        return c.g;
-    }
-    if (ch == 2u) {
-        return c.b;
-    }
-    return c.a;
+    let rg = select(c.g, c.r, ch == 0u);
+    let ba = select(c.a, c.b, ch == 2u);
+    return select(ba, rg, ch < 2u);
 }
 
 fn compute_surface_uv(world_pos: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
@@ -1734,9 +1748,23 @@ fn eval_sh_irradiance(n: vec3<f32>) -> vec3<f32> {
 fn sample_sky_ibl(dir: vec3<f32>, roughness: f32, sun_dir: vec3<f32>) -> vec3<f32> {
     let y = clamp(dir.y, -1.0, 1.0);
     let horiz_dir = normalize(vec3<f32>(dir.x, 0.0, dir.z) + vec3<f32>(1e-5, 0.0, 0.0));
-    let zenith_sh = eval_sh_irradiance(vec3<f32>(0.0, 1.0, 0.0));
-    let horizon_sh = eval_sh_irradiance(horiz_dir);
-    let ground_sh = eval_sh_irradiance(vec3<f32>(0.0, -1.0, 0.0));
+    let sh_y_base = scene.sh_irradiance[0].xyz * 0.2820948
+        - scene.sh_irradiance[6].xyz * 0.31539157
+        - scene.sh_irradiance[8].xyz * 0.54627424;
+    let sh_y_lin = scene.sh_irradiance[1].xyz * 0.48860252;
+    let zenith_sh = max(sh_y_base + sh_y_lin, vec3<f32>(0.0));
+    let ground_sh = max(sh_y_base - sh_y_lin, vec3<f32>(0.0));
+    let hx = horiz_dir.x;
+    let hz = horiz_dir.z;
+    let horizon_sh = max(
+        scene.sh_irradiance[0].xyz * 0.2820948
+            + scene.sh_irradiance[2].xyz * (0.48860252 * hz)
+            + scene.sh_irradiance[3].xyz * (0.48860252 * hx)
+            + scene.sh_irradiance[6].xyz * (0.31539157 * (3.0 * hz * hz - 1.0))
+            + scene.sh_irradiance[7].xyz * (1.0925485 * hx * hz)
+            + scene.sh_irradiance[8].xyz * (0.54627424 * hx * hx),
+        vec3<f32>(0.0),
+    );
     let hemi_ambient = eval_sh_irradiance(dir) * (0.62 / 3.14159265);
 
     let r = clamp(roughness, 0.04, 1.0);
@@ -2405,9 +2433,13 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     if (gi_glossy_used && vol_w > 0.001) {
-        let prefiltered = sample_sky_ibl(r_dir, rough, l);
-        let sky_spec = prefiltered * spec_scale;
-        spec_ibl = mix(sky_spec, gi_spec, vol_w) * sdf_ao;
+        if (vol_w >= 0.999) {
+            spec_ibl = gi_spec * sdf_ao;
+        } else {
+            let prefiltered = sample_sky_ibl(r_dir, rough, l);
+            let sky_spec = prefiltered * spec_scale;
+            spec_ibl = mix(sky_spec, gi_spec, vol_w) * sdf_ao;
+        }
     } else if (gi_enable_w > 0.002 && blend_w > 0.001) {
         let prefiltered = sample_sky_ibl(r_dir, rough, l);
         let sky_spec = prefiltered * spec_scale;
