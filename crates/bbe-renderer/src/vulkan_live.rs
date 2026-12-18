@@ -55,7 +55,8 @@ const TIMESTAMP_QUERIES_PER_FRAME: u32 = 16;
 const GIZMO_MAX_VERTICES: usize = 4096;
 const GIZMO_MAX_INDICES: usize = 16384;
 const BLOOM_MIP_COUNT: usize = 3;
-const BLOOM_PASS_SLOTS: usize = 5;
+const BLOOM_UP_COUNT: usize = BLOOM_MIP_COUNT - 2;
+const BLOOM_PASS_SLOTS: usize = BLOOM_MIP_COUNT + BLOOM_UP_COUNT;
 const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
 const MAX_MATERIAL_SLOTS: usize = 512;
@@ -1508,10 +1509,10 @@ pub struct VulkanLiveRenderer {
     ao_rp: vk::RenderPass,
     vol_rp: vk::RenderPass,
     bloom_imgs: [ImageAlloc; BLOOM_MIP_COUNT],
-    bloom_up_imgs: [ImageAlloc; BLOOM_MIP_COUNT - 1],
+    bloom_up_imgs: [ImageAlloc; BLOOM_UP_COUNT],
     bloom_extents: [vk::Extent2D; BLOOM_MIP_COUNT],
     bloom_fbs: [vk::Framebuffer; BLOOM_MIP_COUNT],
-    bloom_up_fbs: [vk::Framebuffer; BLOOM_MIP_COUNT - 1],
+    bloom_up_fbs: [vk::Framebuffer; BLOOM_UP_COUNT],
     ao_raw_img: ImageAlloc,
     ao_blur_img: ImageAlloc,
     ao_extent: vk::Extent2D,
@@ -1556,7 +1557,7 @@ pub struct VulkanLiveRenderer {
     particle_bound_views: [vk::ImageView; FRAMES_IN_FLIGHT],
     outline_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     bloom_down_sets: [[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
-    bloom_up_sets: [[vk::DescriptorSet; BLOOM_MIP_COUNT - 1]; FRAMES_IN_FLIGHT],
+    bloom_up_sets: [[vk::DescriptorSet; BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT],
     gtao_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     ao_blur_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_march_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -2136,7 +2137,6 @@ impl VulkanLiveRenderer {
             bloom_imgs[1].image,
             bloom_imgs[2].image,
             bloom_up_imgs[0].image,
-            bloom_up_imgs[1].image,
             ao_raw_img.image,
             ao_blur_img.image,
             vol_raw_img.image,
@@ -3226,6 +3226,11 @@ impl VulkanLiveRenderer {
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(8)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let postfx_ds_layout = unsafe {
             device
@@ -3244,7 +3249,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (4 + 4 + BLOOM_PASS_SLOTS + (BLOOM_MIP_COUNT - 1) + 14)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (4 + 4 + BLOOM_PASS_SLOTS + BLOOM_UP_COUNT + 15)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -3285,7 +3290,7 @@ impl VulkanLiveRenderer {
             for _ in 0..BLOOM_MIP_COUNT {
                 alloc_layouts.push(bloom_ds_layout);
             }
-            for _ in 0..(BLOOM_MIP_COUNT - 1) {
+            for _ in 0..BLOOM_UP_COUNT {
                 alloc_layouts.push(bloom_up_ds_layout);
             }
         }
@@ -3313,14 +3318,14 @@ impl VulkanLiveRenderer {
         let vol_march_sets = [sets[12], sets[13]];
         let vol_blur_sets = [sets[14], sets[15]];
         let mut bloom_down_sets = [[vk::DescriptorSet::null(); BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT];
-        let mut bloom_up_sets = [[vk::DescriptorSet::null(); BLOOM_MIP_COUNT - 1]; FRAMES_IN_FLIGHT];
+        let mut bloom_up_sets = [[vk::DescriptorSet::null(); BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT];
         let mut cursor = 16usize;
         for fi in 0..FRAMES_IN_FLIGHT {
             for m in 0..BLOOM_MIP_COUNT {
                 bloom_down_sets[fi][m] = sets[cursor];
                 cursor += 1;
             }
-            for m in 0..(BLOOM_MIP_COUNT - 1) {
+            for m in 0..BLOOM_UP_COUNT {
                 bloom_up_sets[fi][m] = sets[cursor];
                 cursor += 1;
             }
@@ -4785,7 +4790,6 @@ impl VulkanLiveRenderer {
             new_bloom_imgs[1].image,
             new_bloom_imgs[2].image,
             new_bloom_up_imgs[0].image,
-            new_bloom_up_imgs[1].image,
             new_ao_raw.image,
             new_ao_blur.image,
             new_vol_raw.image,
@@ -8068,7 +8072,7 @@ impl VulkanLiveRenderer {
                         self.device.cmd_end_render_pass(cmd);
                     }
 
-                    for step in 0..(BLOOM_MIP_COUNT - 1) {
+                    for step in 0..BLOOM_UP_COUNT {
                         let dst_mip = (BLOOM_MIP_COUNT - 2) - step;
                         let ext = self.bloom_extents[dst_mip];
                         let b_vp = [vk::Viewport {
@@ -8085,7 +8089,7 @@ impl VulkanLiveRenderer {
                         }];
                         let up_begin = vk::RenderPassBeginInfo::default()
                             .render_pass(self.bloom_rp)
-                            .framebuffer(self.bloom_up_fbs[dst_mip])
+                            .framebuffer(self.bloom_up_fbs[dst_mip - 1])
                             .render_area(b_sc[0]);
                         self.device.cmd_begin_render_pass(
                             cmd,
@@ -11222,7 +11226,7 @@ fn build_bloom_pass_ubo_bytes(
             pass_flags: [0.0, 1.0, 0.0, 0.0],
         };
     }
-    for step in 0..(BLOOM_MIP_COUNT - 1) {
+    for step in 0..BLOOM_UP_COUNT {
         let src_mip = (BLOOM_MIP_COUNT - 1) - step;
         let src_ext = bloom_extents[src_mip];
         passes[BLOOM_MIP_COUNT + step] = BloomPassUniform {
@@ -11249,7 +11253,7 @@ fn build_bloom_pass_ubo_bytes(
 fn update_multipass_descriptor_sets(
     device: &ash::Device,
     bloom_down_sets: &[[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
-    bloom_up_sets: &[[vk::DescriptorSet; BLOOM_MIP_COUNT - 1]; FRAMES_IN_FLIGHT],
+    bloom_up_sets: &[[vk::DescriptorSet; BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT],
     gtao_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     ao_blur_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_march_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -11258,7 +11262,7 @@ fn update_multipass_descriptor_sets(
     hdr_view: vk::ImageView,
     depth_view: vk::ImageView,
     bloom_imgs: &[ImageAlloc; BLOOM_MIP_COUNT],
-    bloom_up_imgs: &[ImageAlloc; BLOOM_MIP_COUNT - 1],
+    bloom_up_imgs: &[ImageAlloc; BLOOM_UP_COUNT],
     ao_raw_view: vk::ImageView,
     ao_blur_view: vk::ImageView,
     vol_raw_view: vk::ImageView,
@@ -11293,14 +11297,9 @@ fn update_multipass_descriptor_sets(
             .image_view(bloom_imgs[2].view)
             .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)],
     ];
-    let bloom_up_infos = [
-        [vk::DescriptorImageInfo::default()
-            .image_view(bloom_up_imgs[0].view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)],
-        [vk::DescriptorImageInfo::default()
-            .image_view(bloom_up_imgs[1].view)
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)],
-    ];
+    let bloom_up_infos = [[vk::DescriptorImageInfo::default()
+        .image_view(bloom_up_imgs[0].view)
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)]];
     let ao_raw_info = [vk::DescriptorImageInfo::default()
         .image_view(ao_raw_view)
         .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -11352,6 +11351,11 @@ fn update_multipass_descriptor_sets(
             vk::WriteDescriptorSet::default()
                 .dst_set(postfx_sets[i])
                 .dst_binding(4)
+                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .image_info(&bloom_infos[0]),
+            vk::WriteDescriptorSet::default()
+                .dst_set(postfx_sets[i])
+                .dst_binding(8)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
                 .image_info(&bloom_up_infos[0]),
             vk::WriteDescriptorSet::default()
@@ -11468,12 +11472,12 @@ fn update_multipass_descriptor_sets(
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
 
-        for step in 0..(BLOOM_MIP_COUNT - 1) {
+        for step in 0..BLOOM_UP_COUNT {
             let dst_mip = (BLOOM_MIP_COUNT - 2) - step;
             let src_info = if step == 0 {
                 &bloom_infos[BLOOM_MIP_COUNT - 1]
             } else {
-                &bloom_up_infos[dst_mip + 1]
+                &bloom_up_infos[dst_mip]
             };
             let base_info = &bloom_infos[dst_mip];
             let slot = BLOOM_MIP_COUNT + step;
@@ -11510,10 +11514,10 @@ fn update_multipass_descriptor_sets(
 
 type BloomPyramidBundle = (
     [ImageAlloc; BLOOM_MIP_COUNT],
-    [ImageAlloc; BLOOM_MIP_COUNT - 1],
+    [ImageAlloc; BLOOM_UP_COUNT],
     [vk::Extent2D; BLOOM_MIP_COUNT],
     [vk::Framebuffer; BLOOM_MIP_COUNT],
-    [vk::Framebuffer; BLOOM_MIP_COUNT - 1],
+    [vk::Framebuffer; BLOOM_UP_COUNT],
 );
 
 fn create_bloom_pyramid_targets(
@@ -11525,10 +11529,10 @@ fn create_bloom_pyramid_targets(
     extent: vk::Extent2D,
 ) -> Result<BloomPyramidBundle, RenderError> {
     let mut imgs = Vec::with_capacity(BLOOM_MIP_COUNT);
-    let mut up_imgs = Vec::with_capacity(BLOOM_MIP_COUNT - 1);
+    let mut up_imgs = Vec::with_capacity(BLOOM_UP_COUNT);
     let mut extents = [vk::Extent2D::default(); BLOOM_MIP_COUNT];
     let mut fbs = [vk::Framebuffer::null(); BLOOM_MIP_COUNT];
-    let mut up_fbs = [vk::Framebuffer::null(); BLOOM_MIP_COUNT - 1];
+    let mut up_fbs = [vk::Framebuffer::null(); BLOOM_UP_COUNT];
 
     for m in 0..BLOOM_MIP_COUNT {
         let div = 1u32 << (m + 1);
@@ -11552,7 +11556,7 @@ fn create_bloom_pyramid_targets(
         fbs[m] = fb;
         imgs.push(img);
 
-        if m < BLOOM_MIP_COUNT - 1 {
+        if m >= 1 && m < BLOOM_MIP_COUNT - 1 {
             let up_img = create_image(
                 instance,
                 physical_device,
@@ -11564,7 +11568,7 @@ fn create_bloom_pyramid_targets(
                 vk::ImageAspectFlags::COLOR,
             )?;
             let up_fb = create_framebuffer(device, bloom_rp, &[up_img.view], w, h)?;
-            up_fbs[m] = up_fb;
+            up_fbs[m - 1] = up_fb;
             up_imgs.push(up_img);
         }
     }
@@ -11572,7 +11576,7 @@ fn create_bloom_pyramid_targets(
     let img_arr: [ImageAlloc; BLOOM_MIP_COUNT] = imgs
         .try_into()
         .map_err(|_| RenderError::NoSuitableDevice)?;
-    let up_img_arr: [ImageAlloc; BLOOM_MIP_COUNT - 1] = up_imgs
+    let up_img_arr: [ImageAlloc; BLOOM_UP_COUNT] = up_imgs
         .try_into()
         .map_err(|_| RenderError::NoSuitableDevice)?;
     Ok((img_arr, up_img_arr, extents, fbs, up_fbs))

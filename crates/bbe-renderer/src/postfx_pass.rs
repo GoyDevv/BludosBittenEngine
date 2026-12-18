@@ -892,6 +892,9 @@ var t_bloom: texture_2d<f32>;
 @group(0) @binding(5)
 var t_ao: texture_2d<f32>;
 
+@group(0) @binding(8)
+var t_bloom_up: texture_2d<f32>;
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local_uv: vec2<f32>,
@@ -1071,7 +1074,16 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
 
     let bloom_int = postfx.post_params_b.z;
     if (bloom_int > 0.001) {
-        hdr = hdr + textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb * bloom_int;
+        let up_dims = max(vec2<f32>(textureDimensions(t_bloom_up)), vec2<f32>(1.0));
+        let r = (vec2<f32>(1.0) / up_dims) * 0.575;
+        let b_lo = vec2<f32>(0.0);
+        let b_hi = vec2<f32>(1.0);
+        var tent = textureSampleLevel(t_bloom_up, s_linear, clamp(in.local_uv + vec2<f32>(-r.x, -r.y), b_lo, b_hi), 0.0).rgb;
+        tent = tent + textureSampleLevel(t_bloom_up, s_linear, clamp(in.local_uv + vec2<f32>(r.x, -r.y), b_lo, b_hi), 0.0).rgb;
+        tent = tent + textureSampleLevel(t_bloom_up, s_linear, clamp(in.local_uv + vec2<f32>(-r.x, r.y), b_lo, b_hi), 0.0).rgb;
+        tent = tent + textureSampleLevel(t_bloom_up, s_linear, clamp(in.local_uv + vec2<f32>(r.x, r.y), b_lo, b_hi), 0.0).rgb;
+        let base_bloom = textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb;
+        hdr = hdr + max(base_bloom + tent * 0.25, vec3<f32>(0.0)) * bloom_int;
     }
 
     var col = apply_grade_and_tonemap(
@@ -1162,6 +1174,9 @@ var<uniform> vol: VolumetricUniform;
 
 @group(0) @binding(7)
 var t_vol: texture_2d<f32>;
+
+@group(0) @binding(8)
+var t_bloom_up: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -1543,7 +1558,16 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     var bloom_add = vec3<f32>(0.0);
     if (bloom_int > 0.001) {
-        bloom_add = textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb * bloom_int;
+        let up_dims = max(vec2<f32>(textureDimensions(t_bloom_up)), vec2<f32>(1.0));
+        let r = (vec2<f32>(1.0) / up_dims) * 0.575;
+        let b_lo = vec2<f32>(0.0);
+        let b_hi = vec2<f32>(1.0);
+        var tent = textureSampleLevel(t_bloom_up, s_linear, clamp(in.local_uv + vec2<f32>(-r.x, -r.y), b_lo, b_hi), 0.0).rgb;
+        tent = tent + textureSampleLevel(t_bloom_up, s_linear, clamp(in.local_uv + vec2<f32>(r.x, -r.y), b_lo, b_hi), 0.0).rgb;
+        tent = tent + textureSampleLevel(t_bloom_up, s_linear, clamp(in.local_uv + vec2<f32>(-r.x, r.y), b_lo, b_hi), 0.0).rgb;
+        tent = tent + textureSampleLevel(t_bloom_up, s_linear, clamp(in.local_uv + vec2<f32>(r.x, r.y), b_lo, b_hi), 0.0).rgb;
+        let base_bloom = textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb;
+        bloom_add = max(base_bloom + tent * 0.25, vec3<f32>(0.0)) * bloom_int;
         hdr = hdr + bloom_add;
     }
 
