@@ -4069,12 +4069,8 @@ impl StudioHost {
                 StudioAction::OrbitCamera(dx, dy) => {
                     let sens = self.ui.settings.orbit_sensitivity.clamp(0.25, 4.0);
                     let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
-                    let [editor_joy_x, editor_joy_y] = self.ui.editor_joystick_axis;
-                    if !self.ui.editor_joystick_active
-                        && editor_joy_x.abs() < 1e-4
-                        && editor_joy_y.abs() < 1e-4
-                    {
-                        self.fps_look_drag_active = false;
+                    if self.ui.editor_joystick_active {
+                        self.fps_look_drag_active = true;
                     }
                     if (self.ui.editor_joystick_active || self.fps_look_drag_active)
                         && !self.ui.camera_locked_to_selection
@@ -4735,6 +4731,19 @@ impl StudioHost {
         requested
     }
 
+    fn reanchor_camera_for_joystick(params: &mut bbe_renderer::LiveSceneParams) {
+        if params.camera_dist > 12.0 {
+            let eye = params.camera_position();
+            let forward = (params.camera_target() - eye).normalize_or_zero();
+            if forward.length_squared() > 1e-6 {
+                params.camera_dist = 8.0;
+                params.camera_target = (eye + forward * params.camera_dist).to_array();
+                params.focus_distance_goal = None;
+                params.focus_target_goal = None;
+            }
+        }
+    }
+
     fn end_pinch_gesture(&mut self) {
         self.pinch_in_viewport = None;
     }
@@ -4971,9 +4980,10 @@ impl StudioHost {
             self.ui.editor_joystick_active = true;
             self.ui.editor_joystick_origin_logical = [joy_ox / ppp_joy, joy_oy / ppp_joy];
             self.ui.editor_joystick_axis = [joy_dx, joy_dy];
-            let mag = (joy_dx * joy_dx + joy_dy * joy_dy).sqrt().min(1.0);
-            if mag > 0.03 {
-                if let Ok(mut scene) = super::scene_state().lock() {
+            if let Ok(mut scene) = super::scene_state().lock() {
+                Self::reanchor_camera_for_joystick(&mut scene.params);
+                let mag = (joy_dx * joy_dx + joy_dy * joy_dy).sqrt().min(1.0);
+                if mag > 0.03 {
                     let yaw = scene.params.camera_yaw;
                     let pitch = scene.params.camera_pitch.clamp(-1.553, 1.553);
                     let cp = pitch.cos();
@@ -4989,15 +4999,15 @@ impl StudioHost {
                     scene.params.focus_target_goal = None;
                     scene.params.camera_locked_to_selection = false;
                 }
-                if self.ui.camera_locked_to_selection {
-                    self.ui.camera_locked_to_selection = false;
-                    bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
-                }
+            }
+            let mag = (joy_dx * joy_dx + joy_dy * joy_dy).sqrt().min(1.0);
+            if mag > 0.03 && self.ui.camera_locked_to_selection {
+                self.ui.camera_locked_to_selection = false;
+                bbe_editor_ui::viewport::set_camera_focus_lock(&self.egui_ctx, false);
             }
         } else {
             self.ui.editor_joystick_active = false;
             self.ui.editor_joystick_axis = [0.0, 0.0];
-            self.fps_look_drag_active = false;
         }
         self.was_editor_joystick_active = joy_allowed_now;
         if PENDING_CLEAR_TEXT_FOCUS.swap(false, Ordering::AcqRel) {
@@ -7592,5 +7602,40 @@ f 5 7 8
         assert!(host.surface_drag_node_id.is_none());
         assert_eq!(host.surface_drag_half_extents, super::Vec3::ZERO);
         assert_eq!(host.surface_drag_center_offset, super::Vec3::ZERO);
+    }
+
+    #[test]
+    fn joystick_reanchor_prevents_post_zoom_orbit_swing_and_preserves_fps_look() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        scene.params.camera_dist = 150.0;
+        let eye_before = scene.params.camera_position();
+        let fwd_before = (scene.params.camera_target() - eye_before).normalize_or_zero();
+
+        StudioHost::reanchor_camera_for_joystick(&mut scene.params);
+        let eye_after = scene.params.camera_position();
+        let fwd_after = (scene.params.camera_target() - eye_after).normalize_or_zero();
+        assert!((scene.params.camera_dist - 8.0).abs() < 1e-5);
+        assert!((eye_after - eye_before).length() < 1e-3);
+        assert!((fwd_after - fwd_before).length() < 1e-4);
+
+        host.ui.editor_joystick_active = true;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::OrbitCamera(10.0, -5.0)]);
+        assert!(host.fps_look_drag_active);
+        let eye_fps = scene.params.camera_position();
+        assert!((eye_fps - eye_after).length() < 1e-3);
+
+        host.ui.editor_joystick_active = false;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::OrbitCamera(10.0, 5.0)]);
+        assert!(host.fps_look_drag_active);
+        let eye_still_fps = scene.params.camera_position();
+        assert!((eye_still_fps - eye_fps).length() < 1e-3);
+
+        host.push_pointer_event(1, 300.0, 200.0);
+        assert!(!host.fps_look_drag_active);
+        let eye_before_orbit = scene.params.camera_position();
+        host.apply_studio_actions(&mut scene, vec![StudioAction::OrbitCamera(20.0, 0.0)]);
+        let eye_after_orbit = scene.params.camera_position();
+        assert!((eye_after_orbit - eye_before_orbit).length() < 4.0);
     }
 }

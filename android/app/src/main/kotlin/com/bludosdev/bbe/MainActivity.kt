@@ -487,6 +487,13 @@ private class StudioSurfaceView(
                 }
                 return true
             }
+            if (BbeNativeBridge.studioIsPointInEditorJoystickZone(newPx, newPy)) {
+                editorJoyPointerId = newPid
+                editorJoyOriginX = newPx
+                editorJoyOriginY = newPy
+                updateEditorJoystick(newPx, newPy)
+                return true
+            }
             releaseEditorJoystick()
             val cancelPid = if (primaryPointerId != MotionEvent.INVALID_POINTER_ID) {
                 primaryPointerId
