@@ -2,7 +2,7 @@ use crate::pbr_shader::{
     LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_WGSL, PBR_TEXTURED_WGSL,
 };
 use crate::postfx_pass::{
-    AO_BLUR_WGSL, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, GTAO_WGSL, POSTFX_FAST_WGSL, POSTFX_WGSL,
+    AO_BLUR_WGSL, AO_DEPTH_WGSL, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, GTAO_WGSL, POSTFX_FAST_WGSL, POSTFX_WGSL,
     VOLUMETRIC_BLUR_WGSL, VOLUMETRIC_MARCH_WGSL,
 };
 use crate::shader::compile_wgsl;
@@ -206,8 +206,10 @@ pub fn collect_core_shader_stats() -> Vec<ShaderSpvStats> {
         ("pbr_textured", PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr"),
         ("shadow", LIVE_SHADOW_WGSL, "vs_shadow", "fs_shadow"),
         ("shadow_alpha", LIVE_SHADOW_ALPHA_WGSL, "vs_shadow_alpha", "fs_shadow_alpha"),
+        ("ao_depth", AO_DEPTH_WGSL, "vs_ao", "fs_ao_depth"),
         ("gtao", GTAO_WGSL, "vs_ao", "fs_gtao"),
-        ("ao_blur", AO_BLUR_WGSL, "vs_ao", "fs_ao_blur"),
+        ("ao_blur_h", AO_BLUR_WGSL, "vs_ao", "fs_ao_blur_h"),
+        ("ao_blur_v", AO_BLUR_WGSL, "vs_ao", "fs_ao_blur_v"),
         ("volumetric_march", VOLUMETRIC_MARCH_WGSL, "vs_vol", "fs_vol_march"),
         ("volumetric_blur", VOLUMETRIC_BLUR_WGSL, "vs_vol", "fs_vol_blur"),
         ("bloom_down", BLOOM_DOWN_WGSL, "vs_bloom", "fs_bloom_down"),

@@ -1,9 +1,9 @@
 use crate::color_picker::{ColorTarget, rgb_to_color32};
 use crate::icons;
 use crate::model::{
-    AreaLightShape, Joint3DKind, OccluderShapeKind,
-    BodyType3D, ColliderShapeKind, CullMode, MaterialProps, NodeKind, PostProcessSettings,
-    ShadingMode, TextureChannel, TextureFilterMode, TextureWrapMode, UiAnchor,
+    AnimationClipEntry, AreaLightShape, BodyType3D, ColliderShapeKind, CullMode, Joint3DKind,
+    MaterialProps, NodeKind, OccluderShapeKind, PostProcessSettings, ShadingMode, TextureChannel,
+    TextureFilterMode, TextureWrapMode, UiAnchor,
 };
 use crate::studio::{BbeStudioUi, BottomTab, ScriptTab};
 use crate::theme::{Palette, apply_input_visuals};
@@ -267,42 +267,244 @@ pub fn render_properties_card_with_all_assets(
                     (rect.width() - pad_f).max(40.0),
                     (rect.height() - pad_f).max(40.0),
                 ));
-                Frame::new()
-                    .fill(Palette::BG_INPUT)
-                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(7, 3))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            let reserve = if studio.properties_filter.is_empty() {
-                                2.0
-                            } else {
-                                18.0
-                            };
-                            ui.add(
-                                egui::TextEdit::singleline(&mut studio.properties_filter)
-                                    .frame(false)
-                                    .font(FontId::proportional(10.0))
-                                    .hint_text("Filter Properties...")
-                                    .desired_width((ui.available_width() - reserve).max(40.0)),
-                            );
-                            if !studio.properties_filter.is_empty()
-                                && ui
-                                    .add(
-                                        Button::new(
-                                            RichText::new(icons::X)
-                                                .size(10.5)
-                                                .color(Palette::TEXT_MUTED),
+                let single_sel_id = if studio.scene.selected_ids.len() <= 1 {
+                    studio
+                        .selected_node_id
+                        .filter(|id| studio.scene.node_by_id(*id).is_some())
+                } else {
+                    None
+                };
+                let can_add_component = single_sel_id
+                    .and_then(|id| studio.scene.node_by_id(id))
+                    .is_some_and(|n| !matches!(n.kind, NodeKind::Environment | NodeKind::Script));
+                let mut toggle_comp: Option<&'static str> = None;
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    let plus_reserve = if can_add_component { 28.0 } else { 0.0 };
+                    let filter_w = (ui.available_width() - plus_reserve).max(60.0);
+                    Frame::new()
+                        .fill(Palette::BG_INPUT)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(7, 3))
+                        .show(ui, |ui| {
+                            ui.set_width((filter_w - 16.0).max(40.0));
+                            ui.horizontal(|ui| {
+                                let reserve = if studio.properties_filter.is_empty() {
+                                    2.0
+                                } else {
+                                    18.0
+                                };
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut studio.properties_filter)
+                                        .frame(false)
+                                        .font(FontId::proportional(10.0))
+                                        .hint_text("Filter Properties...")
+                                        .desired_width((ui.available_width() - reserve).max(36.0)),
+                                );
+                                if !studio.properties_filter.is_empty()
+                                    && ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(icons::X)
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_MUTED),
+                                            )
+                                            .frame(false),
                                         )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                            {
-                                studio.properties_filter.clear();
-                            }
+                                        .clicked()
+                                {
+                                    studio.properties_filter.clear();
+                                }
+                            });
                         });
-                    });
+
+                    if can_add_component {
+                        let popup_id = ui.make_persistent_id("bbe_add_component_popup");
+                        let btn_resp = ui
+                            .add_sized(
+                                vec2(22.0, 22.0),
+                                Button::new(
+                                    RichText::new(icons::PLUS)
+                                        .size(12.0)
+                                        .color(Palette::TEXT_PRIMARY),
+                                )
+                                .fill(Palette::BG_SURFACE)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                                .corner_radius(CornerRadius::same(5)),
+                            )
+                            .on_hover_text("Add Component");
+                        if btn_resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(popup_id));
+                        }
+                        if let Some(sid) = single_sel_id {
+                            let (has_anim, is_anim_node, has_col, has_phys, has_audio_l) = studio
+                                .scene
+                                .node_by_id(sid)
+                                .map(|n| {
+                                    (
+                                        n.has_animation_player || n.kind == NodeKind::AnimationPlayer,
+                                        n.kind == NodeKind::AnimationPlayer,
+                                        n.collider.enabled && n.collider.shape != ColliderShapeKind::None,
+                                        n.physics.enabled,
+                                        n.audio_listener.active,
+                                    )
+                                })
+                                .unwrap_or((false, false, false, false, false));
+                            egui::popup_below_widget(
+                                ui,
+                                popup_id,
+                                &btn_resp,
+                                PopupCloseBehavior::CloseOnClick,
+                                |ui| {
+                                    ui.set_min_width(168.0);
+                                    ui.label(
+                                        RichText::new("Components")
+                                            .size(9.5)
+                                            .strong()
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                    ui.add_space(2.0);
+                                    let anim_lbl = if has_anim {
+                                        format!("{}  Animation Player", icons::CHECK)
+                                    } else {
+                                        format!("{}  Animation Player", icons::CLAPPERBOARD)
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !is_anim_node,
+                                            Button::new(
+                                                RichText::new(anim_lbl)
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        toggle_comp = Some("animation_player");
+                                    }
+                                    let col_lbl = if has_col {
+                                        format!("{}  Collider", icons::CHECK)
+                                    } else {
+                                        format!("{}  Collider", icons::BOX)
+                                    };
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(col_lbl)
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        toggle_comp = Some("collider");
+                                    }
+                                    let phys_lbl = if has_phys {
+                                        format!("{}  Physics Body", icons::CHECK)
+                                    } else {
+                                        format!("{}  Physics Body", icons::ACTIVITY)
+                                    };
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(phys_lbl)
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        toggle_comp = Some("physics");
+                                    }
+                                    let aud_lbl = if has_audio_l {
+                                        format!("{}  Audio Listener", icons::CHECK)
+                                    } else {
+                                        format!("{}  Audio Listener", icons::VOLUME_2)
+                                    };
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(aud_lbl)
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        toggle_comp = Some("audio_listener");
+                                    }
+                                },
+                            );
+                        }
+                    }
+                });
+
+                if let (Some(comp), Some(sid)) = (toggle_comp, single_sel_id) {
+                    studio.push_undo();
+                    match comp {
+                        "animation_player" => {
+                            let new_id = studio.scene.generate_unique_anim_id();
+                            if let Some(n) = studio.scene.node_by_id_mut(sid) {
+                                n.has_animation_player = !n.has_animation_player;
+                                if n.has_animation_player && n.animation_player.clips.is_empty() {
+                                    let mut clip = AnimationClipEntry::new_empty(new_id, "Idle");
+                                    clip.duration_secs = clip.frame_count as f32 / (clip.fps.max(1) as f32);
+                                    n.animation_player.active_clip = clip.name.clone();
+                                    n.animation_player.clips.push(clip);
+                                }
+                                let state = if n.has_animation_player { "Attached" } else { "Removed" };
+                                let nname = n.name.clone();
+                                studio.log_info(format!("{state} Animation Player on '{nname}'"));
+                            }
+                        }
+                        "collider" => {
+                            if let Some(n) = studio.scene.node_by_id_mut(sid) {
+                                let currently_on =
+                                    n.collider.enabled && n.collider.shape != ColliderShapeKind::None;
+                                if currently_on {
+                                    n.collider.enabled = false;
+                                } else {
+                                    n.collider.enabled = true;
+                                    if n.collider.shape == ColliderShapeKind::None {
+                                        n.collider.shape = match n.kind {
+                                            NodeKind::Sphere => ColliderShapeKind::Sphere,
+                                            NodeKind::Capsule => ColliderShapeKind::Capsule,
+                                            NodeKind::Cylinder => ColliderShapeKind::Cylinder,
+                                            NodeKind::Plane => ColliderShapeKind::Plane,
+                                            NodeKind::Mesh3D | NodeKind::Node3D => ColliderShapeKind::Model,
+                                            _ => ColliderShapeKind::Box,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        "physics" => {
+                            if let Some(n) = studio.scene.node_by_id_mut(sid) {
+                                n.physics.enabled = !n.physics.enabled;
+                                if n.physics.enabled && !n.collider.enabled {
+                                    n.collider.enabled = true;
+                                    if n.collider.shape == ColliderShapeKind::None {
+                                        n.collider.shape = ColliderShapeKind::Box;
+                                    }
+                                }
+                            }
+                        }
+                        "audio_listener" => {
+                            if let Some(n) = studio.scene.node_by_id_mut(sid) {
+                                n.audio_listener.active = !n.audio_listener.active;
+                            }
+                        }
+                        _ => {}
+                    }
+                    studio.dirty = true;
+                    studio.bump_scene_revision();
+                }
                 let filter_active = !studio.properties_filter.trim().is_empty();
                 ui.ctx().data_mut(|d| {
                     d.insert_temp(Id::new("bbe_properties_filter_active"), filter_active)
@@ -340,6 +542,7 @@ pub fn render_properties_card_with_all_assets(
                     return;
                 };
 
+                let physics_layer_names = studio.project_settings.normalized_layer_names();
                 let Some(kind) = studio.scene.node_by_id(sel_id).map(|n| n.kind) else {
                     ui.label(
                         RichText::new("Selected node no longer exists.")
@@ -364,6 +567,9 @@ pub fn render_properties_card_with_all_assets(
                 let mut pending_color_picker: Option<(String, ColorTarget, [f32; 3])> = None;
                 let mut pending_reparent: Option<u32> = None;
                 let mut activate_camera_id: Option<u32> = None;
+                let mut add_anim_clip = false;
+                let mut delete_anim_clip_id: Option<String> = None;
+                let mut open_animator_mode: Option<bool> = None;
                 let identity_open = !filter.is_empty()
                     || ui.ctx().data(|d| {
                         d.get_temp::<bool>(Id::new(("bbe_prop_sec", "prop_sec_identity")))
@@ -406,14 +612,6 @@ pub fn render_properties_card_with_all_assets(
                                     &mut pending_color_picker,
                                 ));
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
-                                    track.merge(render_extended_3d_node_sections(
-                                        ui,
-                                        split_x,
-                                        sel_id,
-                                        node,
-                                        &filter,
-                                    ));
-
                                     track.merge(render_identity_section(
                                         ui,
                                         split_x,
@@ -2157,6 +2355,20 @@ pub fn render_properties_card_with_all_assets(
                                                     ) {
                                                         t.mark_discrete();
                                                     }
+                                                    if node.collider.enabled
+                                                        && node.collider.shape
+                                                            != ColliderShapeKind::None
+                                                    {
+                                                        kv_row(ui, split_x, "Selection Outline", |ui| {
+                                                            ui.label(
+                                                                RichText::new("Active (Green)")
+                                                                    .size(9.5)
+                                                                    .color(Color32::from_rgb(
+                                                                        86, 224, 132,
+                                                                    )),
+                                                            );
+                                                        });
+                                                    }
                                                 }
                                                 if matches_filter(&filter, "Shape") {
                                                     kv_row(ui, split_x, "Shape", |ui| {
@@ -2319,17 +2531,42 @@ pub fn render_properties_card_with_all_assets(
                                                 if matches_filter(&filter, "Collision Layer")
                                                     || matches_filter(&filter, "Layer")
                                                 {
+                                                    let cur_layer = node.collider.collision_layer.clamp(1, 32);
+                                                    let cur_label = if (1..=(physics_layer_names.len() as u32)).contains(&cur_layer) {
+                                                        format!("{}: {}", cur_layer, physics_layer_names[(cur_layer - 1) as usize])
+                                                    } else {
+                                                        format!("Layer {}", cur_layer)
+                                                    };
                                                     kv_row(ui, split_x, "Collision Layer", |ui| {
-                                                        t.drag(ui.add_sized(
-                                                            vec2(
-                                                                ui.available_width().max(44.0),
-                                                                19.0,
-                                                            ),
-                                                            DragValue::new(
-                                                                &mut node.collider.collision_layer,
-                                                            )
-                                                            .range(1..=32),
-                                                        ));
+                                                        let avail = ui.available_width().max(64.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                                            ComboBox::from_id_salt(("collider_layer_combo", sel_id))
+                                                                .width((avail - 34.0).max(48.0))
+                                                                .selected_text(cur_label)
+                                                                .show_ui(ui, |ui| {
+                                                                    for (idx, lname) in physics_layer_names.iter().enumerate() {
+                                                                        let num = (idx + 1) as u32;
+                                                                        if ui
+                                                                            .selectable_value(
+                                                                                &mut node.collider.collision_layer,
+                                                                                num,
+                                                                                format!("{}: {}", num, lname),
+                                                                            )
+                                                                            .changed()
+                                                                        {
+                                                                            t.mark_discrete();
+                                                                        }
+                                                                    }
+                                                                });
+                                                            t.drag(ui.add_sized(
+                                                                vec2(30.0, 19.0),
+                                                                DragValue::new(
+                                                                    &mut node.collider.collision_layer,
+                                                                )
+                                                                .range(1..=32),
+                                                            ));
+                                                        });
                                                     });
                                                 }
                                                 if matches_filter(&filter, "Collision Mask")
@@ -3518,6 +3755,29 @@ pub fn render_properties_card_with_all_assets(
                                         ));
                                     }
 
+                                    track.merge(render_extended_3d_node_sections(
+                                        ui,
+                                        split_x,
+                                        sel_id,
+                                        node,
+                                        &filter,
+                                    ));
+
+                                    if node.has_animation_player
+                                        || kind == NodeKind::AnimationPlayer
+                                    {
+                                        track.merge(render_animation_player_component_section(
+                                            ui,
+                                            split_x,
+                                            sel_id,
+                                            node,
+                                            &filter,
+                                            &mut add_anim_clip,
+                                            &mut delete_anim_clip_id,
+                                            &mut open_animator_mode,
+                                        ));
+                                    }
+
                                     track.merge(render_identity_section(
                                         ui,
                                         split_x,
@@ -3577,6 +3837,55 @@ pub fn render_properties_card_with_all_assets(
                 if trigger_burst {
                     studio.particle_burst_timer = 1.0;
                     studio.log_info(format!("Triggered particle burst on node #{sel_id}"));
+                }
+                if add_anim_clip {
+                    studio.push_undo();
+                    let new_id = studio.scene.generate_unique_anim_id();
+                    if let Some(n) = studio.scene.node_by_id_mut(sel_id) {
+                        let idx = n.animation_player.clips.len() + 1;
+                        let name = format!("Clip_{idx}");
+                        let mut clip = AnimationClipEntry::new_empty(new_id.clone(), &name);
+                        clip.duration_secs = clip.frame_count as f32 / (clip.fps.max(1) as f32);
+                        n.animation_player.active_clip = clip.name.clone();
+                        n.animation_player.clips.push(clip);
+                        studio.dirty = true;
+                        studio.bump_scene_revision();
+                        studio.log_info(format!("Created animation '{name}' ({new_id})"));
+                    }
+                }
+                if let Some(del_id) = delete_anim_clip_id {
+                    studio.push_undo();
+                    if let Some(n) = studio.scene.node_by_id_mut(sel_id) {
+                        let removed_name = n
+                            .animation_player
+                            .clips
+                            .iter()
+                            .find(|c| c.id == del_id)
+                            .map(|c| c.name.clone());
+                        n.animation_player.clips.retain(|c| c.id != del_id);
+                        if removed_name.as_deref() == Some(n.animation_player.active_clip.as_str()) {
+                            n.animation_player.active_clip = n
+                                .animation_player
+                                .clips
+                                .first()
+                                .map(|c| c.name.clone())
+                                .unwrap_or_default();
+                        }
+                        studio.dirty = true;
+                        studio.bump_scene_revision();
+                        studio.log_info(format!(
+                            "Deleted animation clip ({del_id}); ID permanently retired"
+                        ));
+                    }
+                }
+                if let Some(split_mode) = open_animator_mode {
+                    if split_mode {
+                        studio.animator_split_mode = true;
+                        studio.animator_fullscreen = false;
+                    } else {
+                        studio.bottom_expanded = true;
+                        studio.bottom_tab = BottomTab::Animator;
+                    }
                 }
                 if let Some(ui_kind) = quick_add_ui {
                     studio.add_node_and_select(ui_kind);
@@ -3776,64 +4085,7 @@ fn render_extended_3d_node_sections(
                 t
             }));
         }
-        NodeKind::AnimationPlayer => {
-            track.merge(section_bar(ui, "prop_sec_anim_player", "Animation Player", true, |ui| {
-                let mut t = EditTrack::default();
-                if matches_filter(filter, "Active Clip") {
-                    kv_row(ui, split_x, "Active Clip", |ui| {
-                        let sel_label = if node.animation_player.active_clip.is_empty() {
-                            "(None)"
-                        } else {
-                            node.animation_player.active_clip.as_str()
-                        };
-                        ComboBox::from_id_salt(("anim_active_clip", sel_id))
-                            .selected_text(sel_label)
-                            .width(ui.available_width().max(48.0))
-                            .show_ui(ui, |ui| {
-                                for clip in &node.animation_player.clips {
-                                    let lbl = format!("{} ({:.2}s)", clip.name, clip.duration_secs);
-                                    if ui
-                                        .selectable_value(
-                                            &mut node.animation_player.active_clip,
-                                            clip.name.clone(),
-                                            lbl,
-                                        )
-                                        .changed()
-                                    {
-                                        t.mark_discrete();
-                                    }
-                                }
-                            });
-                    });
-                }
-                if matches_filter(filter, "Autoplay") {
-                    if kv_checkbox_row(ui, split_x, "Autoplay", &mut node.animation_player.autoplay) {
-                        t.mark_discrete();
-                    }
-                }
-                if matches_filter(filter, "Looping") {
-                    if kv_checkbox_row(ui, split_x, "Looping", &mut node.animation_player.looping) {
-                        t.mark_discrete();
-                    }
-                }
-                if matches_filter(filter, "Speed Scale") {
-                    t.merge(kv_drag_row(ui, split_x, "Speed Scale", &mut node.animation_player.speed_scale, 0.0..=5.0, 0.05, 2, "x"));
-                }
-                if matches_filter(filter, "Blend Time") {
-                    t.merge(kv_drag_row(ui, split_x, "Blend Time", &mut node.animation_player.blend_time, 0.0..=2.0, 0.02, 2, "s"));
-                }
-                if matches_filter(filter, "Clips") {
-                    kv_row(ui, split_x, "Clips", |ui| {
-                        ui.label(
-                            RichText::new(format!("{} imported", node.animation_player.clips.len()))
-                                .size(11.0)
-                                .color(Palette::TEXT_SECONDARY),
-                        );
-                    });
-                }
-                t
-            }));
-        }
+
         NodeKind::CharacterBody3D => {
             track.merge(section_bar(ui, "prop_sec_char_body", "Character Body 3D", true, |ui| {
                 let mut t = EditTrack::default();
@@ -4185,6 +4437,240 @@ fn render_extended_3d_node_sections(
         _ => {}
     }
     track
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn render_animation_player_component_section(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    sel_id: u32,
+    node: &mut crate::model::SceneNode,
+    filter: &str,
+    add_anim_clip: &mut bool,
+    delete_anim_clip_id: &mut Option<String>,
+    open_animator_mode: &mut Option<bool>,
+) -> EditTrack {
+    let title = format!("Animation Player ({})", node.animation_player.clips.len());
+    section_bar(ui, "prop_sec_anim_player", &title, true, |ui| {
+        let mut t = EditTrack::default();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(format!("{} Open Animator", icons::CLAPPERBOARD))
+                            .size(9.5)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(vec2(0.0, 20.0)),
+                )
+                .clicked()
+            {
+                *open_animator_mode = Some(false);
+            }
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new(format!("{} Split View", icons::COLUMNS_2))
+                            .size(9.5)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                    .corner_radius(CornerRadius::same(5))
+                    .min_size(vec2(0.0, 20.0)),
+                )
+                .clicked()
+            {
+                *open_animator_mode = Some(true);
+            }
+        });
+        ui.add_space(3.0);
+        if matches_filter(filter, "Active Clip") || matches_filter(filter, "Animation") {
+            kv_row(ui, split_x, "Active Clip", |ui| {
+                let sel_label = if node.animation_player.active_clip.is_empty() {
+                    "(None)"
+                } else {
+                    node.animation_player.active_clip.as_str()
+                };
+                ComboBox::from_id_salt(("anim_active_clip", sel_id))
+                    .selected_text(sel_label)
+                    .width(ui.available_width().max(48.0))
+                    .show_ui(ui, |ui| {
+                        for clip in &node.animation_player.clips {
+                            let lbl = format!("{} ({:.2}s)", clip.name, clip.duration_secs);
+                            if ui
+                                .selectable_value(
+                                    &mut node.animation_player.active_clip,
+                                    clip.name.clone(),
+                                    lbl,
+                                )
+                                .changed()
+                            {
+                                t.mark_discrete();
+                            }
+                        }
+                    });
+            });
+        }
+        if matches_filter(filter, "Autoplay") {
+            if kv_checkbox_row(ui, split_x, "Autoplay", &mut node.animation_player.autoplay) {
+                t.mark_discrete();
+            }
+        }
+        if matches_filter(filter, "Looping") {
+            if kv_checkbox_row(ui, split_x, "Looping", &mut node.animation_player.looping) {
+                t.mark_discrete();
+            }
+        }
+        if matches_filter(filter, "Speed Scale") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Speed Scale",
+                &mut node.animation_player.speed_scale,
+                0.0..=5.0,
+                0.05,
+                2,
+                "x",
+            ));
+        }
+        if matches_filter(filter, "Blend Time") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Blend Time",
+                &mut node.animation_player.blend_time,
+                0.0..=2.0,
+                0.02,
+                2,
+                "s",
+            ));
+        }
+        if matches_filter(filter, "Clips") || matches_filter(filter, "Animation") {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Clips ({})", node.animation_player.clips.len()))
+                        .size(9.5)
+                        .strong()
+                        .color(Palette::TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(format!("{} New Clip", icons::PLUS))
+                                    .size(9.5)
+                                    .color(Palette::TEXT_PRIMARY),
+                            )
+                            .fill(Palette::BG_SURFACE)
+                            .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                            .corner_radius(CornerRadius::same(4))
+                            .min_size(vec2(0.0, 18.0)),
+                        )
+                        .clicked()
+                    {
+                        *add_anim_clip = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            if node.animation_player.clips.is_empty() {
+                ui.label(
+                    RichText::new("No animation clips yet.")
+                        .size(9.5)
+                        .color(Palette::TEXT_MUTED),
+                );
+            } else {
+                let mut select_clip: Option<String> = None;
+                for clip in &node.animation_player.clips {
+                    let is_active = node.animation_player.active_clip == clip.name;
+                    let fill = if is_active {
+                        Color32::from_rgb(33, 36, 45)
+                    } else {
+                        Palette::BG_INPUT
+                    };
+                    let stroke_col = if is_active {
+                        Color32::from_rgb(72, 78, 94)
+                    } else {
+                        Palette::BORDER
+                    };
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, stroke_col))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 2.0).max(40.0));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(&clip.name)
+                                                .size(10.0)
+                                                .color(if is_active {
+                                                    Palette::TEXT_PRIMARY
+                                                } else {
+                                                    Palette::TEXT_SECONDARY
+                                                }),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    select_clip = Some(clip.name.clone());
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add_sized(
+                                            vec2(16.0, 16.0),
+                                            Button::new(
+                                                RichText::new(icons::TRASH_2)
+                                                    .size(9.5)
+                                                    .color(Palette::TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Delete clip (retires ID permanently)")
+                                        .clicked()
+                                    {
+                                        *delete_anim_clip_id = Some(clip.id.clone());
+                                    }
+                                    let status = if clip.is_temp { "temp" } else { ".anim" };
+                                    ui.label(
+                                        RichText::new(format!("{}f · {status}", clip.frame_count))
+                                            .size(8.5)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                });
+                            });
+                            if !clip.id.is_empty() {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(format!("ID: {}", clip.id))
+                                            .size(8.5)
+                                            .color(Palette::TEXT_MUTED),
+                                    )
+                                    .selectable(false),
+                                );
+                            }
+                        });
+                    ui.add_space(2.0);
+                }
+                if let Some(name) = select_clip {
+                    node.animation_player.active_clip = name;
+                    t.mark_discrete();
+                }
+            }
+        }
+        t
+    })
 }
 
 fn render_identity_section(

@@ -81,6 +81,7 @@ pub struct StudioFrameOutput {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BottomTab {
     Output,
+    Animator,
     Assets,
     Script,
 }
@@ -361,6 +362,9 @@ pub struct BbeStudioUi {
     pub properties_minimized: bool,
     pub bottom_expanded: bool,
     pub bottom_tab: BottomTab,
+    pub animator: crate::animator::AnimatorState,
+    pub animator_split_mode: bool,
+    pub animator_fullscreen: bool,
     pub active_script_tab: ScriptTab,
     pub panel_layout: PanelLayoutState,
     pub dock: DockLayout,
@@ -510,6 +514,9 @@ impl BbeStudioUi {
             properties_minimized: false,
             bottom_expanded: false,
             bottom_tab: BottomTab::Script,
+            animator: crate::animator::AnimatorState::default(),
+            animator_split_mode: false,
+            animator_fullscreen: false,
             active_script_tab: ScriptTab::Main,
             panel_layout: PanelLayoutState::default(),
             dock: DockLayout::default(),
@@ -740,6 +747,14 @@ impl BbeStudioUi {
         }
         if self.playtest_running {
             self.stop_playtest(actions);
+            return true;
+        }
+        if self.animator_fullscreen {
+            self.animator_fullscreen = false;
+            return true;
+        }
+        if self.animator_split_mode {
+            self.animator_split_mode = false;
             return true;
         }
         if self.script_mode_active {
@@ -2426,6 +2441,10 @@ impl BbeStudioUi {
         }
         params.highlight_selected =
             self.settings.highlight_selected_outline && !self.playtest_running && !selected_is_env;
+        params.selected_has_collider = self
+            .selected_node_id
+            .and_then(|id| self.scene.node_by_id(id))
+            .is_some_and(|n| n.collider.enabled);
 
         params.playtest_foreground = self.is_playtest_foreground();
         params.scene_revision = self.scene_revision;
@@ -2803,7 +2822,7 @@ impl BbeStudioUi {
         self.render_status_bar(ctx, backend_label);
 
         let mut center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
-        let central_frame = if self.script_mode_active || self.workspace_mode == WorkspaceMode::Mode2D {
+        let central_frame = if self.script_mode_active || self.animator_fullscreen || self.workspace_mode == WorkspaceMode::Mode2D {
             Frame::new()
                 .fill(Palette::BG_DEEP)
                 .inner_margin(Margin::same(6))
@@ -2823,8 +2842,18 @@ impl BbeStudioUi {
         if self
             .dock
             .tick_animations(dt, self.settings.panel_animation_speed)
+            || self.animator.playing
         {
             ctx.request_repaint();
+        }
+        if (self.animator_split_mode || self.animator_fullscreen)
+            && self
+                .scene
+                .resolve_animation_player_node(self.selected_node_id)
+                .is_none()
+        {
+            self.animator_split_mode = false;
+            self.animator_fullscreen = false;
         }
         self.dock.bottom_expanded = self.bottom_expanded;
 
@@ -2836,6 +2865,72 @@ impl BbeStudioUi {
                 let mut area = ui.max_rect();
                 if self.ime_inset_px > 0.0 {
                     area.max.y = (area.max.y - self.ime_inset_px).max(area.min.y + 80.0);
+                }
+                if self.animator_fullscreen {
+                    self.panel_layout.active_splitter = None;
+                    self.gizmo_drag_start = None;
+                    center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
+                    last_vp_rect = area;
+                    crate::animator::render_animator_panel(self, ui, area, false);
+                    return;
+                }
+                if self.animator_split_mode {
+                    self.panel_layout.active_splitter = None;
+                    let gap = DockMetrics::GAP;
+                    let half_w = ((area.width() - gap) * 0.5).max(1.0);
+                    let vp_rect = Rect::from_min_size(area.min, vec2(half_w, area.height()));
+                    let anim_rect = Rect::from_min_max(
+                        pos2(vp_rect.right() + gap, area.top()),
+                        area.max,
+                    );
+                    last_vp_rect = vp_rect;
+                    let p = ui.painter();
+                    p.rect_filled(
+                        Rect::from_min_max(outer.min, pos2(outer.max.x, vp_rect.top())),
+                        CornerRadius::ZERO,
+                        Palette::BG_DEEP,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(pos2(outer.min.x, vp_rect.bottom()), outer.max),
+                        CornerRadius::ZERO,
+                        Palette::BG_DEEP,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(outer.min.x, vp_rect.top()),
+                            pos2(vp_rect.left(), vp_rect.bottom()),
+                        ),
+                        CornerRadius::ZERO,
+                        Palette::BG_DEEP,
+                    );
+                    p.rect_filled(
+                        Rect::from_min_max(
+                            pos2(vp_rect.right(), vp_rect.top()),
+                            pos2(outer.max.x, vp_rect.bottom()),
+                        ),
+                        CornerRadius::ZERO,
+                        Palette::BG_DEEP,
+                    );
+                    center_vp_px = Some(rect_to_px(vp_rect, screen_px, pixels_per_point));
+                    if !self.playtest_running {
+                        render_3d_viewport_overlay(
+                            self,
+                            ui,
+                            vp_rect,
+                            fps,
+                            backend_label,
+                            camera_yaw,
+                            camera_pitch,
+                            &mut actions,
+                        );
+                    }
+                    let _ = ui.interact(
+                        anim_rect,
+                        ui.id().with("bbe_animator_panel_sink"),
+                        Sense::click_and_drag(),
+                    );
+                    crate::animator::render_animator_panel(self, ui, anim_rect, true);
+                    return;
                 }
                 let (initial_dock_area, _, _, initial_zones) =
                     self.compute_effective_dock_layout(area);
@@ -2965,11 +3060,90 @@ impl BbeStudioUi {
         self.render_import_progress_overlay(ctx, last_vp_rect);
         self.render_hamburger_menu(ctx);
         self.render_modals(ctx, &mut actions);
+        self.flush_pending_anim_saves();
 
         StudioFrameOutput {
             viewport_rect_px,
             wants_keyboard: ctx.wants_keyboard_input(),
             actions,
+        }
+    }
+
+
+    pub fn flush_pending_anim_saves(&mut self) {
+        if !self.animator.pending_save_temp && self.animator.pending_save_named.is_none() {
+            return;
+        }
+        let Some(proj) = self.active_project.clone() else {
+            self.animator.pending_save_temp = false;
+            self.animator.pending_save_named = None;
+            return;
+        };
+        let Some(player_id) = self
+            .scene
+            .resolve_animation_player_node(self.selected_node_id)
+        else {
+            self.animator.pending_save_temp = false;
+            self.animator.pending_save_named = None;
+            return;
+        };
+        let anim_dir = self.storage.animations_dir(&proj);
+        if let Some(save_name) = self.animator.pending_save_named.take() {
+            let safe: String = save_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let file_stem = if safe.is_empty() { "clip".to_string() } else { safe };
+            let target_path = anim_dir.join(format!("{file_stem}.anim"));
+            if let Some(player) = self.scene.node_by_id_mut(player_id) {
+                let active_idx = player
+                    .animation_player
+                    .clips
+                    .iter()
+                    .position(|c| c.name == player.animation_player.active_clip)
+                    .unwrap_or(0);
+                if let Some(clip) = player.animation_player.clips.get_mut(active_idx)
+                {
+                    let old_temp = clip.file_path.clone();
+                    clip.is_temp = false;
+                    clip.file_path = Some(format!("assets/animations/{file_stem}.anim"));
+                    if clip.save_anim_file(&target_path).is_ok() {
+                        if let Some(old_rel) = old_temp {
+                            if old_rel.contains(".temp_") {
+                                let old_abs = self.storage.project_dir(&proj).join(old_rel);
+                                let _ = std::fs::remove_file(old_abs);
+                            }
+                        }
+                        self.log_info(format!("Saved animation to assets/animations/{file_stem}.anim"));
+                    }
+                }
+            }
+            self.animator.pending_save_temp = false;
+            return;
+        }
+        if self.animator.pending_save_temp {
+            self.animator.pending_save_temp = false;
+            if let Some(player) = self.scene.node_by_id_mut(player_id) {
+                let active_idx = player
+                    .animation_player
+                    .clips
+                    .iter()
+                    .position(|c| c.name == player.animation_player.active_clip)
+                    .unwrap_or(0);
+                if let Some(clip) = player.animation_player.clips.get_mut(active_idx)
+                {
+                    let rel = if let Some(ref existing) = clip.file_path {
+                        existing.clone()
+                    } else {
+                        let id_part = if clip.id.is_empty() { "clip" } else { clip.id.as_str() };
+                        let p = format!("assets/animations/.temp_{id_part}.anim");
+                        clip.file_path = Some(p.clone());
+                        p
+                    };
+                    let abs = self.storage.project_dir(&proj).join(rel);
+                    let _ = clip.save_anim_file(&abs);
+                }
+            }
         }
     }
 

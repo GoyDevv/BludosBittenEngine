@@ -1,5 +1,6 @@
 #![deny(warnings)]
 
+pub mod animator;
 mod bottom_dock;
 pub mod color_picker;
 pub mod dock;
@@ -15,6 +16,7 @@ pub mod studio;
 pub mod theme;
 pub mod viewport;
 
+pub use animator::{AnimatorState, AnimatorViewMode, apply_animator_pose_to_scene, capture_auto_keyframe_for_node};
 pub use color_picker::{
     ActiveColorPicker, ColorPickerOutcome, ColorTarget, ColorWheelPickerState, hsv_to_rgb,
     rgb_to_hsv,
@@ -1590,9 +1592,9 @@ mod tests {
         assert_eq!(obj.cull_mode, bbe_renderer::MaterialCullMode::Front);
 
         let ctx = egui::Context::default();
-        let _ = run_headless_frame(&mut studio, &ctx, [1280, 2400], 1.0);
+        let _ = run_headless_frame(&mut studio, &ctx, [1280, 3200], 1.0);
         let (_, full) =
-            run_headless_frame_with_events(&mut studio, &ctx, [1280, 2400], 1.0, Vec::new());
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 3200], 1.0, Vec::new());
         let mut texts = Vec::new();
         collect_shape_texts(&full.shapes, &mut texts);
         for expected in [
@@ -1774,4 +1776,209 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn animation_clip_ids_are_unique_permanent_and_retired_on_delete() {
+        let mut scene = SceneDocument::default_3d();
+        let root_id = scene.add_node_with_defaults(NodeKind::Node3D, None, false, false);
+        let bone_id = scene.add_node_with_defaults(NodeKind::Bone3D, Some(root_id), false, false);
+
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            let id = scene.generate_unique_anim_id();
+            assert!(id.starts_with("anm_"));
+            assert!(seen.insert(id.clone()), "collision detected: {id}");
+        }
+
+        let clip_id = scene.generate_unique_anim_id();
+        let clip = AnimationClipEntry::new_empty(clip_id.clone(), "Walk");
+        if let Some(root) = scene.node_by_id_mut(root_id) {
+            root.has_animation_player = true;
+            root.animation_player.active_clip = "Walk".to_string();
+            root.animation_player.clips.push(clip);
+        }
+
+        assert_eq!(scene.resolve_animation_player_node(Some(root_id)), Some(root_id));
+        assert_eq!(scene.resolve_animation_player_node(Some(bone_id)), Some(root_id));
+        assert!(scene.is_valid_anim_id_for_node(root_id, &clip_id));
+
+        if let Some(root) = scene.node_by_id_mut(root_id) {
+            root.animation_player.clips.retain(|c| c.id != clip_id);
+        }
+        assert!(!scene.is_valid_anim_id_for_node(root_id, &clip_id));
+        assert!(scene.occupied_anim_ids.contains(&clip_id));
+
+        for _ in 0..50 {
+            let next_id = scene.generate_unique_anim_id();
+            assert_ne!(next_id, clip_id);
+        }
+    }
+
+    #[test]
+    fn anim_file_save_load_roundtrip_and_sampling() {
+        let dir = temp_storage_dir("anim_roundtrip");
+        let anim_path = dir.join("walk.anim");
+        let mut clip = AnimationClipEntry::new_empty("anm_deadbeef".to_string(), "Walk");
+        clip.fps = 30;
+        clip.frame_count = 60;
+        clip.is_temp = false;
+        let mut track = AnimTrackData {
+            target_node_id: None,
+            target_name: "Torso".to_string(),
+            expanded: true,
+            keyframes: Vec::new(),
+        };
+        track.upsert_keyframe(AnimKeyframeData {
+            frame: 0,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            easing: AnimEasing::Linear,
+        });
+        track.upsert_keyframe(AnimKeyframeData {
+            frame: 30,
+            position: [0.0, 2.0, 0.0],
+            rotation_deg: [0.0, 90.0, 0.0],
+            scale: [2.0, 2.0, 2.0],
+            easing: AnimEasing::Linear,
+        });
+        clip.tracks.push(track);
+
+        clip.save_anim_file(&anim_path).expect("save .anim");
+        let loaded = AnimationClipEntry::load_anim_file(&anim_path).expect("load .anim");
+        assert_eq!(loaded.id, "anm_deadbeef");
+        assert_eq!(loaded.name, "Walk");
+        assert_eq!(loaded.frame_count, 60);
+        assert_eq!(loaded.tracks.len(), 1);
+        let (pos, rot, scl) = loaded.tracks[0].sample_at_frame(15.0).expect("sampled");
+        assert!((pos[1] - 1.0).abs() < 1e-4);
+        assert!((rot[1] - 45.0).abs() < 1e-4);
+        assert!((scl[0] - 1.5).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_collider_enables_green_outline_flag_and_properties_render() {
+        let root = temp_storage_dir("collider_green_outline");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let _ = studio.storage.create_project("ColAnimProj", "empty_3d");
+        studio.open_project("ColAnimProj");
+        let cube_id = studio.scene.add_node_with_defaults(NodeKind::Cube, None, false, false);
+        studio.scene.select_node(Some(cube_id));
+        studio.selected_node_id = Some(cube_id);
+
+        if let Some(n) = studio.scene.node_by_id_mut(cube_id) {
+            n.collider.enabled = true;
+            n.collider.shape = ColliderShapeKind::Box;
+            n.has_animation_player = true;
+            n.animation_player.clips.push(AnimationClipEntry::new_empty(
+                "anm_11223344".to_string(),
+                "Idle",
+            ));
+            n.animation_player.active_clip = "Idle".to_string();
+        }
+
+        let mut params = LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        assert!(params.selected_has_collider);
+
+        if let Some(n) = studio.scene.node_by_id_mut(cube_id) {
+            n.collider.enabled = false;
+        }
+        studio.sync_to_live_params(&mut params);
+        assert!(!params.selected_has_collider);
+
+        let ctx = egui::Context::default();
+        let _ = run_headless_frame(&mut studio, &ctx, [1280, 3200], 1.0);
+        let (_, full) =
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 3200], 1.0, Vec::new());
+        let mut texts = Vec::new();
+        collect_shape_texts(&full.shapes, &mut texts);
+        assert!(
+            texts.iter().any(|t| t.contains("Animation Player")),
+            "expected Animation Player section in Properties: {:?}",
+            texts
+        );
+        assert!(
+            texts.iter().any(|t| t.contains("anm_11223344")),
+            "expected permanent animation clip ID in Properties: {:?}",
+            texts
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+
+    #[test]
+    fn animator_bottom_tab_split_mode_fullscreen_and_autokey_work() {
+        let root = temp_storage_dir("animator_ui_e2e");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let _ = studio.storage.create_project("AnimProj", "empty_3d");
+        studio.open_project("AnimProj");
+
+        let rig_id = studio
+            .scene
+            .add_node_with_defaults(NodeKind::Node3D, None, false, false);
+        let bone_id = studio
+            .scene
+            .add_node_with_defaults(NodeKind::Bone3D, Some(rig_id), false, false);
+        if let Some(b) = studio.scene.node_by_id_mut(bone_id) {
+            b.name = "Torso".to_string();
+        }
+        let cid = studio.scene.generate_unique_anim_id();
+        if let Some(r) = studio.scene.node_by_id_mut(rig_id) {
+            r.name = "HeroRig".to_string();
+            r.has_animation_player = true;
+            r.animation_player.active_clip = "Idle".to_string();
+            r.animation_player
+                .clips
+                .push(AnimationClipEntry::new_empty(cid, "Idle"));
+        }
+
+        studio.scene.select_node(Some(bone_id));
+        studio.selected_node_id = Some(bone_id);
+        studio.bottom_expanded = true;
+        studio.bottom_tab = BottomTab::Animator;
+
+        let ctx = egui::Context::default();
+        let (_, dock_full) =
+            run_headless_frame_with_events(&mut studio, &ctx, [1280, 720], 1.0, Vec::new());
+        let mut dock_texts = Vec::new();
+        collect_shape_texts(&dock_full.shapes, &mut dock_texts);
+        assert!(
+            dock_texts.iter().any(|t| t.contains("Animator")),
+            "expected Animator tab in bottom dock: {:?}",
+            dock_texts
+        );
+        assert!(
+            dock_texts.iter().any(|t| t.contains("DopeSheet")),
+            "expected DopeSheet pill in Animator: {:?}",
+            dock_texts
+        );
+
+        studio.animator_split_mode = true;
+        let split_out = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);
+        let vp_px = split_out.viewport_rect_px.expect("split viewport rect");
+        assert!(vp_px[2] > 500.0 && vp_px[2] < 700.0, "expected ~50% width viewport, got {:?}", vp_px);
+
+        if let Some(b) = studio.scene.node_by_id_mut(bone_id) {
+            b.transform.position = [1.0, 2.0, 3.0];
+        }
+        studio.animator.current_frame = 10.0;
+        assert!(capture_auto_keyframe_for_node(&mut studio, bone_id));
+        studio.flush_pending_anim_saves();
+
+        studio.animator.playing = true;
+        assert!(studio.animator.tick(0.5, 30, 60));
+        assert!((studio.animator.current_frame - 25.0).abs() < 1e-3);
+
+        studio.animator_fullscreen = true;
+        studio.animator_split_mode = false;
+        let fs_out = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);
+        assert_eq!(fs_out.viewport_rect_px, Some([0.0, 0.0, 0.0, 0.0]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
 }

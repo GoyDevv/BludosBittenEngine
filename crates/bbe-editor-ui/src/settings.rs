@@ -1,6 +1,6 @@
 use crate::icons;
 use crate::modal::show_draggable_modal;
-use crate::model::ProjectSettings;
+use crate::model::{PHYSICS_LAYER_COUNT, ProjectSettings};
 use crate::theme::{Palette, apply_input_visuals};
 use egui::{
     Align, Button, ComboBox, CornerRadius, DragValue, FontId, Frame, Layout, Margin, Rect,
@@ -420,6 +420,8 @@ pub fn project_category_is_modified(ps: &ProjectSettings, category: SettingsCate
                 || ps.fixed_timestep_hz != d.fixed_timestep_hz
                 || ps.default_colliders_on_primitives != d.default_colliders_on_primitives
                 || ps.ccd_default != d.ccd_default
+                || ps.normalized_layer_names() != d.normalized_layer_names()
+                || ps.physics_collision_matrix != d.physics_collision_matrix
         }
         _ => false,
     }
@@ -447,6 +449,8 @@ pub fn reset_project_category(ps: &mut ProjectSettings, category: SettingsCatego
             ps.fixed_timestep_hz = d.fixed_timestep_hz;
             ps.default_colliders_on_primitives = d.default_colliders_on_primitives;
             ps.ccd_default = d.ccd_default;
+            ps.physics_layer_names = d.physics_layer_names;
+            ps.physics_collision_matrix = d.physics_collision_matrix;
         }
         _ => return false,
     }
@@ -1252,6 +1256,164 @@ fn render_project_category_content(
                 &mut project_settings.ccd_default,
                 d.ccd_default,
             );
+
+            project_settings.ensure_physics_layers_initialized();
+            render_section_header(ui, "Physics Layers");
+            let avail_w = ui.available_width().max(220.0);
+            let col_w = ((avail_w - 8.0) * 0.5).max(100.0);
+            for pair in 0..(PHYSICS_LAYER_COUNT / 2) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for offset in 0..2 {
+                        let idx = pair * 2 + offset;
+                        ui.allocate_ui_with_layout(
+                            vec2(col_w, 24.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    RichText::new(format!("L{}", idx + 1))
+                                        .size(10.0)
+                                        .strong()
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                                apply_input_visuals(ui);
+                                let resp = ui.add_sized(
+                                    vec2((col_w - 26.0).max(60.0), 21.0),
+                                    TextEdit::singleline(
+                                        &mut project_settings.physics_layer_names[idx],
+                                    )
+                                    .font(FontId::proportional(11.0))
+                                    .hint_text(format!("Layer {}", idx + 1)),
+                                );
+                                if resp.changed() {
+                                    changed = true;
+                                }
+                            },
+                        );
+                    }
+                });
+            }
+
+            render_section_header(ui, "Layer Collision Matrix");
+            let names = project_settings.normalized_layer_names();
+            let cell = 20.0_f32;
+            let gap = 3.0_f32;
+            let label_w = 88.0_f32;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_space(label_w + 4.0);
+                for col in (0..PHYSICS_LAYER_COUNT).rev() {
+                    let (hdr_rect, hdr_resp) =
+                        ui.allocate_exact_size(vec2(cell, 18.0), Sense::hover());
+                    ui.painter().text(
+                        hdr_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        format!("{}", col + 1),
+                        FontId::proportional(9.5),
+                        if hdr_resp.hovered() {
+                            Palette::TEXT_PRIMARY
+                        } else {
+                            Palette::TEXT_MUTED
+                        },
+                    );
+                    hdr_resp.on_hover_text(format!("Layer {}: {}", col + 1, names[col]));
+                }
+            });
+            for row in 0..PHYSICS_LAYER_COUNT {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    let (lbl_rect, lbl_resp) =
+                        ui.allocate_exact_size(vec2(label_w, cell), Sense::hover());
+                    ui.painter().text(
+                        pos2(lbl_rect.right() - 4.0, lbl_rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("{}: {}", row + 1, names[row]),
+                        FontId::proportional(10.5),
+                        Palette::TEXT_SECONDARY,
+                    );
+                    lbl_resp.on_hover_text(format!("Layer {}: {}", row + 1, names[row]));
+                    for col in (row..PHYSICS_LAYER_COUNT).rev() {
+                        let enabled = project_settings.layers_collide(row, col);
+                        let (box_rect, resp) =
+                            ui.allocate_exact_size(vec2(cell, cell), Sense::click());
+                        let fill = if enabled {
+                            Palette::TEXT_PRIMARY
+                        } else if resp.hovered() {
+                            Palette::BG_ELEVATED
+                        } else {
+                            Palette::BG_SURFACE
+                        };
+                        let stroke = if resp.hovered() {
+                            Stroke::new(1.2_f32, Palette::TEXT_PRIMARY)
+                        } else {
+                            Stroke::new(1.0_f32, Palette::BORDER)
+                        };
+                        ui.painter().rect(
+                            box_rect,
+                            CornerRadius::same(3),
+                            fill,
+                            stroke,
+                            egui::StrokeKind::Inside,
+                        );
+                        if enabled {
+                            let c = box_rect.center();
+                            ui.painter().line_segment(
+                                [pos2(c.x - 4.0, c.y + 0.5), pos2(c.x - 1.0, c.y + 3.5)],
+                                Stroke::new(1.7_f32, Palette::BG_DEEP),
+                            );
+                            ui.painter().line_segment(
+                                [pos2(c.x - 1.0, c.y + 3.5), pos2(c.x + 4.5, c.y - 3.5)],
+                                Stroke::new(1.7_f32, Palette::BG_DEEP),
+                            );
+                        }
+                        if resp.clicked() {
+                            project_settings.set_layers_collide(row, col, !enabled);
+                            changed = true;
+                        }
+                        resp.on_hover_text(format!(
+                            "{} x {}: {}",
+                            names[row],
+                            names[col],
+                            if enabled { "Collide" } else { "Ignore" }
+                        ));
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add_space(label_w + 4.0);
+                let disable_btn = ui.add_sized(
+                    vec2(82.0, 22.0),
+                    Button::new(
+                        RichText::new("Disable All")
+                            .size(10.5)
+                            .color(Palette::TEXT_SECONDARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .corner_radius(CornerRadius::same(4)),
+                );
+                if disable_btn.clicked() {
+                    project_settings.set_all_layer_collisions(false);
+                    changed = true;
+                }
+                let enable_btn = ui.add_sized(
+                    vec2(82.0, 22.0),
+                    Button::new(
+                        RichText::new("Enable All")
+                            .size(10.5)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_ELEVATED)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                    .corner_radius(CornerRadius::same(4)),
+                );
+                if enable_btn.clicked() {
+                    project_settings.set_all_layer_collisions(true);
+                    changed = true;
+                }
+            });
         }
         SettingsCategory::Export => {
             ui.add_space(4.0);
