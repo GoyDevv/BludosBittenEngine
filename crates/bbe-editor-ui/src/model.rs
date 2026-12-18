@@ -1557,6 +1557,38 @@ fn default_sdfgi_update_interval_ms() -> u32 {
     200
 }
 
+fn default_sdfgi_rays_per_probe() -> u32 {
+    40
+}
+
+fn default_sdfgi_normal_bias() -> f32 {
+    0.25
+}
+
+fn default_sdfgi_view_bias() -> f32 {
+    0.15
+}
+
+fn default_sdfgi_bleed_reduction() -> f32 {
+    0.85
+}
+
+fn default_sdfgi_sky_bounce() -> f32 {
+    1.0
+}
+
+fn default_sdfgi_emissive_boost() -> f32 {
+    1.25
+}
+
+fn default_sdfgi_probe_relocation() -> bool {
+    true
+}
+
+fn default_sdfgi_glossy_steps() -> u32 {
+    6
+}
+
 
 fn default_sdf_resolution() -> u32 {
     32
@@ -1673,6 +1705,22 @@ pub struct SdfgiSettings {
     pub volume_extent: f32,
     #[serde(default = "default_sdfgi_update_interval_ms")]
     pub update_interval_ms: u32,
+    #[serde(default = "default_sdfgi_rays_per_probe")]
+    pub rays_per_probe: u32,
+    #[serde(default = "default_sdfgi_normal_bias")]
+    pub normal_bias: f32,
+    #[serde(default = "default_sdfgi_view_bias")]
+    pub view_bias: f32,
+    #[serde(default = "default_sdfgi_bleed_reduction")]
+    pub bleed_reduction: f32,
+    #[serde(default = "default_sdfgi_sky_bounce")]
+    pub sky_bounce: f32,
+    #[serde(default = "default_sdfgi_emissive_boost")]
+    pub emissive_boost: f32,
+    #[serde(default = "default_sdfgi_probe_relocation")]
+    pub probe_relocation: bool,
+    #[serde(default = "default_sdfgi_glossy_steps")]
+    pub glossy_steps: u32,
 }
 
 impl Default for SdfgiSettings {
@@ -1689,6 +1737,14 @@ impl Default for SdfgiSettings {
             roughness_cutoff: default_sdfgi_roughness_cutoff(),
             volume_extent: default_sdfgi_volume_extent(),
             update_interval_ms: default_sdfgi_update_interval_ms(),
+            rays_per_probe: default_sdfgi_rays_per_probe(),
+            normal_bias: default_sdfgi_normal_bias(),
+            view_bias: default_sdfgi_view_bias(),
+            bleed_reduction: default_sdfgi_bleed_reduction(),
+            sky_bounce: default_sdfgi_sky_bounce(),
+            emissive_boost: default_sdfgi_emissive_boost(),
+            probe_relocation: default_sdfgi_probe_relocation(),
+            glossy_steps: default_sdfgi_glossy_steps(),
         }
     }
 }
@@ -1701,22 +1757,38 @@ impl SdfgiSettings {
                 self.voxel_resolution = 24;
                 self.probe_density = 6;
                 self.bounces = 2;
-                self.ao_strength = 0.45;
+                self.rays_per_probe = 24;
+                self.ao_strength = 0.28;
                 self.glossy_reflections = false;
                 self.roughness_cutoff = 0.25;
+                self.glossy_steps = 4;
                 self.volume_extent = 16.0;
                 self.update_interval_ms = 280;
+                self.normal_bias = 0.25;
+                self.view_bias = 0.15;
+                self.bleed_reduction = 0.85;
+                self.sky_bounce = 1.0;
+                self.emissive_boost = 1.25;
+                self.probe_relocation = true;
             }
             1 => {
                 self.preset = 1;
                 self.voxel_resolution = 28;
                 self.probe_density = 8;
                 self.bounces = 2;
-                self.ao_strength = 0.48;
+                self.rays_per_probe = 32;
+                self.ao_strength = 0.32;
                 self.glossy_reflections = false;
                 self.roughness_cutoff = 0.30;
+                self.glossy_steps = 4;
                 self.volume_extent = 18.0;
                 self.update_interval_ms = 240;
+                self.normal_bias = 0.25;
+                self.view_bias = 0.15;
+                self.bleed_reduction = 0.85;
+                self.sky_bounce = 1.0;
+                self.emissive_boost = 1.25;
+                self.probe_relocation = true;
             }
             2 => {
                 self.preset = 2;
@@ -1724,10 +1796,18 @@ impl SdfgiSettings {
                 self.volume_extent = 28.0;
                 self.probe_density = 8;
                 self.bounces = 2;
-                self.ao_strength = 0.50;
+                self.rays_per_probe = 40;
+                self.ao_strength = 0.35;
                 self.glossy_reflections = false;
                 self.roughness_cutoff = 0.35;
+                self.glossy_steps = 6;
                 self.update_interval_ms = 200;
+                self.normal_bias = 0.25;
+                self.view_bias = 0.15;
+                self.bleed_reduction = 0.85;
+                self.sky_bounce = 1.0;
+                self.emissive_boost = 1.25;
+                self.probe_relocation = true;
             }
             3 => {
                 self.preset = 3;
@@ -1735,10 +1815,18 @@ impl SdfgiSettings {
                 self.volume_extent = 28.0;
                 self.probe_density = 10;
                 self.bounces = 2;
-                self.ao_strength = 0.56;
+                self.rays_per_probe = 48;
+                self.ao_strength = 0.38;
                 self.glossy_reflections = true;
                 self.roughness_cutoff = 0.35;
+                self.glossy_steps = 6;
                 self.update_interval_ms = 160;
+                self.normal_bias = 0.25;
+                self.view_bias = 0.15;
+                self.bleed_reduction = 0.88;
+                self.sky_bounce = 1.0;
+                self.emissive_boost = 1.25;
+                self.probe_relocation = true;
             }
             4 => {
                 self.preset = 4;
@@ -1746,10 +1834,18 @@ impl SdfgiSettings {
                 self.volume_extent = 28.0;
                 self.probe_density = 12;
                 self.bounces = 3;
-                self.ao_strength = 0.60;
+                self.rays_per_probe = 64;
+                self.ao_strength = 0.42;
                 self.glossy_reflections = true;
                 self.roughness_cutoff = 0.40;
+                self.glossy_steps = 8;
                 self.update_interval_ms = 120;
+                self.normal_bias = 0.25;
+                self.view_bias = 0.15;
+                self.bleed_reduction = 0.90;
+                self.sky_bounce = 1.0;
+                self.emissive_boost = 1.25;
+                self.probe_relocation = true;
             }
             5 => {
                 self.preset = 5;
@@ -1757,10 +1853,18 @@ impl SdfgiSettings {
                 self.volume_extent = 28.0;
                 self.probe_density = 16;
                 self.bounces = 3;
-                self.ao_strength = 0.65;
+                self.rays_per_probe = 80;
+                self.ao_strength = 0.45;
                 self.glossy_reflections = true;
                 self.roughness_cutoff = 0.45;
+                self.glossy_steps = 8;
                 self.update_interval_ms = 80;
+                self.normal_bias = 0.25;
+                self.view_bias = 0.15;
+                self.bleed_reduction = 0.92;
+                self.sky_bounce = 1.0;
+                self.emissive_boost = 1.25;
+                self.probe_relocation = true;
             }
             6 => {
                 self.preset = 6;
@@ -1768,10 +1872,18 @@ impl SdfgiSettings {
                 self.volume_extent = 28.0;
                 self.probe_density = 16;
                 self.bounces = 3;
-                self.ao_strength = 0.72;
+                self.rays_per_probe = 112;
+                self.ao_strength = 0.48;
                 self.glossy_reflections = true;
                 self.roughness_cutoff = 0.48;
+                self.glossy_steps = 10;
                 self.update_interval_ms = 66;
+                self.normal_bias = 0.25;
+                self.view_bias = 0.15;
+                self.bleed_reduction = 0.94;
+                self.sky_bounce = 1.0;
+                self.emissive_boost = 1.25;
+                self.probe_relocation = true;
             }
             7 => {
                 self.preset = 7;
@@ -1779,10 +1891,18 @@ impl SdfgiSettings {
                 self.volume_extent = 28.0;
                 self.probe_density = 20;
                 self.bounces = 4;
-                self.ao_strength = 0.78;
+                self.rays_per_probe = 160;
+                self.ao_strength = 0.50;
                 self.glossy_reflections = true;
                 self.roughness_cutoff = 0.50;
+                self.glossy_steps = 12;
                 self.update_interval_ms = 50;
+                self.normal_bias = 0.25;
+                self.view_bias = 0.15;
+                self.bleed_reduction = 0.95;
+                self.sky_bounce = 1.0;
+                self.emissive_boost = 1.25;
+                self.probe_relocation = true;
             }
             _ => {
                 self.preset = 8;
@@ -1791,13 +1911,13 @@ impl SdfgiSettings {
     }
 
     pub fn estimated_vram_kb(&self) -> f32 {
-        let vx = self.voxel_resolution.clamp(12, 96) as u64;
-        let vy = (((vx as u32) * 3) / 4).clamp(10, 72) as u64;
+        let vx = self.voxel_resolution.clamp(12, 128) as u64;
+        let vy = (((vx as u32) * 3) / 4).clamp(10, 96) as u64;
         let vz = vx;
-        let px = self.probe_density.clamp(4, 20) as u64;
-        let py = (((px as u32) * 3) / 4).clamp(4, 15) as u64;
+        let px = self.probe_density.clamp(4, 24) as u64;
+        let py = (((px as u32) * 3) / 4).clamp(4, 18) as u64;
         let pz = px;
-        let bytes = vx * vy * vz * 5 + 2 * px * py * pz * 32;
+        let bytes = vx * vy * vz * 5 + 2 * px * py * pz * 40;
         (bytes as f32) / 1024.0
     }
 }
@@ -5072,25 +5192,28 @@ mod wave1d_tests {
         assert!(!s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.35).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 200);
-        assert!((s.estimated_vram_kb() - 144.0).abs() < 1e-3);
+        assert_eq!(s.rays_per_probe, 40);
+        assert!((s.estimated_vram_kb() - 150.0).abs() < 1e-3);
 
         s.apply_preset(0);
         assert_eq!(s.preset, 0);
         assert_eq!(s.voxel_resolution, 24);
         assert_eq!(s.probe_density, 6);
         assert_eq!(s.bounces, 2);
-        assert!((s.ao_strength - 0.45).abs() < 1e-6);
+        assert_eq!(s.rays_per_probe, 24);
+        assert!((s.ao_strength - 0.28).abs() < 1e-6);
         assert!(!s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.25).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 280);
-        assert!((s.estimated_vram_kb() - 59.625).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 61.875).abs() < 1e-3);
 
         s.apply_preset(1);
         assert_eq!(s.preset, 1);
         assert_eq!(s.voxel_resolution, 28);
         assert_eq!(s.probe_density, 8);
         assert_eq!(s.bounces, 2);
-        assert!((s.ao_strength - 0.48).abs() < 1e-6);
+        assert_eq!(s.rays_per_probe, 32);
+        assert!((s.ao_strength - 0.32).abs() < 1e-6);
         assert!(!s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.30).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 240);
@@ -5100,66 +5223,72 @@ mod wave1d_tests {
         assert_eq!(s.voxel_resolution, 32);
         assert_eq!(s.probe_density, 8);
         assert_eq!(s.bounces, 2);
-        assert!((s.ao_strength - 0.50).abs() < 1e-6);
+        assert_eq!(s.rays_per_probe, 40);
+        assert!((s.ao_strength - 0.35).abs() < 1e-6);
         assert!(!s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.35).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 200);
-        assert!((s.estimated_vram_kb() - 144.0).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 150.0).abs() < 1e-3);
 
         s.apply_preset(3);
         assert_eq!(s.preset, 3);
         assert_eq!(s.voxel_resolution, 40);
         assert_eq!(s.probe_density, 10);
         assert_eq!(s.bounces, 2);
-        assert!((s.ao_strength - 0.56).abs() < 1e-6);
+        assert_eq!(s.rays_per_probe, 48);
+        assert!((s.ao_strength - 0.38).abs() < 1e-6);
         assert!(s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.35).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 160);
-        assert!((s.estimated_vram_kb() - 278.125).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 289.0625).abs() < 1e-3);
 
         s.apply_preset(4);
         assert_eq!(s.preset, 4);
         assert_eq!(s.voxel_resolution, 48);
         assert_eq!(s.probe_density, 12);
         assert_eq!(s.bounces, 3);
-        assert!((s.ao_strength - 0.60).abs() < 1e-6);
+        assert_eq!(s.rays_per_probe, 64);
+        assert!((s.ao_strength - 0.42).abs() < 1e-6);
         assert!(s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.40).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 120);
-        assert!((s.estimated_vram_kb() - 486.0).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 506.25).abs() < 1e-3);
 
         s.apply_preset(5);
         assert_eq!(s.preset, 5);
         assert_eq!(s.voxel_resolution, 64);
         assert_eq!(s.probe_density, 16);
         assert_eq!(s.bounces, 3);
-        assert!((s.ao_strength - 0.65).abs() < 1e-6);
+        assert_eq!(s.rays_per_probe, 80);
+        assert!((s.ao_strength - 0.45).abs() < 1e-6);
         assert!(s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.45).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 80);
-        assert!((s.estimated_vram_kb() - 1152.0).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 1200.0).abs() < 1e-3);
 
         s.apply_preset(6);
         assert_eq!(s.preset, 6);
         assert_eq!(s.voxel_resolution, 80);
         assert_eq!(s.probe_density, 16);
         assert_eq!(s.bounces, 3);
-        assert!((s.ao_strength - 0.72).abs() < 1e-6);
+        assert_eq!(s.rays_per_probe, 112);
+        assert!((s.ao_strength - 0.48).abs() < 1e-6);
         assert!(s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.48).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 66);
-        assert!((s.estimated_vram_kb() - 2067.0).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 2115.0).abs() < 1e-3);
 
         s.apply_preset(7);
         assert_eq!(s.preset, 7);
         assert_eq!(s.voxel_resolution, 96);
         assert_eq!(s.probe_density, 20);
         assert_eq!(s.bounces, 4);
-        assert!((s.ao_strength - 0.78).abs() < 1e-6);
+        assert_eq!(s.rays_per_probe, 160);
+        assert!((s.ao_strength - 0.50).abs() < 1e-6);
         assert!(s.glossy_reflections);
         assert!((s.roughness_cutoff - 0.50).abs() < 1e-6);
         assert_eq!(s.update_interval_ms, 50);
-        assert!((s.estimated_vram_kb() - 3615.0).abs() < 1e-3);
+        assert!((s.estimated_vram_kb() - 3708.75).abs() < 1e-3);
 
         s.voxel_resolution = 20;
         s.probe_density = 5;
@@ -5167,7 +5296,7 @@ mod wave1d_tests {
         assert_eq!(s.preset, 8);
         assert_eq!(s.voxel_resolution, 20);
         assert_eq!(s.probe_density, 5);
-        let expected_custom = ((20_u64 * 15 * 20 * 5 + 2 * 5 * 4 * 5 * 32) as f32) / 1024.0;
+        let expected_custom = ((20_u64 * 15 * 20 * 5 + 2 * 5 * 4 * 5 * 40) as f32) / 1024.0;
         assert!((s.estimated_vram_kb() - expected_custom).abs() < 1e-3);
 
         s.apply_preset(99);

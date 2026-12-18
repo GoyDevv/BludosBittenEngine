@@ -195,6 +195,16 @@ fn evaluate_upper_sky(view_dir: Vec3, params: &AtmosphereParams) -> Vec3 {
         radiance += vec3_exp(-view_tau) * (params.sun_intensity * 0.6 * sun_disk);
     }
 
+    let moon_dir = -sun_dir;
+    if moon_dir.y > -0.05 && view_dir.y > -0.05 {
+        let cos_moon = view_dir.dot(moon_dir).clamp(-1.0, 1.0);
+        let moon_vis = smoothstep_f32(-0.05, 0.08, moon_dir.y) * smoothstep_f32(-0.04, 0.05, view_dir.y);
+        let moon_edge = smoothstep_f32(0.9986, 0.9992, cos_moon);
+        let moon_halo = cos_moon.max(0.0).powf(48.0) * 0.35 + cos_moon.max(0.0).powf(8.0) * 0.045;
+        let moon_col = Vec3::new(0.76, 0.84, 1.0);
+        radiance += moon_col * (moon_vis * (moon_edge * 2.8 + moon_halo) * (params.sun_intensity * 0.08));
+    }
+
     radiance.max(Vec3::ZERO)
 }
 
@@ -436,6 +446,39 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
     let sun_core = smoothstep(0.99955, 0.99990, cos_theta) * sun_above;
     let sun_corona = pow(max(cos_theta, 0.0), 384.0) * sun_above;
     sky_col = sky_col + sun_tint * (sun_intensity * (3.2 * sun_core + 0.45 * sun_corona));
+
+    let moon_dir = -sun_dir;
+    let moon_above = smoothstep(-0.04, 0.05, y) * smoothstep(-0.06, 0.08, moon_dir.y);
+    let cos_moon = clamp(dot(dir, moon_dir), -1.0, 1.0);
+    let moon_disc = smoothstep(0.99855, 0.99918, cos_moon) * moon_above;
+    let night_factor = 1.0 - smoothstep(-0.10, 0.14, sun_y);
+    if (moon_above > 0.001) {
+        let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(moon_dir.y) > 0.95);
+        let m_right = normalize(cross(up_ref, moon_dir));
+        let m_up = cross(moon_dir, m_right);
+        let m_uv = vec2<f32>(dot(dir, m_right), dot(dir, m_up)) / 0.048;
+        let r2 = dot(m_uv, m_uv);
+        let limb = sqrt(max(1.0 - r2 * 0.65, 0.08));
+        let mare_a = sin(m_uv.x * 5.2 + 0.7) * cos(m_uv.y * 4.6 - 0.4);
+        let mare_b = sin((m_uv.x - m_uv.y) * 9.5 + 1.3) * cos((m_uv.x + m_uv.y) * 8.1);
+        let mare = clamp(0.84 + 0.14 * mare_a + 0.07 * mare_b, 0.56, 1.08);
+        let moon_col = vec3<f32>(0.88, 0.92, 1.0) * (limb * mare);
+        let moon_halo = (pow(max(cos_moon, 0.0), 96.0) * 0.85 + pow(max(cos_moon, 0.0), 14.0) * 0.16) * moon_above;
+        let moon_glow_col = vec3<f32>(0.48, 0.64, 0.95);
+        let moon_vis_gain = mix(0.25, 1.0, night_factor) * sun_scale;
+        sky_col = sky_col + moon_col * (moon_disc * 9.5 * moon_vis_gain) + moon_glow_col * (moon_halo * 1.45 * moon_vis_gain);
+    }
+    if (night_factor > 0.01 && y > 0.02) {
+        let star_grid = floor(dir * 190.0);
+        let h1 = fract(sin(dot(star_grid, vec3<f32>(12.9898, 78.233, 37.719))) * 43758.5453);
+        let h2 = fract(sin(dot(star_grid, vec3<f32>(39.346, 11.135, 83.155))) * 24634.6345);
+        let star_mask = step(0.9965, h1) * (1.0 - moon_disc);
+        let cell_center = normalize(star_grid + vec3<f32>(0.5));
+        let star_dot = smoothstep(0.99992, 0.999995, dot(dir, cell_center));
+        let star_tint = mix(vec3<f32>(0.78, 0.86, 1.0), vec3<f32>(1.0, 0.92, 0.78), h2);
+        let star_fade = smoothstep(0.02, 0.25, y) * night_factor;
+        sky_col = sky_col + star_tint * (star_mask * star_dot * (1.2 + 2.4 * h2) * star_fade * sun_scale);
+    }
 
     let ground_base = atmo.ground_albedo.xyz * mix(0.25, 1.35, day_factor) * sun_scale;
     let ground_nadir = ground_base * 0.55;

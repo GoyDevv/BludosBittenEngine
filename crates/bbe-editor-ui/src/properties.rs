@@ -4151,7 +4151,15 @@ fn render_environment_properties(
         || matches_filter(filter, "Glossy Cutoff")
         || matches_filter(filter, "Volume Extent")
         || matches_filter(filter, "Dynamic Debounce")
-        || matches_filter(filter, "Update Delay");
+        || matches_filter(filter, "Update Delay")
+        || matches_filter(filter, "Rays")
+        || matches_filter(filter, "Normal Bias")
+        || matches_filter(filter, "View Bias")
+        || matches_filter(filter, "Bleed")
+        || matches_filter(filter, "Sky Bounce")
+        || matches_filter(filter, "Emissive")
+        || matches_filter(filter, "Relocation")
+        || matches_filter(filter, "Glossy Steps");
 
     if sdfgi_matches {
         track.merge(section_bar(
@@ -4241,7 +4249,7 @@ fn render_environment_properties(
                             split_x,
                             "Bounce Intensity",
                             &mut env.sdfgi.intensity,
-                            0.0..=3.0,
+                            0.0..=5.0,
                             0.05,
                             2,
                             "",
@@ -4254,7 +4262,7 @@ fn render_environment_properties(
                             split_x,
                             "Contact AO",
                             &mut env.sdfgi.ao_strength,
-                            0.0..=1.2,
+                            0.0..=1.5,
                             0.02,
                             2,
                             "",
@@ -4277,6 +4285,26 @@ fn render_environment_properties(
                                             &mut env.sdfgi.bounces,
                                             b,
                                             format!("{b}"),
+                                        )) {
+                                            env.sdfgi.preset = 8;
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Rays") {
+                        kv_row(ui, split_x, "Rays Per Probe", |ui| {
+                            let rays_label = format!("{}", env.sdfgi.rays_per_probe);
+                            ComboBox::from_id_salt("env_sdfgi_rays_per_probe")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(rays_label)
+                                .show_ui(ui, |ui| {
+                                    for r in [16_u32, 24, 32, 40, 48, 64, 80, 112, 160, 256] {
+                                        if t.discrete(ui.selectable_value(
+                                            &mut env.sdfgi.rays_per_probe,
+                                            r,
+                                            format!("{r}"),
                                         )) {
                                             env.sdfgi.preset = 8;
                                         }
@@ -4317,6 +4345,7 @@ fn render_environment_properties(
                                         (64_u32, "64 (Ultra)"),
                                         (80_u32, "80 (High Definition)"),
                                         (96_u32, "96 (Device Eater)"),
+                                        (128_u32, "128 (Extreme)"),
                                     ] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.voxel_resolution,
@@ -4337,7 +4366,7 @@ fn render_environment_properties(
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(probe_label)
                                 .show_ui(ui, |ui| {
-                                    for p in [4_u32, 6, 8, 10, 12, 16, 20] {
+                                    for p in [4_u32, 6, 8, 10, 12, 16, 20, 24] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.probe_density,
                                             p,
@@ -4381,13 +4410,132 @@ fn render_environment_properties(
                         t.merge(edit);
                     }
 
+                    if env.sdfgi.glossy_reflections
+                        && (sdfgi_section_hit || matches_filter(filter, "Glossy Steps"))
+                    {
+                        kv_row(ui, split_x, "Glossy Steps", |ui| {
+                            let steps_label = format!("{}", env.sdfgi.glossy_steps);
+                            ComboBox::from_id_salt("env_sdfgi_glossy_steps")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(steps_label)
+                                .show_ui(ui, |ui| {
+                                    for s in [2_u32, 4, 6, 8, 10, 12, 16] {
+                                        if t.discrete(ui.selectable_value(
+                                            &mut env.sdfgi.glossy_steps,
+                                            s,
+                                            format!("{s}"),
+                                        )) {
+                                            env.sdfgi.preset = 8;
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Sky Bounce") {
+                        let edit = kv_drag_row(
+                            ui,
+                            split_x,
+                            "Sky Bounce",
+                            &mut env.sdfgi.sky_bounce,
+                            0.0..=3.0,
+                            0.05,
+                            2,
+                            "",
+                        );
+                        if edit.changed {
+                            env.sdfgi.preset = 8;
+                        }
+                        t.merge(edit);
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Emissive") {
+                        let edit = kv_drag_row(
+                            ui,
+                            split_x,
+                            "Emissive Boost",
+                            &mut env.sdfgi.emissive_boost,
+                            0.0..=5.0,
+                            0.05,
+                            2,
+                            "",
+                        );
+                        if edit.changed {
+                            env.sdfgi.preset = 8;
+                        }
+                        t.merge(edit);
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Normal Bias") {
+                        let edit = kv_drag_row(
+                            ui,
+                            split_x,
+                            "Normal Bias",
+                            &mut env.sdfgi.normal_bias,
+                            0.0..=1.0,
+                            0.02,
+                            2,
+                            "",
+                        );
+                        if edit.changed {
+                            env.sdfgi.preset = 8;
+                        }
+                        t.merge(edit);
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "View Bias") {
+                        let edit = kv_drag_row(
+                            ui,
+                            split_x,
+                            "View Bias",
+                            &mut env.sdfgi.view_bias,
+                            0.0..=1.0,
+                            0.02,
+                            2,
+                            "",
+                        );
+                        if edit.changed {
+                            env.sdfgi.preset = 8;
+                        }
+                        t.merge(edit);
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Bleed") {
+                        let edit = kv_drag_row(
+                            ui,
+                            split_x,
+                            "Bleed Reduction",
+                            &mut env.sdfgi.bleed_reduction,
+                            0.0..=1.0,
+                            0.02,
+                            2,
+                            "",
+                        );
+                        if edit.changed {
+                            env.sdfgi.preset = 8;
+                        }
+                        t.merge(edit);
+                    }
+
+                    if sdfgi_section_hit || matches_filter(filter, "Relocation") {
+                        if kv_checkbox_row(
+                            ui,
+                            split_x,
+                            "Probe Relocation",
+                            &mut env.sdfgi.probe_relocation,
+                        ) {
+                            env.sdfgi.preset = 8;
+                            t.mark_discrete();
+                        }
+                    }
+
                     if sdfgi_section_hit || matches_filter(filter, "Volume Extent") {
                         t.merge(kv_drag_row(
                             ui,
                             split_x,
                             "Volume Extent",
                             &mut env.sdfgi.volume_extent,
-                            6.0..=64.0,
+                            6.0..=80.0,
                             0.5,
                             1,
                             "m",
@@ -4401,7 +4549,7 @@ fn render_environment_properties(
                                 .width(ui.available_width().max(48.0))
                                 .selected_text(debounce_label)
                                 .show_ui(ui, |ui| {
-                                    for ms in [50_u32, 66, 80, 120, 160, 200, 250, 350] {
+                                    for ms in [16_u32, 33, 50, 66, 80, 120, 160, 200, 250, 350, 500] {
                                         if t.discrete(ui.selectable_value(
                                             &mut env.sdfgi.update_interval_ms,
                                             ms,
@@ -6438,7 +6586,7 @@ mod properties_tests {
         studio.scene.environment.sdfgi.apply_preset(4);
         let out_on = ctx.run(raw, |c| {
             egui::CentralPanel::default().show(c, |ui| {
-                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 1160.0));
+                let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(260.0, 1600.0));
                 render_properties_card_with_all_assets(&mut studio, ui, rect, &[], &[], &[]);
             });
         });
@@ -6446,14 +6594,22 @@ mod properties_tests {
         assert!(texts_on.iter().any(|t| t == "Preset"));
         assert!(texts_on.iter().any(|t| t == "High"));
         assert!(texts_on.iter().any(|t| t == "Est. VRAM"));
-        assert!(texts_on.iter().any(|t| t == "486 KB"));
+        assert!(texts_on.iter().any(|t| t == "506 KB"));
         assert!(texts_on.iter().any(|t| t == "Bounce Intensity"));
         assert!(texts_on.iter().any(|t| t == "Contact AO"));
         assert!(texts_on.iter().any(|t| t == "Bounces"));
+        assert!(texts_on.iter().any(|t| t == "Rays Per Probe"));
         assert!(texts_on.iter().any(|t| t == "Voxel Grid"));
         assert!(texts_on.iter().any(|t| t == "Probe Density"));
         assert!(texts_on.iter().any(|t| t == "Glossy GI"));
         assert!(texts_on.iter().any(|t| t == "Glossy Cutoff"));
+        assert!(texts_on.iter().any(|t| t == "Glossy Steps"));
+        assert!(texts_on.iter().any(|t| t == "Sky Bounce"));
+        assert!(texts_on.iter().any(|t| t == "Emissive Boost"));
+        assert!(texts_on.iter().any(|t| t == "Normal Bias"));
+        assert!(texts_on.iter().any(|t| t == "View Bias"));
+        assert!(texts_on.iter().any(|t| t == "Bleed Reduction"));
+        assert!(texts_on.iter().any(|t| t == "Probe Relocation"));
         assert!(texts_on.iter().any(|t| t == "Volume Extent"));
         assert!(texts_on.iter().any(|t| t == "Update Delay"));
 

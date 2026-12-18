@@ -66,8 +66,8 @@ const LIGHT_TILE_COLS: usize = 16;
 const LIGHT_TILE_ROWS: usize = 9;
 const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
 const LIGHT_TILE_PACKED: usize = LIGHT_TILE_COUNT / 2;
-const LOCAL_SHADOW_ATLAS_SIZE: u32 = 1024;
-const MAX_LOCAL_SHADOW_TILES: usize = 8;
+const LOCAL_SHADOW_ATLAS_SIZE: u32 = 2048;
+const MAX_LOCAL_SHADOW_TILES: usize = 24;
 const MAX_LOCAL_SHADOW_LIGHTS: usize = 4;
 const PARTICLE_MAX_COUNT: usize = 4096;
 const PARTICLE_MAX_VERTICES: usize = PARTICLE_MAX_COUNT * 4;
@@ -2618,7 +2618,7 @@ impl VulkanLiveRenderer {
             &instance,
             physical_device,
             &device,
-            [2, 2, 8],
+            [2, 2, 10],
             vk::Format::R16G16B16A16_SFLOAT,
         )?;
         upload_image_3d_data(
@@ -2628,13 +2628,13 @@ impl VulkanLiveRenderer {
             graphics_queue,
             command_pool,
             &probe_atlas_3d,
-            &[0u8; 32 * 8],
+            &[0u8; 32 * 10],
         )?;
         let probe_atlas_prev_3d = create_image_3d(
             &instance,
             physical_device,
             &device,
-            [2, 2, 8],
+            [2, 2, 10],
             vk::Format::R16G16B16A16_SFLOAT,
         )?;
         upload_image_3d_data(
@@ -2644,7 +2644,7 @@ impl VulkanLiveRenderer {
             graphics_queue,
             command_pool,
             &probe_atlas_prev_3d,
-            &[0u8; 32 * 8],
+            &[0u8; 32 * 10],
         )?;
 
         let shadow_sampler = create_shadow_sampler(&device)?;
@@ -8709,7 +8709,7 @@ impl VulkanLiveRenderer {
             let geom_hash = geom_hash
                 ^ (self.texture_cache.cached_count() as u64)
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let key = hash_sdfgi_scene_fast(
+            let mut key = hash_sdfgi_scene_fast(
                 &self.params,
                 geom_hash,
                 cel.active_light_dir,
@@ -8717,6 +8717,12 @@ impl VulkanLiveRenderer {
                 sky_zenith,
                 sky_horizon,
             );
+            let gi_extra = (self.params.sdfgi.rays_per_probe as u64)
+                ^ ((self.params.sdfgi.sky_bounce.to_bits() as u64) << 11)
+                ^ ((self.params.sdfgi.emissive_boost.to_bits() as u64) << 23)
+                ^ ((self.params.sdfgi.bleed_reduction.to_bits() as u64) << 35)
+                ^ (if self.params.sdfgi.probe_relocation { 0x517c_c1b7_2722_0a95 } else { 0 });
+            key ^= gi_extra.wrapping_mul(0x9e37_79b9_7f4a_7c15);
             if self.sdfgi_baker.last_submitted_key() != Some(key) {
                 let active_extent = if self.params.sdfgi.enabled && self.params.sdf.enabled {
                     self.params.sdfgi.volume_extent.max(self.params.sdf.volume_extent)
@@ -8840,7 +8846,7 @@ impl VulkanLiveRenderer {
         let atlas_extent = [
             upload.probe_dims[0],
             upload.probe_dims[1],
-            upload.probe_dims[2] * 4,
+            upload.probe_dims[2] * 5,
         ];
         let same_probe_dims = self.probe_atlas_3d.extent == atlas_extent
             && self.probe_atlas_prev_3d.extent == atlas_extent;
@@ -10781,27 +10787,27 @@ fn build_uniforms_with_local_shadows_into(
         };
 
         let mut shadow_slot: u32 = 0;
-        let needed_tiles = if is_spot { 1usize } else { 2usize };
+        let needed_tiles = if is_spot { 1usize } else { 6usize };
         if params.cast_shadows
             && light.cast_shadows
             && local_shadow_light_count < MAX_LOCAL_SHADOW_LIGHTS
             && next_tile_idx + needed_tiles <= MAX_LOCAL_SHADOW_TILES
         {
             let quadrant = local_shadow_light_count;
-            let qx = ((quadrant % 2) as u32) * 512;
-            let qy = ((quadrant / 2) as u32) * 512;
+            let qx = ((quadrant % 2) as u32) * 1024;
+            let qy = ((quadrant / 2) as u32) * 1024;
             let s_range = if light.shadow_range > 0.0 {
                 light.shadow_range
             } else {
                 range
             }
             .max(0.25);
-            let s_near = 0.1f32;
+            let s_near = 0.08f32;
             let s_bias = light.shadow_bias.clamp(0.0001, 0.05);
             let light_pos = Vec3::from_array(light.position);
             let base_tile = next_tile_idx;
             if is_spot {
-                let tile_res = (light.shadow_resolution as u32).clamp(128, 512);
+                let tile_res = (light.shadow_resolution as u32).clamp(128, 1024);
                 let up = if spot_dir.y.abs() > 0.98 {
                     Vec3::Z
                 } else {
@@ -10829,13 +10835,25 @@ fn build_uniforms_with_local_shadows_into(
                     shadow_range: s_range,
                 });
             } else {
-                let tile_res = (light.shadow_resolution as u32).clamp(128, 256);
-                let trans = Mat4::from_translation(-light_pos).to_cols_array_2d();
-                for hemi_i in 0..2usize {
-                    let t = base_tile + hemi_i;
-                    let tx = qx + (hemi_i as u32) * 256;
-                    let ty = qy;
-                    local_shadow_u.tile_mat[t] = trans;
+                let tile_res = (light.shadow_resolution as u32).clamp(128, 340);
+                let face_fov = 92.0f32.to_radians();
+                let proj = Mat4::perspective_rh(face_fov, 1.0, s_near, s_range);
+                let face_dirs: [(Vec3, Vec3); 6] = [
+                    (Vec3::X, Vec3::NEG_Y),
+                    (Vec3::NEG_X, Vec3::NEG_Y),
+                    (Vec3::Y, Vec3::Z),
+                    (Vec3::NEG_Y, Vec3::NEG_Z),
+                    (Vec3::Z, Vec3::NEG_Y),
+                    (Vec3::NEG_Z, Vec3::NEG_Y),
+                ];
+                for (face_i, &(dir, up)) in face_dirs.iter().enumerate() {
+                    let t = base_tile + face_i;
+                    let col = (face_i % 3) as u32;
+                    let row = (face_i / 3) as u32;
+                    let tx = qx + col * 340;
+                    let ty = qy + row * 340;
+                    let view = Mat4::look_at_rh(light_pos, light_pos + dir, up);
+                    local_shadow_u.tile_mat[t] = (proj * view).to_cols_array_2d();
                     local_shadow_u.tile_uv_rect[t] = [
                         tx as f32 * inv_atlas,
                         ty as f32 * inv_atlas,
@@ -10845,7 +10863,7 @@ fn build_uniforms_with_local_shadows_into(
                     local_shadow_u.tile_params[t] = [s_bias, inv_atlas, s_near, s_range];
                     local_shadow_jobs.push(LocalShadowTileJob {
                         tile_index: t as u32,
-                        shadow_mode: 2 + hemi_i as u32,
+                        shadow_mode: 1,
                         px_x: tx,
                         px_y: ty,
                         px_w: tile_res,
@@ -10862,7 +10880,7 @@ fn build_uniforms_with_local_shadows_into(
 
         let kind_bits: u32 = if is_spot { 1 } else { 0 };
         let lite_bit: u32 = if light.is_lite { 1 } else { 0 };
-        let flags: u32 = (kind_bits & 3) | ((shadow_slot & 15) << 2) | (lite_bit << 6);
+        let flags: u32 = (kind_bits & 3) | ((shadow_slot & 31) << 2) | (lite_bit << 7);
         let intensity_exp = light.intensity.max(0.0) * exposure;
 
         point_lights_pos_range[idx] = [
@@ -14666,7 +14684,7 @@ mod tests {
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
         assert_eq!(std::mem::size_of::<SceneUniform>(), 5776);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 768);
+        assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
 
         let mut params = LiveSceneParams::default();
@@ -14883,7 +14901,7 @@ mod tests {
     fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
         assert_eq!(std::mem::size_of::<SceneUniform>(), 5776);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 768);
+        assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
 
         let mut params = LiveSceneParams::default();
@@ -15342,19 +15360,15 @@ mod tests {
         assert!((atmo_u.fog_color_density[3] - 0.05).abs() < 1e-6);
         for i in 0..full_count {
             let flags = scene_u.point_lights_color_int[i][3].to_bits();
-            assert_eq!((flags >> 6) & 1, 0);
+            assert_eq!((flags >> 7) & 1, 0);
         }
         for i in full_count..total_count {
             let flags = scene_u.point_lights_color_int[i][3].to_bits();
-            assert_eq!((flags >> 6) & 1, 1);
+            assert_eq!((flags >> 7) & 1, 1);
         }
         assert!(jobs.len() >= 4 && jobs.len() <= super::MAX_LOCAL_SHADOW_TILES);
         assert!((local_shadow_u.tile_params[0][0] - 0.003).abs() < 1e-6);
-        let spot_count = jobs.iter().filter(|j| j.shadow_mode == 1).count();
-        let dpsm_pos_count = jobs.iter().filter(|j| j.shadow_mode == 2).count();
-        let dpsm_neg_count = jobs.iter().filter(|j| j.shadow_mode == 3).count();
-        assert_eq!(dpsm_pos_count, dpsm_neg_count);
-        assert_eq!(spot_count + dpsm_pos_count, 4);
+        assert!(jobs.iter().all(|j| j.shadow_mode == 1));
     }
 
     #[test]

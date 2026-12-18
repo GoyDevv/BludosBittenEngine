@@ -62,9 +62,9 @@ struct SceneUniform {
 };
 
 struct LocalShadowUniform {
-    tile_mat: array<mat4x4<f32>, 8>,
-    tile_uv_rect: array<vec4<f32>, 8>,
-    tile_params: array<vec4<f32>, 8>,
+    tile_mat: array<mat4x4<f32>, 24>,
+    tile_uv_rect: array<vec4<f32>, 24>,
+    tile_params: array<vec4<f32>, 24>,
 };
 
 struct ObjectPushConstants {
@@ -89,21 +89,8 @@ fn vs_shadow(@location(0) pos: vec3<f32>) -> @builtin(position) vec4<f32> {
     if (shadow_mode < 0.5) {
         return scene.light_view_proj * world_pos;
     }
-    let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 7u);
-    if (shadow_mode < 1.5) {
-        return local_shadows.tile_mat[tile_idx] * world_pos;
-    }
-    let hemi = select(-1.0, 1.0, shadow_mode < 2.5);
-    let rel = (local_shadows.tile_mat[tile_idx] * world_pos).xyz;
-    let dist = length(rel);
-    let dir = rel / max(dist, 1e-5);
-    let dir_z = dir.z * hemi;
-    let denom = max(dir_z + 1.0, 0.1);
-    let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / denom;
-    let params = local_shadows.tile_params[tile_idx];
-    let lin_depth = clamp((dist - params.z) / max(params.w - params.z, 1e-4), 0.0, 1.0);
-    let out_z = select(lin_depth, -2.0, dir_z < -0.15);
-    return vec4<f32>(p_xy.x, p_xy.y, out_z, 1.0);
+    let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 23u);
+    return local_shadows.tile_mat[tile_idx] * world_pos;
 }
 
 @fragment
@@ -187,9 +174,9 @@ struct SceneUniform {
 };
 
 struct LocalShadowUniform {
-    tile_mat: array<mat4x4<f32>, 8>,
-    tile_uv_rect: array<vec4<f32>, 8>,
-    tile_params: array<vec4<f32>, 8>,
+    tile_mat: array<mat4x4<f32>, 24>,
+    tile_uv_rect: array<vec4<f32>, 24>,
+    tile_params: array<vec4<f32>, 24>,
 };
 
 struct ObjectPushConstants {
@@ -262,22 +249,8 @@ fn vs_shadow_alpha(
     if (shadow_mode < 0.5) {
         out.clip_pos = scene.light_view_proj * world_pos;
     } else {
-        let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 7u);
-        if (shadow_mode < 1.5) {
-            out.clip_pos = local_shadows.tile_mat[tile_idx] * world_pos;
-        } else {
-            let hemi = select(-1.0, 1.0, shadow_mode < 2.5);
-            let rel = (local_shadows.tile_mat[tile_idx] * world_pos).xyz;
-            let dist = length(rel);
-            let dir = rel / max(dist, 1e-5);
-            let dir_z = dir.z * hemi;
-            let denom = max(dir_z + 1.0, 0.1);
-            let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / denom;
-            let params = local_shadows.tile_params[tile_idx];
-            let lin_depth = clamp((dist - params.z) / max(params.w - params.z, 1e-4), 0.0, 1.0);
-            let out_z = select(lin_depth, -2.0, dir_z < -0.15);
-            out.clip_pos = vec4<f32>(p_xy.x, p_xy.y, out_z, 1.0);
-        }
+        let tile_idx = min(u32(max(pc.obj_flags.z, 0.0) + 0.5), 23u);
+        out.clip_pos = local_shadows.tile_mat[tile_idx] * world_pos;
     }
     return out;
 }
@@ -747,9 +720,13 @@ pub fn pbr_opaque_wgsl(source: &str) -> String {
 
 pub fn pbr_gi_fast_wgsl(source: &str) -> String {
     let mut out = pbr_opaque_wgsl(source);
-    let glossy_eval_target = "    if (sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && roughness <= sdfgi.params1.y) {\n        spec = sdfgi_trace_glossy(world_pos, n_geom, refl, roughness, sky_vis);\n    } else {";
+    let need_sh_target = "    let need_sh_spec = !(sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && roughness <= sdfgi.params1.y);";
+    assert!(out.contains(need_sh_target));
+    out = out.replacen(need_sh_target, "    let need_sh_spec = true;", 1);
+
+    let glossy_eval_target = "    var spec: vec3<f32>;\n    if (!need_sh_spec) {\n        spec = sdfgi_trace_glossy(world_pos, n_geom, refl, roughness, sky_vis);\n    } else {\n        spec = spec_sh;\n    }";
     assert!(out.contains(glossy_eval_target));
-    out = out.replacen(glossy_eval_target, "    if (false) {\n        spec = vec3<f32>(0.0);\n    } else {", 1);
+    out = out.replacen(glossy_eval_target, "    let spec: vec3<f32> = spec_sh;", 1);
 
     let glossy_only_target = "        } else if (sdf_glossy_req) {\n            let refl_dir = reflect(-v, n);\n            gi_spec = sdfgi_trace_glossy(in.world_pos, n_geom, refl_dir, rough, 1.0) * spec_scale;\n            gi_glossy_used = true;\n            blend_w = vol_w;\n        }";
     assert!(out.contains(glossy_only_target));
@@ -822,9 +799,9 @@ var dfg_lut_tex: texture_2d<f32>;
 var dfg_lut_sampler: sampler;
 
 struct LocalShadowUniform {
-    tile_mat: array<mat4x4<f32>, 8>,
-    tile_uv_rect: array<vec4<f32>, 8>,
-    tile_params: array<vec4<f32>, 8>,
+    tile_mat: array<mat4x4<f32>, 24>,
+    tile_uv_rect: array<vec4<f32>, 24>,
+    tile_params: array<vec4<f32>, 24>,
 };
 
 @group(0) @binding(5)
@@ -1090,47 +1067,43 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     return mix(1.0, raw_vis, horizon_fade * border_fade);
 }
 
+fn select_point_shadow_face(rel: vec3<f32>) -> u32 {
+    let a = abs(rel);
+    if (a.x >= a.y && a.x >= a.z) {
+        return select(1u, 0u, rel.x >= 0.0);
+    }
+    if (a.y >= a.z) {
+        return select(3u, 2u, rel.y >= 0.0);
+    }
+    return select(5u, 4u, rel.z >= 0.0);
+}
+
 fn sample_local_shadow(
     base_tile: u32,
     kind: u32,
     world_pos: vec3<f32>,
+    light_pos: vec3<f32>,
     n: vec3<f32>,
     ndl: f32,
     frag_xy: vec2<f32>,
 ) -> f32 {
-    var tile_idx = min(base_tile, 7u);
-    var local_uv = vec2<f32>(0.5, 0.5);
-    var depth = 0.0;
-    if (kind == 1u) {
-        let params = local_shadows.tile_params[tile_idx];
-        let inv_a = max(params.y, 1.0 / 2048.0);
-        let n_off = max(params.x * 4.0, (params.w - params.z) * inv_a * 0.55 * (1.0 - ndl));
-        let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
-        if (clip.w <= 1e-4) {
-            return 1.0;
-        }
-        let ndc = clip.xyz / clip.w;
-        local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        depth = ndc.z;
-        if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
-            return 1.0;
-        }
-    } else {
-        let raw_rel = (local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos, 1.0)).xyz;
-        let hemi = select(-1.0, 1.0, raw_rel.z >= 0.0);
-        tile_idx = select(min(base_tile + 1u, 7u), tile_idx, raw_rel.z >= 0.0);
-        let params = local_shadows.tile_params[tile_idx];
-        let inv_a = max(params.y, 1.0 / 2048.0);
-        let n_off = max(params.x * 4.0, (params.w - params.z) * inv_a * 0.60 * (1.0 - ndl));
-        let rel = raw_rel + n * n_off;
-        let dist = length(rel);
-        let dir = rel / max(dist, 1e-5);
-        let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
-        local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-        depth = (dist - params.z) / max(params.w - params.z, 1e-4);
-        if (depth <= 0.0 || depth >= 1.0) {
-            return 1.0;
-        }
+    var tile_idx = min(base_tile, 23u);
+    if (kind == 0u) {
+        let face = select_point_shadow_face(world_pos - light_pos);
+        tile_idx = min(base_tile + face, 23u);
+    }
+    let params0 = local_shadows.tile_params[tile_idx];
+    let inv_a = max(params0.y, 1.0 / 2048.0);
+    let n_off = max(params0.x * 3.5, (params0.w - params0.z) * inv_a * 0.55 * (1.0 - ndl));
+    let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
+    if (clip.w <= 1e-4) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+    if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
+        return 1.0;
     }
     let uv_rect = local_shadows.tile_uv_rect[tile_idx];
     let params = local_shadows.tile_params[tile_idx];
@@ -1158,42 +1131,27 @@ fn sample_local_shadow_fast(
     base_tile: u32,
     kind: u32,
     world_pos: vec3<f32>,
+    light_pos: vec3<f32>,
     n: vec3<f32>,
     ndl: f32,
 ) -> f32 {
-    var tile_idx = min(base_tile, 7u);
-    var local_uv = vec2<f32>(0.5, 0.5);
-    var depth = 0.0;
-    if (kind == 1u) {
-        let params = local_shadows.tile_params[tile_idx];
-        let inv_a = max(params.y, 1.0 / 2048.0);
-        let n_off = max(params.x * 4.0, (params.w - params.z) * inv_a * 0.55 * (1.0 - ndl));
-        let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
-        if (clip.w <= 1e-4) {
-            return 1.0;
-        }
-        let ndc = clip.xyz / clip.w;
-        local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        depth = ndc.z;
-        if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
-            return 1.0;
-        }
-    } else {
-        let raw_rel = (local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos, 1.0)).xyz;
-        let hemi = select(-1.0, 1.0, raw_rel.z >= 0.0);
-        tile_idx = select(min(base_tile + 1u, 7u), tile_idx, raw_rel.z >= 0.0);
-        let params = local_shadows.tile_params[tile_idx];
-        let inv_a = max(params.y, 1.0 / 2048.0);
-        let n_off = max(params.x * 4.0, (params.w - params.z) * inv_a * 0.60 * (1.0 - ndl));
-        let rel = raw_rel + n * n_off;
-        let dist = length(rel);
-        let dir = rel / max(dist, 1e-5);
-        let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
-        local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-        depth = (dist - params.z) / max(params.w - params.z, 1e-4);
-        if (depth <= 0.0 || depth >= 1.0) {
-            return 1.0;
-        }
+    var tile_idx = min(base_tile, 23u);
+    if (kind == 0u) {
+        let face = select_point_shadow_face(world_pos - light_pos);
+        tile_idx = min(base_tile + face, 23u);
+    }
+    let params0 = local_shadows.tile_params[tile_idx];
+    let inv_a = max(params0.y, 1.0 / 2048.0);
+    let n_off = max(params0.x * 3.5, (params0.w - params0.z) * inv_a * 0.55 * (1.0 - ndl));
+    let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
+    if (clip.w <= 1e-4) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+    if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
+        return 1.0;
     }
     let uv_rect = local_shadows.tile_uv_rect[tile_idx];
     let params = local_shadows.tile_params[tile_idx];
@@ -1380,7 +1338,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let col_flags = scene.point_lights_color_int[li];
                 let flags = bitcast<u32>(col_flags.w);
                 let kind = flags & 3u;
-                let shadow_slot = (flags >> 2u) & 15u;
+                let shadow_slot = (flags >> 2u) & 31u;
                 let dir_scale = scene.point_lights_dir_cos_outer[li];
                 var spot_atten = 1.0;
                 if (kind == 1u && dir_scale.w > 0.0) {
@@ -1395,7 +1353,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
                 var l_shadow = 1.0;
                 if (receive_shadows && shadow_slot > 0u) {
-                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l, in.clip_pos.xy);
+                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, pn_dot_l, in.clip_pos.xy);
                 }
                 if (l_shadow <= 1e-4) {
                     continue;
@@ -1438,7 +1396,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     let col_flags = scene.point_lights_color_int[li];
                     let flags = bitcast<u32>(col_flags.w);
                     let kind = flags & 3u;
-                    let shadow_slot = (flags >> 2u) & 15u;
+                    let shadow_slot = (flags >> 2u) & 31u;
                     var spot_atten = 1.0;
                     if (kind == 1u) {
                         let dir_scale = scene.point_lights_dir_cos_outer[li];
@@ -1455,7 +1413,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
                     var l_shadow = 1.0;
                     if (receive_shadows && shadow_slot > 0u) {
-                        l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l);
+                        l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, pn_dot_l);
                     }
                     let ph = normalize(v + pl);
                     let nh = max(dot(n, ph), 0.0);
@@ -1562,9 +1520,9 @@ var dfg_lut_tex: texture_2d<f32>;
 var dfg_lut_sampler: sampler;
 
 struct LocalShadowUniform {
-    tile_mat: array<mat4x4<f32>, 8>,
-    tile_uv_rect: array<vec4<f32>, 8>,
-    tile_params: array<vec4<f32>, 8>,
+    tile_mat: array<mat4x4<f32>, 24>,
+    tile_uv_rect: array<vec4<f32>, 24>,
+    tile_params: array<vec4<f32>, 24>,
 };
 
 @group(0) @binding(5)
@@ -1580,6 +1538,7 @@ struct SdfgiGpuUniform {
     params1: vec4<f32>,
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
+    params2: vec4<f32>,
 };
 
 @group(0) @binding(7)
@@ -1854,47 +1813,43 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     return mix(1.0, raw_vis, horizon_fade * border_fade);
 }
 
+fn select_point_shadow_face(rel: vec3<f32>) -> u32 {
+    let a = abs(rel);
+    if (a.x >= a.y && a.x >= a.z) {
+        return select(1u, 0u, rel.x >= 0.0);
+    }
+    if (a.y >= a.z) {
+        return select(3u, 2u, rel.y >= 0.0);
+    }
+    return select(5u, 4u, rel.z >= 0.0);
+}
+
 fn sample_local_shadow(
     base_tile: u32,
     kind: u32,
     world_pos: vec3<f32>,
+    light_pos: vec3<f32>,
     n: vec3<f32>,
     ndl: f32,
     frag_xy: vec2<f32>,
 ) -> f32 {
-    var tile_idx = min(base_tile, 7u);
-    var local_uv = vec2<f32>(0.5, 0.5);
-    var depth = 0.0;
-    if (kind == 1u) {
-        let params = local_shadows.tile_params[tile_idx];
-        let inv_a = max(params.y, 1.0 / 2048.0);
-        let n_off = max(params.x * 4.0, (params.w - params.z) * inv_a * 0.55 * (1.0 - ndl));
-        let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
-        if (clip.w <= 1e-4) {
-            return 1.0;
-        }
-        let ndc = clip.xyz / clip.w;
-        local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        depth = ndc.z;
-        if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
-            return 1.0;
-        }
-    } else {
-        let raw_rel = (local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos, 1.0)).xyz;
-        let hemi = select(-1.0, 1.0, raw_rel.z >= 0.0);
-        tile_idx = select(min(base_tile + 1u, 7u), tile_idx, raw_rel.z >= 0.0);
-        let params = local_shadows.tile_params[tile_idx];
-        let inv_a = max(params.y, 1.0 / 2048.0);
-        let n_off = max(params.x * 4.0, (params.w - params.z) * inv_a * 0.60 * (1.0 - ndl));
-        let rel = raw_rel + n * n_off;
-        let dist = length(rel);
-        let dir = rel / max(dist, 1e-5);
-        let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
-        local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-        depth = (dist - params.z) / max(params.w - params.z, 1e-4);
-        if (depth <= 0.0 || depth >= 1.0) {
-            return 1.0;
-        }
+    var tile_idx = min(base_tile, 23u);
+    if (kind == 0u) {
+        let face = select_point_shadow_face(world_pos - light_pos);
+        tile_idx = min(base_tile + face, 23u);
+    }
+    let params0 = local_shadows.tile_params[tile_idx];
+    let inv_a = max(params0.y, 1.0 / 2048.0);
+    let n_off = max(params0.x * 3.5, (params0.w - params0.z) * inv_a * 0.55 * (1.0 - ndl));
+    let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
+    if (clip.w <= 1e-4) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+    if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
+        return 1.0;
     }
     let uv_rect = local_shadows.tile_uv_rect[tile_idx];
     let params = local_shadows.tile_params[tile_idx];
@@ -1922,42 +1877,27 @@ fn sample_local_shadow_fast(
     base_tile: u32,
     kind: u32,
     world_pos: vec3<f32>,
+    light_pos: vec3<f32>,
     n: vec3<f32>,
     ndl: f32,
 ) -> f32 {
-    var tile_idx = min(base_tile, 7u);
-    var local_uv = vec2<f32>(0.5, 0.5);
-    var depth = 0.0;
-    if (kind == 1u) {
-        let params = local_shadows.tile_params[tile_idx];
-        let inv_a = max(params.y, 1.0 / 2048.0);
-        let n_off = max(params.x * 4.0, (params.w - params.z) * inv_a * 0.55 * (1.0 - ndl));
-        let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
-        if (clip.w <= 1e-4) {
-            return 1.0;
-        }
-        let ndc = clip.xyz / clip.w;
-        local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        depth = ndc.z;
-        if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
-            return 1.0;
-        }
-    } else {
-        let raw_rel = (local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos, 1.0)).xyz;
-        let hemi = select(-1.0, 1.0, raw_rel.z >= 0.0);
-        tile_idx = select(min(base_tile + 1u, 7u), tile_idx, raw_rel.z >= 0.0);
-        let params = local_shadows.tile_params[tile_idx];
-        let inv_a = max(params.y, 1.0 / 2048.0);
-        let n_off = max(params.x * 4.0, (params.w - params.z) * inv_a * 0.60 * (1.0 - ndl));
-        let rel = raw_rel + n * n_off;
-        let dist = length(rel);
-        let dir = rel / max(dist, 1e-5);
-        let p_xy = vec2<f32>(-dir.x * hemi, dir.y) / max(dir.z * hemi + 1.0, 1e-4);
-        local_uv = clamp(vec2<f32>(p_xy.x * 0.5 + 0.5, 0.5 - p_xy.y * 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
-        depth = (dist - params.z) / max(params.w - params.z, 1e-4);
-        if (depth <= 0.0 || depth >= 1.0) {
-            return 1.0;
-        }
+    var tile_idx = min(base_tile, 23u);
+    if (kind == 0u) {
+        let face = select_point_shadow_face(world_pos - light_pos);
+        tile_idx = min(base_tile + face, 23u);
+    }
+    let params0 = local_shadows.tile_params[tile_idx];
+    let inv_a = max(params0.y, 1.0 / 2048.0);
+    let n_off = max(params0.x * 3.5, (params0.w - params0.z) * inv_a * 0.55 * (1.0 - ndl));
+    let clip = local_shadows.tile_mat[tile_idx] * vec4<f32>(world_pos + n * n_off, 1.0);
+    if (clip.w <= 1e-4) {
+        return 1.0;
+    }
+    let ndc = clip.xyz / clip.w;
+    let local_uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z;
+    if (local_uv.x <= 0.0 || local_uv.x >= 1.0 || local_uv.y <= 0.0 || local_uv.y >= 1.0 || depth <= 0.0 || depth >= 1.0) {
+        return 1.0;
     }
     let uv_rect = local_shadows.tile_uv_rect[tile_idx];
     let params = local_shadows.tile_params[tile_idx];
@@ -2072,7 +2012,7 @@ fn sdfgi_sample_ao(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
             }
         }
     }
-    return clamp(1.0 - occlusion * ao_str * 0.88, 0.28, 1.0);
+    return clamp(1.0 - occlusion * ao_str * 0.62, 0.52, 1.0);
 }
 
 fn sdfgi_trace_glossy(
@@ -2139,6 +2079,15 @@ fn sdf_contact_shadow(world_pos: vec3<f32>, normal: vec3<f32>, light_dir: vec3<f
     return mix(1.0, vis, clamp(strength, 0.0, 1.0));
 }
 
+fn sdfgi_load_probe_band(coord: vec3<i32>, do_blend: bool, blend_t: f32) -> vec4<f32> {
+    let curr = textureLoad(probe_atlas_tex, coord, 0);
+    if (do_blend) {
+        let prev = textureLoad(probe_atlas_prev_tex, coord, 0);
+        return mix(prev, curr, blend_t);
+    }
+    return curr;
+}
+
 fn sdfgi_evaluate(
     world_pos: vec3<f32>,
     n: vec3<f32>,
@@ -2147,44 +2096,133 @@ fn sdfgi_evaluate(
     roughness: f32,
 ) -> SdfgiEval {
     let refl = reflect(-v_dir, n);
-    let min_voxel = max(sdfgi.bounds_max.w, 0.06);
-    var bias = min_voxel * 0.75;
-    if (sdfgi_sample_distance(world_pos + n_geom * bias) < 0.0) {
-        bias = min_voxel * 0.22;
-    }
-    let uvw = clamp(sdfgi_world_to_uvw(world_pos + n_geom * bias), vec3<f32>(0.0), vec3<f32>(1.0));
+    let dims_u = textureDimensions(probe_atlas_tex);
+    let nx = max(i32(dims_u.x), 2);
+    let ny = max(i32(dims_u.y), 2);
+    let nz = max(i32(sdfgi.params0.w + 0.5), 2);
 
-    let dims = max(vec3<f32>(textureDimensions(probe_atlas_tex)), vec3<f32>(2.0));
-    let nz = max(sdfgi.params0.w, 2.0);
-    let px = (0.5 + uvw.x * (dims.x - 1.0)) / dims.x;
-    let py = (0.5 + uvw.y * (dims.y - 1.0)) / dims.y;
-    let inv_4nz = 0.25 / nz;
-    let z_base = (0.5 + uvw.z * (nz - 1.0)) * inv_4nz;
-    let z_step = 0.25;
+    let extent = max(sdfgi.bounds_max.xyz - sdfgi.bounds_min.xyz, vec3<f32>(0.0001));
+    let grid_max = vec3<f32>(f32(nx - 1), f32(ny - 1), f32(nz - 1));
+    let spacing = extent / max(grid_max, vec3<f32>(1.0));
+    let min_sp = min(spacing.x, min(spacing.y, spacing.z));
+    let n_bias = sdfgi.params2.x * min(min_sp * 0.45, 0.45);
+    let v_bias = sdfgi.params2.y * min(min_sp * 0.35, 0.35);
+    let bleed_red = clamp(sdfgi.params2.z, 0.0, 1.0);
+    let reloc_scale = clamp(sdfgi.params2.w, 0.0, 1.0);
+
+    let biased_pos = world_pos + n_geom * n_bias + v_dir * v_bias;
+    let uvw = clamp((biased_pos - sdfgi.bounds_min.xyz) / extent, vec3<f32>(0.0), vec3<f32>(1.0));
+    let grid_f = uvw * grid_max;
+    let base_i = clamp(vec3<i32>(floor(grid_f)), vec3<i32>(0), vec3<i32>(nx - 1, ny - 1, nz - 1));
+    let alpha = clamp(grid_f - vec3<f32>(base_i), vec3<f32>(0.0), vec3<f32>(1.0));
 
     let blend_t = clamp(sdfgi.sky_horizon.w, 0.0, 1.0);
     let do_blend = blend_t < 0.995;
 
-    let c0_rgba = sdfgi_sample_probe_band_coord(vec3<f32>(px, py, z_base), do_blend, blend_t);
-    let c0 = c0_rgba.rgb;
-    let cx = sdfgi_sample_probe_band_coord(vec3<f32>(px, py, z_base + z_step), do_blend, blend_t).rgb;
-    let cy = sdfgi_sample_probe_band_coord(vec3<f32>(px, py, z_base + z_step * 2.0), do_blend, blend_t).rgb;
-    let cz = sdfgi_sample_probe_band_coord(vec3<f32>(px, py, z_base + z_step * 3.0), do_blend, blend_t).rgb;
+    var sum_irrad = vec3<f32>(0.0);
+    var sum_spec_sh = vec3<f32>(0.0);
+    var sum_sky_vis = 0.0;
+    var sum_w = 0.0;
 
-    let irrad = eval_sh_l1_geomerics(c0, cx, cy, cz, n);
+    var fb_irrad = vec3<f32>(0.0);
+    var fb_spec_sh = vec3<f32>(0.0);
+    var fb_sky_vis = 0.0;
+    var fb_w = 0.0;
 
-    let sky_ref = max(dot(sdfgi.sky_zenith.rgb * 0.4 + sdfgi.sky_horizon.rgb * 0.6, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.05);
-    let probe_lum = dot(c0 * 0.2820948, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let sky_vis = clamp(probe_lum / max(sky_ref * 0.65, 0.02), 0.0, 1.0);
+    let need_sh_spec = !(sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && roughness <= sdfgi.params1.y);
 
-    var spec: vec3<f32>;
-    if (sdfgi.params1.x >= 0.5 && sdfgi.params1.z >= 0.5 && roughness <= sdfgi.params1.y) {
-        spec = sdfgi_trace_glossy(world_pos, n_geom, refl, roughness, sky_vis);
-    } else {
-        spec = eval_sh_l1_geomerics(c0, cx, cy, cz, refl) * (1.0 / 3.14159265);
+    for (var i: i32 = 0; i < 8; i = i + 1) {
+        let offset_i = vec3<i32>(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        let probe_i = min(base_i + offset_i, vec3<i32>(nx - 1, ny - 1, nz - 1));
+        let b0 = sdfgi_load_probe_band(vec3<i32>(probe_i.x, probe_i.y, probe_i.z), do_blend, blend_t);
+        if (b0.a <= 0.01) {
+            continue;
+        }
+        let b1 = sdfgi_load_probe_band(vec3<i32>(probe_i.x, probe_i.y, probe_i.z + nz), do_blend, blend_t);
+        let b2 = sdfgi_load_probe_band(vec3<i32>(probe_i.x, probe_i.y, probe_i.z + nz * 2), do_blend, blend_t);
+        let b3 = sdfgi_load_probe_band(vec3<i32>(probe_i.x, probe_i.y, probe_i.z + nz * 3), do_blend, blend_t);
+        let b4 = sdfgi_load_probe_band(vec3<i32>(probe_i.x, probe_i.y, probe_i.z + nz * 4), do_blend, blend_t);
+
+        let trilinear_v = mix(vec3<f32>(1.0) - alpha, alpha, vec3<f32>(offset_i));
+        let w_tri = max(trilinear_v.x * trilinear_v.y * trilinear_v.z, 0.0001);
+
+        let base_probe_pos = sdfgi.bounds_min.xyz + vec3<f32>(probe_i) * spacing;
+        let probe_pos = base_probe_pos + vec3<f32>(b1.a, b2.a, b3.a) * reloc_scale;
+
+        let to_probe = probe_pos - world_pos;
+        let dist_unbiased = length(to_probe);
+        let dir_to_probe = to_probe / max(dist_unbiased, 1e-4);
+        let wrap = clamp(0.5 * (dot(dir_to_probe, n_geom) + 1.0), 0.0001, 1.0);
+        let w_back = wrap * wrap + 0.05;
+
+        let dist_bias = length(probe_pos - biased_pos);
+        let mean_d = max(b4.x, 0.01);
+        let mean_d2 = max(b4.y, mean_d * mean_d);
+        var w_vis = 1.0;
+        if (dist_bias > mean_d) {
+            let variance = abs(mean_d2 - mean_d * mean_d);
+            let d_diff = dist_bias - mean_d;
+            let cheb = variance / max(variance + d_diff * d_diff, 1e-5);
+            w_vis = max(cheb * cheb * cheb, 0.0);
+        }
+        w_vis = mix(1.0, w_vis, bleed_red);
+        if (bleed_red > 0.01 && dist_bias > 0.08) {
+            let d1 = sdfgi_sample_distance(mix(biased_pos, probe_pos, 0.35));
+            let d2 = sdfgi_sample_distance(mix(biased_pos, probe_pos, 0.65));
+            let wall_vis = smoothstep(-0.06, 0.02, min(d1, d2));
+            w_vis = w_vis * wall_vis;
+        }
+
+        var w = w_tri * w_back * w_vis * b0.a;
+        let thr = 0.2;
+        if (w < thr) {
+            w = w * (w * w) / (thr * thr);
+        }
+
+        let p_irrad = eval_sh_l1_geomerics(b0.rgb, b1.rgb, b2.rgb, b3.rgb, n);
+        var p_spec = vec3<f32>(0.0);
+        if (need_sh_spec) {
+            p_spec = eval_sh_l1_geomerics(b0.rgb, b1.rgb, b2.rgb, b3.rgb, refl) * (1.0 / 3.14159265);
+        }
+        let p_sky = clamp(b4.w, 0.0, 1.0);
+
+        sum_irrad = sum_irrad + p_irrad * w;
+        sum_spec_sh = sum_spec_sh + p_spec * w;
+        sum_sky_vis = sum_sky_vis + p_sky * w;
+        sum_w = sum_w + w;
+
+        let fw = w_tri * b0.a;
+        fb_irrad = fb_irrad + p_irrad * fw;
+        fb_spec_sh = fb_spec_sh + p_spec * fw;
+        fb_sky_vis = fb_sky_vis + p_sky * fw;
+        fb_w = fb_w + fw;
     }
 
-    let validity = clamp(c0_rgba.a, 0.0, 1.0);
+    var irrad = vec3<f32>(0.0);
+    var spec_sh = vec3<f32>(0.0);
+    var sky_vis = 0.0;
+    var validity = 0.0;
+    if (sum_w > 1e-5) {
+        let inv_w = 1.0 / sum_w;
+        irrad = sum_irrad * inv_w;
+        spec_sh = sum_spec_sh * inv_w;
+        sky_vis = clamp(sum_sky_vis * inv_w, 0.0, 1.0);
+        validity = 1.0;
+    } else if (fb_w > 1e-5) {
+        let inv_fb = 1.0 / fb_w;
+        irrad = fb_irrad * inv_fb;
+        spec_sh = fb_spec_sh * inv_fb;
+        sky_vis = clamp(fb_sky_vis * inv_fb, 0.0, 1.0);
+        validity = 1.0;
+    }
+
+    var spec: vec3<f32>;
+    if (!need_sh_spec) {
+        spec = sdfgi_trace_glossy(world_pos, n_geom, refl, roughness, sky_vis);
+    } else {
+        spec = spec_sh;
+    }
+
     return SdfgiEval(irrad, spec, validity);
 }
 
@@ -2363,7 +2401,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let col_flags = scene.point_lights_color_int[li];
                 let flags = bitcast<u32>(col_flags.w);
                 let kind = flags & 3u;
-                let shadow_slot = (flags >> 2u) & 15u;
+                let shadow_slot = (flags >> 2u) & 31u;
                 let dir_scale = scene.point_lights_dir_cos_outer[li];
                 var spot_atten = 1.0;
                 if (kind == 1u && dir_scale.w > 0.0) {
@@ -2378,7 +2416,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
                 var l_shadow = 1.0;
                 if (receive_shadows && shadow_slot > 0u) {
-                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l, in.clip_pos.xy);
+                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, pn_dot_l, in.clip_pos.xy);
                 }
                 if (l_shadow <= 1e-4) {
                     continue;
@@ -2421,7 +2459,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     let col_flags = scene.point_lights_color_int[li];
                     let flags = bitcast<u32>(col_flags.w);
                     let kind = flags & 3u;
-                    let shadow_slot = (flags >> 2u) & 15u;
+                    let shadow_slot = (flags >> 2u) & 31u;
                     var spot_atten = 1.0;
                     if (kind == 1u) {
                         let dir_scale = scene.point_lights_dir_cos_outer[li];
@@ -2438,7 +2476,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                     let atten = ((w * w) / (dist_sq + 1.0)) * spot_atten;
                     var l_shadow = 1.0;
                     if (receive_shadows && shadow_slot > 0u) {
-                        l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, n_geom, pn_dot_l);
+                        l_shadow = sample_local_shadow_fast(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, pn_dot_l);
                     }
                     let ph = normalize(v + pl);
                     let nh = max(dot(n, ph), 0.0);
