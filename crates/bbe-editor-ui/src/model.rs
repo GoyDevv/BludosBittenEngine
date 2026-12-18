@@ -510,6 +510,14 @@ impl Default for MaterialPropsSerde {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(from = "MaterialPropsSerde")]
 pub struct MaterialProps {
@@ -517,25 +525,25 @@ pub struct MaterialProps {
     pub metallic: f32,
     pub roughness: f32,
     pub emissive: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub albedo_texture: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub normal_texture: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orm_texture: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ao_map: Option<String>,
     #[serde(default = "default_ao_strength")]
     pub ao_strength: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metallic_map: Option<String>,
     #[serde(default = "default_metallic_channel")]
     pub metallic_channel: TextureChannel,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roughness_map: Option<String>,
     #[serde(default = "default_roughness_channel")]
     pub roughness_channel: TextureChannel,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emission_texture: Option<String>,
     #[serde(default)]
     pub emission_color: [f32; 3],
@@ -547,7 +555,7 @@ pub struct MaterialProps {
     pub alpha_mode: u8,
     #[serde(default = "default_alpha_cutoff")]
     pub alpha_cutoff: f32,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub has_packed_ao: bool,
     #[serde(default)]
     pub texture_wrap_u: TextureWrapMode,
@@ -561,7 +569,7 @@ pub struct MaterialProps {
     pub uv_offset: [f32; 2],
     #[serde(default)]
     pub cull_mode: CullMode,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub double_sided: bool,
     #[serde(default = "default_normal_scale")]
     pub normal_scale: f32,
@@ -569,7 +577,7 @@ pub struct MaterialProps {
     pub specular: f32,
     #[serde(default)]
     pub shading_mode: ShadingMode,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub vertex_color_use_as_albedo: bool,
     #[serde(skip)]
     pub(crate) cull_mode_unspecified: bool,
@@ -665,12 +673,13 @@ impl Default for MaterialProps {
 pub struct MeshProps {
     pub cast_shadow: bool,
     pub receive_shadows: bool,
+    #[serde(skip_serializing_if = "is_false")]
     pub double_sided: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mesh_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skeleton_id: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skin_index: Option<usize>,
 }
 
@@ -1484,7 +1493,8 @@ impl AnimationClipEntry {
             fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
         }
         let json = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, json).map_err(|e| format!("write .anim failed: {e}"))
+        bbe_engine::write_atomic_bytes(path, json.as_bytes())
+            .map_err(|e| format!("write .anim failed: {e}"))
     }
 
     pub fn load_anim_file(path: &Path) -> Result<Self, String> {
@@ -2046,14 +2056,16 @@ impl Default for UiControlProps {
 #[serde(default)]
 pub struct SceneNode {
     pub id: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<u32>,
     pub name: String,
     pub kind: NodeKind,
     pub visible: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefab_source: Option<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub script_source: String,
     pub transform: Transform3DProps,
     #[serde(default)]
@@ -2071,46 +2083,46 @@ pub struct SceneNode {
     pub node_2d: Node2DProps,
     pub tilemap_2d: Tilemap2DProps,
     pub particles: ParticleEmitterProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub decal: DecalProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub reflection_probe: ReflectionProbeProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub skeleton: SkeletonProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub bone: BoneProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub has_animation_player: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub animation_player: AnimationPlayerProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub character_body: CharacterBody3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub joint: Joint3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub spawn_point: SpawnPointProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub navigation_region: NavigationRegion3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub audio_listener: AudioListener3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub billboard: Billboard3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub terrain: Terrain3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub water_volume: WaterVolume3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub spline: Spline3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub fog_volume: FogVolume3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub occluder: Occluder3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub wind_zone: WindZone3DProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub area_light: AreaLightProps,
     pub ui: UiControlProps,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_properties: std::collections::BTreeMap<String, String>,
 }
 
@@ -2676,15 +2688,10 @@ pub struct ProjectSettings {
     pub shadow_bias: f32,
     #[serde(default = "default_soft_shadows")]
     pub soft_shadows: bool,
-    #[serde(default)]
     pub gravity_y: f32,
-    #[serde(default)]
     pub solver_iterations: u32,
-    #[serde(default)]
     pub fixed_timestep_hz: u32,
-    #[serde(default)]
     pub default_colliders_on_primitives: bool,
-    #[serde(default)]
     pub ccd_default: bool,
     #[serde(default = "default_physics_layer_names")]
     pub physics_layer_names: Vec<String>,
@@ -2857,7 +2864,7 @@ pub struct SceneDocument {
     pub environment: EnvironmentSettings,
     pub post_process: PostProcessSettings,
     pub nodes: Vec<SceneNode>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
     pub occupied_anim_ids: HashSet<String>,
     #[serde(skip)]
     pub selected_id: Option<u32>,
@@ -4046,10 +4053,267 @@ fn scene_content_eq(a: &SceneDocument, b: &SceneDocument) -> bool {
         && a.nodes == b.nodes
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SceneDelta {
+    pub added_nodes: Vec<SceneNode>,
+    pub removed_nodes: Vec<SceneNode>,
+    pub modified_nodes: Vec<(SceneNode, SceneNode)>,
+    pub node_order: Option<(Vec<u32>, Vec<u32>)>,
+    pub name: Option<(String, String)>,
+    pub next_node_id: Option<(u32, u32)>,
+    pub main_script: Option<(String, String)>,
+    pub environment: Option<(EnvironmentSettings, EnvironmentSettings)>,
+    pub post_process: Option<(PostProcessSettings, PostProcessSettings)>,
+    pub occupied_anim_ids: Option<(HashSet<String>, HashSet<String>)>,
+    pub selected_id: Option<(Option<u32>, Option<u32>)>,
+    pub selected_ids: Option<(Vec<u32>, Vec<u32>)>,
+}
+
+impl SceneDelta {
+    pub fn diff(before: &SceneDocument, after: &SceneDocument) -> Self {
+        let before_map: HashMap<u32, &SceneNode> =
+            before.nodes.iter().map(|n| (n.id, n)).collect();
+        let after_map: HashMap<u32, &SceneNode> =
+            after.nodes.iter().map(|n| (n.id, n)).collect();
+
+        let mut removed_nodes = Vec::new();
+        for n in &before.nodes {
+            if !after_map.contains_key(&n.id) {
+                removed_nodes.push(n.clone());
+            }
+        }
+
+        let mut added_nodes = Vec::new();
+        let mut modified_nodes = Vec::new();
+        for a in &after.nodes {
+            match before_map.get(&a.id) {
+                None => added_nodes.push(a.clone()),
+                Some(b) => {
+                    if *b != a {
+                        modified_nodes.push(((*b).clone(), a.clone()));
+                    }
+                }
+            }
+        }
+
+        let order_changed = before.nodes.len() != after.nodes.len()
+            || before
+                .nodes
+                .iter()
+                .zip(after.nodes.iter())
+                .any(|(b, a)| b.id != a.id);
+        let node_order = if order_changed {
+            Some((
+                before.nodes.iter().map(|n| n.id).collect(),
+                after.nodes.iter().map(|n| n.id).collect(),
+            ))
+        } else {
+            None
+        };
+
+        Self {
+            added_nodes,
+            removed_nodes,
+            modified_nodes,
+            node_order,
+            name: (before.name != after.name)
+                .then(|| (before.name.clone(), after.name.clone())),
+            next_node_id: (before.next_node_id != after.next_node_id)
+                .then_some((before.next_node_id, after.next_node_id)),
+            main_script: (before.main_script != after.main_script)
+                .then(|| (before.main_script.clone(), after.main_script.clone())),
+            environment: (before.environment != after.environment)
+                .then(|| (before.environment.clone(), after.environment.clone())),
+            post_process: (before.post_process != after.post_process)
+                .then(|| (before.post_process.clone(), after.post_process.clone())),
+            occupied_anim_ids: (before.occupied_anim_ids != after.occupied_anim_ids)
+                .then(|| (before.occupied_anim_ids.clone(), after.occupied_anim_ids.clone())),
+            selected_id: (before.selected_id != after.selected_id)
+                .then_some((before.selected_id, after.selected_id)),
+            selected_ids: (before.selected_ids != after.selected_ids)
+                .then(|| (before.selected_ids.clone(), after.selected_ids.clone())),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.added_nodes.is_empty()
+            && self.removed_nodes.is_empty()
+            && self.modified_nodes.is_empty()
+            && self.node_order.is_none()
+            && self.name.is_none()
+            && self.next_node_id.is_none()
+            && self.main_script.is_none()
+            && self.environment.is_none()
+            && self.post_process.is_none()
+            && self.occupied_anim_ids.is_none()
+            && self.selected_id.is_none()
+            && self.selected_ids.is_none()
+    }
+
+    pub fn apply_forward(&self, before: &SceneDocument) -> SceneDocument {
+        let mut doc = before.clone();
+        if let Some((_, ref after)) = self.name {
+            doc.name = after.clone();
+        }
+        if let Some((_, after)) = self.next_node_id {
+            doc.next_node_id = after;
+        }
+        if let Some((_, ref after)) = self.main_script {
+            doc.main_script = after.clone();
+        }
+        if let Some((_, ref after)) = self.environment {
+            doc.environment = after.clone();
+        }
+        if let Some((_, ref after)) = self.post_process {
+            doc.post_process = after.clone();
+        }
+        if let Some((_, ref after)) = self.occupied_anim_ids {
+            doc.occupied_anim_ids = after.clone();
+        }
+        if let Some((_, after)) = self.selected_id {
+            doc.selected_id = after;
+        }
+        if let Some((_, ref after)) = self.selected_ids {
+            doc.selected_ids = after.clone();
+        }
+
+        if self.removed_nodes.is_empty()
+            && self.added_nodes.is_empty()
+            && self.node_order.is_none()
+        {
+            if !self.modified_nodes.is_empty() {
+                if self.modified_nodes.len() <= 8 {
+                    for (_, after_node) in &self.modified_nodes {
+                        if let Some(slot) = doc.nodes.iter_mut().find(|n| n.id == after_node.id) {
+                            *slot = after_node.clone();
+                        }
+                    }
+                } else {
+                    let mod_map: HashMap<u32, &SceneNode> = self
+                        .modified_nodes
+                        .iter()
+                        .map(|(_, a)| (a.id, a))
+                        .collect();
+                    for slot in &mut doc.nodes {
+                        if let Some(after_node) = mod_map.get(&slot.id) {
+                            *slot = (*after_node).clone();
+                        }
+                    }
+                }
+            }
+            return doc;
+        }
+
+        let mut node_map: HashMap<u32, SceneNode> =
+            doc.nodes.drain(..).map(|n| (n.id, n)).collect();
+        for removed in &self.removed_nodes {
+            node_map.remove(&removed.id);
+        }
+        for (_, after_node) in &self.modified_nodes {
+            node_map.insert(after_node.id, after_node.clone());
+        }
+        for added in &self.added_nodes {
+            node_map.insert(added.id, added.clone());
+        }
+        if let Some((_, ref after_order)) = self.node_order {
+            doc.nodes.reserve(after_order.len());
+            for id in after_order {
+                if let Some(node) = node_map.remove(id) {
+                    doc.nodes.push(node);
+                }
+            }
+        }
+        for (_, leftover) in node_map {
+            doc.nodes.push(leftover);
+        }
+        doc
+    }
+
+    pub fn apply_backward(&self, after: &SceneDocument) -> SceneDocument {
+        let mut doc = after.clone();
+        if let Some((ref before, _)) = self.name {
+            doc.name = before.clone();
+        }
+        if let Some((before, _)) = self.next_node_id {
+            doc.next_node_id = before;
+        }
+        if let Some((ref before, _)) = self.main_script {
+            doc.main_script = before.clone();
+        }
+        if let Some((ref before, _)) = self.environment {
+            doc.environment = before.clone();
+        }
+        if let Some((ref before, _)) = self.post_process {
+            doc.post_process = before.clone();
+        }
+        if let Some((ref before, _)) = self.occupied_anim_ids {
+            doc.occupied_anim_ids = before.clone();
+        }
+        if let Some((before, _)) = self.selected_id {
+            doc.selected_id = before;
+        }
+        if let Some((ref before, _)) = self.selected_ids {
+            doc.selected_ids = before.clone();
+        }
+
+        if self.removed_nodes.is_empty()
+            && self.added_nodes.is_empty()
+            && self.node_order.is_none()
+        {
+            if !self.modified_nodes.is_empty() {
+                if self.modified_nodes.len() <= 8 {
+                    for (before_node, _) in &self.modified_nodes {
+                        if let Some(slot) = doc.nodes.iter_mut().find(|n| n.id == before_node.id) {
+                            *slot = before_node.clone();
+                        }
+                    }
+                } else {
+                    let mod_map: HashMap<u32, &SceneNode> = self
+                        .modified_nodes
+                        .iter()
+                        .map(|(b, _)| (b.id, b))
+                        .collect();
+                    for slot in &mut doc.nodes {
+                        if let Some(before_node) = mod_map.get(&slot.id) {
+                            *slot = (*before_node).clone();
+                        }
+                    }
+                }
+            }
+            return doc;
+        }
+
+        let mut node_map: HashMap<u32, SceneNode> =
+            doc.nodes.drain(..).map(|n| (n.id, n)).collect();
+        for added in &self.added_nodes {
+            node_map.remove(&added.id);
+        }
+        for (before_node, _) in &self.modified_nodes {
+            node_map.insert(before_node.id, before_node.clone());
+        }
+        for removed in &self.removed_nodes {
+            node_map.insert(removed.id, removed.clone());
+        }
+        if let Some((ref before_order, _)) = self.node_order {
+            doc.nodes.reserve(before_order.len());
+            for id in before_order {
+                if let Some(node) = node_map.remove(id) {
+                    doc.nodes.push(node);
+                }
+            }
+        }
+        for (_, leftover) in node_map {
+            doc.nodes.push(leftover);
+        }
+        doc
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct UndoStack {
-    undo: Vec<SceneDocument>,
-    redo: Vec<SceneDocument>,
+    undo: Vec<SceneDelta>,
+    redo: Vec<SceneDelta>,
+    tip: Option<SceneDocument>,
     undo_revisions: Vec<u64>,
     redo_revisions: Vec<u64>,
     pub max_steps: usize,
@@ -4065,10 +4329,15 @@ impl Default for UndoStack {
 }
 
 impl UndoStack {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     pub fn with_max_steps(max_steps: usize) -> Self {
         Self {
             undo: Vec::new(),
             redo: Vec::new(),
+            tip: None,
             undo_revisions: Vec::new(),
             redo_revisions: Vec::new(),
             max_steps: max_steps.max(1),
@@ -4084,6 +4353,9 @@ impl UndoStack {
             let overflow = self.undo.len() - self.max_steps;
             self.undo.drain(0..overflow);
             self.undo_revisions.drain(0..overflow);
+            if let Some(first) = self.undo.first_mut() {
+                *first = SceneDelta::default();
+            }
         }
         if self.redo.len() > self.max_steps {
             let overflow = self.redo.len() - self.max_steps;
@@ -4100,15 +4372,28 @@ impl UndoStack {
         self.current_revision != self.saved_revision
     }
 
+    pub fn len(&self) -> usize {
+        self.undo.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.undo.is_empty()
+    }
+
     pub fn push(&mut self, snapshot: SceneDocument) {
         if self
-            .undo
-            .last()
+            .tip
+            .as_ref()
             .is_some_and(|last| scene_content_eq(last, &snapshot))
         {
             return;
         }
-        self.undo.push(snapshot);
+        let delta = match self.tip.as_ref() {
+            Some(prev_tip) => SceneDelta::diff(prev_tip, &snapshot),
+            None => SceneDelta::default(),
+        };
+        self.undo.push(delta);
+        self.tip = Some(snapshot);
         self.undo_revisions.push(self.current_revision);
         self.next_revision += 1;
         self.current_revision = self.next_revision;
@@ -4117,15 +4402,23 @@ impl UndoStack {
             let overflow = self.undo.len() - limit;
             self.undo.drain(0..overflow);
             self.undo_revisions.drain(0..overflow);
+            if let Some(first) = self.undo.first_mut() {
+                *first = SceneDelta::default();
+            }
         }
         self.redo.clear();
         self.redo_revisions.clear();
     }
 
     pub fn undo(&mut self, current: SceneDocument) -> Option<SceneDocument> {
-        let prev = self.undo.pop()?;
+        let delta = self.undo.pop()?;
+        let prev = self.tip.take()?;
         let prev_rev = self.undo_revisions.pop().unwrap_or(0);
-        self.redo.push(current);
+        if !self.undo.is_empty() {
+            self.tip = Some(delta.apply_backward(&prev));
+        }
+        let redo_delta = SceneDelta::diff(&prev, &current);
+        self.redo.push(redo_delta);
         self.redo_revisions.push(self.current_revision);
         self.current_revision = prev_rev;
         let limit = self.max_steps.max(1);
@@ -4137,15 +4430,24 @@ impl UndoStack {
     }
 
     pub fn redo(&mut self, current: SceneDocument) -> Option<SceneDocument> {
-        let next = self.redo.pop()?;
+        let redo_delta = self.redo.pop()?;
         let next_rev = self.redo_revisions.pop().unwrap_or(self.current_revision);
-        self.undo.push(current);
+        let next = redo_delta.apply_forward(&current);
+        let undo_delta = match self.tip.as_ref() {
+            Some(prev_tip) => SceneDelta::diff(prev_tip, &current),
+            None => SceneDelta::default(),
+        };
+        self.undo.push(undo_delta);
+        self.tip = Some(current);
         self.undo_revisions.push(self.current_revision);
         self.current_revision = next_rev;
         let limit = self.max_steps.max(1);
         if self.undo.len() > limit {
             self.undo.remove(0);
             self.undo_revisions.remove(0);
+            if let Some(first) = self.undo.first_mut() {
+                *first = SceneDelta::default();
+            }
         }
         Some(next)
     }
@@ -4161,6 +4463,7 @@ impl UndoStack {
     pub fn clear(&mut self) {
         self.undo.clear();
         self.redo.clear();
+        self.tip = None;
         self.undo_revisions.clear();
         self.redo_revisions.clear();
         self.saved_revision = 0;
@@ -4540,18 +4843,7 @@ impl StorageManager {
     }
 
     fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
-        let tmp_name = format!(
-            "{}.tmp",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("file")
-        );
-        let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, content).map_err(|e| e.to_string())?;
-        fs::rename(&tmp_path, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            e.to_string()
-        })
+        bbe_engine::write_atomic_bytes(path, content.as_bytes())
     }
 
     pub fn create_project(&self, name: &str, template: &str) -> Result<ProjectSettings, String> {
@@ -5981,5 +6273,126 @@ mod wave1d_tests {
         let decoded: BoneProps = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, custom);
         assert_eq!(decoded.inverse_bind_matrix, custom_mat);
+    }
+
+    #[test]
+    fn project_settings_empty_json_matches_default() {
+        let parsed: ProjectSettings = serde_json::from_str("{}").unwrap();
+        let expected = ProjectSettings::default();
+        assert_eq!(parsed, expected);
+        assert!((parsed.gravity_y - (-9.81)).abs() < 1e-6);
+        assert_eq!(parsed.solver_iterations, 8);
+        assert_eq!(parsed.fixed_timestep_hz, 60);
+        assert!(parsed.default_colliders_on_primitives);
+        assert!(!parsed.ccd_default);
+        assert_eq!(parsed.target_fps, 60);
+        assert!(parsed.shadows_enabled);
+        assert_eq!(parsed.shadow_resolution, 1024);
+    }
+
+    #[test]
+    fn scene_delta_undo_stack_multi_step_round_trip() {
+        let mut stack = UndoStack::with_max_steps(16);
+        assert!(stack.is_empty());
+        assert_eq!(stack.len(), 0);
+
+        let s0 = SceneDocument::from_template("DeltaUndoTest", "3D");
+
+        let mut s1 = s0.clone();
+        let added_id = s1.add_node(NodeKind::Cube, None);
+        stack.push(s0.clone());
+        assert_eq!(stack.len(), 1);
+        assert!(stack.can_undo());
+        assert!(!stack.can_redo());
+        assert!(stack.is_dirty());
+
+        let mut s2 = s1.clone();
+        {
+            let node = s2.node_by_id_mut(added_id).unwrap();
+            node.transform.position = [3.5, 1.25, -4.0];
+            node.material.base_color = [0.9, 0.2, 0.1];
+            node.material.roughness = 0.2;
+        }
+        let edit_delta = SceneDelta::diff(&s1, &s2);
+        assert!(edit_delta.added_nodes.is_empty());
+        assert!(edit_delta.removed_nodes.is_empty());
+        assert_eq!(edit_delta.modified_nodes.len(), 1);
+        assert!(edit_delta.node_order.is_none());
+        assert_eq!(edit_delta.apply_forward(&s1), s2);
+        assert_eq!(edit_delta.apply_backward(&s2), s1);
+        stack.push(s1.clone());
+
+        let mut s3 = s2.clone();
+        s3.environment.fog_enabled = true;
+        s3.environment.fog_density = 0.04;
+        s3.environment.sky_mode = 2;
+        s3.environment.exposure = 1.25;
+        stack.push(s2.clone());
+
+        let mut s4 = s3.clone();
+        assert!(s4.delete_node(added_id));
+        stack.push(s3.clone());
+        assert_eq!(stack.len(), 4);
+
+        let cur = stack.undo(s4.clone()).unwrap();
+        assert_eq!(cur, s3);
+        let cur = stack.undo(cur).unwrap();
+        assert_eq!(cur, s2);
+        let cur = stack.undo(cur).unwrap();
+        assert_eq!(cur, s1);
+        let cur = stack.undo(cur).unwrap();
+        assert_eq!(cur, s0);
+        assert!(!stack.can_undo());
+        assert!(stack.can_redo());
+
+        let cur = stack.redo(cur).unwrap();
+        assert_eq!(cur, s1);
+        let cur = stack.redo(cur).unwrap();
+        assert_eq!(cur, s2);
+        let cur = stack.redo(cur).unwrap();
+        assert_eq!(cur, s3);
+        let cur = stack.redo(cur).unwrap();
+        assert_eq!(cur, s4);
+        assert!(stack.can_undo());
+        assert!(!stack.can_redo());
+    }
+
+    #[test]
+    fn atomic_save_and_load_scene_round_trip() {
+        let unique = format!(
+            "bbe_atomic_scene_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(unique);
+        let storage = StorageManager::new(root.clone());
+        let proj = "AtomicProject";
+
+        let mut doc = SceneDocument::from_template("AtomicScene", "3D");
+        let cube_id = doc.add_node(NodeKind::Cube, None);
+        {
+            let cube = doc.node_by_id_mut(cube_id).unwrap();
+            cube.transform.position = [2.0, 4.0, 6.0];
+            cube.material.base_color = [0.2, 0.6, 0.9];
+            cube.custom_properties
+                .insert("tag".to_string(), "hero".to_string());
+        }
+        doc.environment.fog_enabled = true;
+
+        storage.save_scene(proj, "main", &doc).unwrap();
+        let raw_json = std::fs::read_to_string(storage.scene_path(proj, "main")).unwrap();
+        assert!(!raw_json.contains("\"wind_zone\""));
+        assert!(!raw_json.contains("\"decal\""));
+
+        let loaded = storage.load_scene(proj, "main").unwrap();
+        assert_eq!(loaded.name, doc.name);
+        assert_eq!(loaded.next_node_id, doc.next_node_id);
+        assert_eq!(loaded.environment, doc.environment);
+        assert_eq!(loaded.post_process, doc.post_process);
+        assert_eq!(loaded.nodes, doc.nodes);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -608,7 +608,9 @@ struct StudioHost {
     last_fps_display_update: Instant,
     wants_keyboard: bool,
     gizmo_drag_tried: bool,
+    gizmo_drag_undo_pushed: bool,
     surface_drag_node_id: Option<u32>,
+    surface_drag_undo_pushed: bool,
     surface_drag_half_extents: Vec3,
     surface_drag_center_offset: Vec3,
     saved_playtest_doc: Option<SceneDocument>,
@@ -673,7 +675,9 @@ impl StudioHost {
             last_fps_display_update: now,
             wants_keyboard: false,
             gizmo_drag_tried: false,
+            gizmo_drag_undo_pushed: false,
             surface_drag_node_id: None,
+            surface_drag_undo_pushed: false,
             surface_drag_half_extents: Vec3::splat(0.5),
             surface_drag_center_offset: Vec3::ZERO,
             saved_playtest_doc: None,
@@ -3411,6 +3415,7 @@ impl StudioHost {
                 self.ui.surface_hold_origin = None;
                 self.ui.surface_hold_aborted = false;
                 self.surface_drag_node_id = None;
+                self.surface_drag_undo_pushed = false;
                 self.surface_drag_half_extents = bbe_core::Vec3::ZERO;
                 self.surface_drag_center_offset = bbe_core::Vec3::ZERO;
             }
@@ -3893,10 +3898,12 @@ impl StudioHost {
     ) {
         if phase == 2 {
             self.surface_drag_node_id = None;
+            self.surface_drag_undo_pushed = false;
             return;
         }
         if phase == 0 {
             self.surface_drag_node_id = None;
+            self.surface_drag_undo_pushed = false;
             let Some(hit_u64) = scene.pick_node(nx, ny) else {
                 return;
             };
@@ -3945,7 +3952,6 @@ impl StudioHost {
                 } else {
                     (Vec3::splat(0.5), Vec3::ZERO)
                 };
-            self.ui.push_undo();
             self.surface_drag_node_id = Some(drag_id);
             self.surface_drag_half_extents = half_extents;
             self.surface_drag_center_offset = center_offset;
@@ -3996,10 +4002,22 @@ impl StudioHost {
             } else {
                 target_world
             };
-            if let Some(node) = self.ui.scene.node_by_id_mut(drag_id) {
-                node.transform.position = new_local.to_array();
-                self.ui.dirty = true;
-                self.ui.bump_scene_revision();
+            let new_pos = new_local.to_array();
+            let pos_changed = self.ui.scene.node_by_id(drag_id).is_some_and(|n| {
+                (n.transform.position[0] - new_pos[0]).abs() > 1e-6
+                    || (n.transform.position[1] - new_pos[1]).abs() > 1e-6
+                    || (n.transform.position[2] - new_pos[2]).abs() > 1e-6
+            });
+            if pos_changed {
+                if !self.surface_drag_undo_pushed {
+                    self.ui.push_undo();
+                    self.surface_drag_undo_pushed = true;
+                }
+                if let Some(node) = self.ui.scene.node_by_id_mut(drag_id) {
+                    node.transform.position = new_pos;
+                    self.ui.dirty = true;
+                    self.ui.bump_scene_revision();
+                }
             }
             let updated_wt = self.ui.scene.world_transform(drag_id);
             let updated_wm = self.ui.scene.world_matrix(drag_id).to_cols_array_2d();
@@ -4490,6 +4508,7 @@ impl StudioHost {
                 Vec::new()
             };
             self.gizmo_drag_tried = false;
+            self.gizmo_drag_undo_pushed = false;
             self.multi_drag_targets.clear();
             if scene.drag.is_some() {
                 scene.end_drag();
@@ -4541,16 +4560,11 @@ impl StudioHost {
                     }
                 }
                 StudioAction::FocusNode(node_id) => {
-                    if let Some((bmin, bmax)) = self.compute_node_subtree_world_aabb(node_id) {
-                        let center = [
-                            (bmin[0] + bmax[0]) * 0.5,
-                            (bmin[1] + bmax[1]) * 0.5,
-                            (bmin[2] + bmax[2]) * 0.5,
-                        ];
-                        let dx = bmax[0] - bmin[0];
-                        let dy = bmax[1] - bmin[1];
-                        let dz = bmax[2] - bmin[2];
-                        let radius = ((dx * dx + dy * dy + dz * dz).sqrt() * 0.5).max(0.1);
+                    if let Some((center, radius)) = self
+                        .ui
+                        .compute_focus_bounds(Some(node_id), &scene.custom_mesh_bounds)
+                    {
+                        let radius = radius.max(0.1);
                         let fov_rad = scene.params.camera_fov_deg.clamp(15.0, 120.0).to_radians();
                         let dist = ((radius / (fov_rad * 0.5).sin()) * 1.35).clamp(0.35, 2500.0);
                         if self.ui.settings.smooth_camera_focus {
@@ -4663,6 +4677,7 @@ impl StudioHost {
                 } => {
                     if scene.drag.is_none() && !self.gizmo_drag_tried {
                         self.gizmo_drag_tried = true;
+                        self.gizmo_drag_undo_pushed = false;
                         let movable = self.top_level_selected_movable_ids();
                         if !movable.is_empty() && scene.start_drag(start_nx, start_ny) != 0 {
                             self.multi_drag_targets.clear();
@@ -4692,7 +4707,6 @@ impl StudioHost {
                                 drag.start_rot = first.start_local_rot;
                                 drag.start_scale = first.start_local_scale;
                             }
-                            self.ui.push_undo();
                         }
                     }
                     if let Some(drag_ref) = scene.drag.as_ref() {
@@ -4722,7 +4736,8 @@ impl StudioHost {
                         let t_snap = self.ui.settings.translate_snap;
                         let r_snap = self.ui.settings.rotate_snap_deg;
                         let s_snap = self.ui.settings.scale_snap;
-                        let mut any_changed = false;
+                        let mut pending_updates: Vec<(u32, [f32; 3], [f32; 3], [f32; 3])> =
+                            Vec::with_capacity(self.multi_drag_targets.len());
                         for target in &self.multi_drag_targets {
                             let local_delta = world_delta_to_local(
                                 world_delta,
@@ -4764,14 +4779,33 @@ impl StudioHost {
                                     s_snap,
                                 );
                             }
-                            if let Some(node) = self.ui.scene.node_by_id_mut(target.node_id) {
-                                node.transform.position = pos;
-                                node.transform.rotation_deg = rot;
-                                node.transform.scale = sc;
-                                any_changed = true;
+                            let changed = self.ui.scene.node_by_id(target.node_id).is_some_and(|n| {
+                                (n.transform.position[0] - pos[0]).abs() > 1e-6
+                                    || (n.transform.position[1] - pos[1]).abs() > 1e-6
+                                    || (n.transform.position[2] - pos[2]).abs() > 1e-6
+                                    || (n.transform.rotation_deg[0] - rot[0]).abs() > 1e-6
+                                    || (n.transform.rotation_deg[1] - rot[1]).abs() > 1e-6
+                                    || (n.transform.rotation_deg[2] - rot[2]).abs() > 1e-6
+                                    || (n.transform.scale[0] - sc[0]).abs() > 1e-6
+                                    || (n.transform.scale[1] - sc[1]).abs() > 1e-6
+                                    || (n.transform.scale[2] - sc[2]).abs() > 1e-6
+                            });
+                            if changed {
+                                pending_updates.push((target.node_id, pos, rot, sc));
                             }
                         }
-                        if any_changed {
+                        if !pending_updates.is_empty() {
+                            if !self.gizmo_drag_undo_pushed {
+                                self.ui.push_undo();
+                                self.gizmo_drag_undo_pushed = true;
+                            }
+                            for (nid, pos, rot, sc) in pending_updates {
+                                if let Some(node) = self.ui.scene.node_by_id_mut(nid) {
+                                    node.transform.position = pos;
+                                    node.transform.rotation_deg = rot;
+                                    node.transform.scale = sc;
+                                }
+                            }
                             self.ui.dirty = true;
                             self.ui.bump_scene_revision();
                         }
@@ -6526,6 +6560,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioAutoSave<'lo
 ) {
     crate::crash_guard::run_guarded("studioAutoSave", (), || {
         if let Ok(mut host) = studio_host().lock() {
+            host.autosave_settings_if_dirty();
             if !host.ui.settings.autosave_enabled || host.ui.scene_load_failed {
                 return;
             }
@@ -8713,5 +8748,144 @@ f 5 7 8
         assert_ne!(host.selection_fingerprint(), host.last_selection_fingerprint);
         host.sync_selection_highlight(&mut scene.params);
         assert!(scene.params.highlight_selected);
+    }
+
+    #[test]
+    fn autosave_settings_if_dirty_writes_on_hub_screen_without_active_project() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_studio_host_hub_autosave_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut host = StudioHost::new();
+        host.set_config_dir(dir.clone());
+        assert!(host.ui.active_project.is_none());
+        assert!(!host.ui.dirty);
+
+        host.ui.settings.autosave_enabled = false;
+        host.ui.settings.show_grid = false;
+        host.ui.settings.orbit_sensitivity = 1.75;
+        host.ui.settings_dirty = true;
+
+        host.autosave_settings_if_dirty();
+        assert!(!host.ui.settings_dirty);
+        let settings_path = dir.join("studio_settings.json");
+        assert!(settings_path.exists());
+
+        let mut reloaded = StudioHost::new();
+        reloaded.set_config_dir(dir.clone());
+        assert!(!reloaded.ui.settings.autosave_enabled);
+        assert!(!reloaded.ui.settings.show_grid);
+        assert!((reloaded.ui.settings.orbit_sensitivity - 1.75).abs() < 1e-5);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn focus_node_frames_skeleton_bones_and_multi_selected_nodes() {
+        let mut host = StudioHost::new();
+        let mut scene = SharedEditorScene::default();
+
+        let skel_id = host.ui.scene.add_node(NodeKind::Skeleton3D, None);
+        let bone_a = host.ui.scene.add_node(NodeKind::Bone3D, Some(skel_id));
+        if let Some(b) = host.ui.scene.node_by_id_mut(bone_a) {
+            b.transform.position = [0.0, 0.0, 0.0];
+        }
+        let bone_b = host.ui.scene.add_node(NodeKind::Bone3D, Some(skel_id));
+        if let Some(b) = host.ui.scene.node_by_id_mut(bone_b) {
+            b.transform.position = [0.0, 4.0, 0.0];
+        }
+        host.ui.selected_node_id = Some(skel_id);
+        host.ui.scene.select_node(Some(skel_id));
+        host.ui.settings.smooth_camera_focus = true;
+
+        host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(skel_id)]);
+        let skel_target = scene
+            .params
+            .focus_target_goal
+            .expect("FocusNode on Skeleton3D must set focus_target_goal");
+        let skel_dist = scene
+            .params
+            .focus_distance_goal
+            .expect("FocusNode on Skeleton3D must set focus_distance_goal");
+        assert!(skel_target[0].abs() < 1e-3);
+        assert!((skel_target[1] - 2.125).abs() < 1e-3);
+        assert!(skel_target[2].abs() < 1e-3);
+        assert!(skel_dist >= 2.0 && skel_dist <= 2500.0);
+
+        let cube_a = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(n) = host.ui.scene.node_by_id_mut(cube_a) {
+            n.transform.position = [-4.0, 1.0, 0.0];
+            n.transform.scale = [1.0, 1.0, 1.0];
+        }
+        let cube_b = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(n) = host.ui.scene.node_by_id_mut(cube_b) {
+            n.transform.position = [6.0, 1.0, 0.0];
+            n.transform.scale = [1.0, 1.0, 1.0];
+        }
+        host.ui.scene.select_node(Some(cube_a));
+        host.ui.scene.toggle_multi_select(cube_b);
+        host.ui.selected_node_id = Some(cube_a);
+        host.ui.explorer_state.multi_select_mode = true;
+        host.ui.explorer_state.multi_selected_ids.insert(cube_a);
+        host.ui.explorer_state.multi_selected_ids.insert(cube_b);
+        host.ui.settings.smooth_camera_focus = false;
+
+        host.apply_studio_actions(&mut scene, vec![StudioAction::FocusNode(cube_a)]);
+        assert!((scene.params.camera_target[0] - 1.0).abs() < 1e-3);
+        assert!((scene.params.camera_target[1] - 1.0).abs() < 1e-3);
+        assert!(scene.params.camera_target[2].abs() < 1e-3);
+        assert!(scene.params.camera_dist > 10.0 && scene.params.camera_dist <= 2500.0);
+        assert!(scene.params.focus_target_goal.is_none());
+    }
+
+    #[test]
+    fn surface_drag_defers_push_undo_until_first_actual_mutation() {
+        let mut host = StudioHost::new();
+        let mut scene = SharedEditorScene::default();
+        scene.params.camera_target = [0.0, 0.5, 0.0];
+        scene.params.camera_dist = 8.0;
+        scene.params.camera_yaw = 0.0;
+        scene.params.camera_pitch = 0.45;
+        scene.params.viewport_rect_px = Some([0.0, 0.0, 1280.0, 720.0]);
+
+        let mover_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(n) = host.ui.scene.node_by_id_mut(mover_id) {
+            n.transform.position = [-2.0, 0.5, 0.0];
+            n.transform.scale = [1.0, 1.0, 1.0];
+        }
+        host.ui.sync_to_live_params(&mut scene.params);
+        let mut pick_uv = None;
+        for ix in 0..=40 {
+            for iy in 0..=40 {
+                let nx = ix as f32 / 40.0;
+                let ny = iy as f32 / 40.0;
+                if scene.pick_node(nx, ny) == Some(u64::from(mover_id)) {
+                    pick_uv = Some((nx, ny));
+                    break;
+                }
+            }
+            if pick_uv.is_some() {
+                break;
+            }
+        }
+        let (start_nx, start_ny) = pick_uv.expect("mover cube should be pickable");
+        host.ui.undo_stack.clear();
+
+        host.handle_surface_drag(&mut scene, start_nx, start_ny, 0.0, 0.0, 0);
+        assert_eq!(host.surface_drag_node_id, Some(mover_id));
+        assert!(!host.ui.undo_stack.can_undo());
+        host.handle_surface_drag(&mut scene, start_nx, start_ny, 0.0, 0.0, 2);
+        assert!(!host.ui.undo_stack.can_undo());
+
+        host.handle_surface_drag(&mut scene, start_nx, start_ny, 0.0, 0.0, 0);
+        host.handle_surface_drag(&mut scene, 0.65, 0.55, 0.0, 0.0, 1);
+        assert!(host.ui.undo_stack.can_undo());
+        assert!(host.surface_drag_undo_pushed);
+        host.handle_surface_drag(&mut scene, 0.72, 0.55, 0.0, 0.0, 1);
+        host.handle_surface_drag(&mut scene, 0.0, 0.0, 0.0, 0.0, 2);
+        assert!(!host.surface_drag_undo_pushed);
     }
 }

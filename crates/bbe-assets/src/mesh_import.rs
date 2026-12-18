@@ -1,11 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4};
-use std::io::Read;
 use std::path::Path;
 
 use bbe_core::{Mat3, Mat4, Quat, Vec3};
-use flate2::read::{GzDecoder, ZlibDecoder};
 
 const GLB_MAGIC: u32 = 0x4654_6C67;
 const GLB_VERSION: u32 = 2;
@@ -345,7 +343,7 @@ pub fn load_obj_file(path: &Path) -> Result<ImportedMesh, String> {
 }
 
 pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
-    let est_verts = (src.len() / 64).max(32);
+    let est_verts = (src.len() / 64).clamp(32, crate::import_guard::MAX_VERTICES);
     let mut raw_positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut raw_normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut raw_uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
@@ -430,6 +428,12 @@ pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<Impo
                     let out_idx = if let Some(&existing) = dedup.get(&key) {
                         existing
                     } else {
+                        crate::import_guard::checked_alloc_count(
+                            positions.len() + 1,
+                            std::mem::size_of::<[f32; 3]>(),
+                            crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                            "OBJ vertices",
+                        )?;
                         let next_idx = u32::try_from(positions.len())
                             .map_err(|_| "mesh exceeds u32 vertex limit".to_string())?;
                         positions.push(raw_positions[v_idx]);
@@ -452,6 +456,13 @@ pub fn load_obj_str_with_base(src: &str, base_dir: Option<&Path>) -> Result<Impo
                         line_idx + 1
                     ));
                 }
+                let new_indices = indices.len().saturating_add((face_verts.len() - 2).saturating_mul(3));
+                crate::import_guard::checked_alloc_count(
+                    new_indices,
+                    std::mem::size_of::<u32>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+                    "OBJ indices",
+                )?;
                 for k in 1..face_verts.len() - 1 {
                     indices.push(face_verts[0]);
                     indices.push(face_verts[k]);
@@ -509,16 +520,21 @@ fn resolve_obj_material(
 
     for lib in mtl_libs {
         let normalized = lib.replace('\\', "/");
-        let candidate = dir.join(&normalized);
-        let mtl_path = if candidate.is_file() {
+        let mtl_path = if let Some(candidate) =
+            crate::import_guard::safe_resolve_companion_path(dir, lib).filter(|p| p.is_file())
+        {
             candidate
-        } else if let Some(file_name) = Path::new(&normalized).file_name() {
-            let fallback = dir.join(file_name);
-            if fallback.is_file() {
-                fallback
-            } else {
+        } else if !normalized.contains("..") {
+            let Some(file_name) = Path::new(&normalized).file_name().and_then(|s| s.to_str()) else {
                 continue;
-            }
+            };
+            let Some(fallback) =
+                crate::import_guard::safe_resolve_companion_path(dir, file_name)
+                    .filter(|p| p.is_file())
+            else {
+                continue;
+            };
+            fallback
         } else {
             continue;
         };
@@ -662,16 +678,15 @@ fn load_external_texture_if_exists(
     if let Some(&existing) = path_to_idx.get(&cache_key) {
         return Some(existing);
     }
-    let full = base_dir.join(&normalized);
-    let target = if full.is_file() {
+    let target = if let Some(full) =
+        crate::import_guard::safe_resolve_companion_path(base_dir, rel_path)
+            .filter(|p| p.is_file())
+    {
         full
-    } else if let Some(fname) = Path::new(&normalized).file_name() {
-        let fallback = base_dir.join(fname);
-        if fallback.is_file() {
-            fallback
-        } else {
-            return None;
-        }
+    } else if !normalized.contains("..") {
+        let fname = Path::new(&normalized).file_name()?.to_str()?;
+        crate::import_guard::safe_resolve_companion_path(base_dir, fname)
+            .filter(|p| p.is_file())?
     } else {
         return None;
     };
@@ -961,7 +976,11 @@ fn parse_gltf_to_json_and_buffers(
                         format!("glTF external buffer '{uri}' requires base_dir")
                     })?;
                     let decoded_rel = percent_decode(uri);
-                    let bin_path = dir.join(decoded_rel);
+                    let bin_path =
+                        crate::import_guard::safe_resolve_companion_path(dir, &decoded_rel)
+                            .ok_or_else(|| {
+                                format!("glTF external buffer path '{uri}' escapes model directory")
+                            })?;
                     let data = std::fs::read(&bin_path)
                         .map_err(|e| format!("failed to read glTF buffer '{uri}': {e}"))?;
                     buffers.push(data);
@@ -1118,8 +1137,19 @@ pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
             on_progress(0.20, "Reading FBX file");
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read FBX file: {e}"))?;
-            on_progress(0.50, "Parsing FBX geometry");
-            wrap_single_mesh_as_scene(root_name, load_fbx_bytes(&bytes)?)
+            on_progress(0.50, "Parsing FBX scene");
+            match crate::fbx_scene::load_fbx_scene_bytes(&bytes, path.parent()) {
+                Ok(mut fbx_scene) => {
+                    if fbx_scene.root_name.is_empty() || fbx_scene.root_name == "Model" {
+                        fbx_scene.root_name = root_name;
+                    }
+                    fbx_scene
+                }
+                Err(scene_err) => match load_fbx_bytes(&bytes) {
+                    Ok(mesh) => wrap_single_mesh_as_scene(root_name, mesh),
+                    Err(_) => return Err(scene_err),
+                },
+            }
         }
         "stl" => {
             on_progress(0.20, "Reading STL file");
@@ -1266,7 +1296,7 @@ pub fn load_obj_scene_str_with_base(
     base_dir: Option<&Path>,
     root_name: &str,
 ) -> Result<ImportedScene, String> {
-    let est_verts = (src.len() / 64).max(32);
+    let est_verts = (src.len() / 64).clamp(32, crate::import_guard::MAX_VERTICES);
     let mut raw_positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut raw_normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
     let mut raw_uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
@@ -1384,6 +1414,12 @@ pub fn load_obj_scene_str_with_base(
                     let out_idx = if let Some(&existing) = bucket.dedup.get(&key) {
                         existing
                     } else {
+                        crate::import_guard::checked_alloc_count(
+                            bucket.positions.len() + 1,
+                            std::mem::size_of::<[f32; 3]>(),
+                            crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                            "OBJ scene vertices",
+                        )?;
                         let next_idx = u32::try_from(bucket.positions.len())
                             .map_err(|_| "mesh exceeds u32 vertex limit".to_string())?;
                         bucket.positions.push(raw_positions[v_idx]);
@@ -1408,6 +1444,16 @@ pub fn load_obj_scene_str_with_base(
                         line_idx + 1
                     ));
                 }
+                let new_indices = bucket
+                    .indices
+                    .len()
+                    .saturating_add((face_verts.len() - 2).saturating_mul(3));
+                crate::import_guard::checked_alloc_count(
+                    new_indices,
+                    std::mem::size_of::<u32>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+                    "OBJ scene indices",
+                )?;
                 for k in 1..face_verts.len() - 1 {
                     bucket.indices.push(face_verts[0]);
                     bucket.indices.push(face_verts[k]);
@@ -1427,16 +1473,22 @@ pub fn load_obj_scene_str_with_base(
     if let Some(dir) = base_dir {
         for lib in &mtl_libs {
             let normalized = lib.replace('\\', "/");
-            let candidate = dir.join(&normalized);
-            let mtl_path = if candidate.is_file() {
+            let mtl_path = if let Some(candidate) =
+                crate::import_guard::safe_resolve_companion_path(dir, lib).filter(|p| p.is_file())
+            {
                 candidate
-            } else if let Some(file_name) = Path::new(&normalized).file_name() {
-                let fallback = dir.join(file_name);
-                if fallback.is_file() {
-                    fallback
-                } else {
+            } else if !normalized.contains("..") {
+                let Some(file_name) = Path::new(&normalized).file_name().and_then(|s| s.to_str())
+                else {
                     continue;
-                }
+                };
+                let Some(fallback) =
+                    crate::import_guard::safe_resolve_companion_path(dir, file_name)
+                        .filter(|p| p.is_file())
+                else {
+                    continue;
+                };
+                fallback
             } else {
                 continue;
             };
@@ -2459,8 +2511,10 @@ fn extract_gltf_all_materials_and_textures(
                 if !decoded_rel.is_empty() {
                     image_to_rel_path[img_idx] = Some(decoded_rel.clone());
                     if let Some(dir) = base_dir {
-                        let candidate = dir.join(&decoded_rel);
-                        if candidate.is_file() {
+                        if let Some(candidate) =
+                            crate::import_guard::safe_resolve_companion_path(dir, &decoded_rel)
+                                .filter(|p| p.is_file())
+                        {
                             if let Ok(data) = std::fs::read(&candidate) {
                                 let ext =
                                     detect_image_extension(&data, mime, Some(&decoded_rel));
@@ -6253,20 +6307,23 @@ fn parse_fbx_binary_prop(
                 b'd' | b'l' => 8usize,
                 _ => unreachable!(),
             };
+            crate::import_guard::checked_alloc_count(
+                array_len,
+                elem_size,
+                crate::import_guard::MAX_DECOMPRESSED_BYTES as usize,
+                "FBX array",
+            )?;
             let expected_bytes = array_len
                 .checked_mul(elem_size)
                 .ok_or_else(|| "FBX array byte size overflow".to_string())?;
 
             let decoded: Vec<u8> = match encoding {
                 0 => raw_slice.to_vec(),
-                1 => {
-                    let mut decoder = ZlibDecoder::new(raw_slice);
-                    let mut out = Vec::with_capacity(expected_bytes.min(16 * 1024 * 1024));
-                    decoder
-                        .read_to_end(&mut out)
-                        .map_err(|e| format!("FBX zlib decompression failed: {e}"))?;
-                    out
-                }
+                1 => crate::import_guard::read_bounded_zlib(
+                    raw_slice,
+                    crate::import_guard::MAX_DECOMPRESSED_BYTES,
+                )
+                .map_err(|e| format!("FBX zlib decompression failed: {e}"))?,
                 other => return Err(format!("unsupported FBX array encoding: {other}")),
             };
 
@@ -7553,10 +7610,19 @@ fn stl_z_up_to_y_up(v: [f32; 3]) -> [f32; 3] {
 }
 
 fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, String> {
-    let mut positions = Vec::with_capacity(tri_count * 3);
-    let mut normals = Vec::with_capacity(tri_count * 3);
-    let mut uvs = Vec::with_capacity(tri_count * 3);
-    let mut indices = Vec::with_capacity(tri_count * 3);
+    let vert_count = tri_count
+        .checked_mul(3)
+        .ok_or_else(|| "STL triangle count overflow".to_string())?;
+    let vert_count = crate::import_guard::checked_alloc_count(
+        vert_count,
+        std::mem::size_of::<[f32; 3]>(),
+        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+        "STL vertices",
+    )?;
+    let mut positions = Vec::with_capacity(vert_count);
+    let mut normals = Vec::with_capacity(vert_count);
+    let mut uvs = Vec::with_capacity(vert_count);
+    let mut indices = Vec::with_capacity(vert_count);
 
     for i in 0..tri_count {
         let off = 84 + i * 50;
@@ -7619,7 +7685,7 @@ fn parse_stl_binary(bytes: &[u8], tri_count: usize) -> Result<ImportedMesh, Stri
 }
 
 fn parse_stl_ascii(src: &str) -> Result<ImportedMesh, String> {
-    let est_verts = (src.len() / 56).max(32);
+    let est_verts = (src.len() / 56).clamp(32, crate::import_guard::MAX_VERTICES);
     let mut positions = Vec::with_capacity(est_verts);
     let mut normals = Vec::with_capacity(est_verts);
     let mut uvs = Vec::with_capacity(est_verts);
@@ -7945,18 +8011,35 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
     let est_verts: usize = elements
         .iter()
         .filter(|e| e.name == "vertex")
-        .map(|e| e.count)
-        .sum();
+        .try_fold(0usize, |acc, e| acc.checked_add(e.count))
+        .ok_or_else(|| "PLY vertex count overflow".to_string())?;
     let est_faces: usize = elements
         .iter()
         .filter(|e| e.name == "face")
-        .map(|e| e.count)
-        .sum();
-    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
-    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
-    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(est_verts);
-    let mut colors: Vec<[f32; 3]> = Vec::with_capacity(est_verts);
-    let mut indices: Vec<u32> = Vec::with_capacity(est_faces.saturating_mul(3));
+        .try_fold(0usize, |acc, e| acc.checked_add(e.count))
+        .ok_or_else(|| "PLY face count overflow".to_string())?;
+    crate::import_guard::checked_alloc_count(
+        est_verts,
+        std::mem::size_of::<[f32; 3]>(),
+        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+        "PLY vertices",
+    )?;
+    let est_indices = est_faces
+        .checked_mul(3)
+        .ok_or_else(|| "PLY face count overflow".to_string())?;
+    crate::import_guard::checked_alloc_count(
+        est_indices,
+        std::mem::size_of::<u32>(),
+        crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+        "PLY indices",
+    )?;
+    let cap_verts = est_verts.min(bytes.len());
+    let cap_indices = est_indices.min(bytes.len());
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(cap_verts);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(cap_verts);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity(cap_verts);
+    let mut colors: Vec<[f32; 3]> = Vec::with_capacity(cap_verts);
+    let mut indices: Vec<u32> = Vec::with_capacity(cap_indices);
     let mut has_normals = false;
     let mut has_colors = false;
 
@@ -8094,7 +8177,14 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                                         !picked
                                     };
                                     if is_vert_list && cnt >= 3 {
-                                        let mut poly = Vec::with_capacity(cnt);
+                                        crate::import_guard::checked_alloc_count(
+                                            cnt,
+                                            std::mem::size_of::<u32>(),
+                                            crate::import_guard::MAX_INDICES
+                                                * std::mem::size_of::<u32>(),
+                                            "PLY face polygon",
+                                        )?;
+                                        let mut poly = Vec::with_capacity(cnt.min(toks.len()));
                                         for k in 0..cnt {
                                             let vi = toks
                                                 .get(t_idx + k)
@@ -8223,7 +8313,20 @@ pub fn load_ply_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
                                     } else {
                                         !picked
                                     };
-                                    let mut poly = Vec::with_capacity(if is_vert_list { cnt } else { 0 });
+                                    if is_vert_list {
+                                        crate::import_guard::checked_alloc_count(
+                                            cnt,
+                                            std::mem::size_of::<u32>(),
+                                            crate::import_guard::MAX_INDICES
+                                                * std::mem::size_of::<u32>(),
+                                            "PLY face polygon",
+                                        )?;
+                                    }
+                                    let mut poly = Vec::with_capacity(if is_vert_list {
+                                        cnt.min(bytes.len())
+                                    } else {
+                                        0
+                                    });
                                     for _ in 0..cnt {
                                         let val = item_ty.read_bin(bytes, &mut cursor, le)? as u32;
                                         if is_vert_list {
@@ -8336,11 +8439,27 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
     let face_count = counts_tokens[1]
         .parse::<usize>()
         .map_err(|_| "invalid OFF face count".to_string())?;
+    crate::import_guard::checked_alloc_count(
+        vert_count,
+        std::mem::size_of::<[f32; 3]>(),
+        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+        "OFF vertices",
+    )?;
+    let est_indices = face_count
+        .checked_mul(3)
+        .ok_or_else(|| "OFF face count overflow".to_string())?;
+    crate::import_guard::checked_alloc_count(
+        est_indices,
+        std::mem::size_of::<u32>(),
+        crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+        "OFF indices",
+    )?;
 
-    let mut positions = Vec::with_capacity(vert_count);
-    let mut normals = Vec::with_capacity(vert_count);
-    let mut uvs = Vec::with_capacity(vert_count);
-    let mut colors = Vec::with_capacity(vert_count);
+    let cap_verts = vert_count.min(src.len());
+    let mut positions = Vec::with_capacity(cap_verts);
+    let mut normals = Vec::with_capacity(cap_verts);
+    let mut uvs = Vec::with_capacity(cap_verts);
+    let mut colors = Vec::with_capacity(cap_verts);
     let mut parsed_normals = false;
     let mut parsed_colors = false;
 
@@ -8442,7 +8561,7 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         }
     }
 
-    let mut indices = Vec::with_capacity(face_count.saturating_mul(3));
+    let mut indices = Vec::with_capacity(est_indices.min(src.len()));
     for i in 0..face_count {
         let line = lines
             .next()
@@ -8456,6 +8575,12 @@ pub fn load_off_str(src: &str) -> Result<ImportedMesh, String> {
         if n < 3 || toks.len() < 1 + n {
             continue;
         }
+        crate::import_guard::checked_alloc_count(
+            n,
+            std::mem::size_of::<u32>(),
+            crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+            "OFF face polygon",
+        )?;
         let mut poly = Vec::with_capacity(n);
         for k in 0..n {
             let vi = toks[1 + k]
@@ -8985,6 +9110,12 @@ pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
                         .unwrap_or_default()
                 } else {
                     let tri_count = p_vals.len() / (input_stride * 3);
+                    crate::import_guard::checked_alloc_count(
+                        tri_count,
+                        std::mem::size_of::<usize>(),
+                        crate::import_guard::MAX_INDICES * std::mem::size_of::<usize>(),
+                        "COLLADA triangles",
+                    )?;
                     vec![3; tri_count]
                 };
                 polygons_idx_lists.push((vcounts, p_vals));
@@ -8993,11 +9124,19 @@ pub fn load_dae_str(src: &str) -> Result<ImportedMesh, String> {
             for (vcounts, p_vals) in polygons_idx_lists {
                 let mut cursor = 0usize;
                 for vc in vcounts {
-                    let needed = vc * input_stride;
-                    if cursor + needed > p_vals.len() || vc < 3 {
-                        cursor += needed;
+                    let Some(needed) = vc.checked_mul(input_stride) else {
+                        break;
+                    };
+                    if cursor.saturating_add(needed) > p_vals.len() || vc < 3 {
+                        cursor = cursor.saturating_add(needed);
                         continue;
                     }
+                    crate::import_guard::checked_alloc_count(
+                        prim_positions.len().saturating_add(vc),
+                        std::mem::size_of::<[f32; 3]>(),
+                        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                        "COLLADA vertices",
+                    )?;
                     let base = prim_positions.len() as u32;
                     for v_i in 0..vc {
                         let base_tok = cursor + v_i * input_stride;
@@ -9152,12 +9291,11 @@ pub fn load_blend_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
 
     let owned_decompressed;
     let raw: &[u8] = if bytes.starts_with(&[0x1F, 0x8B]) {
-        let mut decoder = GzDecoder::new(bytes);
-        let mut out = Vec::new();
-        decoder
-            .read_to_end(&mut out)
-            .map_err(|e| format!("failed to decompress gzip .blend file: {e}"))?;
-        owned_decompressed = out;
+        owned_decompressed = crate::import_guard::read_bounded_gzip(
+            bytes,
+            crate::import_guard::MAX_DECOMPRESSED_BYTES,
+        )
+        .map_err(|e| format!("failed to decompress gzip .blend file: {e}"))?;
         &owned_decompressed
     } else {
         bytes
@@ -9254,7 +9392,13 @@ fn parse_blend_sdna(data: &[u8], ptr_size: usize, le: bool) -> Result<SdnaTable,
     pos += 4;
     let name_count = blend_read_u32(data, pos, le)? as usize;
     pos += 4;
-    let mut names = Vec::with_capacity(name_count);
+    crate::import_guard::checked_alloc_count(
+        name_count,
+        std::mem::size_of::<String>(),
+        crate::import_guard::MAX_DECOMPRESSED_BYTES as usize,
+        "BLEND SDNA names",
+    )?;
+    let mut names = Vec::with_capacity(name_count.min(data.len()));
     for _ in 0..name_count {
         let s = read_cstr(data, &mut pos)?;
         names.push(s);
@@ -9267,7 +9411,13 @@ fn parse_blend_sdna(data: &[u8], ptr_size: usize, le: bool) -> Result<SdnaTable,
     pos += 4;
     let type_count = blend_read_u32(data, pos, le)? as usize;
     pos += 4;
-    let mut types = Vec::with_capacity(type_count);
+    crate::import_guard::checked_alloc_count(
+        type_count,
+        std::mem::size_of::<String>(),
+        crate::import_guard::MAX_DECOMPRESSED_BYTES as usize,
+        "BLEND SDNA types",
+    )?;
+    let mut types = Vec::with_capacity(type_count.min(data.len()));
     for _ in 0..type_count {
         let s = read_cstr(data, &mut pos)?;
         types.push(s);
@@ -9278,7 +9428,7 @@ fn parse_blend_sdna(data: &[u8], ptr_size: usize, le: bool) -> Result<SdnaTable,
         return Err("DNA1 missing TLEN section".to_string());
     }
     pos += 4;
-    let mut type_lens = Vec::with_capacity(type_count);
+    let mut type_lens = Vec::with_capacity(type_count.min(data.len()));
     for _ in 0..type_count {
         let len = blend_read_u16(data, pos, le)? as usize;
         pos += 2;
@@ -9374,6 +9524,16 @@ fn extract_blend_mesh_verts(
                 let co_off = sdna.field_offset("MVert", "co").unwrap_or(0);
                 if mvert_size >= 12 {
                     let count = (blk.data.len() / mvert_size).min(blk.count as usize);
+                    if crate::import_guard::checked_alloc_count(
+                        count,
+                        std::mem::size_of::<[f32; 3]>(),
+                        crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                        "BLEND vertices",
+                    )
+                    .is_err()
+                    {
+                        return Vec::new();
+                    }
                     let mut out = Vec::with_capacity(count);
                     for i in 0..count {
                         let off = i * mvert_size + co_off;
@@ -9407,6 +9567,16 @@ fn extract_blend_mesh_verts(
             le,
         ) {
             let count = pos_blk.data.len() / 12;
+            if crate::import_guard::checked_alloc_count(
+                count,
+                std::mem::size_of::<[f32; 3]>(),
+                crate::import_guard::MAX_VERTICES * std::mem::size_of::<[f32; 3]>(),
+                "BLEND vertices",
+            )
+            .is_err()
+            {
+                return Vec::new();
+            }
             let mut out = Vec::with_capacity(count);
             for i in 0..count {
                 let off = i * 12;
@@ -9454,6 +9624,16 @@ fn extract_blend_mesh_indices(
                 let lv_off = sdna.field_offset("MLoop", "v").unwrap_or(0);
 
                 let loop_count = ml_blk.data.len() / mloop_size.max(4);
+                if crate::import_guard::checked_alloc_count(
+                    loop_count,
+                    std::mem::size_of::<u32>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+                    "BLEND loop vertices",
+                )
+                .is_err()
+                {
+                    return Vec::new();
+                }
                 let mut loop_verts = Vec::with_capacity(loop_count);
                 for i in 0..loop_count {
                     let off = i * mloop_size + lv_off;
@@ -9471,7 +9651,11 @@ fn extract_blend_mesh_indices(
                     if off + tl_off + 4 <= mp_blk.data.len() {
                         let start = blend_read_u32(mp_blk.data, off + ls_off, le).unwrap_or(0) as usize;
                         let count = blend_read_u32(mp_blk.data, off + tl_off, le).unwrap_or(0) as usize;
-                        if count >= 3 && start + count <= loop_verts.len() {
+                        if count >= 3
+                            && start
+                                .checked_add(count)
+                                .is_some_and(|end| end <= loop_verts.len())
+                        {
                             let v0 = loop_verts[start];
                             for k in 1..(count - 1) {
                                 let v1 = loop_verts[start + k];
@@ -9516,6 +9700,16 @@ fn extract_blend_mesh_indices(
             ) {
                 let po_blk = &blocks[po_idx];
                 let po_count = po_blk.data.len() / 4;
+                if crate::import_guard::checked_alloc_count(
+                    po_count,
+                    std::mem::size_of::<usize>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<usize>(),
+                    "BLEND polygon offsets",
+                )
+                .is_err()
+                {
+                    return Vec::new();
+                }
                 let mut offsets = Vec::with_capacity(po_count);
                 for i in 0..po_count {
                     if let Ok(v) = blend_read_u32(po_blk.data, i * 4, le) {
@@ -9523,6 +9717,16 @@ fn extract_blend_mesh_indices(
                     }
                 }
                 let cv_count = cv_blk.data.len() / 4;
+                if crate::import_guard::checked_alloc_count(
+                    cv_count,
+                    std::mem::size_of::<u32>(),
+                    crate::import_guard::MAX_INDICES * std::mem::size_of::<u32>(),
+                    "BLEND corner vertices",
+                )
+                .is_err()
+                {
+                    return Vec::new();
+                }
                 let mut corners = Vec::with_capacity(cv_count);
                 for i in 0..cv_count {
                     if let Ok(v) = blend_read_u32(cv_blk.data, i * 4, le) {

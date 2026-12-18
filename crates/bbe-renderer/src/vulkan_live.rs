@@ -907,10 +907,51 @@ impl LiveSceneParams {
         }
     }
 
+    pub fn framing_distance_for_radius(&self, radius: f32) -> f32 {
+        let r = radius.max(0.05);
+        let ortho = self
+            .active_camera_override
+            .map(|cam| cam.orthographic)
+            .unwrap_or(self.is_ortho);
+        if ortho {
+            let ortho_half_h = r / 0.60;
+            (ortho_half_h / 0.42).clamp(0.5, 2500.0)
+        } else {
+            let fov_deg = self
+                .active_camera_override
+                .map(|cam| cam.fov_deg)
+                .unwrap_or(self.camera_fov_deg);
+            let fov_rad = fov_deg.clamp(15.0, 120.0).to_radians();
+            let half_fov = (fov_rad * 0.5).clamp(0.1, 1.4);
+            (r / half_fov.sin() * 1.15).clamp(0.5, 2500.0)
+        }
+    }
+
+    pub fn teleport_focus_to_bounds(&mut self, target: [f32; 3], radius: f32) {
+        let dist = self.framing_distance_for_radius(radius);
+        self.focus_target_goal = Some(target);
+        self.focus_distance_goal = Some(dist);
+    }
+
     pub fn teleport_focus_to(&mut self, target: [f32; 3], distance: Option<f32>) {
         self.focus_target_goal = Some(target);
         if let Some(d) = distance {
-            self.focus_distance_goal = Some(d.clamp(0.15, 2500.0));
+            let ortho = self
+                .active_camera_override
+                .map(|cam| cam.orthographic)
+                .unwrap_or(self.is_ortho);
+            let goal_dist = if ortho {
+                let fov_deg = self
+                    .active_camera_override
+                    .map(|cam| cam.fov_deg)
+                    .unwrap_or(self.camera_fov_deg);
+                let fov_rad = fov_deg.clamp(15.0, 120.0).to_radians();
+                let half_fov = (fov_rad * 0.5).clamp(0.1, 1.4);
+                (d * half_fov.tan() / 0.42).clamp(0.15, 2500.0)
+            } else {
+                d.clamp(0.15, 2500.0)
+            };
+            self.focus_distance_goal = Some(goal_dist);
         }
     }
 
@@ -934,28 +975,93 @@ impl LiveSceneParams {
         let alpha = 1.0 - (-speed * dt_clamped).exp();
         let mut moving = false;
 
-        if let Some(goal) = self.focus_target_goal {
-            let cur = Vec3::from_array(self.camera_target);
-            let dst = Vec3::from_array(goal);
-            let next = cur.lerp(dst, alpha);
-            if (dst - next).length_squared() < 1e-6 {
-                self.camera_target = goal;
-                self.focus_target_goal = None;
-            } else {
-                self.camera_target = next.to_array();
-                moving = true;
+        if let Some(mut cam) = self.active_camera_override {
+            let mut override_moving = false;
+            if self.focus_target_goal.is_some() || self.focus_distance_goal.is_some() {
+                let goal_target = self.focus_target_goal.unwrap_or(self.camera_target);
+                let cur_pos = Vec3::from_array(cam.position);
+                let dst_target = Vec3::from_array(goal_target);
+                let raw_fwd = Self::override_rotation(cam.rotation_deg) * Vec3::NEG_Z;
+                let forward = if raw_fwd.length_squared() > 1e-6 {
+                    raw_fwd.normalize()
+                } else {
+                    Vec3::NEG_Z
+                };
+                let desired_dist = self
+                    .focus_distance_goal
+                    .map(|d| d.clamp(0.15, 2500.0))
+                    .unwrap_or_else(|| self.camera_dist.clamp(0.5, 2500.0));
+                let cam_dist = if cam.orthographic {
+                    let near = cam.near_clip.clamp(0.01, 10.0);
+                    let far = cam.far_clip.clamp(0.5, 5000.0).max(near + 0.1);
+                    let safe_min = (near + 0.5).min(far * 0.5);
+                    let safe_max = (far * 0.5).max(safe_min);
+                    desired_dist.clamp(safe_min, safe_max)
+                } else {
+                    desired_dist
+                };
+                let dst_pos = dst_target - forward * cam_dist;
+                let next_pos = cur_pos.lerp(dst_pos, alpha);
+                if (dst_pos - next_pos).length_squared() < 1e-6 {
+                    cam.position = dst_pos.to_array();
+                } else {
+                    cam.position = next_pos.to_array();
+                    override_moving = true;
+                }
+                if cam.orthographic {
+                    if let Some(goal_dist) = self.focus_distance_goal {
+                        let dst_ortho = (goal_dist.clamp(0.15, 2500.0) * 0.42).clamp(0.1, 200.0);
+                        let next_ortho = cam.ortho_size + (dst_ortho - cam.ortho_size) * alpha;
+                        if (dst_ortho - next_ortho).abs() < 1e-3 {
+                            cam.ortho_size = dst_ortho;
+                        } else {
+                            cam.ortho_size = next_ortho;
+                            override_moving = true;
+                        }
+                    }
+                }
+                self.active_camera_override = Some(cam);
+                if !override_moving {
+                    self.camera_target = goal_target;
+                    if let Some(goal_dist) = self.focus_distance_goal {
+                        self.camera_dist = goal_dist.clamp(0.15, 2500.0);
+                    }
+                    self.focus_target_goal = None;
+                    self.focus_distance_goal = None;
+                } else {
+                    let cur_t = Vec3::from_array(self.camera_target);
+                    self.camera_target = cur_t.lerp(dst_target, alpha).to_array();
+                    if let Some(goal_dist) = self.focus_distance_goal {
+                        let clamped = goal_dist.clamp(0.15, 2500.0);
+                        self.camera_dist = self.camera_dist + (clamped - self.camera_dist) * alpha;
+                    }
+                    moving = true;
+                }
             }
-        }
+        } else {
+            if let Some(goal) = self.focus_target_goal {
+                let cur = Vec3::from_array(self.camera_target);
+                let dst = Vec3::from_array(goal);
+                let next = cur.lerp(dst, alpha);
+                if (dst - next).length_squared() < 1e-6 {
+                    self.camera_target = goal;
+                    self.focus_target_goal = None;
+                } else {
+                    self.camera_target = next.to_array();
+                    moving = true;
+                }
+            }
 
-        if let Some(goal_dist) = self.focus_distance_goal {
-            let clamped = goal_dist.clamp(0.15, 2500.0);
-            let next_dist = self.camera_dist + (clamped - self.camera_dist) * alpha;
-            if (clamped - next_dist).abs() < 1e-3 {
-                self.camera_dist = clamped;
-                self.focus_distance_goal = None;
-            } else {
-                self.camera_dist = next_dist;
-                moving = true;
+            if let Some(goal_dist) = self.focus_distance_goal {
+                let clamped = goal_dist.clamp(0.15, 2500.0);
+                let next_dist = self.camera_dist + (clamped - self.camera_dist) * alpha;
+                if (clamped - next_dist).abs() < 1e-3 {
+                    self.camera_dist = clamped;
+                    self.focus_distance_goal = None;
+                } else {
+                    self.camera_dist = next_dist;
+                    moving = true;
+                }
             }
         }
 
@@ -16253,5 +16359,151 @@ mod tests {
             Some(&(1, (super::MAX_SKIN_JOINTS_PER_FRAME - 1) as u32))
         );
         assert_eq!(out_offsets.get(&2), None);
+    }
+
+    #[test]
+    fn phase_d9_focus_bounds_perspective_frames_radius_and_clears_on_manual_input() {
+        let mut params = LiveSceneParams::default();
+        params.is_ortho = false;
+        params.camera_fov_deg = 60.0;
+        let radius = 2.5_f32;
+        let target = [8.0, 3.0, -5.0];
+        let half_fov = (60.0_f32.to_radians() * 0.5).clamp(0.1, 1.4);
+        let expected_dist = (radius / half_fov.sin() * 1.15).clamp(0.5, 2500.0);
+
+        params.teleport_focus_to_bounds(target, radius);
+        assert_eq!(params.focus_target_goal, Some(target));
+        assert!((params.focus_distance_goal.unwrap() - expected_dist).abs() < 1e-4);
+
+        for _ in 0..160 {
+            if !params.tick_camera_smooth(0.016) {
+                break;
+            }
+        }
+        assert!(!params.tick_camera_smooth(0.016));
+        assert_eq!(params.camera_target, target);
+        assert!((params.camera_dist - expected_dist).abs() < 1e-3);
+
+        let vp = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let clip = vp * bbe_core::Vec4::new(target[0], target[1], target[2], 1.0);
+        let ndc = clip.truncate() / clip.w;
+        assert!(ndc.x.abs() < 1e-3);
+        assert!(ndc.y.abs() < 1e-3);
+        assert!(ndc.z > 0.0 && ndc.z < 1.0);
+
+        params.teleport_focus_to_bounds([20.0, 1.0, 2.0], 1.0);
+        assert!(params.focus_target_goal.is_some());
+        assert!(params.focus_distance_goal.is_some());
+        params.pan_camera(1.0, 0.0);
+        assert_eq!(params.focus_target_goal, None);
+        params.zoom_infinite(1.25);
+        assert_eq!(params.focus_distance_goal, None);
+    }
+
+    #[test]
+    fn phase_d9_focus_orthographic_frames_sixty_percent_without_clipping() {
+        let mut params = LiveSceneParams::default();
+        params.is_ortho = true;
+        params.camera_yaw = 0.0;
+        params.camera_pitch = 0.0;
+        let target = [12.0, -5.0, 0.0];
+        let radius = 3.0_f32;
+
+        params.teleport_focus_to_bounds(target, radius);
+        for _ in 0..160 {
+            if !params.tick_camera_smooth(0.016) {
+                break;
+            }
+        }
+        assert!(!params.tick_camera_smooth(0.016));
+        assert_eq!(params.camera_target, target);
+
+        let (near, far, half_h) = params.editor_clip_planes();
+        assert!((radius / half_h - 0.60).abs() < 1e-3);
+        assert!(params.camera_dist - radius > near);
+        assert!(params.camera_dist + radius < far);
+
+        let vp = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let center_clip = vp * bbe_core::Vec4::new(target[0], target[1], target[2], 1.0);
+        assert!(center_clip.x.abs() < 1e-3);
+        assert!(center_clip.y.abs() < 1e-3);
+        assert!(center_clip.z > 0.0 && center_clip.z < 1.0);
+
+        let top_clip = vp * bbe_core::Vec4::new(target[0], target[1] + radius, target[2], 1.0);
+        let bot_clip = vp * bbe_core::Vec4::new(target[0], target[1] - radius, target[2], 1.0);
+        assert!((top_clip.y - 0.60).abs() < 1e-3);
+        assert!((bot_clip.y + 0.60).abs() < 1e-3);
+
+        let front_clip = vp * bbe_core::Vec4::new(target[0], target[1], target[2] + radius, 1.0);
+        let back_clip = vp * bbe_core::Vec4::new(target[0], target[1], target[2] - radius, 1.0);
+        assert!(front_clip.z > 0.0 && front_clip.z < 1.0);
+        assert!(back_clip.z > 0.0 && back_clip.z < 1.0);
+
+        params.camera_fov_deg = 90.0;
+        let persp_dist = (radius / (45.0_f32.to_radians()).sin()) * 1.35;
+        params.teleport_focus_to(target, Some(persp_dist));
+        for _ in 0..160 {
+            if !params.tick_camera_smooth(0.016) {
+                break;
+            }
+        }
+        let (_, _, converted_half_h) = params.editor_clip_planes();
+        assert!(converted_half_h > radius);
+    }
+
+    #[test]
+    fn phase_d9_focus_camera_override_perspective_and_orthographic() {
+        let mut params = LiveSceneParams::default();
+        params.active_camera_override = Some(super::PlaytestCameraOverride {
+            position: [0.0, 2.0, 10.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            fov_deg: 50.0,
+            near_clip: 0.1,
+            far_clip: 500.0,
+            cull_mask: u32::MAX,
+            orthographic: false,
+            ortho_size: 5.0,
+            clear_color: None,
+        });
+
+        let target = [6.0, 4.0, -8.0];
+        let radius = 2.0_f32;
+        let expected_dist = params.framing_distance_for_radius(radius);
+        params.teleport_focus_to_bounds(target, radius);
+        assert!(params.tick_camera_smooth(0.016));
+        for _ in 0..160 {
+            if !params.tick_camera_smooth(0.016) {
+                break;
+            }
+        }
+        assert!(!params.tick_camera_smooth(0.016));
+        assert_eq!(params.focus_target_goal, None);
+        assert_eq!(params.focus_distance_goal, None);
+
+        let cam = params.active_camera_override.unwrap();
+        assert!((cam.position[0] - target[0]).abs() < 1e-2);
+        assert!((cam.position[1] - target[1]).abs() < 1e-2);
+        assert!((cam.position[2] - (target[2] + expected_dist)).abs() < 1e-2);
+
+        let vp = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let clip = vp * bbe_core::Vec4::new(target[0], target[1], target[2], 1.0);
+        let ndc = clip.truncate() / clip.w;
+        assert!(ndc.x.abs() < 1e-2);
+        assert!(ndc.y.abs() < 1e-2);
+        assert!(ndc.z > 0.0 && ndc.z < 1.0);
+
+        params.active_camera_override.as_mut().unwrap().orthographic = true;
+        params.teleport_focus_to_bounds([1.0, -2.0, -4.0], 3.0);
+        for _ in 0..160 {
+            if !params.tick_camera_smooth(0.016) {
+                break;
+            }
+        }
+        let ortho_cam = params.active_camera_override.unwrap();
+        assert!((ortho_cam.ortho_size - (3.0 / 0.60)).abs() < 1e-2);
+        let vp_ortho = bbe_core::Mat4::from_cols_array_2d(&params.view_proj_matrix(16.0 / 9.0));
+        let ortho_top = vp_ortho * bbe_core::Vec4::new(1.0, -2.0 + 3.0, -4.0, 1.0);
+        assert!((ortho_top.y - 0.60).abs() < 1e-2);
+        assert!(ortho_top.z > 0.0 && ortho_top.z < 1.0);
     }
 }

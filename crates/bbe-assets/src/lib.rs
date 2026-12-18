@@ -1,6 +1,8 @@
 #![deny(warnings)]
 
+pub(crate) mod fbx_scene;
 pub mod file_manager;
+pub(crate) mod import_guard;
 pub mod mesh_import;
 
 pub use mesh_import::{

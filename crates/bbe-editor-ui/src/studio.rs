@@ -25,6 +25,7 @@ use crate::viewport::{
 };
 use bbe_bb::{LineIndex, Severity, Span, compile_source};
 use bbe_engine::PlaytestState;
+use bbe_engine::gizmo::{Mat4, Vec3};
 use bbe_renderer::mesh::{LiveLight, LiveSceneObject};
 use bbe_renderer::vulkan_live::{CustomPostFxPassSpec, DebugWireframeCollider, LiveSceneParams, PlaytestCameraOverride};
 use egui::{
@@ -474,6 +475,7 @@ pub struct BbeStudioUi {
     autosave_elapsed: f32,
     color_picker_snapshot: Option<SceneDocument>,
     color_picker_prev_dirty: bool,
+    pending_clear_camera_lock: bool,
 }
 
 impl BbeStudioUi {
@@ -481,6 +483,7 @@ impl BbeStudioUi {
         let mut scene = SceneDocument::default_3d();
         let env_id = scene.ensure_hierarchy_roots();
         let ui_overlay_enabled = scene.nodes.iter().any(|n| n.kind.is_ui_or_root());
+        let default_settings = StudioSettings::default();
         let mut studio = Self {
             storage: StorageManager::new(storage_root),
             active_project: None,
@@ -504,10 +507,10 @@ impl BbeStudioUi {
             editor_joystick_axis: [0.0, 0.0],
             snap_popover_open: false,
             camera_dist: 8.0,
-            show_grid: true,
-            wireframe: false,
-            is_ortho: false,
-            show_stats: false,
+            show_grid: default_settings.show_grid,
+            wireframe: default_settings.wireframe_shading,
+            is_ortho: default_settings.orthographic,
+            show_stats: default_settings.show_fps_overlay,
             frame_timings: bbe_renderer::FrameTimings::default(),
             fps_history: VecDeque::with_capacity(30),
             explorer_minimized: false,
@@ -521,7 +524,7 @@ impl BbeStudioUi {
             panel_layout: PanelLayoutState::default(),
             dock: DockLayout::default(),
             file_browser: FileBrowserState::default(),
-            settings: StudioSettings::default(),
+            settings: default_settings,
             settings_tab: SettingsCategory::General,
             settings_dirty: false,
             project_settings_open: false,
@@ -629,6 +632,7 @@ impl BbeStudioUi {
             autosave_elapsed: 0.0,
             color_picker_snapshot: None,
             color_picker_prev_dirty: false,
+            pending_clear_camera_lock: false,
         };
         studio.refresh_projects_cache();
         studio.refresh_syntax_check();
@@ -637,6 +641,201 @@ impl BbeStudioUi {
 
     pub fn bump_scene_revision(&mut self) {
         self.scene_revision = self.scene_revision.wrapping_add(1).max(1);
+    }
+
+    fn reset_camera_focus_lock(&mut self) {
+        self.camera_locked_to_selection = false;
+        self.pending_clear_camera_lock = true;
+    }
+
+    fn collect_descendant_ids(&self, root_id: u32) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut stack = vec![root_id];
+        let mut visited = HashSet::new();
+        visited.insert(root_id);
+        while let Some(cur) = stack.pop() {
+            for child in &self.scene.nodes {
+                if child.parent_id == Some(cur) && visited.insert(child.id) {
+                    out.push(child.id);
+                    stack.push(child.id);
+                }
+            }
+        }
+        out
+    }
+
+    fn include_aabb_point(bounds: &mut Option<(Vec3, Vec3)>, p: Vec3) {
+        match bounds {
+            Some((bmin, bmax)) => {
+                *bmin = bmin.min(p);
+                *bmax = bmax.max(p);
+            }
+            None => {
+                *bounds = Some((p, p));
+            }
+        }
+    }
+
+    fn include_local_aabb(bounds: &mut Option<(Vec3, Vec3)>, mat: Mat4, local_min: Vec3, local_max: Vec3) {
+        for mask in 0u8..8u8 {
+            let corner = Vec3::new(
+                if mask & 1 == 0 { local_min.x } else { local_max.x },
+                if mask & 2 == 0 { local_min.y } else { local_max.y },
+                if mask & 4 == 0 { local_min.z } else { local_max.z },
+            );
+            Self::include_aabb_point(bounds, mat.transform_point3(corner));
+        }
+    }
+
+    fn include_origin_radius(bounds: &mut Option<(Vec3, Vec3)>, origin: Vec3, radius: f32) {
+        let half = radius / 3.0_f32.sqrt();
+        let ext = Vec3::splat(half);
+        Self::include_aabb_point(bounds, origin - ext);
+        Self::include_aabb_point(bounds, origin + ext);
+    }
+
+    fn accumulate_leaf_node_bounds(
+        &self,
+        node_id: u32,
+        custom_mesh_bounds: &HashMap<String, ([f32; 3], [f32; 3])>,
+        bounds: &mut Option<(Vec3, Vec3)>,
+    ) -> bool {
+        let Some(node) = self.scene.node_by_id(node_id) else {
+            return false;
+        };
+        if node.kind == NodeKind::Environment {
+            return false;
+        }
+        if let Some(mesh_path) = node.mesh.mesh_path.as_deref() {
+            if let Some(&(bmin, bmax)) = custom_mesh_bounds.get(mesh_path) {
+                let mat = self.scene.world_matrix(node.id);
+                Self::include_local_aabb(bounds, mat, Vec3::from_array(bmin), Vec3::from_array(bmax));
+                return true;
+            }
+        }
+        if node.kind == NodeKind::Bone3D {
+            let mat = self.scene.world_matrix(node.id);
+            let origin = mat.transform_point3(Vec3::ZERO);
+            let tip = mat.transform_point3(Vec3::new(0.0, node.bone.length.max(0.1), 0.0));
+            Self::include_aabb_point(bounds, origin);
+            Self::include_aabb_point(bounds, tip);
+            return true;
+        }
+        if node.kind.is_2d() {
+            if node.kind == NodeKind::Tilemap2D {
+                let ts = node.tilemap_2d.tile_size.abs().max(0.5);
+                let ox = node.tilemap_2d.origin[0];
+                let oy = node.tilemap_2d.origin[1];
+                if node.tilemap_2d.cells.is_empty() {
+                    let half = ts * 0.5;
+                    Self::include_aabb_point(bounds, Vec3::new(ox - half, oy - half, 0.0));
+                    Self::include_aabb_point(bounds, Vec3::new(ox + half, oy + half, 0.0));
+                } else {
+                    for &(cx, cy) in &node.tilemap_2d.cells {
+                        let x0 = ox + (cx as f32) * ts;
+                        let y0 = oy + (cy as f32) * ts;
+                        Self::include_aabb_point(bounds, Vec3::new(x0, y0, 0.0));
+                        Self::include_aabb_point(bounds, Vec3::new(x0 + ts, y0 + ts, 0.0));
+                    }
+                }
+            } else {
+                let px = node.node_2d.position[0];
+                let py = node.node_2d.position[1];
+                let hx = (node.node_2d.size[0].abs() * 0.5).max(0.25);
+                let hy = (node.node_2d.size[1].abs() * 0.5).max(0.25);
+                Self::include_aabb_point(bounds, Vec3::new(px - hx, py - hy, 0.0));
+                Self::include_aabb_point(bounds, Vec3::new(px + hx, py + hy, 0.0));
+            }
+            return true;
+        }
+        if node.kind.is_light() || node.kind == NodeKind::Camera {
+            let mat = self.scene.world_matrix(node.id);
+            let origin = mat.transform_point3(Vec3::ZERO);
+            Self::include_origin_radius(bounds, origin, 0.5);
+            return true;
+        }
+        let mat = self.scene.world_matrix(node.id);
+        Self::include_local_aabb(bounds, mat, Vec3::splat(-0.5), Vec3::splat(0.5));
+        true
+    }
+
+    pub fn compute_focus_bounds(
+        &self,
+        primary_id: Option<u32>,
+        custom_mesh_bounds: &HashMap<String, ([f32; 3], [f32; 3])>,
+    ) -> Option<([f32; 3], f32)> {
+        let selected = self.scene.effective_selected_ids();
+        let target_ids: Vec<u32> = if selected.len() > 1 {
+            selected
+        } else {
+            primary_id.or(self.selected_node_id).into_iter().collect()
+        };
+        if target_ids.is_empty() {
+            return None;
+        }
+
+        let mut bounds: Option<(Vec3, Vec3)> = None;
+        for id in target_ids {
+            let Some(node) = self.scene.node_by_id(id) else {
+                continue;
+            };
+            if node.kind == NodeKind::Environment {
+                continue;
+            }
+            match node.kind {
+                NodeKind::Skeleton3D => {
+                    let descendants = self.collect_descendant_ids(node.id);
+                    let mut added = false;
+                    for did in descendants {
+                        if let Some(desc) = self.scene.node_by_id(did) {
+                            let has_custom = desc
+                                .mesh
+                                .mesh_path
+                                .as_deref()
+                                .is_some_and(|p| custom_mesh_bounds.contains_key(p));
+                            if desc.kind == NodeKind::Bone3D || desc.kind.is_3d_mesh() || has_custom {
+                                if self.accumulate_leaf_node_bounds(did, custom_mesh_bounds, &mut bounds) {
+                                    added = true;
+                                }
+                            }
+                        }
+                    }
+                    if !added {
+                        let origin = self.scene.world_matrix(node.id).transform_point3(Vec3::ZERO);
+                        Self::include_origin_radius(&mut bounds, origin, 0.5);
+                    }
+                }
+                NodeKind::Node3D => {
+                    let descendants = self.collect_descendant_ids(node.id);
+                    let mut added = false;
+                    for did in descendants {
+                        if let Some(desc) = self.scene.node_by_id(did) {
+                            if !matches!(
+                                desc.kind,
+                                NodeKind::Environment | NodeKind::Node3D | NodeKind::Skeleton3D
+                            ) {
+                                if self.accumulate_leaf_node_bounds(did, custom_mesh_bounds, &mut bounds) {
+                                    added = true;
+                                }
+                            }
+                        }
+                    }
+                    if !added {
+                        let mat = self.scene.world_matrix(node.id);
+                        Self::include_local_aabb(&mut bounds, mat, Vec3::splat(-0.5), Vec3::splat(0.5));
+                    }
+                }
+                _ => {
+                    self.accumulate_leaf_node_bounds(node.id, custom_mesh_bounds, &mut bounds);
+                }
+            }
+        }
+
+        bounds.map(|(min_p, max_p)| {
+            let center = (min_p + max_p) * 0.5;
+            let radius = ((max_p - min_p) * 0.5).length().max(0.25);
+            (center.to_array(), radius)
+        })
     }
 
     pub fn open_create_node_modal(&mut self) {
@@ -771,6 +970,7 @@ impl BbeStudioUi {
             } else {
                 self.active_project = None;
                 self.project_name.clear();
+                self.reset_camera_focus_lock();
                 self.refresh_projects_cache();
             }
             return true;
@@ -899,6 +1099,7 @@ impl BbeStudioUi {
         self.explorer_search.clear();
         self.explorer_state = ExplorerInteractionState::default();
         self.node_clipboard = None;
+        self.reset_camera_focus_lock();
         self.playtest_running = false;
         self.playtest_paused = false;
         self.undo_stack.clear();
@@ -919,6 +1120,7 @@ impl BbeStudioUi {
         if self.project_load_state.is_some() {
             return;
         }
+        self.reset_camera_focus_lock();
         self.project_load_error = None;
         self.project_menu_open = None;
         let project_name = project.to_string();
@@ -1145,6 +1347,7 @@ impl BbeStudioUi {
         self.explorer_search.clear();
         self.explorer_state = ExplorerInteractionState::default();
         self.node_clipboard = None;
+        self.reset_camera_focus_lock();
         self.playtest_running = false;
         self.playtest_paused = false;
         self.undo_stack.clear();
@@ -1321,6 +1524,7 @@ impl BbeStudioUi {
         self.explorer_search.clear();
         self.explorer_state = ExplorerInteractionState::default();
         self.node_clipboard = None;
+        self.reset_camera_focus_lock();
         self.playtest_running = false;
         self.playtest_paused = false;
         self.undo_stack.clear();
@@ -1384,6 +1588,7 @@ impl BbeStudioUi {
         self.explorer_search.clear();
         self.explorer_state = ExplorerInteractionState::default();
         self.node_clipboard = None;
+        self.reset_camera_focus_lock();
         self.renaming_node_id = None;
         self.explorer_drag_node_id = None;
         self.undo_stack.clear();
@@ -2809,6 +3014,11 @@ impl BbeStudioUi {
         let mut actions = Vec::new();
 
         self.poll_project_load();
+        if self.pending_clear_camera_lock {
+            self.camera_locked_to_selection = false;
+            set_camera_focus_lock(ctx, false);
+            self.pending_clear_camera_lock = false;
+        }
         if self.active_project.is_none() {
             self.render_project_manager(ctx, &mut actions);
             self.render_modals(ctx, &mut actions);
@@ -2841,6 +3051,11 @@ impl BbeStudioUi {
             Frame::NONE.inner_margin(Margin::same(6))
         };
 
+        if self.pending_clear_camera_lock {
+            self.camera_locked_to_selection = false;
+            set_camera_focus_lock(ctx, false);
+            self.pending_clear_camera_lock = false;
+        }
         if self.selected_node_id.is_none() && self.scene.selected_id.is_none() {
             self.camera_locked_to_selection = false;
             set_camera_focus_lock(ctx, false);
@@ -4663,6 +4878,7 @@ impl BbeStudioUi {
                             }
                             self.active_project = None;
                             self.project_name.clear();
+                            self.reset_camera_focus_lock();
                             self.refresh_projects_cache();
                         }
                         return;
@@ -6107,6 +6323,7 @@ impl BbeStudioUi {
                 self.save_active_scene();
                 self.active_project = None;
                 self.project_name.clear();
+                self.reset_camera_focus_lock();
                 self.confirm_quit_open = false;
                 self.refresh_projects_cache();
             } else if leave_unsaved {
@@ -6116,6 +6333,7 @@ impl BbeStudioUi {
                 self.dirty = false;
                 self.active_project = None;
                 self.project_name.clear();
+                self.reset_camera_focus_lock();
                 self.confirm_quit_open = false;
                 self.refresh_projects_cache();
             } else if cancel {
@@ -7383,6 +7601,141 @@ mod wave4b_tests {
         assert!(!studio.is_animator_active());
         studio.sync_to_live_params(&mut params);
         assert!(params.highlight_selected);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_aligns_initial_viewport_state_with_studio_settings_default() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_d8_defaults_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let studio = BbeStudioUi::new(dir.clone());
+        let defaults = StudioSettings::default();
+        assert_eq!(studio.show_stats, defaults.show_fps_overlay);
+        assert_eq!(studio.show_grid, defaults.show_grid);
+        assert_eq!(studio.wireframe, defaults.wireframe_shading);
+        assert_eq!(studio.is_ortho, defaults.orthographic);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_and_scene_switch_resets_camera_focus_lock() {
+        let (mut studio, dir) = make_studio("d8_cam_lock_reset");
+        let project_name = studio.project_name.clone();
+        let ctx = egui::Context::default();
+
+        studio.camera_locked_to_selection = true;
+        set_camera_focus_lock(&ctx, true);
+        assert!(camera_focus_lock_enabled(&ctx));
+
+        studio.switch_scene("Level2");
+        assert!(!studio.camera_locked_to_selection);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = studio.update_frame(ctx, [1280, 720], 1.0, 60.0, "Vulkan", 0.0, 0.0);
+        });
+        assert!(!studio.camera_locked_to_selection);
+        assert!(!camera_focus_lock_enabled(&ctx));
+
+        studio.camera_locked_to_selection = true;
+        set_camera_focus_lock(&ctx, true);
+        studio.open_project(&project_name);
+        assert!(!studio.camera_locked_to_selection);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let _ = studio.update_frame(ctx, [1280, 720], 1.0, 60.0, "Vulkan", 0.0, 0.0);
+        });
+        assert!(!studio.camera_locked_to_selection);
+        assert!(!camera_focus_lock_enabled(&ctx));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_focus_bounds_covers_multi_select_custom_mesh_skeleton_and_bone() {
+        let (mut studio, dir) = make_studio("d8_focus_bounds");
+        let mut custom_bounds: HashMap<String, ([f32; 3], [f32; 3])> = HashMap::new();
+        custom_bounds.insert(
+            "assets/meshes/crate.glb".to_string(),
+            ([-1.0, 0.0, -2.0], [3.0, 4.0, 2.0]),
+        );
+
+        let env_id = studio.scene.environment_id();
+        studio.selected_node_id = env_id;
+        studio.scene.clear_multi_select();
+        studio.scene.selected_id = env_id;
+        assert_eq!(studio.compute_focus_bounds(env_id, &custom_bounds), None);
+
+        let mesh_id = studio.scene.add_node(NodeKind::Mesh3D, None);
+        if let Some(m) = studio.scene.node_by_id_mut(mesh_id) {
+            m.transform.position = [10.0, 0.0, 0.0];
+            m.transform.scale = [2.0, 1.0, 1.0];
+            m.mesh.mesh_path = Some("assets/meshes/crate.glb".to_string());
+        }
+        let (mc, mr) = studio
+            .compute_focus_bounds(Some(mesh_id), &custom_bounds)
+            .expect("custom mesh bounds");
+        assert!((mc[0] - 12.0).abs() < 1e-4);
+        assert!((mc[1] - 2.0).abs() < 1e-4);
+        assert!((mc[2] - 0.0).abs() < 1e-4);
+        let expected_r = Vec3::new(4.0, 2.0, 2.0).length();
+        assert!((mr - expected_r).abs() < 1e-4);
+
+        let cube_a = studio.scene.add_node(NodeKind::Cube, None);
+        if let Some(a) = studio.scene.node_by_id_mut(cube_a) {
+            a.transform.position = [-4.0, 0.0, 0.0];
+        }
+        let cube_b = studio.scene.add_node(NodeKind::Cube, None);
+        if let Some(b) = studio.scene.node_by_id_mut(cube_b) {
+            b.transform.position = [4.0, 0.0, 0.0];
+        }
+        studio.scene.selected_ids = vec![cube_a, cube_b];
+        let (uc, ur) = studio
+            .compute_focus_bounds(Some(cube_a), &custom_bounds)
+            .expect("multi-select bounds");
+        assert!((uc[0] - 0.0).abs() < 1e-4);
+        assert!((uc[1] - 0.0).abs() < 1e-4);
+        assert!((uc[2] - 0.0).abs() < 1e-4);
+        let expected_multi_r = Vec3::new(4.5, 0.5, 0.5).length();
+        assert!((ur - expected_multi_r).abs() < 1e-4);
+        studio.scene.clear_multi_select();
+
+        let empty_skel = studio.scene.add_node(NodeKind::Skeleton3D, None);
+        if let Some(s) = studio.scene.node_by_id_mut(empty_skel) {
+            s.transform.position = [1.0, 2.0, 3.0];
+        }
+        let (esc, esr) = studio
+            .compute_focus_bounds(Some(empty_skel), &custom_bounds)
+            .expect("empty skeleton fallback bounds");
+        assert!((esc[0] - 1.0).abs() < 1e-4);
+        assert!((esc[1] - 2.0).abs() < 1e-4);
+        assert!((esc[2] - 3.0).abs() < 1e-4);
+        assert!((esr - 0.5).abs() < 1e-4);
+
+        let bone_id = studio.scene.add_node(NodeKind::Bone3D, Some(empty_skel));
+        if let Some(b) = studio.scene.node_by_id_mut(bone_id) {
+            b.transform.position = [0.0, 0.0, 0.0];
+            b.bone.length = 2.0;
+        }
+        let (bc, br) = studio
+            .compute_focus_bounds(Some(bone_id), &custom_bounds)
+            .expect("bone bounds");
+        assert!((bc[0] - 1.0).abs() < 1e-4);
+        assert!((bc[1] - 3.0).abs() < 1e-4);
+        assert!((bc[2] - 3.0).abs() < 1e-4);
+        assert!((br - 1.0).abs() < 1e-4);
+
+        let (sc, sr) = studio
+            .compute_focus_bounds(Some(empty_skel), &custom_bounds)
+            .expect("skeleton with bone bounds");
+        assert!((sc[0] - 1.0).abs() < 1e-4);
+        assert!((sc[1] - 3.0).abs() < 1e-4);
+        assert!((sc[2] - 3.0).abs() < 1e-4);
+        assert!((sr - 1.0).abs() < 1e-4);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
