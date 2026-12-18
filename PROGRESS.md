@@ -1,6 +1,6 @@
 # BludosBittenEngine (BBE) Progress Log
 
-## Current Status: M0–M5 + Perf Phases 1–4 + 10-Agent Audit Fixes Complete (`TESTED` Locally — 398/398 Workspace Lib Tests)
+## Current Status: M0–M5 + Phases 1–5 Complete (`TESTED` Locally — 403/403 Workspace Lib Tests)
 
 ### Completed (`TESTED`)
 - [x] `TESTED` (GitHub API): Created private repository `GoyDevv/BludosBittenEngine` (`visibility: private`).
@@ -52,10 +52,16 @@
   - Fixed 1-texel border skew in `upsample_volumetric_fog` by clamping `base_c + offset` per corner; switched `explorer.rs` prefilter to `chars().count()`; excluded `LAZILY_ALLOCATED` when unrequested in `find_memory_type`; routed `VulkanTriangleRenderer::new_android` to `select_present_mode_mobile` and added empty/unusual mode unit tests.
   - Added SPIR-V (`0x0723_0203`) + GLES 300 (`#version 300 es`) Naga compilation assertions for `pbr_opaque_wgsl(PBR_TEXTURED_WGSL)` and `pbr_opaque_wgsl(PBR_TEXTURED_GI_WGSL)`.
 
+- [x] `TESTED` (Phase 5 — Model Import Hardening & Skinned GLB Fix, 403/403 workspace lib tests, **0** code comments):
+  - Fixed `compute_bind_pose_offset_correction` in `mesh_import.rs` to short-circuit when used joints match bind pose (`|J_world * IBM - I| < 1e-2`), measure against full-skeleton `ref_diag`, and gate affine scale/offset repair so valid bind-pose and posed skinned rigs (e.g. `teen_hoodie_player_v3.glb` eyes/hair/sneakers/head) are never warped or crushed.
+  - Added 8-bone skinning (`JOINTS_1`/`WEIGHTS_1`), glTF morph targets (`targets` + `node.weights`/`mesh.weights` applied before skinning), `TEXCOORD_0..3` multi-UV selection, `extensionsRequired` validation with clear error messages, PBR extensions (`KHR_materials_transmission`, `KHR_materials_clearcoat`, `KHR_materials_ior`, `KHR_materials_specular`), non-triangle primitive warnings, and empty skeleton joint node pruning while keeping skinned meshes neatly parented under identity armatures.
+  - Added `TextureColorSpace::NormalMap` in `texture_cache.rs` + `vulkan_live.rs`: automatically detects 8-bit grayscale bump/height maps (`cargo_bump`, `hair_espresso_bump`, `hoodie_bump`, etc.) and converts them via 3x3 Sobel gradients into tangent-space normal maps, with vector-renormalized normal map mipmap downsampling.
+
 ### Next Step
-- Confirm whether to push `perf/phase4-android-and-ui-churn` to private remote `GoyDevv/BludosBittenEngine` and run Android/Kotlin build & unit tests where the Android SDK + Gradle + NDK are installed.
+- Proceed to Phase 6 (Leak-Free GI + Upgraded `Super Light` + Faster GI Shader) or push `feat/phase5-model-import-hardening` for a CI APK build.
 
 ### What to Test on Device (MediaTek Helio G85 / ARM Mali-G52 MC2)
+- Import `teen_hoodie_player_v3.glb` and verify all 42 submeshes (eyes, eyebrows, hair, head, hoodie, joggers, socks, sneakers) align cleanly with zero teleported or crushed parts, clean Explorer hierarchy without empty bone nodes, and proper fabric/hair bump-to-normal shading.
 - Frame pacing, FPS, and thermals close to dense multi-node scenes and at night with multiple `PointLightLite` nodes (verify Early-Z + `FIFO` pacing).
 - Point-light dual-paraboloid shadows from single-sided opaque walls (both `+Z` and `-Z` hemispheres) and toggling `soft_shadows` off/on.
 - Alpha-mask (`alpha_mode == 1`) overlay decals/cutouts render cut out instead of solid.
