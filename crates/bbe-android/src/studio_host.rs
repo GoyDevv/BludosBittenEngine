@@ -3740,7 +3740,12 @@ impl StudioHost {
                 } else {
                     1.0
                 };
-                scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
+                Self::rotate_editor_camera(
+                    &mut scene.params,
+                    dx * sens,
+                    dy * sens * y_sign,
+                    self.ui.camera_locked_to_selection,
+                );
                 return;
             };
             let excluded = self.collect_subtree_ids(drag_id);
@@ -4266,20 +4271,12 @@ impl StudioHost {
                     if self.ui.editor_joystick_active {
                         self.fps_look_drag_active = true;
                     }
-                    if (self.ui.editor_joystick_active || self.fps_look_drag_active)
-                        && !self.ui.camera_locked_to_selection
-                    {
-                        let eye = scene.params.camera_position();
-                        let dist = scene.params.camera_dist.max(0.15);
-                        scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
-                        let new_offset = scene.params.camera_position() - scene.params.camera_target();
-                        let new_forward = (-new_offset).normalize_or_zero();
-                        let new_target = eye + new_forward * dist;
-                        scene.params.camera_target = new_target.to_array();
-                        scene.params.focus_target_goal = None;
-                    } else {
-                        scene.params.orbit(dx * sens, dy * sens * y_sign, 0.0);
-                    }
+                    Self::rotate_editor_camera(
+                        &mut scene.params,
+                        dx * sens,
+                        dy * sens * y_sign,
+                        self.ui.camera_locked_to_selection,
+                    );
                 }
                 StudioAction::PanCamera(dx, dy) => {
                     let sens = self.ui.settings.pan_sensitivity.clamp(0.25, 4.0);
@@ -4547,7 +4544,12 @@ impl StudioHost {
                         let y_sign = if self.ui.settings.invert_orbit_y { -1.0 } else { 1.0 };
                         let dx = -(end_nx - start_nx) * 3.0 * sens;
                         let dy = -(end_ny - start_ny) * 2.2 * sens * y_sign;
-                        scene.params.orbit(dx, dy, 0.0);
+                        Self::rotate_editor_camera(
+                            &mut scene.params,
+                            dx,
+                            dy,
+                            self.ui.camera_locked_to_selection,
+                        );
                     }
                 }
                 StudioAction::StartPlaytest => {
@@ -4923,6 +4925,27 @@ impl StudioHost {
         let requested = self.stop_audio_requested;
         self.stop_audio_requested = false;
         requested
+    }
+
+    fn rotate_editor_camera(
+        params: &mut bbe_renderer::LiveSceneParams,
+        dx: f32,
+        dy: f32,
+        locked_to_selection: bool,
+    ) {
+        if locked_to_selection {
+            params.orbit(dx, dy, 0.0);
+        } else {
+            let eye = params.camera_position();
+            let dist = params.camera_dist.max(0.15);
+            params.orbit(dx, dy, 0.0);
+            let new_offset = params.camera_position() - params.camera_target();
+            let new_forward = (-new_offset).normalize_or_zero();
+            if new_forward.length_squared() > 1e-6 {
+                params.camera_target = (eye + new_forward * dist).to_array();
+            }
+            params.focus_target_goal = None;
+        }
     }
 
     fn reanchor_camera_for_joystick(params: &mut bbe_renderer::LiveSceneParams) {
@@ -7813,6 +7836,25 @@ f 5 7 8
 
         host.ui.surface_drag_active = true;
         host.surface_drag_node_id = Some(42);
+        let mut fp = bbe_renderer::LiveSceneParams::default();
+        fp.camera_target = [3.0, 1.0, -2.0];
+        fp.camera_dist = 9.0;
+        fp.camera_yaw = 0.5;
+        fp.camera_pitch = 0.3;
+        let eye_before = fp.camera_position();
+        StudioHost::rotate_editor_camera(&mut fp, 0.45, -0.2, false);
+        let eye_after = fp.camera_position();
+        assert!(
+            (eye_after - eye_before).length() < 1e-3,
+            "floating editor camera must rotate in place without shifting eye position"
+        );
+        let target_before_locked = fp.camera_target;
+        StudioHost::rotate_editor_camera(&mut fp, 0.45, 0.15, true);
+        assert_eq!(fp.camera_target, target_before_locked);
+        assert!(
+            (fp.camera_position() - eye_after).length() > 0.5,
+            "locked focus camera should orbit around selected target"
+        );
         host.surface_drag_half_extents = super::Vec3::new(1.0, 2.0, 3.0);
         host.surface_drag_center_offset = super::Vec3::new(0.25, 0.5, 0.75);
         host.push_pointer_event(3, 300.0, 200.0);
