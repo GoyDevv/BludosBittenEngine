@@ -623,6 +623,7 @@ struct StudioHost {
     last_viewport_rect_logical: egui::Rect,
     pinch_in_viewport: Option<bool>,
     last_synced_revision: u64,
+    last_locked_sync_revision: u64,
     last_synced_playtest: bool,
     config_dir: Option<PathBuf>,
     file_manager: Option<ProjectFileManager>,
@@ -684,6 +685,7 @@ impl StudioHost {
             last_viewport_rect_logical: egui::Rect::NOTHING,
             pinch_in_viewport: None,
             last_synced_revision: 0,
+            last_locked_sync_revision: u64::MAX,
             last_synced_playtest: false,
             config_dir: None,
             file_manager: None,
@@ -5153,18 +5155,17 @@ impl StudioHost {
                 .far_clip
                 .max((scene.params.camera_dist * 2.0).min(5000.0));
             scene.environment_id = self.ui.scene.environment_id().map(|id| id as u64);
-            scene.locked_ids.clear();
-            for n in &self.ui.scene.nodes {
-                if self.ui.scene.is_effectively_locked(n.id) {
-                    scene.locked_ids.insert(n.id as u64);
-                }
+            if self.last_locked_sync_revision != self.ui.scene_revision {
+                self.ui
+                    .scene
+                    .collect_effectively_locked_ids(&mut scene.locked_ids);
+                self.last_locked_sync_revision = self.ui.scene_revision;
             }
 
             self.sync_gizmo_selection_state(&mut scene.params);
 
             self.apply_studio_actions(&mut scene, frame_out.actions);
             self.apply_pending_storage_root_if_idle();
-            self.sync_selection_highlight(&mut scene.params);
             self.sync_camera_lock_and_tick(&mut scene, dt);
             self.ui.camera_dist = scene.params.camera_dist;
             scene.params.camera_far = self
@@ -5175,6 +5176,9 @@ impl StudioHost {
             scene.params.particles = self.particle_sim.to_live_particles();
 
             if self.ui.playtest_running {
+                if !scene.params.selected_ids.is_empty() || scene.params.highlight_selected {
+                    self.sync_selection_highlight(&mut scene.params);
+                }
                 self.last_synced_playtest = true;
                 if !self.ui.playtest_paused {
                     if !self.playtest_pointers.is_empty() {
@@ -5233,6 +5237,12 @@ impl StudioHost {
                     self.sync_custom_meshes(&mut scene.params);
                     self.sync_custom_mesh_bounds(&mut scene.custom_mesh_bounds);
                     self.sync_collider_wireframes(&mut scene.params);
+                    if self.last_locked_sync_revision != self.ui.scene_revision {
+                        self.ui
+                            .scene
+                            .collect_effectively_locked_ids(&mut scene.locked_ids);
+                        self.last_locked_sync_revision = self.ui.scene_revision;
+                    }
                     self.sync_selection_highlight(&mut scene.params);
                     scene.parent_map.clear();
                     self.last_synced_revision = self.ui.scene_revision;
@@ -5247,6 +5257,7 @@ impl StudioHost {
                     self.cached_render_params_valid = true;
                     self.ui.notify_first_frame_rendered();
                 } else {
+                    scene.params.highlight_selected = self.ui.settings.highlight_selected_outline;
                     scene.params.ui_pixels_per_point = ppp;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
@@ -5257,6 +5268,7 @@ impl StudioHost {
         } else {
             self.cached_render_params = LiveSceneParams::default();
             self.cached_render_params_valid = false;
+            self.last_locked_sync_revision = u64::MAX;
         }
 
         let (primitives, fg_split) = if self.ui.is_playtest_foreground() {
