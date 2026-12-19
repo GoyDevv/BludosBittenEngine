@@ -68,6 +68,24 @@ pub enum StudioAction {
         dy: f32,
         phase: u8,
     },
+    UiJoystick {
+        node_id: u32,
+        x: f32,
+        y: f32,
+    },
+    UiButton {
+        node_id: u32,
+        pressed: bool,
+        clicked: bool,
+    },
+    UiTouch {
+        node_id: u32,
+        phase: u8,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -342,6 +360,11 @@ pub struct BbeStudioUi {
     pub selected_node_id: Option<u32>,
     pub workspace_mode: WorkspaceMode,
     pub script_mode_active: bool,
+    pub ui_mode_active: bool,
+    pub ui_gizmo_mode: crate::ui_mode::UiGizmoMode,
+    pub ui_snap_grid: bool,
+    pub runtime_joystick_axes: HashMap<u32, [f32; 2]>,
+    pub runtime_button_states: HashMap<u32, bool>,
     pub script_editor_focused: bool,
     pub ime_inset_px: f32,
     pub gizmo_mode: GizmoMode,
@@ -503,6 +526,11 @@ impl BbeStudioUi {
             selected_node_id: Some(env_id),
             workspace_mode: WorkspaceMode::Mode3D,
             script_mode_active: false,
+            ui_mode_active: false,
+            ui_gizmo_mode: crate::ui_mode::UiGizmoMode::Move,
+            ui_snap_grid: false,
+            runtime_joystick_axes: HashMap::new(),
+            runtime_button_states: HashMap::new(),
             script_editor_focused: false,
             ime_inset_px: 0.0,
             gizmo_mode: GizmoMode::Select,
@@ -1782,7 +1810,72 @@ impl BbeStudioUi {
         }
     }
 
+    pub fn select_single_node(&mut self, id: u32) {
+        self.selected_node_id = Some(id);
+        self.scene.select_node(Some(id));
+        self.explorer_state.multi_selected_ids.clear();
+        self.explorer_state.multi_selected_ids.insert(id);
+        if self.scene.node_by_id(id).is_some_and(|n| n.kind.is_ui_node()) {
+            self.ui_mode_active = true;
+            self.script_mode_active = false;
+            self.top_ribbon_tab = 2;
+        }
+        self.bump_scene_revision();
+    }
+
+    pub fn ensure_gui_root(&mut self) -> u32 {
+        if let Some(existing) = self.scene.nodes.iter().find(|n| n.kind == NodeKind::Gui) {
+            return existing.id;
+        }
+        let gui_id = self.scene.add_node_with_defaults(
+            NodeKind::Gui,
+            None,
+            false,
+            false,
+        );
+        if let Some(n) = self.scene.node_by_id_mut(gui_id) {
+            n.name = "GUI".to_string();
+        }
+        gui_id
+    }
+
+    pub fn add_ui_element_auto_parent(&mut self, kind: NodeKind) -> u32 {
+        self.push_undo();
+        if kind == NodeKind::Gui {
+            let gui_id = self.ensure_gui_root();
+            self.expand_ancestors(gui_id);
+            self.select_single_node(gui_id);
+            self.dirty = true;
+            self.log_info("Added GUI root".to_string());
+            return gui_id;
+        }
+        let parent_id = if let Some(sel) = self.selected_node_id {
+            if let Some(sel_node) = self.scene.node_by_id(sel) {
+                if sel_node.kind == NodeKind::Gui || sel_node.kind == NodeKind::UiFrame {
+                    sel
+                } else if sel_node.kind.is_ui_element() {
+                    sel_node.parent_id.unwrap_or_else(|| self.ensure_gui_root())
+                } else {
+                    self.ensure_gui_root()
+                }
+            } else {
+                self.ensure_gui_root()
+            }
+        } else {
+            self.ensure_gui_root()
+        };
+        let id = self.scene.add_node_with_defaults(kind, Some(parent_id), false, false);
+        self.expand_ancestors(id);
+        self.select_single_node(id);
+        self.dirty = true;
+        self.log_info(format!("Added {}", kind.display_name()));
+        id
+    }
+
     pub fn add_node_and_select(&mut self, kind: NodeKind) -> u32 {
+        if kind.is_ui_node() {
+            return self.add_ui_element_auto_parent(kind);
+        }
         self.push_undo();
         let id = self.scene.add_node_with_defaults(
             kind,
@@ -2356,6 +2449,8 @@ impl BbeStudioUi {
         self.playtest_2d_elapsed = 0.0;
         self.joystick_axis = [0.0, 0.0];
         self.pressed_ui_buttons.clear();
+        self.runtime_joystick_axes.clear();
+        self.runtime_button_states.clear();
         self.bump_scene_revision();
         actions.push(StudioAction::StartPlaytest);
         self.log_info("Playtest started.");
@@ -2373,6 +2468,8 @@ impl BbeStudioUi {
         self.playtest_running = false;
         self.playtest_paused = false;
         self.joystick_axis = [0.0, 0.0];
+        self.runtime_joystick_axes.clear();
+        self.runtime_button_states.clear();
         let mut released: Vec<u32> = self.pressed_ui_buttons.drain().collect();
         released.sort_unstable();
         let _ = released;
@@ -3278,7 +3375,7 @@ impl BbeStudioUi {
         self.render_status_bar(ctx, backend_label);
 
         let mut center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
-        let central_frame = if self.script_mode_active || self.animator_fullscreen || self.workspace_mode == WorkspaceMode::Mode2D {
+        let central_frame = if self.script_mode_active || self.ui_mode_active || self.animator_fullscreen || self.workspace_mode == WorkspaceMode::Mode2D {
             Frame::new()
                 .fill(Palette::BG_DEEP)
                 .inner_margin(Margin::same(6))
@@ -3445,6 +3542,11 @@ impl BbeStudioUi {
                     ui.painter()
                         .rect_filled(vp_rect, CornerRadius::same(7), Palette::BG_DEEP);
                     render_center_script_editor(self, ui, vp_rect);
+                } else if self.ui_mode_active {
+                    center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
+                    ui.painter()
+                        .rect_filled(vp_rect, CornerRadius::same(7), Palette::BG_DEEP);
+                    crate::ui_mode::render_ui_mode_canvas(self, ui, vp_rect);
                 } else {
                     match self.workspace_mode {
                         WorkspaceMode::Mode3D => {
@@ -5272,12 +5374,14 @@ impl BbeStudioUi {
                                     0.0,
                                 );
                                 let script_active = self.script_mode_active;
-                                let model_active = !script_active && self.top_ribbon_tab == 1;
-                                let home_active = !script_active && !model_active;
+                                let ui_active = !script_active && self.ui_mode_active;
+                                let model_active = !script_active && !ui_active && self.top_ribbon_tab == 1;
+                                let home_active = !script_active && !ui_active && !model_active;
 
                                 for (idx, lbl, active) in [
                                     (0u8, "Home", home_active),
                                     (1, "Model", model_active),
+                                    (2, "UI", ui_active),
                                     (3, "Script", script_active),
                                 ] {
                                     if ui
@@ -5303,11 +5407,13 @@ impl BbeStudioUi {
                                         match idx {
                                             0 => {
                                                 self.script_mode_active = false;
+                                                self.ui_mode_active = false;
                                                 self.top_ribbon_tab = 0;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                             }
                                             1 => {
                                                 self.script_mode_active = false;
+                                                self.ui_mode_active = false;
                                                 self.top_ribbon_tab = 1;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                                 if let Some(zone) =
@@ -5339,7 +5445,17 @@ impl BbeStudioUi {
                                                     }
                                                 }
                                             }
+                                            2 => {
+                                                self.script_mode_active = false;
+                                                self.ui_mode_active = !self.ui_mode_active;
+                                                self.top_ribbon_tab = if self.ui_mode_active {
+                                                    2
+                                                } else {
+                                                    0
+                                                };
+                                            }
                                             3 => {
+                                                self.ui_mode_active = false;
                                                 self.script_mode_active = !self.script_mode_active;
                                                 self.top_ribbon_tab = if self.script_mode_active {
                                                     3

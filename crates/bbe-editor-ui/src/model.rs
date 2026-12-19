@@ -49,6 +49,13 @@ pub enum NodeKind {
     Tilemap2D,
     ParticleEmitter,
     Script,
+    Gui,
+    UiFrame,
+    UiTextView,
+    UiTextButton,
+    UiJoyStick,
+    UiImageView,
+    UiImageButton,
 }
 
 impl NodeKind {
@@ -94,6 +101,13 @@ impl NodeKind {
             Self::Tilemap2D => "Tilemap2D",
             Self::ParticleEmitter => "ParticleEmitter",
             Self::Script => "Script",
+            Self::Gui => "GUI",
+            Self::UiFrame => "Frame",
+            Self::UiTextView => "TextView",
+            Self::UiTextButton => "TextButton",
+            Self::UiJoyStick => "JoyStick",
+            Self::UiImageView => "ImageView",
+            Self::UiImageButton => "ImageButton",
         }
     }
 
@@ -139,6 +153,13 @@ impl NodeKind {
             Self::Tilemap2D => "TIL",
             Self::ParticleEmitter => "VFX",
             Self::Script => "SCR",
+            Self::Gui => "GUI",
+            Self::UiFrame => "FRM",
+            Self::UiTextView => "TXT",
+            Self::UiTextButton => "BTN",
+            Self::UiJoyStick => "JOY",
+            Self::UiImageView => "IMG",
+            Self::UiImageButton => "IBT",
         }
     }
 
@@ -159,9 +180,35 @@ impl NodeKind {
         )
     }
 
+    pub fn is_ui_node(self) -> bool {
+        matches!(
+            self,
+            Self::Gui
+                | Self::UiFrame
+                | Self::UiTextView
+                | Self::UiTextButton
+                | Self::UiJoyStick
+                | Self::UiImageView
+                | Self::UiImageButton
+        )
+    }
+
+    pub fn is_ui_element(self) -> bool {
+        matches!(
+            self,
+            Self::UiFrame
+                | Self::UiTextView
+                | Self::UiTextButton
+                | Self::UiJoyStick
+                | Self::UiImageView
+                | Self::UiImageButton
+        )
+    }
+
     pub fn is_3d(self) -> bool {
         !matches!(self, Self::Environment | Self::Script)
             && !self.is_2d()
+            && !self.is_ui_node()
     }
 
     pub fn short_tag(self) -> &'static str {
@@ -2072,6 +2119,72 @@ impl UiAnchor {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct UiElementProps {
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub rotation_deg: f32,
+    pub z_index: i32,
+    pub opacity: f32,
+    pub bg_color: [f32; 4],
+    pub corner_radius: f32,
+    pub stroke_width: f32,
+    pub stroke_color: [f32; 4],
+    pub padding: [f32; 4],
+    pub clip_children: bool,
+    pub interactive: bool,
+    pub pass_through: bool,
+    pub text: String,
+    pub text_color: [f32; 4],
+    pub font_size: f32,
+    pub text_align: u8,
+    pub image_path: Option<String>,
+    pub image_tint: [f32; 4],
+    pub joystick_outer_radius: f32,
+    pub joystick_knob_radius: f32,
+    pub joystick_deadzone: f32,
+    pub joystick_knob_color: [f32; 4],
+}
+
+impl Default for UiElementProps {
+    fn default() -> Self {
+        Self {
+            anchor_x: 0.5,
+            anchor_y: 0.5,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            width: 180.0,
+            height: 60.0,
+            rotation_deg: 0.0,
+            z_index: 0,
+            opacity: 1.0,
+            bg_color: [1.0, 1.0, 1.0, 1.0],
+            corner_radius: 8.0,
+            stroke_width: 1.5,
+            stroke_color: [0.0, 0.0, 0.0, 0.25],
+            padding: [8.0, 8.0, 8.0, 8.0],
+            clip_children: false,
+            interactive: true,
+            pass_through: false,
+            text: String::new(),
+            text_color: [0.0, 0.0, 0.0, 1.0],
+            font_size: 18.0,
+            text_align: 1,
+            image_path: None,
+            image_tint: [1.0, 1.0, 1.0, 1.0],
+            joystick_outer_radius: 72.0,
+            joystick_knob_radius: 28.0,
+            joystick_deadzone: 0.08,
+            joystick_knob_color: [1.0, 1.0, 1.0, 0.95],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SceneNode {
     pub id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2143,6 +2256,8 @@ pub struct SceneNode {
     pub wind_zone: WindZone3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
     pub area_light: AreaLightProps,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub ui: UiElementProps,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_properties: std::collections::BTreeMap<String, String>,
 }
@@ -2408,6 +2523,7 @@ impl SceneNode {
             occluder: Occluder3DProps::default(),
             wind_zone: WindZone3DProps::default(),
             area_light: AreaLightProps::default(),
+            ui: UiElementProps::default(),
             custom_properties: std::collections::BTreeMap::new(),
         };
         match kind {
@@ -2452,6 +2568,61 @@ impl SceneNode {
                 node.transform.rotation_deg = [-45.0, 35.0, 0.0];
                 node.light.intensity = 1.5;
                 node.light.cast_shadows = true;
+            }
+            NodeKind::UiFrame => {
+                node.ui.width = 280.0;
+                node.ui.height = 180.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 0.85];
+                node.ui.stroke_width = 1.5;
+                node.ui.stroke_color = [0.0, 0.0, 0.0, 0.25];
+                node.ui.corner_radius = 10.0;
+            }
+            NodeKind::UiTextView => {
+                node.ui.width = 220.0;
+                node.ui.height = 48.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 0.92];
+                node.ui.text = "TextView".to_string();
+                node.ui.text_color = [0.0, 0.0, 0.0, 1.0];
+                node.ui.font_size = 18.0;
+                node.ui.interactive = false;
+            }
+            NodeKind::UiTextButton => {
+                node.ui.width = 160.0;
+                node.ui.height = 54.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 1.0];
+                node.ui.text = "Button".to_string();
+                node.ui.text_color = [0.0, 0.0, 0.0, 1.0];
+                node.ui.font_size = 18.0;
+                node.ui.corner_radius = 10.0;
+                node.ui.stroke_width = 1.5;
+                node.ui.stroke_color = [0.0, 0.0, 0.0, 0.35];
+            }
+            NodeKind::UiJoyStick => {
+                node.ui.anchor_x = 0.16;
+                node.ui.anchor_y = 0.78;
+                node.ui.width = 148.0;
+                node.ui.height = 148.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 0.85];
+                node.ui.joystick_knob_color = [1.0, 1.0, 1.0, 0.96];
+                node.ui.stroke_width = 2.0;
+                node.ui.stroke_color = [1.0, 1.0, 1.0, 0.95];
+                node.ui.corner_radius = 74.0;
+            }
+            NodeKind::UiImageView => {
+                node.ui.width = 140.0;
+                node.ui.height = 140.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 1.0];
+                node.ui.text_color = [0.0, 0.0, 0.0, 1.0];
+                node.ui.interactive = false;
+            }
+            NodeKind::UiImageButton => {
+                node.ui.width = 96.0;
+                node.ui.height = 96.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 1.0];
+                node.ui.text_color = [0.0, 0.0, 0.0, 1.0];
+                node.ui.corner_radius = 12.0;
+                node.ui.stroke_width = 1.5;
+                node.ui.stroke_color = [0.0, 0.0, 0.0, 0.35];
             }
             NodeKind::Decal => {
                 node.transform.position = [0.0, 0.05, 0.0];

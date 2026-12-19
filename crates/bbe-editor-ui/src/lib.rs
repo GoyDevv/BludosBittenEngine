@@ -14,6 +14,7 @@ mod properties;
 pub mod settings;
 pub mod studio;
 pub mod theme;
+pub mod ui_mode;
 pub mod viewport;
 
 pub use animator::{AnimatorState, AnimatorViewMode, apply_animator_pose_to_scene, capture_auto_keyframe_for_node};
@@ -32,6 +33,7 @@ pub use studio::{
     PanelLayoutState, ScriptTab, SettingsTab, StudioAction, StudioFrameOutput, compute_dock_rects,
 };
 pub use theme::{DockMetrics, Palette, apply_studio_theme};
+pub use ui_mode::UiGizmoMode;
 
 #[cfg(test)]
 mod tests {
@@ -104,7 +106,7 @@ mod tests {
         for (_, kinds) in CREATE_NODE_CATEGORIES {
             all_listed.extend_from_slice(kinds);
         }
-        assert_eq!(CREATE_NODE_CATEGORIES.len(), 7);
+        assert_eq!(CREATE_NODE_CATEGORIES.len(), 8);
         for kind in [
             NodeKind::Node3D,
             NodeKind::Skeleton3D,

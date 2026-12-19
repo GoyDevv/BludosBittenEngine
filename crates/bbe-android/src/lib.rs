@@ -956,6 +956,129 @@ impl SharedEditorScene {
         std::mem::take(&mut self.pending_scene_loads)
     }
 
+    pub fn dispatch_ui_joystick(&mut self, node_id: u64, x: f32, y: f32) {
+        let cmds = match self.playtest.as_mut() {
+            Some(session) => match session.set_ui_joystick(node_id, x, y) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.pending_console_logs.push(format!("[.bb] {err}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_ui_host_commands(&cmds);
+    }
+
+    pub fn dispatch_ui_button(&mut self, node_id: u64, pressed: bool, clicked: bool) {
+        let cmds = match self.playtest.as_mut() {
+            Some(session) => match session.set_ui_button(node_id, pressed, clicked) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.pending_console_logs.push(format!("[.bb] {err}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_ui_host_commands(&cmds);
+    }
+
+    pub fn dispatch_ui_touch(&mut self, node_id: u64, phase: u8, x: f32, y: f32, dx: f32, dy: f32) {
+        let touch_phase = match phase {
+            0 => bbe_engine::playtest::UiTouchPhase::Down,
+            1 => bbe_engine::playtest::UiTouchPhase::Drag,
+            _ => bbe_engine::playtest::UiTouchPhase::Up,
+        };
+        let cmds = match self.playtest.as_mut() {
+            Some(session) => match session.fire_ui_touch(node_id, touch_phase, x, y, dx, dy) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.pending_console_logs.push(format!("[.bb] {err}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_ui_host_commands(&cmds);
+    }
+
+    fn apply_ui_host_commands(&mut self, cmds: &[HostCommand]) {
+        for cmd in cmds {
+            match *cmd {
+                HostCommand::SetPos { id, pos } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.position = pos;
+                        }
+                    }
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if cam.enabled && (id == 0 || nid == id) {
+                            cam.position = pos;
+                        }
+                    }
+                }
+                HostCommand::SetRot { id, rot_deg } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.rotation_deg = rot_deg;
+                        }
+                    }
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if cam.enabled && (id == 0 || nid == id) {
+                            cam.rotation_deg = rot_deg;
+                        }
+                    }
+                }
+                HostCommand::SetScale { id, scale } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.scale = [scale[0].max(0.05), scale[1].max(0.05), scale[2].max(0.05)];
+                        }
+                    }
+                }
+                HostCommand::LogValue { value } => {
+                    self.pending_console_logs.push(format!("[.bb] {:.3}", value));
+                }
+                HostCommand::LogText { ref text } => {
+                    self.pending_console_logs.push(text.clone());
+                }
+                HostCommand::SetUiText { id, ref text } => {
+                    self.pending_ui_text_updates.push((id, text.clone()));
+                }
+                HostCommand::SetUiColor { id, rgba } => {
+                    self.pending_ui_color_updates.push((id, rgba));
+                }
+                HostCommand::SetUiPos { id, x, y } => {
+                    self.pending_ui_pos_updates.push((id, [x, y]));
+                }
+                HostCommand::SetActiveCamera { node_id } => {
+                    self.pending_active_camera = if node_id == 0 { None } else { Some(u64::from(node_id)) };
+                }
+                HostCommand::SetVisible { node_id, visible } => {
+                    self.pending_visibility_updates.push((node_id, visible));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drain_ui_text_updates(&mut self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.pending_ui_text_updates)
+    }
+
+    fn drain_ui_color_updates(&mut self) -> Vec<(u64, [f32; 4])> {
+        std::mem::take(&mut self.pending_ui_color_updates)
+    }
+
+    fn drain_ui_pos_updates(&mut self) -> Vec<(u64, [f32; 2])> {
+        std::mem::take(&mut self.pending_ui_pos_updates)
+    }
+
+    fn take_pending_active_camera(&mut self) -> Option<u64> {
+        self.pending_active_camera.take()
+    }
+
     fn drain_visibility_updates(&mut self) -> Vec<(u32, bool)> {
         std::mem::take(&mut self.pending_visibility_updates)
     }

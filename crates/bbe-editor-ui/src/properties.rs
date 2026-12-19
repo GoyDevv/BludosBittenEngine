@@ -804,6 +804,252 @@ pub fn render_properties_card_with_all_assets(
                                     ));
                                 }
                             }
+                            NodeKind::Gui => {
+                                if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
+                                    track.merge(section_bar(
+                                        ui,
+                                        "prop_sec_gui_root",
+                                        "GUI Container",
+                                        true,
+                                        |ui| {
+                                            let mut t = EditTrack::default();
+                                            if kv_checkbox_row(ui, split_x, "Visible", &mut node.visible) {
+                                                t.mark_discrete();
+                                            }
+                                            ui.add_space(4.0);
+                                            ui.label(
+                                                RichText::new("All UI elements live under this GUI node. Select any UI node to open UI Mode.")
+                                                    .size(9.5)
+                                                    .color(Palette::TEXT_MUTED),
+                                            );
+                                            t
+                                        },
+                                    ));
+                                    track.merge(render_identity_section(
+                                        ui,
+                                        split_x,
+                                        node,
+                                        &filter,
+                                        &current_parent_label,
+                                        &parent_candidates,
+                                        &mut pending_reparent,
+                                        &mut open_script,
+                                        &mut open_save_prefab,
+                                    ));
+                                }
+                            }
+                            NodeKind::UiFrame
+                            | NodeKind::UiTextView
+                            | NodeKind::UiTextButton
+                            | NodeKind::UiJoyStick
+                            | NodeKind::UiImageView
+                            | NodeKind::UiImageButton => {
+                                let ui_kind = kind;
+                                if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
+                                    track.merge(section_bar(
+                                        ui,
+                                        "prop_sec_ui_layout",
+                                        "UI Layout",
+                                        true,
+                                        |ui| {
+                                            let mut t = EditTrack::default();
+                                            kv_row(ui, split_x, "Anchor X / Y", |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let rx = ui.add(egui::DragValue::new(&mut node.ui.anchor_x).speed(0.01).range(0.0..=1.0).prefix("X: "));
+                                                    let ry = ui.add(egui::DragValue::new(&mut node.ui.anchor_y).speed(0.01).range(0.0..=1.0).prefix("Y: "));
+                                                    if rx.changed() || ry.changed() { t.mark_discrete(); }
+                                                });
+                                            });
+                                            kv_row(ui, split_x, "Offset X / Y", |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let rx = ui.add(egui::DragValue::new(&mut node.ui.pos_x).speed(1.0).prefix("X: "));
+                                                    let ry = ui.add(egui::DragValue::new(&mut node.ui.pos_y).speed(1.0).prefix("Y: "));
+                                                    if rx.changed() || ry.changed() { t.mark_discrete(); }
+                                                });
+                                            });
+                                            kv_row(ui, split_x, "Width / Height", |ui| {
+                                                ui.horizontal(|ui| {
+                                                    let rw = ui.add(egui::DragValue::new(&mut node.ui.width).speed(1.0).range(16.0..=2560.0).prefix("W: "));
+                                                    let rh = ui.add(egui::DragValue::new(&mut node.ui.height).speed(1.0).range(16.0..=1440.0).prefix("H: "));
+                                                    if rw.changed() || rh.changed() { t.mark_discrete(); }
+                                                });
+                                            });
+                                            kv_row(ui, split_x, "Rotation (deg)", |ui| {
+                                                if ui.add(egui::DragValue::new(&mut node.ui.rotation_deg).speed(1.0).range(-360.0..=360.0)).changed() {
+                                                    t.mark_discrete();
+                                                }
+                                            });
+                                            kv_row(ui, split_x, "Z-Index", |ui| {
+                                                if ui.add(egui::DragValue::new(&mut node.ui.z_index).speed(1)).changed() {
+                                                    t.mark_discrete();
+                                                }
+                                            });
+                                            kv_row(ui, split_x, "Padding (T/R/B/L)", |ui| {
+                                                ui.horizontal(|ui| {
+                                                    for i in 0..4 {
+                                                        if ui.add(egui::DragValue::new(&mut node.ui.padding[i]).speed(0.5).range(0.0..=128.0)).changed() {
+                                                            t.mark_discrete();
+                                                        }
+                                                    }
+                                                });
+                                            });
+                                            t
+                                        },
+                                    ));
+                                    track.merge(section_bar(
+                                        ui,
+                                        "prop_sec_ui_style",
+                                        "UI Style & Stroke",
+                                        true,
+                                        |ui| {
+                                            let mut t = EditTrack::default();
+                                            kv_row(ui, split_x, "Opacity", |ui| {
+                                                if ui.add(egui::Slider::new(&mut node.ui.opacity, 0.0..=1.0)).changed() {
+                                                    t.mark_discrete();
+                                                }
+                                            });
+                                            kv_row(ui, split_x, "Background Color", |ui| {
+                                                if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.bg_color).changed() {
+                                                    t.mark_discrete();
+                                                }
+                                            });
+                                            kv_row(ui, split_x, "Corner Radius", |ui| {
+                                                if ui.add(egui::DragValue::new(&mut node.ui.corner_radius).speed(0.5).range(0.0..=128.0)).changed() {
+                                                    t.mark_discrete();
+                                                }
+                                            });
+                                            kv_row(ui, split_x, "Stroke Width", |ui| {
+                                                if ui.add(egui::DragValue::new(&mut node.ui.stroke_width).speed(0.2).range(0.0..=24.0)).changed() {
+                                                    t.mark_discrete();
+                                                }
+                                            });
+                                            kv_row(ui, split_x, "Stroke Color", |ui| {
+                                                if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.stroke_color).changed() {
+                                                    t.mark_discrete();
+                                                }
+                                            });
+                                            if kv_checkbox_row(ui, split_x, "Clip Children", &mut node.ui.clip_children) {
+                                                t.mark_discrete();
+                                            }
+                                            if kv_checkbox_row(ui, split_x, "Interactive", &mut node.ui.interactive) {
+                                                t.mark_discrete();
+                                            }
+                                            if kv_checkbox_row(ui, split_x, "Pass-Through", &mut node.ui.pass_through) {
+                                                t.mark_discrete();
+                                            }
+                                            t
+                                        },
+                                    ));
+                                    if matches!(ui_kind, NodeKind::UiTextView | NodeKind::UiTextButton) {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_ui_text",
+                                            "Text",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                kv_row(ui, split_x, "Text", |ui| {
+                                                    if ui.text_edit_singleline(&mut node.ui.text).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Text Color", |ui| {
+                                                    if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.text_color).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Font Size", |ui| {
+                                                    if ui.add(egui::DragValue::new(&mut node.ui.font_size).speed(0.5).range(8.0..=96.0)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Alignment", |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        for (a_idx, a_lbl) in [(0u8, "Left"), (1, "Center"), (2, "Right")] {
+                                                            if ui.selectable_label(node.ui.text_align == a_idx, a_lbl).clicked() {
+                                                                node.ui.text_align = a_idx;
+                                                                t.mark_discrete();
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                                t
+                                            },
+                                        ));
+                                    }
+                                    if matches!(ui_kind, NodeKind::UiImageView | NodeKind::UiImageButton) {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_ui_image",
+                                            "Image",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                let mut path_buf = node.ui.image_path.clone().unwrap_or_default();
+                                                kv_row(ui, split_x, "Image Path", |ui| {
+                                                    if ui.text_edit_singleline(&mut path_buf).changed() {
+                                                        node.ui.image_path = if path_buf.trim().is_empty() {
+                                                            None
+                                                        } else {
+                                                            Some(path_buf)
+                                                        };
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Image Tint", |ui| {
+                                                    if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.image_tint).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                t
+                                            },
+                                        ));
+                                    }
+                                    if ui_kind == NodeKind::UiJoyStick {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_ui_joystick",
+                                            "JoyStick",
+                                            true,
+                                            |ui| {
+                                                let mut t = EditTrack::default();
+                                                kv_row(ui, split_x, "Outer Radius", |ui| {
+                                                    if ui.add(egui::DragValue::new(&mut node.ui.joystick_outer_radius).speed(1.0).range(24.0..=240.0)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Knob Radius", |ui| {
+                                                    if ui.add(egui::DragValue::new(&mut node.ui.joystick_knob_radius).speed(1.0).range(10.0..=120.0)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Deadzone", |ui| {
+                                                    if ui.add(egui::Slider::new(&mut node.ui.joystick_deadzone, 0.0..=0.45)).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                kv_row(ui, split_x, "Knob Color", |ui| {
+                                                    if ui.color_edit_button_rgba_unmultiplied(&mut node.ui.joystick_knob_color).changed() {
+                                                        t.mark_discrete();
+                                                    }
+                                                });
+                                                t
+                                            },
+                                        ));
+                                    }
+                                    track.merge(render_identity_section(
+                                        ui,
+                                        split_x,
+                                        node,
+                                        &filter,
+                                        &current_parent_label,
+                                        &parent_candidates,
+                                        &mut pending_reparent,
+                                        &mut open_script,
+                                        &mut open_save_prefab,
+                                    ));
+                                }
+                            }
                             NodeKind::Sprite2D | NodeKind::Camera2D => {
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
                                     track.merge(section_bar(

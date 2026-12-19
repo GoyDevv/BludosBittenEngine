@@ -4684,6 +4684,10 @@ impl StudioHost {
         scene.trigger_zones.clear();
         scene.audio_sources.clear();
         scene.node_scripts.clear();
+        scene.node_metadata.clear();
+        scene.joints.clear();
+        scene.water_volumes.clear();
+        scene.wind_zones.clear();
         scene.nodes_2d.clear();
         scene.tilemaps_2d.clear();
 
@@ -4699,19 +4703,28 @@ impl StudioHost {
             let _ = self.ensure_collider_cache(&mp);
         }
 
+        let active_proj_for_scripts = self.ui.active_project.clone();
         for node in &self.ui.scene.nodes {
             let nid = node.id as u64;
+            scene.node_metadata.push((nid, node.name.clone(), node.parent_id.map(u64::from)));
             if let Some(pid) = node.parent_id {
                 scene.set_node_parent(nid, Some(pid as u64));
             }
-            if !node.script_source.trim().is_empty() {
+            let resolved_script = if !node.script_source.trim().is_empty() {
+                Some(node.script_source.clone())
+            } else if let (Some(proj), Some(rel)) = (active_proj_for_scripts.as_deref(), node.script_path.as_deref()) {
+                self.ui.storage.read_project_script(proj, rel).filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
+            if let Some(src) = resolved_script {
                 if node.kind == NodeKind::Script {
                     if self.ui.scene.is_effectively_visible(node.id) {
                         let target_id = node.parent_id.map(u64::from).unwrap_or(nid);
-                        scene.node_scripts.push((target_id, node.script_source.clone()));
+                        scene.node_scripts.push((target_id, src));
                     }
                 } else {
-                    scene.node_scripts.push((nid, node.script_source.clone()));
+                    scene.node_scripts.push((nid, src));
                 }
             }
             if node.kind == NodeKind::Node3D
@@ -5451,6 +5464,15 @@ impl StudioHost {
                     self.clear_playtest_runtime_state(scene);
                     self.restore_playtest_editor_state();
                 }
+                StudioAction::UiJoystick { node_id, x, y } => {
+                    scene.dispatch_ui_joystick(u64::from(node_id), x, y);
+                }
+                StudioAction::UiButton { node_id, pressed, clicked } => {
+                    scene.dispatch_ui_button(u64::from(node_id), pressed, clicked);
+                }
+                StudioAction::UiTouch { node_id, phase, x, y, dx, dy } => {
+                    scene.dispatch_ui_touch(u64::from(node_id), phase, x, y, dx, dy);
+                }
                 StudioAction::ExportBbpak {
                     app_name,
                     package_id,
@@ -5844,6 +5866,29 @@ impl StudioHost {
             self.ui.log_info(log);
         }
         scene.pending_ui_updates.clear();
+        for (nid, text) in scene.drain_ui_text_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                node.ui.text = text;
+            }
+        }
+        for (nid, rgba) in scene.drain_ui_color_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                node.ui.bg_color = rgba;
+            }
+        }
+        for (nid, pos) in scene.drain_ui_pos_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                node.ui.pos_x = pos[0];
+                node.ui.pos_y = pos[1];
+            }
+        }
+        if let Some(cam_id) = scene.take_pending_active_camera() {
+            for node in &mut self.ui.scene.nodes {
+                if node.kind == NodeKind::Camera {
+                    node.camera.is_active = u64::from(node.id) == cam_id;
+                }
+            }
+        }
         let bursts = scene.drain_particle_bursts();
         for (nid, count) in bursts {
             self.particle_sim

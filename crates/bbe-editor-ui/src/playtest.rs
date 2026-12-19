@@ -22,7 +22,10 @@ pub fn render_fullscreen_playtest(
         WorkspaceMode::Mode3D => {
             CentralPanel::default()
                 .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO))
-                .show(ctx, |_ui| {});
+                .show(ctx, |ui| {
+                    let full_rect = ui.available_rect_before_wrap();
+                    crate::ui_mode::render_playtest_gui_overlay(studio, ui, full_rect, actions);
+                });
             Some([0.0, 0.0, screen_px[0] as f32, screen_px[1] as f32])
         }
         WorkspaceMode::Mode2D => {
@@ -223,7 +226,9 @@ pub fn render_windowed_playtest(
             inner_vp_rect = Some(vp);
 
             match studio.workspace_mode {
-                WorkspaceMode::Mode3D => {}
+                WorkspaceMode::Mode3D => {
+                    crate::ui_mode::render_playtest_gui_overlay(studio, ui, vp, actions);
+                }
                 WorkspaceMode::Mode2D => {
                     render_2d_canvas(studio, ui, vp, true, actions);
                 }
