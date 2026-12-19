@@ -695,12 +695,12 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     );
     let spec_ibl = prefiltered * f_env * energy_comp;
 
-    let irradiance = eval_sh_irradiance(n) * 0.55;
+    let irradiance = eval_sh_irradiance(n) * 0.16;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
 
     let ibl = diff_ibl + spec_ibl;
-    var color = (direct + ibl) + emissive;
+    var color = (direct + ibl) * 0.95 + emissive;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
@@ -1436,12 +1436,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let horizon_occ = horiz_r * horiz_r;
     var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
 
-    var irradiance = eval_sh_irradiance(n) * 0.55;
+    var irradiance = eval_sh_irradiance(n) * 0.16;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance * mat_ao;
 
     let ibl = diff_ibl + spec_ibl;
-    var color = (direct + ibl) + emission;
+    var color = (direct + ibl) * 0.95 + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
@@ -2490,12 +2490,12 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let horizon_occ = horiz_r * horiz_r;
     var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
 
-    var irradiance = eval_sh_irradiance(n) * 0.55;
+    var irradiance = eval_sh_irradiance(n) * 0.16;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance * mat_ao;
 
     let ibl = diff_ibl + spec_ibl;
-    var color = (direct + ibl) + emission;
+    var color = (direct + ibl) * 0.95 + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);

@@ -231,6 +231,7 @@ pub struct ImportedAnimationClip {
 pub struct ImportedSceneNode {
     pub name: String,
     pub parent: Option<usize>,
+    pub parent_bone: Option<(usize, usize)>,
     pub translation: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
@@ -245,6 +246,7 @@ impl Default for ImportedSceneNode {
         Self {
             name: String::new(),
             parent: None,
+            parent_bone: None,
             translation: [0.0; 3],
             rotation_deg: [0.0; 3],
             scale: [1.0; 3],
@@ -2970,9 +2972,11 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
     let mut imported_skeletons = Vec::new();
 
     let mut skin_joint_nodes = HashSet::new();
-    for s in &skins {
-        for &ji in &s.joints {
+    let mut joint_node_to_bone: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (si, s) in skins.iter().enumerate() {
+        for (bi, &ji) in s.joints.iter().enumerate() {
             skin_joint_nodes.insert(ji);
+            joint_node_to_bone.entry(ji).or_insert((si, bi));
         }
     }
     if let Some(skins_arr) = root.get_array("skins") {
@@ -2993,11 +2997,13 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
             traverse_gltf_scene_node(
                 root_idx,
                 None,
+                None,
                 Mat4::IDENTITY,
                 nodes_arr,
                 meshes,
                 &skins,
                 &skin_joint_nodes,
+                &joint_node_to_bone,
                 &subtree_has_content,
                 &node_worlds,
                 &accessors,
@@ -3148,11 +3154,13 @@ fn compute_gltf_subtree_has_content(
 fn traverse_gltf_scene_node(
     gltf_node_idx: usize,
     parent_scene_node: Option<usize>,
+    parent_bone: Option<(usize, usize)>,
     parent_world: Mat4,
     nodes_arr: &[JsonValue],
     meshes: &[JsonValue],
     skins: &[SkinDef],
     skin_joint_nodes: &HashSet<usize>,
+    joint_node_to_bone: &HashMap<usize, (usize, usize)>,
     subtree_has_content: &[bool],
     node_worlds: &[Mat4],
     accessors: &[AccessorDef],
@@ -3243,6 +3251,88 @@ fn traverse_gltf_scene_node(
         .and_then(|lp| lp.get_usize("light"))
         .and_then(|raw_idx| light_index_map.get(raw_idx).copied().flatten());
 
+    let node_skin_index = node.get_usize("skin").filter(|&si| si < skins.len());
+
+    if let Some((si, bi)) = joint_node_to_bone.get(&gltf_node_idx).copied() {
+        if is_skinned {
+            out_nodes.push(ImportedSceneNode {
+                name: node_name.clone(),
+                parent: None,
+                parent_bone: None,
+                translation: [0.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                submesh_indices,
+                light_index: None,
+                skin_index: node_skin_index,
+                custom_properties: custom_properties.clone(),
+                ..Default::default()
+            });
+            if light_index.is_some() {
+                out_nodes.push(ImportedSceneNode {
+                    name: node_name,
+                    parent: None,
+                    parent_bone: Some((si, bi)),
+                    translation: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    submesh_indices: Vec::new(),
+                    light_index,
+                    skin_index: None,
+                    custom_properties,
+                    ..Default::default()
+                });
+            }
+        } else if !submesh_indices.is_empty() || light_index.is_some() {
+            out_nodes.push(ImportedSceneNode {
+                name: node_name,
+                parent: None,
+                parent_bone: Some((si, bi)),
+                translation: [0.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                submesh_indices,
+                light_index,
+                skin_index: None,
+                custom_properties,
+                ..Default::default()
+            });
+        }
+        if let Some(children) = node.get_array("children") {
+            for child_val in children {
+                if let Some(child_idx) = child_val.as_usize() {
+                    traverse_gltf_scene_node(
+                        child_idx,
+                        None,
+                        Some((si, bi)),
+                        world,
+                        nodes_arr,
+                        meshes,
+                        skins,
+                        skin_joint_nodes,
+                        joint_node_to_bone,
+                        subtree_has_content,
+                        node_worlds,
+                        accessors,
+                        buffer_views,
+                        buffers,
+                        materials,
+                        light_index_map,
+                        submeshes,
+                        mesh_to_submeshes,
+                        out_nodes,
+                        scene_min,
+                        scene_max,
+                        has_bounds,
+                        warnings,
+                        depth + 1,
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let has_children = node
         .get_array("children")
         .map(|c| !c.is_empty())
@@ -3256,12 +3346,18 @@ fn traverse_gltf_scene_node(
         None
     };
 
-    let node_skin_index = node.get_usize("skin").filter(|&si| si < skins.len());
+    let effective_parent_bone = if parent_scene_node.is_some() {
+        None
+    } else {
+        parent_bone
+    };
+
     let my_scene_idx = if is_skinned && !has_children && light_index.is_none() {
         let idx = out_nodes.len();
         out_nodes.push(ImportedSceneNode {
             name: node_name,
             parent: skinned_parent,
+            parent_bone: None,
             translation: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
@@ -3277,6 +3373,7 @@ fn traverse_gltf_scene_node(
         out_nodes.push(ImportedSceneNode {
             name: node_name.clone(),
             parent: parent_scene_node,
+            parent_bone: effective_parent_bone,
             translation,
             rotation_deg,
             scale,
@@ -3289,6 +3386,7 @@ fn traverse_gltf_scene_node(
         out_nodes.push(ImportedSceneNode {
             name: node_name,
             parent: skinned_parent,
+            parent_bone: None,
             translation: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
@@ -3304,6 +3402,7 @@ fn traverse_gltf_scene_node(
         out_nodes.push(ImportedSceneNode {
             name: node_name,
             parent: parent_scene_node,
+            parent_bone: effective_parent_bone,
             translation,
             rotation_deg,
             scale,
@@ -3322,11 +3421,13 @@ fn traverse_gltf_scene_node(
                 traverse_gltf_scene_node(
                     child_idx,
                     Some(my_scene_idx),
+                    None,
                     world,
                     nodes_arr,
                     meshes,
                     skins,
                     skin_joint_nodes,
+                    joint_node_to_bone,
                     subtree_has_content,
                     node_worlds,
                     accessors,
@@ -12989,6 +13090,103 @@ Connections: {
         assert_eq!(leaf.translation, [0.0, 0.0, 0.0]);
         assert_eq!(leaf.scale, [1.0, 1.0, 1.0]);
         assert_eq!(leaf.skin_index, Some(0));
+    }
+
+    #[test]
+    fn gltf_rigid_prop_parented_to_bone_attaches_to_bone_without_duplicate_joint_node() {
+        let mut bin = Vec::new();
+        for v in [
+            0.0f32, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for v in [0.0f32, 0.0, 1.0] {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let j0_off = bin.len();
+        for _ in 0..3 {
+            for j in [0u16, 0, 0, 0] {
+                bin.extend_from_slice(&j.to_le_bytes());
+            }
+        }
+        let w0_off = bin.len();
+        for _ in 0..3 {
+            for w in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let ibm_off = bin.len();
+        for m in [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+        ] {
+            for f in m.to_cols_array() {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":128}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5126,"count":2,"type":"MAT4"}}
+                ],
+                "meshes":[
+                    {{
+                        "name":"BodyMesh",
+                        "primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}}}]
+                    }},
+                    {{
+                        "name":"BatMesh",
+                        "primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}}}}]
+                    }}
+                ],
+                "skins":[{{"name":"Rig","joints":[0,1],"inverseBindMatrices":4}}],
+                "nodes":[
+                    {{"name":"RootBone","children":[1]}},
+                    {{"name":"RightHandBone","translation":[0.0,1.0,0.0],"children":[2]}},
+                    {{"name":"BaseballBat","mesh":1,"translation":[0.2,0.0,0.0]}},
+                    {{"name":"SkinnedBody","mesh":0,"skin":0}}
+                ],
+                "scenes":[{{"nodes":[0,3]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            norm_off,
+            j0_off,
+            w0_off,
+            ibm_off
+        );
+
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin], None, "PropRig", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.skeletons.len(), 1);
+        assert_eq!(scene.skeletons[0].bones.len(), 2);
+        assert!(scene.nodes.iter().all(|n| n.name != "RootBone" && n.name != "RightHandBone"));
+        let bat = scene.nodes.iter().find(|n| n.name == "BaseballBat").unwrap();
+        assert_eq!(bat.parent, None);
+        assert_eq!(bat.parent_bone, Some((0, 1)));
+        assert_eq!(bat.skin_index, None);
+        let body = scene.nodes.iter().find(|n| n.name == "SkinnedBody").unwrap();
+        assert_eq!(body.parent_bone, None);
+        assert_eq!(body.skin_index, Some(0));
     }
 }
 

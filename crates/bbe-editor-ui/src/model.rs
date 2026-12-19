@@ -922,7 +922,7 @@ pub struct LightProps {
 impl Default for LightProps {
     fn default() -> Self {
         Self {
-            color: [1.0, 0.99, 0.97],
+            color: [1.0, 0.96, 0.88],
             intensity: 2.5,
             range: 12.0,
             cast_shadows: true,
@@ -2411,7 +2411,7 @@ impl SceneNode {
             NodeKind::Plane => {
                 node.transform.position = [0.0, 0.0, 0.0];
                 node.transform.scale = [8.0, 1.0, 8.0];
-                node.material.base_color = [0.35, 0.38, 0.43];
+                node.material.base_color = [0.62, 0.65, 0.69];
                 node.material.roughness = 0.8;
                 node.physics.is_static = true;
                 node.physics.body_type = BodyType3D::Static;
@@ -2424,8 +2424,8 @@ impl SceneNode {
             }
             NodeKind::SunLight => {
                 node.transform.position = [0.0, 10.0, 0.0];
-                node.light.intensity = 1.25;
-                node.light.color = [1.0, 0.99, 0.97];
+                node.light.intensity = 1.0;
+                node.light.color = [1.0, 0.96, 0.88];
                 node.light.cast_shadows = true;
             }
             NodeKind::DirectionalLight => {
@@ -2706,11 +2706,11 @@ impl Default for EnvironmentSettings {
     fn default() -> Self {
         Self {
             sky_mode: 1,
-            time_of_day: 9.25,
-            turbidity: 1.8,
-            atmosphere: 0.38,
-            sun_angle: 42.0,
-            exposure: 1.00,
+            time_of_day: 10.5,
+            turbidity: 2.0,
+            atmosphere: 0.45,
+            sun_angle: 38.0,
+            exposure: 0.95,
             fog_enabled: default_fog_enabled(),
             fog_color: default_fog_color(),
             fog_density: default_fog_density(),
@@ -2782,18 +2782,18 @@ pub struct PostProcessSettings {
 impl Default for PostProcessSettings {
     fn default() -> Self {
         Self {
-            tonemap_mode: 1,
+            tonemap_mode: 0,
             exposure: 1.00,
             contrast: 1.00,
-            saturation: 1.02,
+            saturation: 1.00,
             bloom_enabled: true,
-            bloom_intensity: 0.06,
-            bloom_threshold: 1.15,
-            vignette_enabled: true,
+            bloom_intensity: 0.25,
+            bloom_threshold: 0.90,
+            vignette_enabled: false,
             vignette_intensity: 0.12,
             vignette_smoothness: 0.68,
             ao_enabled: true,
-            ao_intensity: 0.45,
+            ao_intensity: 0.65,
             ao_radius: default_ao_radius(),
             ao_bias: default_ao_bias(),
             ao_power: default_ao_power(),
@@ -3387,9 +3387,9 @@ impl SceneDocument {
                     n.name = "Floor".to_string();
                     n.transform.position = [0.0, 0.0, 0.0];
                     n.transform.scale = [10.0, 1.0, 10.0];
-                    n.material.base_color = [0.32, 0.34, 0.38];
-                    n.material.metallic = 0.0;
-                    n.material.roughness = 0.72;
+                    n.material.base_color = [0.60, 0.62, 0.65];
+                    n.material.metallic = 0.05;
+                    n.material.roughness = 0.78;
                     n.physics.enabled = true;
                     n.physics.is_static = true;
                     n.physics.body_type = BodyType3D::Static;
@@ -3400,9 +3400,9 @@ impl SceneDocument {
                 if let Some(n) = doc.node_by_id_mut(cube) {
                     n.name = "HeroCube".to_string();
                     n.transform.position = [0.0, 0.5, 0.0];
-                    n.material.base_color = [0.23, 0.51, 0.96];
-                    n.material.metallic = 0.0;
-                    n.material.roughness = 0.28;
+                    n.material.base_color = [0.52, 0.74, 0.98];
+                    n.material.metallic = 0.20;
+                    n.material.roughness = 0.35;
                     n.collider.enabled = true;
                     n.collider.shape = ColliderShapeKind::Box;
                 }
@@ -5821,17 +5821,18 @@ mod wave1d_tests {
     #[test]
     fn post_process_defaults_and_empty_scripts() {
         let pp = PostProcessSettings::default();
-        assert_eq!(pp.tonemap_mode, 1);
+        assert_eq!(pp.tonemap_mode, 0);
         assert!((pp.exposure - 1.00).abs() < 1e-5);
         assert!((pp.contrast - 1.00).abs() < 1e-5);
-        assert!((pp.saturation - 1.02).abs() < 1e-5);
-        assert!((pp.bloom_intensity - 0.06).abs() < 1e-5);
-        assert!((pp.bloom_threshold - 1.15).abs() < 1e-5);
-        assert!(pp.vignette_enabled);
+        assert!((pp.saturation - 1.00).abs() < 1e-5);
+        assert!(pp.bloom_enabled);
+        assert!((pp.bloom_intensity - 0.25).abs() < 1e-5);
+        assert!((pp.bloom_threshold - 0.90).abs() < 1e-5);
+        assert!(!pp.vignette_enabled);
         assert!((pp.vignette_intensity - 0.12).abs() < 1e-5);
         assert!((pp.vignette_smoothness - 0.68).abs() < 1e-5);
         assert!(pp.ao_enabled);
-        assert!((pp.ao_intensity - 0.45).abs() < 1e-5);
+        assert!((pp.ao_intensity - 0.65).abs() < 1e-5);
         assert!((pp.ao_radius - 0.75).abs() < 1e-5);
         assert!((pp.ao_bias - 0.03).abs() < 1e-5);
         assert!((pp.ao_power - 1.25).abs() < 1e-5);

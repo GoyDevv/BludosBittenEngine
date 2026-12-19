@@ -711,7 +711,11 @@ impl BbeStudioUi {
         }
         if let Some(mesh_path) = node.mesh.mesh_path.as_deref() {
             if let Some(&(bmin, bmax)) = custom_mesh_bounds.get(mesh_path) {
-                let mat = self.scene.world_matrix(node.id);
+                let mat = node
+                    .mesh
+                    .skeleton_id
+                    .map(|sid| self.scene.world_matrix(sid))
+                    .unwrap_or_else(|| self.scene.world_matrix(node.id));
                 Self::include_local_aabb(bounds, mat, Vec3::from_array(bmin), Vec3::from_array(bmax));
                 return true;
             }
@@ -5449,9 +5453,47 @@ impl BbeStudioUi {
                         self.script_mode_active = !self.script_mode_active;
                     }
 
+                    ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
+                    let anim_active = self.is_animator_active();
+                    let (anim_rect, anim_resp) =
+                        ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
+                    let anim_fill = if anim_active {
+                        Palette::BG_ACTIVE
+                    } else if anim_resp.hovered() {
+                        Palette::BG_HOVER
+                    } else {
+                        Palette::BG_SURFACE
+                    };
+                    let anim_border = if anim_active {
+                        Palette::ACCENT
+                    } else {
+                        Palette::BORDER
+                    };
+                    ui.painter()
+                        .rect_filled(anim_rect, CornerRadius::same(4), anim_fill);
+                    ui.painter().rect_stroke(
+                        anim_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, anim_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        anim_rect.center(),
+                        Align2::CENTER_CENTER,
+                        icons::CLAPPERBOARD,
+                        FontId::proportional(10.5),
+                        if anim_active || anim_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Palette::TEXT_MUTED
+                        },
+                    );
+                    if anim_resp.on_hover_text("Animator").clicked() {
+                        self.toggle_animator_status_button();
+                    }
+
                     let bottom_restore = self.bottom_rail_panels();
                     if !bottom_restore.is_empty() {
-                        ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
                         for panel_id in bottom_restore {
                             let (btn_rect, btn_resp) =
                                 ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
@@ -5507,6 +5549,18 @@ impl BbeStudioUi {
                     });
                 });
             });
+    }
+
+    fn toggle_animator_status_button(&mut self) {
+        if self.animator_split_mode || self.animator_fullscreen {
+            self.animator_split_mode = false;
+            self.animator_fullscreen = false;
+        } else if self.bottom_expanded && self.bottom_tab == BottomTab::Animator {
+            self.set_bottom_expanded(false);
+        } else {
+            self.animator_split_mode = true;
+            self.animator_fullscreen = false;
+        }
     }
 
     fn render_hamburger_menu(&mut self, ctx: &egui::Context) {
@@ -7769,6 +7823,60 @@ mod wave4b_tests {
         assert!((sc[1] - 3.0).abs() < 1e-4);
         assert!((sc[2] - 3.0).abs() < 1e-4);
         assert!((sr - 1.0).abs() < 1e-4);
+
+        let skinned_mesh = studio.scene.add_node(NodeKind::Mesh3D, None);
+        if let Some(m) = studio.scene.node_by_id_mut(skinned_mesh) {
+            m.transform.position = [100.0, 200.0, 300.0];
+            m.mesh.mesh_path = Some("rig/hero.glb".to_string());
+            m.mesh.skeleton_id = Some(empty_skel);
+        }
+        let mut skinned_bounds = HashMap::new();
+        skinned_bounds.insert(
+            "rig/hero.glb".to_string(),
+            ([-0.5, 0.0, -0.5], [0.5, 2.0, 0.5]),
+        );
+        let (smc, _) = studio
+            .compute_focus_bounds(Some(skinned_mesh), &skinned_bounds)
+            .expect("skinned mesh bounds in skeleton space");
+        assert!((smc[0] - 1.0).abs() < 1e-4);
+        assert!((smc[1] - 3.0).abs() < 1e-4);
+        assert!((smc[2] - 3.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bottom_animator_status_button_toggles_cleanly() {
+        let (mut studio, dir) = make_studio("bottom_animator_status_button");
+        studio.animator_split_mode = false;
+        studio.animator_fullscreen = false;
+        studio.set_bottom_expanded(false);
+        studio.bottom_tab = BottomTab::Output;
+        assert!(!studio.is_animator_active());
+
+        studio.toggle_animator_status_button();
+        assert!(studio.animator_split_mode);
+        assert!(!studio.animator_fullscreen);
+        assert!(studio.is_animator_active());
+
+        studio.toggle_animator_status_button();
+        assert!(!studio.animator_split_mode);
+        assert!(!studio.animator_fullscreen);
+        assert!(!studio.is_animator_active());
+
+        studio.animator_fullscreen = true;
+        assert!(studio.is_animator_active());
+        studio.toggle_animator_status_button();
+        assert!(!studio.animator_split_mode);
+        assert!(!studio.animator_fullscreen);
+        assert!(!studio.is_animator_active());
+
+        studio.bottom_tab = BottomTab::Animator;
+        studio.set_bottom_expanded(true);
+        assert!(studio.is_animator_active());
+        studio.toggle_animator_status_button();
+        assert!(!studio.bottom_expanded);
+        assert!(!studio.is_animator_active());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

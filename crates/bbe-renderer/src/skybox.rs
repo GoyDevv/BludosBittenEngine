@@ -28,8 +28,8 @@ impl Default for AtmosphereParams {
             sun_intensity: 22.0,
             turbidity: 2.0,
             mie_g: 0.76,
-            ground_albedo: Vec3::new(0.22, 0.23, 0.25),
-            exposure: 0.42,
+            ground_albedo: Vec3::new(0.18, 0.16, 0.14),
+            exposure: 0.25,
             sky_mode: 0,
         }
     }
@@ -121,14 +121,14 @@ pub fn evaluate_sky_radiance(dir: Vec3, params: &AtmosphereParams) -> Vec3 {
     let haze = ((turbidity - 1.0) / 9.0).clamp(0.0, 1.0);
     let sun_scale = (params.sun_intensity / 22.0).max(0.12);
 
-    let day_zenith = Vec3::new(0.22, 0.78, 2.85).lerp(Vec3::new(0.58, 1.08, 2.05), haze * 0.65);
+    let day_zenith = Vec3::new(0.36, 0.96, 2.65).lerp(Vec3::new(0.78, 1.18, 1.88), haze * 0.65);
     let sunset_zenith = Vec3::new(0.24, 0.36, 0.82);
     let night_zenith = Vec3::new(0.025, 0.045, 0.11);
     let zenith_col = night_zenith
         .lerp(day_zenith.lerp(sunset_zenith, sunset_factor * 0.65), day_factor)
         * sun_scale;
 
-    let day_horizon = Vec3::new(1.42, 2.02, 2.72).lerp(Vec3::new(1.88, 2.12, 2.38), haze * 0.7);
+    let day_horizon = Vec3::new(1.55, 1.98, 2.48).lerp(Vec3::new(2.10, 2.05, 1.95), haze * 0.7);
     let sunset_horizon = Vec3::new(2.85, 1.32, 0.56);
     let night_horizon = Vec3::new(0.06, 0.09, 0.17);
     let horizon_col = night_horizon
@@ -169,7 +169,7 @@ pub fn evaluate_sky_radiance(dir: Vec3, params: &AtmosphereParams) -> Vec3 {
     }
 
     let ground_base = params.ground_albedo * (0.25 + (1.35 - 0.25) * day_factor) * sun_scale;
-    let ground_nadir = ground_base * 0.68;
+    let ground_nadir = ground_base * 0.55;
     let ground_t = (-y).clamp(0.0, 1.0).powf(0.55);
     let ground_hemisphere = (horizon_col * 0.78).lerp(ground_nadir, ground_t);
 
@@ -572,12 +572,12 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
     let haze = clamp((turbidity - 1.0) / 9.0, 0.0, 1.0);
     let sun_scale = max(sun_intensity / 22.0, 0.12);
 
-    let day_zenith = mix(vec3<f32>(0.22, 0.78, 2.85), vec3<f32>(0.58, 1.08, 2.05), haze * 0.65);
+    let day_zenith = mix(vec3<f32>(0.36, 0.96, 2.65), vec3<f32>(0.78, 1.18, 1.88), haze * 0.65);
     let sunset_zenith = vec3<f32>(0.24, 0.36, 0.82);
     let night_zenith = vec3<f32>(0.025, 0.045, 0.11);
     let zenith_col = mix(night_zenith, mix(day_zenith, sunset_zenith, sunset_factor * 0.65), day_factor) * sun_scale;
 
-    let day_horizon = mix(vec3<f32>(1.42, 2.02, 2.72), vec3<f32>(1.88, 2.12, 2.38), haze * 0.7);
+    let day_horizon = mix(vec3<f32>(1.55, 1.98, 2.48), vec3<f32>(2.10, 2.05, 1.95), haze * 0.7);
     let sunset_horizon = vec3<f32>(2.85, 1.32, 0.56);
     let night_horizon = vec3<f32>(0.06, 0.09, 0.17);
     let horizon_col = mix(night_horizon, mix(day_horizon, sunset_horizon, sunset_factor * 0.85), day_factor) * sun_scale;
@@ -639,7 +639,7 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
     }
 
     let ground_base = atmo.ground_albedo.xyz * mix(0.25, 1.35, day_factor) * sun_scale;
-    let ground_nadir = ground_base * 0.68;
+    let ground_nadir = ground_base * 0.55;
     let ground_t = pow(clamp(-y, 0.0, 1.0), 0.55);
     let ground_hemisphere = mix(horizon_col * 0.78, ground_nadir, ground_t);
 

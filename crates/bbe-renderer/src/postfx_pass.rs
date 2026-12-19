@@ -19,7 +19,7 @@ pub struct PostFxUniform {
 impl Default for PostFxUniform {
     fn default() -> Self {
         Self {
-            post_params_a: [1.0, 1.0, 1.0, 1.04],
+            post_params_a: [0.0, 1.0, 1.0, 1.04],
             post_params_b: [0.12, 0.70, 0.08, 1.05],
             post_params_c: [0.50, 0.0, 0.0, 0.0],
             post_params_d: [0.0, 0.0, 0.0, 0.0],
@@ -1228,10 +1228,6 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
-    val = val * mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.24);
-    let luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let sat_w = smoothstep(0.0, 0.12, luma) * (1.0 - smoothstep(0.72, 0.98, luma));
-    val = clamp(mix(vec3<f32>(luma), val, mix(1.0, 1.35, sat_w)), vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
         return fast_srgb_to_linear(val);
     }
@@ -1606,10 +1602,6 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
-    val = val * mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.24);
-    let luma = dot(val, vec3<f32>(0.2126, 0.7152, 0.0722));
-    let sat_w = smoothstep(0.0, 0.12, luma) * (1.0 - smoothstep(0.72, 0.98, luma));
-    val = clamp(mix(vec3<f32>(luma), val, mix(1.0, 1.35, sat_w)), vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
         return fast_srgb_to_linear(val);
     }
@@ -2049,13 +2041,13 @@ mod tests {
         }
         assert!(POSTFX_FAST_WGSL.contains("tonemap_mode <= 3.5"));
         assert!(POSTFX_WGSL.contains("tonemap_mode <= 3.5"));
-        assert!(POSTFX_FAST_WGSL.contains("mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.24)"));
-        assert!(POSTFX_WGSL.contains("mix(vec3<f32>(1.0), sqrt(max(val, vec3<f32>(0.0))), 0.24)"));
+        assert!(POSTFX_FAST_WGSL.contains("val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));"));
+        assert!(POSTFX_WGSL.contains("val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));"));
+        assert!(!POSTFX_FAST_WGSL.contains("sqrt(max(val, vec3<f32>(0.0)))"));
+        assert!(!POSTFX_WGSL.contains("sqrt(max(val, vec3<f32>(0.0)))"));
         assert!(GTAO_WGSL.contains("dot(n, view_v) < 0.0"));
         assert!(GTAO_WGSL.contains("weight_sum"));
         assert!(!AO_BLUR_WGSL.contains("(base_c.x + base_c.y) & 1"));
-        assert!(POSTFX_FAST_WGSL.contains("mix(vec3<f32>(luma), val, mix(1.0, 1.35, sat_w))"));
-        assert!(POSTFX_WGSL.contains("mix(vec3<f32>(luma), val, mix(1.0, 1.35, sat_w))"));
         assert!(!POSTFX_FAST_WGSL.contains("t_bloom_up"));
         assert!(!POSTFX_FAST_WGSL.contains("t_ao_depth"));
         assert!(!POSTFX_WGSL.contains("t_bloom_up"));
@@ -2071,7 +2063,7 @@ mod tests {
     fn postfx_uniforms_are_std140_aligned_and_srgb_helper_matches_formats() {
         assert_eq!(std::mem::size_of::<PostFxUniform>(), 144);
         assert_eq!(std::mem::size_of::<PostFxUniform>() % 16, 0);
-        assert_eq!(PostFxUniform::default().post_params_a[0], 1.0);
+        assert_eq!(PostFxUniform::default().post_params_a[0], 0.0);
         assert_eq!(PostFxUniform::default().post_params_a[2], 1.0);
         assert_eq!(PostFxUniform::default().pre_transform_mat, [1.0, 0.0, 0.0, 1.0]);
         assert_eq!(std::mem::size_of::<BloomPassUniform>(), 48);

@@ -936,7 +936,7 @@ fn render_view_mode_bar(
     let block = ui.interact(
         bar_rect.intersect(vp_rect),
         Id::new("bbe_view_mode_bar_block"),
-        Sense::click_and_drag(),
+        Sense::hover(),
     );
     if block.hovered() || block.dragged() || block.clicked() {
         consumed = true;
@@ -1063,7 +1063,11 @@ fn view_mode_chip(
     enabled: bool,
     tip: &str,
 ) -> bool {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click_and_drag()
+    } else {
+        Sense::hover()
+    };
     let (r, resp) = ui.allocate_exact_size(vec2(width, 24.0), sense);
     let hovered = enabled && resp.hovered();
     if active && enabled {
@@ -1093,7 +1097,11 @@ fn view_mode_chip(
         FontId::proportional(11.0),
         text_col,
     );
-    resp.on_hover_text(tip).clicked() && enabled
+    let resp = resp.on_hover_text(tip);
+    enabled
+        && (resp.clicked()
+            || (resp.drag_stopped()
+                && ui.input(|i| i.pointer.latest_pos().is_some_and(|p| r.expand(6.0).contains(p)))))
 }
 
 fn cube_glyph_strokes(ch: u8) -> &'static [&'static [(f32, f32)]] {

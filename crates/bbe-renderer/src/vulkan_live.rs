@@ -698,7 +698,7 @@ impl Default for LiveSceneParams {
             is_ortho: false,
             shading_mode: 0,
             snap_enabled: false,
-            tonemap_mode: 1,
+            tonemap_mode: 0,
             pp_exposure: 1.0,
             contrast: 1.03,
             saturation: 1.04,
@@ -789,7 +789,7 @@ impl LiveSceneParams {
 
         let sun_factor = ((sun_y + 0.08) / 0.38).clamp(0.0, 1.0);
         let warm_horizon = Vec3::new(1.0, 0.52, 0.24);
-        let noon_white = Vec3::new(1.0, 0.97, 0.93);
+        let noon_white = Vec3::new(1.0, 0.95, 0.88);
         let sun_color = warm_horizon.lerp(noon_white, sun_y.clamp(0.0, 1.0).powf(0.55));
 
         let moon_y = moon_dir.y;
@@ -858,8 +858,8 @@ impl LiveSceneParams {
             sun_intensity: if self.sun_enabled { 22.0 } else { 8.0 },
             turbidity: (turbidity * (0.55 + self.atmosphere_density.clamp(0.0, 1.0))).clamp(1.0, 10.0),
             mie_g: (0.65 + self.atmosphere_density.clamp(0.0, 1.0) * 0.22).clamp(0.4, 0.92),
-            ground_albedo: Vec3::new(0.22, 0.23, 0.25),
-            exposure: (0.42 * self.exposure.max(0.05)).max(0.01),
+            ground_albedo: Vec3::new(0.18, 0.16, 0.14),
+            exposure: (0.25 * self.exposure.max(0.05)).max(0.01),
             sky_mode: self.sky_mode,
         }
     }
@@ -15041,7 +15041,7 @@ mod tests {
         let mut exposed = base.clone();
         exposed.exposure = 1.5;
         assert!(exposed.sky_cache_key_changed(&base));
-        assert!((exposed.atmosphere_params().exposure - 0.63).abs() < 1e-5);
+        assert!((exposed.atmosphere_params().exposure - 0.375).abs() < 1e-5);
     }
 
     #[test]
@@ -15335,7 +15335,7 @@ mod tests {
     #[test]
     fn filmic_defaults_and_selected_origin_override_match_wave1a_contract() {
         let mut params = LiveSceneParams::default();
-        assert_eq!(params.tonemap_mode, 1);
+        assert_eq!(params.tonemap_mode, 0);
         assert!((params.exposure - 1.0).abs() < 1e-6);
         assert!((params.pp_exposure - 1.0).abs() < 1e-6);
         assert!((params.contrast - 1.03).abs() < 1e-6);

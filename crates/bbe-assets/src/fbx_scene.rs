@@ -2561,37 +2561,45 @@ pub(crate) fn load_fbx_scene_bytes(
         }
     }
 
-    let mut model_id_to_node_index: HashMap<i64, usize> = HashMap::new();
+    let mut model_id_to_model_idx: HashMap<i64, usize> = HashMap::new();
     for (idx, &mid) in model_order.iter().enumerate() {
-        model_id_to_node_index.insert(mid, idx);
+        model_id_to_model_idx.insert(mid, idx);
     }
 
-    let mut scene_nodes: Vec<ImportedSceneNode> = Vec::with_capacity(model_order.len());
-    let mut node_local_mats: Vec<Mat4> = Vec::with_capacity(model_order.len());
-
+    let mut model_local_mats: Vec<Mat4> = Vec::with_capacity(model_order.len());
     for &mid in &model_order {
         let model = &models[&mid];
-        let parent_idx = model_parents
+        let has_parent = model_parents
             .get(&mid)
-            .and_then(|pid| model_id_to_node_index.get(pid).copied());
-        let local_mat = if parent_idx.is_none() {
+            .and_then(|pid| model_id_to_model_idx.get(pid))
+            .is_some();
+        let local_mat = if !has_parent {
             global_xform * model.local_matrix()
         } else {
             model.local_matrix()
         };
-        let (translation, rotation_deg, scale) = decompose_mat4_trs_yxz_deg(local_mat);
-        node_local_mats.push(local_mat);
-        scene_nodes.push(ImportedSceneNode {
-            name: model.name.clone(),
-            parent: parent_idx,
-            translation,
-            rotation_deg,
-            scale,
-            submesh_indices: Vec::new(),
-            light_index: None,
-            skin_index: None,
-            custom_properties: BTreeMap::new(),
-        });
+        model_local_mats.push(local_mat);
+    }
+
+    let mut model_world_mats: Vec<Mat4> = Vec::with_capacity(model_order.len());
+    for &mid in &model_order {
+        let mut chain = Vec::new();
+        let mut visited = HashSet::new();
+        let mut curr = Some(mid);
+        while let Some(cmid) = curr {
+            if !visited.insert(cmid) {
+                break;
+            }
+            if let Some(&mi) = model_id_to_model_idx.get(&cmid) {
+                chain.push(mi);
+            }
+            curr = model_parents.get(&cmid).copied();
+        }
+        let mut w = Mat4::IDENTITY;
+        for &mi in chain.iter().rev() {
+            w *= model_local_mats[mi];
+        }
+        model_world_mats.push(w);
     }
 
     let mut bone_model_ids: Vec<i64> = Vec::new();
@@ -2607,28 +2615,9 @@ pub(crate) fn load_fbx_scene_bytes(
         }
     }
 
-    let mut bone_model_to_bone_idx: HashMap<i64, usize> = HashMap::new();
+    let mut bone_model_to_idx: HashMap<i64, usize> = HashMap::new();
     for (b_idx, &b_mid) in bone_model_ids.iter().enumerate() {
-        bone_model_to_bone_idx.insert(b_mid, b_idx);
-    }
-
-    let mut model_world_mats: Vec<Mat4> = Vec::with_capacity(scene_nodes.len());
-    for idx in 0..scene_nodes.len() {
-        let mut chain = Vec::new();
-        let mut visited = HashSet::new();
-        let mut curr = Some(idx);
-        while let Some(ci) = curr {
-            if !visited.insert(ci) {
-                break;
-            }
-            chain.push(ci);
-            curr = scene_nodes[ci].parent;
-        }
-        let mut w = Mat4::IDENTITY;
-        for &ci in chain.iter().rev() {
-            w *= node_local_mats[ci];
-        }
-        model_world_mats.push(w);
+        bone_model_to_idx.insert(b_mid, b_idx);
     }
 
     let mut cluster_geom_mat: HashMap<i64, Mat4> = HashMap::new();
@@ -2666,8 +2655,8 @@ pub(crate) fn load_fbx_scene_bytes(
     if !bone_model_ids.is_empty() {
         let mut bones = Vec::with_capacity(bone_model_ids.len());
         for &b_mid in &bone_model_ids {
-            let node_idx = model_id_to_node_index[&b_mid];
-            let node_name = scene_nodes[node_idx].name.clone();
+            let model_idx = model_id_to_model_idx[&b_mid];
+            let node_name = models[&b_mid].name.clone();
             let mut parent_bone = None;
             let mut cur = model_parents.get(&b_mid).copied();
             let mut visited = HashSet::new();
@@ -2676,16 +2665,16 @@ pub(crate) fn load_fbx_scene_bytes(
                 if !visited.insert(pid) {
                     break;
                 }
-                if let Some(&pbi) = bone_model_to_bone_idx.get(&pid) {
+                if let Some(&pbi) = bone_model_to_idx.get(&pid) {
                     parent_bone = Some(pbi);
                     break;
                 }
                 cur = model_parents.get(&pid).copied();
             }
-            let bone_world = model_world_mats[node_idx];
+            let bone_world = model_world_mats[model_idx];
             let local_m = if let Some(pbi) = parent_bone {
-                let p_node_idx = model_id_to_node_index[&bone_model_ids[pbi]];
-                let p_world = model_world_mats[p_node_idx];
+                let p_model_idx = model_id_to_model_idx[&bone_model_ids[pbi]];
+                let p_world = model_world_mats[p_model_idx];
                 let prod = safe_mat4_inverse(p_world) * bone_world;
                 if prod.is_finite() { prod } else { bone_world }
             } else {
@@ -2697,7 +2686,7 @@ pub(crate) fn load_fbx_scene_bytes(
             });
             bones.push(ImportedBone {
                 name: node_name,
-                node_index: node_idx,
+                node_index: model_idx,
                 parent_bone,
                 translation,
                 rotation_deg,
@@ -2735,7 +2724,7 @@ pub(crate) fn load_fbx_scene_bytes(
                 let Some(&bone_mid) = cluster_bone.get(&cid) else {
                     continue;
                 };
-                let Some(&bone_idx) = bone_model_to_bone_idx.get(&bone_mid) else {
+                let Some(&bone_idx) = bone_model_to_idx.get(&bone_mid) else {
                     continue;
                 };
                 let Ok(bone_u16) = u16::try_from(bone_idx) else {
@@ -2776,7 +2765,74 @@ pub(crate) fn load_fbx_scene_bytes(
         })
         .unwrap_or_default();
 
-    let model_has_children: HashSet<i64> = model_parents.values().copied().collect();
+    let mut model_id_to_scene_node: HashMap<i64, usize> = HashMap::new();
+    for &mid in &model_order {
+        if !bone_id_set.contains(&mid) {
+            let idx = model_id_to_scene_node.len();
+            model_id_to_scene_node.insert(mid, idx);
+        }
+    }
+
+    let mut scene_nodes: Vec<ImportedSceneNode> = Vec::with_capacity(model_id_to_scene_node.len());
+    let mut node_local_mats: Vec<Mat4> = Vec::with_capacity(model_id_to_scene_node.len());
+
+    for &mid in &model_order {
+        if bone_id_set.contains(&mid) {
+            continue;
+        }
+        let model = &models[&mid];
+        let model_idx = model_id_to_model_idx[&mid];
+        let mut parent_scene_idx: Option<usize> = None;
+        let mut parent_bone_ref: Option<(i64, usize)> = None;
+        let mut cur = model_parents.get(&mid).copied();
+        let mut visited = HashSet::new();
+        visited.insert(mid);
+        while let Some(pid) = cur {
+            if !visited.insert(pid) {
+                break;
+            }
+            if let Some(&p_sidx) = model_id_to_scene_node.get(&pid) {
+                parent_scene_idx = Some(p_sidx);
+                break;
+            }
+            if !skeletons.is_empty() {
+                if let Some(&b_idx) = bone_model_to_idx.get(&pid) {
+                    parent_bone_ref = Some((pid, b_idx));
+                    break;
+                }
+            }
+            cur = model_parents.get(&pid).copied();
+        }
+
+        let (parent, parent_bone, local_mat) = if let Some(p_sidx) = parent_scene_idx {
+            (Some(p_sidx), None, model.local_matrix())
+        } else if let Some((bone_mid, b_idx)) = parent_bone_ref {
+            let bone_world = model_world_mats[model_id_to_model_idx[&bone_mid]];
+            let node_world = model_world_mats[model_idx];
+            let prod = safe_mat4_inverse(bone_world) * node_world;
+            let local_m = if prod.is_finite() { prod } else { node_world };
+            (None, Some((0, b_idx)), local_m)
+        } else {
+            (None, None, global_xform * model.local_matrix())
+        };
+        let (translation, rotation_deg, scale) = decompose_mat4_trs_yxz_deg(local_mat);
+        node_local_mats.push(local_mat);
+        scene_nodes.push(ImportedSceneNode {
+            name: model.name.clone(),
+            parent,
+            parent_bone,
+            translation,
+            rotation_deg,
+            scale,
+            submesh_indices: Vec::new(),
+            light_index: None,
+            skin_index: None,
+            custom_properties: BTreeMap::new(),
+        });
+    }
+
+    let emitted_node_has_children: HashSet<usize> =
+        scene_nodes.iter().filter_map(|n| n.parent).collect();
 
     let mut submeshes: Vec<ImportedSubMesh> = Vec::new();
     for &mid in &model_order {
@@ -2784,7 +2840,6 @@ pub(crate) fn load_fbx_scene_bytes(
             continue;
         };
         let model = &models[&mid];
-        let node_idx = model_id_to_node_index[&mid];
         let geom_mat = model.geometric_matrix();
         let mat_list = model_materials
             .get(&mid)
@@ -2805,48 +2860,77 @@ pub(crate) fn load_fbx_scene_bytes(
                 &materials,
                 skin_data,
             )?;
-            if is_skinned {
-                for sm in &mut built {
-                    bake_fbx_rest_pose_in_skeleton_space(&mut sm.mesh, &rest_skin_mats);
-                }
-                if !model_has_children.contains(&mid) {
-                    scene_nodes[node_idx].parent = None;
-                    scene_nodes[node_idx].translation = [0.0, 0.0, 0.0];
-                    scene_nodes[node_idx].rotation_deg = [0.0, 0.0, 0.0];
-                    scene_nodes[node_idx].scale = [1.0, 1.0, 1.0];
-                    scene_nodes[node_idx].skin_index = Some(0);
-                    node_local_mats[node_idx] = Mat4::IDENTITY;
+            if let Some(&node_idx) = model_id_to_scene_node.get(&mid) {
+                if is_skinned {
+                    for sm in &mut built {
+                        bake_fbx_rest_pose_in_skeleton_space(&mut sm.mesh, &rest_skin_mats);
+                    }
+                    if !emitted_node_has_children.contains(&node_idx) {
+                        scene_nodes[node_idx].parent = None;
+                        scene_nodes[node_idx].parent_bone = None;
+                        scene_nodes[node_idx].translation = [0.0, 0.0, 0.0];
+                        scene_nodes[node_idx].rotation_deg = [0.0, 0.0, 0.0];
+                        scene_nodes[node_idx].scale = [1.0, 1.0, 1.0];
+                        scene_nodes[node_idx].skin_index = Some(0);
+                        node_local_mats[node_idx] = Mat4::IDENTITY;
+                        for sm in built {
+                            let sm_idx = submeshes.len();
+                            submeshes.push(sm);
+                            scene_nodes[node_idx].submesh_indices.push(sm_idx);
+                        }
+                    } else {
+                        let mut sm_indices = Vec::with_capacity(built.len());
+                        for sm in built {
+                            let sm_idx = submeshes.len();
+                            submeshes.push(sm);
+                            sm_indices.push(sm_idx);
+                        }
+                        node_local_mats.push(Mat4::IDENTITY);
+                        scene_nodes.push(ImportedSceneNode {
+                            name: model.name.clone(),
+                            parent: None,
+                            parent_bone: None,
+                            translation: [0.0, 0.0, 0.0],
+                            rotation_deg: [0.0, 0.0, 0.0],
+                            scale: [1.0, 1.0, 1.0],
+                            submesh_indices: sm_indices,
+                            light_index: None,
+                            skin_index: Some(0),
+                            custom_properties: BTreeMap::new(),
+                        });
+                    }
+                } else {
                     for sm in built {
                         let sm_idx = submeshes.len();
                         submeshes.push(sm);
                         scene_nodes[node_idx].submesh_indices.push(sm_idx);
                     }
-                } else {
-                    let mut sm_indices = Vec::with_capacity(built.len());
-                    for sm in built {
-                        let sm_idx = submeshes.len();
-                        submeshes.push(sm);
-                        sm_indices.push(sm_idx);
-                    }
-                    node_local_mats.push(Mat4::IDENTITY);
-                    scene_nodes.push(ImportedSceneNode {
-                        name: model.name.clone(),
-                        parent: None,
-                        translation: [0.0, 0.0, 0.0],
-                        rotation_deg: [0.0, 0.0, 0.0],
-                        scale: [1.0, 1.0, 1.0],
-                        submesh_indices: sm_indices,
-                        light_index: None,
-                        skin_index: Some(0),
-                        custom_properties: BTreeMap::new(),
-                    });
                 }
-            } else {
+            } else if let Some(&bone_idx) = bone_model_to_idx.get(&mid) {
+                if is_skinned {
+                    for sm in &mut built {
+                        bake_fbx_rest_pose_in_skeleton_space(&mut sm.mesh, &rest_skin_mats);
+                    }
+                }
+                let mut sm_indices = Vec::with_capacity(built.len());
                 for sm in built {
                     let sm_idx = submeshes.len();
                     submeshes.push(sm);
-                    scene_nodes[node_idx].submesh_indices.push(sm_idx);
+                    sm_indices.push(sm_idx);
                 }
+                node_local_mats.push(Mat4::IDENTITY);
+                scene_nodes.push(ImportedSceneNode {
+                    name: model.name.clone(),
+                    parent: None,
+                    parent_bone: if is_skinned { None } else { Some((0, bone_idx)) },
+                    translation: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    submesh_indices: sm_indices,
+                    light_index: None,
+                    skin_index: if is_skinned { Some(0) } else { None },
+                    custom_properties: BTreeMap::new(),
+                });
             }
         }
     }
@@ -2888,6 +2972,7 @@ pub(crate) fn load_fbx_scene_bytes(
             scene_nodes.push(ImportedSceneNode {
                 name: geom.name.clone(),
                 parent: None,
+                parent_bone: None,
                 translation,
                 rotation_deg,
                 scale,
@@ -2938,9 +3023,15 @@ pub(crate) fn load_fbx_scene_bytes(
             let Some((target_mid, raw_prop)) = curve_node_target.get(&cn_id) else {
                 continue;
             };
-            let Some(&target_node) = model_id_to_node_index.get(target_mid) else {
+            let Some(&target_model_idx) = model_id_to_model_idx.get(target_mid) else {
                 continue;
             };
+            let (target_node, target_name) =
+                if let Some(&s_idx) = model_id_to_scene_node.get(target_mid) {
+                    (s_idx, scene_nodes[s_idx].name.clone())
+                } else {
+                    (target_model_idx, models[target_mid].name.clone())
+                };
             let property = match raw_prop.as_str() {
                 "Lcl Translation" => "translation",
                 "Lcl Rotation" => "rotation",
@@ -2988,7 +3079,10 @@ pub(crate) fn load_fbx_scene_bytes(
             let global_axis_mat =
                 global_xform * Mat4::from_scale(Vec3::splat(global_unit_scale.recip()));
             let model = &models[target_mid];
-            let is_root = scene_nodes[target_node].parent.is_none();
+            let is_root = model_parents
+                .get(target_mid)
+                .and_then(|pid| model_id_to_model_idx.get(pid))
+                .is_none();
             let r_pre = fbx_euler_matrix(model.pre_rotation_deg, 0);
             let r_post_inv = safe_mat4_inverse(fbx_euler_matrix(model.post_rotation_deg, 0));
             let default_fallback = if property == "scale" { 1.0 } else { 0.0 };
@@ -3058,7 +3152,7 @@ pub(crate) fn load_fbx_scene_bytes(
 
             channels.push(ImportedAnimChannel {
                 target_node,
-                target_name: scene_nodes[target_node].name.clone(),
+                target_name,
                 property: property.to_string(),
                 interpolation: ImportedAnimInterpolation::Linear,
                 keyframe_count: times.len(),
@@ -3089,7 +3183,12 @@ pub(crate) fn load_fbx_scene_bytes(
             chain.push(ci);
             curr = scene_nodes[ci].parent;
         }
-        let mut w = Mat4::IDENTITY;
+        let mut w = chain
+            .last()
+            .and_then(|&root_ci| scene_nodes[root_ci].parent_bone)
+            .and_then(|(si, bi)| skeletons.get(si).and_then(|s| s.bones.get(bi)))
+            .and_then(|b| model_world_mats.get(b.node_index).copied())
+            .unwrap_or(Mat4::IDENTITY);
         for &ci in chain.iter().rev() {
             w *= node_local_mats[ci];
         }
@@ -4477,5 +4576,112 @@ Objects: {
             assert!((gpu_rest - exp).length() < 1e-4);
             assert!((Vec3::from_array(sub.positions[i]) - exp).length() < 1e-4);
         }
+        assert!(scene.nodes.iter().all(|n| n.name != "RootBone" && n.name != "ChildBone"));
+    }
+
+    #[test]
+    fn rigid_fbx_mesh_parented_to_bone_sets_parent_bone_and_skips_bone_scene_nodes() {
+        let fbx = build_binary_fbx(
+            7400,
+            &[
+                BinNode::new(
+                    "GlobalSettings",
+                    vec![],
+                    vec![BinNode::new(
+                        "Properties70",
+                        vec![],
+                        vec![p70_f64("UnitScaleFactor", 100.0)],
+                    )],
+                ),
+                BinNode::new(
+                    "Objects",
+                    vec![],
+                    vec![
+                        BinNode::new(
+                            "Geometry",
+                            vec![
+                                BinProp::I64(10),
+                                BinProp::Str("BatGeom\x00\x01Geometry".to_string()),
+                                BinProp::Str("Mesh".to_string()),
+                            ],
+                            vec![
+                                BinNode::new(
+                                    "Vertices",
+                                    vec![BinProp::F64Array(
+                                        vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                                        false,
+                                    )],
+                                    vec![],
+                                ),
+                                BinNode::new(
+                                    "PolygonVertexIndex",
+                                    vec![BinProp::I32Array(vec![0, 1, -3], false)],
+                                    vec![],
+                                ),
+                            ],
+                        ),
+                        BinNode::new(
+                            "Model",
+                            vec![
+                                BinProp::I64(30),
+                                BinProp::Str("RootBone\x00\x01Model".to_string()),
+                                BinProp::Str("LimbNode".to_string()),
+                            ],
+                            vec![BinNode::new(
+                                "Properties70",
+                                vec![],
+                                vec![p70_vec3("Lcl Translation", [0.0, 1.0, 0.0])],
+                            )],
+                        ),
+                        BinNode::new(
+                            "Model",
+                            vec![
+                                BinProp::I64(31),
+                                BinProp::Str("HandBone\x00\x01Model".to_string()),
+                                BinProp::Str("LimbNode".to_string()),
+                            ],
+                            vec![BinNode::new(
+                                "Properties70",
+                                vec![],
+                                vec![p70_vec3("Lcl Translation", [0.5, 0.0, 0.0])],
+                            )],
+                        ),
+                        BinNode::new(
+                            "Model",
+                            vec![
+                                BinProp::I64(20),
+                                BinProp::Str("BatProp\x00\x01Model".to_string()),
+                                BinProp::Str("Mesh".to_string()),
+                            ],
+                            vec![BinNode::new(
+                                "Properties70",
+                                vec![],
+                                vec![p70_vec3("Lcl Translation", [0.25, 0.0, 0.0])],
+                            )],
+                        ),
+                    ],
+                ),
+                BinNode::new(
+                    "Connections",
+                    vec![],
+                    vec![
+                        conn_oo(31, 30),
+                        conn_oo(20, 31),
+                        conn_oo(10, 20),
+                    ],
+                ),
+            ],
+        );
+
+        let scene = load_fbx_scene_bytes(&fbx, None)
+            .expect("rigid FBX prop parented to bone should parse");
+        assert_eq!(scene.skeletons.len(), 1);
+        assert_eq!(scene.skeletons[0].bones.len(), 2);
+        assert!(scene.nodes.iter().all(|n| n.name != "RootBone" && n.name != "HandBone"));
+        let bat = scene.nodes.iter().find(|n| n.name == "BatProp").unwrap();
+        assert_eq!(bat.parent, None);
+        assert_eq!(bat.parent_bone, Some((0, 1)));
+        assert_eq!(bat.skin_index, None);
+        assert!((Vec3::from_array(bat.translation) - Vec3::new(0.25, 0.0, 0.0)).length() < 1e-4);
     }
 }

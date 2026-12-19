@@ -1200,6 +1200,8 @@ impl StudioHost {
         };
 
         let mut spawned_skeleton_ids: Vec<u32> = Vec::with_capacity(import.scene.skeletons.len());
+        let mut spawned_bone_ids: Vec<Vec<Option<u32>>> =
+            Vec::with_capacity(import.scene.skeletons.len());
         let mut bones_created = 0usize;
         for skel in &import.scene.skeletons {
             let sid = self.ui.scene.add_node(NodeKind::Skeleton3D, root_id_opt);
@@ -1268,6 +1270,7 @@ impl StudioHost {
                     break;
                 }
             }
+            spawned_bone_ids.push(bone_node_ids);
         }
 
         let mut node_has_children = vec![false; import.scene.nodes.len()];
@@ -1286,6 +1289,15 @@ impl StudioHost {
             let parent_id = imp_node
                 .parent
                 .and_then(|pi| node_id_map.get(pi).copied().flatten())
+                .or_else(|| {
+                    imp_node.parent_bone.and_then(|(si, bi)| {
+                        spawned_bone_ids
+                            .get(si)
+                            .and_then(|bones| bones.get(bi))
+                            .copied()
+                            .flatten()
+                    })
+                })
                 .or(root_id_opt);
             let node_name = if imp_node.name.trim().is_empty() {
                 if !needs_root && !import.scene.root_name.trim().is_empty() {
@@ -1296,7 +1308,8 @@ impl StudioHost {
             } else {
                 imp_node.name.clone()
             };
-            let (spawn_pos, spawn_scale) = if !needs_root {
+            let (spawn_pos, spawn_scale) =
+                if !needs_root && imp_node.parent.is_none() && imp_node.parent_bone.is_none() {
                 (
                     [
                         imp_node.translation[0] * import.scene.root_scale
@@ -3158,6 +3171,57 @@ impl StudioHost {
         }
     }
 
+    fn has_bone_ancestor(&self, node_id: u32) -> bool {
+        let mut cursor = self.ui.scene.node_by_id(node_id).and_then(|n| n.parent_id);
+        let mut guard = 0usize;
+        while let Some(pid) = cursor {
+            guard += 1;
+            if guard > 128 {
+                break;
+            }
+            let Some(pnode) = self.ui.scene.node_by_id(pid) else {
+                break;
+            };
+            if pnode.kind == NodeKind::Bone3D {
+                return true;
+            }
+            cursor = pnode.parent_id;
+        }
+        false
+    }
+
+    fn sync_bone_attached_mesh_transforms(&self, params: &mut LiveSceneParams) -> bool {
+        if !self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .any(|n| n.kind == NodeKind::Bone3D)
+        {
+            return false;
+        }
+        let mut any_changed = false;
+        for obj in params.objects.iter_mut() {
+            if obj.skeleton_id.is_some() {
+                continue;
+            }
+            let nid = obj.id as u32;
+            if !self.has_bone_ancestor(nid) {
+                continue;
+            }
+            let wm = Some(self.ui.scene.world_matrix(nid).to_cols_array_2d());
+            if obj.world_matrix != wm {
+                let wt = self.ui.scene.world_transform(nid);
+                obj.world_matrix = wm;
+                obj.position = wt.position;
+                obj.rotation_deg = wt.rotation_deg;
+                obj.scale = wt.scale;
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+
     fn include_aabb_point(bounds: &mut Option<(Vec3, Vec3)>, p: Vec3) {
         match bounds {
             Some((bmin, bmax)) => {
@@ -3328,14 +3392,17 @@ impl StudioHost {
                 scene.params.focus_target_goal = None;
                 scene.params.camera_locked_to_selection = true;
             } else {
+                let single_selection = self.ui.explorer_state.multi_selected_ids.len() <= 1;
                 let world_pos = self.ui.selected_node_id.and_then(|id| {
-                    scene
-                        .selected_world_origin(id as u64)
-                        .or_else(|| {
-                            self.ui
-                                .compute_focus_bounds(Some(id), &scene.custom_mesh_bounds)
-                                .map(|(c, _)| c)
-                        })
+                    let bounds_center = if single_selection {
+                        self.ui
+                            .compute_focus_bounds(Some(id), &scene.custom_mesh_bounds)
+                            .map(|(c, _)| c)
+                    } else {
+                        None
+                    };
+                    bounds_center
+                        .or_else(|| scene.selected_world_origin(id as u64))
                         .or_else(|| {
                             self.ui
                                 .scene
@@ -6662,14 +6729,26 @@ impl StudioHost {
                             && !self.ui.is_animator_active()
                             && self.ui.settings.highlight_selected_outline;
                     }
+                    let mut bone_attached_moved = false;
                     if self.ui.animator.playing {
                         self.sync_skin_palettes(&mut scene.params);
+                        bone_attached_moved =
+                            self.sync_bone_attached_mesh_transforms(&mut scene.params);
+                        if bone_attached_moved {
+                            self.ui.bump_scene_revision();
+                            self.last_synced_revision = self.ui.scene_revision;
+                        }
                     }
                     scene.params.ui_pixels_per_point = ppp;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                     self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
+                    if bone_attached_moved {
+                        self.cached_render_params
+                            .objects
+                            .clone_from(&scene.params.objects);
+                    }
                 }
             }
             has_audio_cues = !scene.pending_audio_cues.is_empty();
