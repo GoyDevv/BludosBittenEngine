@@ -477,6 +477,14 @@ fn convert_ufbx_scene(
                 inverse_bind_matrix: ibm.to_cols_array(),
             });
         }
+        let mut joint_children: Vec<Vec<usize>> = vec![Vec::new(); bones.len()];
+        for (bi, b) in bones.iter().enumerate() {
+            if let Some(p_bi) = b.parent_bone
+                && p_bi < joint_children.len()
+            {
+                joint_children[p_bi].push(bi);
+            }
+        }
         skeletons.push(ImportedSkeleton {
             name: "Skeleton_0".to_string(),
             bones,
@@ -484,6 +492,7 @@ fn convert_ufbx_scene(
         global_skin_def = Some(SkinDef {
             joints: bone_node_indices.clone(),
             inverse_bind_matrices: ibms,
+            joint_children,
         });
     }
 

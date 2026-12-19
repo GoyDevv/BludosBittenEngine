@@ -10,7 +10,7 @@ use crate::mesh_import::{
     ImportedWrapMode, SkinDef, TextureTransform, apply_gltf_bind_pose_skinning, compute_bounds,
     compute_scene_root_normalization, compute_smooth_normals, decode_data_uri,
     decompose_mat4_trs_yxz_deg, expand_gltf_primitive_indices, pack_gltf_skin_influences,
-    quat_to_euler_yxz_deg, recenter_scene_submesh_pivots,
+    quat_to_euler_yxz_deg, recenter_scene_submesh_pivots, transform_bind_vertices_to_ibm_space,
 };
 
 const FALLBACK_LEGACY: &str = "FALLBACK_LEGACY";
@@ -525,9 +525,20 @@ fn load_parsed_gltf<F: FnMut(f32, &str)>(
                 .unwrap_or_else(|| format!("Skeleton_{skin_idx}")),
             bones,
         });
+        let mut joint_children: Vec<Vec<usize>> = vec![Vec::new(); joints.len()];
+        for (bi, &jn) in joints.iter().enumerate() {
+            if let Some(children) = node_children.get(jn) {
+                for &ci in children {
+                    if let Some(&c_bi) = joint_map.get(&ci) {
+                        joint_children[bi].push(c_bi);
+                    }
+                }
+            }
+        }
         skins.push(SkinDef {
             joints,
             inverse_bind_matrices: ibms,
+            joint_children,
         });
     }
 
@@ -697,17 +708,14 @@ fn load_parsed_gltf<F: FnMut(f32, &str)>(
                         node_worlds,
                         false,
                     );
-                    bind_positions = raw_bind_pos
-                        .into_iter()
-                        .map(|p| {
-                            [
-                                p[0] * bind_scale.x + bind_offset.x,
-                                p[1] * bind_scale.y + bind_offset.y,
-                                p[2] * bind_scale.z + bind_offset.z,
-                            ]
-                        })
-                        .collect();
-                    bind_normals = raw_bind_nrm;
+                    let (bp, bn) = transform_bind_vertices_to_ibm_space(
+                        raw_bind_pos,
+                        raw_bind_nrm,
+                        bind_scale,
+                        bind_offset,
+                    );
+                    bind_positions = bp;
+                    bind_normals = bn;
                     let (pj, pw) = pack_gltf_skin_influences(
                         &joints0,
                         &weights0,
@@ -1512,7 +1520,6 @@ mod tests {
         );
 
         let mut total_rot_channels = 0usize;
-        let mut total_rot_quats = 0usize;
         for clip in &scene.animations {
             for ch in &clip.channels {
                 if ch.property == "rotation" {
@@ -1522,23 +1529,156 @@ mod tests {
                         let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
                         assert!((len - 1.0).abs() < 1e-3, "non-unit quat {q:?}");
                     }
-                    total_rot_quats += ch.rotations.len();
                 }
             }
         }
         assert!(total_rot_channels > 0);
+
+        let skel = &scene.skeletons[0];
+        let mut bone_worlds = vec![Mat4::IDENTITY; skel.bones.len()];
+        for (bi, b) in skel.bones.iter().enumerate() {
+            let local = Mat4::from_cols_array(&b.rest_local_matrix);
+            bone_worlds[bi] = match b.parent_bone {
+                Some(pbi) => bone_worlds[pbi] * local,
+                None => local,
+            };
+        }
+
+        let head_bi = skel
+            .bones
+            .iter()
+            .position(|b| b.name.contains("Head") && !b.name.contains("Nub"))
+            .expect("head bone");
+        let rhand_bi = skel
+            .bones
+            .iter()
+            .position(|b| b.name.contains("R Hand"))
+            .expect("right hand bone");
+
+        let skinned_sub = scene
+            .submeshes
+            .iter()
+            .find(|s| !s.mesh.skin_joints.is_empty())
+            .expect("skinned submesh");
+        assert_eq!(skinned_sub.mesh.positions.len(), skinned_sub.mesh.bind_positions.len());
+
+        let mut head_min = Vec3::splat(f32::INFINITY);
+        let mut head_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut rhand_min = Vec3::splat(f32::INFINITY);
+        let mut rhand_max = Vec3::splat(f32::NEG_INFINITY);
+        let mut max_gpu_cpu_err = 0.0f32;
+        let skin_mats: Vec<Mat4> = skel
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(bi, b)| bone_worlds[bi] * Mat4::from_cols_array(&b.inverse_bind_matrix))
+            .collect();
+
+        for vi in 0..skinned_sub.mesh.positions.len() {
+            let jv = skinned_sub.mesh.skin_joints[vi];
+            let wv = skinned_sub.mesh.skin_weights[vi];
+            let p_cpu = Vec3::from_array(skinned_sub.mesh.positions[vi]);
+            let bp = Vec3::from_array(skinned_sub.mesh.bind_positions[vi]);
+            let mut p_gpu = Vec3::ZERO;
+            let mut w_sum = 0.0f32;
+            for k in 0..4 {
+                let w = f32::from(wv[k]) / 255.0;
+                if w > 0.0 {
+                    p_gpu += skin_mats[usize::from(jv[k])].transform_point3(bp) * w;
+                    w_sum += w;
+                }
+            }
+            if w_sum > 0.0 {
+                p_gpu /= w_sum;
+            }
+            max_gpu_cpu_err = max_gpu_cpu_err.max((p_gpu - p_cpu).length());
+
+            for k in 0..4 {
+                if wv[k] > 128 {
+                    let ji = usize::from(jv[k]);
+                    if ji == head_bi {
+                        head_min = head_min.min(p_cpu);
+                        head_max = head_max.max(p_cpu);
+                    } else if ji == rhand_bi {
+                        rhand_min = rhand_min.min(p_cpu);
+                        rhand_max = rhand_max.max(p_cpu);
+                    }
+                }
+            }
+        }
+        assert!(max_gpu_cpu_err < 1e-4, "GPU vs CPU skinning mismatch: {max_gpu_cpu_err}");
+
+        let mut node_worlds = vec![Mat4::IDENTITY; scene.nodes.len()];
+        for (ni, n) in scene.nodes.iter().enumerate() {
+            let local = Mat4::from_scale_rotation_translation(
+                Vec3::from_array(n.scale),
+                crate::mesh_import::euler_yxz_deg_to_quat(n.rotation_deg),
+                Vec3::from_array(n.translation),
+            );
+            let parent_m = if let Some(pi) = n.parent {
+                node_worlds[pi]
+            } else if let Some((_, bi)) = n.parent_bone {
+                bone_worlds[bi]
+            } else {
+                Mat4::IDENTITY
+            };
+            node_worlds[ni] = parent_m * local;
+        }
+
+        let prop_bounds = |needle: &str| -> (Vec3, Vec3) {
+            let mut pmin = Vec3::splat(f32::INFINITY);
+            let mut pmax = Vec3::splat(f32::NEG_INFINITY);
+            for (ni, n) in scene.nodes.iter().enumerate() {
+                if n.name.contains(needle) && !n.submesh_indices.is_empty() {
+                    let wm = node_worlds[ni];
+                    for &si in &n.submesh_indices {
+                        let sub = &scene.submeshes[si];
+                        let piv = Vec3::from_array(sub.pivot_offset);
+                        for p in &sub.mesh.positions {
+                            let wp = wm.transform_point3(Vec3::from_array(*p) + piv);
+                            pmin = pmin.min(wp);
+                            pmax = pmax.max(wp);
+                        }
+                    }
+                }
+            }
+            (pmin, pmax)
+        };
+
+        let (_hair_min, hair_max) = prop_bounds("Hair_HairMap");
+        let (eyes_min, eyes_max) = prop_bounds("Eyes_Eye");
+        let (bat_min, bat_max) = prop_bounds("BatBloody_ASHSEN");
+
+        assert!(
+            (head_max.y - hair_max.y).abs() < 0.0005,
+            "head top {head_max:?} must align with hair top {hair_max:?}"
+        );
+        assert!(
+            (head_max.x - hair_max.x).abs() < 0.0005,
+            "head back {head_max:?} must align with hair back {hair_max:?}"
+        );
+        assert!(
+            eyes_min.y > head_min.y + 0.004 && eyes_max.y < head_max.y - 0.001,
+            "eyes {eyes_min:?}..{eyes_max:?} must sit inside eye socket band of head {head_min:?}..{head_max:?}"
+        );
+        let rhand_center = (rhand_min + rhand_max) * 0.5;
+        assert!(
+            (rhand_center.y - bat_min.y).abs() < 0.003,
+            "right hand {rhand_center:?} must grip bat handle {bat_min:?}..{bat_max:?}"
+        );
+
         println!(
-            "GRANNY_7_OK: bones={} submeshes={} skinned={} attached={} transparent_mats={:?} anims={} rot_channels={} rot_quats={} bounds_min={:?} bounds_max={:?}",
+            "GRANNY_7_OK: bones={} submeshes={} head_max={:?} hair_max={:?} eyes_y=[{:.5}..{:.5}] rhand_y={:.5} bat_y=[{:.5}..{:.5}] gpu_err={:.2e}",
             scene.skeletons[0].bones.len(),
             scene.submeshes.len(),
-            skinned_count,
-            attached_nodes.len(),
-            transparent_mats,
-            scene.animations.len(),
-            total_rot_channels,
-            total_rot_quats,
-            scene.bounds_min,
-            scene.bounds_max,
+            head_max,
+            hair_max,
+            eyes_min.y,
+            eyes_max.y,
+            rhand_center.y,
+            bat_min.y,
+            bat_max.y,
+            max_gpu_cpu_err,
         );
     }
 

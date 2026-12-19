@@ -2062,7 +2062,7 @@ fn estimate_gltf_counts(meshes: &[JsonValue], accessors: &[AccessorDef]) -> (usi
     (verts, indices)
 }
 
-fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
+pub(crate) fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
     (Quat::from_rotation_y(rot_deg[1].to_radians())
         * Quat::from_rotation_x(rot_deg[0].to_radians())
         * Quat::from_rotation_z(rot_deg[2].to_radians()))
@@ -4365,6 +4365,7 @@ struct AccessorDef {
 pub(crate) struct SkinDef {
     pub(crate) joints: Vec<usize>,
     pub(crate) inverse_bind_matrices: Vec<Mat4>,
+    pub(crate) joint_children: Vec<Vec<usize>>,
 }
 
 fn fill_gltf_node_world(
@@ -4749,9 +4750,28 @@ fn parse_gltf_skins(
         if inverse_bind_matrices.len() < joints.len() {
             inverse_bind_matrices.resize(joints.len(), Mat4::IDENTITY);
         }
+        let mut joint_to_bi: HashMap<usize, usize> = HashMap::with_capacity(joints.len());
+        for (bi, &jn) in joints.iter().enumerate() {
+            joint_to_bi.insert(jn, bi);
+        }
+        let mut joint_children: Vec<Vec<usize>> = vec![Vec::new(); joints.len()];
+        if let Some(nodes_arr) = root.get_array("nodes") {
+            for (bi, &jn) in joints.iter().enumerate() {
+                if let Some(ch_arr) = nodes_arr.get(jn).and_then(|n| n.get_array("children")) {
+                    for ch in ch_arr {
+                        if let Some(ci) = ch.as_usize()
+                            && let Some(&c_bi) = joint_to_bi.get(&ci)
+                        {
+                            joint_children[bi].push(c_bi);
+                        }
+                    }
+                }
+            }
+        }
         out.push(SkinDef {
             joints,
             inverse_bind_matrices,
+            joint_children,
         });
     }
     Ok(out)
@@ -4943,6 +4963,228 @@ fn used_joints_match_bind_pose(
     any_used
 }
 
+fn fit_anomalous_ibm_joint_midpoints(
+    positions: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    joints1: Option<&[[u16; 4]]>,
+    weights1: Option<&[[f32; 4]]>,
+    skin: &SkinDef,
+    node_worlds: &[Mat4],
+    inv_col_scale: Vec3,
+) -> Option<(Vec3, Vec3)> {
+    let n_joints = skin.joints.len();
+    if n_joints < 4 || skin.inverse_bind_matrices.len() < n_joints {
+        return None;
+    }
+    let col_scale = Vec3::new(
+        1.0 / inv_col_scale.x.max(1e-6),
+        1.0 / inv_col_scale.y.max(1e-6),
+        1.0 / inv_col_scale.z.max(1e-6),
+    );
+    let mut bone_mid_bind: Vec<Option<Vec3>> = vec![None; n_joints];
+    for bi in 0..n_joints {
+        let ibm = skin.inverse_bind_matrices[bi];
+        let det = ibm.determinant();
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            continue;
+        }
+        if ibm.w_axis.truncate().length() < 1e-3 {
+            continue;
+        }
+        let inv_ibm = ibm.inverse();
+        let p0 = inv_ibm.w_axis.truncate();
+        if !p0.is_finite() {
+            continue;
+        }
+        let jn = skin.joints[bi];
+        let j_world = node_worlds.get(jn).copied().unwrap_or(Mat4::IDENTITY);
+        let j_world_inv = j_world.inverse();
+        let mut child_sum = Vec3::ZERO;
+        let mut child_cnt = 0usize;
+        if let Some(children) = skin.joint_children.get(bi)
+            && j_world_inv.is_finite()
+        {
+            for &c_bi in children {
+                if let Some(&c_jn) = skin.joints.get(c_bi)
+                    && let Some(&c_world) = node_worlds.get(c_jn)
+                {
+                    let c_local = j_world_inv.transform_point3(c_world.w_axis.truncate());
+                    let p1 = inv_ibm.transform_point3(c_local);
+                    if p1.is_finite() {
+                        child_sum += p1;
+                        child_cnt += 1;
+                    }
+                }
+            }
+        }
+        if child_cnt > 0 {
+            let p1 = child_sum / (child_cnt as f32);
+            bone_mid_bind[bi] = Some((p0 + p1) * 0.5);
+        } else {
+            bone_mid_bind[bi] = Some(p0);
+        }
+    }
+
+    let has_second = joints1
+        .zip(weights1)
+        .is_some_and(|(j1, w1)| j1.len() == positions.len() && w1.len() == positions.len());
+    let mut v_sums = vec![Vec3::ZERO; n_joints];
+    let mut v_counts = vec![0usize; n_joints];
+    for v in 0..positions.len() {
+        let p = Vec3::from(positions[v]);
+        let jv = joints[v];
+        let wv = weights[v];
+        let mut best_j: Option<usize> = None;
+        let mut best_w = 0.5_f32;
+        for k in 0..4 {
+            let w = wv[k];
+            if w.is_finite() && w > best_w {
+                best_w = w;
+                best_j = Some(usize::from(jv[k]));
+            }
+        }
+        if has_second {
+            let jv1 = joints1.unwrap()[v];
+            let wv1 = weights1.unwrap()[v];
+            for k in 0..4 {
+                let w = wv1[k];
+                if w.is_finite() && w > best_w {
+                    best_w = w;
+                    best_j = Some(usize::from(jv1[k]));
+                }
+            }
+        }
+        if let Some(bi) = best_j
+            && bi < n_joints
+        {
+            v_sums[bi] += p;
+            v_counts[bi] += 1;
+        }
+    }
+
+    let mut pairs: Vec<(Vec3, Vec3)> = Vec::new();
+    for bi in 0..n_joints {
+        if v_counts[bi] >= 5
+            && let Some(target) = bone_mid_bind[bi]
+        {
+            let vmean = v_sums[bi] / (v_counts[bi] as f32);
+            if vmean.is_finite() && target.is_finite() {
+                pairs.push((vmean, target));
+            }
+        }
+    }
+    if pairs.len() < 4 {
+        return None;
+    }
+
+    let mut xmin = [f32::INFINITY; 3];
+    let mut xmax = [f32::NEG_INFINITY; 3];
+    for &(x, _) in &pairs {
+        let xa = x.to_array();
+        for ax in 0..3 {
+            xmin[ax] = xmin[ax].min(xa[ax]);
+            xmax[ax] = xmax[ax].max(xa[ax]);
+        }
+    }
+    let spans = [xmax[0] - xmin[0], xmax[1] - xmin[1], xmax[2] - xmin[2]];
+    let max_span = spans[0].max(spans[1]).max(spans[2]);
+    if !max_span.is_finite() || max_span < 1e-4 {
+        return None;
+    }
+
+    let n_f = pairs.len() as f64;
+    let mut fit_s = [1.0f32; 3];
+    let mut well_cond = [false; 3];
+    let mut bone_scales = [1.0f32; 3];
+    let col_arr = col_scale.to_array();
+    let mut well_count = 0usize;
+    for ax in 0..3 {
+        if spans[ax] < max_span * 0.25 {
+            continue;
+        }
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        for &(x, y) in &pairs {
+            sx += f64::from(x.to_array()[ax]);
+            sy += f64::from(y.to_array()[ax]);
+        }
+        let mx = sx / n_f;
+        let my = sy / n_f;
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for &(x, y) in &pairs {
+            let dx = f64::from(x.to_array()[ax]) - mx;
+            let dy = f64::from(y.to_array()[ax]) - my;
+            num += dx * dy;
+            den += dx * dx;
+        }
+        if den > 1e-9 {
+            let slope = (num / den) as f32;
+            if slope.is_finite() && slope > 0.25 && slope < 4.0 {
+                fit_s[ax] = slope;
+                well_cond[ax] = true;
+                bone_scales[ax] = col_arr[ax] * slope;
+                well_count += 1;
+            }
+        }
+    }
+    if well_count < 2 {
+        return None;
+    }
+    let mean_bone_scale = {
+        let mut sum = 0.0f32;
+        for ax in 0..3 {
+            if well_cond[ax] {
+                sum += bone_scales[ax];
+            }
+        }
+        sum / (well_count as f32)
+    };
+    for ax in 0..3 {
+        if !well_cond[ax] {
+            let ref_bs = if ax == 0 && well_cond[2] {
+                bone_scales[2]
+            } else if ax == 2 && well_cond[0] {
+                bone_scales[0]
+            } else {
+                mean_bone_scale
+            };
+            fit_s[ax] = (ref_bs / col_arr[ax]).clamp(0.25, 4.0);
+        }
+    }
+    let scale = Vec3::from_array(fit_s);
+    let mut ox = Vec::with_capacity(pairs.len());
+    let mut oy = Vec::with_capacity(pairs.len());
+    let mut oz = Vec::with_capacity(pairs.len());
+    for &(x, y) in &pairs {
+        let d = y - x * scale;
+        ox.push(d.x);
+        oy.push(d.y);
+        oz.push(d.z);
+    }
+    let offset = Vec3::new(
+        median_f32(&mut ox),
+        median_f32(&mut oy),
+        median_f32(&mut oz),
+    );
+    if !scale.is_finite() || !offset.is_finite() {
+        return None;
+    }
+    let mut raw_j_dists: Vec<f32> = pairs.iter().map(|&(x, y)| (y - x).length()).collect();
+    let mut corr_j_dists: Vec<f32> = pairs
+        .iter()
+        .map(|&(x, y)| (y - (x * scale + offset)).length())
+        .collect();
+    let raw_j_med = median_f32(&mut raw_j_dists);
+    let corr_j_med = median_f32(&mut corr_j_dists);
+    if corr_j_med < raw_j_med * 0.65 {
+        Some((scale, offset))
+    } else {
+        None
+    }
+}
+
 fn compute_bind_pose_offset_correction(
     positions: &[[f32; 3]],
     joints: &[[u16; 4]],
@@ -5073,6 +5315,18 @@ fn compute_bind_pose_offset_correction(
     }
 
     if let Some(scale) = anomalous_scale {
+        if let Some((mid_scale, mid_offset)) = fit_anomalous_ibm_joint_midpoints(
+            positions,
+            joints,
+            weights,
+            joints1,
+            weights1,
+            skin,
+            node_worlds,
+            scale,
+        ) {
+            return (mid_scale, mid_offset);
+        }
         let mut ox = Vec::with_capacity(samples.len());
         let mut oy = Vec::with_capacity(samples.len());
         let mut oz = Vec::with_capacity(samples.len());
@@ -5285,7 +5539,7 @@ pub(crate) fn pack_gltf_skin_influences(
     (out_joints, out_weights)
 }
 
-fn transform_bind_vertices_to_ibm_space(
+pub(crate) fn transform_bind_vertices_to_ibm_space(
     mut raw_positions: Vec<[f32; 3]>,
     mut raw_normals: Vec<[f32; 3]>,
     bind_scale: Vec3,
@@ -12377,6 +12631,7 @@ Connections: {
         let skin = SkinDef {
             joints: vec![0],
             inverse_bind_matrices: vec![Mat4::IDENTITY],
+            joint_children: Vec::new(),
         };
         let mirrored_world = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         apply_gltf_bind_pose_skinning(
@@ -12416,6 +12671,7 @@ Connections: {
                 Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)),
                 Mat4::from_translation(Vec3::new(0.0, -1.5, 0.0)),
             ],
+            joint_children: Vec::new(),
         };
         let valid_worlds = vec![
             Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)),
@@ -12442,6 +12698,7 @@ Connections: {
         let bad_skin = SkinDef {
             joints: vec![0, 1],
             inverse_bind_matrices: vec![bad_ibm_0, bad_ibm_1],
+            joint_children: Vec::new(),
         };
         let shifted_positions: Vec<[f32; 3]> = positions
             .iter()
@@ -12735,6 +12992,7 @@ Connections: {
                 Mat4::from_translation(Vec3::new(0.0, -0.90, 0.0)),
                 Mat4::from_translation(Vec3::new(0.0, -1.52, 0.0)),
             ],
+            joint_children: Vec::new(),
         };
         let worlds = vec![
             Mat4::from_translation(Vec3::new(0.0, 0.90, 0.0)),
@@ -12781,6 +13039,7 @@ Connections: {
         let skin = SkinDef {
             joints: (0..8).collect(),
             inverse_bind_matrices: vec![Mat4::IDENTITY; 8],
+            joint_children: Vec::new(),
         };
         let mut worlds = vec![Mat4::IDENTITY; 8];
         worlds[7] = Mat4::from_translation(Vec3::new(8.0, 0.0, 0.0));
@@ -13454,6 +13713,7 @@ Connections: {
         let skin = SkinDef {
             joints: vec![0, 1],
             inverse_bind_matrices: vec![Mat4::IDENTITY, head_bind.inverse()],
+            joint_children: Vec::new(),
         };
         let node_worlds = vec![
             Mat4::IDENTITY,
@@ -13483,6 +13743,7 @@ Connections: {
         let skin = SkinDef {
             joints: vec![0],
             inverse_bind_matrices: vec![Mat4::IDENTITY],
+            joint_children: Vec::new(),
         };
         let mirrored_world = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         apply_gltf_bind_pose_skinning(
