@@ -3072,7 +3072,12 @@ impl BbeStudioUi {
                 });
             }
 
-            if params.show_collider_wireframes && node.is_character_body() {
+            let cb_selected = self.selected_node_id == Some(node.id)
+                || self.scene.selected_ids.contains(&node.id);
+            if !self.playtest_running
+                && node.is_character_body()
+                && (params.show_collider_wireframes || cb_selected)
+            {
                 let wt = self.scene.world_transform(node.id);
                 let (shape_code, scale) = match node.character_body.collider_shape {
                     crate::model::CharacterColliderShape::Sphere => {
@@ -3104,7 +3109,7 @@ impl BbeStudioUi {
                     rotation_deg: wt.rotation_deg,
                     scale,
                     shape: shape_code,
-                    color: [0.20, 0.82, 0.98, 0.92],
+                    color: [1.0, 0.88, 0.14, 0.96],
                     custom_edges: None,
                 });
             } else if params.show_collider_wireframes

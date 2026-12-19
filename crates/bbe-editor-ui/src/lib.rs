@@ -2016,14 +2016,14 @@ mod tests {
             node.character_body.capsule_radius = 0.6;
         }
         studio.selected_node_id = Some(cube_id);
-        studio.settings.show_collider_wireframes = true;
+        studio.settings.show_collider_wireframes = false;
         let mut params = bbe_renderer::LiveSceneParams::default();
         studio.sync_to_live_params(&mut params);
         assert!(params.selected_has_collider);
         let cb_wf = params
             .collider_wireframes
             .iter()
-            .find(|w| w.shape == 1 && (w.color[2] - 0.98).abs() < 1e-3);
+            .find(|w| w.shape == 1 && (w.color[0] - 1.0).abs() < 1e-3 && (w.color[1] - 0.88).abs() < 1e-3);
         assert!(cb_wf.is_some());
         let _ = std::fs::remove_dir_all(&root);
     }

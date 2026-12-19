@@ -5016,6 +5016,64 @@ impl StudioHost {
                         ..TriggerZoneConfig::default()
                     });
                 }
+                NodeKind::Joint3D => {
+                    if self.ui.scene.is_effectively_visible(node.id) {
+                        if let (Some(pid), Some(cid)) = (node.parent_id, node.joint.connected_node_id) {
+                            let kind_code = match node.joint.joint_kind {
+                                bbe_editor_ui::Joint3DKind::Fixed => 0u8,
+                                bbe_editor_ui::Joint3DKind::Hinge => 1u8,
+                                bbe_editor_ui::Joint3DKind::Ball => 2u8,
+                                bbe_editor_ui::Joint3DKind::Slider => 3u8,
+                                bbe_editor_ui::Joint3DKind::Spring => 4u8,
+                            };
+                            scene.joints.push(bbe_engine::playtest::JointSceneConfig {
+                                node_a: u64::from(pid),
+                                node_b: u64::from(cid),
+                                kind: kind_code,
+                                anchor_a: node.transform.position,
+                                anchor_b: [0.0, 0.0, 0.0],
+                                axis: node.joint.axis,
+                                limits_enabled: node.joint.use_limits,
+                                min_limit: node.joint.lower_limit,
+                                max_limit: node.joint.upper_limit,
+                                stiffness: node.joint.stiffness,
+                                damping: node.joint.damping,
+                                rest_length: 1.0,
+                                breakable: node.joint.breakable,
+                                break_force: node.joint.break_force,
+                            });
+                        }
+                    }
+                }
+                NodeKind::WaterVolume3D => {
+                    if self.ui.scene.is_effectively_visible(node.id) {
+                        let wt = self.ui.scene.world_transform(node.id);
+                        scene.water_volumes.push(bbe_engine::playtest::WaterVolumeConfig {
+                            node_id: nid,
+                            position: wt.position,
+                            half_extents: [
+                                (node.water_volume.size[0] * wt.scale[0] * 0.5).abs().max(0.1),
+                                (node.water_volume.size[1] * wt.scale[1] * 0.5).abs().max(0.1),
+                                (node.water_volume.size[2] * wt.scale[2] * 0.5).abs().max(0.1),
+                            ],
+                            density: node.water_volume.buoyancy_density.max(0.1),
+                            drag: node.water_volume.drag.max(0.0),
+                        });
+                    }
+                }
+                NodeKind::WindZone3D => {
+                    if self.ui.scene.is_effectively_visible(node.id) {
+                        let wt = self.ui.scene.world_transform(node.id);
+                        scene.wind_zones.push(bbe_engine::playtest::WindZoneConfig {
+                            node_id: nid,
+                            position: wt.position,
+                            direction: node.wind_zone.direction,
+                            strength: node.wind_zone.strength,
+                            radius: node.wind_zone.radius.max(0.1),
+                            is_radial: !node.wind_zone.directional,
+                        });
+                    }
+                }
                 NodeKind::AudioSource => {
                     scene.upsert_audio_source(
                         nid,

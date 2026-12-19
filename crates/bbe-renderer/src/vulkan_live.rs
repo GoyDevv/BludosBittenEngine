@@ -6421,9 +6421,7 @@ impl VulkanLiveRenderer {
         }
 
         let mut debug_line_vertex_count = 0u32;
-        if self.params.show_collider_wireframes
-            && !self.params.collider_wireframes.is_empty()
-            && viewport_3d.is_some()
+        if !self.params.collider_wireframes.is_empty() && viewport_3d.is_some()
         {
             let line_verts = build_collider_wireframe_lines(&self.params.collider_wireframes);
             if !line_verts.is_empty() {
