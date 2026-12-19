@@ -25,7 +25,7 @@ use crate::postfx_pass::{
     select_hdr_format, select_sampled_depth_format, select_volumetric_format,
 };
 use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandwidth_bytes};
-use crate::quirks::{DeviceQuirks, DeviceTier};
+use crate::quirks::DeviceQuirks;
 use crate::spatial_bvh::{AsyncSceneBvhBuilder, BvhEntry, CoarseOccluderGrid, SceneSpatialBvh};
 use crate::skybox::{
     AtmosphereParams, AtmosphereUniform, SKY_ENV_OCT_MIPS, SKY_ENV_OCT_SIZE, SKYBOX_LUT_WGSL,
@@ -2465,7 +2465,7 @@ impl VulkanLiveRenderer {
             depth_format,
         )?;
 
-        let max_shadow = if quirks.tier == DeviceTier::Low { 1024 } else { 4096 };
+        let max_shadow = 4096;
         let shadow_size = initial_params.shadow_resolution.clamp(256, max_shadow);
         let shadow_img = create_image(
             &instance,
@@ -5050,7 +5050,7 @@ impl VulkanLiveRenderer {
         foreground_egui_start: Option<usize>,
     ) -> Result<(), String> {
         self.set_params_ref(params);
-        let max_shadow = if self.quirks.tier == DeviceTier::Low { 1024 } else { 4096 };
+        let max_shadow = 4096;
         let desired_shadow_size = self.params.shadow_resolution.clamp(256, max_shadow);
         if desired_shadow_size != self.shadow_size {
             let _ = self.recreate_shadow_target(desired_shadow_size);
@@ -8043,7 +8043,7 @@ impl VulkanLiveRenderer {
                         .iter()
                         .filter(|&&(am, _, _, _, _, _)| am == 0)
                         .count();
-                    if self.quirks.tier != DeviceTier::Low
+                    if !self.quirks.use_r11g11b10f_hdr
                         && opaque_custom_count >= 8
                         && !use_hw_wireframe
                     {
@@ -11949,11 +11949,11 @@ fn is_object_highlighted(params: &LiveSceneParams, object_id: u64) -> bool {
     params.highlight_selected && params.selected_ids.contains(&object_id)
 }
 
-fn should_use_compact_bloom(bloom_quality: u8, quirks: &DeviceQuirks) -> bool {
+fn should_use_compact_bloom(bloom_quality: u8, _quirks: &DeviceQuirks) -> bool {
     match bloom_quality {
         0 => true,
         2 => false,
-        _ => quirks.compact_mobile_bloom(),
+        _ => false,
     }
 }
 
@@ -16989,7 +16989,7 @@ mod tests {
             "Mali-G68 MC4",
             ash::vk::make_api_version(0, 1, 2, 182),
         );
-        assert!((super::effective_render_scale(1.0, &low) - 0.9).abs() < 1e-6);
+        assert!((super::effective_render_scale(1.0, &low) - 1.0).abs() < 1e-6);
         assert!((super::effective_render_scale(0.75, &low) - 0.75).abs() < 1e-6);
         assert!((super::effective_render_scale(1.0, &mid) - 1.0).abs() < 1e-6);
     }

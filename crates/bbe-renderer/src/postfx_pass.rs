@@ -1414,7 +1414,14 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
         let luma = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
         let ao_protect = smoothstep(0.6, 2.2, luma);
         let eff_ao = mix(ao_val, 1.0, ao_protect * 0.65);
-        let ao_shaped = pow(clamp(eff_ao, 0.0, 1.0), max(ao_int, 0.0));
+        let ao_c = clamp(eff_ao, 0.0, 1.0);
+        let ao_p = max(ao_int, 0.0);
+        var ao_shaped = ao_c;
+        if (abs(ao_p - 0.5) < 0.002) {
+            ao_shaped = sqrt(ao_c);
+        } else if (abs(ao_p - 1.0) >= 0.002) {
+            ao_shaped = pow(ao_c, ao_p);
+        }
         hdr = hdr * ao_shaped;
     }
 
@@ -1942,7 +1949,14 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         let luma = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
         let ao_protect = smoothstep(0.6, 2.2, luma);
         let eff_ao = mix(ao_val, 1.0, ao_protect * 0.65);
-        let ao_shaped = pow(clamp(eff_ao, 0.0, 1.0), max(ao_int, 0.0));
+        let ao_c = clamp(eff_ao, 0.0, 1.0);
+        let ao_p = max(ao_int, 0.0);
+        var ao_shaped = ao_c;
+        if (abs(ao_p - 0.5) < 0.002) {
+            ao_shaped = sqrt(ao_c);
+        } else if (abs(ao_p - 1.0) >= 0.002) {
+            ao_shaped = pow(ao_c, ao_p);
+        }
         hdr = hdr * ao_shaped;
     }
 

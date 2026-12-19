@@ -134,29 +134,23 @@ impl DeviceQuirks {
     }
 
     pub fn prefer_16bit_shadows(&self) -> bool {
-        matches!(self.tier, DeviceTier::Low)
+        true
     }
 
     pub fn max_anisotropy(&self) -> f32 {
-        match self.tier {
-            DeviceTier::Low | DeviceTier::Mid => 4.0,
-            DeviceTier::Flagship => 8.0,
-        }
+        8.0
     }
 
     pub fn compact_mobile_bloom(&self) -> bool {
-        self.use_r11g11b10f_hdr || matches!(self.tier, DeviceTier::Low | DeviceTier::Mid)
+        false
     }
 
     pub fn use_nearest_sky_env_mips(&self) -> bool {
-        self.use_r11g11b10f_hdr || matches!(self.tier, DeviceTier::Low)
+        false
     }
 
     pub fn default_render_scale_cap(&self) -> f32 {
-        match self.tier {
-            DeviceTier::Low => 0.9,
-            DeviceTier::Mid | DeviceTier::Flagship => 1.0,
-        }
+        1.0
     }
 }
 
@@ -279,7 +273,7 @@ mod tests {
         assert!(!lavapipe.avoid_subpass_post_process);
         assert!(!lavapipe.disable_extended_dynamic_state);
         assert!(!lavapipe.isolate_compute_cmd_buffers);
-        assert!(!lavapipe.prefer_16bit_shadows());
+        assert!(lavapipe.prefer_16bit_shadows());
         assert_eq!(lavapipe.max_anisotropy(), 8.0);
         assert!(!lavapipe.compact_mobile_bloom());
         assert!(!lavapipe.use_nearest_sky_env_mips());
@@ -312,15 +306,15 @@ mod tests {
             assert!(q.prefer_16bit_shadows());
         }
         for q in [mali_mid, adreno_mid] {
-            assert!(!q.prefer_16bit_shadows());
+            assert!(q.prefer_16bit_shadows());
         }
         for q in [mali_low, adreno_low, mali_mid, adreno_mid] {
-            assert_eq!(q.max_anisotropy(), 4.0);
-            assert!(q.compact_mobile_bloom());
-            assert!(q.use_nearest_sky_env_mips());
+            assert_eq!(q.max_anisotropy(), 8.0);
+            assert!(!q.compact_mobile_bloom());
+            assert!(!q.use_nearest_sky_env_mips());
         }
-        assert_eq!(mali_low.default_render_scale_cap(), 0.9);
-        assert_eq!(adreno_low.default_render_scale_cap(), 0.9);
+        assert_eq!(mali_low.default_render_scale_cap(), 1.0);
+        assert_eq!(adreno_low.default_render_scale_cap(), 1.0);
         assert_eq!(mali_mid.default_render_scale_cap(), 1.0);
         assert_eq!(adreno_mid.default_render_scale_cap(), 1.0);
     }
