@@ -11950,11 +11950,7 @@ fn is_object_highlighted(params: &LiveSceneParams, object_id: u64) -> bool {
 }
 
 fn should_use_compact_bloom(bloom_quality: u8, _quirks: &DeviceQuirks) -> bool {
-    match bloom_quality {
-        0 => true,
-        2 => false,
-        _ => false,
-    }
+    bloom_quality <= 1
 }
 
 fn compute_auto_exposure_target_ev(params: &LiveSceneParams) -> f32 {
