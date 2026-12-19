@@ -165,6 +165,9 @@ private class StudioSurfaceView(
                 EditorInfo.IME_FLAG_NO_FULLSCREEN or
                 EditorInfo.IME_ACTION_DONE
         }
+        val virtualAnchor = 1000
+        outAttrs.initialSelStart = virtualAnchor
+        outAttrs.initialSelEnd = virtualAnchor
         composingLength = 0
         return object : BaseInputConnection(this, false) {
             private fun clearComposing() {
@@ -221,6 +224,33 @@ private class StudioSurfaceView(
                     return true
                 }
                 onImeActionDone()
+                return true
+            }
+
+            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
+                val count = n.coerceIn(0, virtualAnchor)
+                return " ".repeat(count)
+            }
+
+            override fun getTextAfterCursor(n: Int, flags: Int): CharSequence {
+                val count = n.coerceIn(0, virtualAnchor)
+                return " ".repeat(count)
+            }
+
+            override fun getSelectedText(flags: Int): CharSequence? = null
+
+            override fun setSelection(start: Int, end: Int): Boolean {
+                val delta = start - virtualAnchor
+                if (delta != 0) {
+                    val keyCode = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                    val steps = kotlin.math.abs(delta).coerceAtMost(64)
+                    for (i in 0 until steps) {
+                        BbeNativeBridge.studioOnKeyWithMeta(keyCode, true, 0)
+                        BbeNativeBridge.studioOnKeyWithMeta(keyCode, false, 0)
+                    }
+                    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.updateSelection(this@StudioSurfaceView, virtualAnchor, virtualAnchor, -1, -1)
+                }
                 return true
             }
 
