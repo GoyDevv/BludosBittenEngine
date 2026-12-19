@@ -5157,11 +5157,13 @@ impl VulkanLiveRenderer {
                 "Vulkan surface loaders unavailable".to_string(),
             ));
         };
-        let android_surface_loader = ash::khr::android_surface::Instance::new(&self.entry, &self.instance);
+        let android_surface_loader = ash::khr::android_surface::Instance::new(&self._entry, &self.instance);
         let surface_ci = vk::AndroidSurfaceCreateInfoKHR::default().window(native_window);
-        let surface = android_surface_loader
-            .create_android_surface(&surface_ci, None)
-            .map_err(RenderError::Vulkan)?;
+        let surface = unsafe {
+            android_surface_loader
+                .create_android_surface(&surface_ci, None)
+                .map_err(RenderError::Vulkan)?
+        };
         let (
             new_swapchain,
             new_logical_extent,
@@ -5184,7 +5186,9 @@ impl VulkanLiveRenderer {
         ) {
             Ok(bundle) => bundle,
             Err(e) => {
-                sl.destroy_surface(surface, None);
+                unsafe {
+                    sl.destroy_surface(surface, None);
+                }
                 return Err(e);
             }
         };
