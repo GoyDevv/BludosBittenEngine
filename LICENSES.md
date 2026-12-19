@@ -29,7 +29,8 @@ Policy: Strictly permissive licenses only (`MIT`, `Apache-2.0`, `BSD-2-Clause`, 
 | `lewton` | `0.10.2` | `MIT OR Apache-2.0` | `bbe-audio` (OGG) | Active |
 | `flate2` | `1.1` | `MIT OR Apache-2.0` | `bbe-assets` (DEFLATE/zlib) | Active |
 | `ndk` | `0.9.0` | `MIT OR Apache-2.0` | `bbe-audio` / `bbe-android` | Planned (M4) |
-| `gltf` | `1.4` | `MIT OR Apache-2.0` | `bbe-assets` | Planned (M4) |
+| `gltf` | `1.4.1` | `MIT OR Apache-2.0` | `bbe-assets` (glTF/GLB) | Active |
+| `ufbx` | `0.11.8` | `MIT OR Unlicense` | `bbe-assets` (FBX) | Active |
 | `meshopt` | `0.4` | `MIT OR Apache-2.0` | `bbe-assets` | Planned (M4) |
 | `ktx2` | `0.4` | `Apache-2.0` | `bbe-assets` | Planned (M4) |
 | `rkyv` | `0.8` | `MIT` | `bbe-assets` | Planned (M4) |
