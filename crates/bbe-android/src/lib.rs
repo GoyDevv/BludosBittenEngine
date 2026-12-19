@@ -21,7 +21,7 @@ use bbe_engine::gizmo::{
 };
 use bbe_engine::playtest::{
     NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerEvent,
-    TriggerZoneConfig,
+    JointSceneConfig, TriggerZoneConfig, WaterVolumeConfig, WindZoneConfig,
 };
 use std::collections::{HashMap, HashSet};
 use bbe_engine::scene::SkyMode;
@@ -319,6 +319,14 @@ struct SharedEditorScene {
     pending_particle_bursts: Vec<(u32, u32)>,
     pending_scene_loads: Vec<u32>,
     pending_visibility_updates: Vec<(u32, bool)>,
+    node_metadata: Vec<(u64, String, Option<u64>)>,
+    joints: Vec<JointSceneConfig>,
+    water_volumes: Vec<WaterVolumeConfig>,
+    wind_zones: Vec<WindZoneConfig>,
+    pending_ui_text_updates: Vec<(u64, String)>,
+    pending_ui_color_updates: Vec<(u64, [f32; 4])>,
+    pending_ui_pos_updates: Vec<(u64, [f32; 2])>,
+    pending_active_camera: Option<u64>,
     nodes_2d: HashMap<u64, Node2DState>,
     saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
     tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
@@ -360,6 +368,14 @@ impl Default for SharedEditorScene {
             pending_particle_bursts: Vec::new(),
             pending_scene_loads: Vec::new(),
             pending_visibility_updates: Vec::new(),
+            node_metadata: Vec::new(),
+            joints: Vec::new(),
+            water_volumes: Vec::new(),
+            wind_zones: Vec::new(),
+            pending_ui_text_updates: Vec::new(),
+            pending_ui_color_updates: Vec::new(),
+            pending_ui_pos_updates: Vec::new(),
+            pending_active_camera: None,
             nodes_2d: HashMap::new(),
             saved_nodes_2d: None,
             tilemaps_2d: HashMap::new(),
@@ -1202,6 +1218,14 @@ impl SharedEditorScene {
                     let triggers: Vec<TriggerZoneConfig> =
                         self.trigger_zones.values().copied().collect();
                     session.set_triggers(triggers);
+                    session.set_node_metadata(self.node_metadata.clone());
+                    session.set_joints(self.joints.clone());
+                    session.set_water_volumes(self.water_volumes.clone());
+                    session.set_wind_zones(self.wind_zones.clone());
+                    self.pending_ui_text_updates.clear();
+                    self.pending_ui_color_updates.clear();
+                    self.pending_ui_pos_updates.clear();
+                    self.pending_active_camera = None;
                     self.saved_time_of_day = Some(self.params.time_of_day_hours);
                     let attachments: Vec<NodeScriptAttachment> = self
                         .node_scripts
@@ -1444,9 +1468,28 @@ impl SharedEditorScene {
                     }
                     self.pending_visibility_updates.push((node_id, visible));
                 }
+                HostCommand::LogText { ref text } => {
+                    self.pending_console_logs.push(text.clone());
+                }
+                HostCommand::SetUiText { id, ref text } => {
+                    self.pending_ui_text_updates.push((id, text.clone()));
+                }
+                HostCommand::SetUiColor { id, rgba } => {
+                    self.pending_ui_color_updates.push((id, rgba));
+                }
+                HostCommand::SetUiPos { id, x, y } => {
+                    self.pending_ui_pos_updates.push((id, [x, y]));
+                }
+                HostCommand::SetActiveCamera { node_id } => {
+                    self.pending_active_camera = if node_id == 0 { None } else { Some(u64::from(node_id)) };
+                }
                 HostCommand::PlayAnim { .. }
                 | HostCommand::StopAnim { .. }
-                | HostCommand::SetAnimSpeed { .. } => {}
+                | HostCommand::SetAnimSpeed { .. }
+                | HostCommand::MoveAndSlide { .. }
+                | HostCommand::ApplyForce { .. }
+                | HostCommand::ApplyTorque { .. }
+                | HostCommand::SetAngularVelocity { .. } => {}
             }
         }
     }

@@ -821,7 +821,17 @@ impl<'a> FnCompiler<'a> {
                     | "input_x" | "input_y" | "is_pressed" | "set_ui_value" | "set_ui_progress"
                     | "set_velocity" | "apply_impulse" | "emit_particles" | "load_scene"
                     | "set_visible" | "elapsed" | "rand" | "play_anim" | "stop_anim"
-                    | "set_anim_speed" => {
+                    | "set_anim_speed" | "tan" | "atan2" | "asin" | "acos" | "floor" | "ceil"
+                    | "round" | "min" | "max" | "clamp" | "lerp" | "pow" | "deg_to_rad"
+                    | "rad_to_deg" | "sign" | "move_and_slide" | "is_on_floor" | "is_on_wall"
+                    | "is_on_ceiling" | "apply_force" | "apply_torque" | "set_angular_velocity"
+                    | "get_vel_x" | "get_vel_y" | "get_vel_z" | "raycast_dist" | "raycast_node"
+                    | "spherecast_dist" | "get_rot_x" | "get_rot_y" | "get_rot_z"
+                    | "get_forward_x" | "get_forward_y" | "get_forward_z" | "get_right_x"
+                    | "get_right_y" | "get_right_z" | "find_node" | "get_parent"
+                    | "set_active_camera" | "get_joystick_x" | "get_joystick_y"
+                    | "is_button_pressed" | "set_ui_text" | "set_ui_color" | "set_ui_pos"
+                    | "log_text" | "get_self_id" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -849,6 +859,54 @@ impl<'a> FnCompiler<'a> {
                             "play_anim" => HostFn::PlayAnim,
                             "stop_anim" => HostFn::StopAnim,
                             "set_anim_speed" => HostFn::SetAnimSpeed,
+                            "tan" => HostFn::MathTan,
+                            "atan2" => HostFn::MathAtan2,
+                            "asin" => HostFn::MathAsin,
+                            "acos" => HostFn::MathAcos,
+                            "floor" => HostFn::MathFloor,
+                            "ceil" => HostFn::MathCeil,
+                            "round" => HostFn::MathRound,
+                            "min" => HostFn::MathMin,
+                            "max" => HostFn::MathMax,
+                            "clamp" => HostFn::MathClamp,
+                            "lerp" => HostFn::MathLerp,
+                            "pow" => HostFn::MathPow,
+                            "deg_to_rad" => HostFn::MathDegToRad,
+                            "rad_to_deg" => HostFn::MathRadToDeg,
+                            "sign" => HostFn::MathSign,
+                            "move_and_slide" => HostFn::MoveAndSlide,
+                            "is_on_floor" => HostFn::IsOnFloor,
+                            "is_on_wall" => HostFn::IsOnWall,
+                            "is_on_ceiling" => HostFn::IsOnCeiling,
+                            "apply_force" => HostFn::ApplyForce,
+                            "apply_torque" => HostFn::ApplyTorque,
+                            "set_angular_velocity" => HostFn::SetAngularVelocity,
+                            "get_vel_x" => HostFn::GetVelX,
+                            "get_vel_y" => HostFn::GetVelY,
+                            "get_vel_z" => HostFn::GetVelZ,
+                            "raycast_dist" => HostFn::RaycastDist,
+                            "raycast_node" => HostFn::RaycastNode,
+                            "spherecast_dist" => HostFn::SpherecastDist,
+                            "get_rot_x" => HostFn::GetRotX,
+                            "get_rot_y" => HostFn::GetRotY,
+                            "get_rot_z" => HostFn::GetRotZ,
+                            "get_forward_x" => HostFn::GetForwardX,
+                            "get_forward_y" => HostFn::GetForwardY,
+                            "get_forward_z" => HostFn::GetForwardZ,
+                            "get_right_x" => HostFn::GetRightX,
+                            "get_right_y" => HostFn::GetRightY,
+                            "get_right_z" => HostFn::GetRightZ,
+                            "find_node" => HostFn::FindNode,
+                            "get_parent" => HostFn::GetParent,
+                            "set_active_camera" => HostFn::SetActiveCamera,
+                            "get_joystick_x" => HostFn::GetJoystickX,
+                            "get_joystick_y" => HostFn::GetJoystickY,
+                            "is_button_pressed" => HostFn::IsButtonPressed,
+                            "set_ui_text" => HostFn::SetUiText,
+                            "set_ui_color" => HostFn::SetUiColor,
+                            "set_ui_pos" => HostFn::SetUiPos,
+                            "log_text" => HostFn::LogText,
+                            "get_self_id" => HostFn::GetSelfId,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,

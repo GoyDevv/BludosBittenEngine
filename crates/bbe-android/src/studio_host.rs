@@ -4838,6 +4838,47 @@ impl StudioHost {
                         trimesh_data: None,
                         model_collider,
                         is_sensor: node.collider.is_trigger,
+                        ..Default::default()
+                    },
+                );
+            } else if node.has_character_body {
+                let wt = self.ui.scene.world_transform(node.id);
+                if !node.kind.is_3d_mesh() {
+                    scene.non_mesh_physics_transforms.insert(
+                        nid,
+                        (wt.position, wt.rotation_deg, wt.scale),
+                    );
+                }
+                let cb_shape = match node.character_body.collider_shape {
+                    bbe_editor_ui::CharacterColliderShape::Capsule => 0u8,
+                    bbe_editor_ui::CharacterColliderShape::Sphere => 1u8,
+                    bbe_editor_ui::CharacterColliderShape::Cylinder => 2u8,
+                };
+                scene.set_node_physics_config(
+                    nid,
+                    bbe_engine::playtest::PhysicsBodyConfig {
+                        enabled: true,
+                        is_static: false,
+                        body_type: 2,
+                        mass: 70.0,
+                        gravity_scale: node.character_body.gravity_scale,
+                        collision_layer: node.collider.collision_layer,
+                        collision_mask: node.collider.collision_mask
+                            & self
+                                .ui
+                                .project_settings
+                                .collision_matrix_mask_for_layer(node.collider.collision_layer),
+                        is_character_body: true,
+                        character_shape: cb_shape,
+                        character_radius: node.character_body.capsule_radius,
+                        character_height: node.character_body.capsule_height,
+                        character_offset: node.character_body.collider_offset,
+                        character_slope_limit_deg: node.character_body.max_slope_deg,
+                        character_step_height: node.character_body.step_height,
+                        character_snap_distance: if node.character_body.ground_snap { 0.25 } else { 0.0 },
+                        character_skin_width: 0.02,
+                        character_push_force: 1.0,
+                        ..Default::default()
                     },
                 );
             } else if node.kind.is_3d_mesh()
@@ -4919,6 +4960,7 @@ impl StudioHost {
                         trimesh_data: None,
                         model_collider,
                         is_sensor: node.collider.is_trigger,
+                        ..Default::default()
                     },
                 );
             }
