@@ -1699,6 +1699,11 @@ impl StudioHost {
                                 let alpha = ((time_secs - t0) / (t1 - t0)).clamp(0.0, 1.0);
                                 let a = ch.values[i];
                                 let b = ch.values[i + 1];
+                                if ch.property == "rotation" {
+                                    return bbe_assets::mesh_import::slerp_euler_yxz_deg(
+                                        a, b, alpha,
+                                    );
+                                }
                                 return [
                                     a[0] + (b[0] - a[0]) * alpha,
                                     a[1] + (b[1] - a[1]) * alpha,
@@ -1723,7 +1728,7 @@ impl StudioHost {
                     > = std::collections::HashMap::new();
 
                     for ch in &clip.channels {
-                        let resolved = bone_targets
+                        let Some(resolved) = bone_targets
                             .iter()
                             .find(|(_, bname, _, _, _)| bname == &ch.target_name)
                             .map(|(bid, bname, pos, rot, scl)| {
@@ -1731,10 +1736,11 @@ impl StudioHost {
                             })
                             .or_else(|| {
                                 node_id_map
-                                    .get(ch.target_node)
+                                    .iter()
                                     .copied()
                                     .flatten()
-                                    .and_then(|sid| self.ui.scene.node_by_id(sid))
+                                    .filter_map(|sid| self.ui.scene.node_by_id(sid))
+                                    .find(|sn| sn.name == ch.target_name)
                                     .map(|sn| {
                                         (
                                             Some(sn.id),
@@ -1745,13 +1751,9 @@ impl StudioHost {
                                         )
                                     })
                             })
-                            .unwrap_or((
-                                Some(oid),
-                                ch.target_name.clone(),
-                                [0.0, 0.0, 0.0],
-                                [0.0, 0.0, 0.0],
-                                [1.0, 1.0, 1.0],
-                            ));
+                        else {
+                            continue;
+                        };
                         let key = (resolved.0, resolved.1.clone());
                         if !target_channels.contains_key(&key) {
                             target_order.push(resolved);
@@ -3564,6 +3566,12 @@ impl StudioHost {
         params.saturation = pp.saturation;
         params.bloom_intensity = if pp.bloom_enabled { pp.bloom_intensity } else { 0.0 };
         params.bloom_threshold = pp.bloom_threshold;
+        params.bloom_quality = pp.bloom_quality.min(2);
+        params.bloom_radius = pp.bloom_radius.clamp(0.5, 2.5);
+        params.auto_exposure_enabled = pp.auto_exposure_enabled;
+        params.auto_exposure_min_ev = pp.auto_exposure_min_ev.clamp(-4.0, 0.0);
+        params.auto_exposure_max_ev = pp.auto_exposure_max_ev.clamp(0.0, 4.0);
+        params.auto_exposure_speed = pp.auto_exposure_speed.clamp(0.2, 8.0);
         params.vignette_intensity = if pp.vignette_enabled {
             pp.vignette_intensity
         } else {
@@ -5598,6 +5606,7 @@ impl StudioHost {
         }
         self.tick_playtest_animation(dt);
         self.sync_skin_palettes(&mut scene.params);
+        let _ = self.sync_bone_attached_mesh_transforms(&mut scene.params);
     }
 
     fn apply_playtest_outputs(&mut self, scene: &mut super::SharedEditorScene) {
@@ -6657,6 +6666,7 @@ impl StudioHost {
                     self.last_synced_playtest = false;
                 }
                 self.sync_skin_palettes(&mut scene.params);
+                let _ = self.sync_bone_attached_mesh_transforms(&mut scene.params);
                 scene.params.particles = self.particle_sim.to_live_particles();
                 scene.params.ui_pixels_per_point = ppp;
                 scene.params.scene_revision = self.ui.scene_revision;
@@ -6695,6 +6705,24 @@ impl StudioHost {
                     || self.last_synced_playtest
                     || !self.cached_render_params_valid;
                 if needs_full_sync {
+                    if !self.cached_render_params_valid {
+                        if let Some(hero) = self
+                            .ui
+                            .scene
+                            .nodes
+                            .iter()
+                            .find(|n| n.name == "HeroCube")
+                        {
+                            scene.params.camera_target = hero.transform.position;
+                            scene.params.camera_yaw = 0.62;
+                            scene.params.camera_pitch = 0.56;
+                            scene.params.camera_dist = 4.8;
+                            scene.params.focus_target_goal = None;
+                            scene.params.focus_distance_goal = None;
+                        }
+                        scene.params.auto_exposure_reset_seq =
+                            scene.params.auto_exposure_reset_seq.wrapping_add(1);
+                    }
                     self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_gizmo_selection_state(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
@@ -6730,7 +6758,8 @@ impl StudioHost {
                             && self.ui.settings.highlight_selected_outline;
                     }
                     let mut bone_attached_moved = false;
-                    if self.ui.animator.playing {
+                    let pose_dirty = self.ui.animator.take_pose_dirty();
+                    if self.ui.animator.playing || pose_dirty {
                         self.sync_skin_palettes(&mut scene.params);
                         bone_attached_moved =
                             self.sync_bone_attached_mesh_transforms(&mut scene.params);

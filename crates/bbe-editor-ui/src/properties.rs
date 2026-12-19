@@ -566,6 +566,8 @@ pub fn render_properties_card_with_all_assets(
                 let mut quick_add_ui: Option<NodeKind> = None;
                 let mut pending_color_picker: Option<(String, ColorTarget, [f32; 3])> = None;
                 let mut pending_reparent: Option<u32> = None;
+                let mut pending_attach_bone: Option<(u32, bool)> = None;
+                let mut pending_detach_bone = false;
                 let mut activate_camera_id: Option<u32> = None;
                 let mut add_anim_clip = false;
                 let mut delete_anim_clip_id: Option<String> = None;
@@ -594,6 +596,27 @@ pub fn render_properties_card_with_all_assets(
                     .and_then(|pid| studio.scene.node_by_id(pid))
                     .map(|p| format!("{} ({})", p.name, p.kind.display_name()))
                     .unwrap_or_else(|| "Root".to_string());
+                let current_parent_bone: Option<(u32, String)> = studio
+                    .scene
+                    .node_by_id(sel_id)
+                    .and_then(|n| n.parent_id)
+                    .and_then(|pid| studio.scene.node_by_id(pid))
+                    .filter(|p| p.kind == NodeKind::Bone3D)
+                    .map(|p| (p.id, p.name.clone()));
+                let bone_candidates: Vec<(u32, String)> =
+                    if kind.is_3d() && !matches!(kind, NodeKind::Environment | NodeKind::Bone3D) {
+                        studio
+                            .scene
+                            .nodes
+                            .iter()
+                            .filter(|n| {
+                                n.kind == NodeKind::Bone3D && studio.scene.can_reparent(sel_id, n.id)
+                            })
+                            .map(|n| (n.id, n.name.clone()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
 
                 ScrollArea::vertical()
                     .id_salt("bbe_properties_scroll")
@@ -3778,6 +3801,149 @@ pub fn render_properties_card_with_all_assets(
                                         ));
                                     }
 
+                                    if !bone_candidates.is_empty()
+                                        && (filter.is_empty()
+                                            || matches_filter(&filter, "Attach Bone")
+                                            || matches_filter(&filter, "Bone Attachment"))
+                                    {
+                                        track.merge(section_bar(
+                                            ui,
+                                            "prop_sec_bone_attach",
+                                            "Bone Attachment",
+                                            current_parent_bone.is_some(),
+                                            |ui| {
+                                                let t = EditTrack::default();
+                                                let selected_bone_key =
+                                                    Id::new(("bbe_attach_bone_pick", sel_id));
+                                                let mut picked_bone = ui.ctx().data(|d| {
+                                                    d.get_temp::<u32>(selected_bone_key)
+                                                });
+                                                if picked_bone.is_none_or(|bid| {
+                                                    !bone_candidates.iter().any(|(id, _)| *id == bid)
+                                                }) {
+                                                    picked_bone = current_parent_bone
+                                                        .as_ref()
+                                                        .map(|(id, _)| *id)
+                                                        .or_else(|| {
+                                                            bone_candidates.first().map(|(id, _)| *id)
+                                                        });
+                                                }
+                                                let picked_name = picked_bone
+                                                    .and_then(|bid| {
+                                                        bone_candidates
+                                                            .iter()
+                                                            .find(|(id, _)| *id == bid)
+                                                            .map(|(_, nm)| nm.as_str())
+                                                    })
+                                                    .unwrap_or("Select bone...");
+                                                kv_row(ui, split_x, "Target Bone", |ui| {
+                                                    ComboBox::from_id_salt((
+                                                        "node_attach_bone_combo",
+                                                        sel_id,
+                                                    ))
+                                                    .width(ui.available_width().max(48.0))
+                                                    .truncate()
+                                                    .selected_text(picked_name)
+                                                    .show_ui(ui, |ui| {
+                                                        for (bid, bname) in &bone_candidates {
+                                                            if ui
+                                                                .selectable_label(
+                                                                    picked_bone == Some(*bid),
+                                                                    bname,
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                picked_bone = Some(*bid);
+                                                            }
+                                                        }
+                                                    });
+                                                });
+                                                if let Some(bid) = picked_bone {
+                                                    ui.ctx().data_mut(|d| {
+                                                        d.insert_temp(selected_bone_key, bid);
+                                                    });
+                                                    ui.add_space(3.0);
+                                                    let has_detach = current_parent_bone.is_some();
+                                                    let cols = if has_detach { 3.0 } else { 2.0 };
+                                                    let btn_w = ((ui.available_width()
+                                                        - 4.0 * (cols - 1.0))
+                                                        / cols)
+                                                        .max(44.0);
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if ui
+                                                            .add(
+                                                                Button::new(
+                                                                    RichText::new("Keep World")
+                                                                        .size(9.5)
+                                                                        .color(
+                                                                            Palette::TEXT_PRIMARY,
+                                                                        ),
+                                                                )
+                                                                .fill(Palette::BG_SURFACE)
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    Palette::BORDER,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(4))
+                                                                .min_size(vec2(btn_w, 22.0)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pending_attach_bone = Some((bid, false));
+                                                        }
+                                                        if ui
+                                                            .add(
+                                                                Button::new(
+                                                                    RichText::new("Snap Bone")
+                                                                        .size(9.5)
+                                                                        .color(
+                                                                            Palette::TEXT_PRIMARY,
+                                                                        ),
+                                                                )
+                                                                .fill(Palette::BG_SURFACE)
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    Palette::BORDER,
+                                                                ))
+                                                                .corner_radius(CornerRadius::same(4))
+                                                                .min_size(vec2(btn_w, 22.0)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            pending_attach_bone = Some((bid, true));
+                                                        }
+                                                        if has_detach
+                                                            && ui
+                                                                .add(
+                                                                    Button::new(
+                                                                        RichText::new("Detach")
+                                                                            .size(9.5)
+                                                                            .color(
+                                                                                Palette::TEXT_SECONDARY,
+                                                                            ),
+                                                                    )
+                                                                    .fill(Palette::BG_SURFACE)
+                                                                    .stroke(Stroke::new(
+                                                                        1.0_f32,
+                                                                        Palette::BORDER,
+                                                                    ))
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(4),
+                                                                    )
+                                                                    .min_size(vec2(btn_w, 22.0)),
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            pending_detach_bone = true;
+                                                        }
+                                                    });
+                                                }
+                                                t
+                                            },
+                                        ));
+                                    }
+
                                     track.merge(render_identity_section(
                                         ui,
                                         split_x,
@@ -3817,6 +3983,36 @@ pub fn render_properties_card_with_all_assets(
                         studio.dirty = true;
                         studio.bump_scene_revision();
                         studio.log_info(format!("Reparented node #{sel_id}"));
+                    }
+                }
+                if let Some((bone_id, snap_to_bone)) = pending_attach_bone {
+                    studio.push_undo();
+                    if studio
+                        .scene
+                        .attach_node_to_bone(sel_id, bone_id, snap_to_bone)
+                    {
+                        studio.expand_ancestors(sel_id);
+                        studio.dirty = true;
+                        studio.bump_scene_revision();
+                        let mode = if snap_to_bone { "snapped" } else { "kept world" };
+                        studio.log_info(format!("Attached node #{sel_id} to bone #{bone_id} ({mode})"));
+                    }
+                }
+                if pending_detach_bone {
+                    if let Some(env_id) = studio
+                        .scene
+                        .nodes
+                        .iter()
+                        .find(|n| n.kind == NodeKind::Environment)
+                        .map(|n| n.id)
+                    {
+                        studio.push_undo();
+                        if studio.scene.reparent_node(sel_id, env_id) {
+                            studio.expand_ancestors(sel_id);
+                            studio.dirty = true;
+                            studio.bump_scene_revision();
+                            studio.log_info(format!("Detached node #{sel_id} from bone"));
+                        }
                     }
                 }
                 if let Some((title, target, rgb)) = pending_color_picker {
@@ -5197,6 +5393,10 @@ fn render_environment_properties(
                         pp.bloom_enabled = true;
                         t.mark_discrete();
                     }
+                    if ui.button("Auto Exposure").clicked() {
+                        pp.auto_exposure_enabled = true;
+                        t.mark_discrete();
+                    }
                     if ui.button("Vignette").clicked() {
                         pp.vignette_enabled = true;
                         t.mark_discrete();
@@ -5246,23 +5446,72 @@ fn render_fx_cards(
     filter: &str,
 ) -> EditTrack {
     let mut track = EditTrack::default();
-    if pp.bloom_enabled && matches_filter(filter, "Bloom") {
+    if matches_filter(filter, "Bloom") {
         track.merge(fx_card(ui, "Bloom", &mut pp.bloom_enabled, |ui| {
             let mut t = EditTrack::default();
+            kv_row(ui, split_x, "Quality", |ui| {
+                    let labels = ["Low", "Medium", "High"];
+                    let cur = (pp.bloom_quality as usize).min(2);
+                    ComboBox::from_id_salt("pp_bloom_quality_combo")
+                        .width(ui.available_width().max(64.0))
+                        .selected_text(labels[cur])
+                        .show_ui(ui, |ui| {
+                            for (idx, lbl) in labels.iter().enumerate() {
+                                if ui.selectable_label(cur == idx, *lbl).clicked() {
+                                    pp.bloom_quality = idx as u8;
+                                    t.mark_discrete();
+                                }
+                            }
+                        });
+                });
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Intensity",
+                    &mut pp.bloom_intensity,
+                    0.0..=2.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Threshold",
+                    &mut pp.bloom_threshold,
+                    0.1..=4.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Radius",
+                    &mut pp.bloom_radius,
+                    0.5..=2.5,
+                ));
+            t
+        }));
+    }
+    if matches_filter(filter, "Auto Exposure") {
+        track.merge(fx_card(ui, "Auto Exposure", &mut pp.auto_exposure_enabled, |ui| {
+            let mut t = EditTrack::default();
             t.merge(fx_slider(
-                ui,
-                split_x,
-                "Intensity",
-                &mut pp.bloom_intensity,
-                0.0..=2.0,
-            ));
-            t.merge(fx_slider(
-                ui,
-                split_x,
-                "Threshold",
-                &mut pp.bloom_threshold,
-                0.1..=4.0,
-            ));
+                    ui,
+                    split_x,
+                    "Speed",
+                    &mut pp.auto_exposure_speed,
+                    0.2..=8.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Min EV",
+                    &mut pp.auto_exposure_min_ev,
+                    -4.0..=0.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Max EV",
+                    &mut pp.auto_exposure_max_ev,
+                    0.0..=4.0,
+                ));
             t
         }));
     }
@@ -5810,17 +6059,24 @@ fn fx_card(
             ui.set_width(ui.available_width());
             ui.set_max_width(ui.available_width());
             ui.horizontal(|ui| {
-                let title_w = (ui.available_width() - 20.0).max(40.0);
+                let title_w = (ui.available_width() - 24.0).max(40.0);
                 ui.allocate_ui_with_layout(
                     vec2(title_w, 16.0),
                     Layout::left_to_right(Align::Center),
                     |ui| {
+                        if ui.checkbox(enabled, "").changed() {
+                            track.mark_discrete();
+                        }
                         ui.add(
                             Label::new(
                                 RichText::new(title)
                                     .size(10.0)
                                     .strong()
-                                    .color(Palette::TEXT_PRIMARY),
+                                    .color(if *enabled {
+                                        Palette::TEXT_PRIMARY
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    }),
                             )
                             .truncate()
                             .selectable(false),
@@ -5845,8 +6101,10 @@ fn fx_card(
                     }
                 });
             });
-            ui.add_space(2.0);
-            track.merge(body(ui));
+            if *enabled {
+                ui.add_space(2.0);
+                track.merge(body(ui));
+            }
         });
     track
 }

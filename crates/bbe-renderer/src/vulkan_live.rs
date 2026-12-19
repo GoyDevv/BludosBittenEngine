@@ -56,7 +56,8 @@ const GIZMO_MAX_VERTICES: usize = 4096;
 const GIZMO_MAX_INDICES: usize = 16384;
 const BLOOM_MIP_COUNT: usize = 4;
 const BLOOM_UP_COUNT: usize = BLOOM_MIP_COUNT - 1;
-const BLOOM_PASS_SLOTS: usize = BLOOM_MIP_COUNT + BLOOM_UP_COUNT;
+const BLOOM_UP_SET_COUNT: usize = BLOOM_UP_COUNT + 1;
+const BLOOM_PASS_SLOTS: usize = BLOOM_MIP_COUNT + BLOOM_UP_SET_COUNT;
 const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
 const MAX_MATERIAL_SLOTS: usize = 512;
@@ -522,6 +523,13 @@ pub struct LiveSceneParams {
     pub vignette_smoothness: f32,
     pub bloom_intensity: f32,
     pub bloom_threshold: f32,
+    pub bloom_quality: u8,
+    pub bloom_radius: f32,
+    pub auto_exposure_enabled: bool,
+    pub auto_exposure_min_ev: f32,
+    pub auto_exposure_max_ev: f32,
+    pub auto_exposure_speed: f32,
+    pub auto_exposure_reset_seq: u64,
     pub ao_intensity: f32,
     pub ao_radius: f32,
     pub ao_bias: f32,
@@ -611,6 +619,13 @@ impl PartialEq for LiveSceneParams {
             && self.vignette_smoothness == other.vignette_smoothness
             && self.bloom_intensity == other.bloom_intensity
             && self.bloom_threshold == other.bloom_threshold
+            && self.bloom_quality == other.bloom_quality
+            && self.bloom_radius == other.bloom_radius
+            && self.auto_exposure_enabled == other.auto_exposure_enabled
+            && self.auto_exposure_min_ev == other.auto_exposure_min_ev
+            && self.auto_exposure_max_ev == other.auto_exposure_max_ev
+            && self.auto_exposure_speed == other.auto_exposure_speed
+            && self.auto_exposure_reset_seq == other.auto_exposure_reset_seq
             && self.ao_intensity == other.ao_intensity
             && self.ao_radius == other.ao_radius
             && self.ao_bias == other.ao_bias
@@ -682,10 +697,10 @@ impl Default for LiveSceneParams {
             fog_color: [0.68, 0.76, 0.86],
             fog_density: 0.025,
             cast_shadows: true,
-            camera_yaw: 0.0,
-            camera_pitch: 0.14,
-            camera_dist: 8.8,
-            camera_target: [0.0, 0.75, 0.0],
+            camera_yaw: 0.62,
+            camera_pitch: 0.56,
+            camera_dist: 4.8,
+            camera_target: [0.0, 0.5, 0.0],
             gizmo_mode: 0,
             active_gizmo_axis: 0,
             selected_node_id: None,
@@ -706,6 +721,13 @@ impl Default for LiveSceneParams {
             vignette_smoothness: 0.70,
             bloom_intensity: 0.08,
             bloom_threshold: 1.05,
+            bloom_quality: 1,
+            bloom_radius: 1.0,
+            auto_exposure_enabled: true,
+            auto_exposure_min_ev: -1.5,
+            auto_exposure_max_ev: 2.0,
+            auto_exposure_speed: 2.0,
+            auto_exposure_reset_seq: 0,
             ao_intensity: 0.50,
             ao_radius: 0.75,
             ao_bias: 0.03,
@@ -1798,7 +1820,7 @@ pub struct VulkanLiveRenderer {
     particle_bound_views: [vk::ImageView; FRAMES_IN_FLIGHT],
     outline_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     bloom_down_sets: [[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
-    bloom_up_sets: [[vk::DescriptorSet; BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT],
+    bloom_up_sets: [[vk::DescriptorSet; BLOOM_UP_SET_COUNT]; FRAMES_IN_FLIGHT],
     gtao_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     ao_blur_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_march_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -1977,6 +1999,10 @@ pub struct VulkanLiveRenderer {
     packed_skin_version: Option<u64>,
     last_seen_skin_version: u64,
     frame_skin_offsets: HashMap<u32, (u32, u32)>,
+    frame_skin_has_neg_det: HashSet<u32>,
+    adapted_ev: f32,
+    last_ae_reset_seq: u64,
+    last_ae_instant: Instant,
     scratch_skin_palette_data: Vec<[f32; 4]>,
     logged_material_diag: HashSet<String>,
     pending_material_diag: Vec<String>,
@@ -3426,7 +3452,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_COUNT + 24)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 24)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -3471,7 +3497,7 @@ impl VulkanLiveRenderer {
             for _ in 0..BLOOM_MIP_COUNT {
                 alloc_layouts.push(bloom_ds_layout);
             }
-            for _ in 0..BLOOM_UP_COUNT {
+            for _ in 0..BLOOM_UP_SET_COUNT {
                 alloc_layouts.push(bloom_up_ds_layout);
             }
         }
@@ -3499,14 +3525,14 @@ impl VulkanLiveRenderer {
         let vol_march_sets = [sets[12], sets[13]];
         let vol_blur_sets = [sets[14], sets[15]];
         let mut bloom_down_sets = [[vk::DescriptorSet::null(); BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT];
-        let mut bloom_up_sets = [[vk::DescriptorSet::null(); BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT];
+        let mut bloom_up_sets = [[vk::DescriptorSet::null(); BLOOM_UP_SET_COUNT]; FRAMES_IN_FLIGHT];
         let mut cursor = 16usize;
         for fi in 0..FRAMES_IN_FLIGHT {
             for m in 0..BLOOM_MIP_COUNT {
                 bloom_down_sets[fi][m] = sets[cursor];
                 cursor += 1;
             }
-            for m in 0..BLOOM_UP_COUNT {
+            for m in 0..BLOOM_UP_SET_COUNT {
                 bloom_up_sets[fi][m] = sets[cursor];
                 cursor += 1;
             }
@@ -4663,6 +4689,10 @@ impl VulkanLiveRenderer {
             last_uploaded_skin_version: [None; FRAMES_IN_FLIGHT],
             packed_skin_version: None,
             frame_skin_offsets: HashMap::new(),
+            frame_skin_has_neg_det: HashSet::new(),
+            adapted_ev: 1.15,
+            last_ae_reset_seq: 0,
+            last_ae_instant: Instant::now(),
             scratch_skin_palette_data: Vec::with_capacity(BONE_PALETTE_VEC4_CAPACITY),
             baked_sky_params: initial_params.clone(),
             baked_objects: init_prim_objects,
@@ -4934,6 +4964,13 @@ impl VulkanLiveRenderer {
             self.params.vignette_smoothness = params.vignette_smoothness;
             self.params.bloom_intensity = params.bloom_intensity;
             self.params.bloom_threshold = params.bloom_threshold;
+            self.params.bloom_quality = params.bloom_quality;
+            self.params.bloom_radius = params.bloom_radius;
+            self.params.auto_exposure_enabled = params.auto_exposure_enabled;
+            self.params.auto_exposure_min_ev = params.auto_exposure_min_ev;
+            self.params.auto_exposure_max_ev = params.auto_exposure_max_ev;
+            self.params.auto_exposure_speed = params.auto_exposure_speed;
+            self.params.auto_exposure_reset_seq = params.auto_exposure_reset_seq;
             self.params.ao_intensity = params.ao_intensity;
             self.params.ao_radius = params.ao_radius;
             self.params.ao_bias = params.ao_bias;
@@ -5767,6 +5804,13 @@ impl VulkanLiveRenderer {
         let hdr_w = self.hdr_extent.width.max(1) as f32;
         let hdr_h = self.hdr_extent.height.max(1) as f32;
         scene_u.screen_size = [hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h];
+        let ae_now = Instant::now();
+        let ae_dt = ae_now.saturating_duration_since(self.last_ae_instant).as_secs_f32().clamp(0.001, 0.1);
+        self.last_ae_instant = ae_now;
+        if self.params.auto_exposure_reset_seq != self.last_ae_reset_seq {
+            self.last_ae_reset_seq = self.params.auto_exposure_reset_seq;
+            self.adapted_ev = 1.15;
+        }
         let mut postfx_u = build_postfx_uniform(
             &self.params,
             self.hdr_extent,
@@ -5775,6 +5819,17 @@ impl VulkanLiveRenderer {
             self.frame_counter,
             cam_vel,
         );
+        if self.params.auto_exposure_enabled {
+            let target_ev = compute_auto_exposure_target_ev(&self.params);
+            let min_ev = self.params.auto_exposure_min_ev.clamp(-4.0, 0.0);
+            let max_ev = self.params.auto_exposure_max_ev.clamp(min_ev, 4.0);
+            let clamped_target = target_ev.clamp(min_ev, max_ev);
+            let speed = self.params.auto_exposure_speed.clamp(0.2, 8.0);
+            let alpha = 1.0 - (-ae_dt * speed).exp();
+            self.adapted_ev += (clamped_target - self.adapted_ev) * alpha;
+            let adapted_gain = (-self.adapted_ev).exp2().clamp(0.2, 4.0);
+            postfx_u.post_params_a[1] = (postfx_u.post_params_a[1] * adapted_gain).clamp(0.1, 4.0);
+        }
         postfx_u.pre_transform_mat = pre_transform_wgsl_mat2(self.pre_transform);
         write_buffer_data(
             &self.device,
@@ -5834,13 +5889,14 @@ impl VulkanLiveRenderer {
                 build_ao_uniform(&self.params, self.hdr_extent, self.ao_extent, viewport_3d);
             write_buffer_data(&self.device, &self.ao_ubos[fi], std::slice::from_ref(&ao_u))?;
         }
+        let use_compact_bloom = should_use_compact_bloom(self.params.bloom_quality, &self.quirks);
         if run_bloom {
             let bloom_packed = build_bloom_pass_ubo_bytes(
                 &self.params,
                 self.hdr_extent,
                 &self.bloom_extents,
                 [0.0, 0.0, 1.0, 1.0],
-                self.quirks.compact_mobile_bloom(),
+                use_compact_bloom,
             );
             write_buffer_data(&self.device, &self.bloom_ubos[fi], &bloom_packed)?;
         }
@@ -7770,7 +7826,13 @@ impl VulkanLiveRenderer {
                             continue;
                         }
                         let base_cull = obj.effective_cull_mode();
-                        let eff_cull = if flip_winding {
+                        let skin_has_neg_det = obj
+                            .skeleton_id
+                            .map(|sid| self.frame_skin_has_neg_det.contains(&sid))
+                            .unwrap_or(false);
+                        let eff_cull = if skin_has_neg_det {
+                            MaterialCullMode::Disabled
+                        } else if flip_winding {
                             base_cull.flipped_for_negative_scale()
                         } else {
                             base_cull
@@ -8818,7 +8880,7 @@ impl VulkanLiveRenderer {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 10);
                         self.timestamp_pass_written[fi][5] = true;
                     }
-                    let compact_bloom = self.quirks.compact_mobile_bloom();
+                    let compact_bloom = use_compact_bloom;
                     let bloom_down_passes = if compact_bloom {
                         BLOOM_MIP_COUNT - 1
                     } else {
@@ -8866,13 +8928,12 @@ impl VulkanLiveRenderer {
                         self.device.cmd_end_render_pass(cmd);
                     }
 
-                    let bloom_up_passes = if compact_bloom { 1 } else { BLOOM_UP_COUNT };
-                    for step in 0..bloom_up_passes {
-                        let dst_mip = if compact_bloom {
-                            0
-                        } else {
-                            (BLOOM_MIP_COUNT - 2) - step
-                        };
+                    let bloom_up_schedule: &[(usize, usize)] = if compact_bloom {
+                        &[(1, BLOOM_UP_COUNT), (0, BLOOM_UP_COUNT - 1)]
+                    } else {
+                        &[(2, 0), (1, 1), (0, 2)]
+                    };
+                    for &(dst_mip, set_idx) in bloom_up_schedule {
                         let ext = self.bloom_extents[dst_mip];
                         let b_vp = [vk::Viewport {
                             x: 0.0,
@@ -8907,7 +8968,7 @@ impl VulkanLiveRenderer {
                             vk::PipelineBindPoint::GRAPHICS,
                             self.bloom_up_pipeline_layout,
                             0,
-                            &[self.bloom_up_sets[fi][step]],
+                            &[self.bloom_up_sets[fi][set_idx]],
                             &[],
                         );
                         self.device.cmd_draw(cmd, 3, 1, 0, 0);
@@ -9573,6 +9634,30 @@ impl VulkanLiveRenderer {
                 &mut self.scratch_skin_palette_data,
                 &mut self.frame_skin_offsets,
             );
+            self.frame_skin_has_neg_det.clear();
+            for (&sid, &(off, cnt)) in &self.frame_skin_offsets {
+                let start = off as usize;
+                let bones = cnt as usize;
+                let mut has_neg = false;
+                for b in 0..bones {
+                    let i = start + b * 3;
+                    if i + 2 < self.scratch_skin_palette_data.len() {
+                        let r0 = self.scratch_skin_palette_data[i];
+                        let r1 = self.scratch_skin_palette_data[i + 1];
+                        let r2 = self.scratch_skin_palette_data[i + 2];
+                        let c0 = Vec3::new(r0[0], r1[0], r2[0]);
+                        let c1 = Vec3::new(r0[1], r1[1], r2[1]);
+                        let c2 = Vec3::new(r0[2], r1[2], r2[2]);
+                        if c0.dot(c1.cross(c2)) < -1e-5 {
+                            has_neg = true;
+                            break;
+                        }
+                    }
+                }
+                if has_neg {
+                    self.frame_skin_has_neg_det.insert(sid);
+                }
+            }
             self.packed_skin_version = Some(ver);
         }
         if self.last_uploaded_skin_version[fi] != Some(ver) {
@@ -11372,7 +11457,7 @@ fn build_uniforms_with_local_shadows_into(
         params.vignette_intensity.clamp(0.0, 1.0),
         params.vignette_smoothness.clamp(0.05, 1.0),
         params.bloom_intensity.clamp(0.0, 2.5),
-        params.bloom_threshold.clamp(0.1, 3.0),
+        params.bloom_threshold.clamp(0.1, 4.0),
     ];
     let post_params_c = [
         params.ao_intensity.clamp(0.0, 2.0),
@@ -11581,7 +11666,7 @@ fn build_postfx_uniform(
             } else {
                 0.0
             },
-            params.bloom_threshold.clamp(0.1, 3.0),
+            params.bloom_threshold.clamp(0.1, 4.0),
         ],
         post_params_c: [
             params.ao_intensity.clamp(0.0, 2.0),
@@ -11701,16 +11786,54 @@ fn is_object_highlighted(params: &LiveSceneParams, object_id: u64) -> bool {
     params.highlight_selected && params.selected_ids.contains(&object_id)
 }
 
+fn should_use_compact_bloom(bloom_quality: u8, quirks: &DeviceQuirks) -> bool {
+    match bloom_quality {
+        0 => true,
+        2 => false,
+        _ => quirks.compact_mobile_bloom(),
+    }
+}
+
+fn compute_auto_exposure_target_ev(params: &LiveSceneParams) -> f32 {
+    let sun_dir = params.evaluate_celestial().sun_dir.normalize_or_zero();
+    let sun_elev = sun_dir.y.clamp(-0.2, 1.0);
+    let day_factor = ((sun_elev + 0.12) / 0.65).clamp(0.0, 1.0);
+    let cam_pos = params.camera_position();
+    let cam_fwd = (Vec3::from_array(params.camera_target) - cam_pos).normalize_or_zero();
+    let sun_align = cam_fwd.dot(sun_dir).clamp(0.0, 1.0);
+    let sky_view = cam_fwd.y.clamp(-0.5, 1.0) * 0.5 + 0.5;
+    let light_energy = params
+        .lights
+        .iter()
+        .take(8)
+        .map(|l| l.intensity.clamp(0.0, 10.0) * 0.06)
+        .sum::<f32>()
+        .min(1.2);
+    let scene_lum = (0.18 + day_factor * (0.65 + 0.25 * sky_view) + sun_align * day_factor * 0.35 + light_energy)
+        * params.exposure.clamp(0.2, 3.0);
+    (scene_lum.max(0.08) / 0.92).log2()
+}
+
 fn build_bloom_pass_ubo_bytes(
     params: &LiveSceneParams,
     extent: vk::Extent2D,
     bloom_extents: &[vk::Extent2D; BLOOM_MIP_COUNT],
     viewport_uv_min_max: [f32; 4],
-    compact_bloom: bool,
+    _compact_bloom: bool,
 ) -> [u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE] {
     let mut buf = [0u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE];
-    let threshold = params.bloom_threshold.clamp(0.1, 3.0);
-    let knee = 0.5_f32;
+    let threshold = params.bloom_threshold.clamp(0.1, 4.0);
+    let knee = match params.bloom_quality {
+        0 => 0.45_f32,
+        2 => 0.65_f32,
+        _ => 0.55_f32,
+    };
+    let radius_mul = match params.bloom_quality {
+        0 => 0.9_f32,
+        2 => 1.15_f32,
+        _ => 1.0_f32,
+    };
+    let radius = (params.bloom_radius.clamp(0.5, 2.5) * radius_mul).clamp(0.5, 2.5);
     let mut passes = [BloomPassUniform::default(); BLOOM_PASS_SLOTS];
 
     passes[0] = BloomPassUniform {
@@ -11718,7 +11841,7 @@ fn build_bloom_pass_ubo_bytes(
         threshold,
         knee,
         viewport_uv_min_max,
-        pass_flags: [1.0, 1.0, 0.0, 0.0],
+        pass_flags: [1.0, radius, 0.0, 0.0],
     };
     for m in 1..BLOOM_MIP_COUNT {
         let src_ext = bloom_extents[m - 1];
@@ -11727,24 +11850,31 @@ fn build_bloom_pass_ubo_bytes(
             threshold,
             knee,
             viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
-            pass_flags: [0.0, 1.0, 0.0, 0.0],
+            pass_flags: [0.0, radius, 0.0, 0.0],
         };
     }
     for step in 0..BLOOM_UP_COUNT {
-        let src_mip = if compact_bloom && step == 0 {
-            BLOOM_MIP_COUNT - 2
-        } else {
-            (BLOOM_MIP_COUNT - 1) - step
-        };
+        let src_mip = (BLOOM_MIP_COUNT - 1) - step;
         let src_ext = bloom_extents[src_mip];
         passes[BLOOM_MIP_COUNT + step] = BloomPassUniform {
             src_texel_size: [1.0 / src_ext.width.max(1) as f32, 1.0 / src_ext.height.max(1) as f32],
             threshold,
             knee,
             viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
-            pass_flags: [0.0, 1.15, 0.0, 0.0],
+            pass_flags: [0.0, radius, 0.0, 0.0],
         };
     }
+    let compact_src_ext = bloom_extents[BLOOM_MIP_COUNT - 2];
+    passes[BLOOM_MIP_COUNT + BLOOM_UP_COUNT] = BloomPassUniform {
+        src_texel_size: [
+            1.0 / compact_src_ext.width.max(1) as f32,
+            1.0 / compact_src_ext.height.max(1) as f32,
+        ],
+        threshold,
+        knee,
+        viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
+        pass_flags: [0.0, radius, 0.0, 0.0],
+    };
 
     let elem_size = std::mem::size_of::<BloomPassUniform>();
     for (slot, item) in passes.iter().enumerate() {
@@ -11761,7 +11891,7 @@ fn build_bloom_pass_ubo_bytes(
 fn update_multipass_descriptor_sets(
     device: &ash::Device,
     bloom_down_sets: &[[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
-    bloom_up_sets: &[[vk::DescriptorSet; BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT],
+    bloom_up_sets: &[[vk::DescriptorSet; BLOOM_UP_SET_COUNT]; FRAMES_IN_FLIGHT],
     gtao_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     ao_blur_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_march_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -11963,18 +12093,18 @@ fn update_multipass_descriptor_sets(
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
 
-        for step in 0..BLOOM_UP_COUNT {
-            let dst_mip = if compact_bloom && step == 0 {
-                0
+        let _ = compact_bloom;
+        for step in 0..BLOOM_UP_SET_COUNT {
+            let (dst_mip, src_info) = if step == BLOOM_UP_COUNT {
+                (1usize, &bloom_infos[BLOOM_MIP_COUNT - 2])
             } else {
-                (BLOOM_MIP_COUNT - 2) - step
-            };
-            let src_info = if compact_bloom && step == 0 {
-                &bloom_infos[BLOOM_MIP_COUNT - 2]
-            } else if step == 0 {
-                &bloom_infos[BLOOM_MIP_COUNT - 1]
-            } else {
-                &bloom_up_infos[dst_mip + 1]
+                let d = (BLOOM_MIP_COUNT - 2) - step;
+                let s = if step == 0 {
+                    &bloom_infos[BLOOM_MIP_COUNT - 1]
+                } else {
+                    &bloom_up_infos[d + 1]
+                };
+                (d, s)
             };
             let base_info = &bloom_infos[dst_mip];
             let slot = BLOOM_MIP_COUNT + step;
@@ -12032,7 +12162,7 @@ fn create_bloom_pyramid_targets(
     let mut up_fbs = [vk::Framebuffer::null(); BLOOM_UP_COUNT];
 
     for m in 0..BLOOM_MIP_COUNT {
-        let div = 1u32 << (m + 2);
+        let div = 1u32 << (m + 1);
         let w = (extent.width / div).max(1);
         let h = (extent.height / div).max(1);
         let img = create_image(
@@ -15393,6 +15523,7 @@ mod tests {
     #[test]
     fn teleport_focus_to_smoothly_interpolates_target_and_distance() {
         let mut params = LiveSceneParams::default();
+        params.camera_dist = 8.8;
         assert_eq!(params.focus_lerp_speed, 10.0);
         assert!(!params.camera_locked_to_selection);
         assert_eq!(params.focus_target_goal, None);
@@ -16692,7 +16823,7 @@ mod tests {
             "Mali-G68 MC4",
             ash::vk::make_api_version(0, 1, 2, 182),
         );
-        assert!((super::effective_render_scale(1.0, &low) - 0.8).abs() < 1e-6);
+        assert!((super::effective_render_scale(1.0, &low) - 0.9).abs() < 1e-6);
         assert!((super::effective_render_scale(0.75, &low) - 0.75).abs() < 1e-6);
         assert!((super::effective_render_scale(1.0, &mid) - 1.0).abs() < 1e-6);
     }
@@ -16724,8 +16855,9 @@ mod tests {
             [0.0, 0.0, 1.0, 1.0],
             false,
         );
+        let compact_off = (super::BLOOM_MIP_COUNT + super::BLOOM_UP_COUNT) * super::BLOOM_UBO_STRIDE;
         let up0_off = super::BLOOM_MIP_COUNT * super::BLOOM_UBO_STRIDE;
-        let compact_dx = f32::from_le_bytes(compact[up0_off..up0_off + 4].try_into().unwrap());
+        let compact_dx = f32::from_le_bytes(compact[compact_off..compact_off + 4].try_into().unwrap());
         let full_dx = f32::from_le_bytes(full[up0_off..up0_off + 4].try_into().unwrap());
         assert!((compact_dx - (1.0 / 160.0)).abs() < 1e-6);
         assert!((full_dx - (1.0 / 80.0)).abs() < 1e-6);

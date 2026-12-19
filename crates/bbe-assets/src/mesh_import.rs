@@ -2156,6 +2156,21 @@ fn recenter_scene_submesh_pivots(
     }
 }
 
+pub fn slerp_euler_yxz_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let qa = (Quat::from_rotation_y(a[1].to_radians())
+        * Quat::from_rotation_x(a[0].to_radians())
+        * Quat::from_rotation_z(a[2].to_radians()))
+    .normalize();
+    let mut qb = (Quat::from_rotation_y(b[1].to_radians())
+        * Quat::from_rotation_x(b[0].to_radians())
+        * Quat::from_rotation_z(b[2].to_radians()))
+    .normalize();
+    if qa.dot(qb) < 0.0 {
+        qb = -qb;
+    }
+    quat_to_euler_yxz_deg(qa.slerp(qb, t.clamp(0.0, 1.0)).normalize())
+}
+
 fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
     let n = if q.length_squared() > 1e-12 {
         q.normalize()
@@ -5310,22 +5325,14 @@ fn apply_gltf_bind_pose_skinning(
         }
     }
 
-    let mut neg_tris = 0usize;
-    let mut total_tris = 0usize;
-    for tri in indices.chunks_exact(3) {
-        total_tris += 1;
+    for tri in indices.chunks_exact_mut(3) {
         let mut neg_count = 0usize;
-        for &idx in tri {
+        for &idx in tri.iter() {
             if neg_det_verts.get(idx as usize).copied().unwrap_or(false) {
                 neg_count += 1;
             }
         }
         if neg_count >= 2 {
-            neg_tris += 1;
-        }
-    }
-    if total_tris > 0 && neg_tris * 2 > total_tris {
-        for tri in indices.chunks_exact_mut(3) {
             tri.swap(1, 2);
         }
     }

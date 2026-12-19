@@ -36,6 +36,11 @@ pub struct AnimatorState {
     pub pending_save_named: Option<String>,
     pub last_evaluated_frame: Option<f32>,
     pub last_evaluated_clip_id: Option<String>,
+    pub pose_dirty: bool,
+    pub track_scroll_y: f32,
+    pub curves_channel: u8,
+    pub rename_clip_open: bool,
+    pub rename_clip_buf: String,
 }
 
 impl Default for AnimatorState {
@@ -60,6 +65,11 @@ impl Default for AnimatorState {
             pending_save_named: None,
             last_evaluated_frame: None,
             last_evaluated_clip_id: None,
+            pose_dirty: false,
+            track_scroll_y: 0.0,
+            curves_channel: 1,
+            rename_clip_open: false,
+            rename_clip_buf: String::new(),
         }
     }
 }
@@ -67,6 +77,12 @@ impl Default for AnimatorState {
 impl AnimatorState {
     pub fn current_frame_u32(&self) -> u32 {
         self.current_frame.round().max(0.0) as u32
+    }
+
+    pub fn take_pose_dirty(&mut self) -> bool {
+        let was = self.pose_dirty;
+        self.pose_dirty = false;
+        was
     }
 
     pub fn tick(&mut self, dt_secs: f32, fps: u32, frame_count: u32) -> bool {
@@ -221,6 +237,9 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
 
     studio.animator.last_evaluated_frame = Some(frame);
     studio.animator.last_evaluated_clip_id = Some(clip_id);
+    if applied {
+        studio.animator.pose_dirty = true;
+    }
     if non_bone_modified {
         studio.bump_scene_revision();
     }
@@ -428,9 +447,12 @@ pub fn render_animator_panel(
                 let mut pending_new_clip = false;
                 let mut pending_switch_clip: Option<String> = None;
                 let mut pending_delete_clip = false;
+                let mut pending_rename_clip: Option<String> = None;
+                let mut pending_load_anim_path: Option<std::path::PathBuf> = None;
                 let mut pending_undo = false;
                 let mut pending_redo = false;
                 let mut pending_select_node: Option<u32> = None;
+                let mut pushed_undo_for_drag = false;
 
                 let cur_f = studio.animator.current_frame_u32();
 
@@ -514,6 +536,17 @@ pub fn render_animator_panel(
                                                     }
                                                     if ui
                                                         .button(format!(
+                                                            "{} Rename Clip",
+                                                            icons::PEN_TOOL
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        studio.animator.rename_clip_open = true;
+                                                        studio.animator.rename_clip_buf =
+                                                            clip_clone.name.clone();
+                                                    }
+                                                    if ui
+                                                        .button(format!(
                                                             "{} Save .anim",
                                                             icons::SAVE
                                                         ))
@@ -521,6 +554,42 @@ pub fn render_animator_panel(
                                                     {
                                                         studio.animator.pending_save_named =
                                                             Some(clip_clone.name.clone());
+                                                    }
+                                                    if let Some(proj) = studio.active_project.as_ref() {
+                                                        let anim_dir = studio.storage.animations_dir(proj);
+                                                        let mut saved_files: Vec<std::path::PathBuf> =
+                                                            std::fs::read_dir(&anim_dir)
+                                                                .ok()
+                                                                .into_iter()
+                                                                .flatten()
+                                                                .flatten()
+                                                                .map(|e| e.path())
+                                                                .filter(|path| {
+                                                                    path.extension()
+                                                                        .and_then(|e| e.to_str())
+                                                                        .is_some_and(|e| {
+                                                                            e.eq_ignore_ascii_case("anim")
+                                                                        })
+                                                                })
+                                                                .collect();
+                                                        saved_files.sort();
+                                                        if !saved_files.is_empty() {
+                                                            ui.separator();
+                                                            ui.label(
+                                                                RichText::new("Load .anim")
+                                                                    .size(9.5)
+                                                                    .color(AnimPalette::TEXT_MUTED),
+                                                            );
+                                                            for fpath in saved_files.into_iter().take(12) {
+                                                                let fname = fpath
+                                                                    .file_name()
+                                                                    .and_then(|n| n.to_str())
+                                                                    .unwrap_or("clip.anim");
+                                                                if ui.button(format!("{} {fname}", icons::FOLDER_OPEN)).clicked() {
+                                                                    pending_load_anim_path = Some(fpath);
+                                                                }
+                                                            }
+                                                        }
                                                     }
                                                     if clip_names.len() > 1
                                                         && ui
@@ -1090,9 +1159,68 @@ pub fn render_animator_panel(
                         );
 
                         if studio.animator.view_mode == AnimatorViewMode::Curves {
+                            let curve_bar_h = 22.0;
+                            let curve_bar = Rect::from_min_max(
+                                pos2(right_rect.left() + 6.0, body_rect.top() + 3.0),
+                                pos2(right_rect.right() - 6.0, body_rect.top() + curve_bar_h),
+                            );
+                            let ch_labels = ["Pos", "Rot", "Scale"];
+                            for (ci, clbl) in ch_labels.iter().enumerate() {
+                                let bx0 = curve_bar.left() + (ci as f32) * 44.0;
+                                let brect = Rect::from_min_max(
+                                    pos2(bx0, curve_bar.top()),
+                                    pos2(bx0 + 40.0, curve_bar.bottom()),
+                                );
+                                let active = studio.animator.curves_channel == ci as u8;
+                                let resp = ui.interact(
+                                    brect,
+                                    Id::new(("bbe_anim_curve_ch", ci)),
+                                    Sense::click(),
+                                );
+                                if resp.clicked() {
+                                    studio.animator.curves_channel = ci as u8;
+                                }
+                                painter.rect_filled(
+                                    brect,
+                                    CornerRadius::same(5),
+                                    if active {
+                                        AnimPalette::PILL_ACTIVE_BG
+                                    } else {
+                                        AnimPalette::PILL_BG
+                                    },
+                                );
+                                painter.text(
+                                    brect.center(),
+                                    Align2::CENTER_CENTER,
+                                    *clbl,
+                                    FontId::proportional(9.5),
+                                    if active {
+                                        AnimPalette::PILL_ACTIVE_TEXT
+                                    } else {
+                                        AnimPalette::PILL_TEXT
+                                    },
+                                );
+                            }
+                            let axis_colors = [
+                                Color32::from_rgb(224, 108, 117),
+                                Color32::from_rgb(152, 195, 121),
+                                Color32::from_rgb(97, 175, 239),
+                            ];
+                            let axis_names = ["X", "Y", "Z"];
+                            for ai in 0..3 {
+                                let lx = curve_bar.right() - 54.0 + (ai as f32) * 18.0;
+                                painter.text(
+                                    pos2(lx, curve_bar.center().y),
+                                    Align2::LEFT_CENTER,
+                                    axis_names[ai],
+                                    FontId::proportional(9.5),
+                                    axis_colors[ai],
+                                );
+                            }
+
                             let curve_area = Rect::from_min_max(
-                                pos2(right_rect.left() + pad_x, body_rect.top() + 12.0),
-                                pos2(right_rect.right() - pad_x, body_rect.bottom() - 12.0),
+                                pos2(right_rect.left() + pad_x, body_rect.top() + curve_bar_h + 6.0),
+                                pos2(right_rect.right() - pad_x, body_rect.bottom() - 10.0),
                             );
                             painter.line_segment(
                                 [
@@ -1107,55 +1235,71 @@ pub fn render_animator_panel(
                                 .unwrap_or(0)
                                 .min(clip_clone.tracks.len().saturating_sub(1));
                             if let Some(tr) = clip_clone.tracks.get(tr_idx) {
-                                let colors = [
-                                    Color32::from_rgb(230, 234, 242),
-                                    Color32::from_rgb(166, 174, 190),
-                                    Color32::from_rgb(108, 115, 132),
-                                ];
+                                let pick_ch = |k: &AnimKeyframeData| -> [f32; 3] {
+                                    match studio.animator.curves_channel {
+                                        0 => k.position,
+                                        1 => k.rotation_deg,
+                                        _ => k.scale,
+                                    }
+                                };
                                 let mut max_abs = 1.0_f32;
                                 for k in &tr.keyframes {
+                                    let v = pick_ch(k);
                                     for c in 0..3 {
-                                        max_abs = max_abs.max(k.position[c].abs());
+                                        max_abs = max_abs.max(v[c].abs());
                                     }
                                 }
+                                let curve_painter = ui.painter_at(curve_area.expand(6.0));
                                 for axis in 0..3 {
                                     let mut pts = Vec::new();
-                                    let steps = 48usize;
+                                    let steps = 64usize;
                                     for s in 0..=steps {
                                         let frac = s as f32 / steps as f32;
                                         let f = view_start + frac * (view_end - view_start);
-                                        if let Some((pos, _, _)) = tr.sample_at_frame(f) {
-                                            let norm_y = (pos[axis] / max_abs).clamp(-1.0, 1.0);
+                                        if let Some((pos, rot, scl)) = tr.sample_at_frame(f) {
+                                            let v = match studio.animator.curves_channel {
+                                                0 => pos,
+                                                1 => rot,
+                                                _ => scl,
+                                            };
+                                            let norm_y = (v[axis] / max_abs).clamp(-1.0, 1.0);
                                             let py = curve_area.center().y
                                                 - norm_y * (curve_area.height() * 0.44);
                                             pts.push(pos2(frame_to_x(f), py));
                                         }
                                     }
                                     if pts.len() >= 2 {
-                                        painter.add(egui::Shape::line(
+                                        curve_painter.add(egui::Shape::line(
                                             pts,
-                                            Stroke::new(1.5_f32, colors[axis]),
+                                            Stroke::new(1.5_f32, axis_colors[axis]),
                                         ));
                                     }
                                 }
                                 for k in &tr.keyframes {
                                     let kx = frame_to_x(k.frame as f32);
-                                    let norm_y = (k.position[0] / max_abs).clamp(-1.0, 1.0);
-                                    let ky = curve_area.center().y
-                                        - norm_y * (curve_area.height() * 0.44);
+                                    if kx < curve_area.left() - 2.0 || kx > curve_area.right() + 2.0
+                                    {
+                                        continue;
+                                    }
+                                    let v = pick_ch(k);
                                     let is_sel =
                                         studio.animator.selected_keyframe == Some((tr_idx, k.frame));
-                                    draw_diamond(
-                                        &painter,
-                                        pos2(kx, ky),
-                                        4.5,
-                                        if is_sel {
-                                            AnimPalette::DIAMOND_SELECTED
-                                        } else {
-                                            AnimPalette::DIAMOND_IDLE
-                                        },
-                                        Stroke::NONE,
-                                    );
+                                    for axis in 0..3 {
+                                        let norm_y = (v[axis] / max_abs).clamp(-1.0, 1.0);
+                                        let ky = curve_area.center().y
+                                            - norm_y * (curve_area.height() * 0.44);
+                                        draw_diamond(
+                                            &curve_painter,
+                                            pos2(kx, ky),
+                                            if is_sel { 4.8 } else { 3.8 },
+                                            if is_sel {
+                                                AnimPalette::DIAMOND_SELECTED
+                                            } else {
+                                                axis_colors[axis]
+                                            },
+                                            Stroke::NONE,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -1174,8 +1318,12 @@ pub fn render_animator_panel(
                             CornerRadius::same(6),
                             AnimPalette::PILL_BG,
                         );
-                        painter.text(
-                            pos2(summary_row_rect.left() + 8.0, summary_y),
+                        let summary_clip = Rect::from_min_max(
+                            pos2(summary_row_rect.left() + 6.0, summary_row_rect.top()),
+                            pos2(summary_row_rect.right() - 28.0, summary_row_rect.bottom()),
+                        );
+                        ui.painter_at(summary_clip).text(
+                            pos2(summary_clip.left() + 2.0, summary_y),
                             Align2::LEFT_CENTER,
                             format!("Summary ({rig_name})"),
                             FontId::proportional(10.0),
@@ -1183,14 +1331,16 @@ pub fn render_animator_panel(
                         );
 
                         let add_track_rect = Rect::from_center_size(
-                            pos2(summary_row_rect.right() - 12.0, summary_y),
-                            vec2(20.0, 20.0),
+                            pos2(summary_row_rect.right() - 13.0, summary_y),
+                            vec2(22.0, 22.0),
                         );
-                        let add_track_resp = ui.interact(
-                            add_track_rect,
-                            Id::new("bbe_anim_add_track_btn"),
-                            Sense::click(),
-                        );
+                        let add_track_resp = ui
+                            .interact(
+                                add_track_rect,
+                                Id::new("bbe_anim_add_track_btn"),
+                                Sense::click(),
+                            )
+                            .on_hover_text("Add selected bone or attached prop as track");
                         painter.rect_filled(
                             add_track_rect,
                             CornerRadius::same(5),
@@ -1264,18 +1414,48 @@ pub fn render_animator_panel(
                         let mut remove_track_idx: Option<usize> = None;
                         let mut keyframe_move: Option<(usize, u32, u32)> = None;
                         let tracks_top = body_rect.top() + row_h;
-                        let max_visible_rows =
-                            ((body_left_rect.bottom() - tracks_top) / row_h).floor().max(0.0)
-                                as usize;
+                        let tracks_clip_rect = Rect::from_min_max(
+                            pos2(full_rect.left(), tracks_top),
+                            full_rect.max,
+                        );
+                        let left_tracks_rect = Rect::from_min_max(
+                            pos2(left_rect.left(), tracks_top),
+                            pos2(left_rect.right(), body_left_rect.bottom()),
+                        );
+                        let visible_h = (body_left_rect.bottom() - tracks_top).max(0.0);
+                        let total_tracks_h = (clip_clone.tracks.len() as f32) * row_h;
+                        let max_scroll_y = (total_tracks_h - visible_h).max(0.0);
 
-                        for (t_idx, tr) in clip_clone
-                            .tracks
-                            .iter()
-                            .enumerate()
-                            .take(max_visible_rows)
-                        {
-                            let y0 = tracks_top + (t_idx as f32) * row_h;
+                        let hover_pos = ui.ctx().input(|i| i.pointer.hover_pos());
+                        if hover_pos.is_some_and(|p| tracks_clip_rect.contains(p)) {
+                            let wheel_dy = ui.ctx().input(|i| i.raw_scroll_delta.y);
+                            if wheel_dy.abs() > 0.01 {
+                                studio.animator.track_scroll_y =
+                                    (studio.animator.track_scroll_y - wheel_dy)
+                                        .clamp(0.0, max_scroll_y);
+                            }
+                        }
+                        let left_scroll_resp = ui.interact(
+                            left_tracks_rect,
+                            Id::new("bbe_anim_tracks_vscroll"),
+                            Sense::drag(),
+                        );
+                        if left_scroll_resp.dragged() {
+                            studio.animator.track_scroll_y = (studio.animator.track_scroll_y
+                                - left_scroll_resp.drag_delta().y)
+                                .clamp(0.0, max_scroll_y);
+                        }
+                        studio.animator.track_scroll_y =
+                            studio.animator.track_scroll_y.clamp(0.0, max_scroll_y);
+
+                        let tracks_painter = ui.painter_at(tracks_clip_rect);
+                        for (t_idx, tr) in clip_clone.tracks.iter().enumerate() {
+                            let y0 = tracks_top + (t_idx as f32) * row_h
+                                - studio.animator.track_scroll_y;
                             let y1 = y0 + row_h;
+                            if y1 < tracks_top || y0 > body_left_rect.bottom() {
+                                continue;
+                            }
                             let cy = (y0 + y1) * 0.5;
                             let is_sel_row = studio.animator.selected_track_idx == Some(t_idx);
 
@@ -1284,12 +1464,12 @@ pub fn render_animator_panel(
                                 pos2(full_rect.right() - 4.0, y1 - 1.0),
                             );
                             if is_sel_row {
-                                painter.rect_filled(
+                                tracks_painter.rect_filled(
                                     full_row_rect,
                                     CornerRadius::same(5),
                                     AnimPalette::ROW_SELECTED_BG,
                                 );
-                                painter.rect_stroke(
+                                tracks_painter.rect_stroke(
                                     full_row_rect,
                                     CornerRadius::same(5),
                                     Stroke::new(1.0_f32, AnimPalette::ROW_SELECTED_BORDER),
@@ -1298,74 +1478,116 @@ pub fn render_animator_panel(
                             }
 
                             let left_row_rect = Rect::from_min_max(
-                                pos2(left_rect.left() + 4.0, y0),
-                                pos2(left_rect.right() - 24.0, y1),
+                                pos2(left_rect.left() + 4.0, y0.max(tracks_top)),
+                                pos2(left_rect.right() - 28.0, y1.min(body_left_rect.bottom())),
                             );
-                            let row_resp = ui.interact(
-                                left_row_rect,
-                                Id::new(("bbe_anim_track_row", t_idx)),
-                                Sense::click(),
-                            );
-                            if row_resp.clicked() {
-                                studio.animator.selected_track_idx = Some(t_idx);
-                                if let Some(tid) = tr.target_node_id {
-                                    pending_select_node = Some(tid);
+                            if left_row_rect.height() >= 6.0 {
+                                let row_resp = ui.interact(
+                                    left_row_rect,
+                                    Id::new(("bbe_anim_track_row", t_idx)),
+                                    Sense::click(),
+                                );
+                                if row_resp.clicked() {
+                                    studio.animator.selected_track_idx = Some(t_idx);
+                                    if let Some(tid) = tr.target_node_id {
+                                        pending_select_node = Some(tid);
+                                    }
                                 }
                             }
 
                             let chevron = if t_idx == 0 {
-                                format!("{}  ", icons::CHEVRON_DOWN)
+                                format!("{} ", icons::CHEVRON_DOWN)
                             } else {
-                                "    ".to_string()
+                                "  ".to_string()
                             };
-                            painter.text(
-                                pos2(left_row_rect.left() + 6.0, cy),
-                                Align2::LEFT_CENTER,
-                                format!("{chevron}{}", tr.target_name),
-                                FontId::proportional(10.5),
-                                if is_sel_row {
-                                    AnimPalette::TEXT_PRIMARY
-                                } else {
-                                    AnimPalette::PILL_TEXT
-                                },
+                            let label_clip = Rect::from_min_max(
+                                pos2(left_rect.left() + 6.0, y0.max(tracks_top)),
+                                pos2(left_rect.right() - 28.0, y1.min(body_left_rect.bottom())),
                             );
+                            if label_clip.height() >= 4.0 && label_clip.width() >= 12.0 {
+                                let label_painter = ui.painter_at(label_clip);
+                                let font = FontId::proportional(10.0);
+                                let full_txt = format!("{chevron}{}", tr.target_name);
+                                let avail_w = (label_clip.width() - 4.0).max(12.0);
+                                let display_txt = {
+                                    let galley = label_painter.layout_no_wrap(
+                                        full_txt.clone(),
+                                        font.clone(),
+                                        AnimPalette::TEXT_PRIMARY,
+                                    );
+                                    if galley.size().x <= avail_w {
+                                        full_txt
+                                    } else {
+                                        let mut s = full_txt;
+                                        while s.chars().count() > 4 {
+                                            s.pop();
+                                            let cand = format!("{s}…");
+                                            let g = label_painter.layout_no_wrap(
+                                                cand.clone(),
+                                                font.clone(),
+                                                AnimPalette::TEXT_PRIMARY,
+                                            );
+                                            if g.size().x <= avail_w {
+                                                s = cand;
+                                                break;
+                                            }
+                                        }
+                                        s
+                                    }
+                                };
+                                label_painter.text(
+                                    pos2(label_clip.left() + 2.0, cy),
+                                    Align2::LEFT_CENTER,
+                                    display_txt,
+                                    font,
+                                    if is_sel_row {
+                                        AnimPalette::TEXT_PRIMARY
+                                    } else {
+                                        AnimPalette::PILL_TEXT
+                                    },
+                                );
+                            }
 
                             let menu_rect = Rect::from_center_size(
-                                pos2(left_rect.right() - 14.0, cy),
-                                vec2(18.0, 18.0),
-                            );
-                            let menu_resp = ui.interact(
-                                menu_rect,
-                                Id::new(("bbe_anim_track_menu_btn", t_idx)),
-                                Sense::click(),
-                            );
-                            painter.text(
-                                menu_rect.center(),
-                                Align2::CENTER_CENTER,
-                                "•••",
-                                FontId::proportional(9.5),
-                                AnimPalette::TEXT_MUTED,
-                            );
-                            let row_popup_id = ui.make_persistent_id(("bbe_anim_row_pop", t_idx));
-                            if menu_resp.clicked() {
-                                studio.animator.selected_track_idx = Some(t_idx);
-                                ui.memory_mut(|m| m.toggle_popup(row_popup_id));
+                                pos2(left_rect.right() - 15.0, cy),
+                                vec2(24.0, 24.0),
+                            )
+                            .intersect(left_tracks_rect);
+                            if menu_rect.height() >= 8.0 {
+                                let menu_resp = ui.interact(
+                                    menu_rect,
+                                    Id::new(("bbe_anim_track_menu_btn", t_idx)),
+                                    Sense::click(),
+                                );
+                                tracks_painter.text(
+                                    pos2(left_rect.right() - 15.0, cy),
+                                    Align2::CENTER_CENTER,
+                                    "•••",
+                                    FontId::proportional(9.5),
+                                    AnimPalette::TEXT_MUTED,
+                                );
+                                let row_popup_id =
+                                    ui.make_persistent_id(("bbe_anim_row_pop", t_idx));
+                                if menu_resp.clicked() {
+                                    studio.animator.selected_track_idx = Some(t_idx);
+                                    ui.memory_mut(|m| m.toggle_popup(row_popup_id));
+                                }
+                                egui::popup_below_widget(
+                                    ui,
+                                    row_popup_id,
+                                    &menu_resp,
+                                    PopupCloseBehavior::CloseOnClick,
+                                    |ui| {
+                                        ui.set_min_width(126.0);
+                                        if ui.button("Delete Track").clicked() {
+                                            remove_track_idx = Some(t_idx);
+                                        }
+                                    },
+                                );
                             }
-                            egui::popup_below_widget(
-                                ui,
-                                row_popup_id,
-                                &menu_resp,
-                                PopupCloseBehavior::CloseOnClick,
-                                |ui| {
-                                    ui.set_min_width(126.0);
-                                    if ui.button("Delete Track").clicked() {
-                                        remove_track_idx = Some(t_idx);
-                                    }
-                                },
-                            );
 
                             if studio.animator.view_mode == AnimatorViewMode::DopeSheet {
-                                painter.line_segment(
+                                tracks_painter.line_segment(
                                     [pos2(right_rect.left(), y1), pos2(right_rect.right(), y1)],
                                     Stroke::new(1.0_f32, AnimPalette::GRID_LINE),
                                 );
@@ -1379,40 +1601,44 @@ pub fn render_animator_panel(
                                     let is_sel_kf = studio.animator.selected_keyframe
                                         == Some((t_idx, kf.frame));
                                     let kf_hit =
-                                        Rect::from_center_size(pos2(kx, cy), vec2(16.0, 18.0));
-                                    let kf_resp = ui.interact(
-                                        kf_hit,
-                                        Id::new(("bbe_anim_kf", t_idx, kf.frame)),
-                                        Sense::click_and_drag(),
-                                    );
-                                    if kf_resp.clicked() {
-                                        studio.animator.selected_track_idx = Some(t_idx);
-                                        studio.animator.selected_keyframe =
-                                            Some((t_idx, kf.frame));
-                                        studio.animator.current_frame = kf.frame as f32;
-                                        pose_needs_eval = true;
-                                    }
-                                    if kf_resp.drag_started() {
-                                        studio.animator.selected_track_idx = Some(t_idx);
-                                        studio.animator.selected_keyframe =
-                                            Some((t_idx, kf.frame));
-                                        studio.animator.dragging_keyframe =
-                                            Some((t_idx, kf.frame));
-                                    }
-                                    if kf_resp.dragged() {
-                                        if let Some(p) = kf_resp.interact_pointer_pos() {
-                                            let new_f = x_to_frame(p.x).round() as u32;
-                                            if new_f != kf.frame {
-                                                keyframe_move = Some((t_idx, kf.frame, new_f));
+                                        Rect::from_center_size(pos2(kx, cy), vec2(24.0, 24.0))
+                                            .intersect(tracks_clip_rect);
+                                    if kf_hit.height() >= 8.0 {
+                                        let kf_resp = ui.interact(
+                                            kf_hit,
+                                            Id::new(("bbe_anim_kf", t_idx, kf.frame)),
+                                            Sense::click_and_drag(),
+                                        );
+                                        if kf_resp.clicked() {
+                                            studio.animator.selected_track_idx = Some(t_idx);
+                                            studio.animator.selected_keyframe =
+                                                Some((t_idx, kf.frame));
+                                            studio.animator.current_frame = kf.frame as f32;
+                                            pose_needs_eval = true;
+                                        }
+                                        if kf_resp.drag_started() {
+                                            studio.animator.selected_track_idx = Some(t_idx);
+                                            studio.animator.selected_keyframe =
+                                                Some((t_idx, kf.frame));
+                                            studio.animator.dragging_keyframe =
+                                                Some((t_idx, kf.frame));
+                                            pushed_undo_for_drag = true;
+                                        }
+                                        if kf_resp.dragged() {
+                                            if let Some(p) = kf_resp.interact_pointer_pos() {
+                                                let new_f = x_to_frame(p.x).round() as u32;
+                                                if new_f != kf.frame {
+                                                    keyframe_move = Some((t_idx, kf.frame, new_f));
+                                                }
                                             }
                                         }
-                                    }
-                                    if kf_resp.drag_stopped() {
-                                        studio.animator.dragging_keyframe = None;
+                                        if kf_resp.drag_stopped() {
+                                            studio.animator.dragging_keyframe = None;
+                                        }
                                     }
 
                                     draw_diamond(
-                                        &painter,
+                                        &tracks_painter,
                                         pos2(kx, cy),
                                         if is_sel_kf { 5.4 } else { 4.6 },
                                         if is_sel_kf {
@@ -1424,6 +1650,22 @@ pub fn render_animator_panel(
                                     );
                                 }
                             }
+                        }
+
+                        if max_scroll_y > 0.5 && visible_h > 12.0 {
+                            let thumb_frac = (visible_h / total_tracks_h.max(1.0)).clamp(0.12, 1.0);
+                            let thumb_h = (visible_h * thumb_frac).max(16.0);
+                            let scroll_frac = studio.animator.track_scroll_y / max_scroll_y;
+                            let thumb_y = tracks_top + scroll_frac * (visible_h - thumb_h);
+                            let sb_rect = Rect::from_min_max(
+                                pos2(left_rect.right() - 4.0, thumb_y + 1.0),
+                                pos2(left_rect.right() - 1.5, thumb_y + thumb_h - 1.0),
+                            );
+                            tracks_painter.rect_filled(
+                                sb_rect,
+                                CornerRadius::same(2),
+                                Color32::from_rgb(76, 82, 98),
+                            );
                         }
 
                         if let Some(rm_idx) = remove_track_idx {
@@ -1552,6 +1794,35 @@ pub fn render_animator_panel(
                     );
                 });
 
+                if studio.animator.rename_clip_open {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Rename:")
+                                .size(10.0)
+                                .color(AnimPalette::TEXT_MUTED),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut studio.animator.rename_clip_buf)
+                                .desired_width(140.0),
+                        );
+                        if pill_btn(ui, "Apply", true, 48.0, 22.0).clicked() {
+                            let trimmed = studio.animator.rename_clip_buf.trim().to_string();
+                            if !trimmed.is_empty() {
+                                pending_rename_clip = Some(trimmed);
+                            }
+                            studio.animator.rename_clip_open = false;
+                        }
+                        if pill_btn(ui, "Cancel", false, 48.0, 22.0).clicked() {
+                            studio.animator.rename_clip_open = false;
+                        }
+                    });
+                }
+
+                if pushed_undo_for_drag || (clip_modified && studio.animator.dragging_keyframe.is_none()) {
+                    studio.push_undo();
+                }
+
                 if clip_modified {
                     if let Some(player) = studio.scene.node_by_id_mut(player_id) {
                         if let Some(slot) = player.animation_player.clips.get_mut(active_clip_idx) {
@@ -1562,6 +1833,54 @@ pub fn render_animator_panel(
                     studio.animator.pending_save_temp = true;
                     studio.dirty = true;
                     studio.bump_scene_revision();
+                }
+
+                if let Some(new_name) = pending_rename_clip {
+                    studio.push_undo();
+                    if let Some(player) = studio.scene.node_by_id_mut(player_id) {
+                        if let Some(slot) = player.animation_player.clips.get_mut(active_clip_idx) {
+                            slot.name = new_name.clone();
+                        }
+                        player.animation_player.active_clip = new_name.clone();
+                        studio.animator.pending_save_temp = true;
+                        studio.dirty = true;
+                        studio.bump_scene_revision();
+                        studio.log_info(format!("Renamed animation clip to '{new_name}'"));
+                    }
+                }
+
+                if let Some(anim_path) = pending_load_anim_path {
+                    match AnimationClipEntry::load_anim_file(&anim_path) {
+                        Ok(mut loaded) => {
+                            studio.push_undo();
+                            if loaded.id.trim().is_empty() {
+                                loaded.id = studio.scene.generate_unique_anim_id();
+                            }
+                            let loaded_name = loaded.name.clone();
+                            if let Some(player) = studio.scene.node_by_id_mut(player_id) {
+                                if let Some(existing) = player
+                                    .animation_player
+                                    .clips
+                                    .iter_mut()
+                                    .find(|c| c.name == loaded_name)
+                                {
+                                    *existing = loaded;
+                                } else {
+                                    player.animation_player.clips.push(loaded);
+                                }
+                                player.animation_player.active_clip = loaded_name.clone();
+                                studio.animator.current_frame = 0.0;
+                                studio.animator.selected_keyframe = None;
+                                studio.dirty = true;
+                                studio.bump_scene_revision();
+                                pose_needs_eval = true;
+                                studio.log_info(format!("Loaded animation '{loaded_name}'"));
+                            }
+                        }
+                        Err(err) => {
+                            studio.log_error(format!("Failed to load .anim: {err}"));
+                        }
+                    }
                 }
 
                 if pending_new_clip {

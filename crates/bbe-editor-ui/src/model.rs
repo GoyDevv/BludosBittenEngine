@@ -1429,9 +1429,10 @@ impl AnimTrackData {
                         u[2] + (v[2] - u[2]) * t,
                     ]
                 };
+                let rot = slerp_euler_yxz_deg(a.rotation_deg, b.rotation_deg, t);
                 return Some((
                     lerp3(a.position, b.position),
-                    lerp3(a.rotation_deg, b.rotation_deg),
+                    rot,
                     lerp3(a.scale, b.scale),
                 ));
             }
@@ -2749,6 +2750,18 @@ pub struct PostProcessSettings {
     pub bloom_enabled: bool,
     pub bloom_intensity: f32,
     pub bloom_threshold: f32,
+    #[serde(default = "default_bloom_quality")]
+    pub bloom_quality: u8,
+    #[serde(default = "default_bloom_radius")]
+    pub bloom_radius: f32,
+    #[serde(default = "default_auto_exposure_enabled")]
+    pub auto_exposure_enabled: bool,
+    #[serde(default = "default_auto_exposure_min_ev")]
+    pub auto_exposure_min_ev: f32,
+    #[serde(default = "default_auto_exposure_max_ev")]
+    pub auto_exposure_max_ev: f32,
+    #[serde(default = "default_auto_exposure_speed")]
+    pub auto_exposure_speed: f32,
     pub vignette_enabled: bool,
     pub vignette_intensity: f32,
     pub vignette_smoothness: f32,
@@ -2789,8 +2802,14 @@ impl Default for PostProcessSettings {
             bloom_enabled: true,
             bloom_intensity: 0.25,
             bloom_threshold: 0.90,
-            vignette_enabled: false,
-            vignette_intensity: 0.12,
+            bloom_quality: default_bloom_quality(),
+            bloom_radius: default_bloom_radius(),
+            auto_exposure_enabled: default_auto_exposure_enabled(),
+            auto_exposure_min_ev: default_auto_exposure_min_ev(),
+            auto_exposure_max_ev: default_auto_exposure_max_ev(),
+            auto_exposure_speed: default_auto_exposure_speed(),
+            vignette_enabled: true,
+            vignette_intensity: 0.16,
             vignette_smoothness: 0.68,
             ao_enabled: true,
             ao_intensity: 0.65,
@@ -2815,6 +2834,30 @@ impl Default for PostProcessSettings {
             custom_passes: Vec::new(),
         }
     }
+}
+
+fn default_bloom_quality() -> u8 {
+    1
+}
+
+fn default_bloom_radius() -> f32 {
+    1.0
+}
+
+fn default_auto_exposure_enabled() -> bool {
+    true
+}
+
+fn default_auto_exposure_min_ev() -> f32 {
+    -1.5
+}
+
+fn default_auto_exposure_max_ev() -> f32 {
+    2.0
+}
+
+fn default_auto_exposure_speed() -> f32 {
+    2.0
 }
 
 fn default_ao_radius() -> f32 {
@@ -3549,6 +3592,34 @@ impl SceneDocument {
                 uniform_scale: false,
             },
         }
+    }
+
+    pub fn attach_node_to_bone(
+        &mut self,
+        node_id: u32,
+        bone_id: u32,
+        snap_to_bone: bool,
+    ) -> bool {
+        if !self.can_reparent(node_id, bone_id) {
+            return false;
+        }
+        let is_bone = self
+            .node_by_id(bone_id)
+            .map(|n| n.kind == NodeKind::Bone3D)
+            .unwrap_or(false);
+        if !is_bone {
+            return false;
+        }
+        if snap_to_bone {
+            if let Some(node) = self.node_by_id_mut(node_id) {
+                node.parent_id = Some(bone_id);
+                node.transform.position = [0.0, 0.0, 0.0];
+                node.transform.rotation_deg = [0.0, 0.0, 0.0];
+                return true;
+            }
+            return false;
+        }
+        self.reparent_node(node_id, bone_id)
     }
 
     pub fn reparent_node(&mut self, node_id: u32, new_parent_id: u32) -> bool {
@@ -5730,6 +5801,46 @@ fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
     }
 }
 
+fn slerp_euler_yxz_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let qa = euler_yxz_deg_to_quat(a);
+    let mut qb = euler_yxz_deg_to_quat(b);
+    let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    if dot < 0.0 {
+        dot = -dot;
+        qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+    }
+    let out = if dot > 0.9995 {
+        let q = [
+            qa[0] + (qb[0] - qa[0]) * t,
+            qa[1] + (qb[1] - qa[1]) * t,
+            qa[2] + (qb[2] - qa[2]) * t,
+            qa[3] + (qb[3] - qa[3]) * t,
+        ];
+        let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+            .sqrt()
+            .max(1e-6);
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        let theta_0 = dot.clamp(-1.0, 1.0).acos();
+        let theta = theta_0 * t;
+        let sin_theta = theta.sin();
+        let sin_theta_0 = theta_0.sin().max(1e-6);
+        let s0 = theta.cos() - dot * sin_theta / sin_theta_0;
+        let s1 = sin_theta / sin_theta_0;
+        let q = [
+            s0 * qa[0] + s1 * qb[0],
+            s0 * qa[1] + s1 * qb[1],
+            s0 * qa[2] + s1 * qb[2],
+            s0 * qa[3] + s1 * qb[3],
+        ];
+        let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+            .sqrt()
+            .max(1e-6);
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    };
+    quat_to_euler_yxz_deg(out)
+}
+
 fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> [f32; 4] {
     let (sx, cx) = (rot_deg[0].to_radians() * 0.5).sin_cos();
     let (sy, cy) = (rot_deg[1].to_radians() * 0.5).sin_cos();
@@ -5828,8 +5939,8 @@ mod wave1d_tests {
         assert!(pp.bloom_enabled);
         assert!((pp.bloom_intensity - 0.25).abs() < 1e-5);
         assert!((pp.bloom_threshold - 0.90).abs() < 1e-5);
-        assert!(!pp.vignette_enabled);
-        assert!((pp.vignette_intensity - 0.12).abs() < 1e-5);
+        assert!(pp.vignette_enabled);
+        assert!((pp.vignette_intensity - 0.16).abs() < 1e-5);
         assert!((pp.vignette_smoothness - 0.68).abs() < 1e-5);
         assert!(pp.ao_enabled);
         assert!((pp.ao_intensity - 0.65).abs() < 1e-5);

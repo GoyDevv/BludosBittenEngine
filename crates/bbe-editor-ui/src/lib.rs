@@ -575,7 +575,7 @@ mod tests {
             .any(|n| n.kind == NodeKind::Cube && n.name == "HeroCube"));
         assert!(doc.post_process.bloom_enabled);
         assert!(doc.post_process.ao_enabled);
-        assert!(!doc.post_process.vignette_enabled);
+        assert!(doc.post_process.vignette_enabled);
         assert!(!doc.post_process.sharpen_enabled);
 
         let compiled = bbe_bb::compile_source(&doc.main_script);

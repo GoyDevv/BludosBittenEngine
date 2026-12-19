@@ -451,18 +451,24 @@ fn vs_bloom(@builtin(vertex_index) vid: u32) -> VsOut {
 
 @fragment
 fn fs_bloom_up(in: VsOut) -> @location(0) vec4<f32> {
-    let radius = max(bloom.pass_flags.y, 0.5);
-    let r = bloom.src_texel_size * (0.5 * radius);
+    let radius = clamp(bloom.pass_flags.y, 0.5, 2.5);
+    let r = bloom.src_texel_size * radius;
     let uv = in.local_uv;
     let lo = vec2<f32>(0.0);
     let hi = vec2<f32>(1.0);
 
-    var tent = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, -r.y), lo, hi), 0.0).rgb;
-    tent = tent + textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, -r.y), lo, hi), 0.0).rgb;
-    tent = tent + textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, r.y), lo, hi), 0.0).rgb;
-    tent = tent + textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, r.y), lo, hi), 0.0).rgb;
+    let a = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, -r.y), lo, hi), 0.0).rgb;
+    let b = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(0.0, -r.y), lo, hi), 0.0).rgb;
+    let c = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, -r.y), lo, hi), 0.0).rgb;
+    let d = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, 0.0), lo, hi), 0.0).rgb;
+    let e = textureSampleLevel(t_src, s_linear, clamp(uv, lo, hi), 0.0).rgb;
+    let f = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, 0.0), lo, hi), 0.0).rgb;
+    let g = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, r.y), lo, hi), 0.0).rgb;
+    let h = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(0.0, r.y), lo, hi), 0.0).rgb;
+    let i = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, r.y), lo, hi), 0.0).rgb;
+    let tent = (a + c + g + i) * 0.0625 + (b + d + f + h) * 0.125 + e * 0.25;
     let base = textureSampleLevel(t_base, s_linear, uv, 0.0).rgb;
-    return vec4<f32>(max(base + tent * 0.25, vec3<f32>(0.0)), 1.0);
+    return vec4<f32>(max(base + tent, vec3<f32>(0.0)), 1.0);
 }
 "#;
 

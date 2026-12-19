@@ -154,7 +154,7 @@ impl DeviceQuirks {
 
     pub fn default_render_scale_cap(&self) -> f32 {
         match self.tier {
-            DeviceTier::Low => 0.8,
+            DeviceTier::Low => 0.9,
             DeviceTier::Mid | DeviceTier::Flagship => 1.0,
         }
     }
@@ -314,8 +314,8 @@ mod tests {
             assert!(q.compact_mobile_bloom());
             assert!(q.use_nearest_sky_env_mips());
         }
-        assert_eq!(mali_low.default_render_scale_cap(), 0.8);
-        assert_eq!(adreno_low.default_render_scale_cap(), 0.8);
+        assert_eq!(mali_low.default_render_scale_cap(), 0.9);
+        assert_eq!(adreno_low.default_render_scale_cap(), 0.9);
         assert_eq!(mali_mid.default_render_scale_cap(), 1.0);
         assert_eq!(adreno_mid.default_render_scale_cap(), 1.0);
     }

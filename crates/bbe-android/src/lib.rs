@@ -3464,7 +3464,7 @@ mod tests {
         scene.params.selected_node_id = picked;
         scene.params.gizmo_mode = 1;
         let vp = bbe_core::Mat4::from_cols_array_2d(&scene.params.view_proj_matrix(scene.aspect));
-        let clip = vp * bbe_core::Vec4::new(0.7, 0.5, 0.0, 1.0);
+        let clip = vp * bbe_core::Vec4::new(0.55, 0.5, 0.0, 1.0);
         let nx = (clip.x / clip.w) * 0.5 + 0.5;
         let ny = (1.0 - (clip.y / clip.w)) * 0.5;
         let axis = scene.start_drag(nx, ny);

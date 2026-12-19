@@ -506,7 +506,7 @@ impl BbeStudioUi {
             editor_joystick_origin_logical: [0.0, 0.0],
             editor_joystick_axis: [0.0, 0.0],
             snap_popover_open: false,
-            camera_dist: 8.0,
+            camera_dist: 4.8,
             show_grid: default_settings.show_grid,
             wireframe: default_settings.wireframe_shading,
             is_ortho: default_settings.orthographic,
@@ -2560,6 +2560,12 @@ impl BbeStudioUi {
             0.0
         };
         params.bloom_threshold = pp.bloom_threshold;
+        params.bloom_quality = pp.bloom_quality.min(2);
+        params.bloom_radius = pp.bloom_radius.clamp(0.5, 2.5);
+        params.auto_exposure_enabled = pp.auto_exposure_enabled;
+        params.auto_exposure_min_ev = pp.auto_exposure_min_ev.clamp(-4.0, 0.0);
+        params.auto_exposure_max_ev = pp.auto_exposure_max_ev.clamp(params.auto_exposure_min_ev, 4.0);
+        params.auto_exposure_speed = pp.auto_exposure_speed.clamp(0.2, 8.0);
         params.vignette_intensity = if pp.vignette_enabled {
             pp.vignette_intensity
         } else {
