@@ -89,6 +89,8 @@ pub enum BottomTab {
 pub enum ScriptTab {
     Main,
     Node(u32),
+    File,
+    None,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -364,6 +366,15 @@ pub struct BbeStudioUi {
     pub animator_split_mode: bool,
     pub animator_fullscreen: bool,
     pub active_script_tab: ScriptTab,
+    pub active_script_file_path: Option<String>,
+    pub active_script_file_buf: String,
+    pub project_scripts: Vec<String>,
+    pub script_undo_stack: Vec<String>,
+    pub script_redo_stack: Vec<String>,
+    pub script_find_open: bool,
+    pub script_find_query: String,
+    pub script_replace_query: String,
+    pub script_new_name: String,
     pub panel_layout: PanelLayoutState,
     pub dock: DockLayout,
     pub file_browser: FileBrowserState,
@@ -515,7 +526,16 @@ impl BbeStudioUi {
             animator: crate::animator::AnimatorState::default(),
             animator_split_mode: false,
             animator_fullscreen: false,
-            active_script_tab: ScriptTab::Main,
+            active_script_tab: ScriptTab::None,
+            active_script_file_path: None,
+            active_script_file_buf: String::new(),
+            project_scripts: Vec::new(),
+            script_undo_stack: Vec::new(),
+            script_redo_stack: Vec::new(),
+            script_find_open: false,
+            script_find_query: String::new(),
+            script_replace_query: String::new(),
+            script_new_name: String::new(),
             panel_layout: PanelLayoutState::default(),
             dock: DockLayout::default(),
             file_browser: FileBrowserState::default(),
@@ -2367,8 +2387,17 @@ impl BbeStudioUi {
             ScriptTab::Node(id) => self
                 .scene
                 .node_by_id(id)
-                .map(|n| format!("{}.bb", n.name))
-                .unwrap_or_else(|| "main.bb".to_string()),
+                .map(|n| {
+                    n.script_path
+                        .clone()
+                        .unwrap_or_else(|| format!("{}.bb", n.name))
+                })
+                .unwrap_or_else(|| "No Script".to_string()),
+            ScriptTab::File => self
+                .active_script_file_path
+                .clone()
+                .unwrap_or_else(|| "No Script".to_string()),
+            ScriptTab::None => "No Script".to_string(),
         }
     }
 
@@ -2379,7 +2408,9 @@ impl BbeStudioUi {
                 .scene
                 .node_by_id(id)
                 .map(|n| n.script_source.as_str())
-                .unwrap_or(&self.scene.main_script),
+                .unwrap_or(""),
+            ScriptTab::File => &self.active_script_file_buf,
+            ScriptTab::None => &self.scene.main_script,
         }
     }
 
@@ -2394,9 +2425,154 @@ impl BbeStudioUi {
                         .expect("node verified above")
                         .script_source
                 } else {
-                    &mut self.scene.main_script
+                    &mut self.active_script_file_buf
                 }
             }
+            ScriptTab::File | ScriptTab::None => &mut self.active_script_file_buf,
+        }
+    }
+
+    pub fn refresh_project_scripts_cache(&mut self) {
+        if let Some(proj) = self.active_project.clone() {
+            self.project_scripts = self.storage.list_project_scripts(&proj);
+        } else {
+            self.project_scripts.clear();
+        }
+    }
+
+    pub fn push_script_undo(&mut self) {
+        let cur = self.active_script_str().to_string();
+        if self.script_undo_stack.last().map(|s| s.as_str()) != Some(cur.as_str()) {
+            if self.script_undo_stack.len() >= 100 {
+                self.script_undo_stack.remove(0);
+            }
+            self.script_undo_stack.push(cur);
+            self.script_redo_stack.clear();
+        }
+    }
+
+    pub fn script_undo(&mut self) {
+        if let Some(prev) = self.script_undo_stack.pop() {
+            let cur = self.active_script_str().to_string();
+            self.script_redo_stack.push(cur);
+            *self.active_script_mut() = prev;
+            self.sync_active_script_to_disk_and_nodes();
+            self.refresh_syntax_check();
+        }
+    }
+
+    pub fn script_redo(&mut self) {
+        if let Some(next) = self.script_redo_stack.pop() {
+            let cur = self.active_script_str().to_string();
+            self.script_undo_stack.push(cur);
+            *self.active_script_mut() = next;
+            self.sync_active_script_to_disk_and_nodes();
+            self.refresh_syntax_check();
+        }
+    }
+
+    pub fn open_script_file(&mut self, rel_path: &str) {
+        let content = self
+            .active_project
+            .as_deref()
+            .and_then(|p| self.storage.read_project_script(p, rel_path))
+            .unwrap_or_default();
+        self.active_script_file_path = Some(rel_path.to_string());
+        self.active_script_file_buf = content;
+        self.active_script_tab = ScriptTab::File;
+        self.script_undo_stack.clear();
+        self.script_redo_stack.clear();
+        self.refresh_syntax_check();
+    }
+
+    pub fn sync_active_script_to_disk_and_nodes(&mut self) {
+        let proj_opt = self.active_project.clone();
+        match self.active_script_tab {
+            ScriptTab::File => {
+                if let Some(rel) = self.active_script_file_path.clone() {
+                    let content = self.active_script_file_buf.clone();
+                    if let Some(proj) = proj_opt {
+                        let _ = self.storage.write_project_script(&proj, &rel, &content);
+                    }
+                    for node in &mut self.scene.nodes {
+                        if node.script_path.as_deref() == Some(rel.as_str()) {
+                            node.script_source = content.clone();
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            ScriptTab::Node(id) => {
+                let (rel_opt, content) = self
+                    .scene
+                    .node_by_id(id)
+                    .map(|n| (n.script_path.clone(), n.script_source.clone()))
+                    .unwrap_or((None, String::new()));
+                if let (Some(proj), Some(rel)) = (proj_opt, rel_opt) {
+                    let _ = self.storage.write_project_script(&proj, &rel, &content);
+                }
+                self.dirty = true;
+            }
+            ScriptTab::Main => {
+                self.dirty = true;
+            }
+            ScriptTab::None => {}
+        }
+    }
+
+    pub fn create_new_script_file(&mut self, raw_name: &str) -> Option<String> {
+        let cleaned: String = raw_name
+            .trim()
+            .trim_end_matches(".bb")
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let base = if cleaned.is_empty() { "NewScript".to_string() } else { cleaned };
+        self.refresh_project_scripts_cache();
+        let mut candidate = format!("Scripts/{base}.bb");
+        let mut idx = 2usize;
+        while self.project_scripts.iter().any(|p| p.eq_ignore_ascii_case(&candidate)) {
+            candidate = format!("Scripts/{base}_{idx}.bb");
+            idx += 1;
+        }
+        let starter = "on update(dt: num) {
+}
+";
+        if let Some(proj) = self.active_project.clone() {
+            if let Err(err) = self.storage.write_project_script(&proj, &candidate, starter) {
+                self.log_error(err);
+                return None;
+            }
+        }
+        self.refresh_project_scripts_cache();
+        self.active_script_file_path = Some(candidate.clone());
+        self.active_script_file_buf = starter.to_string();
+        self.active_script_tab = ScriptTab::File;
+        self.script_undo_stack.clear();
+        self.script_redo_stack.clear();
+        self.refresh_syntax_check();
+        self.log_info(format!("Created script '{candidate}'"));
+        Some(candidate)
+    }
+
+    pub fn create_and_attach_script_for_node(&mut self, node_id: u32) {
+        let node_name = self
+            .scene
+            .node_by_id(node_id)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("Node_{node_id}"));
+        if let Some(rel_path) = self.create_new_script_file(&node_name) {
+            let content = self.active_script_file_buf.clone();
+            self.push_undo();
+            if let Some(n) = self.scene.node_by_id_mut(node_id) {
+                n.script_path = Some(rel_path.clone());
+                n.script_source = content;
+            }
+            self.dirty = true;
+            self.bump_scene_revision();
+            self.script_mode_active = true;
+            self.top_ribbon_tab = 3;
+            self.log_info(format!("Attached '{rel_path}' to '{node_name}'"));
         }
     }
 
@@ -5359,6 +5535,11 @@ impl BbeStudioUi {
         let syntax_ok = diag_count == 0;
         let script_name_ref = match self.active_script_tab {
             ScriptTab::Main => "main",
+            ScriptTab::File => self
+                .active_script_file_path
+                .as_deref()
+                .unwrap_or("script"),
+            ScriptTab::None => "none",
             ScriptTab::Node(id) => self
                 .scene
                 .node_by_id(id)

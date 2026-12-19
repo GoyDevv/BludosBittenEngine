@@ -20,15 +20,17 @@ const MATERIAL_PRESETS: &[(&str, [f32; 3], f32, f32)] = &[
 ];
 
 const SCRIPT_SNIPPETS: &[(&str, &str)] = &[
-    ("on once", "on once {\n    let init = 1\n}\n"),
-    ("on repeat", "on repeat(dt: num) {\n    let speed = 2.0 * dt\n}\n"),
-    (
-        "helper fn",
-        "fn clamp_speed(v: num) -> num {\n    if v > 10.0 {\n        return 10.0\n    }\n    return v\n}\n",
-    ),
+    ("on start", "on start {\n}\n"),
+    ("on update", "on update(dt: num) {\n}\n"),
+    ("on touch_drag", "on touch_drag(dx: num, dy: num) {\n}\n"),
+    ("on joystick", "on joystick(x: num, y: num) {\n}\n"),
+    ("on click", "on click {\n}\n"),
 ];
 
 pub fn render_center_script_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
+    if studio.project_scripts.is_empty() && studio.active_project.is_some() {
+        studio.refresh_project_scripts_cache();
+    }
     let syntax_ok = studio.syntax_diagnostics.is_empty();
     let active_script_label = studio.active_script_label();
 
@@ -40,55 +42,314 @@ pub fn render_center_script_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
             .fill(Palette::BG_PANEL)
             .stroke(Stroke::new(1.0_f32, Palette::BORDER))
             .corner_radius(CornerRadius::same(7))
-            .inner_margin(Margin::same(10))
+            .inner_margin(Margin::same(8))
             .show(ui, |ui| {
-                ui.set_min_size(vec2(
-                    (rect.width() - 20.0).max(40.0),
-                    (rect.height() - 20.0).max(40.0),
-                ));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(
-                        RichText::new(format!("{}  {active_script_label}", icons::FILE_CODE_2))
-                            .size(11.5)
-                            .strong()
-                            .color(Palette::TEXT_PRIMARY),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new(icons::X)
-                                        .size(11.0)
+                let inner_w = (rect.width() - 16.0).max(40.0);
+                let inner_h = (rect.height() - 16.0).max(40.0);
+                ui.set_min_size(vec2(inner_w, inner_h));
+
+                let sidebar_w = (inner_w * 0.24).clamp(138.0, 200.0);
+                let mut open_path: Option<String> = None;
+                let mut delete_path: Option<String> = None;
+                let mut create_script = false;
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+
+                    Frame::new()
+                        .fill(Palette::BG_DEEP)
+                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(sidebar_w);
+                            ui.set_min_height((inner_h - 14.0).max(80.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("SCRIPTS")
+                                        .size(9.5)
+                                        .strong()
                                         .color(Palette::TEXT_MUTED),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            Button::new(RichText::new(icons::REFRESH_CW).size(10.0).color(Palette::TEXT_MUTED))
+                                                .fill(Palette::BG_SURFACE)
+                                                .corner_radius(CornerRadius::same(4))
+                                                .min_size(vec2(20.0, 20.0)),
+                                        )
+                                        .on_hover_text("Refresh Scripts")
+                                        .clicked()
+                                    {
+                                        studio.refresh_project_scripts_cache();
+                                    }
+                                });
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                let te = ui.add(
+                                    TextEdit::singleline(&mut studio.script_new_name)
+                                        .hint_text("ScriptName")
+                                        .desired_width((sidebar_w - 46.0).max(60.0))
+                                        .font(FontId::proportional(10.0)),
+                                );
+                                if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                    create_script = true;
+                                }
+                                if ui
+                                    .add(
+                                        Button::new(RichText::new(icons::PLUS).size(10.5).color(Palette::TEXT_PRIMARY))
+                                            .fill(Palette::ACCENT)
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(vec2(24.0, 22.0)),
+                                    )
+                                    .on_hover_text("New .bb Script in Scripts/")
+                                    .clicked()
+                                {
+                                    create_script = true;
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ScrollArea::vertical()
+                                .id_salt("bbe_script_mode_file_list")
+                                .auto_shrink([false, false])
+                                .max_height((inner_h - 76.0).max(40.0))
+                                .show(ui, |ui| {
+                                    if studio.project_scripts.is_empty() {
+                                        ui.label(
+                                            RichText::new("No .bb files yet.
+Add a Script via Properties (+) or + above.")
+                                                .size(9.5)
+                                                .color(Palette::TEXT_MUTED),
+                                        );
+                                    } else {
+                                        let files = studio.project_scripts.clone();
+                                        for rel in &files {
+                                            let is_active = studio.active_script_tab == ScriptTab::File
+                                                && studio.active_script_file_path.as_deref() == Some(rel.as_str());
+                                            let display_name = rel.strip_prefix("Scripts/").unwrap_or(rel.as_str());
+                                            ui.horizontal(|ui| {
+                                                let btn = ui.add(
+                                                    Button::new(
+                                                        RichText::new(format!("{} {display_name}", icons::FILE_CODE_2))
+                                                            .size(10.0)
+                                                            .color(if is_active {
+                                                                Palette::TEXT_PRIMARY
+                                                            } else {
+                                                                Palette::TEXT_SECONDARY
+                                                            }),
+                                                    )
+                                                    .fill(if is_active {
+                                                        Palette::BG_SURFACE
+                                                    } else {
+                                                        Color32::TRANSPARENT
+                                                    })
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        if is_active { Palette::ACCENT } else { Color32::TRANSPARENT },
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(4))
+                                                    .min_size(vec2((sidebar_w - 34.0).max(60.0), 22.0)),
+                                                );
+                                                if btn.clicked() {
+                                                    open_path = Some(rel.clone());
+                                                }
+                                                if ui
+                                                    .add(
+                                                        Button::new(RichText::new(icons::TRASH_2).size(9.5).color(Palette::TEXT_MUTED))
+                                                            .frame(false)
+                                                            .min_size(vec2(18.0, 20.0)),
+                                                    )
+                                                    .on_hover_text("Delete Script")
+                                                    .clicked()
+                                                {
+                                                    delete_path = Some(rel.clone());
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                        });
+
+                    ui.vertical(|ui| {
+                        ui.set_width((inner_w - sidebar_w - 22.0).max(120.0));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                            ui.label(
+                                RichText::new(format!("{}  {active_script_label}", icons::FILE_CODE_2))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(Palette::TEXT_PRIMARY),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !studio.script_undo_stack.is_empty(),
+                                    Button::new(RichText::new(format!("{} Undo", icons::UNDO_2)).size(10.0))
+                                        .fill(Palette::BG_SURFACE)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(0.0, 22.0)),
                                 )
-                                .fill(Palette::BG_SURFACE)
-                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                .corner_radius(CornerRadius::same(5))
-                                .min_size(vec2(22.0, 22.0)),
-                            )
-                            .on_hover_text("Return to 3D Viewport")
-                            .clicked()
-                        {
-                            studio.script_mode_active = false;
-                            if studio.top_ribbon_tab == 3 {
-                                studio.top_ribbon_tab = 0;
+                                .clicked()
+                            {
+                                studio.script_undo();
                             }
+                            if ui
+                                .add_enabled(
+                                    !studio.script_redo_stack.is_empty(),
+                                    Button::new(RichText::new(format!("{} Redo", icons::REDO_2)).size(10.0))
+                                        .fill(Palette::BG_SURFACE)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                studio.script_redo();
+                            }
+                            if ui
+                                .add(
+                                    Button::new(RichText::new(format!("{} Save", icons::SAVE)).size(10.0))
+                                        .fill(Palette::BG_SURFACE)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                studio.sync_active_script_to_disk_and_nodes();
+                                studio.log_info(format!("Saved {active_script_label}"));
+                            }
+                            if ui
+                                .add(
+                                    Button::new(RichText::new(format!("{} Find", icons::SEARCH)).size(10.0))
+                                        .fill(if studio.script_find_open { Palette::ACCENT } else { Palette::BG_SURFACE })
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                studio.script_find_open = !studio.script_find_open;
+                            }
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("Clear").size(10.0))
+                                        .fill(Palette::BG_SURFACE)
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                studio.push_script_undo();
+                                studio.active_script_mut().clear();
+                                studio.sync_active_script_to_disk_and_nodes();
+                                studio.refresh_syntax_check();
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(icons::X)
+                                                .size(11.0)
+                                                .color(Palette::TEXT_MUTED),
+                                        )
+                                        .fill(Palette::BG_SURFACE)
+                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .min_size(vec2(22.0, 22.0)),
+                                    )
+                                    .on_hover_text("Return to 3D Viewport")
+                                    .clicked()
+                                {
+                                    studio.script_mode_active = false;
+                                    if studio.top_ribbon_tab == 3 {
+                                        studio.top_ribbon_tab = 0;
+                                    }
+                                }
+                                let (status_txt, status_col) = if syntax_ok {
+                                    ("Syntax OK".to_string(), Palette::SUCCESS)
+                                } else {
+                                    (
+                                        format!("{} Error(s)", studio.syntax_diagnostics.len()),
+                                        Palette::DANGER,
+                                    )
+                                };
+                                ui.label(RichText::new(status_txt).size(10.0).color(status_col));
+                            });
+                        });
+                        if studio.script_find_open {
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    TextEdit::singleline(&mut studio.script_find_query)
+                                        .hint_text("Find...")
+                                        .desired_width(120.0)
+                                        .font(FontId::proportional(10.0)),
+                                );
+                                ui.add(
+                                    TextEdit::singleline(&mut studio.script_replace_query)
+                                        .hint_text("Replace with...")
+                                        .desired_width(120.0)
+                                        .font(FontId::proportional(10.0)),
+                                );
+                                let matches = if studio.script_find_query.is_empty() {
+                                    0
+                                } else {
+                                    studio.active_script_str().matches(&studio.script_find_query).count()
+                                };
+                                ui.label(RichText::new(format!("{matches} match(es)")).size(9.5).color(Palette::TEXT_MUTED));
+                                if ui
+                                    .add_enabled(
+                                        matches > 0,
+                                        Button::new(RichText::new("Replace All").size(10.0))
+                                            .fill(Palette::BG_SURFACE)
+                                            .corner_radius(CornerRadius::same(4)),
+                                    )
+                                    .clicked()
+                                {
+                                    let q = studio.script_find_query.clone();
+                                    let r = studio.script_replace_query.clone();
+                                    studio.push_script_undo();
+                                    let replaced = studio.active_script_str().replace(&q, &r);
+                                    *studio.active_script_mut() = replaced;
+                                    studio.sync_active_script_to_disk_and_nodes();
+                                    studio.refresh_syntax_check();
+                                }
+                            });
                         }
-                        let (status_txt, status_col) = if syntax_ok {
-                            ("Syntax OK".to_string(), Palette::SUCCESS)
-                        } else {
-                            (
-                                format!("{} Error(s)", studio.syntax_diagnostics.len()),
-                                Palette::DANGER,
-                            )
-                        };
-                        ui.label(RichText::new(status_txt).size(10.0).color(status_col));
+                        ui.add_space(5.0);
+                        render_script_tab(studio, ui, true);
                     });
                 });
-                ui.add_space(5.0);
-                render_script_tab(studio, ui, true);
+
+                if create_script {
+                    let name = if studio.script_new_name.trim().is_empty() {
+                        "NewScript".to_string()
+                    } else {
+                        studio.script_new_name.trim().to_string()
+                    };
+                    studio.script_new_name.clear();
+                    studio.create_new_script_file(&name);
+                }
+                if let Some(rel) = open_path {
+                    studio.open_script_file(&rel);
+                }
+                if let Some(rel) = delete_path {
+                    if let Some(proj) = studio.active_project.clone() {
+                        let _ = studio.storage.delete_project_script(&proj, &rel);
+                    }
+                    for n in &mut studio.scene.nodes {
+                        if n.script_path.as_deref() == Some(rel.as_str()) {
+                            n.script_path = None;
+                        }
+                    }
+                    if studio.active_script_file_path.as_deref() == Some(rel.as_str()) {
+                        studio.active_script_file_path = None;
+                        studio.active_script_file_buf.clear();
+                        studio.active_script_tab = ScriptTab::None;
+                    }
+                    studio.refresh_project_scripts_cache();
+                    studio.log_info(format!("Deleted script '{rel}'"));
+                }
             });
     });
 }
@@ -695,7 +956,16 @@ fn render_assets_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui) {
 }
 
 fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view: bool) {
-    let mut script_tabs: Vec<(ScriptTab, String)> = vec![(ScriptTab::Main, "main.bb".to_string())];
+    let mut script_tabs: Vec<(ScriptTab, String)> = Vec::new();
+    if !studio.scene.main_script.trim().is_empty() || studio.active_script_tab == ScriptTab::Main {
+        script_tabs.push((ScriptTab::Main, "main.bb".to_string()));
+    }
+    if studio.active_script_tab == ScriptTab::File {
+        if let Some(rel) = studio.active_script_file_path.as_deref() {
+            let short = rel.strip_prefix("Scripts/").unwrap_or(rel);
+            script_tabs.push((ScriptTab::File, short.to_string()));
+        }
+    }
     let mut seen_ids = std::collections::HashSet::new();
 
     for node in &studio.scene.nodes {

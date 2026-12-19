@@ -474,6 +474,29 @@ pub fn render_properties_card_with_all_assets(
                                     {
                                         toggle_comp = Some("audio_listener");
                                     }
+                                    let has_script = studio
+                                        .scene
+                                        .node_by_id(sid)
+                                        .map(|n| n.script_path.is_some() || !n.script_source.trim().is_empty())
+                                        .unwrap_or(false);
+                                    let scr_lbl = if has_script {
+                                        format!("{}  Script (.bb)", icons::CHECK)
+                                    } else {
+                                        format!("{}  Script (.bb)", icons::FILE_CODE_2)
+                                    };
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(scr_lbl)
+                                                    .size(10.5)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        toggle_comp = Some("script");
+                                    }
                                 },
                             );
                         }
@@ -496,6 +519,19 @@ pub fn render_properties_card_with_all_assets(
                                 let state = if n.has_animation_player { "Attached" } else { "Removed" };
                                 let nname = n.name.clone();
                                 studio.log_info(format!("{state} Animation Player on '{nname}'"));
+                            }
+                        }
+                        "script" => {
+                            let existing_path = studio
+                                .scene
+                                .node_by_id(sid)
+                                .and_then(|n| n.script_path.clone());
+                            if let Some(rel) = existing_path {
+                                studio.open_script_file(&rel);
+                                studio.script_mode_active = true;
+                                studio.top_ribbon_tab = 3;
+                            } else {
+                                studio.create_and_attach_script_for_node(sid);
                             }
                         }
                         "character_body" => {
@@ -3898,10 +3934,15 @@ pub fn render_properties_card_with_all_assets(
                     studio.open_color_picker(title, target, rgb);
                 }
                 if open_script {
-                    studio.bottom_expanded = true;
-                    studio.bottom_tab = BottomTab::Script;
-                    studio.active_script_tab = ScriptTab::Node(sel_id);
-                    studio.refresh_syntax_check();
+                    let sp = studio.scene.node_by_id(sel_id).and_then(|n| n.script_path.clone());
+                    if let Some(rel) = sp {
+                        studio.open_script_file(&rel);
+                    } else {
+                        studio.active_script_tab = ScriptTab::Node(sel_id);
+                        studio.refresh_syntax_check();
+                    }
+                    studio.script_mode_active = true;
+                    studio.top_ribbon_tab = 3;
                 }
                 if open_save_prefab {
                     if let Some(n) = studio.scene.node_by_id(sel_id) {

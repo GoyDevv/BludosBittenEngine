@@ -2085,6 +2085,8 @@ pub struct SceneNode {
     pub prefab_source: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub script_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<String>,
     pub transform: Transform3DProps,
     #[serde(default)]
     pub mesh: MeshProps,
@@ -2372,6 +2374,7 @@ impl SceneNode {
             locked: false,
             prefab_source: None,
             script_source: String::new(),
+            script_path: None,
             transform: Transform3DProps::default(),
             mesh: MeshProps::default(),
             geometry: GeometryProps::default(),
@@ -5413,6 +5416,64 @@ impl StorageManager {
             root_id: node.id,
             nodes: vec![node],
         })
+    }
+
+    pub fn list_project_scripts(&self, project_name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let proj_dir = self.project_dir(project_name);
+        if !proj_dir.exists() {
+            return out;
+        }
+        fn walk(root: &std::path::Path, cur: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+            if depth > 6 {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(cur) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = entry.file_name();
+                    let name_s = name.to_string_lossy();
+                    if name_s.starts_with('.') || name_s == "scenes" || name_s == "prefabs" {
+                        continue;
+                    }
+                    walk(root, &path, depth + 1, out);
+                } else if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("bb")).unwrap_or(false) {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        out.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        walk(&proj_dir, &proj_dir, 0, &mut out);
+        out.sort();
+        out
+    }
+
+    pub fn read_project_script(&self, project_name: &str, rel_path: &str) -> Option<String> {
+        let clean = rel_path.trim_start_matches('/').replace("..", "");
+        let full = self.project_dir(project_name).join(clean);
+        std::fs::read_to_string(full).ok()
+    }
+
+    pub fn write_project_script(&self, project_name: &str, rel_path: &str, content: &str) -> Result<(), String> {
+        let clean = rel_path.trim_start_matches('/').replace("..", "");
+        let full = self.project_dir(project_name).join(clean);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create Scripts folder: {e}"))?;
+        }
+        std::fs::write(&full, content).map_err(|e| format!("Failed to write script: {e}"))
+    }
+
+    pub fn delete_project_script(&self, project_name: &str, rel_path: &str) -> Result<(), String> {
+        let clean = rel_path.trim_start_matches('/').replace("..", "");
+        let full = self.project_dir(project_name).join(clean);
+        if full.exists() {
+            std::fs::remove_file(&full).map_err(|e| format!("Failed to delete script: {e}"))?;
+        }
+        Ok(())
     }
 
     pub fn delete_prefab(&self, project: &str, name: &str) -> Result<(), String> {
