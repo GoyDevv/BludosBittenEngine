@@ -526,6 +526,23 @@ fn load_parsed_gltf<F: FnMut(f32, &str)>(
             });
         }
 
+        let mut common_parent: Option<Option<usize>> = None;
+        for b in &bones {
+            if b.parent_bone.is_none() {
+                let p_src = node_parents.get(b.node_index).copied().flatten();
+                match common_parent {
+                    None => common_parent = Some(p_src),
+                    Some(prev) if prev != p_src => {
+                        common_parent = Some(None);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let parent_source_node = common_parent
+            .flatten()
+            .filter(|&pn| pn < skin_joint_nodes.len() && !skin_joint_nodes[pn]);
         skeletons.push(ImportedSkeleton {
             name: skin
                 .name()
@@ -533,6 +550,7 @@ fn load_parsed_gltf<F: FnMut(f32, &str)>(
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Skeleton_{skin_idx}")),
             bones,
+            parent_source_node,
         });
         let mut joint_children: Vec<Vec<usize>> = vec![Vec::new(); joints.len()];
         for (bi, &jn) in joints.iter().enumerate() {

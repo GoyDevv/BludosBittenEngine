@@ -184,10 +184,12 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
             .iter()
             .find(|c| c.name == player.animation_player.active_clip)
             .or_else(|| player.animation_player.clips.first())?;
-        let mut out: Vec<(Option<u32>, String, [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
+        let fps = clip.fps.max(1);
+        let time_secs = frame / fps as f32;
+        let mut out: Vec<(Option<u32>, String, [f32; 3], [f32; 4], [f32; 3])> = Vec::new();
         for tr in &clip.tracks {
-            if let Some((pos, rot, scl)) = tr.sample_at_frame_with_fps(frame, clip.fps) {
-                out.push((tr.target_node_id, tr.target_name.clone(), pos, rot, scl));
+            if let Some((pos, rot_q, scl)) = tr.sample_at_time(time_secs, fps) {
+                out.push((tr.target_node_id, tr.target_name.clone(), pos, rot_q, scl));
             }
         }
         Some((clip.id.clone(), out))
@@ -213,7 +215,7 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
 
     let mut applied = false;
     let mut non_bone_modified = false;
-    for (tid_opt, tname, pos, rot, scl) in samples {
+    for (tid_opt, tname, pos, rot_q, scl) in samples {
         let resolved_id = tid_opt
             .filter(|id| studio.scene.node_by_id(*id).is_some())
             .or_else(|| {
@@ -232,7 +234,8 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
                     target.transform.scale,
                 ));
                 target.transform.position = pos;
-                target.transform.rotation_deg = rot;
+                target.transform.rotation_deg = crate::model::quat_to_euler_yxz_deg(rot_q);
+                target.transform.runtime_rotation_quat = Some(rot_q);
                 target.transform.scale = scl;
                 applied = true;
                 if target.kind != NodeKind::Bone3D {
@@ -278,6 +281,7 @@ pub fn stop_animator_and_restore_pose(studio: &mut BbeStudioUi) {
                 node.transform.rotation_deg = rot;
                 node.transform.scale = scl;
             }
+            node.transform.runtime_rotation_quat = None;
             restored_any = true;
         }
     }

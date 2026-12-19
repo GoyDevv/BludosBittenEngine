@@ -208,6 +208,7 @@ impl Default for ImportedBone {
 pub struct ImportedSkeleton {
     pub name: String,
     pub bones: Vec<ImportedBone>,
+    pub parent_source_node: Option<usize>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -4577,6 +4578,7 @@ fn build_imported_skeletons(
         out.push(ImportedSkeleton {
             name: skin_name,
             bones,
+            parent_source_node: None,
         });
     }
     out

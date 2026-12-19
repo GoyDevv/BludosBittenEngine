@@ -272,6 +272,8 @@ pub struct Transform3DProps {
     pub scale: [f32; 3],
     #[serde(default)]
     pub uniform_scale: bool,
+    #[serde(skip)]
+    pub runtime_rotation_quat: Option<[f32; 4]>,
 }
 
 impl Default for Transform3DProps {
@@ -281,6 +283,7 @@ impl Default for Transform3DProps {
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             uniform_scale: false,
+            runtime_rotation_quat: None,
         }
     }
 }
@@ -3701,6 +3704,7 @@ impl SceneDocument {
                 rotation_deg: [0.0, 0.0, 0.0],
                 scale: [1.0, 1.0, 1.0],
                 uniform_scale: false,
+                runtime_rotation_quat: None,
             },
         }
     }
@@ -4090,6 +4094,7 @@ impl SceneDocument {
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             uniform_scale: false,
+            runtime_rotation_quat: None,
         };
         let parent_world = self.parent_world_transform(target_parent);
 
@@ -4300,7 +4305,8 @@ impl SceneDocument {
                         let bp = node.bone.bind_position;
                         let br = node.bone.bind_rotation_deg;
                         let bs = node.bone.bind_scale;
-                        let at_rest = (t.position[0] - bp[0]).abs() < 1e-5
+                        let at_rest = t.runtime_rotation_quat.is_none()
+                            && (t.position[0] - bp[0]).abs() < 1e-5
                             && (t.position[1] - bp[1]).abs() < 1e-5
                             && (t.position[2] - bp[2]).abs() < 1e-5
                             && (t.rotation_deg[0] - br[0]).abs() < 1e-4
@@ -5927,7 +5933,17 @@ mod model_tests {
 }
 
 fn local_transform_matrix(t: &Transform3DProps) -> Mat4 {
-    let q = bbe_engine::gizmo::euler_yxz_deg_to_quat(t.rotation_deg);
+    let q = t
+        .runtime_rotation_quat
+        .map(|a| {
+            let q = Quat::from_xyzw(a[0], a[1], a[2], a[3]);
+            if q.length_squared() > 1e-8 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        })
+        .unwrap_or_else(|| bbe_engine::gizmo::euler_yxz_deg_to_quat(t.rotation_deg));
     Mat4::from_scale_rotation_translation(
         Vec3::from_array(t.scale),
         q,
@@ -5983,6 +5999,7 @@ fn decompose_world_matrix(mat: Mat4) -> Transform3DProps {
         rotation_deg: rot_deg,
         scale: [sx, sy, sz],
         uniform_scale: false,
+        runtime_rotation_quat: None,
     }
 }
 
@@ -6150,7 +6167,7 @@ fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> [f32; 4] {
     quat_normalize(quat_mul(quat_mul(qy, qx), qz))
 }
 
-fn quat_to_euler_yxz_deg(q: [f32; 4]) -> [f32; 3] {
+pub(crate) fn quat_to_euler_yxz_deg(q: [f32; 4]) -> [f32; 3] {
     let q = quat_normalize(q);
     let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
     let m00 = 1.0 - 2.0 * (y * y + z * z);
@@ -6221,6 +6238,7 @@ fn world_to_local_transform(
         rotation_deg: local_rot,
         scale: local_scale,
         uniform_scale: world.uniform_scale,
+        runtime_rotation_quat: None,
     }
 }
 

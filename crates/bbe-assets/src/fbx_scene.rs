@@ -2708,6 +2708,7 @@ pub(crate) fn load_fbx_scene_bytes(
         skeletons.push(ImportedSkeleton {
             name: skel_name,
             bones,
+            parent_source_node: None,
         });
     }
 

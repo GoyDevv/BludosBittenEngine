@@ -498,6 +498,7 @@ fn convert_ufbx_scene(
         skeletons.push(ImportedSkeleton {
             name: "Skeleton_0".to_string(),
             bones,
+            parent_source_node: None,
         });
         global_skin_def = Some(SkinDef {
             joints: bone_node_indices.clone(),
