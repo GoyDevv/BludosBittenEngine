@@ -10198,4 +10198,158 @@ f 5 7 8
         assert!(q.is_empty());
         assert_eq!(host.mouse_cursor_px, Some([510.0, 270.0]));
     }
+
+    #[test]
+    fn end_to_end_zero_magic_character_controller_joystick_look_frame_jump_and_hud() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+
+        let floor_id = host.ui.scene.add_node(NodeKind::Plane, None);
+        if let Some(f) = host.ui.scene.node_by_id_mut(floor_id) {
+            f.name = "Floor".to_string();
+            f.transform.position = [0.0, 0.0, 0.0];
+            f.transform.scale = [20.0, 1.0, 20.0];
+            f.physics.enabled = true;
+            f.physics.is_static = true;
+            f.physics.body_type = bbe_editor_ui::BodyType3D::Static;
+            f.collider.enabled = true;
+            f.collider.shape = bbe_editor_ui::ColliderShapeKind::Plane;
+        }
+
+        let player_id = host.ui.scene.add_node(NodeKind::CharacterBody3D, None);
+        if let Some(p) = host.ui.scene.node_by_id_mut(player_id) {
+            p.name = "Player".to_string();
+            p.transform.position = [0.0, 1.5, 0.0];
+            p.set_character_body_enabled(true);
+            p.character_body.capsule_radius = 0.4;
+            p.character_body.capsule_height = 1.6;
+        }
+
+        let cam_id = host.ui.scene.add_node(NodeKind::Camera, Some(player_id));
+        if let Some(c) = host.ui.scene.node_by_id_mut(cam_id) {
+            c.name = "PlayerCam".to_string();
+            c.transform.position = [0.0, 1.6, 4.0];
+            c.camera.is_active = true;
+        }
+
+        let gui_id = host.ui.scene.add_node(NodeKind::Gui, None);
+        let joy_id = host.ui.scene.add_node(NodeKind::UiJoyStick, Some(gui_id));
+        if let Some(j) = host.ui.scene.node_by_id_mut(joy_id) {
+            j.name = "MoveStick".to_string();
+        }
+        let look_id = host.ui.scene.add_node(NodeKind::UiFrame, Some(gui_id));
+        if let Some(l) = host.ui.scene.node_by_id_mut(look_id) {
+            l.name = "LookPad".to_string();
+        }
+        let jump_id = host.ui.scene.add_node(NodeKind::UiTextButton, Some(gui_id));
+        if let Some(b) = host.ui.scene.node_by_id_mut(jump_id) {
+            b.name = "JumpBtn".to_string();
+            b.ui.text = "JUMP".to_string();
+        }
+        let hud_id = host.ui.scene.add_node(NodeKind::UiTextView, Some(gui_id));
+        if let Some(h) = host.ui.scene.node_by_id_mut(hud_id) {
+            h.name = "HudStatus".to_string();
+            h.ui.text = "READY".to_string();
+        }
+
+        let player_script = format!(
+            "on repeat(dt: num) {{\n    let jx = get_joystick_x({joy_id});\n    let jy = get_joystick_y({joy_id});\n    let jump = is_button_pressed({jump_id});\n    var vy = 0.0;\n    if is_on_floor({player_id}) > 0.5 {{\n        if jump > 0.5 {{\n            vy = 7.5;\n        }}\n    }} else {{\n        vy = -9.8;\n    }}\n    let vx = jx * 6.0;\n    let vz = -jy * 6.0;\n    move_and_slide({player_id}, vx * dt, vy * dt, vz * dt);\n    if jy > 0.5 {{\n        set_ui_text({hud_id}, \"MOVING\");\n    }}\n}}\n"
+        );
+        if let Some(p) = host.ui.scene.node_by_id_mut(player_id) {
+            p.script_source = player_script;
+        }
+
+        let look_script = format!(
+            "on touch_drag(dx: num, dy: num) {{\n    let yaw = get_rot_y({player_id}) - dx * 0.25;\n    set_rot({player_id}, 0.0, yaw, 0.0);\n}}\n"
+        );
+        if let Some(l) = host.ui.scene.node_by_id_mut(look_id) {
+            l.script_source = look_script;
+        }
+
+        host.ui.playtest_running = true;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::StartPlaytest]);
+        assert!(scene.playtest.is_some(), "Playtest must start cleanly");
+
+        for _ in 0..10 {
+            host.step_playtest_with_anim(&mut scene, 1.0 / 60.0, false);
+            host.apply_playtest_outputs(&mut scene);
+        }
+        let pos_idle = host.ui.scene.node_by_id(player_id).unwrap().transform.position;
+        assert!(
+            pos_idle[2].abs() < 0.05,
+            "Zero-magic: player must not move horizontally without joystick input, got {:?}",
+            pos_idle
+        );
+
+        host.apply_studio_actions(
+            &mut scene,
+            vec![StudioAction::UiJoystick {
+                node_id: joy_id,
+                x: 0.0,
+                y: 1.0,
+            }],
+        );
+        for _ in 0..20 {
+            host.step_playtest_with_anim(&mut scene, 1.0 / 60.0, false);
+            host.apply_playtest_outputs(&mut scene);
+        }
+        let pos_moved = host.ui.scene.node_by_id(player_id).unwrap().transform.position;
+        assert!(
+            pos_moved[2] < pos_idle[2] - 1.5 && pos_moved[2] > pos_idle[2] - 2.5,
+            "Joystick forward must move CharacterBody3D ~2.0m along -Z: before={:?}, after={:?}",
+            pos_idle,
+            pos_moved
+        );
+        assert!(
+            pos_moved[1] > 0.1 && pos_moved[1] < 2.0,
+            "CharacterBody3D must stay grounded on Floor: {:?}",
+            pos_moved
+        );
+        host.apply_studio_actions(
+            &mut scene,
+            vec![StudioAction::UiButton {
+                node_id: jump_id,
+                pressed: true,
+                clicked: true,
+            }],
+        );
+        host.step_playtest_with_anim(&mut scene, 1.0 / 60.0, false);
+        host.apply_playtest_outputs(&mut scene);
+        let pos_jumped = host.ui.scene.node_by_id(player_id).unwrap().transform.position;
+        assert!(
+            pos_jumped[1] > pos_moved[1] + 0.05,
+            "JumpBtn must lift CharacterBody3D upward: before={:?}, after={:?}",
+            pos_moved,
+            pos_jumped
+        );
+        assert_eq!(host.ui.scene.node_by_id(hud_id).unwrap().ui.text, "MOVING");
+
+        host.apply_studio_actions(
+            &mut scene,
+            vec![StudioAction::UiTouch {
+                node_id: look_id,
+                phase: 1,
+                x: 120.0,
+                y: 100.0,
+                dx: 40.0,
+                dy: 0.0,
+            }],
+        );
+        host.step_playtest_with_anim(&mut scene, 1.0 / 60.0, false);
+        host.apply_playtest_outputs(&mut scene);
+        let rot_after_look = host.ui.scene.node_by_id(player_id).unwrap().transform.rotation_deg;
+        assert!(
+            rot_after_look[1].abs() > 1.0,
+            "LookPad on_touch_drag must rotate player yaw: {:?}",
+            rot_after_look
+        );
+
+        host.apply_studio_actions(&mut scene, vec![StudioAction::StopPlaytest]);
+        assert!(scene.playtest.is_none());
+        assert_eq!(host.ui.scene.node_by_id(hud_id).unwrap().ui.text, "READY");
+        assert_eq!(
+            host.ui.scene.node_by_id(player_id).unwrap().transform.position,
+            [0.0, 1.5, 0.0]
+        );
+    }
 }

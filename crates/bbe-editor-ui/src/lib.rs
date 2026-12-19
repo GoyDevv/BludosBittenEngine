@@ -2027,4 +2027,101 @@ mod tests {
         assert!(cb_wf.is_some());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn ui_mode_auto_parenting_default_white_black_colors_and_mode_switch() {
+        let root = temp_storage_dir("ui_mode_round4");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let proj = studio
+            .storage
+            .create_project("UiModeProj", "empty_3d")
+            .expect("create");
+        studio.open_created_project(proj, "empty_3d");
+        assert!(!studio.ui_mode_active);
+
+        let frame_id = studio.add_ui_element_auto_parent(NodeKind::UiFrame);
+        assert!(studio.ui_mode_active);
+        let gui_id = studio
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.kind == NodeKind::Gui)
+            .expect("GUI root auto-created")
+            .id;
+        let frame = studio.scene.node_by_id(frame_id).expect("frame");
+        assert_eq!(frame.parent_id, Some(gui_id));
+        assert_eq!(frame.ui.bg_color[0], 1.0);
+        assert_eq!(frame.ui.bg_color[1], 1.0);
+        assert_eq!(frame.ui.bg_color[2], 1.0);
+
+        let btn_id = studio.add_ui_element_auto_parent(NodeKind::UiTextButton);
+        let btn = studio.scene.node_by_id(btn_id).expect("btn");
+        assert_eq!(btn.parent_id, Some(frame_id));
+        assert_eq!(btn.ui.bg_color, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(btn.ui.text_color, [0.0, 0.0, 0.0, 1.0]);
+
+        let tv_id = studio.add_ui_element_auto_parent(NodeKind::UiTextView);
+        let tv = studio.scene.node_by_id(tv_id).expect("tv");
+        assert_eq!(tv.parent_id, Some(frame_id));
+        assert_eq!(tv.ui.text_color, [0.0, 0.0, 0.0, 1.0]);
+
+        let joy_id = studio.add_ui_element_auto_parent(NodeKind::UiJoyStick);
+        let joy = studio.scene.node_by_id(joy_id).expect("joy");
+        assert_eq!(joy.ui.bg_color[0], 1.0);
+        assert_eq!(joy.ui.bg_color[1], 1.0);
+        assert_eq!(joy.ui.bg_color[2], 1.0);
+        assert_eq!(joy.ui.joystick_knob_color[0], 1.0);
+
+        let img_id = studio.add_ui_element_auto_parent(NodeKind::UiImageView);
+        let img_btn_id = studio.add_ui_element_auto_parent(NodeKind::UiImageButton);
+        assert!(studio.scene.node_by_id(img_id).is_some());
+        assert!(studio.scene.node_by_id(img_btn_id).is_some());
+
+        studio.ui_mode_active = false;
+        studio.select_single_node(gui_id);
+        assert!(studio.ui_mode_active);
+        assert_eq!(studio.top_ribbon_tab, 2);
+
+        let ctx = egui::Context::default();
+        let out = run_headless_frame(&mut studio, &ctx, [1280, 720], 1.0);
+        assert_eq!(out.viewport_rect_px, Some([0.0, 0.0, 0.0, 0.0]));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn script_mode_creates_scripts_folder_with_no_premade_script_and_supports_undo_redo() {
+        let root = temp_storage_dir("script_mode_round4");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let proj = studio
+            .storage
+            .create_project("ScriptModeProj", "empty_3d")
+            .expect("create");
+        studio.open_created_project(proj, "empty_3d");
+        assert!(studio.storage.list_project_scripts("ScriptModeProj").is_empty());
+
+        let player_id = studio.add_node_and_select(NodeKind::CharacterBody3D);
+        if let Some(n) = studio.scene.node_by_id_mut(player_id) {
+            n.name = "Hero".to_string();
+        }
+        studio.create_and_attach_script_for_node(player_id);
+        assert!(studio.script_mode_active);
+        let scripts = studio.storage.list_project_scripts("ScriptModeProj");
+        assert!(scripts.iter().any(|s| s == "Scripts/Hero.bb"), "scripts={:?}", scripts);
+        let node = studio.scene.node_by_id(player_id).unwrap();
+        assert_eq!(node.script_path.as_deref(), Some("Scripts/Hero.bb"));
+
+        let initial = studio.active_script_file_buf.clone();
+        studio.push_script_undo();
+        studio.active_script_file_buf.push_str("
+let x = 42;
+");
+        studio.sync_active_script_to_disk_and_nodes();
+        studio.script_undo();
+        assert_eq!(studio.active_script_file_buf, initial);
+        studio.script_redo();
+        assert!(studio.active_script_file_buf.contains("let x = 42;"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
