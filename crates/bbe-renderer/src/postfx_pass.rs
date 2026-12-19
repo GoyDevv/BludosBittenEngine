@@ -644,13 +644,18 @@ fn reconstruct_normal(
     let z_u = load_linear_depth_at_ao_coord(c_u, depth_dims, max_dc);
     let z_d = load_linear_depth_at_ao_coord(c_d, depth_dims, max_dc);
 
-    let p_l = view_pos_from_coord(c_l, z_l);
-    let p_r = view_pos_from_coord(c_r, z_r);
-    let p_u = view_pos_from_coord(c_u, z_u);
-    let p_d = view_pos_from_coord(c_d, z_d);
-
-    let dx = select(p - p_l, p_r - p, abs(z_r - z_c) < abs(z_l - z_c));
-    let dy = select(p - p_u, p_d - p, abs(z_d - z_c) < abs(z_u - z_c));
+    var dx: vec3<f32>;
+    if (abs(z_r - z_c) < abs(z_l - z_c)) {
+        dx = view_pos_from_coord(c_r, z_r) - p;
+    } else {
+        dx = p - view_pos_from_coord(c_l, z_l);
+    }
+    var dy: vec3<f32>;
+    if (abs(z_d - z_c) < abs(z_u - z_c)) {
+        dy = view_pos_from_coord(c_d, z_d) - p;
+    } else {
+        dy = p - view_pos_from_coord(c_u, z_u);
+    }
 
     let raw_n = cross(dy, dx);
     let len2 = dot(raw_n, raw_n);
@@ -1197,15 +1202,12 @@ fn fast_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - 0.00232;
+    var y = vec3<f32>(15.5) * x + vec3<f32>(-40.14);
+    y = y * x + vec3<f32>(31.96);
+    y = y * x + vec3<f32>(-6.868);
+    y = y * x + vec3<f32>(0.4298);
+    y = y * x + vec3<f32>(0.1191);
+    return y * x + vec3<f32>(-0.00232);
 }
 
 fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
@@ -1223,7 +1225,7 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     let max_ev = 4.026069;
     var val = agx_mat * max(color, vec3<f32>(1e-6));
     val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
+    val = (val - vec3<f32>(min_ev)) * (1.0 / (max_ev - min_ev));
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
@@ -1284,7 +1286,7 @@ fn apply_grade_and_tonemap(
     }
     if (abs(contrast - 1.0) > 0.001) {
         hdr = max(
-            vec3<f32>(0.18) * pow(max(hdr / 0.18, vec3<f32>(1e-5)), vec3<f32>(contrast)),
+            vec3<f32>(0.18) * pow(max(hdr * 5.5555556, vec3<f32>(1e-5)), vec3<f32>(contrast)),
             vec3<f32>(0.0)
         );
     }
@@ -1582,15 +1584,12 @@ fn fast_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 }
 
 fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
-    let x2 = x * x;
-    let x4 = x2 * x2;
-    return 15.5 * x4 * x2
-        - 40.14 * x4 * x
-        + 31.96 * x4
-        - 6.868 * x2 * x
-        + 0.4298 * x2
-        + 0.1191 * x
-        - 0.00232;
+    var y = vec3<f32>(15.5) * x + vec3<f32>(-40.14);
+    y = y * x + vec3<f32>(31.96);
+    y = y * x + vec3<f32>(-6.868);
+    y = y * x + vec3<f32>(0.4298);
+    y = y * x + vec3<f32>(0.1191);
+    return y * x + vec3<f32>(-0.00232);
 }
 
 fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
@@ -1608,7 +1607,7 @@ fn agx_punchy_display(color: vec3<f32>, is_srgb_swapchain: f32) -> vec3<f32> {
     let max_ev = 4.026069;
     var val = agx_mat * max(color, vec3<f32>(1e-6));
     val = clamp(log2(val), vec3<f32>(min_ev), vec3<f32>(max_ev));
-    val = (val - vec3<f32>(min_ev)) / (max_ev - min_ev);
+    val = (val - vec3<f32>(min_ev)) * (1.0 / (max_ev - min_ev));
     val = agx_default_contrast_approx(val);
     val = clamp(agx_mat_inv * val, vec3<f32>(0.0), vec3<f32>(1.0));
     if (is_srgb_swapchain > 0.5) {
@@ -1669,7 +1668,7 @@ fn apply_grade_and_tonemap(
     }
     if (abs(contrast - 1.0) > 0.001) {
         hdr = max(
-            vec3<f32>(0.18) * pow(max(hdr / 0.18, vec3<f32>(1e-5)), vec3<f32>(contrast)),
+            vec3<f32>(0.18) * pow(max(hdr * 5.5555556, vec3<f32>(1e-5)), vec3<f32>(contrast)),
             vec3<f32>(0.0)
         );
     }

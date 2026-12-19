@@ -129,7 +129,7 @@ impl DeviceQuirks {
             disable_msaa: is_mali_g52 || is_powervr,
             disable_extended_dynamic_state: is_adreno_6xx,
             isolate_compute_cmd_buffers: is_adreno_6xx,
-            use_r11g11b10f_hdr: is_mobile_tbdr || matches!(tier, DeviceTier::Low),
+            use_r11g11b10f_hdr: is_mobile_tbdr,
         }
     }
 
