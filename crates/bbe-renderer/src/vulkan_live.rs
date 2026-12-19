@@ -572,6 +572,7 @@ pub struct LiveSceneParams {
     pub show_collider_wireframes: bool,
     pub custom_postfx: Vec<CustomPostFxPassSpec>,
     pub ui_pixels_per_point: f32,
+    pub gpu_profiler_enabled: bool,
     pub playtest_foreground: bool,
     pub scene_revision: u64,
     pub volumetric_fog: LiveVolumetricFogParams,
@@ -770,6 +771,7 @@ impl Default for LiveSceneParams {
             show_collider_wireframes: false,
             custom_postfx: Vec::new(),
             ui_pixels_per_point: 1.0,
+            gpu_profiler_enabled: false,
             playtest_foreground: false,
             scene_revision: 0,
             volumetric_fog: LiveVolumetricFogParams::default(),
@@ -2411,7 +2413,6 @@ impl VulkanLiveRenderer {
                 hdr_extent,
             )?;
 
-        let ao_div = if quirks.tier == DeviceTier::Low && (hdr_extent.width as u64 * hdr_extent.height as u64) > 700_000 { 4 } else { 2 };
         let (ao_raw_img, ao_blur_img, ao_extent, ao_raw_fb, ao_blur_fb) = create_ao_targets(
             &instance,
             physical_device,
@@ -2419,7 +2420,7 @@ impl VulkanLiveRenderer {
             ao_rp,
             ao_format,
             hdr_extent,
-            ao_div,
+            2,
         )?;
 
         let init_vol_enabled =
@@ -5022,6 +5023,7 @@ impl VulkanLiveRenderer {
                 self.params.custom_postfx.clone_from(&params.custom_postfx);
             }
             self.params.ui_pixels_per_point = params.ui_pixels_per_point;
+        self.params.gpu_profiler_enabled = params.gpu_profiler_enabled;
             self.params.playtest_foreground = params.playtest_foreground;
             if self.params.lights != params.lights {
                 self.params.lights.clone_from(&params.lights);
@@ -5330,7 +5332,6 @@ impl VulkanLiveRenderer {
                 self.bloom_format,
                 new_hdr_extent,
             )?;
-        let ao_div = if self.quirks.tier == DeviceTier::Low && (new_hdr_extent.width as u64 * new_hdr_extent.height as u64) > 700_000 { 4 } else { 2 };
         let (new_ao_raw, new_ao_blur, new_ao_extent, new_ao_raw_fb, new_ao_blur_fb) =
             create_ao_targets(
                 &self.instance,
@@ -5339,7 +5340,7 @@ impl VulkanLiveRenderer {
                 self.ao_rp,
                 self.ao_format,
                 new_hdr_extent,
-                ao_div,
+                2,
             )?;
         let (new_vol_raw, new_vol_blur, new_vol_extent, new_vol_raw_fb, new_vol_blur_fb) =
             if self.vol_raw_img.is_some() {
@@ -5646,7 +5647,9 @@ impl VulkanLiveRenderer {
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(RenderError::Vulkan)?;
         }
-        self.read_frame_timestamps(fi);
+        if self.params.gpu_profiler_enabled || self.headless_image.is_some() {
+            self.read_frame_timestamps(fi);
+        }
         let t_frame_start = Instant::now();
 
         self.texture_cache.begin_frame(&self.device, self.frame_counter);
@@ -5913,7 +5916,7 @@ impl VulkanLiveRenderer {
                 self.supports_wireframe,
                 Some(stable_shadow_focus),
                 Some(self.shadow_size),
-                self.quirks.tier == DeviceTier::Low,
+                false,
                 &mut self.scratch_local_shadow_jobs,
                 &mut self.scratch_scored_lights,
                 &mut self.scratch_partitioned_lights,
@@ -6610,7 +6613,7 @@ impl VulkanLiveRenderer {
         let mut stat_local_shadow_rendered = false;
         self.timestamp_pass_written[fi] = [false; 8];
         let ts_base = (fi as u32) * TIMESTAMP_QUERIES_PER_FRAME;
-        let ts_pool = self.timestamp_pool;
+        let ts_pool = if self.params.gpu_profiler_enabled || self.headless_image.is_some() { self.timestamp_pool } else { None };
 
         unsafe {
             self.device
@@ -11979,7 +11982,7 @@ fn build_bloom_pass_ubo_bytes(
     extent: vk::Extent2D,
     bloom_extents: &[vk::Extent2D; BLOOM_MIP_COUNT],
     viewport_uv_min_max: [f32; 4],
-    compact_bloom: bool,
+    _compact_bloom: bool,
 ) -> [u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE] {
     let mut buf = [0u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE];
     let threshold = params.bloom_threshold.clamp(0.1, 4.0);
@@ -12013,7 +12016,7 @@ fn build_bloom_pass_ubo_bytes(
             pass_flags: [0.0, radius, 0.0, 0.0],
         };
     }
-    let compact_flag = if compact_bloom { 1.0 } else { 0.0 };
+    let compact_flag = if params.bloom_quality <= 1 { 1.0 } else { 0.0 };
     for step in 0..BLOOM_UP_COUNT {
         let src_mip = (BLOOM_MIP_COUNT - 1) - step;
         let src_ext = bloom_extents[src_mip];
@@ -17024,10 +17027,19 @@ mod tests {
         let full_dx = f32::from_le_bytes(full[up0_off..up0_off + 4].try_into().unwrap());
         assert!((compact_dx - (1.0 / 160.0)).abs() < 1e-6);
         assert!((full_dx - (1.0 / 80.0)).abs() < 1e-6);
-        let compact_flag = f32::from_le_bytes(compact[compact_off + 40..compact_off + 44].try_into().unwrap());
-        let full_flag = f32::from_le_bytes(full[up0_off + 40..up0_off + 44].try_into().unwrap());
-        assert!((compact_flag - 1.0).abs() < 1e-6);
-        assert!(full_flag.abs() < 1e-6);
+        let mut high_params = LiveSceneParams::default();
+        high_params.bloom_quality = 2;
+        let high = super::build_bloom_pass_ubo_bytes(
+            &high_params,
+            hdr_ext,
+            &bloom_exts,
+            [0.0, 0.0, 1.0, 1.0],
+            false,
+        );
+        let default_flag = f32::from_le_bytes(compact[compact_off + 40..compact_off + 44].try_into().unwrap());
+        let high_flag = f32::from_le_bytes(high[up0_off + 40..up0_off + 44].try_into().unwrap());
+        assert!((default_flag - 1.0).abs() < 1e-6);
+        assert!(high_flag.abs() < 1e-6);
     }
 
     #[test]

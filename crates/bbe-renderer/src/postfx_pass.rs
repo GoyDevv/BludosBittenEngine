@@ -715,12 +715,13 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
     let base_angle = ign * half_pi;
     let jitter = j_hash * 0.70 + 0.15;
 
+    let c0 = cos(base_angle);
+    let s0 = sin(base_angle);
     var vis_sum = 0.0;
     var weight_sum = 0.0;
     for (var slice = 0; slice < 2; slice = slice + 1) {
-        let angle = base_angle + f32(slice) * half_pi;
-        let ca = cos(angle);
-        let sa = sin(angle);
+        let ca = select(-s0, c0, slice == 0);
+        let sa = select(c0, s0, slice == 0);
         let dir_px = vec2<f32>(ca, sa) * radius_px;
 
         let slice_dir = vec3<f32>(ca, -sa, 0.0);
@@ -784,7 +785,7 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
 
         let h1 = n_angle + max(-fast_acos(cos_h1) - n_angle, -half_pi);
         let h2 = n_angle + min(fast_acos(cos_h2) - n_angle, half_pi);
-        let sin_n = sin(n_angle);
+        let sin_n = sign_n * sqrt(max(1.0 - cos_n * cos_n, 0.0));
         let arc1 = -cos(2.0 * h1 - n_angle) + cos_n + 2.0 * h1 * sin_n;
         let arc2 = -cos(2.0 * h2 - n_angle) + cos_n + 2.0 * h2 * sin_n;
         vis_sum = vis_sum + proj_n_len * 0.25 * (arc1 + arc2);
@@ -792,7 +793,12 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let raw_ao = clamp(vis_sum / max(weight_sum, 1e-4), 0.0, 1.0);
-    let final_ao = pow(raw_ao, power);
+    var final_ao = raw_ao;
+    if (abs(power - 1.5) < 0.002) {
+        final_ao = raw_ao * sqrt(raw_ao);
+    } else if (abs(power - 1.0) >= 0.002) {
+        final_ao = pow(raw_ao, power);
+    }
     return vec4<f32>(final_ao, packed_z, 0.0, 1.0);
 }
 "#;

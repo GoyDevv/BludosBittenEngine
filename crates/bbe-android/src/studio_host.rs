@@ -3693,6 +3693,7 @@ impl StudioHost {
         dst.active_camera_override = None;
         dst.viewport_rect_px = viewport_rect_px;
         dst.ui_pixels_per_point = src.ui_pixels_per_point;
+        dst.gpu_profiler_enabled = src.gpu_profiler_enabled;
         dst.volumetric_fog = src.volumetric_fog.clone();
         dst.scene_revision = src.scene_revision;
         dst.playtest_foreground = src.playtest_foreground;
@@ -7008,6 +7009,7 @@ impl StudioHost {
                     let _ = self.sync_bone_attached_mesh_transforms(&mut scene.params);
                 }
                 scene.params.ui_pixels_per_point = ppp;
+                scene.params.gpu_profiler_enabled = self.ui.show_stats;
                 scene.params.scene_revision = self.ui.scene_revision;
                 scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
@@ -7080,6 +7082,8 @@ impl StudioHost {
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
                     scene.params.ui_pixels_per_point = ppp;
+                    scene.params.gpu_profiler_enabled = self.ui.show_stats;
+                scene.params.gpu_profiler_enabled = self.ui.show_stats;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
@@ -7108,6 +7112,8 @@ impl StudioHost {
                         }
                     }
                     scene.params.ui_pixels_per_point = ppp;
+                    scene.params.gpu_profiler_enabled = self.ui.show_stats;
+                scene.params.gpu_profiler_enabled = self.ui.show_stats;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;

@@ -1018,18 +1018,13 @@ fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
         let raw_vis = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth);
         return mix(1.0, raw_vis, horizon_fade * border_fade);
     }
-    let t = scene.sun_dir.w * 0.85;
+    let t = scene.sun_dir.w * 0.65;
     let raw_vis = (
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, -t), ref_depth) * 1.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(0.0, -t), ref_depth) * 2.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, -t), ref_depth) * 1.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, 0.0), ref_depth) * 2.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth) * 4.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, 0.0), ref_depth) * 2.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, t), ref_depth) * 1.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(0.0, t), ref_depth) * 2.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, t), ref_depth) * 1.0
-    ) * (1.0 / 16.0);
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, -t), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, -t), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, t), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, t), ref_depth)
+    ) * 0.25;
     return mix(1.0, raw_vis, horizon_fade * border_fade);
 }
 
@@ -2082,18 +2077,13 @@ fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
         let raw_vis = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth);
         return mix(1.0, raw_vis, horizon_fade * border_fade);
     }
-    let t = scene.sun_dir.w * 0.85;
+    let t = scene.sun_dir.w * 0.65;
     let raw_vis = (
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, -t), ref_depth) * 1.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(0.0, -t), ref_depth) * 2.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, -t), ref_depth) * 1.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, 0.0), ref_depth) * 2.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth) * 4.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, 0.0), ref_depth) * 2.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, t), ref_depth) * 1.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(0.0, t), ref_depth) * 2.0 +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, t), ref_depth) * 1.0
-    ) * (1.0 / 16.0);
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, -t), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, -t), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, t), ref_depth) +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, t), ref_depth)
+    ) * 0.25;
     return mix(1.0, raw_vis, horizon_fade * border_fade);
 }
 
