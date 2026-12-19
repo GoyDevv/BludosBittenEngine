@@ -831,7 +831,11 @@ impl<'a> FnCompiler<'a> {
                     | "get_right_y" | "get_right_z" | "find_node" | "get_parent"
                     | "set_active_camera" | "get_joystick_x" | "get_joystick_y"
                     | "is_button_pressed" | "set_ui_text" | "set_ui_color" | "set_ui_pos"
-                    | "log_text" | "get_self_id" => {
+                    | "log_text" | "get_self_id"
+                    | "set_var" | "get_var"
+                    | "get_up_x" | "get_up_y" | "get_up_z"
+                    | "get_scale_x" | "get_scale_y" | "get_scale_z"
+                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -907,6 +911,18 @@ impl<'a> FnCompiler<'a> {
                             "set_ui_pos" => HostFn::SetUiPos,
                             "log_text" => HostFn::LogText,
                             "get_self_id" => HostFn::GetSelfId,
+                            "set_var" => HostFn::SetVar,
+                            "get_var" => HostFn::GetVar,
+                            "get_up_x" => HostFn::GetUpX,
+                            "get_up_y" => HostFn::GetUpY,
+                            "get_up_z" => HostFn::GetUpZ,
+                            "get_scale_x" => HostFn::GetScaleX,
+                            "get_scale_y" => HostFn::GetScaleY,
+                            "get_scale_z" => HostFn::GetScaleZ,
+                            "dist_3d" => HostFn::Dist3D,
+                            "look_at" => HostFn::LookAt,
+                            "is_button_clicked" => HostFn::IsButtonClicked,
+                            "set_fov" => HostFn::SetFov,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,

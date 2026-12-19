@@ -89,6 +89,8 @@ pub enum HostCommand {
     SetUiColor { id: u64, rgba: [f32; 4] },
     SetUiPos { id: u64, x: f32, y: f32 },
     LogText { text: String },
+    SetVar { key: String, value: f64 },
+    SetFov { node_id: u32, fov_deg: f32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -147,6 +149,9 @@ pub struct Vm {
     host_buttons: HashMap<u64, bool>,
     host_colliders: Vec<(u64, [f32; 3], [f32; 3])>,
     host_self_id: u64,
+    host_scales: HashMap<u64, [f32; 3]>,
+    host_vars: HashMap<String, f64>,
+    host_button_clicked: HashMap<u64, bool>,
 }
 
 impl Vm {
@@ -188,6 +193,9 @@ impl Vm {
             host_buttons: HashMap::new(),
             host_colliders: Vec::new(),
             host_self_id: 0,
+            host_scales: HashMap::new(),
+            host_vars: HashMap::new(),
+            host_button_clicked: HashMap::new(),
         }
     }
 
@@ -265,6 +273,30 @@ impl Vm {
 
     pub fn set_host_self_id(&mut self, id: u64) {
         self.host_self_id = id;
+    }
+
+    pub fn set_host_scale(&mut self, id: u64, scale: [f32; 3]) {
+        self.host_scales.insert(id, scale);
+    }
+
+    pub fn set_host_var(&mut self, key: String, value: f64) {
+        self.host_vars.insert(key, value);
+    }
+
+    pub fn set_host_button_clicked(&mut self, id: u64, clicked: bool) {
+        self.host_button_clicked.insert(id, clicked);
+    }
+
+    pub fn clear_host_button_clicks(&mut self) {
+        self.host_button_clicked.clear();
+    }
+
+    fn up_from_euler_deg(rot_deg: [f32; 3]) -> [f64; 3] {
+        let rx = f64::from(rot_deg[0]).to_radians();
+        let ry = f64::from(rot_deg[1]).to_radians();
+        let sp = rx.sin();
+        let cp = rx.cos();
+        [ry.sin() * sp, cp, ry.cos() * sp]
     }
 
     fn forward_from_euler_deg(rot_deg: [f32; 3]) -> [f64; 3] {
@@ -830,6 +862,16 @@ impl Vm {
                     } else {
                         0
                     };
+                    let f64_at = |offset: usize| -> f64 {
+                        let v = *regs.add(base + b + offset);
+                        if v.is_f64() {
+                            v.as_f64_unchecked()
+                        } else if v.is_i32() {
+                            f64::from(v.as_i32_unchecked())
+                        } else {
+                            0.0
+                        }
+                    };
                     let f32_at = |offset: usize| -> f32 {
                         let v = *regs.add(base + b + offset);
                         if v.is_f64() {
@@ -1292,6 +1334,77 @@ impl Vm {
                         }
                         x if x == HostFn::GetSelfId as u8 => {
                             *regs.add(base + a) = Value::from_i32(self.host_self_id.min(i32::MAX as u64) as i32);
+                        }
+                        x if x == HostFn::SetVar as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let val = f64_at(1);
+                            self.host_vars.insert(key.clone(), val);
+                            self.host_commands.push(HostCommand::SetVar { key, value: val });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetVar as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let val = self.host_vars.get(key).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(val);
+                        }
+                        x if x == HostFn::GetUpX as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::up_from_euler_deg(r)[0]);
+                        }
+                        x if x == HostFn::GetUpY as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::up_from_euler_deg(r)[1]);
+                        }
+                        x if x == HostFn::GetUpZ as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::up_from_euler_deg(r)[2]);
+                        }
+                        x if x == HostFn::GetScaleX as u8 => {
+                            let sc = self.host_scales.get(&id_u64).copied().unwrap_or([1.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(sc[0]));
+                        }
+                        x if x == HostFn::GetScaleY as u8 => {
+                            let sc = self.host_scales.get(&id_u64).copied().unwrap_or([1.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(sc[1]));
+                        }
+                        x if x == HostFn::GetScaleZ as u8 => {
+                            let sc = self.host_scales.get(&id_u64).copied().unwrap_or([1.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(sc[2]));
+                        }
+                        x if x == HostFn::Dist3D as u8 => {
+                            let dx = f64_at(3) - f64_at(0);
+                            let dy = f64_at(4) - f64_at(1);
+                            let dz = f64_at(5) - f64_at(2);
+                            *regs.add(base + a) = Value::from_f64((dx * dx + dy * dy + dz * dz).sqrt());
+                        }
+                        x if x == HostFn::LookAt as u8 => {
+                            let pos = self.host_positions.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            let dx = f64_at(1) - f64::from(pos[0]);
+                            let dy = f64_at(2) - f64::from(pos[1]);
+                            let dz = f64_at(3) - f64::from(pos[2]);
+                            let horiz = (dx * dx + dz * dz).sqrt();
+                            let yaw = (-dx).atan2(-dz).to_degrees() as f32;
+                            let pitch = dy.atan2(horiz.max(1e-6)).to_degrees().clamp(-89.0, 89.0) as f32;
+                            let rot_deg = [pitch, yaw, 0.0];
+                            self.host_rotations.insert(id_u64, rot_deg);
+                            self.host_commands.push(HostCommand::SetRot { id: id_u64, rot_deg });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::IsButtonClicked as u8 => {
+                            let c = self.host_button_clicked.get(&id_u64).copied().unwrap_or(false);
+                            *regs.add(base + a) = Value::from_f64(if c { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::SetFov as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let fov_deg = f32_at(1).clamp(20.0, 120.0);
+                            self.host_commands.push(HostCommand::SetFov { node_id, fov_deg });
+                            *regs.add(base + a) = Value::NIL;
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }

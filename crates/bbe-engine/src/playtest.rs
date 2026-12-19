@@ -306,6 +306,7 @@ pub struct PlaytestSession {
     wind_zones: Vec<WindZoneConfig>,
     ui_joysticks: HashMap<u64, [f32; 2]>,
     ui_buttons: HashMap<u64, bool>,
+    script_vars: HashMap<String, f64>,
     active_camera_id: Option<u64>,
     last_step_dt: f32,
     triggers: Vec<TriggerZoneConfig>,
@@ -340,6 +341,7 @@ impl PlaytestSession {
         for snap in &snapshots {
             vm.set_host_position(snap.id, snap.position);
             vm.set_host_rotation(snap.id, snap.rotation_deg);
+            vm.set_host_scale(snap.id, snap.scale);
             node_positions.insert(snap.id, snap.position);
             node_rotations.insert(snap.id, snap.rotation_deg);
             node_scales.insert(snap.id, snap.scale);
@@ -534,6 +536,7 @@ impl PlaytestSession {
             wind_zones: Vec::new(),
             ui_joysticks: HashMap::new(),
             ui_buttons: HashMap::new(),
+            script_vars: HashMap::new(),
             active_camera_id: None,
             last_step_dt: 1.0 / 60.0,
             triggers: Vec::new(),
@@ -673,10 +676,19 @@ impl PlaytestSession {
     pub fn set_ui_button(&mut self, node_id: u64, pressed: bool, clicked: bool) -> Result<Vec<HostCommand>, String> {
         self.ui_buttons.insert(node_id, pressed);
         self.vm.set_host_button(node_id, pressed);
+        if clicked {
+            self.vm.set_host_button_clicked(node_id, true);
+        }
         for ns in &mut self.node_scripts {
             ns.vm.set_host_button(node_id, pressed);
+            if clicked {
+                ns.vm.set_host_button_clicked(node_id, true);
+            }
             if ns.node_id == node_id {
                 ns.vm.set_host_button(0, pressed);
+                if clicked {
+                    ns.vm.set_host_button_clicked(0, true);
+                }
             }
         }
         let mut emitted = Vec::new();
@@ -1019,6 +1031,24 @@ impl PlaytestSession {
                 }
                 &HostCommand::SetActiveCamera { node_id } => {
                     self.active_camera_id = if node_id == 0 { None } else { Some(u64::from(node_id)) };
+                }
+                HostCommand::SetVar { key, value } => {
+                    self.script_vars.insert(key.clone(), *value);
+                    self.vm.set_host_var(key.clone(), *value);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_var(key.clone(), *value);
+                    }
+                }
+                &HostCommand::SetScale { id, scale } => {
+                    let clamped = [scale[0].max(0.05), scale[1].max(0.05), scale[2].max(0.05)];
+                    self.node_scales.insert(id, clamped);
+                    self.vm.set_host_scale(id, clamped);
+                    for ns in &mut self.node_scripts {
+                        ns.vm.set_host_scale(id, clamped);
+                        if ns.node_id == id {
+                            ns.vm.set_host_scale(0, clamped);
+                        }
+                    }
                 }
                 &HostCommand::RotateNode { id, delta_deg } => {
                     for (&nid, rot) in self.node_rotations.iter_mut() {
@@ -1807,6 +1837,10 @@ impl PlaytestSession {
             }
         }
 
+        self.vm.clear_host_button_clicks();
+        for ns in &mut self.node_scripts {
+            ns.vm.clear_host_button_clicks();
+        }
         Ok(PlaytestTickOutput {
             script_result,
             elapsed_secs: self.elapsed_secs,
@@ -2055,6 +2089,10 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::RotateNode { id: 0, delta_deg } => HostCommand::RotateNode { id: owner_id, delta_deg },
         HostCommand::SetRot { id: 0, rot_deg } => HostCommand::SetRot { id: owner_id, rot_deg },
         HostCommand::SetScale { id: 0, scale } => HostCommand::SetScale { id: owner_id, scale },
+        HostCommand::SetFov { node_id: 0, fov_deg } => HostCommand::SetFov {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            fov_deg,
+        },
         HostCommand::SetVelocity { node_id: 0, vx, vy, vz } => HostCommand::SetVelocity {
             node_id: owner_id.min(u32::MAX as u64) as u32,
             vx,

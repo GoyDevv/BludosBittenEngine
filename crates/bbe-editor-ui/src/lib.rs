@@ -2029,6 +2029,92 @@ mod tests {
     }
 
     #[test]
+    fn playtest_multitouch_drives_joystick_lookpad_and_overlapping_jump_simultaneously() {
+        let dir = std::env::temp_dir().join(format!(
+            "bbe_mt_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut studio = BbeStudioUi::new(dir.clone());
+        let gui_id = studio.scene.add_node(NodeKind::Gui, Some(1));
+        let look_id = studio.scene.add_node(NodeKind::UiFrame, Some(gui_id));
+        if let Some(n) = studio.scene.node_by_id_mut(look_id) {
+            n.ui.anchor_x = 0.5;
+            n.ui.anchor_y = 0.5;
+            n.ui.pos_x = 320.0;
+            n.ui.pos_y = 0.0;
+            n.ui.width = 640.0;
+            n.ui.height = 720.0;
+            n.ui.z_index = 0;
+            n.ui.interactive = true;
+            n.ui.pass_through = false;
+        }
+        let joy_id = studio.scene.add_node(NodeKind::UiJoyStick, Some(gui_id));
+        if let Some(n) = studio.scene.node_by_id_mut(joy_id) {
+            n.ui.anchor_x = 0.0;
+            n.ui.anchor_y = 1.0;
+            n.ui.pos_x = 40.0;
+            n.ui.pos_y = -180.0;
+            n.ui.width = 140.0;
+            n.ui.height = 140.0;
+            n.ui.z_index = 10;
+        }
+        let jump_id = studio.scene.add_node(NodeKind::UiTextButton, Some(gui_id));
+        if let Some(n) = studio.scene.node_by_id_mut(jump_id) {
+            n.ui.anchor_x = 1.0;
+            n.ui.anchor_y = 1.0;
+            n.ui.pos_x = -160.0;
+            n.ui.pos_y = -140.0;
+            n.ui.width = 120.0;
+            n.ui.height = 70.0;
+            n.ui.z_index = 20;
+            n.ui.interactive = true;
+            n.ui.pass_through = false;
+        }
+
+        let ctx = egui::Context::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+
+        studio.playtest_touches.insert(0, [40.0, 540.0]);
+        studio.playtest_touches.insert(1, [800.0, 300.0]);
+        studio.playtest_touches.insert(2, [1120.0, 580.0]);
+        studio.playtest_touch_events.push((0, 0, [40.0, 540.0]));
+        studio.playtest_touch_events.push((0, 2, [40.0, 480.0]));
+        studio.playtest_touch_events.push((1, 0, [800.0, 300.0]));
+        studio.playtest_touch_events.push((1, 2, [845.0, 320.0]));
+        studio.playtest_touch_events.push((2, 0, [1120.0, 580.0]));
+
+        let mut actions = Vec::new();
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui_mode::render_playtest_gui_overlay(&mut studio, ui, rect, &mut actions);
+            });
+        });
+
+        assert_eq!(studio.playtest_touch_captures.get(&0), Some(&joy_id));
+        assert_eq!(studio.playtest_touch_captures.get(&1), Some(&look_id));
+        assert_eq!(studio.playtest_touch_captures.get(&2), Some(&jump_id));
+        assert!(actions.iter().any(|a| matches!(a, StudioAction::UiJoystick { node_id, y, .. } if *node_id == joy_id && *y > 0.5)));
+        assert!(actions.iter().any(|a| matches!(a, StudioAction::UiTouch { node_id, phase: 1, dx, dy, .. } if *node_id == look_id && (*dx - 45.0).abs() < 0.1 && (*dy - 20.0).abs() < 0.1)));
+        assert!(actions.iter().any(|a| matches!(a, StudioAction::UiButton { node_id, pressed: true, .. } if *node_id == jump_id)));
+
+        studio.playtest_touches.remove(&2);
+        studio.playtest_touch_events.push((2, 1, [1120.0, 580.0]));
+        actions.clear();
+        let _ = ctx.run(egui::RawInput::default(), |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                crate::ui_mode::render_playtest_gui_overlay(&mut studio, ui, rect, &mut actions);
+            });
+        });
+        assert!(actions.iter().any(|a| matches!(a, StudioAction::UiButton { node_id, pressed: false, clicked: true } if *node_id == jump_id)));
+        assert_eq!(studio.playtest_touch_captures.get(&0), Some(&joy_id));
+        assert_eq!(studio.playtest_touch_captures.get(&1), Some(&look_id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn ui_mode_auto_parenting_default_white_black_colors_and_mode_switch() {
         let root = temp_storage_dir("ui_mode_round4");
         let mut studio = BbeStudioUi::new(root.clone());

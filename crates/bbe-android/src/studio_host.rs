@@ -3100,6 +3100,26 @@ impl StudioHost {
         false
     }
 
+    fn has_character_body_ancestor(&self, node_id: u32) -> bool {
+        let mut cur = self.ui.scene.node_by_id(node_id).and_then(|n| n.parent_id);
+        let mut depth = 0usize;
+        while let Some(pid) = cur {
+            if depth >= 32 {
+                break;
+            }
+            if let Some(pnode) = self.ui.scene.node_by_id(pid) {
+                if pnode.is_character_body() {
+                    return true;
+                }
+                cur = pnode.parent_id;
+            } else {
+                break;
+            }
+            depth += 1;
+        }
+        false
+    }
+
     fn sync_collider_wireframes(&mut self, params: &mut LiveSceneParams) {
         if !params.show_collider_wireframes {
             return;
@@ -4662,6 +4682,12 @@ impl StudioHost {
         self.particle_sim.clear();
         self.ui.joystick_axis = [0.0, 0.0];
         self.ui.pressed_ui_buttons.clear();
+        self.ui.runtime_joystick_axes.clear();
+        self.ui.runtime_button_states.clear();
+        self.ui.playtest_touches.clear();
+        self.ui.playtest_touch_events.clear();
+        self.ui.playtest_touch_captures.clear();
+        self.ui.playtest_touch_prev_pos.clear();
         self.ui.playtest_2d_elapsed = 0.0;
         scene.parent_map.clear();
         scene.params.particles.clear();
@@ -4897,6 +4923,7 @@ impl StudioHost {
             } else if node.kind.is_3d_mesh()
                 && (node.physics.enabled || node.collider.enabled)
                 && !self.has_ancestor_with_enabled_model_collider(node.id)
+                && !self.has_character_body_ancestor(node.id)
             {
                 let body_type = if !node.physics.enabled {
                     1u8
@@ -6077,6 +6104,7 @@ impl StudioHost {
             let uid = obj.id as u32;
             if !self.has_ancestor_with_enabled_model_collider(uid)
                 && !self.has_bone_ancestor(uid)
+                && !self.has_character_body_ancestor(uid)
             {
                 let parent_id = self.ui.scene.node_by_id(uid).and_then(|n| n.parent_id);
                 let (lpos, lrot, lscale) = if let Some(pid) = parent_id {
@@ -6335,12 +6363,23 @@ impl StudioHost {
         match action {
             0 | 2 => {
                 if x_px.is_finite() && y_px.is_finite() {
-                    self.playtest_pointers
-                        .insert(pointer_id, (x_px / ppp, y_px / ppp));
+                    let lx = x_px / ppp;
+                    let ly = y_px / ppp;
+                    self.playtest_pointers.insert(pointer_id, (lx, ly));
+                    self.ui.playtest_touches.insert(pointer_id, [lx, ly]);
+                    self.ui
+                        .playtest_touch_events
+                        .push((pointer_id, action as u8, [lx, ly]));
                 }
             }
             1 | 3 => {
+                let lx = if x_px.is_finite() { x_px / ppp } else { 0.0 };
+                let ly = if y_px.is_finite() { y_px / ppp } else { 0.0 };
                 self.playtest_pointers.remove(&pointer_id);
+                self.ui.playtest_touches.remove(&pointer_id);
+                self.ui
+                    .playtest_touch_events
+                    .push((pointer_id, action as u8, [lx, ly]));
             }
             _ => return,
         }
@@ -10284,6 +10323,94 @@ f 5 7 8
         assert!(crate::frame_status::FrameStatusFlags::from_bits(bits).frame_rendered());
         assert!(q.is_empty());
         assert_eq!(host.mouse_cursor_px, Some([510.0, 270.0]));
+    }
+
+    #[test]
+    fn fpp_character_child_mesh_follows_zero_roll_camera_and_shared_vars_work() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        host.ui.scene = bbe_editor_ui::SceneDocument::default_3d();
+        let env_id = host.ui.scene.nodes.iter().find(|n| n.kind == NodeKind::Environment).unwrap().id;
+        let floor_id = host.ui.scene.add_node(NodeKind::Plane, Some(env_id));
+        if let Some(f) = host.ui.scene.node_by_id_mut(floor_id) {
+            f.transform.position = [0.0, 0.0, 0.0];
+            f.transform.scale = [40.0, 1.0, 40.0];
+            f.physics.enabled = true;
+            f.physics.is_static = true;
+            f.physics.body_type = bbe_editor_ui::BodyType3D::Static;
+            f.collider.enabled = true;
+            f.collider.shape = bbe_editor_ui::ColliderShapeKind::Plane;
+        }
+        let player_id = host.ui.scene.add_node(NodeKind::CharacterBody3D, Some(env_id));
+        if let Some(p) = host.ui.scene.node_by_id_mut(player_id) {
+            p.transform.position = [0.0, 1.2, 2.0];
+        }
+        let body_id = host.ui.scene.add_node(NodeKind::Capsule, Some(player_id));
+        if let Some(b) = host.ui.scene.node_by_id_mut(body_id) {
+            b.parent_id = Some(player_id);
+            b.transform.position = [0.0, 0.0, 0.0];
+            b.collider.enabled = true;
+        }
+        let cam_id = host.ui.scene.add_node(NodeKind::Camera, Some(player_id));
+        if let Some(c) = host.ui.scene.node_by_id_mut(cam_id) {
+            c.parent_id = Some(player_id);
+            c.transform.position = [0.0, 0.65, 0.0];
+            c.camera.is_active = true;
+            c.camera.fov_deg = 70.0;
+        }
+        let gui_id = host.ui.scene.add_node(NodeKind::Gui, None);
+        let look_id = host.ui.scene.add_node(NodeKind::UiFrame, Some(gui_id));
+        let joy_id = host.ui.scene.add_node(NodeKind::UiJoyStick, Some(gui_id));
+
+        if let Some(l) = host.ui.scene.node_by_id_mut(look_id) {
+            l.script_source = format!(
+                "on touch_drag(dx: num, dy: num) {{\n                    let yaw = get_var(\"yaw\") - dx * 0.35;\n                    let pitch = clamp(get_var(\"pitch\") - dy * 0.25, -80.0, 80.0);\n                    set_var(\"yaw\", yaw);\n                    set_var(\"pitch\", pitch);\n                    set_rot({player_id}, 0.0, yaw, 0.0);\n                    set_rot({cam_id}, pitch, 0.0, 0.0);\n                    set_fov({cam_id}, 82.0);\n                }}"
+            );
+        }
+        if let Some(p) = host.ui.scene.node_by_id_mut(player_id) {
+            p.script_source = format!(
+                "on repeat(dt: num) {{\n                    let jx = get_joystick_x({joy_id});\n                    let jy = get_joystick_y({joy_id});\n                    let fx = get_forward_x({player_id});\n                    let fz = get_forward_z({player_id});\n                    let rx = get_right_x({player_id});\n                    let rz = get_right_z({player_id});\n                    let vx = (rx * jx + fx * jy) * 6.0;\n                    let vz = (rz * jx + fz * jy) * 6.0;\n                    let d = dist_3d(0.0, 0.0, 0.0, 3.0, 4.0, 0.0);\n                    set_var(\"dist_check\", d + get_up_y({player_id}));\n                    move_and_slide({player_id}, vx * dt, -9.8 * dt, vz * dt);\n                }}"
+            );
+        }
+
+        host.ui.sync_to_live_params(&mut scene.params);
+        host.apply_studio_actions(&mut scene, vec![StudioAction::StartPlaytest]);
+        host.apply_studio_actions(
+            &mut scene,
+            vec![
+                StudioAction::UiTouch {
+                    node_id: look_id,
+                    phase: 1,
+                    x: 200.0,
+                    y: 150.0,
+                    dx: 120.0,
+                    dy: 80.0,
+                },
+                StudioAction::UiJoystick {
+                    node_id: joy_id,
+                    x: 0.0,
+                    y: 1.0,
+                },
+            ],
+        );
+        for _ in 0..20 {
+            host.step_playtest_with_anim(&mut scene, 1.0 / 60.0, false);
+            host.apply_playtest_outputs(&mut scene);
+        }
+
+        let player_pos = host.ui.scene.world_transform(player_id).position;
+        let body_obj = scene.params.objects.iter().find(|o| o.id == u64::from(body_id)).unwrap();
+        let dx = (body_obj.position[0] - player_pos[0]).abs();
+        let dy = (body_obj.position[1] - player_pos[1]).abs();
+        let dz = (body_obj.position[2] - player_pos[2]).abs();
+        assert!(dx < 0.05 && dy < 0.05 && dz < 0.05, "Child visual mesh must follow CharacterBody3D: player={:?}, body={:?}", player_pos, body_obj.position);
+        assert!((player_pos[0].powi(2) + (player_pos[2] - 2.0).powi(2)).sqrt() > 1.2, "Player must move freely without colliding with child mesh: {:?}", player_pos);
+
+        let cam_ov = scene.render_params().active_camera_override.expect("active camera override");
+        assert!(cam_ov.rotation_deg[0].abs() > 5.0, "Pitch must be applied: {:?}", cam_ov.rotation_deg);
+        assert!(cam_ov.rotation_deg[1].abs() > 10.0, "Yaw must be applied: {:?}", cam_ov.rotation_deg);
+        assert!(cam_ov.rotation_deg[2].abs() < 1e-3, "FPP camera must have strict zero roll: {:?}", cam_ov.rotation_deg);
+        assert!((cam_ov.fov_deg - 82.0).abs() < 0.1, "set_fov must update camera FOV: {}", cam_ov.fov_deg);
     }
 
     #[test]

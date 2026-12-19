@@ -365,6 +365,10 @@ pub struct BbeStudioUi {
     pub ui_snap_grid: bool,
     pub runtime_joystick_axes: HashMap<u32, [f32; 2]>,
     pub runtime_button_states: HashMap<u32, bool>,
+    pub playtest_touches: HashMap<i32, [f32; 2]>,
+    pub playtest_touch_events: Vec<(i32, u8, [f32; 2])>,
+    pub playtest_touch_captures: HashMap<i32, u32>,
+    pub playtest_touch_prev_pos: HashMap<i32, [f32; 2]>,
     pub script_editor_focused: bool,
     pub ime_inset_px: f32,
     pub gizmo_mode: GizmoMode,
@@ -531,6 +535,10 @@ impl BbeStudioUi {
             ui_snap_grid: false,
             runtime_joystick_axes: HashMap::new(),
             runtime_button_states: HashMap::new(),
+            playtest_touches: HashMap::new(),
+            playtest_touch_events: Vec::new(),
+            playtest_touch_captures: HashMap::new(),
+            playtest_touch_prev_pos: HashMap::new(),
             script_editor_focused: false,
             ime_inset_px: 0.0,
             gizmo_mode: GizmoMode::Select,
@@ -2451,6 +2459,10 @@ impl BbeStudioUi {
         self.pressed_ui_buttons.clear();
         self.runtime_joystick_axes.clear();
         self.runtime_button_states.clear();
+        self.playtest_touches.clear();
+        self.playtest_touch_events.clear();
+        self.playtest_touch_captures.clear();
+        self.playtest_touch_prev_pos.clear();
         self.bump_scene_revision();
         actions.push(StudioAction::StartPlaytest);
         self.log_info("Playtest started.");
@@ -2470,6 +2482,10 @@ impl BbeStudioUi {
         self.joystick_axis = [0.0, 0.0];
         self.runtime_joystick_axes.clear();
         self.runtime_button_states.clear();
+        self.playtest_touches.clear();
+        self.playtest_touch_events.clear();
+        self.playtest_touch_captures.clear();
+        self.playtest_touch_prev_pos.clear();
         let mut released: Vec<u32> = self.pressed_ui_buttons.drain().collect();
         released.sort_unstable();
         let _ = released;

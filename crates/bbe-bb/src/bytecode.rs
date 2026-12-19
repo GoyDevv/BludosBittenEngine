@@ -135,6 +135,18 @@ pub enum HostFn {
     SetUiPos = 71,
     LogText = 72,
     GetSelfId = 73,
+    SetVar = 74,
+    GetVar = 75,
+    GetUpX = 76,
+    GetUpY = 77,
+    GetUpZ = 78,
+    GetScaleX = 79,
+    GetScaleY = 80,
+    GetScaleZ = 81,
+    Dist3D = 82,
+    LookAt = 83,
+    IsButtonClicked = 84,
+    SetFov = 85,
 }
 
 #[inline]

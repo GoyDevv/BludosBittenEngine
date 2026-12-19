@@ -158,6 +158,18 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("set_ui_pos".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("log_text".into(), FnSig { params: vec![Ty::Str], ret: Ty::Void });
     checker.fn_sigs.insert("get_self_id".into(), FnSig { params: vec![], ret: Ty::I32 });
+    checker.fn_sigs.insert("set_var".into(), FnSig { params: vec![Ty::Str, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("get_var".into(), FnSig { params: vec![Ty::Str], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_up_x".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_up_y".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_up_z".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_scale_x".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_scale_y".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("get_scale_z".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("dist_3d".into(), FnSig { params: vec![Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::F64 });
+    checker.fn_sigs.insert("look_at".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("is_button_clicked".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
+    checker.fn_sigs.insert("set_fov".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
 
     for item in &program.items {
         match item {

@@ -1071,6 +1071,13 @@ impl SharedEditorScene {
                 HostCommand::SetActiveCamera { node_id } => {
                     self.pending_active_camera = if node_id == 0 { None } else { Some(u64::from(node_id)) };
                 }
+                HostCommand::SetFov { node_id, fov_deg } => {
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if node_id == 0 || nid == u64::from(node_id) {
+                            cam.fov_deg = fov_deg.clamp(20.0, 120.0);
+                        }
+                    }
+                }
                 HostCommand::SetVisible { node_id, visible } => {
                     self.pending_visibility_updates.push((node_id, visible));
                 }
@@ -1662,7 +1669,15 @@ impl SharedEditorScene {
                 | HostCommand::MoveAndSlide { .. }
                 | HostCommand::ApplyForce { .. }
                 | HostCommand::ApplyTorque { .. }
-                | HostCommand::SetAngularVelocity { .. } => {}
+                | HostCommand::SetAngularVelocity { .. }
+                | HostCommand::SetVar { .. } => {}
+                HostCommand::SetFov { node_id, fov_deg } => {
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if node_id == 0 || nid == u64::from(node_id) {
+                            cam.fov_deg = fov_deg.clamp(20.0, 120.0);
+                        }
+                    }
+                }
             }
         }
     }

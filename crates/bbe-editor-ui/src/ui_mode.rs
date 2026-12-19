@@ -474,58 +474,242 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
     });
 }
 
+fn compute_joystick_axis(r: Rect, pos: Pos2, deadzone: f32) -> [f32; 2] {
+    let center = r.center();
+    let outer_r = (r.width().min(r.height()) * 0.5).max(16.0);
+    let mut dx = (pos.x - center.x) / outer_r;
+    let mut dy = (pos.y - center.y) / outer_r;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len > 1.0 {
+        dx /= len;
+        dy /= len;
+    }
+    let dz = deadzone.clamp(0.0, 0.5);
+    if len >= dz {
+        [dx, -dy]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
 pub fn render_playtest_gui_overlay(
     studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
     rect: Rect,
     actions: &mut Vec<StudioAction>,
 ) {
-    let mut ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps)> = studio
+    let mut ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps, Rect)> = studio
         .scene
         .nodes
         .iter()
         .filter(|n| n.kind.is_ui_element() && studio.scene.is_effectively_visible(n.id))
-        .map(|n| (n.id, n.kind, n.ui.clone()))
+        .map(|n| {
+            let r = ui_node_screen_rect(
+                rect,
+                n.ui.anchor_x,
+                n.ui.anchor_y,
+                n.ui.pos_x,
+                n.ui.pos_y,
+                n.ui.width,
+                n.ui.height,
+            );
+            (n.id, n.kind, n.ui.clone(), r)
+        })
         .collect();
     if ui_nodes.is_empty() {
+        studio.playtest_touch_events.clear();
         return;
     }
-    ui_nodes.sort_by_key(|(_, _, u)| u.z_index);
+    ui_nodes.sort_by_key(|(_, _, u, _)| u.z_index);
 
     let scale_factor = (rect.width() / 1280.0).clamp(0.3, 2.0);
     let painter = ui.painter_at(rect);
 
-    for (nid, kind, props) in &ui_nodes {
-        let r = ui_node_screen_rect(
-            rect,
-            props.anchor_x,
-            props.anchor_y,
-            props.pos_x,
-            props.pos_y,
-            props.width,
-            props.height,
-        );
+    let use_multitouch = !studio.playtest_touch_events.is_empty()
+        || !studio.playtest_touches.is_empty()
+        || !studio.playtest_touch_captures.is_empty();
 
+    if use_multitouch {
+        let events: Vec<(i32, u8, [f32; 2])> = std::mem::take(&mut studio.playtest_touch_events);
+        for (pid, action, pos_arr) in events {
+            let pos = Pos2::new(pos_arr[0], pos_arr[1]);
+            match action {
+                0 => {
+                    if !rect.contains(pos) {
+                        continue;
+                    }
+                    let hit = ui_nodes.iter().rev().find(|(_, kind, props, r)| {
+                        let interactive = match kind {
+                            NodeKind::UiJoyStick => true,
+                            NodeKind::UiTextButton | NodeKind::UiImageButton | NodeKind::UiFrame => {
+                                props.interactive && !props.pass_through
+                            }
+                            _ => false,
+                        };
+                        interactive && r.contains(pos)
+                    });
+                    if let Some((nid, kind, props, r)) = hit {
+                        let nid = *nid;
+                        let kind = *kind;
+                        let r = *r;
+                        studio.playtest_touch_captures.insert(pid, nid);
+                        studio.playtest_touch_prev_pos.insert(pid, pos_arr);
+                        match kind {
+                            NodeKind::UiJoyStick => {
+                                let axis = compute_joystick_axis(r, pos, props.joystick_deadzone);
+                                studio.runtime_joystick_axes.insert(nid, axis);
+                                actions.push(StudioAction::UiJoystick {
+                                    node_id: nid,
+                                    x: axis[0],
+                                    y: axis[1],
+                                });
+                            }
+                            NodeKind::UiTextButton | NodeKind::UiImageButton => {
+                                studio.runtime_button_states.insert(nid, true);
+                                actions.push(StudioAction::UiButton {
+                                    node_id: nid,
+                                    pressed: true,
+                                    clicked: false,
+                                });
+                            }
+                            NodeKind::UiFrame => {
+                                actions.push(StudioAction::UiTouch {
+                                    node_id: nid,
+                                    phase: 0,
+                                    x: pos.x - r.left(),
+                                    y: pos.y - r.top(),
+                                    dx: 0.0,
+                                    dy: 0.0,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(&nid) = studio.playtest_touch_captures.get(&pid) {
+                        let prev = studio
+                            .playtest_touch_prev_pos
+                            .insert(pid, pos_arr)
+                            .unwrap_or(pos_arr);
+                        let dx = pos_arr[0] - prev[0];
+                        let dy = pos_arr[1] - prev[1];
+                        if let Some((_, kind, props, r)) = ui_nodes.iter().find(|(id, _, _, _)| *id == nid) {
+                            match kind {
+                                NodeKind::UiJoyStick => {
+                                    let axis = compute_joystick_axis(*r, pos, props.joystick_deadzone);
+                                    studio.runtime_joystick_axes.insert(nid, axis);
+                                    actions.push(StudioAction::UiJoystick {
+                                        node_id: nid,
+                                        x: axis[0],
+                                        y: axis[1],
+                                    });
+                                }
+                                NodeKind::UiFrame => {
+                                    if dx.abs() > 0.0 || dy.abs() > 0.0 {
+                                        actions.push(StudioAction::UiTouch {
+                                            node_id: nid,
+                                            phase: 1,
+                                            x: pos.x - r.left(),
+                                            y: pos.y - r.top(),
+                                            dx,
+                                            dy,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                1 | 3 => {
+                    studio.playtest_touch_prev_pos.remove(&pid);
+                    if let Some(nid) = studio.playtest_touch_captures.remove(&pid) {
+                        let still_held = studio.playtest_touch_captures.values().any(|&v| v == nid);
+                        if let Some((_, kind, _, r)) = ui_nodes.iter().find(|(id, _, _, _)| *id == nid) {
+                            match kind {
+                                NodeKind::UiJoyStick => {
+                                    if !still_held {
+                                        studio.runtime_joystick_axes.insert(nid, [0.0, 0.0]);
+                                        actions.push(StudioAction::UiJoystick {
+                                            node_id: nid,
+                                            x: 0.0,
+                                            y: 0.0,
+                                        });
+                                    }
+                                }
+                                NodeKind::UiTextButton | NodeKind::UiImageButton => {
+                                    if !still_held {
+                                        let clicked = action == 1 && r.contains(pos);
+                                        studio.runtime_button_states.insert(nid, false);
+                                        actions.push(StudioAction::UiButton {
+                                            node_id: nid,
+                                            pressed: false,
+                                            clicked,
+                                        });
+                                    }
+                                }
+                                NodeKind::UiFrame => {
+                                    actions.push(StudioAction::UiTouch {
+                                        node_id: nid,
+                                        phase: 2,
+                                        x: pos.x - r.left(),
+                                        y: pos.y - r.top(),
+                                        dx: 0.0,
+                                        dy: 0.0,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (nid, kind, props, r) in &ui_nodes {
+            match kind {
+                NodeKind::UiJoyStick => {
+                    let live_axis = studio
+                        .runtime_joystick_axes
+                        .get(nid)
+                        .copied()
+                        .unwrap_or([0.0, 0.0]);
+                    let active = studio.playtest_touch_captures.values().any(|&v| v == *nid);
+                    paint_ui_element(
+                        &painter,
+                        *kind,
+                        *r,
+                        props,
+                        [live_axis[0], -live_axis[1]],
+                        active,
+                        scale_factor,
+                    );
+                }
+                NodeKind::UiTextButton | NodeKind::UiImageButton => {
+                    let pressed = studio.runtime_button_states.get(nid).copied().unwrap_or(false);
+                    paint_ui_element(&painter, *kind, *r, props, [0.0, 0.0], pressed, scale_factor);
+                }
+                NodeKind::UiFrame | NodeKind::UiTextView | NodeKind::UiImageView => {
+                    paint_ui_element(&painter, *kind, *r, props, [0.0, 0.0], false, scale_factor);
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    for (nid, kind, props, r) in &ui_nodes {
+        let r = *r;
         match kind {
             NodeKind::UiJoyStick => {
                 let resp = ui.interact(r, Id::new(("bbe_pt_joy", *nid)), Sense::drag());
-                let mut axis = [0.0_f32, 0.0_f32];
                 if resp.dragged() {
-                    if let Some(pos) = resp.interact_pointer_pos() {
-                        let center = r.center();
-                        let outer_r = (r.width().min(r.height()) * 0.5).max(16.0);
-                        let mut dx = (pos.x - center.x) / outer_r;
-                        let mut dy = (pos.y - center.y) / outer_r;
-                        let len = (dx * dx + dy * dy).sqrt();
-                        if len > 1.0 {
-                            dx /= len;
-                            dy /= len;
-                        }
-                        let dz = props.joystick_deadzone.clamp(0.0, 0.5);
-                        if len >= dz {
-                            axis = [dx, -dy];
-                        }
-                    }
+                    let axis = resp
+                        .interact_pointer_pos()
+                        .map(|pos| compute_joystick_axis(r, pos, props.joystick_deadzone))
+                        .unwrap_or([0.0, 0.0]);
                     studio.runtime_joystick_axes.insert(*nid, axis);
                     actions.push(StudioAction::UiJoystick {
                         node_id: *nid,
