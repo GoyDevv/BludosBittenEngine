@@ -1591,11 +1591,31 @@ impl Default for AnimationPlayerProps {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CharacterColliderShape {
+    #[default]
+    Capsule,
+    Sphere,
+    Cylinder,
+}
+
+impl CharacterColliderShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Capsule => "Capsule",
+            Self::Sphere => "Sphere",
+            Self::Cylinder => "Cylinder",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CharacterBody3DProps {
+    pub collider_shape: CharacterColliderShape,
     pub capsule_radius: f32,
     pub capsule_height: f32,
+    pub collider_offset: [f32; 3],
     pub move_speed: f32,
     pub sprint_multiplier: f32,
     pub jump_velocity: f32,
@@ -1608,8 +1628,10 @@ pub struct CharacterBody3DProps {
 impl Default for CharacterBody3DProps {
     fn default() -> Self {
         Self {
+            collider_shape: CharacterColliderShape::Capsule,
             capsule_radius: 0.35,
             capsule_height: 1.8,
+            collider_offset: [0.0, 0.0, 0.0],
             move_speed: 6.0,
             sprint_multiplier: 1.6,
             jump_velocity: 7.5,
@@ -2091,6 +2113,8 @@ pub struct SceneNode {
     pub has_animation_player: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub animation_player: AnimationPlayerProps,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_character_body: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub character_body: CharacterBody3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -2245,6 +2269,9 @@ impl SceneNode {
         sanitize_f32(&mut self.character_body.gravity_scale, 1.0);
         sanitize_f32(&mut self.character_body.max_slope_deg, 45.0);
         sanitize_f32(&mut self.character_body.step_height, 0.0);
+        for v in &mut self.character_body.collider_offset {
+            sanitize_f32(v, 0.0);
+        }
         sanitize_f32_slice(&mut self.joint.axis, 0.0);
         sanitize_f32(&mut self.joint.lower_limit, 0.0);
         sanitize_f32(&mut self.joint.upper_limit, 0.0);
@@ -2322,6 +2349,19 @@ impl Default for SceneNode {
 }
 
 impl SceneNode {
+    pub fn is_character_body(&self) -> bool {
+        self.has_character_body || self.kind == NodeKind::CharacterBody3D
+    }
+
+    pub fn set_character_body_enabled(&mut self, enabled: bool) {
+        self.has_character_body = enabled || self.kind == NodeKind::CharacterBody3D;
+        if self.has_character_body {
+            self.collider.enabled = false;
+            self.collider.shape = ColliderShapeKind::None;
+            self.physics.enabled = false;
+        }
+    }
+
     pub fn new(id: u32, parent_id: Option<u32>, kind: NodeKind, name: impl Into<String>) -> Self {
         let mut node = Self {
             id,
@@ -2351,6 +2391,7 @@ impl SceneNode {
             bone: BoneProps::default(),
             has_animation_player: kind == NodeKind::AnimationPlayer,
             animation_player: AnimationPlayerProps::default(),
+            has_character_body: kind == NodeKind::CharacterBody3D,
             character_body: CharacterBody3DProps::default(),
             joint: Joint3DProps::default(),
             spawn_point: SpawnPointProps::default(),
@@ -2424,8 +2465,9 @@ impl SceneNode {
             }
             NodeKind::CharacterBody3D => {
                 node.transform.position = [0.0, 1.0, 0.0];
-                node.collider.enabled = true;
-                node.collider.shape = ColliderShapeKind::Capsule;
+                node.collider.enabled = false;
+                node.collider.shape = ColliderShapeKind::None;
+                node.physics.enabled = false;
             }
             NodeKind::Joint3D => {
                 node.transform.position = [0.0, 1.0, 0.0];

@@ -3313,7 +3313,7 @@ impl StudioHost {
             .ui
             .selected_node_id
             .and_then(|id| self.ui.scene.node_by_id(id))
-            .is_some_and(|n| n.collider.enabled);
+            .is_some_and(|n| n.collider.enabled || n.is_character_body());
         self.last_selection_fingerprint = self.selection_fingerprint();
     }
 

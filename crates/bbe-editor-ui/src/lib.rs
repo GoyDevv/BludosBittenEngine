@@ -1994,4 +1994,35 @@ mod tests {
         assert_eq!(prop.transform.rotation_deg, [0.0, 45.0, 0.0]);
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn character_body_cancels_generic_collider_and_emits_dedicated_wireframe() {
+        let root = std::env::temp_dir().join("bbe_char_body_collider_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut studio = BbeStudioUi::new(root.clone());
+        let cube_id = studio.scene.add_node(NodeKind::Cube, None);
+        {
+            let node = studio.scene.node_by_id_mut(cube_id).unwrap();
+            assert!(node.collider.enabled);
+            node.physics.enabled = true;
+            node.set_character_body_enabled(true);
+            assert!(node.is_character_body());
+            assert!(!node.collider.enabled);
+            assert_eq!(node.collider.shape, ColliderShapeKind::None);
+            assert!(!node.physics.enabled);
+            node.character_body.collider_shape = crate::model::CharacterColliderShape::Sphere;
+            node.character_body.capsule_radius = 0.6;
+        }
+        studio.selected_node_id = Some(cube_id);
+        studio.settings.show_collider_wireframes = true;
+        let mut params = bbe_renderer::LiveSceneParams::default();
+        studio.sync_to_live_params(&mut params);
+        assert!(params.selected_has_collider);
+        let cb_wf = params
+            .collider_wireframes
+            .iter()
+            .find(|w| w.shape == 1 && (w.color[2] - 0.98).abs() < 1e-3);
+        assert!(cb_wf.is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

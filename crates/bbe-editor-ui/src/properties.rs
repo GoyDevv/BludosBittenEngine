@@ -1,7 +1,7 @@
 use crate::color_picker::{ColorTarget, rgb_to_color32};
 use crate::icons;
 use crate::model::{
-    AnimationClipEntry, AreaLightShape, BodyType3D, ColliderShapeKind, CullMode, Joint3DKind,
+    AnimationClipEntry, AreaLightShape, BodyType3D, CharacterColliderShape, ColliderShapeKind, CullMode, Joint3DKind,
     MaterialProps, NodeKind, OccluderShapeKind, PostProcessSettings, ShadingMode, TextureChannel,
     TextureFilterMode, TextureWrapMode,
 };
@@ -339,19 +339,21 @@ pub fn render_properties_card_with_all_assets(
                             ui.memory_mut(|m| m.toggle_popup(popup_id));
                         }
                         if let Some(sid) = single_sel_id {
-                            let (has_anim, is_anim_node, has_col, has_phys, has_audio_l) = studio
+                            let (has_anim, is_anim_node, has_cb, is_cb_node, has_col, has_phys, has_audio_l) = studio
                                 .scene
                                 .node_by_id(sid)
                                 .map(|n| {
                                     (
                                         n.has_animation_player || n.kind == NodeKind::AnimationPlayer,
                                         n.kind == NodeKind::AnimationPlayer,
+                                        n.is_character_body(),
+                                        n.kind == NodeKind::CharacterBody3D,
                                         n.collider.enabled && n.collider.shape != ColliderShapeKind::None,
                                         n.physics.enabled,
                                         n.audio_listener.active,
                                     )
                                 })
-                                .unwrap_or((false, false, false, false, false));
+                                .unwrap_or((false, false, false, false, false, false, false));
                             egui::popup_below_widget(
                                 ui,
                                 popup_id,
@@ -385,15 +387,16 @@ pub fn render_properties_card_with_all_assets(
                                     {
                                         toggle_comp = Some("animation_player");
                                     }
-                                    let col_lbl = if has_col {
-                                        format!("{}  Collider", icons::CHECK)
+                                    let cb_lbl = if has_cb {
+                                        format!("{}  Character Body 3D", icons::CHECK)
                                     } else {
-                                        format!("{}  Collider", icons::BOX)
+                                        format!("{}  Character Body 3D", icons::USER)
                                     };
                                     if ui
-                                        .add(
+                                        .add_enabled(
+                                            !is_cb_node,
                                             Button::new(
-                                                RichText::new(col_lbl)
+                                                RichText::new(cb_lbl)
                                                     .size(10.5)
                                                     .color(Palette::TEXT_PRIMARY),
                                             )
@@ -401,19 +404,51 @@ pub fn render_properties_card_with_all_assets(
                                         )
                                         .clicked()
                                     {
+                                        toggle_comp = Some("character_body");
+                                    }
+                                    let col_lbl = if has_cb {
+                                        format!("{}  Collider (CharacterBody)", icons::BOX)
+                                    } else if has_col {
+                                        format!("{}  Collider", icons::CHECK)
+                                    } else {
+                                        format!("{}  Collider", icons::BOX)
+                                    };
+                                    if ui
+                                        .add_enabled(
+                                            !has_cb,
+                                            Button::new(
+                                                RichText::new(col_lbl)
+                                                    .size(10.5)
+                                                    .color(if has_cb {
+                                                        Palette::TEXT_MUTED
+                                                    } else {
+                                                        Palette::TEXT_PRIMARY
+                                                    }),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
                                         toggle_comp = Some("collider");
                                     }
-                                    let phys_lbl = if has_phys {
+                                    let phys_lbl = if has_cb {
+                                        format!("{}  Physics Body (CharacterBody)", icons::ACTIVITY)
+                                    } else if has_phys {
                                         format!("{}  Physics Body", icons::CHECK)
                                     } else {
                                         format!("{}  Physics Body", icons::ACTIVITY)
                                     };
                                     if ui
-                                        .add(
+                                        .add_enabled(
+                                            !has_cb,
                                             Button::new(
                                                 RichText::new(phys_lbl)
                                                     .size(10.5)
-                                                    .color(Palette::TEXT_PRIMARY),
+                                                    .color(if has_cb {
+                                                        Palette::TEXT_MUTED
+                                                    } else {
+                                                        Palette::TEXT_PRIMARY
+                                                    }),
                                             )
                                             .frame(false),
                                         )
@@ -461,6 +496,19 @@ pub fn render_properties_card_with_all_assets(
                                 let state = if n.has_animation_player { "Attached" } else { "Removed" };
                                 let nname = n.name.clone();
                                 studio.log_info(format!("{state} Animation Player on '{nname}'"));
+                            }
+                        }
+                        "character_body" => {
+                            if let Some(n) = studio.scene.node_by_id_mut(sid) {
+                                let next = !n.has_character_body;
+                                n.set_character_body_enabled(next);
+                                let state = if n.is_character_body() {
+                                    "Attached Character Body 3D (generic collider disabled)"
+                                } else {
+                                    "Removed Character Body 3D"
+                                };
+                                let nname = n.name.clone();
+                                studio.log_info(format!("{state} on '{nname}'"));
                             }
                         }
                         "collider" => {
@@ -2013,7 +2061,7 @@ pub fn render_properties_card_with_all_assets(
                                         ));
                                     }
 
-                                    if kind.is_3d_mesh() || kind == NodeKind::Node3D {
+                                    if (kind.is_3d_mesh() || kind == NodeKind::Node3D) && !node.is_character_body() {
                                         track.merge(section_bar(
                                             ui,
                                             "prop_sec_behavior",
@@ -3607,6 +3655,16 @@ pub fn render_properties_card_with_all_assets(
                                         &filter,
                                     ));
 
+                                    if node.is_character_body() {
+                                        track.merge(render_character_body_section(
+                                            ui,
+                                            split_x,
+                                            sel_id,
+                                            node,
+                                            &filter,
+                                        ));
+                                    }
+
                                     if node.has_animation_player
                                         || kind == NodeKind::AnimationPlayer
                                     {
@@ -4106,38 +4164,7 @@ fn render_extended_3d_node_sections(
             }));
         }
 
-        NodeKind::CharacterBody3D => {
-            track.merge(section_bar(ui, "prop_sec_char_body", "Character Body 3D", true, |ui| {
-                let mut t = EditTrack::default();
-                if matches_filter(filter, "Capsule Radius") {
-                    t.merge(kv_drag_row(ui, split_x, "Capsule Radius", &mut node.character_body.capsule_radius, 0.1..=2.5, 0.02, 2, "m"));
-                }
-                if matches_filter(filter, "Capsule Height") {
-                    t.merge(kv_drag_row(ui, split_x, "Capsule Height", &mut node.character_body.capsule_height, 0.4..=5.0, 0.05, 2, "m"));
-                }
-                if matches_filter(filter, "Move Speed") {
-                    t.merge(kv_drag_row(ui, split_x, "Move Speed", &mut node.character_body.move_speed, 0.5..=50.0, 0.2, 1, "m/s"));
-                }
-                if matches_filter(filter, "Sprint Multiplier") {
-                    t.merge(kv_drag_row(ui, split_x, "Sprint Multiplier", &mut node.character_body.sprint_multiplier, 1.0..=4.0, 0.05, 2, "x"));
-                }
-                if matches_filter(filter, "Jump Velocity") {
-                    t.merge(kv_drag_row(ui, split_x, "Jump Velocity", &mut node.character_body.jump_velocity, 0.0..=30.0, 0.2, 1, "m/s"));
-                }
-                if matches_filter(filter, "Max Slope") {
-                    t.merge(kv_drag_row(ui, split_x, "Max Slope", &mut node.character_body.max_slope_deg, 5.0..=80.0, 1.0, 0, "°"));
-                }
-                if matches_filter(filter, "Step Height") {
-                    t.merge(kv_drag_row(ui, split_x, "Step Height", &mut node.character_body.step_height, 0.0..=1.5, 0.02, 2, "m"));
-                }
-                if matches_filter(filter, "Ground Snap") {
-                    if kv_checkbox_row(ui, split_x, "Ground Snap", &mut node.character_body.ground_snap) {
-                        t.mark_discrete();
-                    }
-                }
-                t
-            }));
-        }
+        NodeKind::CharacterBody3D => {}
         NodeKind::Joint3D => {
             track.merge(section_bar(ui, "prop_sec_joint3d", "Joint 3D", true, |ui| {
                 let mut t = EditTrack::default();
@@ -4529,6 +4556,161 @@ fn render_extended_3d_node_sections(
 
 
 #[allow(clippy::too_many_arguments)]
+fn render_character_body_section(
+    ui: &mut egui::Ui,
+    split_x: f32,
+    sel_id: u32,
+    node: &mut crate::model::SceneNode,
+    filter: &str,
+) -> EditTrack {
+    section_bar(ui, "prop_sec_char_body", "Character Body 3D", true, |ui| {
+        let mut t = EditTrack::default();
+        if matches_filter(filter, "Collider Shape") || matches_filter(filter, "Character Collider") {
+            kv_row(ui, split_x, "Collider Shape", |ui| {
+                ComboBox::from_id_salt(("char_collider_shape", sel_id))
+                    .selected_text(node.character_body.collider_shape.label())
+                    .width(ui.available_width().max(48.0))
+                    .show_ui(ui, |ui| {
+                        for sh in [
+                            CharacterColliderShape::Capsule,
+                            CharacterColliderShape::Sphere,
+                            CharacterColliderShape::Cylinder,
+                        ] {
+                            if ui
+                                .selectable_value(
+                                    &mut node.character_body.collider_shape,
+                                    sh,
+                                    sh.label(),
+                                )
+                                .changed()
+                            {
+                                t.mark_discrete();
+                            }
+                        }
+                    });
+            });
+        }
+        if matches_filter(filter, "Collider Radius") || matches_filter(filter, "Capsule Radius") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Collider Radius",
+                &mut node.character_body.capsule_radius,
+                0.1..=2.5,
+                0.02,
+                2,
+                "m",
+            ));
+        }
+        if node.character_body.collider_shape != CharacterColliderShape::Sphere
+            && (matches_filter(filter, "Collider Height") || matches_filter(filter, "Capsule Height"))
+        {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Collider Height",
+                &mut node.character_body.capsule_height,
+                0.4..=5.0,
+                0.05,
+                2,
+                "m",
+            ));
+        }
+        if matches_filter(filter, "Collider Offset") {
+            t.merge(kv_vec3_row(
+                ui,
+                split_x,
+                "Collider Offset",
+                &mut node.character_body.collider_offset,
+                0.02,
+            ));
+        }
+        if matches_filter(filter, "Move Speed") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Move Speed",
+                &mut node.character_body.move_speed,
+                0.5..=50.0,
+                0.2,
+                1,
+                "m/s",
+            ));
+        }
+        if matches_filter(filter, "Sprint Multiplier") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Sprint Multiplier",
+                &mut node.character_body.sprint_multiplier,
+                1.0..=4.0,
+                0.05,
+                2,
+                "x",
+            ));
+        }
+        if matches_filter(filter, "Jump Velocity") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Jump Velocity",
+                &mut node.character_body.jump_velocity,
+                0.0..=30.0,
+                0.2,
+                1,
+                "m/s",
+            ));
+        }
+        if matches_filter(filter, "Gravity Scale") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Gravity Scale",
+                &mut node.character_body.gravity_scale,
+                -5.0..=5.0,
+                0.05,
+                2,
+                "x",
+            ));
+        }
+        if matches_filter(filter, "Max Slope") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Max Slope",
+                &mut node.character_body.max_slope_deg,
+                5.0..=80.0,
+                1.0,
+                0,
+                "°",
+            ));
+        }
+        if matches_filter(filter, "Step Height") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Step Height",
+                &mut node.character_body.step_height,
+                0.0..=1.5,
+                0.02,
+                2,
+                "m",
+            ));
+        }
+        if matches_filter(filter, "Ground Snap") {
+            if kv_checkbox_row(
+                ui,
+                split_x,
+                "Ground Snap",
+                &mut node.character_body.ground_snap,
+            ) {
+                t.mark_discrete();
+            }
+        }
+        t
+    })
+}
+
 fn render_animation_player_component_section(
     ui: &mut egui::Ui,
     split_x: f32,

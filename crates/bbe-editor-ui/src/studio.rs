@@ -2664,7 +2664,7 @@ impl BbeStudioUi {
         params.selected_has_collider = self
             .selected_node_id
             .and_then(|id| self.scene.node_by_id(id))
-            .is_some_and(|n| n.collider.enabled);
+            .is_some_and(|n| n.collider.enabled || n.is_character_body());
 
         params.playtest_foreground = self.is_playtest_foreground();
         params.scene_revision = self.scene_revision;
@@ -2799,7 +2799,42 @@ impl BbeStudioUi {
                 });
             }
 
-            if params.show_collider_wireframes
+            if params.show_collider_wireframes && node.is_character_body() {
+                let wt = self.scene.world_transform(node.id);
+                let (shape_code, scale) = match node.character_body.collider_shape {
+                    crate::model::CharacterColliderShape::Sphere => {
+                        let d = (node.character_body.capsule_radius * 2.0).max(0.05);
+                        (1u32, [wt.scale[0] * d, wt.scale[1] * d, wt.scale[2] * d])
+                    }
+                    crate::model::CharacterColliderShape::Capsule => {
+                        let d = (node.character_body.capsule_radius * 2.0).max(0.05);
+                        let h = node.character_body.capsule_height.max(0.05);
+                        (2u32, [wt.scale[0] * d, wt.scale[1] * h, wt.scale[2] * d])
+                    }
+                    crate::model::CharacterColliderShape::Cylinder => {
+                        let d = (node.character_body.capsule_radius * 2.0).max(0.05);
+                        let h = node.character_body.capsule_height.max(0.05);
+                        (3u32, [wt.scale[0] * d, wt.scale[1] * h, wt.scale[2] * d])
+                    }
+                };
+                let rot_offset = crate::model::rotate_vec_by_euler_deg(
+                    wt.rotation_deg,
+                    node.character_body.collider_offset,
+                );
+                let pos = [
+                    wt.position[0] + rot_offset[0],
+                    wt.position[1] + rot_offset[1],
+                    wt.position[2] + rot_offset[2],
+                ];
+                params.collider_wireframes.push(DebugWireframeCollider {
+                    position: pos,
+                    rotation_deg: wt.rotation_deg,
+                    scale,
+                    shape: shape_code,
+                    color: [0.20, 0.82, 0.98, 0.92],
+                    custom_edges: None,
+                });
+            } else if params.show_collider_wireframes
                 && ((node.collider.enabled && node.collider.shape != ColliderShapeKind::None)
                     || node.kind == NodeKind::TriggerZone)
             {
