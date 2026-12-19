@@ -415,17 +415,6 @@ pub const CREATE_NODE_CATEGORIES: &[(&str, &[NodeKind])] = &[
         "2D",
         &[NodeKind::Sprite2D, NodeKind::Camera2D, NodeKind::Tilemap2D],
     ),
-    (
-        "UI",
-        &[
-            NodeKind::ScreenGui,
-            NodeKind::UiPanel,
-            NodeKind::UiLabel,
-            NodeKind::UiButton,
-            NodeKind::UiProgressBar,
-            NodeKind::UiJoystick,
-        ],
-    ),
 ];
 
 pub fn node_kind_description(kind: NodeKind) -> &'static str {
@@ -470,12 +459,6 @@ pub fn node_kind_description(kind: NodeKind) -> &'static str {
         NodeKind::Sprite2D => "2D colored sprite with transform, z-index, and 2D physics.",
         NodeKind::Camera2D => "2D orthographic viewport camera with zoom control.",
         NodeKind::Tilemap2D => "Grid-based 2D tilemap with interactive paint and erase brush.",
-        NodeKind::ScreenGui => "HUD overlay container for grouping screen-space UI controls.",
-        NodeKind::UiPanel => "Screen-space container panel with background fill and anchor.",
-        NodeKind::UiLabel => "Screen-space text label for HUD readouts and titles.",
-        NodeKind::UiButton => "Interactive touch and click button bound to an action ID.",
-        NodeKind::UiProgressBar => "Horizontal progress bar for health, stamina, or loading.",
-        NodeKind::UiJoystick => "Virtual on-screen thumbstick outputting 2D input axes.",
     }
 }
 
@@ -522,12 +505,6 @@ pub fn node_icon_and_color(kind: NodeKind) -> (&'static str, Color32) {
         NodeKind::Sprite2D => (icons::IMAGE, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
         NodeKind::Camera2D => (icons::CAMERA, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
         NodeKind::Tilemap2D => (icons::GRID_3X3, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
-        NodeKind::ScreenGui => (icons::LAYOUT_DASHBOARD, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiPanel => (icons::SQUARE, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiLabel => (icons::TYPE, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiButton => (icons::MOUSE_POINTER_2, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiProgressBar => (icons::GAUGE, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiJoystick => (icons::GAMEPAD_2, Color32::from_rgb(0x56, 0xC8, 0xC8)),
     }
 }
 
@@ -2207,7 +2184,6 @@ fn flatten_explorer_tree(
             .node(&studio.scene, *id)
             .map(|n| match n.kind {
                 NodeKind::Environment => 0,
-                NodeKind::ScreenGui => 1,
                 _ => 2,
             })
             .unwrap_or(3)

@@ -41,6 +41,7 @@ pub struct AnimatorState {
     pub curves_channel: u8,
     pub rename_clip_open: bool,
     pub rename_clip_buf: String,
+    pub rest_pose_snapshots: std::collections::HashMap<u32, ([f32; 3], [f32; 3], [f32; 3])>,
 }
 
 impl Default for AnimatorState {
@@ -70,6 +71,7 @@ impl Default for AnimatorState {
             curves_channel: 1,
             rename_clip_open: false,
             rename_clip_buf: String::new(),
+            rest_pose_snapshots: std::collections::HashMap::new(),
         }
     }
 }
@@ -224,6 +226,11 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
             });
         if let Some(target_id) = resolved_id {
             if let Some(target) = studio.scene.node_by_id_mut(target_id) {
+                studio.animator.rest_pose_snapshots.entry(target_id).or_insert((
+                    target.transform.position,
+                    target.transform.rotation_deg,
+                    target.transform.scale,
+                ));
                 target.transform.position = pos;
                 target.transform.rotation_deg = rot;
                 target.transform.scale = scl;
@@ -244,6 +251,68 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
         studio.bump_scene_revision();
     }
     applied
+}
+
+pub fn stop_animator_and_restore_pose(studio: &mut BbeStudioUi) {
+    let was_active = studio.animator.playing
+        || studio.animator.last_evaluated_frame.is_some()
+        || !studio.animator.rest_pose_snapshots.is_empty()
+        || studio.animator.current_frame > 0.0;
+    studio.animator.playing = false;
+    studio.animator.current_frame = 0.0;
+    studio.animator.last_evaluated_frame = None;
+    studio.animator.last_evaluated_clip_id = None;
+    studio.animator.dragging_keyframe = None;
+
+    let snapshots: Vec<(u32, ([f32; 3], [f32; 3], [f32; 3]))> =
+        studio.animator.rest_pose_snapshots.drain().collect();
+    let mut restored_any = false;
+    for (nid, (pos, rot, scl)) in snapshots {
+        if let Some(node) = studio.scene.node_by_id_mut(nid) {
+            if node.kind == NodeKind::Bone3D {
+                node.transform.position = node.bone.bind_position;
+                node.transform.rotation_deg = node.bone.bind_rotation_deg;
+                node.transform.scale = node.bone.bind_scale;
+            } else {
+                node.transform.position = pos;
+                node.transform.rotation_deg = rot;
+                node.transform.scale = scl;
+            }
+            restored_any = true;
+        }
+    }
+
+    if let Some(player_id) = studio
+        .scene
+        .resolve_animation_player_node(studio.selected_node_id)
+    {
+        let mut descendants = vec![player_id];
+        let mut cursor = 0usize;
+        while cursor < descendants.len() {
+            let pid = descendants[cursor];
+            cursor += 1;
+            for n in &studio.scene.nodes {
+                if n.parent_id == Some(pid) && !descendants.contains(&n.id) {
+                    descendants.push(n.id);
+                }
+            }
+        }
+        for nid in descendants {
+            if let Some(node) = studio.scene.node_by_id_mut(nid) {
+                if node.kind == NodeKind::Bone3D {
+                    node.transform.position = node.bone.bind_position;
+                    node.transform.rotation_deg = node.bone.bind_rotation_deg;
+                    node.transform.scale = node.bone.bind_scale;
+                    restored_any = true;
+                }
+            }
+        }
+    }
+
+    if was_active || restored_any {
+        studio.animator.pose_dirty = true;
+        studio.bump_scene_revision();
+    }
 }
 
 pub fn capture_auto_keyframe_for_node(studio: &mut BbeStudioUi, moved_node_id: u32) -> bool {
@@ -939,13 +1008,7 @@ pub fn render_animator_panel(
                                     .on_hover_text("Close BludosMate")
                                     .clicked()
                                 {
-                                    if studio.animator_fullscreen {
-                                        studio.animator_fullscreen = false;
-                                    } else if studio.animator_split_mode {
-                                        studio.animator_split_mode = false;
-                                    } else {
-                                        studio.set_bottom_expanded(false);
-                                    }
+                                    studio.close_animator();
                                 }
                                 if pill_btn(
                                     ui,

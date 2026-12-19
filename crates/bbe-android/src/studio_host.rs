@@ -364,26 +364,6 @@ fn spot_direction_from_euler(rot_deg: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn ui_control_rect_logical(
-    vp_rect: egui::Rect,
-    width_pct: f32,
-    height_pct: f32,
-    offset_x_pct: f32,
-    offset_y_pct: f32,
-) -> egui::Rect {
-    let w_pct = width_pct.clamp(4.0, 100.0);
-    let h_pct = height_pct.clamp(3.0, 100.0);
-    let x_pct = offset_x_pct.clamp(0.0, (100.0 - w_pct).max(0.0));
-    let y_pct = offset_y_pct.clamp(0.0, (100.0 - h_pct).max(0.0));
-    let w = (vp_rect.width() * (w_pct / 100.0)).max(16.0);
-    let h = (vp_rect.height() * (h_pct / 100.0)).max(16.0);
-    let x = (vp_rect.left() + vp_rect.width() * (x_pct / 100.0))
-        .clamp(vp_rect.min.x, (vp_rect.max.x - w).max(vp_rect.min.x));
-    let y = (vp_rect.top() + vp_rect.height() * (y_pct / 100.0))
-        .clamp(vp_rect.min.y, (vp_rect.max.y - h).max(vp_rect.min.y));
-    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
-}
-
 
 struct SimParticle {
     pos: [f32; 3],
@@ -1784,9 +1764,14 @@ impl StudioHost {
                                         && (i + 1) < ch.in_tangents.len()
                                     {
                                         let a = ch.rotations[i];
-                                        let b = ch.rotations[i + 1];
+                                        let mut b = ch.rotations[i + 1];
                                         let ot = ch.out_tangents[i];
-                                        let it = ch.in_tangents[i + 1];
+                                        let mut it = ch.in_tangents[i + 1];
+                                        let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+                                        if dot < 0.0 {
+                                            b = [-b[0], -b[1], -b[2], -b[3]];
+                                            it = [-it[0], -it[1], -it[2], -it[3]];
+                                        }
                                         let s2 = s * s;
                                         let s3 = s2 * s;
                                         let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
@@ -3230,9 +3215,8 @@ impl StudioHost {
             if node.locked
                 || matches!(
                     node.kind,
-                    NodeKind::Environment | NodeKind::Script | NodeKind::ScreenGui
+                    NodeKind::Environment | NodeKind::Script
                 )
-                || node.kind.is_ui()
                 || node.kind.is_2d()
             {
                 continue;
@@ -3249,7 +3233,7 @@ impl StudioHost {
                         if !pnode.locked
                             && !matches!(
                                 pnode.kind,
-                                NodeKind::Environment | NodeKind::Script | NodeKind::ScreenGui
+                                NodeKind::Environment | NodeKind::Script
                             )
                         {
                             ancestor_selected = true;
@@ -4451,9 +4435,7 @@ impl StudioHost {
                                 | NodeKind::SunLight
                                 | NodeKind::DirectionalLight
                                 | NodeKind::Script
-                                | NodeKind::ScreenGui
                         )
-                        && !n.kind.is_ui()
                         && !n.kind.is_2d()
                 })
             };
@@ -5158,13 +5140,11 @@ impl StudioHost {
                                 node.kind,
                                 NodeKind::Environment
                                     | NodeKind::Script
-                                    | NodeKind::ScreenGui
-                                    | NodeKind::SunLight
+                                        | NodeKind::SunLight
                                     | NodeKind::DirectionalLight
                                     | NodeKind::AnimationPlayer
                             )
-                            || node.kind.is_ui()
-                            || node.kind.is_2d()
+                                        || node.kind.is_2d()
                         {
                             continue;
                         }
@@ -5428,26 +5408,6 @@ impl StudioHost {
                     let _ = scene.set_playtest_mode(false, "");
                     self.clear_playtest_runtime_state(scene);
                     self.restore_playtest_editor_state();
-                }
-                StudioAction::UiInputAxis(ax, ay) => {
-                    scene.input_x = if ax.is_finite() {
-                        ax.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    scene.input_y = if ay.is_finite() {
-                        ay.clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                }
-                StudioAction::UiButtonState(node_id, pressed) => {
-                    let bit = 1u64 << node_id.min(63);
-                    if pressed {
-                        scene.input_pressed_mask |= bit;
-                    } else {
-                        scene.input_pressed_mask &= !bit;
-                    }
                 }
                 StudioAction::ExportBbpak {
                     app_name,
@@ -5841,18 +5801,7 @@ impl StudioHost {
         for log in scene.drain_console_logs() {
             self.ui.log_info(log);
         }
-        let ui_updates = std::mem::take(&mut scene.pending_ui_updates);
-        for u in ui_updates {
-            if let Some(node) = self.ui.scene.node_by_id_mut(u.node_id as u32) {
-                if u.is_progress {
-                    node.ui.value = u.value.clamp(0.0, 1.0);
-                } else if (u.value - u.value.round()).abs() < 1e-4 {
-                    node.ui.text = format!("{}", u.value.round() as i64);
-                } else {
-                    node.ui.text = format!("{:.2}", u.value);
-                }
-            }
-        }
+        scene.pending_ui_updates.clear();
         let bursts = scene.drain_particle_bursts();
         for (nid, count) in bursts {
             self.particle_sim
@@ -6190,74 +6139,11 @@ impl StudioHost {
     }
 
     fn evaluate_playtest_pointers(&mut self, scene: &mut super::SharedEditorScene) {
-        let vp_rect = self.last_viewport_rect_logical;
-        if !vp_rect.is_finite() || vp_rect.width() <= 1.0 || vp_rect.height() <= 1.0 {
-            return;
-        }
-        let mut joy_axis = [0.0_f32, 0.0_f32];
-        let mut joy_active = false;
-        let mut new_pressed_mask = 0u64;
         self.ui.pressed_ui_buttons.clear();
-
-        for node in &self.ui.scene.nodes {
-            if !self.ui.scene.is_effectively_visible(node.id) {
-                continue;
-            }
-            if !matches!(node.kind, NodeKind::UiJoystick | NodeKind::UiButton) {
-                continue;
-            }
-            let rect = ui_control_rect_logical(
-                vp_rect,
-                node.ui.width_pct,
-                node.ui.height_pct,
-                node.ui.offset_x_pct,
-                node.ui.offset_y_pct,
-            );
-            match node.kind {
-                NodeKind::UiJoystick => {
-                    let radius = (rect.width().min(rect.height()) * 0.45).max(16.0);
-                    let padded = rect.expand(radius * 0.5);
-                    let center = rect.center();
-                    let mut best: Option<(f32, egui::Pos2)> = None;
-                    for &(px, py) in self.playtest_pointers.values() {
-                        let p = egui::pos2(px, py);
-                        if padded.contains(p) {
-                            let dist = (p - center).length_sq();
-                            if best.map_or(true, |(b, _)| dist < b) {
-                                best = Some((dist, p));
-                            }
-                        }
-                    }
-                    if let Some((_, p)) = best {
-                        let d = p - center;
-                        let len = d.length().max(1e-4);
-                        let clamped = if len > radius { d * (radius / len) } else { d };
-                        joy_axis = [
-                            (clamped.x / radius).clamp(-1.0, 1.0),
-                            (clamped.y / radius).clamp(-1.0, 1.0),
-                        ];
-                        joy_active = true;
-                    }
-                }
-                NodeKind::UiButton => {
-                    let hit = self
-                        .playtest_pointers
-                        .values()
-                        .any(|&(px, py)| rect.contains(egui::pos2(px, py)));
-                    if hit {
-                        let bit = 1u64 << node.id.min(63);
-                        new_pressed_mask |= bit;
-                        self.ui.pressed_ui_buttons.insert(node.id);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        scene.input_x = if joy_active { joy_axis[0] } else { 0.0 };
-        scene.input_y = if joy_active { joy_axis[1] } else { 0.0 };
-        self.ui.joystick_axis = [scene.input_x, scene.input_y];
-        scene.input_pressed_mask = new_pressed_mask;
+        scene.input_x = 0.0;
+        scene.input_y = 0.0;
+        self.ui.joystick_axis = [0.0, 0.0];
+        scene.input_pressed_mask = 0;
     }
 
     fn handle_multi_touch(
@@ -7308,8 +7194,6 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
 
             #[cfg(target_os = "android")]
             {
-                host.renderer = None;
-                super::ACTIVE_BACKEND.store(super::BACKEND_NONE, Ordering::Relaxed);
                 if host.active_window != 0 {
                     unsafe {
                         ndk_sys::ANativeWindow_release(host.active_window as *mut ndk_sys::ANativeWindow);
@@ -7318,16 +7202,29 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
                 host.active_window = window_addr;
                 if host.active_window != 0 {
                     let win_ptr = host.active_window as *mut std::ffi::c_void;
-                    let vk_res = unsafe {
-                        bbe_renderer::VulkanLiveRenderer::new_android(win_ptr, w, h, initial_params)
-                    };
-                    match vk_res {
-                        Ok(vk_r) => {
+                    let mut reattached = false;
+                    if let Some(SendBackend(super::LiveBackend::Vulkan(vk_r))) =
+                        host.renderer.as_mut()
+                    {
+                        let attach_res = unsafe { vk_r.attach_android_surface(win_ptr, w, h) };
+                        if attach_res.is_ok() {
                             super::ACTIVE_BACKEND.store(super::BACKEND_VULKAN, Ordering::Relaxed);
-                            host.renderer = Some(SendBackend(super::LiveBackend::Vulkan(Box::new(vk_r))));
-                            host.reset_egui_context();
+                            reattached = true;
                         }
-                        Err(vk_err) => {
+                    }
+                    if !reattached {
+                        host.renderer = None;
+                        super::ACTIVE_BACKEND.store(super::BACKEND_NONE, Ordering::Relaxed);
+                        let vk_res = unsafe {
+                            bbe_renderer::VulkanLiveRenderer::new_android(win_ptr, w, h, initial_params)
+                        };
+                        match vk_res {
+                            Ok(vk_r) => {
+                                super::ACTIVE_BACKEND.store(super::BACKEND_VULKAN, Ordering::Relaxed);
+                                host.renderer = Some(SendBackend(super::LiveBackend::Vulkan(Box::new(vk_r))));
+                                host.reset_egui_context();
+                            }
+                            Err(vk_err) => {
                             let msg = format!("Vulkan init failed, falling back to GLES3: {vk_err:?}");
                             crate::crash_guard::push_log("ERROR", &msg);
                             host.ui.log_error(msg);
@@ -7353,6 +7250,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceCre
                                     host.reset_egui_context();
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -7398,8 +7296,15 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnSurfaceDes
     crate::crash_guard::run_guarded("studioOnSurfaceDestroyed", (), || {
         #[cfg(target_os = "android")]
         if let Ok(mut host) = studio_host().lock() {
-            host.renderer = None;
-            super::ACTIVE_BACKEND.store(super::BACKEND_NONE, Ordering::Relaxed);
+            let mut keep_vulkan = false;
+            if let Some(SendBackend(super::LiveBackend::Vulkan(vk_r))) = host.renderer.as_mut() {
+                vk_r.detach_surface();
+                keep_vulkan = true;
+            }
+            if !keep_vulkan {
+                host.renderer = None;
+                super::ACTIVE_BACKEND.store(super::BACKEND_NONE, Ordering::Relaxed);
+            }
             if host.active_window != 0 {
                 unsafe {
                     ndk_sys::ANativeWindow_release(host.active_window as *mut ndk_sys::ANativeWindow);
@@ -8065,16 +7970,6 @@ mod tests {
     }
 
     #[test]
-    fn ui_button_bitmask_clamps_to_63() {
-        let mut host = StudioHost::new();
-        let mut scene = SharedEditorScene::default();
-        host.apply_studio_actions(&mut scene, vec![StudioAction::UiButtonState(70, true)]);
-        assert_eq!(scene.input_pressed_mask, 1u64 << 63);
-        host.apply_studio_actions(&mut scene, vec![StudioAction::UiButtonState(70, false)]);
-        assert_eq!(scene.input_pressed_mask, 0);
-    }
-
-    #[test]
     fn visibility_toggle_reconstructs_3d_object() {
         let mut host = StudioHost::new();
         let mut scene = SharedEditorScene::default();
@@ -8117,54 +8012,6 @@ mod tests {
         host.apply_studio_actions(&mut scene, vec![StudioAction::TapPick3D(0.0, 0.0)]);
         assert_eq!(host.ui.selected_node_id, None);
         assert_eq!(scene.params.selected_node_id, None);
-    }
-
-    #[test]
-    fn simultaneous_multi_touch_joystick_and_button_in_playtest() {
-        let mut host = StudioHost::new();
-        let mut scene = SharedEditorScene::default();
-        host.pixels_per_point = 2.0;
-        host.last_viewport_rect_logical = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 400.0));
-        host.ui.playtest_running = true;
-        host.ui.playtest_paused = false;
-
-        let joy_id = host.ui.scene.add_node(NodeKind::UiJoystick, None);
-        if let Some(j) = host.ui.scene.node_by_id_mut(joy_id) {
-            j.ui.offset_x_pct = 5.0;
-            j.ui.offset_y_pct = 55.0;
-            j.ui.width_pct = 20.0;
-            j.ui.height_pct = 35.0;
-        }
-        let btn_id = host.ui.scene.add_node(NodeKind::UiButton, None);
-        if let Some(b) = host.ui.scene.node_by_id_mut(btn_id) {
-            b.ui.offset_x_pct = 75.0;
-            b.ui.offset_y_pct = 65.0;
-            b.ui.width_pct = 18.0;
-            b.ui.height_pct = 20.0;
-        }
-
-        let joy_center_x_px = (30.0 + 60.0) * 2.0;
-        let joy_center_y_px = (220.0 + 70.0) * 2.0;
-        let btn_center_x_px = (450.0 + 54.0) * 2.0;
-        let btn_center_y_px = (260.0 + 40.0) * 2.0;
-
-        host.handle_multi_touch(&mut scene, 0, 0, joy_center_x_px + 60.0, joy_center_y_px);
-        host.handle_multi_touch(&mut scene, 1, 0, btn_center_x_px, btn_center_y_px);
-
-        assert!(scene.input_x > 0.4, "expected positive joystick X, got {}", scene.input_x);
-        assert!(host.ui.joystick_axis[0] > 0.4);
-        assert_eq!(scene.input_pressed_mask, 1u64 << btn_id.min(63));
-        assert!(host.ui.pressed_ui_buttons.contains(&btn_id));
-
-        host.handle_multi_touch(&mut scene, 1, 1, btn_center_x_px, btn_center_y_px);
-        assert_eq!(scene.input_pressed_mask, 0);
-        assert!(host.ui.pressed_ui_buttons.is_empty());
-        assert!(scene.input_x > 0.4);
-
-        host.handle_multi_touch(&mut scene, 0, 1, joy_center_x_px + 60.0, joy_center_y_px);
-        assert_eq!(scene.input_x, 0.0);
-        assert_eq!(scene.input_y, 0.0);
-        assert_eq!(host.ui.joystick_axis, [0.0, 0.0]);
     }
 
     #[test]

@@ -5113,6 +5113,106 @@ impl VulkanLiveRenderer {
         Ok(())
     }
 
+    pub fn detach_surface(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for fb in self.framebuffers.drain(..) {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            for v in self.image_views.drain(..) {
+                self.device.destroy_image_view(v, None);
+            }
+            for sem in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(sem, None);
+            }
+            if let (Some(sw_loader), Some(old_sw)) =
+                (self.swapchain_loader.as_ref(), self.swapchain.take())
+            {
+                sw_loader.destroy_swapchain(old_sw, None);
+            }
+            if let (Some(sl), Some(old_surf)) =
+                (self.surface_loader.as_ref(), self.surface.take())
+            {
+                sl.destroy_surface(old_surf, None);
+            }
+        }
+    }
+
+    pub fn has_surface(&self) -> bool {
+        self.surface.is_some() && self.swapchain.is_some()
+    }
+
+    #[cfg(target_os = "android")]
+    pub unsafe fn attach_android_surface(
+        &mut self,
+        native_window: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        self.detach_surface();
+        let (Some(sl), Some(sw_loader)) =
+            (self.surface_loader.as_ref(), self.swapchain_loader.as_ref())
+        else {
+            return Err(RenderError::ShaderCompile(
+                "Vulkan surface loaders unavailable".to_string(),
+            ));
+        };
+        let android_surface_loader = ash::khr::android_surface::Instance::new(&self.entry, &self.instance);
+        let surface_ci = vk::AndroidSurfaceCreateInfoKHR::default().window(native_window);
+        let surface = android_surface_loader
+            .create_android_surface(&surface_ci, None)
+            .map_err(RenderError::Vulkan)?;
+        let (
+            new_swapchain,
+            new_logical_extent,
+            new_physical_extent,
+            new_pre_transform,
+            new_views,
+            new_fbs,
+            new_sems,
+        ) = match create_swapchain_bundle(
+            sl,
+            sw_loader,
+            self.physical_device,
+            &self.device,
+            surface,
+            self.surface_format,
+            self.swapchain_rp,
+            width.max(1),
+            height.max(1),
+            vk::SwapchainKHR::null(),
+        ) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                sl.destroy_surface(surface, None);
+                return Err(e);
+            }
+        };
+        self.surface = Some(surface);
+        self.swapchain = Some(new_swapchain);
+        self.logical_extent = new_logical_extent;
+        self.physical_extent = new_physical_extent;
+        self.pre_transform = new_pre_transform;
+        self.image_views = new_views;
+        self.framebuffers = new_fbs;
+        self.render_finished = new_sems;
+        self.egui_pass.set_surface_transform(
+            self.logical_extent,
+            self.physical_extent,
+            self.pre_transform,
+        );
+        let vp = resolve_viewport_3d(self.params.viewport_rect_px, new_logical_extent);
+        let desired_hdr = compute_hdr_extent(
+            vp,
+            new_logical_extent,
+            effective_render_scale(self.params.render_scale, &self.quirks),
+        );
+        if desired_hdr != self.hdr_extent {
+            self.recreate_offscreen_targets(desired_hdr)?;
+        }
+        Ok(())
+    }
+
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         if width == 0 || height == 0 {
             return Ok(());
@@ -5524,6 +5624,9 @@ impl VulkanLiveRenderer {
         primitives: &[egui::ClippedPrimitive],
         foreground_egui_start: Option<usize>,
     ) -> Result<(), RenderError> {
+        if self.surface_loader.is_some() && self.swapchain.is_none() {
+            return Ok(());
+        }
         let fi = self.frame_index;
         let fence = self.in_flight[fi];
         unsafe {
@@ -5700,6 +5803,10 @@ impl VulkanLiveRenderer {
                 Ok((idx, subopt)) => (idx, subopt),
                 Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                     self.recreate_swapchain(self.logical_extent.width, self.logical_extent.height)?;
+                    return Ok(());
+                }
+                Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                    self.detach_surface();
                     return Ok(());
                 }
                 Err(e) => return Err(RenderError::Vulkan(e)),
@@ -7871,14 +7978,16 @@ impl VulkanLiveRenderer {
                             });
                         }
                         if eff_alpha_mode == 2 && !use_hw_wireframe {
-                            self.scratch_blend_indices.push(BlendDrawItem {
-                                is_custom: true,
-                                idx: obj_idx,
-                                slot,
-                                cull_mode: eff_cull,
-                                dist_sq: d2,
-                                is_overlay: false,
-                            });
+                            if obj.opacity > 0.01 {
+                                self.scratch_blend_indices.push(BlendDrawItem {
+                                    is_custom: true,
+                                    idx: obj_idx,
+                                    slot,
+                                    cull_mode: eff_cull,
+                                    dist_sq: d2,
+                                    is_overlay: false,
+                                });
+                            }
                             continue;
                         }
                         let dist_bucket = (d2.sqrt() * 0.5) as u32;
@@ -9195,6 +9304,10 @@ impl VulkanLiveRenderer {
                     }
                     Err(vk::Result::SUBOPTIMAL_KHR) => self.surface_transform_or_extent_changed(),
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => true,
+                    Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                        self.detach_surface();
+                        return Ok(());
+                    }
                     Err(e) => return Err(RenderError::Vulkan(e)),
                 };
                 if needs_recreate {

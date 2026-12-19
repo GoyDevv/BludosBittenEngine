@@ -68,8 +68,6 @@ pub enum StudioAction {
         dy: f32,
         phase: u8,
     },
-    UiInputAxis(f32, f32),
-    UiButtonState(u32, bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -344,7 +342,6 @@ pub struct BbeStudioUi {
     pub script_mode_active: bool,
     pub script_editor_focused: bool,
     pub ime_inset_px: f32,
-    pub ui_overlay_enabled: bool,
     pub gizmo_mode: GizmoMode,
     pub gizmo_space_local: bool,
     pub snap_enabled: bool,
@@ -482,7 +479,6 @@ impl BbeStudioUi {
     pub fn new(storage_root: PathBuf) -> Self {
         let mut scene = SceneDocument::default_3d();
         let env_id = scene.ensure_hierarchy_roots();
-        let ui_overlay_enabled = scene.nodes.iter().any(|n| n.kind.is_ui_or_root());
         let default_settings = StudioSettings::default();
         let mut studio = Self {
             storage: StorageManager::new(storage_root),
@@ -498,7 +494,6 @@ impl BbeStudioUi {
             script_mode_active: false,
             script_editor_focused: false,
             ime_inset_px: 0.0,
-            ui_overlay_enabled,
             gizmo_mode: GizmoMode::Select,
             gizmo_space_local: false,
             snap_enabled: false,
@@ -955,12 +950,8 @@ impl BbeStudioUi {
             self.stop_playtest(actions);
             return true;
         }
-        if self.animator_fullscreen {
-            self.animator_fullscreen = false;
-            return true;
-        }
-        if self.animator_split_mode {
-            self.animator_split_mode = false;
+        if self.animator_fullscreen || self.animator_split_mode {
+            self.close_animator();
             return true;
         }
         if self.script_mode_active {
@@ -1701,9 +1692,6 @@ impl BbeStudioUi {
     }
 
     pub fn sync_ui_overlay_default(&mut self) {
-        if self.scene.nodes.iter().any(|n| n.kind.is_ui_or_root()) {
-            self.ui_overlay_enabled = true;
-        }
     }
 
     pub fn expand_ancestors(&mut self, node_id: u32) {
@@ -1785,9 +1773,6 @@ impl BbeStudioUi {
         self.expand_ancestors(id);
         self.selected_node_id = Some(id);
         self.scene.select_node(Some(id));
-        if kind.is_ui_or_root() {
-            self.ui_overlay_enabled = true;
-        }
         if kind.is_2d() {
             self.workspace_mode = WorkspaceMode::Mode2D;
         }
@@ -2368,12 +2353,9 @@ impl BbeStudioUi {
         self.playtest_running = false;
         self.playtest_paused = false;
         self.joystick_axis = [0.0, 0.0];
-        actions.push(StudioAction::UiInputAxis(0.0, 0.0));
         let mut released: Vec<u32> = self.pressed_ui_buttons.drain().collect();
         released.sort_unstable();
-        for id in released {
-            actions.push(StudioAction::UiButtonState(id, false));
-        }
+        let _ = released;
         self.bump_scene_revision();
         actions.push(StudioAction::StopPlaytest);
         self.log_info("Playtest stopped.");
@@ -2646,8 +2628,8 @@ impl BbeStudioUi {
                 .filter(|n| {
                     !matches!(
                         n.kind,
-                        NodeKind::Environment | NodeKind::Script | NodeKind::ScreenGui
-                    ) && !n.kind.is_ui()
+                        NodeKind::Environment | NodeKind::Script
+                    )
                         && !n.kind.is_2d()
                 })
                 .map(|n| self.scene.world_transform(n.id).position)
@@ -3120,8 +3102,7 @@ impl BbeStudioUi {
                 .resolve_animation_player_node(self.selected_node_id)
                 .is_none()
         {
-            self.animator_split_mode = false;
-            self.animator_fullscreen = false;
+            self.close_animator();
         }
         self.dock.bottom_expanded = self.bottom_expanded;
 
@@ -5080,17 +5061,12 @@ impl BbeStudioUi {
                                     0.0,
                                 );
                                 let script_active = self.script_mode_active;
-                                let ui_active = !script_active
-                                    && (self.ui_overlay_enabled
-                                        || self.workspace_mode == WorkspaceMode::Mode2D);
-                                let model_active =
-                                    !script_active && !ui_active && self.top_ribbon_tab == 1;
-                                let home_active = !script_active && !model_active && !ui_active;
+                                let model_active = !script_active && self.top_ribbon_tab == 1;
+                                let home_active = !script_active && !model_active;
 
                                 for (idx, lbl, active) in [
                                     (0u8, "Home", home_active),
                                     (1, "Model", model_active),
-                                    (2, "UI", ui_active),
                                     (3, "Script", script_active),
                                 ] {
                                     if ui
@@ -5115,13 +5091,11 @@ impl BbeStudioUi {
                                     {
                                         match idx {
                                             0 => {
-                                                self.ui_overlay_enabled = false;
                                                 self.script_mode_active = false;
                                                 self.top_ribbon_tab = 0;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                             }
                                             1 => {
-                                                self.ui_overlay_enabled = false;
                                                 self.script_mode_active = false;
                                                 self.top_ribbon_tab = 1;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
@@ -5154,21 +5128,10 @@ impl BbeStudioUi {
                                                     }
                                                 }
                                             }
-                                            2 => {
-                                                self.script_mode_active = false;
-                                                self.ui_overlay_enabled = !self.ui_overlay_enabled;
-                                                self.top_ribbon_tab = if self.ui_overlay_enabled {
-                                                    2
-                                                } else {
-                                                    0
-                                                };
-                                            }
                                             3 => {
                                                 self.script_mode_active = !self.script_mode_active;
                                                 self.top_ribbon_tab = if self.script_mode_active {
                                                     3
-                                                } else if self.ui_overlay_enabled {
-                                                    2
                                                 } else {
                                                     0
                                                 };
@@ -5557,12 +5520,21 @@ impl BbeStudioUi {
             });
     }
 
-    fn toggle_animator_status_button(&mut self) {
-        if self.animator_split_mode || self.animator_fullscreen {
-            self.animator_split_mode = false;
-            self.animator_fullscreen = false;
-        } else if self.bottom_expanded && self.bottom_tab == BottomTab::Animator {
+    pub fn close_animator(&mut self) {
+        crate::animator::stop_animator_and_restore_pose(self);
+        self.animator_fullscreen = false;
+        self.animator_split_mode = false;
+        if self.bottom_expanded && self.bottom_tab == BottomTab::Animator {
             self.set_bottom_expanded(false);
+        }
+    }
+
+    fn toggle_animator_status_button(&mut self) {
+        if self.animator_split_mode
+            || self.animator_fullscreen
+            || (self.bottom_expanded && self.bottom_tab == BottomTab::Animator)
+        {
+            self.close_animator();
         } else {
             self.animator_split_mode = true;
             self.animator_fullscreen = false;
@@ -5731,11 +5703,6 @@ impl BbeStudioUi {
             ColorTarget::EnvVolumetricFogColor => {
                 self.scene.environment.volumetric_fog.color = rgb;
                 self.scene.environment.volumetric_fog.preset = 4;
-            }
-            ColorTarget::NodeUiColor(id) => {
-                if let Some(node) = self.scene.node_by_id_mut(id) {
-                    node.ui.color = rgba;
-                }
             }
             ColorTarget::NodeSprite2DColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {

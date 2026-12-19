@@ -307,7 +307,7 @@ fn convert_ufbx_scene(
 
         let alpha_mode = if opacity < 0.999 { 2 } else { 0 };
         let out_idx = materials.len();
-        materials.push(ImportedMaterial {
+        let mut out_mat = ImportedMaterial {
             name,
             base_color: [base_rgb[0], base_rgb[1], base_rgb[2], opacity],
             opacity,
@@ -325,7 +325,17 @@ fn convert_ufbx_scene(
             wrap_v,
             filter: ImportedFilterMode::Linear,
             ..Default::default()
-        });
+        };
+        if (out_mat.alpha_mode == 2 || out_mat.alpha_mode == 0)
+            && out_mat.opacity >= 0.95
+            && let Some(ti) = out_mat.albedo_tex_index
+            && let Some(tex) = textures.get(ti)
+            && crate::mesh_import::is_binary_cutout_alpha_texture(&tex.bytes)
+        {
+            out_mat.alpha_mode = 1;
+            out_mat.alpha_cutoff = 0.45;
+        }
+        materials.push(out_mat);
         mat_id_to_index.insert(mat.element.element_id, out_idx);
     }
 
@@ -700,17 +710,14 @@ fn convert_ufbx_scene(
                     node_worlds,
                     false,
                 );
-                bind_positions = raw_bind_pos
-                    .into_iter()
-                    .map(|p| {
-                        [
-                            p[0] * bind_scale.x + bind_offset.x,
-                            p[1] * bind_scale.y + bind_offset.y,
-                            p[2] * bind_scale.z + bind_offset.z,
-                        ]
-                    })
-                    .collect();
-                bind_normals = raw_bind_nrm;
+                let (bp, bn) = crate::mesh_import::transform_bind_vertices_to_ibm_space(
+                    raw_bind_pos,
+                    raw_bind_nrm,
+                    bind_scale,
+                    bind_offset,
+                );
+                bind_positions = bp;
+                bind_normals = bn;
                 let (pj, pw) =
                     pack_gltf_skin_influences(&joints0, &weights0, j1_slice, w1_slice);
                 skin_joints = pj;

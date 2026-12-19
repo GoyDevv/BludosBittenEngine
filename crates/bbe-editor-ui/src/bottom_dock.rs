@@ -725,7 +725,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
     if let Some(sel_id) = studio.selected_node_id {
         if !seen_ids.contains(&sel_id) {
             if let Some(node) = studio.scene.node_by_id(sel_id) {
-                if !matches!(node.kind, NodeKind::Environment | NodeKind::ScreenGui) {
+                if node.kind != NodeKind::Environment {
                     script_tabs.push((ScriptTab::Node(sel_id), format!("{}.bb", node.name)));
                 }
             }

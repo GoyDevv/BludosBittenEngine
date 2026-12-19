@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bbe_obsidian_bg">#0A0B0F</color>
+    <color name="bbe_surface_bg">#141720</color>
+    <color name="bbe_accent_blue">#3B82F6</color>
+    <color name="bbe_accent_glow">#60A5FA</color>
+    <color name="bbe_text_primary">#F8FAFC</color>
+    <color name="bbe_text_muted">#94A3B8</color>
+</resources>

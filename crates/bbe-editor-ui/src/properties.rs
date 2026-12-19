@@ -3,7 +3,7 @@ use crate::icons;
 use crate::model::{
     AnimationClipEntry, AreaLightShape, BodyType3D, ColliderShapeKind, CullMode, Joint3DKind,
     MaterialProps, NodeKind, OccluderShapeKind, PostProcessSettings, ShadingMode, TextureChannel,
-    TextureFilterMode, TextureWrapMode, UiAnchor,
+    TextureFilterMode, TextureWrapMode,
 };
 use crate::studio::{BbeStudioUi, BottomTab, ScriptTab};
 use crate::theme::{Palette, apply_input_visuals};
@@ -563,7 +563,6 @@ pub fn render_properties_card_with_all_assets(
                 let mut open_script = false;
                 let mut open_save_prefab = false;
                 let mut trigger_burst = false;
-                let mut quick_add_ui: Option<NodeKind> = None;
                 let mut pending_color_picker: Option<(String, ColorTarget, [f32; 3])> = None;
                 let mut pending_reparent: Option<u32> = None;
                 let mut pending_attach_bone: Option<(u32, bool)> = None;
@@ -721,236 +720,6 @@ pub fn render_properties_card_with_all_assets(
                                     ));
                                 }
                             }
-                            NodeKind::ScreenGui => {
-                                if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
-                                    track.merge(render_identity_section(
-                                        ui,
-                                        split_x,
-                                        node,
-                                        &filter,
-                                        &current_parent_label,
-                                        &parent_candidates,
-                                        &mut pending_reparent,
-                                        &mut open_script,
-                                        &mut open_save_prefab,
-                                    ));
-                                }
-                                section_bar(
-                                    ui,
-                                    "prop_sec_screengui",
-                                    "ScreenGUI Controls",
-                                    true,
-                                    |ui| {
-                                        ui.horizontal_wrapped(|ui| {
-                                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                                            for ui_kind in [
-                                                NodeKind::UiPanel,
-                                                NodeKind::UiLabel,
-                                                NodeKind::UiButton,
-                                                NodeKind::UiProgressBar,
-                                                NodeKind::UiJoystick,
-                                            ] {
-                                                if ui
-                                                    .add(
-                                                        Button::new(
-                                                            RichText::new(format!(
-                                                                "{} {}",
-                                                                icons::PLUS,
-                                                                ui_kind.display_name()
-                                                            ))
-                                                            .size(9.5)
-                                                            .color(Palette::TEXT_PRIMARY),
-                                                        )
-                                                        .fill(Palette::BG_SURFACE)
-                                                        .stroke(Stroke::new(
-                                                            1.0_f32,
-                                                            Palette::BORDER,
-                                                        ))
-                                                        .corner_radius(CornerRadius::same(4))
-                                                        .min_size(vec2(0.0, 20.0)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    quick_add_ui = Some(ui_kind);
-                                                }
-                                            }
-                                        });
-                                        EditTrack::default()
-                                    },
-                                );
-                            }
-                            k if k.is_ui() => {
-                                if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
-                                    track.merge(section_bar(
-                                        ui,
-                                        "prop_sec_ui_ctrl",
-                                        "UI Layout",
-                                        true,
-                                        |ui| {
-                                            let mut t = EditTrack::default();
-                                            if matches_filter(&filter, "Color") {
-                                                let rgb = [
-                                                    node.ui.color[0],
-                                                    node.ui.color[1],
-                                                    node.ui.color[2],
-                                                ];
-                                                if kv_color_row(ui, split_x, "Color", rgb) {
-                                                    pending_color_picker = Some((
-                                                        "UI Color".to_string(),
-                                                        ColorTarget::NodeUiColor(sel_id),
-                                                        rgb,
-                                                    ));
-                                                }
-                                            }
-                                            if matches_filter(&filter, "Anchor") {
-                                                kv_row(ui, split_x, "Anchor", |ui| {
-                                                    let mut chosen = node.ui.anchor;
-                                                    ComboBox::from_id_salt("ui_anchor_combo")
-                                                        .width(ui.available_width().max(48.0))
-                                                        .selected_text(chosen.label())
-                                                        .show_ui(ui, |ui| {
-                                                            for a in UiAnchor::ALL {
-                                                                if ui
-                                                                    .selectable_value(
-                                                                        &mut chosen,
-                                                                        a,
-                                                                        a.label(),
-                                                                    )
-                                                                    .clicked()
-                                                                {
-                                                                    node.ui.snap_to_anchor(a);
-                                                                    t.mark_discrete();
-                                                                }
-                                                            }
-                                                        });
-                                                });
-                                            }
-                                            if matches_filter(&filter, "Pos X") {
-                                                let max_x = (100.0 - node.ui.width_pct).max(0.0);
-                                                let res = kv_drag_row(
-                                                    ui,
-                                                    split_x,
-                                                    "Pos X %",
-                                                    &mut node.ui.offset_x_pct,
-                                                    0.0..=max_x,
-                                                    0.5,
-                                                    1,
-                                                    "%",
-                                                );
-                                                if res.changed {
-                                                    node.ui.clamp_to_viewport();
-                                                }
-                                                t.merge(res);
-                                            }
-                                            if matches_filter(&filter, "Pos Y") {
-                                                let max_y = (100.0 - node.ui.height_pct).max(0.0);
-                                                let res = kv_drag_row(
-                                                    ui,
-                                                    split_x,
-                                                    "Pos Y %",
-                                                    &mut node.ui.offset_y_pct,
-                                                    0.0..=max_y,
-                                                    0.5,
-                                                    1,
-                                                    "%",
-                                                );
-                                                if res.changed {
-                                                    node.ui.clamp_to_viewport();
-                                                }
-                                                t.merge(res);
-                                            }
-                                            if matches_filter(&filter, "Width") {
-                                                let res = kv_drag_row(
-                                                    ui,
-                                                    split_x,
-                                                    "Width %",
-                                                    &mut node.ui.width_pct,
-                                                    4.0..=100.0,
-                                                    0.5,
-                                                    1,
-                                                    "%",
-                                                );
-                                                if res.changed {
-                                                    node.ui.clamp_to_viewport();
-                                                }
-                                                t.merge(res);
-                                            }
-                                            if matches_filter(&filter, "Height") {
-                                                let res = kv_drag_row(
-                                                    ui,
-                                                    split_x,
-                                                    "Height %",
-                                                    &mut node.ui.height_pct,
-                                                    3.0..=100.0,
-                                                    0.5,
-                                                    1,
-                                                    "%",
-                                                );
-                                                if res.changed {
-                                                    node.ui.clamp_to_viewport();
-                                                }
-                                                t.merge(res);
-                                            }
-                                            if matches_filter(&filter, "Text") {
-                                                kv_row(ui, split_x, "Text", |ui| {
-                                                    let resp = ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut node.ui.text,
-                                                        )
-                                                        .desired_width(
-                                                            ui.available_width().max(48.0),
-                                                        )
-                                                        .font(FontId::proportional(10.0)),
-                                                    );
-                                                    t.text_edit(ui, resp);
-                                                });
-                                            }
-                                            if k == NodeKind::UiProgressBar
-                                                && matches_filter(&filter, "Value")
-                                            {
-                                                t.merge(kv_drag_row(
-                                                    ui,
-                                                    split_x,
-                                                    "Value",
-                                                    &mut node.ui.value,
-                                                    0.0..=1.0,
-                                                    0.01,
-                                                    2,
-                                                    "",
-                                                ));
-                                            }
-                                            if matches!(k, NodeKind::UiButton | NodeKind::UiJoystick)
-                                                && matches_filter(&filter, "Action")
-                                            {
-                                                kv_row(ui, split_x, "Action ID", |ui| {
-                                                    let resp = ui.add(
-                                                        egui::TextEdit::singleline(
-                                                            &mut node.ui.action_id,
-                                                        )
-                                                        .desired_width(
-                                                            ui.available_width().max(48.0),
-                                                        )
-                                                        .font(FontId::proportional(10.0)),
-                                                    );
-                                                    t.text_edit(ui, resp);
-                                                });
-                                            }
-                                            t
-                                        },
-                                    ));
-                                    track.merge(render_identity_section(
-                                        ui,
-                                        split_x,
-                                        node,
-                                        &filter,
-                                        &current_parent_label,
-                                        &parent_candidates,
-                                        &mut pending_reparent,
-                                        &mut open_script,
-                                        &mut open_save_prefab,
-                                    ));
-                                }
-                            }
                             NodeKind::Sprite2D | NodeKind::Camera2D => {
                                 if let Some(node) = studio.scene.node_by_id_mut(sel_id) {
                                     track.merge(section_bar(
@@ -1072,6 +841,15 @@ pub fn render_properties_card_with_all_assets(
                                                         "",
                                                     ));
                                                 }
+                                                if matches_filter(&filter, "Velocity") {
+                                                    t.merge(kv_vec2_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Velocity",
+                                                        &mut node.node_2d.velocity,
+                                                        0.5,
+                                                    ));
+                                                }
                                                 t
                                             },
                                         ));
@@ -1151,6 +929,15 @@ pub fn render_properties_card_with_all_assets(
                                                     1.0,
                                                     1,
                                                     "",
+                                                ));
+                                            }
+                                            if matches_filter(&filter, "Origin") {
+                                                t.merge(kv_vec2_row(
+                                                    ui,
+                                                    split_x,
+                                                    "Origin",
+                                                    &mut node.tilemap_2d.origin,
+                                                    1.0,
                                                 ));
                                             }
                                             if matches_filter(&filter, "Collision") {
@@ -1966,6 +1753,40 @@ pub fn render_properties_card_with_all_assets(
                                                     ) {
                                                         t.mark_discrete();
                                                     }
+                                                }
+                                                if matches_filter(&filter, "Skeleton ID") {
+                                                    kv_row(ui, split_x, "Skeleton ID", |ui| {
+                                                        let mut val = node.mesh.skeleton_id.unwrap_or(0);
+                                                        let resp = ui.add(
+                                                            egui::DragValue::new(&mut val)
+                                                                .speed(1.0)
+                                                                .range(0..=u32::MAX),
+                                                        );
+                                                        if resp.changed() {
+                                                            node.mesh.skeleton_id =
+                                                                if val == 0 { None } else { Some(val) };
+                                                            t.mark_discrete();
+                                                        }
+                                                    });
+                                                }
+                                                if matches_filter(&filter, "Skin Index") {
+                                                    kv_row(ui, split_x, "Skin Index", |ui| {
+                                                        let mut val = node
+                                                            .mesh
+                                                            .skin_index
+                                                            .map(|v| v as i32)
+                                                            .unwrap_or(-1);
+                                                        let resp = ui.add(
+                                                            egui::DragValue::new(&mut val)
+                                                                .speed(1.0)
+                                                                .range(-1..=1024),
+                                                        );
+                                                        if resp.changed() {
+                                                            node.mesh.skin_index =
+                                                                if val < 0 { None } else { Some(val as usize) };
+                                                            t.mark_discrete();
+                                                        }
+                                                    });
                                                 }
                                                 t
                                             },
@@ -4083,9 +3904,6 @@ pub fn render_properties_card_with_all_assets(
                         studio.bottom_tab = BottomTab::Animator;
                     }
                 }
-                if let Some(ui_kind) = quick_add_ui {
-                    studio.add_node_and_select(ui_kind);
-                }
             });
     });
 }
@@ -4278,6 +4096,12 @@ fn render_extended_3d_node_sections(
                 if matches_filter(filter, "Bind Rotation") {
                     t.merge(kv_vec3_row(ui, split_x, "Bind Rotation", &mut node.bone.bind_rotation_deg, 0.5));
                 }
+                if matches_filter(filter, "Bind Scale") {
+                    t.merge(kv_vec3_row(ui, split_x, "Bind Scale", &mut node.bone.bind_scale, 0.02));
+                }
+                if matches_filter(filter, "Parent Bone") {
+                    t.merge(kv_drag_i32_row(ui, split_x, "Parent Bone", &mut node.bone.parent_bone_index));
+                }
                 t
             }));
         }
@@ -4364,6 +4188,19 @@ fn render_extended_3d_node_sections(
                         t.mark_discrete();
                     }
                 }
+                if matches_filter(filter, "Break Force") {
+                    t.merge(kv_drag_row(ui, split_x, "Break Force", &mut node.joint.break_force, 0.0..=100000.0, 5.0, 1, "N"));
+                }
+                if matches_filter(filter, "Connected Node") {
+                    kv_row(ui, split_x, "Connected Node", |ui| {
+                        let mut val = node.joint.connected_node_id.unwrap_or(0);
+                        let resp = ui.add(egui::DragValue::new(&mut val).speed(1.0).range(0..=u32::MAX));
+                        if resp.changed() {
+                            node.joint.connected_node_id = if val == 0 { None } else { Some(val) };
+                            t.mark_discrete();
+                        }
+                    });
+                }
                 t
             }));
         }
@@ -4380,6 +4217,14 @@ fn render_extended_3d_node_sections(
                 }
                 if matches_filter(filter, "Facing Yaw") {
                     t.merge(kv_drag_row(ui, split_x, "Facing Yaw", &mut node.spawn_point.facing_yaw_deg, -180.0..=180.0, 1.0, 1, "°"));
+                }
+                if matches_filter(filter, "Team ID") {
+                    kv_row(ui, split_x, "Team ID", |ui| {
+                        let resp = ui.add(egui::DragValue::new(&mut node.spawn_point.team_id).speed(1.0).range(0..=255));
+                        if resp.changed() {
+                            t.mark_discrete();
+                        }
+                    });
                 }
                 t
             }));
@@ -4398,6 +4243,12 @@ fn render_extended_3d_node_sections(
                 }
                 if matches_filter(filter, "Max Slope") {
                     t.merge(kv_drag_row(ui, split_x, "Max Slope", &mut node.navigation_region.max_slope_deg, 5.0..=75.0, 1.0, 0, "°"));
+                }
+                if matches_filter(filter, "Max Climb") {
+                    t.merge(kv_drag_row(ui, split_x, "Max Climb", &mut node.navigation_region.max_climb, 0.05..=5.0, 0.05, 2, "m"));
+                }
+                if matches_filter(filter, "Cell Size") {
+                    t.merge(kv_drag_row(ui, split_x, "Cell Size", &mut node.navigation_region.cell_size, 0.05..=2.0, 0.02, 2, "m"));
                 }
                 if matches_filter(filter, "Auto Bake") {
                     if kv_checkbox_row(ui, split_x, "Auto Bake", &mut node.navigation_region.auto_bake) {
@@ -4469,6 +4320,22 @@ fn render_extended_3d_node_sections(
                 if matches_filter(filter, "Max Height") {
                     t.merge(kv_drag_row(ui, split_x, "Max Height", &mut node.terrain.max_height, 1.0..=512.0, 0.5, 1, "m"));
                 }
+                if matches_filter(filter, "Chunk Size") {
+                    kv_row(ui, split_x, "Chunk Size", |ui| {
+                        let resp = ui.add(egui::DragValue::new(&mut node.terrain.chunk_size).speed(1.0).range(8..=256));
+                        if resp.changed() {
+                            t.mark_discrete();
+                        }
+                    });
+                }
+                if matches_filter(filter, "Splat Layers") {
+                    kv_row(ui, split_x, "Splat Layers", |ui| {
+                        let resp = ui.add(egui::DragValue::new(&mut node.terrain.splat_layers).speed(1.0).range(1..=16));
+                        if resp.changed() {
+                            t.mark_discrete();
+                        }
+                    });
+                }
                 if matches_filter(filter, "Cast Shadows") {
                     if kv_checkbox_row(ui, split_x, "Cast Shadows", &mut node.terrain.cast_shadows) {
                         t.mark_discrete();
@@ -4495,6 +4362,20 @@ fn render_extended_3d_node_sections(
                 if matches_filter(filter, "Buoyancy") {
                     t.merge(kv_drag_row(ui, split_x, "Buoyancy", &mut node.water_volume.buoyancy_density, 0.0..=5.0, 0.05, 2, ""));
                 }
+                if matches_filter(filter, "Shallow Color") {
+                    kv_row(ui, split_x, "Shallow Color", |ui| {
+                        if ui.color_edit_button_rgb(&mut node.water_volume.shallow_color).changed() {
+                            t.mark_discrete();
+                        }
+                    });
+                }
+                if matches_filter(filter, "Deep Color") {
+                    kv_row(ui, split_x, "Deep Color", |ui| {
+                        if ui.color_edit_button_rgb(&mut node.water_volume.deep_color).changed() {
+                            t.mark_discrete();
+                        }
+                    });
+                }
                 t
             }));
         }
@@ -4508,6 +4389,14 @@ fn render_extended_3d_node_sections(
                 }
                 if matches_filter(filter, "Tension") {
                     t.merge(kv_drag_row(ui, split_x, "Tension", &mut node.spline.tension, 0.0..=1.0, 0.02, 2, ""));
+                }
+                if matches_filter(filter, "Subdivisions") {
+                    kv_row(ui, split_x, "Subdivisions", |ui| {
+                        let resp = ui.add(egui::DragValue::new(&mut node.spline.subdivisions).speed(1.0).range(1..=128));
+                        if resp.changed() {
+                            t.mark_discrete();
+                        }
+                    });
                 }
                 if matches_filter(filter, "Control Points") {
                     kv_row(ui, split_x, "Control Points", |ui| {
@@ -4588,6 +4477,9 @@ fn render_extended_3d_node_sections(
                 }
                 if matches_filter(filter, "Radius") {
                     t.merge(kv_drag_row(ui, split_x, "Radius", &mut node.wind_zone.radius, 0.5..=200.0, 0.5, 1, "m"));
+                }
+                if matches_filter(filter, "Gust Frequency") {
+                    t.merge(kv_drag_row(ui, split_x, "Gust Frequency", &mut node.wind_zone.gust_frequency, 0.0..=10.0, 0.05, 2, "Hz"));
                 }
                 t
             }));
@@ -4686,6 +4578,17 @@ fn render_animation_player_component_section(
             }
         });
         ui.add_space(3.0);
+        if matches_filter(filter, "Target Skeleton") {
+            kv_row(ui, split_x, "Target Skeleton", |ui| {
+                let mut val = node.animation_player.target_skeleton_id.unwrap_or(0);
+                let resp = ui.add(egui::DragValue::new(&mut val).speed(1.0).range(0..=u32::MAX));
+                if resp.changed() {
+                    node.animation_player.target_skeleton_id =
+                        if val == 0 { None } else { Some(val) };
+                    t.mark_discrete();
+                }
+            });
+        }
         if matches_filter(filter, "Active Clip") || matches_filter(filter, "Animation") {
             kv_row(ui, split_x, "Active Clip", |ui| {
                 let sel_label = if node.animation_player.active_clip.is_empty() {
@@ -4918,6 +4821,21 @@ fn render_identity_section(
                 );
             });
         }
+        if let Some(ref src) = node.prefab_source {
+            if matches_filter(filter, "Prefab Source") {
+                kv_row(ui, split_x, "Prefab Source", |ui| {
+                    ui.add(
+                        Label::new(
+                            RichText::new(src.as_str())
+                                .size(10.0)
+                                .color(Palette::TEXT_SECONDARY),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                });
+            }
+        }
         if node.kind != NodeKind::Environment && matches_filter(filter, "Parent") {
             kv_row(ui, split_x, "Parent", |ui| {
                 let cur_pid = node.parent_id.unwrap_or(0);
@@ -4936,7 +4854,7 @@ fn render_identity_section(
                     });
             });
         }
-        if !matches!(node.kind, NodeKind::Environment | NodeKind::ScreenGui) {
+        if node.kind != NodeKind::Environment {
             ui.add_space(4.0);
             let btn_w = ((ui.available_width() - 4.0) * 0.5).max(52.0);
             ui.horizontal(|ui| {
@@ -6232,8 +6150,8 @@ fn render_multi_select_properties(
             studio.scene.node_by_id(*id).is_some_and(|n| {
                 !matches!(
                     n.kind,
-                    NodeKind::Environment | NodeKind::ScreenGui | NodeKind::Script
-                ) && !n.kind.is_ui()
+                    NodeKind::Environment | NodeKind::Script
+                )
                     && !n.kind.is_2d()
             })
         })

@@ -74,37 +74,6 @@ mod tests {
     }
 
     #[test]
-    fn hierarchy_flexible_ui_parenting_and_multiple_screen_guis() {
-        let mut doc = SceneDocument::from_template("Test", "empty_3d");
-        let env_id = doc.environment_id().expect("Environment root must exist");
-        assert_eq!(doc.node_by_id(env_id).unwrap().parent_id, None);
-        assert!(!doc.remove_node(env_id));
-
-        let btn_id = doc.add_node(NodeKind::UiButton, Some(env_id));
-        let btn_parent = doc.node_by_id(btn_id).unwrap().parent_id.expect("UiButton auto-parents under ScreenGui");
-        assert_eq!(doc.node_by_id(btn_parent).unwrap().kind, NodeKind::ScreenGui);
-        assert_eq!(doc.node_by_id(btn_parent).unwrap().parent_id, None);
-
-        let gui1 = doc.add_node(NodeKind::ScreenGui, None);
-        let gui2 = doc.add_node(NodeKind::ScreenGui, None);
-        assert_ne!(gui1, gui2);
-        assert_eq!(doc.node_by_id(gui1).unwrap().parent_id, Some(env_id));
-        assert_eq!(doc.node_by_id(gui2).unwrap().parent_id, Some(env_id));
-
-        let frame_id = doc.add_node(NodeKind::UiPanel, Some(gui1));
-        assert_eq!(doc.node_by_id(frame_id).unwrap().parent_id, Some(gui1));
-        let lbl_id = doc.add_node(NodeKind::UiLabel, Some(frame_id));
-        assert_eq!(doc.node_by_id(lbl_id).unwrap().parent_id, Some(frame_id));
-
-        let mut props = doc.node_by_id(btn_id).unwrap().ui.clone();
-        props.offset_x_pct = 999.0;
-        props.offset_y_pct = -50.0;
-        props.clamp_to_viewport();
-        assert!(props.offset_x_pct <= 100.0 - props.width_pct);
-        assert!(props.offset_y_pct >= 0.0);
-    }
-
-    #[test]
     fn script_node_attachment_and_reparent_cycle_rejection() {
         let mut doc = SceneDocument::from_template("ReparentTest", "empty_3d");
         let env_id = doc.environment_id().expect("env");
@@ -135,7 +104,7 @@ mod tests {
         for (_, kinds) in CREATE_NODE_CATEGORIES {
             all_listed.extend_from_slice(kinds);
         }
-        assert_eq!(CREATE_NODE_CATEGORIES.len(), 8);
+        assert_eq!(CREATE_NODE_CATEGORIES.len(), 7);
         for kind in [
             NodeKind::Node3D,
             NodeKind::Skeleton3D,
@@ -170,12 +139,6 @@ mod tests {
             NodeKind::Sprite2D,
             NodeKind::Camera2D,
             NodeKind::Tilemap2D,
-            NodeKind::ScreenGui,
-            NodeKind::UiPanel,
-            NodeKind::UiLabel,
-            NodeKind::UiButton,
-            NodeKind::UiProgressBar,
-            NodeKind::UiJoystick,
         ] {
             assert!(
                 all_listed.contains(&kind),
@@ -337,8 +300,6 @@ mod tests {
             .create_project("DemoProj", "day_night")
             .expect("create project");
         studio.open_project("DemoProj");
-        let _btn = studio.add_node_and_select(NodeKind::UiButton);
-        assert!(studio.ui_overlay_enabled);
 
         let edit_3d_full = run_headless_frame(&mut studio, &ctx, screen, ppp);
         let r_full = edit_3d_full.viewport_rect_px.expect("3D viewport rect");
@@ -387,9 +348,9 @@ mod tests {
     #[test]
     fn effectively_visible_respects_ancestors_and_cycles() {
         let mut doc = SceneDocument::from_template("VisTest", "empty_3d");
-        let gui_id = doc.ensure_screen_gui_root();
-        let frame_id = doc.add_node(NodeKind::UiPanel, Some(gui_id));
-        let btn_id = doc.add_node(NodeKind::UiButton, Some(frame_id));
+        let gui_id = doc.add_node(NodeKind::Node3D, None);
+        let frame_id = doc.add_node(NodeKind::Node3D, Some(gui_id));
+        let btn_id = doc.add_node(NodeKind::Cube, Some(frame_id));
         let cube_id = doc.add_node(NodeKind::Cube, None);
 
         assert!(doc.is_effectively_visible(gui_id));
@@ -444,8 +405,6 @@ mod tests {
         assert!(!studio.playtest_running);
         assert!(studio.pressed_ui_buttons.is_empty());
         assert_eq!(studio.joystick_axis, [0.0, 0.0]);
-        assert!(stop_actions.contains(&StudioAction::UiInputAxis(0.0, 0.0)));
-        assert!(stop_actions.contains(&StudioAction::UiButtonState(42, false)));
         assert!(stop_actions.contains(&StudioAction::StopPlaytest));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1983,4 +1942,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+
+    #[test]
+    fn close_animator_stops_playback_and_restores_rest_pose() {
+        let root = std::env::temp_dir().join("bbe_close_anim_test");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut studio = BbeStudioUi::new(root.clone());
+        let skel_id = studio.scene.add_node(NodeKind::Skeleton3D, None);
+        let bone_id = studio.scene.add_node(NodeKind::Bone3D, Some(skel_id));
+        let prop_id = studio.scene.add_node(NodeKind::Mesh3D, Some(skel_id));
+        if let Some(bone) = studio.scene.node_by_id_mut(bone_id) {
+            bone.bone.bind_position = [1.0, 2.0, 3.0];
+            bone.bone.bind_rotation_deg = [10.0, 20.0, 30.0];
+            bone.bone.bind_scale = [1.0, 1.0, 1.0];
+            bone.transform.position = [1.0, 2.0, 3.0];
+            bone.transform.rotation_deg = [10.0, 20.0, 30.0];
+            bone.transform.scale = [1.0, 1.0, 1.0];
+        }
+        if let Some(prop) = studio.scene.node_by_id_mut(prop_id) {
+            prop.transform.position = [0.5, 1.5, -0.5];
+            prop.transform.rotation_deg = [0.0, 45.0, 0.0];
+        }
+        studio.selected_node_id = Some(skel_id);
+        studio.animator_split_mode = true;
+        studio.animator.rest_pose_snapshots.insert(
+            bone_id,
+            ([1.0, 2.0, 3.0], [10.0, 20.0, 30.0], [1.0, 1.0, 1.0]),
+        );
+        studio.animator.rest_pose_snapshots.insert(
+            prop_id,
+            ([0.5, 1.5, -0.5], [0.0, 45.0, 0.0], [1.0, 1.0, 1.0]),
+        );
+        studio.animator.playing = true;
+        studio.animator.current_frame = 22.5;
+        if let Some(bone) = studio.scene.node_by_id_mut(bone_id) {
+            bone.transform.position = [4.0, 5.0, 6.0];
+            bone.transform.rotation_deg = [45.0, 90.0, 15.0];
+        }
+        if let Some(prop) = studio.scene.node_by_id_mut(prop_id) {
+            prop.transform.position = [9.0, 9.0, 9.0];
+        }
+        studio.close_animator();
+        assert!(!studio.animator_split_mode);
+        assert!(!studio.animator.playing);
+        assert_eq!(studio.animator.current_frame, 0.0);
+        let bone = studio.scene.node_by_id(bone_id).unwrap();
+        assert_eq!(bone.transform.position, [1.0, 2.0, 3.0]);
+        assert_eq!(bone.transform.rotation_deg, [10.0, 20.0, 30.0]);
+        let prop = studio.scene.node_by_id(prop_id).unwrap();
+        assert_eq!(prop.transform.position, [0.5, 1.5, -0.5]);
+        assert_eq!(prop.transform.rotation_deg, [0.0, 45.0, 0.0]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

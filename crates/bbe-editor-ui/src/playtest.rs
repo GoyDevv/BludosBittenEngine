@@ -2,7 +2,7 @@ use crate::icons;
 use crate::model::{PlaytestWindowMode, WorkspaceMode};
 use crate::studio::{BbeStudioUi, StudioAction};
 use crate::theme::Palette;
-use crate::viewport::{render_2d_canvas, render_screen_gui_overlay};
+use crate::viewport::render_2d_canvas;
 use egui::{
     Align2, Area, Button, CentralPanel, Color32, CornerRadius, Frame, Id, Margin, Order, Rect,
     RichText, Stroke, Window, pos2, vec2,
@@ -22,10 +22,7 @@ pub fn render_fullscreen_playtest(
         WorkspaceMode::Mode3D => {
             CentralPanel::default()
                 .frame(Frame::new().fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO))
-                .show(ctx, |ui| {
-                    let full_rect = ui.available_rect_before_wrap();
-                    render_screen_gui_overlay(studio, ui, full_rect, true, actions);
-                });
+                .show(ctx, |_ui| {});
             Some([0.0, 0.0, screen_px[0] as f32, screen_px[1] as f32])
         }
         WorkspaceMode::Mode2D => {
@@ -226,9 +223,7 @@ pub fn render_windowed_playtest(
             inner_vp_rect = Some(vp);
 
             match studio.workspace_mode {
-                WorkspaceMode::Mode3D => {
-                    render_screen_gui_overlay(studio, ui, vp, true, actions);
-                }
+                WorkspaceMode::Mode3D => {}
                 WorkspaceMode::Mode2D => {
                     render_2d_canvas(studio, ui, vp, true, actions);
                 }

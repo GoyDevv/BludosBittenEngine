@@ -10,7 +10,6 @@ pub const MAX_UNDO_STEPS: usize = 128;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeKind {
     Environment,
-    ScreenGui,
     Cube,
     Sphere,
     Cylinder,
@@ -49,11 +48,6 @@ pub enum NodeKind {
     Camera2D,
     Tilemap2D,
     ParticleEmitter,
-    UiPanel,
-    UiLabel,
-    UiButton,
-    UiProgressBar,
-    UiJoystick,
     Script,
 }
 
@@ -61,7 +55,6 @@ impl NodeKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Environment => "Environment",
-            Self::ScreenGui => "ScreenGUI",
             Self::Cube => "Cube",
             Self::Sphere => "Sphere",
             Self::Cylinder => "Cylinder",
@@ -100,11 +93,6 @@ impl NodeKind {
             Self::Camera2D => "Camera2D",
             Self::Tilemap2D => "Tilemap2D",
             Self::ParticleEmitter => "ParticleEmitter",
-            Self::UiPanel => "Frame",
-            Self::UiLabel => "UiLabel",
-            Self::UiButton => "UiButton",
-            Self::UiProgressBar => "UiProgressBar",
-            Self::UiJoystick => "UiJoystick",
             Self::Script => "Script",
         }
     }
@@ -112,7 +100,6 @@ impl NodeKind {
     pub fn badge(self) -> &'static str {
         match self {
             Self::Environment => "ENV",
-            Self::ScreenGui => "GUI",
             Self::Cube => "BOX",
             Self::Sphere => "SPH",
             Self::Cylinder => "CYL",
@@ -151,29 +138,10 @@ impl NodeKind {
             Self::Camera2D => "C2D",
             Self::Tilemap2D => "TIL",
             Self::ParticleEmitter => "VFX",
-            Self::UiPanel => "FRM",
-            Self::UiLabel => "TXT",
-            Self::UiButton => "BTN",
-            Self::UiProgressBar => "BAR",
-            Self::UiJoystick => "JOY",
             Self::Script => "SCR",
         }
     }
 
-    pub fn is_ui(self) -> bool {
-        matches!(
-            self,
-            Self::UiPanel
-                | Self::UiLabel
-                | Self::UiButton
-                | Self::UiProgressBar
-                | Self::UiJoystick
-        )
-    }
-
-    pub fn is_ui_or_root(self) -> bool {
-        self == Self::ScreenGui || self.is_ui()
-    }
 
     pub fn is_2d(self) -> bool {
         matches!(self, Self::Sprite2D | Self::Camera2D | Self::Tilemap2D)
@@ -192,8 +160,7 @@ impl NodeKind {
     }
 
     pub fn is_3d(self) -> bool {
-        !matches!(self, Self::Environment | Self::ScreenGui | Self::Script)
-            && !self.is_ui()
+        !matches!(self, Self::Environment | Self::Script)
             && !self.is_2d()
     }
 
@@ -2083,72 +2050,6 @@ impl UiAnchor {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct UiControlProps {
-    pub anchor: UiAnchor,
-    pub offset_x_pct: f32,
-    pub offset_y_pct: f32,
-    pub width_pct: f32,
-    pub height_pct: f32,
-    pub text: String,
-    pub value: f32,
-    pub color: [f32; 4],
-    pub action_id: String,
-}
-
-impl UiControlProps {
-    pub fn clamp_to_viewport(&mut self) {
-        self.width_pct = self.width_pct.clamp(4.0, 100.0);
-        self.height_pct = self.height_pct.clamp(3.0, 100.0);
-        let max_x = (100.0 - self.width_pct).max(0.0);
-        let max_y = (100.0 - self.height_pct).max(0.0);
-        self.offset_x_pct = self.offset_x_pct.clamp(0.0, max_x);
-        self.offset_y_pct = self.offset_y_pct.clamp(0.0, max_y);
-    }
-
-    pub fn snap_to_anchor(&mut self, anchor: UiAnchor) {
-        self.anchor = anchor;
-        self.width_pct = self.width_pct.clamp(4.0, 100.0);
-        self.height_pct = self.height_pct.clamp(3.0, 100.0);
-        let max_x = (100.0 - self.width_pct).max(0.0);
-        let max_y = (100.0 - self.height_pct).max(0.0);
-        let [ox, oy] = anchor.normalized_origin();
-        let pad: f32 = 4.0;
-        self.offset_x_pct = if ox <= 0.01 {
-            pad.min(max_x)
-        } else if ox >= 0.99 {
-            (max_x - pad).max(0.0)
-        } else {
-            max_x * 0.5
-        };
-        self.offset_y_pct = if oy <= 0.01 {
-            pad.min(max_y)
-        } else if oy >= 0.99 {
-            (max_y - pad).max(0.0)
-        } else {
-            max_y * 0.5
-        };
-        self.clamp_to_viewport();
-    }
-}
-
-impl Default for UiControlProps {
-    fn default() -> Self {
-        Self {
-            anchor: UiAnchor::Center,
-            offset_x_pct: 40.0,
-            offset_y_pct: 45.0,
-            width_pct: 20.0,
-            height_pct: 10.0,
-            text: "Label".to_string(),
-            value: 0.75,
-            color: [0.18, 0.22, 0.30, 0.88],
-            action_id: "action_primary".to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct SceneNode {
     pub id: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2216,7 +2117,6 @@ pub struct SceneNode {
     pub wind_zone: WindZone3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
     pub area_light: AreaLightProps,
-    pub ui: UiControlProps,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_properties: std::collections::BTreeMap<String, String>,
 }
@@ -2393,12 +2293,6 @@ impl SceneNode {
         sanitize_f32(&mut self.area_light.width, 1.0);
         sanitize_f32(&mut self.area_light.height, 1.0);
         sanitize_f32(&mut self.area_light.specular_scale, 1.0);
-        sanitize_f32(&mut self.ui.offset_x_pct, 0.0);
-        sanitize_f32(&mut self.ui.offset_y_pct, 0.0);
-        sanitize_f32(&mut self.ui.width_pct, 0.0);
-        sanitize_f32(&mut self.ui.height_pct, 0.0);
-        sanitize_f32(&mut self.ui.value, 0.0);
-        sanitize_f32_slice(&mut self.ui.color, 1.0);
     }
 }
 
@@ -2470,7 +2364,6 @@ impl SceneNode {
             occluder: Occluder3DProps::default(),
             wind_zone: WindZone3DProps::default(),
             area_light: AreaLightProps::default(),
-            ui: UiControlProps::default(),
             custom_properties: std::collections::BTreeMap::new(),
         };
         match kind {
@@ -2589,57 +2482,6 @@ impl SceneNode {
             NodeKind::Camera => {
                 node.transform.position = [0.0, 2.5, 7.0];
                 node.transform.rotation_deg = [-12.0, 0.0, 0.0];
-            }
-            NodeKind::UiPanel => {
-                node.ui.anchor = UiAnchor::TopLeft;
-                node.ui.offset_x_pct = 4.0;
-                node.ui.offset_y_pct = 6.0;
-                node.ui.width_pct = 26.0;
-                node.ui.height_pct = 18.0;
-                node.ui.text = String::new();
-                node.ui.color = [0.12, 0.15, 0.21, 0.85];
-            }
-            NodeKind::UiLabel => {
-                node.ui.anchor = UiAnchor::TopCenter;
-                node.ui.offset_x_pct = 38.0;
-                node.ui.offset_y_pct = 5.0;
-                node.ui.width_pct = 24.0;
-                node.ui.height_pct = 8.0;
-                node.ui.text = "Score: 0".to_string();
-                node.ui.color = [0.90, 0.92, 0.96, 1.0];
-            }
-            NodeKind::UiButton => {
-                node.ui.anchor = UiAnchor::BottomRight;
-                node.ui.offset_x_pct = 80.0;
-                node.ui.offset_y_pct = 82.0;
-                node.ui.width_pct = 16.0;
-                node.ui.height_pct = 11.0;
-                node.ui.text = "JUMP".to_string();
-                node.ui.color = [0.23, 0.51, 0.96, 0.92];
-                node.ui.action_id = "jump".to_string();
-            }
-            NodeKind::UiProgressBar => {
-                node.ui.anchor = UiAnchor::TopLeft;
-                node.ui.offset_x_pct = 4.0;
-                node.ui.offset_y_pct = 6.0;
-                node.ui.width_pct = 24.0;
-                node.ui.height_pct = 5.0;
-                node.ui.text = "HP".to_string();
-                node.ui.value = 0.82;
-                node.ui.color = [0.13, 0.77, 0.37, 0.95];
-            }
-            NodeKind::UiJoystick => {
-                node.ui.anchor = UiAnchor::BottomLeft;
-                node.ui.offset_x_pct = 5.0;
-                node.ui.offset_y_pct = 64.0;
-                node.ui.width_pct = 18.0;
-                node.ui.height_pct = 30.0;
-                node.ui.text = "Move".to_string();
-                node.ui.color = [0.23, 0.51, 0.96, 0.65];
-                node.ui.action_id = "move_stick".to_string();
-            }
-            NodeKind::Script => {
-                node.script_source = String::new();
             }
             _ => {}
         }
@@ -3417,8 +3259,6 @@ impl SceneDocument {
                     n.node_2d.color = [0.96, 0.62, 0.04, 1.0];
                     n.node_2d.physics_enabled = true;
                 }
-                let _joy = doc.add_node(NodeKind::UiJoystick, None);
-                let _btn = doc.add_node(NodeKind::UiButton, None);
             }
             "day_night" => {
                 doc.environment.time_of_day = 17.6;
@@ -3484,22 +3324,12 @@ impl SceneDocument {
                     n.material.metallic = 0.4;
                     n.material.roughness = 0.22;
                 }
-                let _joy = doc.add_node(NodeKind::UiJoystick, None);
-                let _btn = doc.add_node(NodeKind::UiButton, None);
             }
             "ui_dashboard" => {
                 let sun = doc.add_node(NodeKind::SunLight, Some(1));
                 if let Some(n) = doc.node_by_id_mut(sun) {
                     n.name = "SunLight".to_string();
                 }
-                let panel = doc.add_node(NodeKind::UiPanel, None);
-                if let Some(n) = doc.node_by_id_mut(panel) {
-                    n.name = "HudPanel".to_string();
-                    n.ui.text = "HUD".to_string();
-                }
-                let _lbl = doc.add_node(NodeKind::UiLabel, None);
-                let _bar = doc.add_node(NodeKind::UiProgressBar, None);
-                let _btn = doc.add_node(NodeKind::UiButton, None);
             }
             _ => {
                 let sun = doc.add_node(NodeKind::SunLight, Some(1));
@@ -3544,12 +3374,6 @@ impl SceneDocument {
             .map(|n| n.id)
     }
 
-    pub fn screen_gui_id(&self) -> Option<u32> {
-        self.nodes
-            .iter()
-            .find(|n| n.kind == NodeKind::ScreenGui)
-            .map(|n| n.id)
-    }
 
     pub fn alloc_id(&mut self) -> u32 {
         let max_existing = self.nodes.iter().map(|n| n.id).max().unwrap_or(0);
@@ -3580,7 +3404,7 @@ impl SceneDocument {
                 node.parent_id = None;
             } else {
                 let valid_parent = match node.parent_id {
-                    None => node.kind == NodeKind::ScreenGui,
+                    None => false,
                     Some(pid) => pid != node.id && valid_ids.contains(&pid),
                 };
                 if !valid_parent {
@@ -3620,16 +3444,6 @@ impl SceneDocument {
         env_id
     }
 
-    pub fn ensure_screen_gui_root(&mut self) -> u32 {
-        self.ensure_hierarchy_roots();
-        if let Some(id) = self.screen_gui_id() {
-            return id;
-        }
-        let id = self.alloc_id();
-        self.nodes
-            .push(SceneNode::new(id, None, NodeKind::ScreenGui, "ScreenGUI"));
-        id
-    }
 
     pub fn is_descendant(&self, candidate_id: u32, ancestor_id: u32) -> bool {
         let mut current = Some(candidate_id);
@@ -3806,16 +3620,9 @@ impl SceneDocument {
             return env_id;
         }
 
-        let parent_id = if kind.is_ui() {
-            match selected_id.and_then(|pid| self.node_by_id(pid)) {
-                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
-                _ => Some(self.ensure_screen_gui_root()),
-            }
-        } else {
-            selected_id
-                .filter(|pid| self.node_by_id(*pid).is_some())
-                .or(Some(env_id))
-        };
+        let parent_id = selected_id
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
 
         let id = self.alloc_id();
         let name = self.unique_name(kind.display_name());
@@ -4181,17 +3988,9 @@ impl SceneDocument {
             .find(|n| n.id == subtree.root_id)
             .unwrap_or(&subtree.nodes[0]);
         let root_old_id = root_orig.id;
-        let root_kind = root_orig.kind;
-        let root_parent = if root_kind.is_ui() {
-            match selected_id.and_then(|pid| self.node_by_id(pid)) {
-                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
-                _ => Some(self.ensure_screen_gui_root()),
-            }
-        } else {
-            selected_id
-                .filter(|pid| self.node_by_id(*pid).is_some())
-                .or(Some(env_id))
-        };
+        let root_parent = selected_id
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
 
         let mut id_map = HashMap::new();
         for n in &subtree.nodes {
@@ -4242,16 +4041,9 @@ impl SceneDocument {
         let id = self.alloc_id();
         node.id = id;
         node.name = self.unique_name(&node.name);
-        node.parent_id = if node.kind.is_ui() {
-            match selected_id.and_then(|pid| self.node_by_id(pid)) {
-                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
-                _ => Some(self.ensure_screen_gui_root()),
-            }
-        } else {
-            selected_id
-                .filter(|pid| self.node_by_id(*pid).is_some())
-                .or(Some(env_id))
-        };
+        node.parent_id = selected_id
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
         self.nodes.push(node);
         self.ensure_hierarchy_roots();
         id
@@ -5467,7 +5259,18 @@ impl StorageManager {
     pub fn load_scene(&self, project: &str, scene_name: &str) -> Result<SceneDocument, String> {
         let path = self.scene_path(project, scene_name);
         let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let mut doc: SceneDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let mut doc_val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if let Some(nodes) = doc_val.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+            nodes.retain(|n| {
+                !matches!(
+                    n.get("kind").and_then(|k| k.as_str()),
+                    Some("ScreenGui" | "UiPanel" | "UiLabel" | "UiButton" | "UiProgressBar" | "UiJoystick")
+                )
+            });
+        }
+        let mut doc: SceneDocument =
+            serde_json::from_value(doc_val).map_err(|e| e.to_string())?;
         if doc.main_script.contains("fn on_once()")
             || doc.main_script.contains("fn on_repeat(dt: f32)")
         {
@@ -5757,16 +5560,7 @@ mod model_tests {
             [120.0, 80.0]
         );
 
-        let btn = doc.add_node(NodeKind::UiButton, None);
-        if let Some(n) = doc.node_by_id_mut(btn) {
-            n.ui.offset_x_pct = 12.0;
-            n.ui.offset_y_pct = 18.0;
-        }
-        let dup_btn = doc.duplicate_node(btn).expect("dup btn");
-        let dup_ui = &doc.node_by_id(dup_btn).unwrap().ui;
-        assert!((dup_ui.offset_x_pct - 12.0).abs() < 1e-6);
-        assert!((dup_ui.offset_y_pct - 18.0).abs() < 1e-6);
-    }
+            }
 
     #[test]
     fn group_and_ungroup_nodes_preserve_world_positions() {
@@ -6199,17 +5993,6 @@ mod wave1d_tests {
         assert!(scene.reorder_node(extra_id, env_id, 0));
         let siblings = scene.children_of(Some(env_id));
         assert_eq!(siblings[0], extra_id);
-    }
-
-    #[test]
-    fn ui_nodes_auto_parent_under_screen_gui() {
-        let mut scene = SceneDocument::from_template("UiTest", "3D");
-        let cube_id = scene.add_node(NodeKind::Cube, None);
-        scene.select_node(Some(cube_id));
-        let btn_id = scene.add_node(NodeKind::UiButton, Some(cube_id));
-        let gui_id = scene.screen_gui_id().expect("ScreenGui created");
-        let btn = scene.node_by_id(btn_id).unwrap();
-        assert_eq!(btn.parent_id, Some(gui_id));
     }
 
     #[test]

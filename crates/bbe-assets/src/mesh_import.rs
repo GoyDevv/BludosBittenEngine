@@ -5539,6 +5539,119 @@ pub(crate) fn pack_gltf_skin_influences(
     (out_joints, out_weights)
 }
 
+pub(crate) fn is_binary_cutout_alpha_texture(bytes: &[u8]) -> bool {
+    if bytes.len() < 33 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    let mut pos = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut idat = Vec::new();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return false;
+        };
+        if data_end + 4 > bytes.len() {
+            return false;
+        }
+        let chunk = &bytes[data_start..data_end];
+        if ctype == b"IHDR" && chunk.len() >= 13 {
+            width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+            bit_depth = chunk[8];
+            color_type = chunk[9];
+            if chunk[12] != 0 {
+                return false;
+            }
+        } else if ctype == b"IDAT" {
+            if idat.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
+                return false;
+            }
+            idat.extend_from_slice(chunk);
+        } else if ctype == b"IEND" {
+            break;
+        }
+        pos = data_end + 4;
+    }
+    let bpp = match (bit_depth, color_type) {
+        (8, 6) => 4usize,
+        (8, 4) => 2usize,
+        _ => return false,
+    };
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || idat.is_empty() {
+        return false;
+    }
+    let row_bytes = match width.checked_mul(bpp) {
+        Some(v) => v,
+        None => return false,
+    };
+    let expected = match row_bytes.checked_add(1).and_then(|r| r.checked_mul(height)) {
+        Some(v) if v <= 64 * 1024 * 1024 => v,
+        _ => return false,
+    };
+    let mut raw = Vec::new();
+    let mut dec = flate2::read::ZlibDecoder::new(idat.as_slice());
+    if std::io::Read::read_to_end(&mut dec, &mut raw).is_err() || raw.len() < expected {
+        return false;
+    }
+    let mut prev = vec![0u8; row_bytes];
+    let mut cur = vec![0u8; row_bytes];
+    let mut low = 0usize;
+    let mut high = 0usize;
+    let mut mid = 0usize;
+    for y in 0..height {
+        let base = y * (row_bytes + 1);
+        let filter = raw[base];
+        let src = &raw[base + 1..base + 1 + row_bytes];
+        for i in 0..row_bytes {
+            let a = if i >= bpp { cur[i - bpp] } else { 0 };
+            let b = prev[i];
+            let c = if i >= bpp { prev[i - bpp] } else { 0 };
+            let recon = match filter {
+                0 => src[i],
+                1 => src[i].wrapping_add(a),
+                2 => src[i].wrapping_add(b),
+                3 => src[i].wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
+                4 => {
+                    let pa = (i32::from(b) - i32::from(c)).abs();
+                    let pb = (i32::from(a) - i32::from(c)).abs();
+                    let pc = (i32::from(a) + i32::from(b) - 2 * i32::from(c)).abs();
+                    let pr = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    src[i].wrapping_add(pr)
+                }
+                _ => return false,
+            };
+            cur[i] = recon;
+        }
+        for x in 0..width {
+            let alpha = cur[x * bpp + (bpp - 1)];
+            if alpha < 16 {
+                low += 1;
+            } else if alpha > 239 {
+                high += 1;
+            } else {
+                mid += 1;
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let total_f = (width * height) as f32;
+    (low as f32 / total_f) >= 0.10
+        && (high as f32 / total_f) >= 0.10
+        && (mid as f32 / total_f) < 0.25
+}
+
 pub(crate) fn transform_bind_vertices_to_ibm_space(
     mut raw_positions: Vec<[f32; 3]>,
     mut raw_normals: Vec<[f32; 3]>,

@@ -316,6 +316,15 @@ fn load_parsed_gltf<F: FnMut(f32, &str)>(
         if let Some(raw_extras) = mat.extras().as_ref() {
             extract_extras_map(raw_extras.get(), &mut out.custom_properties);
         }
+        if out.alpha_mode == 2
+            && out.opacity >= 0.95
+            && let Some(ti) = out.albedo_tex_index
+            && let Some(tex) = textures.get(ti)
+            && crate::mesh_import::is_binary_cutout_alpha_texture(&tex.bytes)
+        {
+            out.alpha_mode = 1;
+            out.alpha_cutoff = 0.45;
+        }
         materials.push(out);
     }
 
