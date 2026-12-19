@@ -5494,7 +5494,7 @@ impl BbeStudioUi {
                             Palette::TEXT_MUTED
                         },
                     );
-                    if anim_resp.on_hover_text("Animator").clicked() {
+                    if anim_resp.on_hover_text("BludosMate").clicked() {
                         self.toggle_animator_status_button();
                     }
 

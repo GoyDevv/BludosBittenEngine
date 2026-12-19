@@ -1947,7 +1947,7 @@ mod tests {
         let mut dock_texts = Vec::new();
         collect_shape_texts(&dock_full.shapes, &mut dock_texts);
         assert!(
-            dock_texts.iter().any(|t| t.contains("Animator")),
+            dock_texts.iter().any(|t| t.contains("BludosMate")),
             "expected Animator tab in bottom dock: {:?}",
             dock_texts
         );

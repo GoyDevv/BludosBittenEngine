@@ -2832,6 +2832,7 @@ pub(crate) fn load_fbx_scene_bytes(
             submesh_indices: Vec::new(),
             light_index: None,
             skin_index: None,
+            source_node_index: Some(model_idx),
             custom_properties: BTreeMap::new(),
         });
     }
@@ -2901,6 +2902,7 @@ pub(crate) fn load_fbx_scene_bytes(
                             submesh_indices: sm_indices,
                             light_index: None,
                             skin_index: Some(0),
+                            source_node_index: None,
                             custom_properties: BTreeMap::new(),
                         });
                     }
@@ -2934,6 +2936,7 @@ pub(crate) fn load_fbx_scene_bytes(
                     submesh_indices: sm_indices,
                     light_index: None,
                     skin_index: if is_skinned { Some(0) } else { None },
+                    source_node_index: None,
                     custom_properties: BTreeMap::new(),
                 });
             }
@@ -2984,6 +2987,7 @@ pub(crate) fn load_fbx_scene_bytes(
                 submesh_indices: sm_indices,
                 light_index: None,
                 skin_index: if is_skinned { Some(0) } else { None },
+                source_node_index: None,
                 custom_properties: BTreeMap::new(),
             });
         }

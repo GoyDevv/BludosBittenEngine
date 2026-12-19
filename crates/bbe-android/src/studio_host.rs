@@ -1775,10 +1775,13 @@ impl StudioHost {
                                 )
                             })
                             .or_else(|| {
-                                node_id_map
-                                    .get(ch.target_node)
-                                    .copied()
-                                    .flatten()
+                                import
+                                    .scene
+                                    .nodes
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, imp)| imp.source_node_index == Some(ch.target_node))
+                                    .and_then(|(idx, _)| node_id_map.get(idx).copied().flatten())
                                     .and_then(|sid| self.ui.scene.node_by_id(sid))
                                     .or_else(|| {
                                         node_id_map

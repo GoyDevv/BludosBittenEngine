@@ -452,6 +452,9 @@ pub fn render_animator_panel(
                 let mut pending_undo = false;
                 let mut pending_redo = false;
                 let mut pending_select_node: Option<u32> = None;
+                let mut pending_attach_part: Option<(u32, u32, bool)> = None;
+                let mut pending_detach_part: Option<u32> = None;
+                let mut pending_key_part: Option<u32> = None;
                 let mut pushed_undo_for_drag = false;
 
                 let cur_f = studio.animator.current_frame_u32();
@@ -478,7 +481,7 @@ pub fn render_animator_panel(
                                         ui.horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 5.0;
                                             ui.label(
-                                                RichText::new("Anim")
+                                                RichText::new("BludosMate")
                                                     .size(11.5)
                                                     .strong()
                                                     .color(AnimPalette::TEXT_PRIMARY),
@@ -662,6 +665,249 @@ pub fn render_animator_panel(
                                                     !studio.animator.auto_key;
                                             }
 
+                                            let attach_popup_id =
+                                                ui.make_persistent_id("bbe_bludosmate_attach_menu");
+                                            let sel_is_attached = studio
+                                                .selected_node_id
+                                                .and_then(|id| studio.scene.node_by_id(id))
+                                                .and_then(|n| n.parent_id)
+                                                .and_then(|pid| studio.scene.node_by_id(pid))
+                                                .is_some_and(|p| p.kind == NodeKind::Bone3D);
+                                            let attach_btn = pill_btn(
+                                                ui,
+                                                &format!("{} Attach", icons::LINK),
+                                                sel_is_attached,
+                                                62.0,
+                                                24.0,
+                                            )
+                                            .on_hover_text("Attach or align a part/prop to a bone");
+                                            if attach_btn.clicked() {
+                                                ui.memory_mut(|m| m.toggle_popup(attach_popup_id));
+                                            }
+                                            egui::popup_below_widget(
+                                                ui,
+                                                attach_popup_id,
+                                                &attach_btn,
+                                                PopupCloseBehavior::CloseOnClickOutside,
+                                                |ui| {
+                                                    ui.set_min_width(248.0);
+                                                    ui.label(
+                                                        RichText::new("BludosMate Part Attach")
+                                                            .size(11.0)
+                                                            .strong()
+                                                            .color(AnimPalette::TEXT_PRIMARY),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    let rig_bones: Vec<(u32, String)> = studio
+                                                        .scene
+                                                        .nodes
+                                                        .iter()
+                                                        .filter(|n| n.kind == NodeKind::Bone3D)
+                                                        .map(|n| (n.id, n.name.clone()))
+                                                        .collect();
+                                                    let part_candidates: Vec<(u32, String)> = studio
+                                                        .scene
+                                                        .nodes
+                                                        .iter()
+                                                        .filter(|n| {
+                                                            n.kind.is_3d()
+                                                                && n.kind != NodeKind::Bone3D
+                                                                && n.kind != NodeKind::Skeleton3D
+                                                                && n.kind != NodeKind::Environment
+                                                                && n.id != player_id
+                                                        })
+                                                        .map(|n| (n.id, n.name.clone()))
+                                                        .collect();
+                                                    if rig_bones.is_empty() || part_candidates.is_empty() {
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Add a skeleton with bones and a 3D part/prop to attach.",
+                                                            )
+                                                            .size(10.0)
+                                                            .color(AnimPalette::TEXT_MUTED),
+                                                        );
+                                                    } else {
+                                                        let part_key = Id::new(("bbe_bm_attach_part", player_id));
+                                                        let bone_key = Id::new(("bbe_bm_attach_bone", player_id));
+                                                        let mut picked_part = ui
+                                                            .ctx()
+                                                            .data(|d| d.get_temp::<u32>(part_key));
+                                                        if let Some(sel_id) = studio.selected_node_id {
+                                                            if part_candidates.iter().any(|(id, _)| *id == sel_id) {
+                                                                picked_part = Some(sel_id);
+                                                            }
+                                                        }
+                                                        if picked_part.is_none_or(|pid| {
+                                                            !part_candidates.iter().any(|(id, _)| *id == pid)
+                                                        }) {
+                                                            picked_part = part_candidates.first().map(|(id, _)| *id);
+                                                        }
+                                                        let cur_part_id = picked_part.unwrap();
+                                                        let cur_part_name = part_candidates
+                                                            .iter()
+                                                            .find(|(id, _)| *id == cur_part_id)
+                                                            .map(|(_, s)| s.clone())
+                                                            .unwrap_or_default();
+                                                        egui::ComboBox::from_id_salt("bbe_bm_part_combo")
+                                                            .width(232.0)
+                                                            .selected_text(format!("Part: {cur_part_name}"))
+                                                            .show_ui(ui, |ui| {
+                                                                for (pid, pname) in &part_candidates {
+                                                                    if ui
+                                                                        .selectable_label(
+                                                                            *pid == cur_part_id,
+                                                                            pname,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        picked_part = Some(*pid);
+                                                                        ui.ctx().data_mut(|d| {
+                                                                            d.insert_temp(part_key, *pid);
+                                                                        });
+                                                                    }
+                                                                }
+                                                            });
+                                                        let cur_part_id = picked_part.unwrap_or(cur_part_id);
+                                                        ui.ctx().data_mut(|d| {
+                                                            d.insert_temp(part_key, cur_part_id);
+                                                        });
+                                                        let current_parent_bone = studio
+                                                            .scene
+                                                            .node_by_id(cur_part_id)
+                                                            .and_then(|n| n.parent_id)
+                                                            .and_then(|pid| studio.scene.node_by_id(pid))
+                                                            .filter(|p| p.kind == NodeKind::Bone3D)
+                                                            .map(|p| p.id);
+                                                        let mut picked_bone = ui
+                                                            .ctx()
+                                                            .data(|d| d.get_temp::<u32>(bone_key));
+                                                        if picked_bone.is_none_or(|bid| {
+                                                            !rig_bones.iter().any(|(id, _)| *id == bid)
+                                                        }) {
+                                                            picked_bone = current_parent_bone
+                                                                .or_else(|| rig_bones.first().map(|(id, _)| *id));
+                                                        }
+                                                        let cur_bone_id = picked_bone.unwrap();
+                                                        let cur_bone_name = rig_bones
+                                                            .iter()
+                                                            .find(|(id, _)| *id == cur_bone_id)
+                                                            .map(|(_, s)| s.clone())
+                                                            .unwrap_or_default();
+                                                        egui::ComboBox::from_id_salt("bbe_bm_bone_combo")
+                                                            .width(232.0)
+                                                            .selected_text(format!("Bone: {cur_bone_name}"))
+                                                            .show_ui(ui, |ui| {
+                                                                for (bid, bname) in &rig_bones {
+                                                                    if ui
+                                                                        .selectable_label(
+                                                                            *bid == cur_bone_id,
+                                                                            bname,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        picked_bone = Some(*bid);
+                                                                        ui.ctx().data_mut(|d| {
+                                                                            d.insert_temp(bone_key, *bid);
+                                                                        });
+                                                                    }
+                                                                }
+                                                            });
+                                                        let cur_bone_id = picked_bone.unwrap_or(cur_bone_id);
+                                                        ui.ctx().data_mut(|d| {
+                                                            d.insert_temp(bone_key, cur_bone_id);
+                                                        });
+                                                        ui.add_space(4.0);
+                                                        ui.horizontal(|ui| {
+                                                            if pill_btn(ui, "Keep Pose", false, 76.0, 22.0)
+                                                                .on_hover_text("Attach to bone preserving current world pose")
+                                                                .clicked()
+                                                            {
+                                                                pending_attach_part =
+                                                                    Some((cur_part_id, cur_bone_id, false));
+                                                            }
+                                                            if pill_btn(ui, "Snap Grip", true, 76.0, 22.0)
+                                                                .on_hover_text("Snap directly to bone grip preserving world scale")
+                                                                .clicked()
+                                                            {
+                                                                pending_attach_part =
+                                                                    Some((cur_part_id, cur_bone_id, true));
+                                                            }
+                                                            if current_parent_bone.is_some()
+                                                                && pill_btn(ui, "Detach", false, 64.0, 22.0)
+                                                                    .clicked()
+                                                            {
+                                                                pending_detach_part = Some(cur_part_id);
+                                                            }
+                                                        });
+                                                        if current_parent_bone.is_some() {
+                                                            ui.add_space(5.0);
+                                                            ui.label(
+                                                                RichText::new("Grip Offset (Bone Local)")
+                                                                    .size(10.0)
+                                                                    .color(AnimPalette::TEXT_MUTED),
+                                                            );
+                                                            if let Some(pnode) =
+                                                                studio.scene.node_by_id_mut(cur_part_id)
+                                                            {
+                                                                let mut tf_changed = false;
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(RichText::new("Pos").size(10.0));
+                                                                    for axis in 0..3 {
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::DragValue::new(
+                                                                                    &mut pnode.transform.position[axis],
+                                                                                )
+                                                                                .speed(0.01)
+                                                                                .max_decimals(3),
+                                                                            )
+                                                                            .changed()
+                                                                        {
+                                                                            tf_changed = true;
+                                                                        }
+                                                                    }
+                                                                });
+                                                                ui.horizontal(|ui| {
+                                                                    ui.label(RichText::new("Rot").size(10.0));
+                                                                    for axis in 0..3 {
+                                                                        if ui
+                                                                            .add(
+                                                                                egui::DragValue::new(
+                                                                                    &mut pnode.transform.rotation_deg[axis],
+                                                                                )
+                                                                                .speed(1.0)
+                                                                                .suffix("°")
+                                                                                .max_decimals(1),
+                                                                            )
+                                                                            .changed()
+                                                                        {
+                                                                            tf_changed = true;
+                                                                        }
+                                                                    }
+                                                                });
+                                                                if tf_changed {
+                                                                    studio.dirty = true;
+                                                                    studio.bump_scene_revision();
+                                                                }
+                                                            }
+                                                            ui.add_space(3.0);
+                                                            if pill_btn(
+                                                                ui,
+                                                                &format!("{} Key Grip", icons::KEY_ROUND),
+                                                                false,
+                                                                84.0,
+                                                                22.0,
+                                                            )
+                                                            .on_hover_text("Keyframe attached part offset at current frame")
+                                                            .clicked()
+                                                            {
+                                                                pending_key_part = Some(cur_part_id);
+                                                            }
+                                                        }
+                                                    }
+                                                },
+                                            );
+
                                             if pill_btn(ui, icons::UNDO_2, false, 28.0, 24.0)
                                                 .on_hover_text("Undo")
                                                 .clicked()
@@ -689,7 +935,7 @@ pub fn render_animator_panel(
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 if pill_btn(ui, icons::X, false, 26.0, 24.0)
-                                    .on_hover_text("Close Animator")
+                                    .on_hover_text("Close BludosMate")
                                     .clicked()
                                 {
                                     if studio.animator_fullscreen {
@@ -707,7 +953,7 @@ pub fn render_animator_panel(
                                     26.0,
                                     24.0,
                                 )
-                                .on_hover_text("Fullscreen Animator")
+                                .on_hover_text("Fullscreen BludosMate")
                                 .clicked()
                                 {
                                     studio.animator_fullscreen = !studio.animator_fullscreen;
@@ -722,7 +968,7 @@ pub fn render_animator_panel(
                                     26.0,
                                     24.0,
                                 )
-                                .on_hover_text("Split-Screen (3D Viewport + Animator)")
+                                .on_hover_text("Split-Screen (3D Viewport + BludosMate)")
                                 .clicked()
                                 {
                                     studio.animator_split_mode = !studio.animator_split_mode;
@@ -1833,6 +2079,78 @@ pub fn render_animator_panel(
                     studio.animator.pending_save_temp = true;
                     studio.dirty = true;
                     studio.bump_scene_revision();
+                }
+
+                if let Some((part_id, bone_id, snap)) = pending_attach_part {
+                    studio.push_undo();
+                    if studio.scene.attach_node_to_bone(part_id, bone_id, snap) {
+                        studio.scene.select_node(Some(part_id));
+                        studio.selected_node_id = Some(part_id);
+                        studio.dirty = true;
+                        studio.bump_scene_revision();
+                        let mode = if snap { "snapped to grip" } else { "kept world pose" };
+                        studio.log_info(format!("BludosMate attached part #{part_id} to bone #{bone_id} ({mode})"));
+                    }
+                }
+
+                if let Some(part_id) = pending_detach_part {
+                    studio.push_undo();
+                    if let Some(env_id) = studio
+                        .scene
+                        .nodes
+                        .iter()
+                        .find(|n| n.kind == NodeKind::Environment)
+                        .map(|n| n.id)
+                    {
+                        if studio.scene.reparent_node(part_id, env_id) {
+                            studio.dirty = true;
+                            studio.bump_scene_revision();
+                            studio.log_info(format!("BludosMate detached part #{part_id}"));
+                        }
+                    }
+                }
+
+                if let Some(part_id) = pending_key_part {
+                    if let Some(pnode) = studio.scene.node_by_id(part_id).cloned() {
+                        studio.push_undo();
+                        if let Some(player) = studio.scene.node_by_id_mut(player_id) {
+                            if let Some(slot) = player.animation_player.clips.get_mut(active_clip_idx) {
+                                let track_idx = if let Some(ti) = slot
+                                    .tracks
+                                    .iter()
+                                    .position(|t| t.target_node_id == Some(part_id))
+                                {
+                                    ti
+                                } else {
+                                    slot.tracks.push(AnimTrackData {
+                                        target_node_id: Some(part_id),
+                                        target_name: pnode.name.clone(),
+                                        keyframes: Vec::new(),
+                                        expanded: true,
+                                    });
+                                    slot.channel_count = slot.tracks.len() as u32;
+                                    slot.tracks.len() - 1
+                                };
+                                let kf = AnimKeyframeData {
+                                    frame: cur_f,
+                                    position: pnode.transform.position,
+                                    rotation_deg: pnode.transform.rotation_deg,
+                                    scale: pnode.transform.scale,
+                                    easing: AnimEasing::Linear,
+                                };
+                                let tr = &mut slot.tracks[track_idx];
+                                if let Some(ex) = tr.keyframes.iter_mut().find(|k| k.frame == cur_f) {
+                                    *ex = kf;
+                                } else {
+                                    tr.keyframes.push(kf);
+                                    tr.keyframes.sort_by_key(|k| k.frame);
+                                }
+                            }
+                        }
+                        studio.animator.pending_save_temp = true;
+                        studio.dirty = true;
+                        studio.bump_scene_revision();
+                    }
                 }
 
                 if let Some(new_name) = pending_rename_clip {

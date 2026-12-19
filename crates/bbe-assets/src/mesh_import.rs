@@ -248,6 +248,7 @@ pub struct ImportedSceneNode {
     pub submesh_indices: Vec<usize>,
     pub light_index: Option<usize>,
     pub skin_index: Option<usize>,
+    pub source_node_index: Option<usize>,
     pub custom_properties: BTreeMap<String, String>,
 }
 
@@ -263,6 +264,7 @@ impl Default for ImportedSceneNode {
             submesh_indices: Vec::new(),
             light_index: None,
             skin_index: None,
+            source_node_index: None,
             custom_properties: BTreeMap::new(),
         }
     }
@@ -3321,6 +3323,7 @@ fn traverse_gltf_scene_node(
                 submesh_indices,
                 light_index: None,
                 skin_index: node_skin_index,
+                source_node_index: Some(gltf_node_idx),
                 custom_properties: custom_properties.clone(),
                 ..Default::default()
             });
@@ -3335,6 +3338,7 @@ fn traverse_gltf_scene_node(
                     submesh_indices: Vec::new(),
                     light_index,
                     skin_index: None,
+                    source_node_index: Some(gltf_node_idx),
                     custom_properties,
                     ..Default::default()
                 });
@@ -3350,6 +3354,7 @@ fn traverse_gltf_scene_node(
                 submesh_indices,
                 light_index,
                 skin_index: None,
+                source_node_index: Some(gltf_node_idx),
                 custom_properties,
                 ..Default::default()
             });
@@ -3420,6 +3425,7 @@ fn traverse_gltf_scene_node(
             submesh_indices,
             light_index: None,
             skin_index: node_skin_index,
+            source_node_index: Some(gltf_node_idx),
             custom_properties,
             ..Default::default()
         });
@@ -3436,6 +3442,7 @@ fn traverse_gltf_scene_node(
             submesh_indices: Vec::new(),
             light_index,
             skin_index: None,
+            source_node_index: Some(gltf_node_idx),
             custom_properties: custom_properties.clone(),
             ..Default::default()
         });
@@ -3449,6 +3456,7 @@ fn traverse_gltf_scene_node(
             submesh_indices,
             light_index: None,
             skin_index: node_skin_index,
+            source_node_index: Some(gltf_node_idx),
             custom_properties,
             ..Default::default()
         });
@@ -3465,6 +3473,7 @@ fn traverse_gltf_scene_node(
             submesh_indices,
             light_index,
             skin_index: None,
+            source_node_index: Some(gltf_node_idx),
             custom_properties,
             ..Default::default()
         });
@@ -3777,6 +3786,7 @@ fn emit_gltf_mesh_submeshes(
                         weights1.as_deref(),
                         skin,
                         node_worlds,
+                        false,
                     );
                     let (ibm_positions, ibm_normals) = transform_bind_vertices_to_ibm_space(
                         raw_bind_positions,
@@ -4201,6 +4211,7 @@ fn emit_gltf_mesh(
                         weights1.as_deref(),
                         skin,
                         node_worlds,
+                        false,
                     );
                     let (ibm_positions, ibm_normals) = transform_bind_vertices_to_ibm_space(
                         raw_bind_positions,
@@ -4958,6 +4969,10 @@ fn compute_bind_pose_offset_correction(
     let ref_diag = diag.max(skel_diag);
     let mut samples: Vec<(Vec3, Vec3)> = Vec::with_capacity(positions.len());
     let mut raw_dists = Vec::with_capacity(positions.len());
+    let mut used_joint_flags = vec![false; bind_positions.len()];
+    let mut used_skel_min = Vec3::splat(f32::INFINITY);
+    let mut used_skel_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut distinct_used_joints = 0usize;
     let has_second = joints1
         .zip(weights1)
         .is_some_and(|(j1, w1)| j1.len() == positions.len() && w1.len() == positions.len());
@@ -4971,7 +4986,14 @@ fn compute_bind_pose_offset_correction(
             if !w.is_finite() || w <= 1e-6 {
                 continue;
             }
-            if let Some(Some(bp)) = bind_positions.get(usize::from(jv[k])) {
+            let ji = usize::from(jv[k]);
+            if let Some(Some(bp)) = bind_positions.get(ji) {
+                if !used_joint_flags[ji] {
+                    used_joint_flags[ji] = true;
+                    used_skel_min = used_skel_min.min(*bp);
+                    used_skel_max = used_skel_max.max(*bp);
+                    distinct_used_joints += 1;
+                }
                 bp_acc += *bp * w;
                 w_acc += w;
             }
@@ -4984,7 +5006,14 @@ fn compute_bind_pose_offset_correction(
                 if !w.is_finite() || w <= 1e-6 {
                     continue;
                 }
-                if let Some(Some(bp)) = bind_positions.get(usize::from(jv1[k])) {
+                let ji = usize::from(jv1[k]);
+                if let Some(Some(bp)) = bind_positions.get(ji) {
+                    if !used_joint_flags[ji] {
+                        used_joint_flags[ji] = true;
+                        used_skel_min = used_skel_min.min(*bp);
+                        used_skel_max = used_skel_max.max(*bp);
+                        distinct_used_joints += 1;
+                    }
                     bp_acc += *bp * w;
                     w_acc += w;
                 }
@@ -5000,7 +5029,12 @@ fn compute_bind_pose_offset_correction(
             }
         }
     }
-    if samples.len() < 8 {
+    let used_skel_diag = if distinct_used_joints >= 2 {
+        (used_skel_max - used_skel_min).length()
+    } else {
+        0.0
+    };
+    if samples.len() < 8 || distinct_used_joints < 2 || used_skel_diag < diag * 0.25 {
         return (Vec3::ONE, Vec3::ZERO);
     }
     let raw_med = median_f32(&mut raw_dists);
@@ -5258,6 +5292,7 @@ fn apply_gltf_bind_pose_skinning(
     weights1: Option<&[[f32; 4]]>,
     skin: &SkinDef,
     node_worlds: &[Mat4],
+    swap_neg_det_indices: bool,
 ) -> (Vec3, Vec3) {
     let (bind_scale, bind_offset) = compute_bind_pose_offset_correction(
         positions,
@@ -5389,15 +5424,17 @@ fn apply_gltf_bind_pose_skinning(
         }
     }
 
-    for tri in indices.chunks_exact_mut(3) {
-        let mut neg_count = 0usize;
-        for &idx in tri.iter() {
-            if neg_det_verts.get(idx as usize).copied().unwrap_or(false) {
-                neg_count += 1;
+    if swap_neg_det_indices {
+        for tri in indices.chunks_exact_mut(3) {
+            let mut neg_count = 0usize;
+            for &idx in tri.iter() {
+                if neg_det_verts.get(idx as usize).copied().unwrap_or(false) {
+                    neg_count += 1;
+                }
             }
-        }
-        if neg_count >= 2 {
-            tri.swap(1, 2);
+            if neg_count >= 2 {
+                tri.swap(1, 2);
+            }
         }
     }
     (bind_scale, bind_offset)
@@ -12323,6 +12360,7 @@ Connections: {
             None,
             &skin,
             &[mirrored_world],
+            true,
         );
         assert_eq!(indices, vec![0, 2, 1]);
         assert!((positions[1][0] - (-1.0)).abs() < 1e-5);
@@ -12727,6 +12765,7 @@ Connections: {
             Some(&weights1),
             &skin,
             &worlds,
+            true,
         );
         assert!((positions[0][0] - 1.0).abs() < 1e-5);
     }
@@ -13370,5 +13409,65 @@ Connections: {
         let bat_sub = &scene.submeshes[bat.submesh_indices[0]];
         assert_eq!(bat_sub.pivot_offset, [0.0, 0.0, 0.0]);
         assert!((bat_sub.mesh.positions[0][1] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn single_bone_eyes_primitive_does_not_shift_onto_head_bone_origin() {
+        let positions: Vec<[f32; 3]> = (0..12)
+            .map(|i| {
+                let a = (i as f32) * 0.5;
+                [0.03 * a.cos(), 1.55 + 0.02 * a.sin(), 0.14]
+            })
+            .collect();
+        let joints = vec![[1u16, 0, 0, 0]; 12];
+        let weights = vec![[1.0f32, 0.0, 0.0, 0.0]; 12];
+        let head_bind = Mat4::from_translation(Vec3::new(0.0, 1.80, 0.0));
+        let skin = SkinDef {
+            joints: vec![0, 1],
+            inverse_bind_matrices: vec![Mat4::IDENTITY, head_bind.inverse()],
+        };
+        let node_worlds = vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, 1.80, 0.0))
+                * Mat4::from_rotation_x(0.35),
+        ];
+        let (scale, offset) = compute_bind_pose_offset_correction(
+            &positions,
+            &joints,
+            &weights,
+            None,
+            None,
+            &skin,
+            &node_worlds,
+        );
+        assert_eq!(scale, Vec3::ONE);
+        assert_eq!(offset, Vec3::ZERO);
+    }
+
+    #[test]
+    fn gpu_skinned_indices_are_not_mutated_by_neg_det_bind_pose_skinning() {
+        let mut positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut normals = vec![[0.0, 0.0, 1.0]; 3];
+        let mut indices = vec![0u32, 1, 2];
+        let joints = vec![[0u16, 0, 0, 0]; 3];
+        let weights = vec![[1.0f32, 0.0, 0.0, 0.0]; 3];
+        let skin = SkinDef {
+            joints: vec![0],
+            inverse_bind_matrices: vec![Mat4::IDENTITY],
+        };
+        let mirrored_world = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        apply_gltf_bind_pose_skinning(
+            &mut positions,
+            Some(&mut normals),
+            &mut indices,
+            &joints,
+            &weights,
+            None,
+            None,
+            &skin,
+            &[mirrored_world],
+            false,
+        );
+        assert_eq!(indices, vec![0, 1, 2]);
     }
 }

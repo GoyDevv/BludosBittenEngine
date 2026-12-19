@@ -20,7 +20,7 @@ impl Default for PostFxUniform {
     fn default() -> Self {
         Self {
             post_params_a: [0.0, 1.0, 1.0, 1.04],
-            post_params_b: [0.12, 0.70, 0.08, 1.05],
+            post_params_b: [0.48, 0.45, 0.08, 1.05],
             post_params_c: [0.50, 0.0, 0.0, 0.0],
             post_params_d: [0.0, 0.0, 0.0, 0.0],
             post_params_e: [8.0, 0.0, 0.0, 0.5],
@@ -1431,19 +1431,6 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
         hdr = hdr + max(textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb, vec3<f32>(0.0)) * bloom_int;
     }
 
-    let vig_int = postfx.post_params_b.x;
-    if (vig_int > 0.001) {
-        let vp_span = max(vp_max - vp_min, postfx.texel_size);
-        let vp_px = vp_span / max(postfx.texel_size, vec2<f32>(1e-6));
-        let aspect = vp_px.x / max(vp_px.y, 1.0);
-        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
-        let vig_scale = mix(0.65, 1.25, 1.0 - clamp(postfx.post_params_b.y, 0.05, 1.0));
-        let r2 = dot(centered, centered) * (vig_scale * vig_scale);
-        let inv = 1.0 + r2;
-        let cos4 = 1.0 / (inv * inv);
-        hdr = hdr * mix(1.0, cos4, clamp(vig_int, 0.0, 1.0));
-    }
-
     var col = apply_grade_and_tonemap(
         hdr,
         postfx.post_params_a.x,
@@ -1454,6 +1441,22 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
         postfx.post_params_c.w,
         postfx.post_params_d.z
     );
+
+    let vig_int = postfx.post_params_b.x;
+    if (vig_int > 0.001) {
+        let vp_span = max(vp_max - vp_min, postfx.texel_size);
+        let vp_px = vp_span / max(postfx.texel_size, vec2<f32>(1e-6));
+        let aspect = vp_px.x / max(vp_px.y, 1.0);
+        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(mix(1.0, aspect, 0.5), 1.0);
+        let d = length(centered);
+        let soft = clamp(postfx.post_params_b.y, 0.05, 1.0);
+        let inner_r = mix(0.18, 0.44, soft);
+        let outer_r = inner_r + mix(0.26, 0.62, soft);
+        let mask = smoothstep(inner_r, outer_r, d);
+        let vi = clamp(vig_int, 0.0, 1.0);
+        let vig = pow(clamp(1.0 - mask * vi * 0.96, 0.0, 1.0), mix(1.0, 1.8, vi));
+        col = col * vig;
+    }
 
     let grain_int = postfx.post_params_c.y;
     if (grain_int > 0.001) {
@@ -1979,17 +1982,6 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         hdr = max(hdr * ratio, vec3<f32>(0.0));
     }
 
-    if (vig_int > 0.001) {
-        let vp_px = vp_span / max(tx, vec2<f32>(1e-6));
-        let aspect = vp_px.x / max(vp_px.y, 1.0);
-        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(aspect, 1.0);
-        let vig_scale = mix(0.65, 1.25, 1.0 - clamp(vig_smooth, 0.05, 1.0));
-        let r2 = dot(centered, centered) * (vig_scale * vig_scale);
-        let inv = 1.0 + r2;
-        let cos4 = 1.0 / (inv * inv);
-        hdr = hdr * mix(1.0, cos4, clamp(vig_int, 0.0, 1.0));
-    }
-
     var col = apply_grade_and_tonemap(
         hdr,
         tonemap_mode,
@@ -2000,6 +1992,20 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         tint,
         is_srgb_swapchain
     );
+
+    if (vig_int > 0.001) {
+        let vp_px = vp_span / max(tx, vec2<f32>(1e-6));
+        let aspect = vp_px.x / max(vp_px.y, 1.0);
+        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(mix(1.0, aspect, 0.5), 1.0);
+        let d = length(centered);
+        let soft = clamp(vig_smooth, 0.05, 1.0);
+        let inner_r = mix(0.18, 0.44, soft);
+        let outer_r = inner_r + mix(0.26, 0.62, soft);
+        let mask = smoothstep(inner_r, outer_r, d);
+        let vi = clamp(vig_int, 0.0, 1.0);
+        let vig = pow(clamp(1.0 - mask * vi * 0.96, 0.0, 1.0), mix(1.0, 1.8, vi));
+        col = col * vig;
+    }
 
     if (grain_int > 0.001) {
         let g_luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));

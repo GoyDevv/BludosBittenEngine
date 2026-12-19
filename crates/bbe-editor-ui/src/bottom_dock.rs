@@ -126,7 +126,7 @@ pub fn render_bottom_dock_card(
                     let mut tabs: Vec<(BottomTab, &str, &str)> =
                         vec![(BottomTab::Output, icons::TERMINAL, "Output")];
                     if has_animator {
-                        tabs.push((BottomTab::Animator, icons::CLAPPERBOARD, "Animator"));
+                        tabs.push((BottomTab::Animator, icons::CLAPPERBOARD, "BludosMate"));
                     }
                     tabs.push((BottomTab::Assets, icons::PACKAGE, "Scenes & Assets"));
                     tabs.push((

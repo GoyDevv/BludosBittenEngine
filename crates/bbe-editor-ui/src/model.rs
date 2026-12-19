@@ -2812,7 +2812,7 @@ impl Default for PostProcessSettings {
             auto_exposure_max_ev: default_auto_exposure_max_ev(),
             auto_exposure_speed: default_auto_exposure_speed(),
             vignette_enabled: true,
-            vignette_intensity: 0.42,
+            vignette_intensity: 0.48,
             vignette_smoothness: 0.45,
             ao_enabled: true,
             ao_intensity: 0.65,
@@ -3614,10 +3614,30 @@ impl SceneDocument {
             return false;
         }
         if snap_to_bone {
+            let old_world = self.world_transform(node_id);
+            let bone_world = self.world_transform(bone_id);
+            let local_scale = [
+                if bone_world.scale[0].abs() > 1e-5 {
+                    old_world.scale[0] / bone_world.scale[0]
+                } else {
+                    old_world.scale[0]
+                },
+                if bone_world.scale[1].abs() > 1e-5 {
+                    old_world.scale[1] / bone_world.scale[1]
+                } else {
+                    old_world.scale[1]
+                },
+                if bone_world.scale[2].abs() > 1e-5 {
+                    old_world.scale[2] / bone_world.scale[2]
+                } else {
+                    old_world.scale[2]
+                },
+            ];
             if let Some(node) = self.node_by_id_mut(node_id) {
                 node.parent_id = Some(bone_id);
                 node.transform.position = [0.0, 0.0, 0.0];
                 node.transform.rotation_deg = [0.0, 0.0, 0.0];
+                node.transform.scale = local_scale;
                 return true;
             }
             return false;
@@ -5958,7 +5978,7 @@ mod wave1d_tests {
         assert!((pp.bloom_intensity - 0.25).abs() < 1e-5);
         assert!((pp.bloom_threshold - 0.90).abs() < 1e-5);
         assert!(pp.vignette_enabled);
-        assert!((pp.vignette_intensity - 0.42).abs() < 1e-5);
+        assert!((pp.vignette_intensity - 0.48).abs() < 1e-5);
         assert!((pp.vignette_smoothness - 0.45).abs() < 1e-5);
         assert!(pp.ao_enabled);
         assert!((pp.ao_intensity - 0.65).abs() < 1e-5);
@@ -6923,5 +6943,34 @@ mod wave1d_tests {
         let (p_b, _, _) = track.sample_at_frame(10.0).unwrap();
         assert!((p_b[0] - 1.0).abs() < 1e-5);
         assert!((p_b[1] - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn attach_node_to_bone_snap_preserves_world_scale_on_scaled_rig() {
+        let mut doc = SceneDocument::default();
+        let env = doc.add_node(NodeKind::Environment, None);
+        let rig = doc.add_node(NodeKind::Node3D, Some(env));
+        if let Some(r) = doc.node_by_id_mut(rig) {
+            r.transform.scale = [21.102, 21.102, 21.102];
+        }
+        let skel = doc.add_node(NodeKind::Skeleton3D, Some(rig));
+        let hand = doc.add_node(NodeKind::Bone3D, Some(skel));
+        if let Some(b) = doc.node_by_id_mut(hand) {
+            b.name = "Bip01 R Hand".to_string();
+            b.transform.position = [0.02, 0.04, 0.01];
+        }
+        let bat = doc.add_node(NodeKind::Mesh3D, Some(env));
+        if let Some(n) = doc.node_by_id_mut(bat) {
+            n.name = "BaseballBat".to_string();
+            n.transform.position = [5.0, 2.0, -3.0];
+            n.transform.scale = [1.0, 1.0, 1.0];
+        }
+        assert!(doc.attach_node_to_bone(bat, hand, true));
+        let bat_world = doc.world_transform(bat);
+        let hand_world = doc.world_transform(hand);
+        for axis in 0..3 {
+            assert!((bat_world.position[axis] - hand_world.position[axis]).abs() < 1e-3);
+            assert!((bat_world.scale[axis] - 1.0).abs() < 1e-3);
+        }
     }
 }

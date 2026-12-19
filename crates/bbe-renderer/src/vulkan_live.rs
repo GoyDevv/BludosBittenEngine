@@ -45,9 +45,6 @@ use std::ffi::CStr;
 use std::sync::Arc;
 use std::time::Instant;
 
-#[cfg(target_os = "android")]
-const SHADOW_SIZE: u32 = 1024;
-#[cfg(not(target_os = "android"))]
 const SHADOW_SIZE: u32 = 2048;
 const SKY_SH_SAMPLES: u32 = 256;
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -762,7 +759,7 @@ impl Default for LiveSceneParams {
             focus_lerp_speed: 10.0,
             render_scale: 1.0,
             shadow_bias: 0.0001,
-            shadow_distance: 36.0,
+            shadow_distance: 24.0,
             shadow_resolution: SHADOW_SIZE,
             soft_shadows: true,
             gizmo_rotation_deg: [0.0, 0.0, 0.0],
@@ -2463,7 +2460,8 @@ impl VulkanLiveRenderer {
             depth_format,
         )?;
 
-        let shadow_size = initial_params.shadow_resolution.clamp(256, 4096);
+        let max_shadow = if quirks.tier == DeviceTier::Low { 1024 } else { 4096 };
+        let shadow_size = initial_params.shadow_resolution.clamp(256, max_shadow);
         let shadow_img = create_image(
             &instance,
             physical_device,
@@ -5044,7 +5042,8 @@ impl VulkanLiveRenderer {
         foreground_egui_start: Option<usize>,
     ) -> Result<(), String> {
         self.set_params_ref(params);
-        let desired_shadow_size = self.params.shadow_resolution.clamp(256, 4096);
+        let max_shadow = if self.quirks.tier == DeviceTier::Low { 1024 } else { 4096 };
+        let desired_shadow_size = self.params.shadow_resolution.clamp(256, max_shadow);
         if desired_shadow_size != self.shadow_size {
             let _ = self.recreate_shadow_target(desired_shadow_size);
         }
@@ -6004,11 +6003,19 @@ impl VulkanLiveRenderer {
                     if let Some(cached) = self.gpu_custom_meshes.get(mp) {
                         if cached.index_count > 0 {
                             let (model, _, flip_winding) = object_transform_matrices(obj);
-                            let (center, radius, aabb_min, aabb_max) = transform_bounds_aabb(
-                                &model,
-                                cached.bounds_min,
-                                cached.bounds_max,
-                            );
+                            let (center, raw_radius, raw_aabb_min, raw_aabb_max) =
+                                transform_bounds_aabb(
+                                    &model,
+                                    cached.bounds_min,
+                                    cached.bounds_max,
+                                );
+                            let (radius, aabb_min, aabb_max) = if obj.skeleton_id.is_some() {
+                                let inflated_r = (raw_radius * 2.5).max(2.0);
+                                let pad = Vec3::splat(inflated_r);
+                                (inflated_r, center - pad, center + pad)
+                            } else {
+                                (raw_radius, raw_aabb_min, raw_aabb_max)
+                            };
                             let push_const =
                                 ObjectPushConstants::for_custom_object_with_model(obj, &model);
                             self.cached_custom_meta[obj_idx] = Some(CachedCustomDrawMeta {
@@ -15934,7 +15941,7 @@ mod tests {
     #[test]
     fn shadow_distance_and_focus_distance_goal_zoom_clearing_behave_as_expected() {
         let mut params = LiveSceneParams::default();
-        assert!((params.shadow_distance - 36.0).abs() < 1e-6);
+        assert!((params.shadow_distance - 24.0).abs() < 1e-6);
 
         let extent = vk::Extent2D {
             width: 1280,

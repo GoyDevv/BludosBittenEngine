@@ -4655,7 +4655,7 @@ fn render_animation_player_component_section(
             if ui
                 .add(
                     Button::new(
-                        RichText::new(format!("{} Open Animator", icons::CLAPPERBOARD))
+                        RichText::new(format!("{} Open BludosMate", icons::CLAPPERBOARD))
                             .size(9.5)
                             .color(Palette::TEXT_PRIMARY),
                     )
