@@ -1958,6 +1958,8 @@ pub struct VulkanLiveRenderer {
     cached_local_tile_keys: [Option<LocalShadowSingleTileKey>; MAX_LOCAL_SHADOW_TILES],
     last_local_shadow_key: Option<LocalShadowCacheKey>,
     cached_gizmo_key: Option<GizmoCacheKey>,
+    cached_debug_line_hashes: [u64; FRAMES_IN_FLIGHT],
+    cached_debug_line_counts: [u32; FRAMES_IN_FLIGHT],
     cached_gizmo_verts: Vec<GizmoVertex>,
     cached_gizmo_indices: Vec<u32>,
     gizmo_slot_keys: [Option<GizmoCacheKey>; FRAMES_IN_FLIGHT],
@@ -2409,6 +2411,7 @@ impl VulkanLiveRenderer {
                 hdr_extent,
             )?;
 
+        let ao_div = if quirks.tier == DeviceTier::Low && (hdr_extent.width as u64 * hdr_extent.height as u64) > 700_000 { 4 } else { 2 };
         let (ao_raw_img, ao_blur_img, ao_extent, ao_raw_fb, ao_blur_fb) = create_ao_targets(
             &instance,
             physical_device,
@@ -2416,6 +2419,7 @@ impl VulkanLiveRenderer {
             ao_rp,
             ao_format,
             hdr_extent,
+            ao_div,
         )?;
 
         let init_vol_enabled =
@@ -4716,6 +4720,8 @@ impl VulkanLiveRenderer {
             cached_local_tile_keys: [None; MAX_LOCAL_SHADOW_TILES],
             last_local_shadow_key: None,
             cached_gizmo_key: None,
+            cached_debug_line_hashes: [0; FRAMES_IN_FLIGHT],
+            cached_debug_line_counts: [0; FRAMES_IN_FLIGHT],
             cached_gizmo_verts: Vec::new(),
             cached_gizmo_indices: Vec::new(),
             gizmo_slot_keys: [None; FRAMES_IN_FLIGHT],
@@ -5324,6 +5330,7 @@ impl VulkanLiveRenderer {
                 self.bloom_format,
                 new_hdr_extent,
             )?;
+        let ao_div = if self.quirks.tier == DeviceTier::Low && (new_hdr_extent.width as u64 * new_hdr_extent.height as u64) > 700_000 { 4 } else { 2 };
         let (new_ao_raw, new_ao_blur, new_ao_extent, new_ao_raw_fb, new_ao_blur_fb) =
             create_ao_targets(
                 &self.instance,
@@ -5332,6 +5339,7 @@ impl VulkanLiveRenderer {
                 self.ao_rp,
                 self.ao_format,
                 new_hdr_extent,
+                ao_div,
             )?;
         let (new_vol_raw, new_vol_blur, new_vol_extent, new_vol_raw_fb, new_vol_blur_fb) =
             if self.vol_raw_img.is_some() {
@@ -5904,6 +5912,8 @@ impl VulkanLiveRenderer {
                 cam_vel,
                 self.supports_wireframe,
                 Some(stable_shadow_focus),
+                Some(self.shadow_size),
+                self.quirks.tier == DeviceTier::Low,
                 &mut self.scratch_local_shadow_jobs,
                 &mut self.scratch_scored_lights,
                 &mut self.scratch_partitioned_lights,
@@ -6423,8 +6433,24 @@ impl VulkanLiveRenderer {
         let mut debug_line_vertex_count = 0u32;
         if !self.params.collider_wireframes.is_empty() && viewport_3d.is_some()
         {
-            let line_verts = build_collider_wireframe_lines(&self.params.collider_wireframes);
-            if !line_verts.is_empty() {
+            let mut h: u64 = 0xcbf29ce484222325 ^ (self.params.collider_wireframes.len() as u64);
+            for wf in &self.params.collider_wireframes {
+                h = h.wrapping_mul(0x100000001b3) ^ (wf.shape as u64);
+                for v in wf.position.iter().chain(wf.rotation_deg.iter()).chain(wf.scale.iter()).chain(wf.color.iter()) {
+                    h = h.wrapping_mul(0x100000001b3) ^ (v.to_bits() as u64);
+                }
+                if let Some(edges) = wf.custom_edges.as_ref() {
+                    h = h.wrapping_mul(0x100000001b3) ^ (std::sync::Arc::as_ptr(edges) as usize as u64);
+                    h = h.wrapping_mul(0x100000001b3) ^ (edges.len() as u64);
+                }
+            }
+            if h == 0 {
+                h = 1;
+            }
+            if self.cached_debug_line_hashes[fi] == h {
+                debug_line_vertex_count = self.cached_debug_line_counts[fi];
+            } else {
+                let line_verts = build_collider_wireframe_lines(&self.params.collider_wireframes);
                 let clamped = line_verts.len().min(DEBUG_LINE_MAX_VERTICES) & !1;
                 if clamped > 0 {
                     write_buffer_data(
@@ -6434,6 +6460,8 @@ impl VulkanLiveRenderer {
                     )?;
                     debug_line_vertex_count = clamped as u32;
                 }
+                self.cached_debug_line_hashes[fi] = h;
+                self.cached_debug_line_counts[fi] = debug_line_vertex_count;
             }
         }
 
@@ -11294,6 +11322,8 @@ fn build_uniforms_with_local_shadows(
         camera_velocity,
         supports_wireframe,
         None,
+        None,
+        false,
         &mut local_shadow_jobs,
         &mut scored_lights,
         &mut partitioned,
@@ -11310,6 +11340,8 @@ fn build_uniforms_with_local_shadows_into(
     camera_velocity: [f32; 4],
     supports_wireframe: bool,
     shadow_focus_override: Option<Vec3>,
+    actual_shadow_res: Option<u32>,
+    fast_pcf_only: bool,
     local_shadow_jobs: &mut Vec<LocalShadowTileJob>,
     scored_lights: &mut Vec<(usize, f32)>,
     partitioned: &mut Vec<usize>,
@@ -11343,7 +11375,7 @@ fn build_uniforms_with_local_shadows_into(
         }
     });
     let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
-    let shadow_res = params.shadow_resolution.clamp(256, 4096);
+    let shadow_res = actual_shadow_res.unwrap_or(params.shadow_resolution).clamp(256, 4096);
     let shadow_radius = ((shadow_dist * 0.5) * 4.0).ceil() / 4.0;
     let shadow_texel_world = (2.0 * shadow_radius) / shadow_res as f32;
     let light_view_proj = compute_camera_following_shadow_matrix(
@@ -11631,7 +11663,7 @@ fn build_uniforms_with_local_shadows_into(
             light_dir.x,
             light_dir.y,
             light_dir.z,
-            if params.soft_shadows { 1.0 / shadow_res as f32 } else { 0.0 },
+            if params.soft_shadows && !fast_pcf_only { 1.0 / shadow_res as f32 } else { 0.0 },
         ],
         sun_color: [
             sun_col.x,
@@ -11947,7 +11979,7 @@ fn build_bloom_pass_ubo_bytes(
     extent: vk::Extent2D,
     bloom_extents: &[vk::Extent2D; BLOOM_MIP_COUNT],
     viewport_uv_min_max: [f32; 4],
-    _compact_bloom: bool,
+    compact_bloom: bool,
 ) -> [u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE] {
     let mut buf = [0u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE];
     let threshold = params.bloom_threshold.clamp(0.1, 4.0);
@@ -11981,6 +12013,7 @@ fn build_bloom_pass_ubo_bytes(
             pass_flags: [0.0, radius, 0.0, 0.0],
         };
     }
+    let compact_flag = if compact_bloom { 1.0 } else { 0.0 };
     for step in 0..BLOOM_UP_COUNT {
         let src_mip = (BLOOM_MIP_COUNT - 1) - step;
         let src_ext = bloom_extents[src_mip];
@@ -11989,7 +12022,7 @@ fn build_bloom_pass_ubo_bytes(
             threshold,
             knee,
             viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
-            pass_flags: [0.0, radius, 0.0, 0.0],
+            pass_flags: [0.0, radius, compact_flag, 0.0],
         };
     }
     let compact_src_ext = bloom_extents[BLOOM_MIP_COUNT - 2];
@@ -12001,7 +12034,7 @@ fn build_bloom_pass_ubo_bytes(
         threshold,
         knee,
         viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
-        pass_flags: [0.0, radius, 0.0, 0.0],
+        pass_flags: [0.0, radius, compact_flag, 0.0],
     };
 
     let elem_size = std::mem::size_of::<BloomPassUniform>();
@@ -12469,6 +12502,7 @@ fn create_ao_targets(
     ao_rp: vk::RenderPass,
     ao_format: vk::Format,
     extent: vk::Extent2D,
+    divisor: u32,
 ) -> Result<
     (
         ImageAlloc,
@@ -12479,8 +12513,9 @@ fn create_ao_targets(
     ),
     RenderError,
 > {
-    let w = (extent.width / 2).max(1);
-    let h = (extent.height / 2).max(1);
+    let d = divisor.max(1);
+    let w = (extent.width / d).max(1);
+    let h = (extent.height / d).max(1);
     let ao_raw = create_image(
         instance,
         physical_device,
@@ -16989,5 +17024,54 @@ mod tests {
         let full_dx = f32::from_le_bytes(full[up0_off..up0_off + 4].try_into().unwrap());
         assert!((compact_dx - (1.0 / 160.0)).abs() < 1e-6);
         assert!((full_dx - (1.0 / 80.0)).abs() < 1e-6);
+        let compact_flag = f32::from_le_bytes(compact[compact_off + 40..compact_off + 44].try_into().unwrap());
+        let full_flag = f32::from_le_bytes(full[up0_off + 40..up0_off + 44].try_into().unwrap());
+        assert!((compact_flag - 1.0).abs() < 1e-6);
+        assert!(full_flag.abs() < 1e-6);
+    }
+
+    #[test]
+    fn low_tier_fast_pcf_and_actual_shadow_res_uniforms() {
+        let params = LiveSceneParams::default();
+        let extent = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let sky_sh = ShL2::default();
+        let mut jobs = Vec::new();
+        let mut scored = Vec::new();
+        let mut partitioned = Vec::new();
+        let (scene_low, _, _, _) = super::build_uniforms_with_local_shadows_into(
+            &params,
+            extent,
+            &sky_sh,
+            0,
+            [0.0; 4],
+            true,
+            None,
+            Some(1024),
+            true,
+            &mut jobs,
+            &mut scored,
+            &mut partitioned,
+        );
+        assert!(scene_low.sun_dir[3].abs() < 1e-6);
+
+        let (scene_high, _, _, _) = super::build_uniforms_with_local_shadows_into(
+            &params,
+            extent,
+            &sky_sh,
+            0,
+            [0.0; 4],
+            true,
+            None,
+            Some(2048),
+            false,
+            &mut jobs,
+            &mut scored,
+            &mut partitioned,
+        );
+        assert!((scene_low.camera_pos[3] / scene_high.camera_pos[3] - 2.0).abs() < 1e-4);
+        assert!(scene_high.sun_dir[3] > 0.0);
     }
 }

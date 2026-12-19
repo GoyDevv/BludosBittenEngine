@@ -5647,6 +5647,29 @@ impl StorageManager {
         Ok(())
     }
 
+    pub fn rename_project_script(
+        &self,
+        project_name: &str,
+        old_rel: &str,
+        new_rel: &str,
+    ) -> Result<(), String> {
+        let dir = self.project_dir(project_name);
+        let old_safe = old_rel.trim_start_matches('/').replace("..", "");
+        let new_safe = new_rel.trim_start_matches('/').replace("..", "");
+        let old_path = dir.join(old_safe);
+        let new_path = dir.join(new_safe);
+        if let Some(parent) = new_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create Scripts folder: {e}"))?;
+        }
+        if new_path.exists() && new_path != old_path {
+            return Err(format!("Script '{new_rel}' already exists"));
+        }
+        if old_path.exists() {
+            std::fs::rename(&old_path, &new_path).map_err(|e| format!("Failed to rename script: {e}"))?;
+        }
+        Ok(())
+    }
+
     pub fn delete_prefab(&self, project: &str, name: &str) -> Result<(), String> {
         let safe = Self::sanitize_name(name);
         let path = self.prefabs_dir(project).join(format!("{safe}.json"));

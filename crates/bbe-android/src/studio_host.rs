@@ -2508,13 +2508,10 @@ impl StudioHost {
                         match abs_res.and_then(|p| {
                             std::fs::read_to_string(&p).map_err(|e| e.to_string())
                         }) {
-                            Ok(contents) => {
-                                self.ui.push_undo();
+                            Ok(_contents) => {
+                                self.ui.open_script_file(&rel_path);
                                 self.ui.script_mode_active = true;
-                                self.ui.active_script_tab = ScriptTab::Main;
-                                self.ui.scene.main_script = contents;
-                                self.ui.dirty = true;
-                                self.ui.bump_scene_revision();
+                                self.ui.top_ribbon_tab = 3;
                                 self.ui
                                     .file_browser
                                     .set_status_toast(format!("Opened script '{label}'"), toast_exp);
@@ -5636,13 +5633,24 @@ impl StudioHost {
                             }
                         }
                     }
+                    self.ui.sync_active_script_to_disk_and_nodes();
+                    let active_proj = self.ui.active_project.clone();
                     for node in &self.ui.scene.nodes {
-                        if !node.script_source.trim().is_empty() {
-                            extra_assets.push(ExtraPakAsset {
-                                path: format!("scripts/node_{}.bb", node.id),
-                                kind: AssetKind::Script,
-                                bytes: node.script_source.as_bytes().to_vec(),
-                            });
+                        let resolved_src = if !node.script_source.trim().is_empty() {
+                            Some(node.script_source.clone())
+                        } else if let (Some(proj), Some(rel)) = (active_proj.as_deref(), node.script_path.as_deref()) {
+                            self.ui.storage.read_project_script(proj, rel)
+                        } else {
+                            None
+                        };
+                        if let Some(src) = resolved_src {
+                            if !src.trim().is_empty() {
+                                extra_assets.push(ExtraPakAsset {
+                                    path: format!("scripts/node_{}.bb", node.id),
+                                    kind: AssetKind::Script,
+                                    bytes: src.into_bytes(),
+                                });
+                            }
                         }
                     }
                     let out_str = out_path.to_string_lossy().to_string();
@@ -6966,8 +6974,9 @@ impl StudioHost {
                     }
                     self.apply_playtest_keyboard_input(&mut scene);
                 }
-                if self.ui.dirty {
+                if self.ui.dirty && self.last_synced_revision != self.ui.scene_revision {
                     self.sync_playtest_live_edits(&mut scene);
+                    self.last_synced_revision = self.ui.scene_revision;
                 }
                 if !self.ui.playtest_paused {
                     self.step_playtest_with_anim(&mut scene, dt, false);
@@ -6994,9 +7003,10 @@ impl StudioHost {
                     self.last_synced_revision = self.ui.scene_revision;
                     self.last_synced_playtest = false;
                 }
-                self.sync_skin_palettes(&mut scene.params);
-                let _ = self.sync_bone_attached_mesh_transforms(&mut scene.params);
-                scene.params.particles = self.particle_sim.to_live_particles();
+                if !self.ui.playtest_paused || self.ui.dirty {
+                    self.sync_skin_palettes(&mut scene.params);
+                    let _ = self.sync_bone_attached_mesh_transforms(&mut scene.params);
+                }
                 scene.params.ui_pixels_per_point = ppp;
                 scene.params.scene_revision = self.ui.scene_revision;
                 scene.params.playtest_foreground = self.ui.is_playtest_foreground();
@@ -8984,7 +8994,9 @@ f 5 7 8
             ));
         host.process_file_browser_actions();
         assert!(host.ui.script_mode_active);
-        assert_eq!(host.ui.scene.main_script, "on once {\n    let init = 1\n}\n");
+        assert_eq!(host.ui.active_script_tab, bbe_editor_ui::ScriptTab::File);
+        assert_eq!(host.ui.active_script_file_path.as_deref(), Some("scripts/hero.bb"));
+        assert_eq!(host.ui.active_script_str(), "on once {\n    let init = 1\n}\n");
 
         let em_id = host.ui.scene.add_node(NodeKind::ParticleEmitter, None);
         if let Some(em) = host.ui.scene.node_by_id_mut(em_id) {

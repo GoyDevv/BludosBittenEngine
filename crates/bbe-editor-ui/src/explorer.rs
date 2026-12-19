@@ -2008,10 +2008,17 @@ pub fn render_explorer_card_with_state(
                 }
                 if let Some(id) = actions.open_script {
                     studio.selected_node_id = Some(id);
-                    studio.bottom_expanded = true;
-                    studio.bottom_tab = BottomTab::Script;
-                    studio.active_script_tab = ScriptTab::Node(id);
-                    studio.refresh_syntax_check();
+                    let existing_path = studio.scene.node_by_id(id).and_then(|n| n.script_path.clone());
+                    if let Some(rel) = existing_path {
+                        studio.open_script_file(&rel);
+                        studio.script_mode_active = true;
+                        studio.top_ribbon_tab = 3;
+                    } else {
+                        studio.bottom_expanded = true;
+                        studio.bottom_tab = BottomTab::Script;
+                        studio.active_script_tab = ScriptTab::Node(id);
+                        studio.refresh_syntax_check();
+                    }
                 }
                 if let Some(id) = actions.start_rename {
                     if let Some(node) = studio.scene.node_by_id(id) {

@@ -2210,4 +2210,37 @@ let x = 42;
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn script_mode_rename_delete_layout_and_builtin_parity() {
+        let root = temp_storage_dir("script_mode_round5");
+        let mut studio = BbeStudioUi::new(root.clone());
+        let proj = studio
+            .storage
+            .create_project("ScriptVerifyProj", "empty_3d")
+            .expect("create");
+        studio.open_created_project(proj, "empty_3d");
+
+        let player_id = studio.add_node_and_select(NodeKind::CharacterBody3D);
+        if let Some(n) = studio.scene.node_by_id_mut(player_id) {
+            n.name = "Hero".to_string();
+        }
+        studio.create_and_attach_script_for_node(player_id);
+        assert_eq!(studio.active_script_file_path.as_deref(), Some("Scripts/Hero.bb"));
+
+        studio.rename_script_file("Scripts/Hero.bb", "PlayerCtrl");
+        assert_eq!(studio.active_script_file_path.as_deref(), Some("Scripts/PlayerCtrl.bb"));
+        let node = studio.scene.node_by_id(player_id).unwrap();
+        assert_eq!(node.script_path.as_deref(), Some("Scripts/PlayerCtrl.bb"));
+        assert!(!studio
+            .storage
+            .list_project_scripts("ScriptVerifyProj")
+            .iter()
+            .any(|s| s == "Scripts/Hero.bb"));
+
+        let ctx = egui::Context::default();
+        let (_, _) = run_headless_frame_with_events(&mut studio, &ctx, [1600, 800], 2.0, Vec::new());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

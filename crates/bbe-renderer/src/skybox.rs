@@ -589,7 +589,8 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
     let cos_theta = clamp(dot(dir, sun_dir), -1.0, 1.0);
     let g = clamp(mie_g, 0.0, 0.90);
     let g2 = g * g;
-    let mie_denom = pow(max(1.0 + g2 - 2.0 * g * cos_theta, 0.03), 1.5);
+    let mie_base = max(1.0 + g2 - 2.0 * g * cos_theta, 0.03);
+    let mie_denom = mie_base * sqrt(mie_base);
     let mie_phase = (1.0 - g2) / (12.5663706 * mie_denom);
 
     let sun_tint = mix(vec3<f32>(1.0, 0.46, 0.18), vec3<f32>(1.0, 0.95, 0.86), smoothstep(-0.02, 0.42, sun_y));
@@ -597,13 +598,16 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
     sky_col = sky_col + sun_tint * (mie_phase * mie_strength);
 
     let horizon_band = exp(-abs(y) * 8.0);
-    let sun_glow_horiz = pow(max(cos_theta, 0.0), 3.0) * sunset_factor * horizon_band;
+    let ct_pos = max(cos_theta, 0.0);
+    let sun_glow_horiz = (ct_pos * ct_pos * ct_pos) * sunset_factor * horizon_band;
     sky_col = sky_col + vec3<f32>(1.45, 0.68, 0.24) * sun_glow_horiz * sun_scale;
 
     let sun_above = smoothstep(-0.06, 0.06, y) * smoothstep(-0.08, 0.05, sun_y);
-    let sun_core = smoothstep(0.99955, 0.99990, cos_theta) * sun_above;
-    let sun_corona = pow(max(cos_theta, 0.0), 384.0) * sun_above;
-    sky_col = sky_col + sun_tint * (sun_intensity * (3.2 * sun_core + 0.45 * sun_corona));
+    if (sun_above > 0.001 && cos_theta > 0.90) {
+        let sun_core = smoothstep(0.99955, 0.99990, cos_theta) * sun_above;
+        let sun_corona = pow(cos_theta, 384.0) * sun_above;
+        sky_col = sky_col + sun_tint * (sun_intensity * (3.2 * sun_core + 0.45 * sun_corona));
+    }
 
     let moon_dir = -sun_dir;
     let moon_above = smoothstep(-0.04, 0.05, y) * smoothstep(-0.06, 0.08, moon_dir.y);
@@ -638,13 +642,15 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
         sky_col = sky_col + star_tint * (star_mask * star_dot * (1.2 + 2.4 * h2) * star_fade * sun_scale);
     }
 
-    let ground_base = atmo.ground_albedo.xyz * mix(0.25, 1.35, day_factor) * sun_scale;
-    let ground_nadir = ground_base * 0.55;
-    let ground_t = pow(clamp(-y, 0.0, 1.0), 0.55);
-    let ground_hemisphere = mix(horizon_col * 0.78, ground_nadir, ground_t);
-
-    let sky_blend = smoothstep(-0.08, 0.08, y);
-    var radiance = mix(ground_hemisphere, sky_col, sky_blend);
+    var radiance = sky_col;
+    if (y < 0.08) {
+        let ground_base = atmo.ground_albedo.xyz * mix(0.25, 1.35, day_factor) * sun_scale;
+        let ground_nadir = ground_base * 0.55;
+        let ground_t = sqrt(clamp(-y, 0.0, 1.0));
+        let ground_hemisphere = mix(horizon_col * 0.78, ground_nadir, ground_t);
+        let sky_blend = smoothstep(-0.08, 0.08, y);
+        radiance = mix(ground_hemisphere, sky_col, sky_blend);
+    }
     radiance = radiance + horizon_col * (horizon_band * 0.08 * (1.0 - abs(y)));
     return max(radiance, vec3<f32>(0.0));
 }

@@ -504,7 +504,9 @@ pub fn render_properties_card_with_all_assets(
                 });
 
                 if let (Some(comp), Some(sid)) = (toggle_comp, single_sel_id) {
-                    studio.push_undo();
+                    if comp != "script" {
+                        studio.push_undo();
+                    }
                     match comp {
                         "animation_player" => {
                             let new_id = studio.scene.generate_unique_anim_id();

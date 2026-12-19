@@ -525,9 +525,13 @@ pub fn render_playtest_gui_overlay(
     let scale_factor = (rect.width() / 1280.0).clamp(0.3, 2.0);
     let painter = ui.painter_at(rect);
 
-    let use_multitouch = !studio.playtest_touch_events.is_empty()
+    if !studio.playtest_touch_events.is_empty()
         || !studio.playtest_touches.is_empty()
-        || !studio.playtest_touch_captures.is_empty();
+        || !studio.playtest_touch_captures.is_empty()
+    {
+        studio.using_multitouch_backend = true;
+    }
+    let use_multitouch = studio.using_multitouch_backend;
 
     if use_multitouch {
         let events: Vec<(i32, u8, [f32; 2])> = std::mem::take(&mut studio.playtest_touch_events);

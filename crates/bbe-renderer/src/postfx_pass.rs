@@ -457,16 +457,26 @@ fn fs_bloom_up(in: VsOut) -> @location(0) vec4<f32> {
     let lo = vec2<f32>(0.0);
     let hi = vec2<f32>(1.0);
 
-    let a = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, -r.y), lo, hi), 0.0).rgb;
-    let b = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(0.0, -r.y), lo, hi), 0.0).rgb;
-    let c = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, -r.y), lo, hi), 0.0).rgb;
-    let d = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, 0.0), lo, hi), 0.0).rgb;
-    let e = textureSampleLevel(t_src, s_linear, clamp(uv, lo, hi), 0.0).rgb;
-    let f = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, 0.0), lo, hi), 0.0).rgb;
-    let g = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, r.y), lo, hi), 0.0).rgb;
-    let h = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(0.0, r.y), lo, hi), 0.0).rgb;
-    let i = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, r.y), lo, hi), 0.0).rgb;
-    let tent = (a + c + g + i) * 0.0625 + (b + d + f + h) * 0.125 + e * 0.25;
+    var tent: vec3<f32>;
+    if (bloom.pass_flags.z > 0.5) {
+        let hr = r * 0.5;
+        let q0 = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-hr.x, -hr.y), lo, hi), 0.0).rgb;
+        let q1 = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(hr.x, -hr.y), lo, hi), 0.0).rgb;
+        let q2 = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-hr.x, hr.y), lo, hi), 0.0).rgb;
+        let q3 = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(hr.x, hr.y), lo, hi), 0.0).rgb;
+        tent = (q0 + q1 + q2 + q3) * 0.25;
+    } else {
+        let a = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, -r.y), lo, hi), 0.0).rgb;
+        let b = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(0.0, -r.y), lo, hi), 0.0).rgb;
+        let c = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, -r.y), lo, hi), 0.0).rgb;
+        let d = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, 0.0), lo, hi), 0.0).rgb;
+        let e = textureSampleLevel(t_src, s_linear, clamp(uv, lo, hi), 0.0).rgb;
+        let f = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, 0.0), lo, hi), 0.0).rgb;
+        let g = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(-r.x, r.y), lo, hi), 0.0).rgb;
+        let h = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(0.0, r.y), lo, hi), 0.0).rgb;
+        let i = textureSampleLevel(t_src, s_linear, clamp(uv + vec2<f32>(r.x, r.y), lo, hi), 0.0).rgb;
+        tent = (a + c + g + i) * 0.0625 + (b + d + f + h) * 0.125 + e * 0.25;
+    }
     let base = textureSampleLevel(t_base, s_linear, uv, 0.0).rgb;
     return vec4<f32>(max(base + tent, vec3<f32>(0.0)), 1.0);
 }
@@ -833,56 +843,32 @@ fn bilateral_cross_5tap(pos_xy: vec2<f32>) -> vec4<f32> {
 
     let inv_sigma = 1.0 / max(u_ao.tuning_params.z * 0.65, 0.018);
 
-    var acc = center.r * 0.24;
-    var w_sum = 0.24;
+    var acc = center.r * 0.36;
+    var w_sum = 0.36;
 
     let s0 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, 0), vec2<i32>(0, 0), max_c), 0).rg;
     let dz0 = abs(s0.g - center.g) * inv_sigma;
-    let w0 = 0.12 / (1.0 + dz0 * dz0 * 4.0);
+    let w0 = 0.16 / (1.0 + dz0 * dz0 * 4.0);
     acc = acc + s0.r * w0;
     w_sum = w_sum + w0;
 
     let s1 = textureLoad(t_ao, clamp(base_c + vec2<i32>(-1, 0), vec2<i32>(0, 0), max_c), 0).rg;
     let dz1 = abs(s1.g - center.g) * inv_sigma;
-    let w1 = 0.12 / (1.0 + dz1 * dz1 * 4.0);
+    let w1 = 0.16 / (1.0 + dz1 * dz1 * 4.0);
     acc = acc + s1.r * w1;
     w_sum = w_sum + w1;
 
     let s2 = textureLoad(t_ao, clamp(base_c + vec2<i32>(0, 1), vec2<i32>(0, 0), max_c), 0).rg;
     let dz2 = abs(s2.g - center.g) * inv_sigma;
-    let w2 = 0.12 / (1.0 + dz2 * dz2 * 4.0);
+    let w2 = 0.16 / (1.0 + dz2 * dz2 * 4.0);
     acc = acc + s2.r * w2;
     w_sum = w_sum + w2;
 
     let s3 = textureLoad(t_ao, clamp(base_c + vec2<i32>(0, -1), vec2<i32>(0, 0), max_c), 0).rg;
     let dz3 = abs(s3.g - center.g) * inv_sigma;
-    let w3 = 0.12 / (1.0 + dz3 * dz3 * 4.0);
+    let w3 = 0.16 / (1.0 + dz3 * dz3 * 4.0);
     acc = acc + s3.r * w3;
     w_sum = w_sum + w3;
-
-    let s4 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, 1), vec2<i32>(0, 0), max_c), 0).rg;
-    let dz4 = abs(s4.g - center.g) * inv_sigma;
-    let w4 = 0.07 / (1.0 + dz4 * dz4 * 4.0);
-    acc = acc + s4.r * w4;
-    w_sum = w_sum + w4;
-
-    let s5 = textureLoad(t_ao, clamp(base_c + vec2<i32>(-1, 1), vec2<i32>(0, 0), max_c), 0).rg;
-    let dz5 = abs(s5.g - center.g) * inv_sigma;
-    let w5 = 0.07 / (1.0 + dz5 * dz5 * 4.0);
-    acc = acc + s5.r * w5;
-    w_sum = w_sum + w5;
-
-    let s6 = textureLoad(t_ao, clamp(base_c + vec2<i32>(1, -1), vec2<i32>(0, 0), max_c), 0).rg;
-    let dz6 = abs(s6.g - center.g) * inv_sigma;
-    let w6 = 0.07 / (1.0 + dz6 * dz6 * 4.0);
-    acc = acc + s6.r * w6;
-    w_sum = w_sum + w6;
-
-    let s7 = textureLoad(t_ao, clamp(base_c + vec2<i32>(-1, -1), vec2<i32>(0, 0), max_c), 0).rg;
-    let dz7 = abs(s7.g - center.g) * inv_sigma;
-    let w7 = 0.07 / (1.0 + dz7 * dz7 * 4.0);
-    acc = acc + s7.r * w7;
-    w_sum = w_sum + w7;
 
     let denoised_ao = clamp(acc / max(w_sum, 1e-4), 0.0, 1.0);
     return vec4<f32>(denoised_ao, center.g, 0.0, 1.0);
@@ -1454,7 +1440,8 @@ fn fs_postfx_fast(in: VsOut) -> @location(0) vec4<f32> {
         let outer_r = inner_r + mix(0.26, 0.62, soft);
         let mask = smoothstep(inner_r, outer_r, d);
         let vi = clamp(vig_int, 0.0, 1.0);
-        let vig = pow(clamp(1.0 - mask * vi * 0.96, 0.0, 1.0), mix(1.0, 1.8, vi));
+        let v_base = clamp(1.0 - mask * vi * 0.96, 0.0, 1.0);
+        let vig = mix(v_base, v_base * v_base, vi * 0.8);
         col = col * vig;
     }
 
@@ -2003,7 +1990,8 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         let outer_r = inner_r + mix(0.26, 0.62, soft);
         let mask = smoothstep(inner_r, outer_r, d);
         let vi = clamp(vig_int, 0.0, 1.0);
-        let vig = pow(clamp(1.0 - mask * vi * 0.96, 0.0, 1.0), mix(1.0, 1.8, vi));
+        let v_base = clamp(1.0 - mask * vi * 0.96, 0.0, 1.0);
+        let vig = mix(v_base, v_base * v_base, vi * 0.8);
         col = col * vig;
     }
 

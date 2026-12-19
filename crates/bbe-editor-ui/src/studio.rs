@@ -368,6 +368,7 @@ pub struct BbeStudioUi {
     pub playtest_touches: HashMap<i32, [f32; 2]>,
     pub playtest_touch_events: Vec<(i32, u8, [f32; 2])>,
     pub playtest_touch_captures: HashMap<i32, u32>,
+    pub using_multitouch_backend: bool,
     pub playtest_touch_prev_pos: HashMap<i32, [f32; 2]>,
     pub script_editor_focused: bool,
     pub ime_inset_px: f32,
@@ -399,6 +400,10 @@ pub struct BbeStudioUi {
     pub script_undo_stack: Vec<String>,
     pub script_redo_stack: Vec<String>,
     pub script_find_open: bool,
+    pub script_find_case_sensitive: bool,
+    pub script_find_match_idx: usize,
+    pub script_rename_target: Option<String>,
+    pub script_rename_buf: String,
     pub script_find_query: String,
     pub script_replace_query: String,
     pub script_new_name: String,
@@ -538,6 +543,7 @@ impl BbeStudioUi {
             playtest_touches: HashMap::new(),
             playtest_touch_events: Vec::new(),
             playtest_touch_captures: HashMap::new(),
+            using_multitouch_backend: false,
             playtest_touch_prev_pos: HashMap::new(),
             script_editor_focused: false,
             ime_inset_px: 0.0,
@@ -569,6 +575,10 @@ impl BbeStudioUi {
             script_undo_stack: Vec::new(),
             script_redo_stack: Vec::new(),
             script_find_open: false,
+            script_find_case_sensitive: false,
+            script_find_match_idx: 0,
+            script_rename_target: None,
+            script_rename_buf: String::new(),
             script_find_query: String::new(),
             script_replace_query: String::new(),
             script_new_name: String::new(),
@@ -2424,6 +2434,7 @@ impl BbeStudioUi {
             );
             return;
         }
+        self.sync_active_script_to_disk_and_nodes();
         let Some(proj) = self.active_project.clone() else {
             return;
         };
@@ -2451,6 +2462,8 @@ impl BbeStudioUi {
             self.log_warn("Playtest requires a Camera3D node in the scene.");
             return;
         }
+        self.sync_active_script_to_disk_and_nodes();
+        self.using_multitouch_backend = false;
         self.playtest_running = true;
         self.playtest_paused = false;
         self.playtest_window_mode = PlaytestWindowMode::Fullscreen;
@@ -2585,6 +2598,12 @@ impl BbeStudioUi {
     }
 
     pub fn open_script_file(&mut self, rel_path: &str) {
+        if !matches!(self.active_script_tab, ScriptTab::None)
+            && !(self.active_script_tab == ScriptTab::File
+                && self.active_script_file_path.as_deref() == Some(rel_path))
+        {
+            self.sync_active_script_to_disk_and_nodes();
+        }
         let content = self
             .active_project
             .as_deref()
@@ -2598,6 +2617,50 @@ impl BbeStudioUi {
         self.refresh_syntax_check();
     }
 
+    pub fn rename_script_file(&mut self, old_rel: &str, raw_new_name: &str) -> Option<String> {
+        let trimmed = raw_new_name.trim();
+        let stripped = if trimmed.to_ascii_lowercase().ends_with(".bb") && trimmed.len() > 3 {
+            &trimmed[..trimmed.len() - 3]
+        } else {
+            trimmed
+        };
+        let cleaned: String = stripped
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let new_rel = format!("Scripts/{cleaned}.bb");
+        if new_rel == old_rel {
+            return Some(new_rel);
+        }
+        if self.active_script_tab == ScriptTab::File
+            && self.active_script_file_path.as_deref() == Some(old_rel)
+        {
+            self.sync_active_script_to_disk_and_nodes();
+        }
+        if let Some(proj) = self.active_project.clone() {
+            if let Err(err) = self.storage.rename_project_script(&proj, old_rel, &new_rel) {
+                self.log_error(err);
+                return None;
+            }
+        }
+        for n in &mut self.scene.nodes {
+            if n.script_path.as_deref() == Some(old_rel) {
+                n.script_path = Some(new_rel.clone());
+            }
+        }
+        if self.active_script_file_path.as_deref() == Some(old_rel) {
+            self.active_script_file_path = Some(new_rel.clone());
+        }
+        self.dirty = true;
+        self.bump_scene_revision();
+        self.refresh_project_scripts_cache();
+        self.log_info(format!("Renamed '{old_rel}' to '{new_rel}'"));
+        Some(new_rel)
+    }
+
     pub fn sync_active_script_to_disk_and_nodes(&mut self) {
         let proj_opt = self.active_project.clone();
         match self.active_script_tab {
@@ -2605,7 +2668,9 @@ impl BbeStudioUi {
                 if let Some(rel) = self.active_script_file_path.clone() {
                     let content = self.active_script_file_buf.clone();
                     if let Some(proj) = proj_opt {
-                        let _ = self.storage.write_project_script(&proj, &rel, &content);
+                        if let Err(err) = self.storage.write_project_script(&proj, &rel, &content) {
+                            self.log_error(err);
+                        }
                     }
                     for node in &mut self.scene.nodes {
                         if node.script_path.as_deref() == Some(rel.as_str()) {
@@ -2621,8 +2686,17 @@ impl BbeStudioUi {
                     .node_by_id(id)
                     .map(|n| (n.script_path.clone(), n.script_source.clone()))
                     .unwrap_or((None, String::new()));
-                if let (Some(proj), Some(rel)) = (proj_opt, rel_opt) {
-                    let _ = self.storage.write_project_script(&proj, &rel, &content);
+                if let Some(rel) = rel_opt {
+                    if let Some(proj) = proj_opt {
+                        if let Err(err) = self.storage.write_project_script(&proj, &rel, &content) {
+                            self.log_error(err);
+                        }
+                    }
+                    for node in &mut self.scene.nodes {
+                        if node.id != id && node.script_path.as_deref() == Some(rel.as_str()) {
+                            node.script_source = content.clone();
+                        }
+                    }
                 }
                 self.dirty = true;
             }
@@ -2634,9 +2708,13 @@ impl BbeStudioUi {
     }
 
     pub fn create_new_script_file(&mut self, raw_name: &str) -> Option<String> {
-        let cleaned: String = raw_name
-            .trim()
-            .trim_end_matches(".bb")
+        let trimmed = raw_name.trim();
+        let stripped = if trimmed.to_ascii_lowercase().ends_with(".bb") && trimmed.len() > 3 {
+            &trimmed[..trimmed.len() - 3]
+        } else {
+            trimmed
+        };
+        let cleaned: String = stripped
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
             .collect();
@@ -2690,10 +2768,10 @@ impl BbeStudioUi {
     }
 
     pub fn refresh_syntax_check(&mut self) {
-        let src = self.active_script_str().to_string();
-        if src == self.syntax_cache_src {
+        if self.active_script_str() == self.syntax_cache_src {
             return;
         }
+        let src = self.active_script_str().to_string();
         self.syntax_cache_src = src.clone();
         self.syntax_diagnostics.clear();
         if src.trim().is_empty() {
@@ -5693,16 +5771,25 @@ impl BbeStudioUi {
                 diag_count,
             );
             self.cached_status_script.clear();
-            if syntax_ok {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut self.cached_status_script,
-                    format_args!("{script_name_ref}.bb OK"),
-                );
+            if self.active_script_tab == ScriptTab::None {
+                self.cached_status_script.push_str("No script");
             } else {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut self.cached_status_script,
-                    format_args!("{script_name_ref}.bb ({diag_count} err)"),
-                );
+                let base = if script_name_ref.to_ascii_lowercase().ends_with(".bb") && script_name_ref.len() > 3 {
+                    &script_name_ref[..script_name_ref.len() - 3]
+                } else {
+                    script_name_ref
+                };
+                if syntax_ok {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut self.cached_status_script,
+                        format_args!("{base}.bb OK"),
+                    );
+                } else {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut self.cached_status_script,
+                        format_args!("{base}.bb ({diag_count} err)"),
+                    );
+                }
             }
         }
 

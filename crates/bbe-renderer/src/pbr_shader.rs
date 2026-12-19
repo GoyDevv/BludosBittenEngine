@@ -837,10 +837,9 @@ struct VsOut {
     @location(3) metallic: f32,
     @location(4) roughness: f32,
     @location(5) emissive: vec3<f32>,
-    @location(6) light_clip: vec4<f32>,
-    @location(7) uv: vec2<f32>,
-    @location(8) flags: f32,
-    @location(9) vertex_color: vec3<f32>,
+    @location(6) uv: vec2<f32>,
+    @location(7) flags: f32,
+    @location(8) vertex_color: vec3<f32>,
 };
 
 @vertex
@@ -867,9 +866,6 @@ fn vs_pbr(
     let raw_n = select(adj_n, -adj_n, det < 0.0);
     let n_len = length(raw_n);
     let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
-    let l_vs = normalize(scene.sun_dir.xyz);
-    let ndl_vs = max(dot(n_vs, l_vs), 0.0);
-    let normal_bias = 0.025 * (1.0 - ndl_vs) + 0.006;
     out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.normal = n_vs;
@@ -879,7 +875,6 @@ fn vs_pbr(
     out.metallic = select(metallic * pc.base_color_metallic.w, pc.base_color_metallic.w, is_custom_mesh);
     out.roughness = select(roughness * pc.emissive_roughness.w, pc.emissive_roughness.w, is_custom_mesh);
     out.emissive = select(emissive + pc.emissive_roughness.xyz, pc.emissive_roughness.xyz, is_custom_mesh);
-    out.light_clip = scene.light_view_proj * vec4<f32>(world_pos + n_vs * normal_bias, 1.0);
     out.uv = uv;
     let raw_flags = u32(max(flags, 0.0) + 0.5);
     let shadow_flags = select(raw_flags & (~1u), raw_flags, pc.obj_flags.x > 0.5);
@@ -995,7 +990,7 @@ fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
     return clamp(v, vec3<f32>(0.0), vec3<f32>(64.0));
 }
 
-fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
         return 1.0;
@@ -1056,7 +1051,6 @@ fn sample_local_shadow(
     light_pos: vec3<f32>,
     n: vec3<f32>,
     ndl: f32,
-    frag_xy: vec2<f32>,
 ) -> f32 {
     let base_idx = min(base_tile, 23u);
     let base_params = local_shadows.tile_params[base_idx];
@@ -1092,6 +1086,11 @@ fn sample_local_shadow(
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = min(params.x, 0.0005) * (1.0 + 0.8 * (1.0 - ndl));
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
+    let fade = smoothstep(s_range * 0.90, s_range, dist);
+    if (scene.sun_dir.w <= 1e-6) {
+        let vis_fast = textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, ref_depth);
+        return mix(vis_fast, 1.0, fade);
+    }
     let spread = inv_atlas * 1.15;
     let vis = (
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), ref_depth) +
@@ -1099,7 +1098,6 @@ fn sample_local_shadow(
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), ref_depth) +
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), ref_depth)
     ) * 0.25;
-    let fade = smoothstep(s_range * 0.90, s_range, dist);
     return mix(vis, 1.0, fade);
 }
 
@@ -1206,7 +1204,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let rough_ch = u32(clamp(material.channel_params.y, 0.0, 3.0) + 0.5);
     let has_metal_tex = material.ao_params.z > 0.5;
     let has_rough_tex = material.ao_params.w > 0.5;
-    if (material.tex_flags.w > 0.5) {
+    if (material.tex_flags.w > 0.5 && (!has_rough_tex || !has_metal_tex || (material.alpha_params.w > 0.5 && material.ao_params.x <= 0.5))) {
         let orm = textureSampleBias(orm_tex, mat_sampler, mat_uv, lod_bias_offset);
         if (material.alpha_params.w > 0.5 && material.ao_params.x <= 0.5) {
             mat_ao = mix(1.0, orm.r, ao_strength);
@@ -1287,7 +1285,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let spec_direct = (d * vis) * f * energy_comp;
             let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
             if (receive_shadows) {
-                sun_shadow = sample_shadow(in.world_pos, n_geom, l, in.clip_pos.xy);
+                sun_shadow = sample_shadow(in.world_pos, n_geom, l);
             }
             let sun_radiance = scene.sun_color.xyz * 4.2;
             direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * sun_shadow));
@@ -1349,7 +1347,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
                 var l_shadow = 1.0;
                 if (receive_shadows && shadow_slot > 0u) {
-                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, max(dot(n_geom, pl), 0.0), in.clip_pos.xy);
+                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, max(dot(n_geom, pl), 0.0));
                 }
                 if (l_shadow <= 1e-4) {
                     continue;
@@ -1439,7 +1437,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     );
     var spec_occ: f32 = 1.0;
     if (mat_ao < 0.999) {
-        spec_occ = clamp(pow(max(n_dot_v + mat_ao, 1e-5), exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
+        spec_occ = clamp(mat_ao + (1.0 - mat_ao) * n_dot_v * (1.0 - rough * 0.5), 0.0, 1.0);
     }
     let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
     let horizon_occ = horiz_r * horiz_r;
@@ -1628,16 +1626,19 @@ fn fs_outline_alpha(in: OutlineAlphaVsOut) -> @location(0) vec4<f32> {
     let alpha = alpha_scale * select(1.0, center_a, has_albedo_tex);
     let cutoff = material.alpha_params.z;
     let duv = max(fwidth(mat_uv) * 2.0, vec2<f32>(0.002));
-    let a_px = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), lod_bias_offset).a;
-    let a_nx = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), lod_bias_offset).a;
-    let a_py = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), lod_bias_offset).a;
-    let a_ny = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), lod_bias_offset).a;
     if (alpha < cutoff) {
         discard;
     }
-    let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
     let uv_border = mat_uv.x < 0.015 || mat_uv.x > 0.985 || mat_uv.y < 0.015 || mat_uv.y > 0.985;
-    let is_edge = !has_albedo_tex || neighbor_min < cutoff || uv_border;
+    var is_edge = !has_albedo_tex || uv_border;
+    if (!is_edge) {
+        let a_px = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), 0.0).a;
+        let a_nx = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), 0.0).a;
+        let a_py = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), 0.0).a;
+        let a_ny = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), 0.0).a;
+        let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
+        is_edge = neighbor_min < cutoff;
+    }
     if (!is_edge) {
         discard;
     }
@@ -1896,10 +1897,9 @@ struct VsOut {
     @location(3) metallic: f32,
     @location(4) roughness: f32,
     @location(5) emissive: vec3<f32>,
-    @location(6) light_clip: vec4<f32>,
-    @location(7) uv: vec2<f32>,
-    @location(8) flags: f32,
-    @location(9) vertex_color: vec3<f32>,
+    @location(6) uv: vec2<f32>,
+    @location(7) flags: f32,
+    @location(8) vertex_color: vec3<f32>,
 };
 
 @vertex
@@ -1929,9 +1929,6 @@ fn vs_pbr_skinned(
     let raw_n = select(adj_n, -adj_n, det < 0.0);
     let n_len = length(raw_n);
     let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
-    let l_vs = normalize(scene.sun_dir.xyz);
-    let ndl_vs = max(dot(n_vs, l_vs), 0.0);
-    let normal_bias = 0.025 * (1.0 - ndl_vs) + 0.006;
     out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.normal = n_vs;
@@ -1941,7 +1938,6 @@ fn vs_pbr_skinned(
     out.metallic = select(metallic * pc.base_color_metallic.w, pc.base_color_metallic.w, is_custom_mesh);
     out.roughness = select(roughness * pc.emissive_roughness.w, pc.emissive_roughness.w, is_custom_mesh);
     out.emissive = select(emissive + pc.emissive_roughness.xyz, pc.emissive_roughness.xyz, is_custom_mesh);
-    out.light_clip = scene.light_view_proj * vec4<f32>(world_pos + n_vs * normal_bias, 1.0);
     out.uv = uv;
     let raw_flags = u32(max(flags, 0.0) + 0.5);
     let shadow_flags = select(raw_flags & (~1u), raw_flags, pc.obj_flags.x > 0.5);
@@ -2058,7 +2054,7 @@ fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
     return clamp(v, vec3<f32>(0.0), vec3<f32>(64.0));
 }
 
-fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>) -> f32 {
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
         return 1.0;
@@ -2119,7 +2115,6 @@ fn sample_local_shadow(
     light_pos: vec3<f32>,
     n: vec3<f32>,
     ndl: f32,
-    frag_xy: vec2<f32>,
 ) -> f32 {
     let base_idx = min(base_tile, 23u);
     let base_params = local_shadows.tile_params[base_idx];
@@ -2155,6 +2150,11 @@ fn sample_local_shadow(
     let atlas_uv = clamp(uv_rect.xy + local_uv * uv_rect.zw, uv_min, uv_max);
     let bias = min(params.x, 0.0005) * (1.0 + 0.8 * (1.0 - ndl));
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
+    let fade = smoothstep(s_range * 0.90, s_range, dist);
+    if (scene.sun_dir.w <= 1e-6) {
+        let vis_fast = textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, atlas_uv, ref_depth);
+        return mix(vis_fast, 1.0, fade);
+    }
     let spread = inv_atlas * 1.15;
     let vis = (
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread, -spread * 0.5), uv_min, uv_max), ref_depth) +
@@ -2162,7 +2162,6 @@ fn sample_local_shadow(
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(spread, spread * 0.5), uv_min, uv_max), ref_depth) +
         textureSampleCompareLevel(local_shadow_atlas, shadow_sampler, clamp(atlas_uv + vec2<f32>(-spread * 0.5, spread), uv_min, uv_max), ref_depth)
     ) * 0.25;
-    let fade = smoothstep(s_range * 0.90, s_range, dist);
     return mix(vis, 1.0, fade);
 }
 
@@ -2269,7 +2268,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let rough_ch = u32(clamp(material.channel_params.y, 0.0, 3.0) + 0.5);
     let has_metal_tex = material.ao_params.z > 0.5;
     let has_rough_tex = material.ao_params.w > 0.5;
-    if (material.tex_flags.w > 0.5) {
+    if (material.tex_flags.w > 0.5 && (!has_rough_tex || !has_metal_tex || (material.alpha_params.w > 0.5 && material.ao_params.x <= 0.5))) {
         let orm = textureSampleBias(orm_tex, mat_sampler, mat_uv, lod_bias_offset);
         if (material.alpha_params.w > 0.5 && material.ao_params.x <= 0.5) {
             mat_ao = mix(1.0, orm.r, ao_strength);
@@ -2350,7 +2349,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let spec_direct = (d * vis) * f * energy_comp;
             let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
             if (receive_shadows) {
-                sun_shadow = sample_shadow(in.world_pos, n_geom, l, in.clip_pos.xy);
+                sun_shadow = sample_shadow(in.world_pos, n_geom, l);
             }
             let sun_radiance = scene.sun_color.xyz * 4.2;
             direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * sun_shadow));
@@ -2412,7 +2411,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let atten = ((window * window) / (dist_sq + 1.0)) * spot_atten;
                 var l_shadow = 1.0;
                 if (receive_shadows && shadow_slot > 0u) {
-                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, max(dot(n_geom, pl), 0.0), in.clip_pos.xy);
+                    l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, max(dot(n_geom, pl), 0.0));
                 }
                 if (l_shadow <= 1e-4) {
                     continue;
@@ -2502,7 +2501,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     );
     var spec_occ: f32 = 1.0;
     if (mat_ao < 0.999) {
-        spec_occ = clamp(pow(max(n_dot_v + mat_ao, 1e-5), exp2(-16.0 * rough - 1.0)) - 1.0 + mat_ao, 0.0, 1.0);
+        spec_occ = clamp(mat_ao + (1.0 - mat_ao) * n_dot_v * (1.0 - rough * 0.5), 0.0, 1.0);
     }
     let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
     let horizon_occ = horiz_r * horiz_r;
@@ -3169,16 +3168,19 @@ fn fs_outline_alpha(in: OutlineAlphaVsOut) -> @location(0) vec4<f32> {
     let alpha = alpha_scale * select(1.0, center_a, has_albedo_tex);
     let cutoff = material.alpha_params.z;
     let duv = max(fwidth(mat_uv) * 2.0, vec2<f32>(0.002));
-    let a_px = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), lod_bias_offset).a;
-    let a_nx = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), lod_bias_offset).a;
-    let a_py = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), lod_bias_offset).a;
-    let a_ny = alpha_scale * textureSampleBias(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), lod_bias_offset).a;
     if (alpha < cutoff) {
         discard;
     }
-    let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
     let uv_border = mat_uv.x < 0.015 || mat_uv.x > 0.985 || mat_uv.y < 0.015 || mat_uv.y > 0.985;
-    let is_edge = !has_albedo_tex || neighbor_min < cutoff || uv_border;
+    var is_edge = !has_albedo_tex || uv_border;
+    if (!is_edge) {
+        let a_px = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(duv.x, 0.0), 0.0).a;
+        let a_nx = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(duv.x, 0.0), 0.0).a;
+        let a_py = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv + vec2<f32>(0.0, duv.y), 0.0).a;
+        let a_ny = alpha_scale * textureSampleLevel(albedo_tex, mat_sampler, mat_uv - vec2<f32>(0.0, duv.y), 0.0).a;
+        let neighbor_min = min(min(a_px, a_nx), min(a_py, a_ny));
+        is_edge = neighbor_min < cutoff;
+    }
     if (!is_edge) {
         discard;
     }

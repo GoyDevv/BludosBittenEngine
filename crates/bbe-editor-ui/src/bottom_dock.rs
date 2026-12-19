@@ -47,278 +47,428 @@ pub fn render_center_script_editor(studio: &mut BbeStudioUi, ui: &mut egui::Ui, 
                 let inner_w = (rect.width() - 16.0).max(40.0);
                 let inner_h = (rect.height() - 16.0).max(40.0);
                 ui.set_min_size(vec2(inner_w, inner_h));
+                ui.set_max_size(vec2(inner_w, inner_h));
 
-                let sidebar_w = (inner_w * 0.24).clamp(138.0, 200.0);
+                let sidebar_outer_w = (inner_w * 0.24).clamp(155.0, 210.0).min((inner_w * 0.42).max(110.0));
+                let sidebar_inner_w = (sidebar_outer_w - 14.0).max(96.0);
+                let sidebar_inner_h = (inner_h - 14.0).max(60.0);
+                let editor_w = (inner_w - sidebar_outer_w - 8.0).max(120.0);
+
                 let mut open_path: Option<String> = None;
                 let mut delete_path: Option<String> = None;
+                let mut rename_commit: Option<(String, String)> = None;
                 let mut create_script = false;
 
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    Frame::new()
-                        .fill(Palette::BG_DEEP)
-                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(6))
-                        .show(ui, |ui| {
-                            ui.set_width(sidebar_w);
-                            ui.set_min_height((inner_h - 14.0).max(80.0));
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("SCRIPTS")
-                                        .size(9.5)
-                                        .strong()
-                                        .color(Palette::TEXT_MUTED),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui
-                                        .add(
-                                            Button::new(RichText::new(icons::REFRESH_CW).size(10.0).color(Palette::TEXT_MUTED))
-                                                .fill(Palette::BG_SURFACE)
-                                                .corner_radius(CornerRadius::same(4))
-                                                .min_size(vec2(20.0, 20.0)),
-                                        )
-                                        .on_hover_text("Refresh Scripts")
-                                        .clicked()
-                                    {
-                                        studio.refresh_project_scripts_cache();
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                let te = ui.add(
-                                    TextEdit::singleline(&mut studio.script_new_name)
-                                        .hint_text("ScriptName")
-                                        .desired_width((sidebar_w - 46.0).max(60.0))
-                                        .font(FontId::proportional(10.0)),
-                                );
-                                if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                    create_script = true;
-                                }
-                                if ui
-                                    .add(
-                                        Button::new(RichText::new(icons::PLUS).size(10.5).color(Palette::TEXT_PRIMARY))
-                                            .fill(Palette::ACCENT)
-                                            .corner_radius(CornerRadius::same(4))
-                                            .min_size(vec2(24.0, 22.0)),
-                                    )
-                                    .on_hover_text("New .bb Script in Scripts/")
-                                    .clicked()
-                                {
-                                    create_script = true;
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ScrollArea::vertical()
-                                .id_salt("bbe_script_mode_file_list")
-                                .auto_shrink([false, false])
-                                .max_height((inner_h - 76.0).max(40.0))
+                    ui.allocate_ui_with_layout(
+                        vec2(sidebar_outer_w, inner_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            Frame::new()
+                                .fill(Palette::BG_DEEP)
+                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::same(6))
                                 .show(ui, |ui| {
-                                    if studio.project_scripts.is_empty() {
-                                        ui.label(
-                                            RichText::new("No .bb files yet.
-Add a Script via Properties (+) or + above.")
-                                                .size(9.5)
-                                                .color(Palette::TEXT_MUTED),
-                                        );
-                                    } else {
-                                        let files = studio.project_scripts.clone();
-                                        for rel in &files {
-                                            let is_active = studio.active_script_tab == ScriptTab::File
-                                                && studio.active_script_file_path.as_deref() == Some(rel.as_str());
-                                            let display_name = rel.strip_prefix("Scripts/").unwrap_or(rel.as_str());
-                                            ui.horizontal(|ui| {
-                                                let btn = ui.add(
-                                                    Button::new(
-                                                        RichText::new(format!("{} {display_name}", icons::FILE_CODE_2))
-                                                            .size(10.0)
-                                                            .color(if is_active {
-                                                                Palette::TEXT_PRIMARY
-                                                            } else {
-                                                                Palette::TEXT_SECONDARY
-                                                            }),
-                                                    )
-                                                    .fill(if is_active {
-                                                        Palette::BG_SURFACE
-                                                    } else {
-                                                        Color32::TRANSPARENT
-                                                    })
-                                                    .stroke(Stroke::new(
-                                                        1.0_f32,
-                                                        if is_active { Palette::ACCENT } else { Color32::TRANSPARENT },
-                                                    ))
-                                                    .corner_radius(CornerRadius::same(4))
-                                                    .min_size(vec2((sidebar_w - 34.0).max(60.0), 22.0)),
-                                                );
-                                                if btn.clicked() {
-                                                    open_path = Some(rel.clone());
-                                                }
+                                    ui.vertical(|ui| {
+                                        ui.set_min_size(vec2(sidebar_inner_w, sidebar_inner_h));
+                                        ui.set_max_size(vec2(sidebar_inner_w, sidebar_inner_h));
+                                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("SCRIPTS")
+                                                    .size(9.5)
+                                                    .strong()
+                                                    .color(Palette::TEXT_MUTED),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                 if ui
                                                     .add(
-                                                        Button::new(RichText::new(icons::TRASH_2).size(9.5).color(Palette::TEXT_MUTED))
-                                                            .frame(false)
-                                                            .min_size(vec2(18.0, 20.0)),
+                                                        Button::new(RichText::new(icons::REFRESH_CW).size(10.0).color(Palette::TEXT_MUTED))
+                                                            .fill(Palette::BG_SURFACE)
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .min_size(vec2(20.0, 20.0)),
                                                     )
-                                                    .on_hover_text("Delete Script")
+                                                    .on_hover_text("Refresh Scripts")
                                                     .clicked()
                                                 {
-                                                    delete_path = Some(rel.clone());
+                                                    studio.refresh_project_scripts_cache();
                                                 }
                                             });
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            let input_w = (sidebar_inner_w - 28.0).max(64.0);
+                                            let te = ui.add(
+                                                TextEdit::singleline(&mut studio.script_new_name)
+                                                    .hint_text("ScriptName")
+                                                    .desired_width(input_w)
+                                                    .font(FontId::proportional(10.0)),
+                                            );
+                                            if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                                create_script = true;
+                                            }
+                                            if ui
+                                                .add(
+                                                    Button::new(RichText::new(icons::PLUS).size(11.0).color(Palette::BG_DEEP))
+                                                        .fill(Palette::ACCENT)
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .min_size(vec2(24.0, 22.0)),
+                                                )
+                                                .on_hover_text("New .bb Script in Scripts/")
+                                                .clicked()
+                                            {
+                                                create_script = true;
+                                            }
+                                        });
+                                        ui.add_space(4.0);
+                                        ScrollArea::vertical()
+                                            .id_salt("bbe_script_mode_file_list")
+                                            .auto_shrink([false, false])
+                                            .max_height((sidebar_inner_h - 62.0).max(40.0))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(sidebar_inner_w);
+                                                if studio.project_scripts.is_empty() {
+                                                    ui.label(
+                                                        RichText::new("No .bb files yet.
+Add a Script via Properties (+) or + above.")
+                                                            .size(9.5)
+                                                            .color(Palette::TEXT_MUTED),
+                                                    );
+                                                } else {
+                                                    let files = studio.project_scripts.clone();
+                                                    let row_btn_w = (sidebar_inner_w - 42.0).max(56.0);
+                                                    for rel in &files {
+                                                        let is_active = studio.active_script_tab == ScriptTab::File
+                                                            && studio.active_script_file_path.as_deref() == Some(rel.as_str());
+                                                        let display_name = rel.strip_prefix("Scripts/").unwrap_or(rel.as_str());
+                                                        let is_renaming = studio.script_rename_target.as_deref() == Some(rel.as_str());
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                                            if is_renaming {
+                                                                let rte = ui.add(
+                                                                    TextEdit::singleline(&mut studio.script_rename_buf)
+                                                                        .desired_width((sidebar_inner_w - 26.0).max(60.0))
+                                                                        .font(FontId::proportional(10.0)),
+                                                                );
+                                                                if rte.lost_focus() {
+                                                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                                                        studio.script_rename_target = None;
+                                                                    } else {
+                                                                        rename_commit = Some((rel.clone(), studio.script_rename_buf.clone()));
+                                                                        studio.script_rename_target = None;
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                let btn = ui.add_sized(
+                                                                    vec2(row_btn_w, 22.0),
+                                                                    Button::new(
+                                                                        RichText::new(format!("{} {display_name}", icons::FILE_CODE_2))
+                                                                            .size(10.0)
+                                                                            .color(if is_active {
+                                                                                Palette::TEXT_PRIMARY
+                                                                            } else {
+                                                                                Palette::TEXT_SECONDARY
+                                                                            }),
+                                                                    )
+                                                                    .truncate()
+                                                                    .fill(if is_active {
+                                                                        Palette::BG_SURFACE
+                                                                    } else {
+                                                                        Color32::TRANSPARENT
+                                                                    })
+                                                                    .stroke(Stroke::new(
+                                                                        1.0_f32,
+                                                                        if is_active { Palette::ACCENT } else { Color32::TRANSPARENT },
+                                                                    ))
+                                                                    .corner_radius(CornerRadius::same(4)),
+                                                                );
+                                                                if btn.clicked() {
+                                                                    open_path = Some(rel.clone());
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        Button::new(RichText::new(icons::PEN_TOOL).size(9.5).color(Palette::TEXT_MUTED))
+                                                                            .frame(false)
+                                                                            .min_size(vec2(16.0, 20.0)),
+                                                                    )
+                                                                    .on_hover_text("Rename Script")
+                                                                    .clicked()
+                                                                {
+                                                                    studio.script_rename_target = Some(rel.clone());
+                                                                    studio.script_rename_buf = display_name
+                                                                        .strip_suffix(".bb")
+                                                                        .unwrap_or(display_name)
+                                                                        .to_string();
+                                                                }
+                                                                if ui
+                                                                    .add(
+                                                                        Button::new(RichText::new(icons::TRASH_2).size(9.5).color(Palette::TEXT_MUTED))
+                                                                            .frame(false)
+                                                                            .min_size(vec2(16.0, 20.0)),
+                                                                    )
+                                                                    .on_hover_text("Delete Script")
+                                                                    .clicked()
+                                                                {
+                                                                    delete_path = Some(rel.clone());
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            });
+                                    });
+                                });
+                        },
+                    );
+
+                    ui.allocate_ui_with_layout(
+                        vec2(editor_w, inner_h),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_min_size(vec2(editor_w, inner_h));
+                            ui.set_max_size(vec2(editor_w, inner_h));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                                ui.label(
+                                    RichText::new(format!("{}  {active_script_label}", icons::FILE_CODE_2))
+                                        .size(11.5)
+                                        .strong()
+                                        .color(Palette::TEXT_PRIMARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new(icons::X)
+                                                    .size(11.0)
+                                                    .color(Palette::TEXT_MUTED),
+                                            )
+                                            .fill(Palette::BG_SURFACE)
+                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                            .corner_radius(CornerRadius::same(5))
+                                            .min_size(vec2(22.0, 22.0)),
+                                        )
+                                        .on_hover_text("Return to 3D Viewport")
+                                        .clicked()
+                                    {
+                                        studio.sync_active_script_to_disk_and_nodes();
+                                        studio.script_mode_active = false;
+                                        if studio.top_ribbon_tab == 3 {
+                                            studio.top_ribbon_tab = 0;
                                         }
                                     }
+                                    let (status_txt, status_col) = if syntax_ok {
+                                        ("Syntax OK".to_string(), Palette::SUCCESS)
+                                    } else {
+                                        (
+                                            format!("{} Error(s)", studio.syntax_diagnostics.len()),
+                                            Palette::DANGER,
+                                        )
+                                    };
+                                    ui.label(RichText::new(status_txt).size(10.0).color(status_col));
                                 });
-                        });
-
-                    ui.vertical(|ui| {
-                        ui.set_width((inner_w - sidebar_w - 22.0).max(120.0));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
-                            ui.label(
-                                RichText::new(format!("{}  {active_script_label}", icons::FILE_CODE_2))
-                                    .size(11.5)
-                                    .strong()
-                                    .color(Palette::TEXT_PRIMARY),
-                            );
-                            if ui
-                                .add_enabled(
-                                    !studio.script_undo_stack.is_empty(),
-                                    Button::new(RichText::new(format!("{} Undo", icons::UNDO_2)).size(10.0))
-                                        .fill(Palette::BG_SURFACE)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                studio.script_undo();
-                            }
-                            if ui
-                                .add_enabled(
-                                    !studio.script_redo_stack.is_empty(),
-                                    Button::new(RichText::new(format!("{} Redo", icons::REDO_2)).size(10.0))
-                                        .fill(Palette::BG_SURFACE)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                studio.script_redo();
-                            }
-                            if ui
-                                .add(
-                                    Button::new(RichText::new(format!("{} Save", icons::SAVE)).size(10.0))
-                                        .fill(Palette::BG_SURFACE)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                studio.sync_active_script_to_disk_and_nodes();
-                                studio.log_info(format!("Saved {active_script_label}"));
-                            }
-                            if ui
-                                .add(
-                                    Button::new(RichText::new(format!("{} Find", icons::SEARCH)).size(10.0))
-                                        .fill(if studio.script_find_open { Palette::ACCENT } else { Palette::BG_SURFACE })
-                                        .corner_radius(CornerRadius::same(4))
-                                        .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                studio.script_find_open = !studio.script_find_open;
-                            }
-                            if ui
-                                .add(
-                                    Button::new(RichText::new("Clear").size(10.0))
-                                        .fill(Palette::BG_SURFACE)
-                                        .corner_radius(CornerRadius::same(4))
-                                        .min_size(vec2(0.0, 22.0)),
-                                )
-                                .clicked()
-                            {
-                                studio.push_script_undo();
-                                studio.active_script_mut().clear();
-                                studio.sync_active_script_to_disk_and_nodes();
-                                studio.refresh_syntax_check();
-                            }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
+                            });
+                            ui.add_space(3.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(5.0, 4.0);
+                                if ui
+                                    .add_enabled(
+                                        !studio.script_undo_stack.is_empty(),
+                                        Button::new(RichText::new(format!("{} Undo", icons::UNDO_2)).size(10.0))
+                                            .fill(Palette::BG_SURFACE)
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(vec2(0.0, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    studio.script_undo();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !studio.script_redo_stack.is_empty(),
+                                        Button::new(RichText::new(format!("{} Redo", icons::REDO_2)).size(10.0))
+                                            .fill(Palette::BG_SURFACE)
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(vec2(0.0, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    studio.script_redo();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        studio.active_script_tab != ScriptTab::None,
+                                        Button::new(RichText::new(format!("{} Save", icons::SAVE)).size(10.0))
+                                            .fill(Palette::BG_SURFACE)
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(vec2(0.0, 22.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    studio.sync_active_script_to_disk_and_nodes();
+                                    studio.log_info(format!("Saved {active_script_label}"));
+                                }
+                                let find_fg = if studio.script_find_open {
+                                    Palette::BG_DEEP
+                                } else {
+                                    Palette::TEXT_PRIMARY
+                                };
                                 if ui
                                     .add(
                                         Button::new(
-                                            RichText::new(icons::X)
-                                                .size(11.0)
-                                                .color(Palette::TEXT_MUTED),
+                                            RichText::new(format!("{} Find", icons::SEARCH))
+                                                .size(10.0)
+                                                .color(find_fg),
                                         )
-                                        .fill(Palette::BG_SURFACE)
-                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
-                                        .corner_radius(CornerRadius::same(5))
-                                        .min_size(vec2(22.0, 22.0)),
+                                        .fill(if studio.script_find_open { Palette::ACCENT } else { Palette::BG_SURFACE })
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(0.0, 22.0)),
                                     )
-                                    .on_hover_text("Return to 3D Viewport")
                                     .clicked()
                                 {
-                                    studio.script_mode_active = false;
-                                    if studio.top_ribbon_tab == 3 {
-                                        studio.top_ribbon_tab = 0;
-                                    }
+                                    studio.script_find_open = !studio.script_find_open;
                                 }
-                                let (status_txt, status_col) = if syntax_ok {
-                                    ("Syntax OK".to_string(), Palette::SUCCESS)
-                                } else {
-                                    (
-                                        format!("{} Error(s)", studio.syntax_diagnostics.len()),
-                                        Palette::DANGER,
-                                    )
-                                };
-                                ui.label(RichText::new(status_txt).size(10.0).color(status_col));
-                            });
-                        });
-                        if studio.script_find_open {
-                            ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                ui.add(
-                                    TextEdit::singleline(&mut studio.script_find_query)
-                                        .hint_text("Find...")
-                                        .desired_width(120.0)
-                                        .font(FontId::proportional(10.0)),
-                                );
-                                ui.add(
-                                    TextEdit::singleline(&mut studio.script_replace_query)
-                                        .hint_text("Replace with...")
-                                        .desired_width(120.0)
-                                        .font(FontId::proportional(10.0)),
-                                );
-                                let matches = if studio.script_find_query.is_empty() {
-                                    0
-                                } else {
-                                    studio.active_script_str().matches(&studio.script_find_query).count()
-                                };
-                                ui.label(RichText::new(format!("{matches} match(es)")).size(9.5).color(Palette::TEXT_MUTED));
                                 if ui
                                     .add_enabled(
-                                        matches > 0,
-                                        Button::new(RichText::new("Replace All").size(10.0))
+                                        studio.active_script_tab != ScriptTab::None,
+                                        Button::new(RichText::new("Clear").size(10.0))
                                             .fill(Palette::BG_SURFACE)
-                                            .corner_radius(CornerRadius::same(4)),
+                                            .corner_radius(CornerRadius::same(4))
+                                            .min_size(vec2(0.0, 22.0)),
                                     )
                                     .clicked()
                                 {
-                                    let q = studio.script_find_query.clone();
-                                    let r = studio.script_replace_query.clone();
                                     studio.push_script_undo();
-                                    let replaced = studio.active_script_str().replace(&q, &r);
-                                    *studio.active_script_mut() = replaced;
+                                    studio.active_script_mut().clear();
                                     studio.sync_active_script_to_disk_and_nodes();
                                     studio.refresh_syntax_check();
                                 }
                             });
-                        }
-                        ui.add_space(5.0);
-                        render_script_tab(studio, ui, true);
-                    });
+                            if studio.script_find_open {
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                                    ui.add(
+                                        TextEdit::singleline(&mut studio.script_find_query)
+                                            .hint_text("Find...")
+                                            .desired_width(110.0)
+                                            .font(FontId::proportional(10.0)),
+                                    );
+                                    ui.add(
+                                        TextEdit::singleline(&mut studio.script_replace_query)
+                                            .hint_text("Replace...")
+                                            .desired_width(110.0)
+                                            .font(FontId::proportional(10.0)),
+                                    );
+                                    let aa_fg = if studio.script_find_case_sensitive {
+                                        Palette::BG_DEEP
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    };
+                                    if ui
+                                        .add(
+                                            Button::new(RichText::new("Aa").size(9.5).color(aa_fg))
+                                                .fill(if studio.script_find_case_sensitive {
+                                                    Palette::ACCENT
+                                                } else {
+                                                    Palette::BG_SURFACE
+                                                })
+                                                .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .on_hover_text("Case Sensitive")
+                                        .clicked()
+                                    {
+                                        studio.script_find_case_sensitive = !studio.script_find_case_sensitive;
+                                    }
+                                    let matches = if studio.script_find_query.is_empty() {
+                                        0
+                                    } else if studio.script_find_case_sensitive {
+                                        studio.active_script_str().matches(&studio.script_find_query).count()
+                                    } else {
+                                        studio
+                                            .active_script_str()
+                                            .to_ascii_lowercase()
+                                            .matches(&studio.script_find_query.to_ascii_lowercase())
+                                            .count()
+                                    };
+                                    ui.label(
+                                        RichText::new(format!("{matches} match(es)"))
+                                            .size(9.5)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                    if ui
+                                        .add_enabled(
+                                            matches > 0,
+                                            Button::new(RichText::new("Replace").size(9.5))
+                                                .fill(Palette::BG_SURFACE)
+                                                .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .clicked()
+                                    {
+                                        let q = studio.script_find_query.clone();
+                                        let r = studio.script_replace_query.clone();
+                                        let src = studio.active_script_str().to_string();
+                                        let pos = if studio.script_find_case_sensitive {
+                                            src.find(&q)
+                                        } else {
+                                            src.to_ascii_lowercase().find(&q.to_ascii_lowercase())
+                                        };
+                                        if let Some(idx) = pos {
+                                            studio.push_script_undo();
+                                            let mut replaced = String::with_capacity(src.len() + r.len());
+                                            replaced.push_str(&src[..idx]);
+                                            replaced.push_str(&r);
+                                            replaced.push_str(&src[idx + q.len()..]);
+                                            *studio.active_script_mut() = replaced;
+                                            studio.sync_active_script_to_disk_and_nodes();
+                                            studio.refresh_syntax_check();
+                                        }
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            matches > 0,
+                                            Button::new(RichText::new("Replace All").size(9.5))
+                                                .fill(Palette::BG_SURFACE)
+                                                .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .clicked()
+                                    {
+                                        let q = studio.script_find_query.clone();
+                                        let r = studio.script_replace_query.clone();
+                                        studio.push_script_undo();
+                                        let replaced = if studio.script_find_case_sensitive {
+                                            studio.active_script_str().replace(&q, &r)
+                                        } else {
+                                            let src = studio.active_script_str().to_string();
+                                            let low_src = src.to_ascii_lowercase();
+                                            let low_q = q.to_ascii_lowercase();
+                                            let mut out = String::with_capacity(src.len());
+                                            let mut cursor = 0usize;
+                                            while let Some(rel_pos) = low_src[cursor..].find(&low_q) {
+                                                let abs_pos = cursor + rel_pos;
+                                                out.push_str(&src[cursor..abs_pos]);
+                                                out.push_str(&r);
+                                                cursor = abs_pos + q.len();
+                                            }
+                                            out.push_str(&src[cursor..]);
+                                            out
+                                        };
+                                        *studio.active_script_mut() = replaced;
+                                        studio.sync_active_script_to_disk_and_nodes();
+                                        studio.refresh_syntax_check();
+                                    }
+                                });
+                            }
+                            ui.add_space(4.0);
+                            render_script_tab(studio, ui, true);
+                        },
+                    );
                 });
 
                 if create_script {
@@ -330,6 +480,9 @@ Add a Script via Properties (+) or + above.")
                     studio.script_new_name.clear();
                     studio.create_new_script_file(&name);
                 }
+                if let Some((old_rel, new_name)) = rename_commit {
+                    studio.rename_script_file(&old_rel, &new_name);
+                }
                 if let Some(rel) = open_path {
                     studio.open_script_file(&rel);
                 }
@@ -340,6 +493,7 @@ Add a Script via Properties (+) or + above.")
                     for n in &mut studio.scene.nodes {
                         if n.script_path.as_deref() == Some(rel.as_str()) {
                             n.script_path = None;
+                            n.script_source.clear();
                         }
                     }
                     if studio.active_script_file_path.as_deref() == Some(rel.as_str()) {
@@ -347,7 +501,10 @@ Add a Script via Properties (+) or + above.")
                         studio.active_script_file_buf.clear();
                         studio.active_script_tab = ScriptTab::None;
                     }
+                    studio.dirty = true;
+                    studio.bump_scene_revision();
                     studio.refresh_project_scripts_cache();
+                    studio.refresh_syntax_check();
                     studio.log_info(format!("Deleted script '{rel}'"));
                 }
             });
@@ -975,9 +1132,10 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
                 .and_then(|pid| studio.scene.node_by_id(pid))
                 .map(|p| format!(" ({})", p.name))
                 .unwrap_or_default();
+            let base_name = node.name.strip_suffix(".bb").unwrap_or(node.name.as_str());
             script_tabs.push((
                 ScriptTab::Node(node.id),
-                format!("{}.bb{parent_ctx}", node.name),
+                format!("{base_name}.bb{parent_ctx}"),
             ));
             seen_ids.insert(node.id);
         }
@@ -986,7 +1144,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
     if let ScriptTab::Node(active_id) = studio.active_script_tab {
         if !seen_ids.contains(&active_id) {
             if let Some(node) = studio.scene.node_by_id(active_id) {
-                script_tabs.push((ScriptTab::Node(active_id), format!("{}.bb", node.name)));
+                script_tabs.push((ScriptTab::Node(active_id), format!("{}.bb", if node.name.len() >= 3 && node.name[node.name.len() - 3..].eq_ignore_ascii_case(".bb") { &node.name[..node.name.len() - 3] } else { node.name.as_str() })));
                 seen_ids.insert(active_id);
             }
         }
@@ -996,7 +1154,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
         if !seen_ids.contains(&sel_id) {
             if let Some(node) = studio.scene.node_by_id(sel_id) {
                 if node.kind != NodeKind::Environment {
-                    script_tabs.push((ScriptTab::Node(sel_id), format!("{}.bb", node.name)));
+                    script_tabs.push((ScriptTab::Node(sel_id), format!("{}.bb", if node.name.len() >= 3 && node.name[node.name.len() - 3..].eq_ignore_ascii_case(".bb") { &node.name[..node.name.len() - 3] } else { node.name.as_str() })));
                 }
             }
         }
@@ -1036,8 +1194,13 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
                 )
                 .clicked()
             {
-                studio.active_script_tab = *tab;
-                studio.refresh_syntax_check();
+                if studio.active_script_tab != *tab {
+                    studio.sync_active_script_to_disk_and_nodes();
+                    studio.active_script_tab = *tab;
+                    studio.script_undo_stack.clear();
+                    studio.script_redo_stack.clear();
+                    studio.refresh_syntax_check();
+                }
             }
         }
 
@@ -1056,21 +1219,43 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
                 )
                 .clicked()
             {
-                studio.push_undo();
-                let target = studio.active_script_mut();
-                if !target.ends_with('\n') && !target.is_empty() {
-                    target.push('\n');
+                if studio.active_script_tab != ScriptTab::None {
+                    studio.push_script_undo();
+                    let target = studio.active_script_mut();
+                    if !target.ends_with('\n') && !target.is_empty() {
+                        target.push('\n');
+                    }
+                    target.push_str(snippet);
+                    studio.sync_active_script_to_disk_and_nodes();
+                    studio.refresh_syntax_check();
                 }
-                target.push_str(snippet);
-                studio.dirty = true;
-                studio.refresh_syntax_check();
             }
         }
     });
 
     ui.add_space(4.0);
 
-    let line_count = studio.active_script_str().lines().count().max(1);
+    if studio.active_script_tab == ScriptTab::None {
+        Frame::new()
+            .fill(Palette::BG_INPUT)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(5))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_size(vec2(ui.available_width(), ui.available_height().max(80.0)));
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("Select a .bb script from the SCRIPTS list on the left, or click + to create one.")
+                            .size(11.0)
+                            .color(Palette::TEXT_MUTED),
+                    );
+                });
+            });
+        return;
+    }
+
+    studio.refresh_syntax_check();
+    let line_count = studio.active_script_str().split('\n').count().max(1);
     let mut line_nums = String::new();
     for i in 1..=line_count {
         line_nums.push_str(&format!("{i:>3}\n"));
@@ -1258,7 +1443,7 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
         studio.script_editor_focused = true;
     }
     if gained_focus {
-        studio.push_undo();
+        studio.push_script_undo();
     }
     if script_changed {
         studio.dirty = true;
@@ -1267,23 +1452,27 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
 
     if !studio.syntax_diagnostics.is_empty() {
         ui.add_space(3.0);
-        let max_diags = if is_center_view { 4 } else { 2 };
-        for diag in studio.syntax_diagnostics.iter().take(max_diags) {
-            let col = if diag.is_warning {
-                Palette::WARNING
-            } else {
-                Palette::DANGER
-            };
-            let text = match &diag.help {
-                Some(h) => format!("{}  ({h})", diag.formatted()),
-                None => diag.formatted(),
-            };
-            ui.label(
-                RichText::new(text)
-                    .font(FontId::monospace(9.5))
-                    .color(col),
-            );
-        }
+        ScrollArea::vertical()
+            .id_salt(if is_center_view { "bbe_center_diags_scroll" } else { "bbe_dock_diags_scroll" })
+            .max_height(if is_center_view { 54.0 } else { 32.0 })
+            .show(ui, |ui| {
+                for diag in &studio.syntax_diagnostics {
+                    let col = if diag.is_warning {
+                        Palette::WARNING
+                    } else {
+                        Palette::DANGER
+                    };
+                    let text = match &diag.help {
+                        Some(h) => format!("{}  ({h})", diag.formatted()),
+                        None => diag.formatted(),
+                    };
+                    ui.label(
+                        RichText::new(text)
+                            .font(FontId::monospace(9.5))
+                            .color(col),
+                    );
+                }
+            });
     }
 }
 
@@ -1302,6 +1491,11 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
         ident,
         "once"
             | "repeat"
+            | "start"
+            | "update"
+            | "touch_drag"
+            | "joystick"
+            | "click"
             | "move"
             | "set_pos"
             | "rotate"
@@ -1310,33 +1504,97 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "get_pos_x"
             | "get_pos_y"
             | "get_pos_z"
+            | "get_rot_x"
+            | "get_rot_y"
+            | "get_rot_z"
+            | "get_scale_x"
+            | "get_scale_y"
+            | "get_scale_z"
+            | "get_forward_x"
+            | "get_forward_y"
+            | "get_forward_z"
+            | "get_right_x"
+            | "get_right_y"
+            | "get_right_z"
+            | "get_up_x"
+            | "get_up_y"
+            | "get_up_z"
+            | "look_at"
+            | "dist_3d"
+            | "set_fov"
+            | "set_active_camera"
+            | "set_time"
             | "log"
+            | "log_text"
             | "input_x"
             | "input_y"
             | "is_pressed"
+            | "get_joystick_x"
+            | "get_joystick_y"
+            | "is_button_pressed"
+            | "is_button_clicked"
+            | "set_ui_value"
+            | "set_ui_progress"
+            | "set_ui_text"
+            | "set_ui_color"
+            | "set_ui_pos"
             | "set_velocity"
+            | "set_angular_velocity"
             | "apply_impulse"
+            | "apply_force"
+            | "apply_torque"
+            | "move_and_slide"
+            | "is_on_floor"
+            | "is_on_wall"
+            | "is_on_ceiling"
+            | "get_vel_x"
+            | "get_vel_y"
+            | "get_vel_z"
+            | "raycast_dist"
+            | "raycast_node"
+            | "spherecast_dist"
             | "emit_particles"
             | "play_sound"
             | "load_scene"
             | "set_visible"
+            | "play_anim"
+            | "stop_anim"
+            | "set_anim_speed"
+            | "find_node"
+            | "get_parent"
+            | "get_self_id"
+            | "set_var"
+            | "get_var"
             | "elapsed"
             | "sqrt"
+            | "abs"
+            | "vec3_dot"
+            | "list_len"
             | "sin"
             | "cos"
-            | "abs"
-            | "rand"
-            | "clamp"
-            | "lerp"
+            | "tan"
+            | "atan2"
+            | "asin"
+            | "acos"
+            | "floor"
+            | "ceil"
+            | "round"
             | "min"
             | "max"
+            | "clamp"
+            | "lerp"
+            | "pow"
+            | "deg_to_rad"
+            | "rad_to_deg"
+            | "sign"
+            | "rand"
     )
 }
 
 fn is_bb_type(ident: &str) -> bool {
     matches!(
         ident,
-        "num" | "int" | "float" | "bool" | "str" | "void" | "vec2" | "vec3" | "node"
+        "num" | "int" | "i32" | "f64" | "bool" | "flag" | "str" | "text" | "void" | "vec3" | "Vec3" | "none" | "list" | "List"
     )
 }
 
@@ -1646,11 +1904,17 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
     let mut out: Vec<CompletionItem> = Vec::new();
 
     const SNIPPETS: &[(&str, &str)] = &[
+        ("on start", "on start {\n    \n}"),
+        ("on update", "on update(dt: num) {\n    \n}"),
         ("on once", "on once {\n    \n}"),
         ("on repeat", "on repeat(dt: num) {\n    \n}"),
+        ("on touch_drag", "on touch_drag(dx: num, dy: num) {\n    \n}"),
+        ("on joystick", "on joystick(jx: num, jy: num) {\n    \n}"),
+        ("on click", "on click {\n    \n}"),
     ];
     for &(label, ins) in SNIPPETS {
-        if label.starts_with(&q) && label != q {
+        let hook_part = label.strip_prefix("on ").unwrap_or(label);
+        if (label.starts_with(&q) || hook_part.starts_with(&q)) && label != q {
             out.push(CompletionItem {
                 tag: "snp",
                 display: label.to_string(),
@@ -1660,29 +1924,97 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
     }
 
     const BUILTINS: &[(&str, &str)] = &[
-        ("move(node, dx, dy, dz)", "move("),
-        ("set_pos(node, x, y, z)", "set_pos("),
-        ("rotate(node, rx, ry, rz)", "rotate("),
-        ("set_rot(node, rx, ry, rz)", "set_rot("),
-        ("set_scale(node, sx, sy, sz)", "set_scale("),
-        ("get_pos_x(node)", "get_pos_x("),
-        ("get_pos_y(node)", "get_pos_y("),
-        ("get_pos_z(node)", "get_pos_z("),
-        ("log(msg)", "log("),
+        ("move(id, dx, dy, dz)", "move("),
+        ("set_pos(id, x, y, z)", "set_pos("),
+        ("rotate(id, rx, ry, rz)", "rotate("),
+        ("set_rot(id, rx, ry, rz)", "set_rot("),
+        ("set_scale(id, sx, sy, sz)", "set_scale("),
+        ("get_pos_x(id)", "get_pos_x("),
+        ("get_pos_y(id)", "get_pos_y("),
+        ("get_pos_z(id)", "get_pos_z("),
+        ("get_rot_x(id)", "get_rot_x("),
+        ("get_rot_y(id)", "get_rot_y("),
+        ("get_rot_z(id)", "get_rot_z("),
+        ("get_scale_x(id)", "get_scale_x("),
+        ("get_scale_y(id)", "get_scale_y("),
+        ("get_scale_z(id)", "get_scale_z("),
+        ("get_forward_x(id)", "get_forward_x("),
+        ("get_forward_y(id)", "get_forward_y("),
+        ("get_forward_z(id)", "get_forward_z("),
+        ("get_right_x(id)", "get_right_x("),
+        ("get_right_y(id)", "get_right_y("),
+        ("get_right_z(id)", "get_right_z("),
+        ("get_up_x(id)", "get_up_x("),
+        ("get_up_y(id)", "get_up_y("),
+        ("get_up_z(id)", "get_up_z("),
+        ("look_at(id, tx, ty, tz)", "look_at("),
+        ("dist_3d(x1, y1, z1, x2, y2, z2)", "dist_3d("),
+        ("set_fov(id, fov_deg)", "set_fov("),
+        ("set_active_camera(id)", "set_active_camera("),
+        ("set_time(hours)", "set_time("),
+        ("log(value: num)", "log("),
+        ("log_text(msg: str)", "log_text("),
         ("input_x()", "input_x()"),
         ("input_y()", "input_y()"),
-        ("is_pressed(key)", "is_pressed("),
-        ("set_velocity(node, vx, vy, vz)", "set_velocity("),
-        ("apply_impulse(node, ix, iy, iz)", "apply_impulse("),
-        ("emit_particles(node, count)", "emit_particles("),
-        ("play_sound(name)", "play_sound("),
-        ("load_scene(name)", "load_scene("),
-        ("set_visible(node, vis)", "set_visible("),
+        ("is_pressed(key: int)", "is_pressed("),
+        ("get_joystick_x(id)", "get_joystick_x("),
+        ("get_joystick_y(id)", "get_joystick_y("),
+        ("is_button_pressed(id)", "is_button_pressed("),
+        ("is_button_clicked(id)", "is_button_clicked("),
+        ("set_ui_value(id, val)", "set_ui_value("),
+        ("set_ui_progress(id, val)", "set_ui_progress("),
+        ("set_ui_text(id, text: str)", "set_ui_text("),
+        ("set_ui_color(id, r, g, b, a)", "set_ui_color("),
+        ("set_ui_pos(id, x, y)", "set_ui_pos("),
+        ("set_velocity(id, vx, vy, vz)", "set_velocity("),
+        ("set_angular_velocity(id, wx, wy, wz)", "set_angular_velocity("),
+        ("apply_impulse(id, ix, iy, iz)", "apply_impulse("),
+        ("apply_force(id, fx, fy, fz)", "apply_force("),
+        ("apply_torque(id, tx, ty, tz)", "apply_torque("),
+        ("move_and_slide(id, vx, vy, vz)", "move_and_slide("),
+        ("is_on_floor(id)", "is_on_floor("),
+        ("is_on_wall(id)", "is_on_wall("),
+        ("is_on_ceiling(id)", "is_on_ceiling("),
+        ("get_vel_x(id)", "get_vel_x("),
+        ("get_vel_y(id)", "get_vel_y("),
+        ("get_vel_z(id)", "get_vel_z("),
+        ("raycast_dist(ox, oy, oz, dx, dy, dz, max_d)", "raycast_dist("),
+        ("raycast_node(ox, oy, oz, dx, dy, dz, max_d)", "raycast_node("),
+        ("spherecast_dist(ox, oy, oz, dx, dy, dz, r, max_d)", "spherecast_dist("),
+        ("emit_particles(id, count)", "emit_particles("),
+        ("play_sound(sound_id: int)", "play_sound("),
+        ("load_scene(scene_id: int)", "load_scene("),
+        ("set_visible(id, vis: int)", "set_visible("),
+        ("play_anim(id, clip: str, loop: bool)", "play_anim("),
+        ("stop_anim(id)", "stop_anim("),
+        ("set_anim_speed(id, speed)", "set_anim_speed("),
+        ("find_node(name: str)", "find_node("),
+        ("get_parent(id)", "get_parent("),
+        ("get_self_id()", "get_self_id()"),
+        ("set_var(key: str, val: num)", "set_var("),
+        ("get_var(key: str)", "get_var("),
         ("elapsed()", "elapsed()"),
         ("sqrt(x)", "sqrt("),
+        ("abs(x)", "abs("),
+        ("vec3_dot(a, b)", "vec3_dot("),
+        ("list_len(list)", "list_len("),
         ("sin(x)", "sin("),
         ("cos(x)", "cos("),
-        ("abs(x)", "abs("),
+        ("tan(x)", "tan("),
+        ("atan2(y, x)", "atan2("),
+        ("asin(x)", "asin("),
+        ("acos(x)", "acos("),
+        ("floor(x)", "floor("),
+        ("ceil(x)", "ceil("),
+        ("round(x)", "round("),
+        ("min(a, b)", "min("),
+        ("max(a, b)", "max("),
+        ("clamp(x, lo, hi)", "clamp("),
+        ("lerp(a, b, t)", "lerp("),
+        ("pow(base, exp)", "pow("),
+        ("deg_to_rad(deg)", "deg_to_rad("),
+        ("rad_to_deg(rad)", "rad_to_deg("),
+        ("sign(x)", "sign("),
         ("rand()", "rand()"),
     ];
     for &(sig, ins) in BUILTINS {
@@ -1697,8 +2029,9 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
     }
 
     const KEYWORDS: &[&str] = &[
-        "on", "fn", "let", "var", "if", "elif", "else", "while", "for", "in", "repeat", "return",
-        "true", "false", "and", "or", "not",
+        "on", "fn", "act", "let", "var", "bite", "lock", "mut", "shape", "struct", "if", "elif",
+        "else", "while", "for", "in", "repeat", "times", "return", "give", "end", "true", "false",
+        "nil", "none", "and", "or", "not", "is", "isnt",
     ];
     for &kw in KEYWORDS {
         if kw.starts_with(&q) && kw != q {
