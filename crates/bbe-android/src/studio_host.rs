@@ -1258,6 +1258,7 @@ impl StudioHost {
                             bnode.bone.bind_rotation_deg = bone.rotation_deg;
                             bnode.bone.bind_scale = bone.scale;
                             bnode.bone.inverse_bind_matrix = bone.inverse_bind_matrix;
+                            bnode.bone.rest_local_matrix = Some(bone.rest_local_matrix);
                         }
                         bone_node_ids[bi] = Some(bid);
                         remaining -= 1;
@@ -1364,9 +1365,19 @@ impl StudioHost {
                         mnode.transform.rotation_deg = [0.0, 0.0, 0.0];
                         mnode.transform.scale = [1.0, 1.0, 1.0];
                         mnode.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        let sub_is_skinned = import
+                            .scene
+                            .submeshes
+                            .get(sub_idx)
+                            .is_some_and(|s| {
+                                !s.mesh.skin_joints.is_empty() && !s.mesh.skin_weights.is_empty()
+                            });
                         if let Some(si) = imp_node.skin_index {
                             mnode.mesh.skin_index = Some(si);
                             mnode.mesh.skeleton_id = spawned_skeleton_ids.get(si).copied();
+                        } else if sub_is_skinned && !spawned_skeleton_ids.is_empty() {
+                            mnode.mesh.skin_index = Some(0);
+                            mnode.mesh.skeleton_id = spawned_skeleton_ids.first().copied();
                         }
                         mnode.collider.shape = ColliderShapeKind::Model;
                         mnode.collider.enabled = false;
@@ -1416,9 +1427,19 @@ impl StudioHost {
                         node.transform.rotation_deg = imp_node.rotation_deg;
                         node.transform.scale = spawn_scale;
                         node.mesh.mesh_path = Some(format!("{}#sub={sub_idx}", import.rel_path));
+                        let sub_is_skinned = import
+                            .scene
+                            .submeshes
+                            .get(sub_idx)
+                            .is_some_and(|s| {
+                                !s.mesh.skin_joints.is_empty() && !s.mesh.skin_weights.is_empty()
+                            });
                         if let Some(si) = imp_node.skin_index {
                             node.mesh.skin_index = Some(si);
                             node.mesh.skeleton_id = spawned_skeleton_ids.get(si).copied();
+                        } else if sub_is_skinned && !spawned_skeleton_ids.is_empty() {
+                            node.mesh.skin_index = Some(0);
+                            node.mesh.skeleton_id = spawned_skeleton_ids.first().copied();
                         }
                         node.collider.shape = ColliderShapeKind::Model;
                         node.collider.enabled = !needs_root;
@@ -1641,39 +1662,42 @@ impl StudioHost {
         if anim_clips_count > 0 {
             let owner_id = root_id_opt.or(first_spawned_id);
             if let Some(oid) = owner_id {
-                let bone_targets: Vec<(u32, String, [f32; 3], [f32; 3], [f32; 3])> = self
-                    .ui
-                    .scene
-                    .nodes
-                    .iter()
-                    .filter(|n| {
-                        n.kind == NodeKind::Bone3D
-                            && spawned_skeleton_ids.first().copied().is_some_and(|sid| {
-                                let mut cur = n.parent_id;
-                                let mut depth = 0;
-                                while let Some(pid) = cur {
-                                    if pid == sid {
-                                        return true;
-                                    }
-                                    cur = self.ui.scene.node_by_id(pid).and_then(|p| p.parent_id);
-                                    depth += 1;
-                                    if depth > 64 {
-                                        break;
-                                    }
-                                }
-                                false
-                            })
-                    })
-                    .map(|b| {
-                        (
-                            b.id,
-                            b.name.clone(),
-                            b.transform.position,
-                            b.transform.rotation_deg,
-                            b.transform.scale,
-                        )
-                    })
-                    .collect();
+                struct AnimBoneTarget {
+                    node_index: usize,
+                    scene_node_id: u32,
+                    name: String,
+                    baked_pos: [f32; 3],
+                    baked_rot: [f32; 3],
+                    baked_scl: [f32; 3],
+                    raw_pos: [f32; 3],
+                    raw_rot: [f32; 3],
+                    raw_scl: [f32; 3],
+                    prefix: bbe_core::Mat4,
+                }
+                let mut bone_targets: Vec<AnimBoneTarget> = Vec::new();
+                for (si, skel) in import.scene.skeletons.iter().enumerate() {
+                    let Some(bone_ids) = spawned_bone_ids.get(si) else {
+                        continue;
+                    };
+                    for (bi, bone) in skel.bones.iter().enumerate() {
+                        let Some(bid) = bone_ids.get(bi).copied().flatten() else {
+                            continue;
+                        };
+                        let prefix = bbe_core::Mat4::from_cols_array(&bone.parent_prefix_matrix);
+                        bone_targets.push(AnimBoneTarget {
+                            node_index: bone.node_index,
+                            scene_node_id: bid,
+                            name: bone.name.clone(),
+                            baked_pos: bone.translation,
+                            baked_rot: bone.rotation_deg,
+                            baked_scl: bone.scale,
+                            raw_pos: bone.raw_local_translation,
+                            raw_rot: bone.raw_local_rotation_deg,
+                            raw_scl: bone.raw_local_scale,
+                            prefix,
+                        });
+                    }
+                }
 
                 let sample_channel_vec3 =
                     |ch: &bbe_assets::mesh_import::ImportedAnimChannel, time_secs: f32, fallback: [f32; 3]| -> [f32; 3] {
@@ -1690,7 +1714,7 @@ impl StudioHost {
                         for i in 0..(n - 1) {
                             let t0 = ch.times[i];
                             let t1 = ch.times[i + 1];
-                            if time_secs >= t0 && time_secs <= t1 {
+                            if time_secs >= t0 && time_secs < t1 {
                                 if ch.interpolation == bbe_assets::mesh_import::ImportedAnimInterpolation::Step
                                     || (t1 - t0).abs() < 1e-6
                                 {
@@ -1720,8 +1744,14 @@ impl StudioHost {
                     let fps = 30u32;
                     let frame_count = ((clip.duration_secs.max(0.2) * fps as f32).round() as u32).max(15);
 
-                    let mut target_order: Vec<(Option<u32>, String, [f32; 3], [f32; 3], [f32; 3])> =
-                        Vec::new();
+                    let mut target_order: Vec<(
+                        Option<u32>,
+                        String,
+                        [f32; 3],
+                        [f32; 3],
+                        [f32; 3],
+                        bbe_core::Mat4,
+                    )> = Vec::new();
                     let mut target_channels: std::collections::HashMap<
                         (Option<u32>, String),
                         Vec<&bbe_assets::mesh_import::ImportedAnimChannel>,
@@ -1730,17 +1760,34 @@ impl StudioHost {
                     for ch in &clip.channels {
                         let Some(resolved) = bone_targets
                             .iter()
-                            .find(|(_, bname, _, _, _)| bname == &ch.target_name)
-                            .map(|(bid, bname, pos, rot, scl)| {
-                                (Some(*bid), bname.clone(), *pos, *rot, *scl)
+                            .find(|bt| bt.node_index == ch.target_node)
+                            .or_else(|| {
+                                bone_targets.iter().find(|bt| bt.name == ch.target_name)
+                            })
+                            .map(|bt| {
+                                (
+                                    Some(bt.scene_node_id),
+                                    bt.name.clone(),
+                                    bt.raw_pos,
+                                    bt.raw_rot,
+                                    bt.raw_scl,
+                                    bt.prefix,
+                                )
                             })
                             .or_else(|| {
                                 node_id_map
-                                    .iter()
+                                    .get(ch.target_node)
                                     .copied()
                                     .flatten()
-                                    .filter_map(|sid| self.ui.scene.node_by_id(sid))
-                                    .find(|sn| sn.name == ch.target_name)
+                                    .and_then(|sid| self.ui.scene.node_by_id(sid))
+                                    .or_else(|| {
+                                        node_id_map
+                                            .iter()
+                                            .copied()
+                                            .flatten()
+                                            .filter_map(|sid| self.ui.scene.node_by_id(sid))
+                                            .find(|sn| sn.name == ch.target_name)
+                                    })
                                     .map(|sn| {
                                         (
                                             Some(sn.id),
@@ -1748,6 +1795,7 @@ impl StudioHost {
                                             sn.transform.position,
                                             sn.transform.rotation_deg,
                                             sn.transform.scale,
+                                            bbe_core::Mat4::IDENTITY,
                                         )
                                     })
                             })
@@ -1764,7 +1812,7 @@ impl StudioHost {
                     let mut tracks: Vec<bbe_editor_ui::model::AnimTrackData> = Vec::new();
                     let mut covered_ids: std::collections::HashSet<u32> =
                         std::collections::HashSet::new();
-                    for (tid, tname, rest_pos, rest_rot, rest_scl) in target_order {
+                    for (tid, tname, rest_pos, rest_rot, rest_scl, prefix) in target_order {
                         if let Some(id) = tid {
                             covered_ids.insert(id);
                         }
@@ -1784,6 +1832,7 @@ impl StudioHost {
                         if frame_set.is_empty() {
                             frame_set.insert(0);
                         }
+                        let has_prefix = prefix != bbe_core::Mat4::IDENTITY;
                         let keyframes: Vec<bbe_editor_ui::model::AnimKeyframeData> = frame_set
                             .into_iter()
                             .map(|frame| {
@@ -1811,11 +1860,21 @@ impl StudioHost {
                                         _ => {}
                                     }
                                 }
+                                let (out_pos, out_rot, out_scl) = if has_prefix {
+                                    let l_mat = bbe_core::Mat4::from_scale_rotation_translation(
+                                        bbe_core::Vec3::from_array(scl),
+                                        euler_yxz_deg_to_quat(rot),
+                                        bbe_core::Vec3::from_array(pos),
+                                    );
+                                    bbe_core::math::decompose_mat4_trs_yxz_deg(prefix * l_mat)
+                                } else {
+                                    (pos, rot, scl)
+                                };
                                 bbe_editor_ui::model::AnimKeyframeData {
                                     frame,
-                                    position: pos,
-                                    rotation_deg: rot,
-                                    scale: scl,
+                                    position: out_pos,
+                                    rotation_deg: out_rot,
+                                    scale: out_scl,
                                     easing,
                                 }
                             })
@@ -1828,16 +1887,16 @@ impl StudioHost {
                         });
                     }
 
-                    for (bid, bname, pos, rot, scl) in &bone_targets {
-                        if !covered_ids.contains(bid) {
+                    for bt in &bone_targets {
+                        if !covered_ids.contains(&bt.scene_node_id) {
                             tracks.push(bbe_editor_ui::model::AnimTrackData {
-                                target_node_id: Some(*bid),
-                                target_name: bname.clone(),
+                                target_node_id: Some(bt.scene_node_id),
+                                target_name: bt.name.clone(),
                                 keyframes: vec![bbe_editor_ui::model::AnimKeyframeData {
                                     frame: 0,
-                                    position: *pos,
-                                    rotation_deg: *rot,
-                                    scale: *scl,
+                                    position: bt.baked_pos,
+                                    rotation_deg: bt.baked_rot,
+                                    scale: bt.baked_scl,
                                     easing: bbe_editor_ui::model::AnimEasing::Linear,
                                 }],
                                 expanded: true,
@@ -5753,7 +5812,9 @@ impl StudioHost {
         }
         for obj in &scene.params.objects {
             let uid = obj.id as u32;
-            if !self.has_ancestor_with_enabled_model_collider(uid) {
+            if !self.has_ancestor_with_enabled_model_collider(uid)
+                && !self.has_bone_ancestor(uid)
+            {
                 let parent_id = self.ui.scene.node_by_id(uid).and_then(|n| n.parent_id);
                 let (lpos, lrot, lscale) = if let Some(pid) = parent_id {
                     let pwt = self.ui.scene.world_transform(pid);
@@ -6714,9 +6775,9 @@ impl StudioHost {
                             .find(|n| n.name == "HeroCube")
                         {
                             scene.params.camera_target = hero.transform.position;
-                            scene.params.camera_yaw = 0.62;
-                            scene.params.camera_pitch = 0.56;
-                            scene.params.camera_dist = 4.8;
+                            scene.params.camera_yaw = 2.22;
+                            scene.params.camera_pitch = 0.48;
+                            scene.params.camera_dist = 4.6;
                             scene.params.focus_target_goal = None;
                             scene.params.focus_distance_goal = None;
                         }

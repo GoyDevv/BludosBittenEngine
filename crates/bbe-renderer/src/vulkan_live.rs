@@ -697,9 +697,9 @@ impl Default for LiveSceneParams {
             fog_color: [0.68, 0.76, 0.86],
             fog_density: 0.025,
             cast_shadows: true,
-            camera_yaw: 0.62,
-            camera_pitch: 0.56,
-            camera_dist: 4.8,
+            camera_yaw: 2.22,
+            camera_pitch: 0.48,
+            camera_dist: 4.6,
             camera_target: [0.0, 0.5, 0.0],
             gizmo_mode: 0,
             active_gizmo_axis: 0,
@@ -717,8 +717,8 @@ impl Default for LiveSceneParams {
             pp_exposure: 1.0,
             contrast: 1.03,
             saturation: 1.04,
-            vignette_intensity: 0.12,
-            vignette_smoothness: 0.70,
+            vignette_intensity: 0.42,
+            vignette_smoothness: 0.45,
             bloom_intensity: 0.08,
             bloom_threshold: 1.05,
             bloom_quality: 1,
@@ -9636,7 +9636,7 @@ impl VulkanLiveRenderer {
             );
             self.frame_skin_has_neg_det.clear();
             for (&sid, &(off, cnt)) in &self.frame_skin_offsets {
-                let start = off as usize;
+                let start = (off as usize) * 3;
                 let bones = cnt as usize;
                 let mut has_neg = false;
                 for b in 0..bones {
@@ -11218,6 +11218,8 @@ fn build_uniforms_with_local_shadows_into(
     });
     let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
     let shadow_res = params.shadow_resolution.clamp(256, 4096);
+    let shadow_radius = ((shadow_dist * 0.5) * 4.0).ceil() / 4.0;
+    let shadow_texel_world = (2.0 * shadow_radius) / shadow_res as f32;
     let light_view_proj = compute_camera_following_shadow_matrix(
         shadow_focus,
         shadow_dir,
@@ -11498,7 +11500,7 @@ fn build_uniforms_with_local_shadows_into(
         view_proj: view_proj_arr,
         light_view_proj: light_view_proj.to_cols_array_2d(),
         inv_view_proj: inv_view_proj_arr,
-        camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+        camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, shadow_texel_world],
         sun_dir: [
             light_dir.x,
             light_dir.y,
@@ -14042,8 +14044,8 @@ fn create_shadow_pipeline(
         .cull_mode(vk::CullModeFlags::BACK)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
-        .depth_bias_constant_factor(1.25)
-        .depth_bias_slope_factor(2.0)
+        .depth_bias_constant_factor(0.5)
+        .depth_bias_slope_factor(1.0)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -14184,8 +14186,8 @@ fn create_shadow_alpha_pipeline(
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
-        .depth_bias_constant_factor(1.25)
-        .depth_bias_slope_factor(2.0)
+        .depth_bias_constant_factor(0.5)
+        .depth_bias_slope_factor(1.0)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -15473,8 +15475,8 @@ mod tests {
         assert!((params.bloom_intensity - 0.08).abs() < 1e-6);
         assert!((params.bloom_threshold - 1.05).abs() < 1e-6);
         assert!((params.ao_intensity - 0.50).abs() < 1e-6);
-        assert!((params.vignette_intensity - 0.12).abs() < 1e-6);
-        assert!((params.vignette_smoothness - 0.70).abs() < 1e-6);
+        assert!((params.vignette_intensity - 0.42).abs() < 1e-6);
+        assert!((params.vignette_smoothness - 0.45).abs() < 1e-6);
         assert_eq!(params.sharpen_strength, 0.0);
         assert_eq!(params.grain_intensity, 0.0);
         assert_eq!(params.dof_aperture, 0.0);

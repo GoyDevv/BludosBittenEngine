@@ -134,7 +134,7 @@ impl DeviceQuirks {
     }
 
     pub fn prefer_16bit_shadows(&self) -> bool {
-        matches!(self.tier, DeviceTier::Low | DeviceTier::Mid)
+        matches!(self.tier, DeviceTier::Low)
     }
 
     pub fn max_anisotropy(&self) -> f32 {
@@ -308,8 +308,13 @@ mod tests {
             "Adreno 642L",
             ash::vk::make_api_version(0, 1, 1, 128),
         );
-        for q in [mali_low, adreno_low, mali_mid, adreno_mid] {
+        for q in [mali_low, adreno_low] {
             assert!(q.prefer_16bit_shadows());
+        }
+        for q in [mali_mid, adreno_mid] {
+            assert!(!q.prefer_16bit_shadows());
+        }
+        for q in [mali_low, adreno_low, mali_mid, adreno_mid] {
             assert_eq!(q.max_anisotropy(), 4.0);
             assert!(q.compact_mobile_bloom());
             assert!(q.use_nearest_sky_env_mips());

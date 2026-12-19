@@ -2691,6 +2691,11 @@ pub(crate) fn load_fbx_scene_bytes(
                 translation,
                 rotation_deg,
                 scale,
+                raw_local_translation: translation,
+                raw_local_rotation_deg: rotation_deg,
+                raw_local_scale: scale,
+                parent_prefix_matrix: Mat4::IDENTITY.to_cols_array(),
+                rest_local_matrix: local_m.to_cols_array(),
                 length: 0.0,
                 inverse_bind_matrix: ibm,
             });

@@ -62,8 +62,10 @@ pub fn decompose_mat4_trs_yxz_deg(m: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     } else {
         r0.cross(r1).normalize_or_zero()
     };
+    let mut neg_z = false;
     if r0.cross(r1).dot(r2) < 0.0 {
         r2 = -r2;
+        neg_z = true;
     }
     let rot_q = Quat::from_mat3(&Mat3::from_cols(r0, r1, r2)).normalize();
     let rotation_deg = quat_to_euler_yxz_deg(rot_q);
@@ -80,7 +82,8 @@ pub fn decompose_mat4_trs_yxz_deg(m: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     };
     let c2_len = c2.length();
     let sz = if c2_len > 1e-8 {
-        if sz_orth > 1e-8 { sz_orth } else { c2_len }
+        let mag = if sz_orth > 1e-8 { sz_orth } else { c2_len };
+        if neg_z { -mag } else { mag }
     } else {
         0.0
     };

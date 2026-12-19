@@ -160,7 +160,7 @@ pub fn compute_camera_following_shadow_matrix(
     let snapped_center_ls = Vec3::new(snapped_x, snapped_y, snapped_z);
     let snapped_center_ws = inv_light_basis.transform_point3(snapped_center_ls);
 
-    let z_pullback = radius * 1.5 + 25.0;
+    let z_pullback = radius + 10.0;
     let light_eye = snapped_center_ws + sun_dir * (radius + z_pullback);
     let light_view = Mat4::look_at_rh(light_eye, snapped_center_ws, up);
     let light_proj = standard_z_orthographic_rh(

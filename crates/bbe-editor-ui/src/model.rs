@@ -1244,6 +1244,8 @@ pub struct BoneProps {
     pub bind_scale: [f32; 3],
     #[serde(default = "default_identity_mat4")]
     pub inverse_bind_matrix: [f32; 16],
+    #[serde(default)]
+    pub rest_local_matrix: Option<[f32; 16]>,
 }
 
 impl Default for BoneProps {
@@ -1256,6 +1258,7 @@ impl Default for BoneProps {
             bind_rotation_deg: [0.0, 0.0, 0.0],
             bind_scale: [1.0, 1.0, 1.0],
             inverse_bind_matrix: default_identity_mat4(),
+            rest_local_matrix: None,
         }
     }
 }
@@ -1418,7 +1421,7 @@ impl AnimTrackData {
         for w in self.keyframes.windows(2) {
             let a = &w[0];
             let b = &w[1];
-            if frame >= a.frame as f32 && frame <= b.frame as f32 {
+            if frame >= a.frame as f32 && frame < b.frame as f32 {
                 let span = (b.frame.saturating_sub(a.frame)).max(1) as f32;
                 let raw_t = ((frame - a.frame as f32) / span).clamp(0.0, 1.0);
                 let t = a.easing.eval(raw_t);
@@ -2809,8 +2812,8 @@ impl Default for PostProcessSettings {
             auto_exposure_max_ev: default_auto_exposure_max_ev(),
             auto_exposure_speed: default_auto_exposure_speed(),
             vignette_enabled: true,
-            vignette_intensity: 0.16,
-            vignette_smoothness: 0.68,
+            vignette_intensity: 0.42,
+            vignette_smoothness: 0.45,
             ao_enabled: true,
             ao_intensity: 0.65,
             ao_radius: default_ao_radius(),
@@ -4185,45 +4188,60 @@ impl SceneDocument {
                 break;
             };
             if node.kind != NodeKind::Environment {
-                chain.push(node.transform.clone());
+                let local_mat = if node.kind == NodeKind::Bone3D {
+                    if let Some(rest_m) = node.bone.rest_local_matrix {
+                        let t = &node.transform;
+                        let bp = node.bone.bind_position;
+                        let br = node.bone.bind_rotation_deg;
+                        let bs = node.bone.bind_scale;
+                        let at_rest = (t.position[0] - bp[0]).abs() < 1e-5
+                            && (t.position[1] - bp[1]).abs() < 1e-5
+                            && (t.position[2] - bp[2]).abs() < 1e-5
+                            && (t.rotation_deg[0] - br[0]).abs() < 1e-4
+                            && (t.rotation_deg[1] - br[1]).abs() < 1e-4
+                            && (t.rotation_deg[2] - br[2]).abs() < 1e-4
+                            && (t.scale[0] - bs[0]).abs() < 1e-5
+                            && (t.scale[1] - bs[1]).abs() < 1e-5
+                            && (t.scale[2] - bs[2]).abs() < 1e-5;
+                        if at_rest {
+                            Mat4::from_cols_array(&rest_m)
+                        } else {
+                            local_transform_matrix(t)
+                        }
+                    } else {
+                        local_transform_matrix(&node.transform)
+                    }
+                } else {
+                    local_transform_matrix(&node.transform)
+                };
+                chain.push(local_mat);
             }
             cur = node.parent_id;
         }
         let mut mat = Mat4::IDENTITY;
-        for t in chain.into_iter().rev() {
-            mat *= local_transform_matrix(&t);
+        for m in chain.into_iter().rev() {
+            mat *= m;
         }
         mat
     }
 
     pub fn world_transform(&self, node_id: u32) -> Transform3DProps {
-        let mut chain = Vec::new();
-        let mut cur = Some(node_id);
-        let mut guard = 0usize;
-        while let Some(nid) = cur {
-            if guard >= 128 {
-                break;
-            }
-            guard += 1;
-            let Some(node) = self.node_by_id(nid) else {
-                break;
-            };
-            if node.kind != NodeKind::Environment {
-                chain.push(node.transform.clone());
-            }
-            cur = node.parent_id;
-        }
-        if chain.is_empty() {
+        let Some(node) = self.node_by_id(node_id) else {
+            return Transform3DProps::default();
+        };
+        if node.kind == NodeKind::Environment {
             return Transform3DProps::default();
         }
-        if chain.len() == 1 {
-            return chain[0].clone();
+        let has_non_env_parent = node
+            .parent_id
+            .and_then(|pid| self.node_by_id(pid))
+            .is_some_and(|p| p.kind != NodeKind::Environment);
+        if !has_non_env_parent
+            && (node.kind != NodeKind::Bone3D || node.bone.rest_local_matrix.is_none())
+        {
+            return node.transform.clone();
         }
-        let mut mat = Mat4::IDENTITY;
-        for t in chain.into_iter().rev() {
-            mat *= local_transform_matrix(&t);
-        }
-        decompose_world_matrix(mat)
+        decompose_world_matrix(self.world_matrix(node_id))
     }
 
     pub fn descendant_mesh_ids(&self, root_id: u32) -> Vec<u32> {
@@ -5940,8 +5958,8 @@ mod wave1d_tests {
         assert!((pp.bloom_intensity - 0.25).abs() < 1e-5);
         assert!((pp.bloom_threshold - 0.90).abs() < 1e-5);
         assert!(pp.vignette_enabled);
-        assert!((pp.vignette_intensity - 0.16).abs() < 1e-5);
-        assert!((pp.vignette_smoothness - 0.68).abs() < 1e-5);
+        assert!((pp.vignette_intensity - 0.42).abs() < 1e-5);
+        assert!((pp.vignette_smoothness - 0.45).abs() < 1e-5);
         assert!(pp.ao_enabled);
         assert!((pp.ao_intensity - 0.65).abs() < 1e-5);
         assert!((pp.ao_radius - 0.75).abs() < 1e-5);
@@ -6838,5 +6856,72 @@ mod wave1d_tests {
         let restored = stack.undo(s2).expect("undo occupied_anim_ids change");
         assert!(restored.occupied_anim_ids.contains("anm_deadbeef"));
         assert!(!restored.occupied_anim_ids.contains("anm_cafebabe"));
+    }
+
+    #[test]
+    fn bone_rest_local_matrix_preserves_shear_and_step_easing_switches_at_boundary() {
+        let mut doc = SceneDocument::from_template("ShearRig", "3D");
+        let skel_id = doc.add_node(NodeKind::Skeleton3D, None);
+        let bone_id = doc.add_node(NodeKind::Bone3D, Some(skel_id));
+        let sheared = Mat4::from_cols(
+            Vec4::new(1.0, 0.35, 0.0, 0.0),
+            Vec4::new(0.25, 1.2, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.9, 0.0),
+            Vec4::new(0.5, 1.0, -0.2, 1.0),
+        );
+        let (bt, br, bs) = ([0.5, 1.0, -0.2], [0.0, 0.0, 15.0], [1.0, 1.2, 0.9]);
+        if let Some(b) = doc.node_by_id_mut(bone_id) {
+            b.transform.position = bt;
+            b.transform.rotation_deg = br;
+            b.transform.scale = bs;
+            b.bone.bind_position = bt;
+            b.bone.bind_rotation_deg = br;
+            b.bone.bind_scale = bs;
+            b.bone.rest_local_matrix = Some(sheared.to_cols_array());
+        }
+        let wm_rest = doc.world_matrix(bone_id);
+        for (a, b) in wm_rest.to_cols_array().iter().zip(sheared.to_cols_array().iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        if let Some(b) = doc.node_by_id_mut(bone_id) {
+            b.transform.position = [2.0, 3.0, 4.0];
+        }
+        let wm_anim = doc.world_matrix(bone_id);
+        assert!((wm_anim.w_axis.x - 2.0).abs() < 1e-5);
+        assert!((wm_anim.w_axis.y - 3.0).abs() < 1e-5);
+
+        let track = AnimTrackData {
+            target_node_id: Some(bone_id),
+            target_name: "Bone".to_string(),
+            keyframes: vec![
+                AnimKeyframeData {
+                    frame: 0,
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Step,
+                },
+                AnimKeyframeData {
+                    frame: 10,
+                    position: [1.0, 2.0, 3.0],
+                    rotation_deg: [0.0, 45.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Step,
+                },
+                AnimKeyframeData {
+                    frame: 20,
+                    position: [4.0, 5.0, 6.0],
+                    rotation_deg: [0.0, 90.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Step,
+                },
+            ],
+            expanded: true,
+        };
+        let (p_mid, _, _) = track.sample_at_frame(5.0).unwrap();
+        assert!((p_mid[0] - 0.0).abs() < 1e-5);
+        let (p_b, _, _) = track.sample_at_frame(10.0).unwrap();
+        assert!((p_b[0] - 1.0).abs() < 1e-5);
+        assert!((p_b[1] - 2.0).abs() < 1e-5);
     }
 }

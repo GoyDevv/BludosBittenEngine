@@ -995,12 +995,16 @@ fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
     return clamp(v, vec3<f32>(0.0), vec3<f32>(64.0));
 }
 
-fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
         return 1.0;
     }
     let ndl = max(dot(n, l), 0.0);
+    let texel_world = max(scene.camera_pos.w, 0.002);
+    let normal_offset = texel_world * (0.75 + 1.35 * (1.0 - ndl));
+    let biased_world = world_pos + n * normal_offset;
+    let light_clip = scene.light_view_proj * vec4<f32>(biased_world, 1.0);
     let ndc = light_clip.xyz / light_clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z;
@@ -1011,21 +1015,26 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     }
     let border_fade = 1.0 - smoothstep(0.85, 1.0, edge_dist);
 
-    let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
-    let slope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.05), 0.0, 4.0);
-    let bias = max(base_bias * (0.5 + slope * 0.75), base_bias * 0.5);
+    let base_bias = select(0.0005, scene.sun_color.w, scene.sun_color.w > 1e-6);
+    let slope = clamp(1.0 - ndl, 0.0, 1.0);
+    let bias = base_bias * (0.20 + slope * 0.35);
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
     if (scene.sun_dir.w <= 1e-6) {
         let raw_vis = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth);
         return mix(1.0, raw_vis, horizon_fade * border_fade);
     }
-    let spread = scene.sun_dir.w * 1.15;
+    let t = scene.sun_dir.w;
     let raw_vis = (
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-spread, -spread * 0.5), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(spread * 0.5, -spread), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(spread, spread * 0.5), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-spread * 0.5, spread), ref_depth)
-    ) * 0.25;
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, -t), ref_depth) * 1.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(0.0, -t), ref_depth) * 2.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, -t), ref_depth) * 1.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, 0.0), ref_depth) * 2.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth) * 4.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, 0.0), ref_depth) * 2.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, t), ref_depth) * 1.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(0.0, t), ref_depth) * 2.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, t), ref_depth) * 1.0
+    ) * (1.0 / 16.0);
     return mix(1.0, raw_vis, horizon_fade * border_fade);
 }
 
@@ -1278,7 +1287,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let spec_direct = (d * vis) * f * energy_comp;
             let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
             if (receive_shadows) {
-                sun_shadow = sample_shadow(in.light_clip, n_geom, l, in.clip_pos.xy);
+                sun_shadow = sample_shadow(in.world_pos, n_geom, l, in.clip_pos.xy);
             }
             let sun_radiance = scene.sun_color.xyz * 4.2;
             direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * sun_shadow));
@@ -2049,12 +2058,16 @@ fn clamp_hdr_finite(v: vec3<f32>) -> vec3<f32> {
     return clamp(v, vec3<f32>(0.0), vec3<f32>(64.0));
 }
 
-fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
+fn sample_shadow(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
     let horizon_fade = smoothstep(0.03, 0.22, l.y);
     if (horizon_fade <= 0.001) {
         return 1.0;
     }
     let ndl = max(dot(n, l), 0.0);
+    let texel_world = max(scene.camera_pos.w, 0.002);
+    let normal_offset = texel_world * (0.75 + 1.35 * (1.0 - ndl));
+    let biased_world = world_pos + n * normal_offset;
+    let light_clip = scene.light_view_proj * vec4<f32>(biased_world, 1.0);
     let ndc = light_clip.xyz / light_clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     let depth = ndc.z;
@@ -2065,21 +2078,26 @@ fn sample_shadow(light_clip: vec4<f32>, n: vec3<f32>, l: vec3<f32>, frag_xy: vec
     }
     let border_fade = 1.0 - smoothstep(0.85, 1.0, edge_dist);
 
-    let base_bias = select(0.0018, scene.sun_color.w, scene.sun_color.w > 1e-6);
-    let slope = clamp(sqrt(max(1.0 - ndl * ndl, 0.0)) / max(ndl, 0.05), 0.0, 4.0);
-    let bias = max(base_bias * (0.5 + slope * 0.75), base_bias * 0.5);
+    let base_bias = select(0.0005, scene.sun_color.w, scene.sun_color.w > 1e-6);
+    let slope = clamp(1.0 - ndl, 0.0, 1.0);
+    let bias = base_bias * (0.20 + slope * 0.35);
     let ref_depth = clamp(depth - bias, 0.0, 1.0);
     if (scene.sun_dir.w <= 1e-6) {
         let raw_vis = textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth);
         return mix(1.0, raw_vis, horizon_fade * border_fade);
     }
-    let spread = scene.sun_dir.w * 1.15;
+    let t = scene.sun_dir.w;
     let raw_vis = (
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-spread, -spread * 0.5), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(spread * 0.5, -spread), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(spread, spread * 0.5), ref_depth) +
-        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-spread * 0.5, spread), ref_depth)
-    ) * 0.25;
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, -t), ref_depth) * 1.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(0.0, -t), ref_depth) * 2.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, -t), ref_depth) * 1.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, 0.0), ref_depth) * 2.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv, ref_depth) * 4.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, 0.0), ref_depth) * 2.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(-t, t), ref_depth) * 1.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(0.0, t), ref_depth) * 2.0 +
+        textureSampleCompareLevel(shadow_tex, shadow_sampler, uv + vec2<f32>(t, t), ref_depth) * 1.0
+    ) * (1.0 / 16.0);
     return mix(1.0, raw_vis, horizon_fade * border_fade);
 }
 
@@ -2332,7 +2350,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             let spec_direct = (d * vis) * f * energy_comp;
             let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
             if (receive_shadows) {
-                sun_shadow = sample_shadow(in.light_clip, n_geom, l, in.clip_pos.xy);
+                sun_shadow = sample_shadow(in.world_pos, n_geom, l, in.clip_pos.xy);
             }
             let sun_radiance = scene.sun_color.xyz * 4.2;
             direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * sun_shadow));

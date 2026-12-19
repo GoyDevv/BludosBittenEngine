@@ -170,6 +170,11 @@ pub struct ImportedBone {
     pub translation: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
+    pub raw_local_translation: [f32; 3],
+    pub raw_local_rotation_deg: [f32; 3],
+    pub raw_local_scale: [f32; 3],
+    pub parent_prefix_matrix: [f32; 16],
+    pub rest_local_matrix: [f32; 16],
     pub length: f32,
     pub inverse_bind_matrix: [f32; 16],
 }
@@ -183,6 +188,11 @@ impl Default for ImportedBone {
             translation: [0.0; 3],
             rotation_deg: [0.0; 3],
             scale: [1.0; 3],
+            raw_local_translation: [0.0; 3],
+            raw_local_rotation_deg: [0.0; 3],
+            raw_local_scale: [1.0; 3],
+            parent_prefix_matrix: Mat4::IDENTITY.to_cols_array(),
+            rest_local_matrix: Mat4::IDENTITY.to_cols_array(),
             length: 0.0,
             inverse_bind_matrix: [
                 1.0, 0.0, 0.0, 0.0,
@@ -2078,15 +2088,42 @@ fn recenter_scene_submesh_pivots(
         }
     }
 
+    let mut under_bone = vec![false; nodes.len()];
+    for (node_idx, node) in nodes.iter().enumerate() {
+        if node.parent_bone.is_some() {
+            under_bone[node_idx] = true;
+        } else {
+            let mut cur = node.parent;
+            let mut depth = 0usize;
+            while let Some(p) = cur {
+                if p >= nodes.len() || depth > 256 {
+                    break;
+                }
+                if nodes[p].parent_bone.is_some() {
+                    under_bone[node_idx] = true;
+                    break;
+                }
+                cur = nodes[p].parent;
+                depth += 1;
+            }
+        }
+    }
+
     let mut referenced = vec![false; submeshes.len()];
     let mut can_absorb_into_node = vec![true; submeshes.len()];
+    let mut bone_attached_submesh = vec![false; submeshes.len()];
     for (node_idx, node) in nodes.iter().enumerate() {
-        let single_leaf =
-            !has_children[node_idx] && node.submesh_indices.len() == 1 && node.light_index.is_none();
+        let single_leaf = !has_children[node_idx]
+            && !under_bone[node_idx]
+            && node.submesh_indices.len() == 1
+            && node.light_index.is_none();
         for &si in &node.submesh_indices {
             if si < submeshes.len() {
                 referenced[si] = true;
-                if !single_leaf {
+                if under_bone[node_idx] {
+                    bone_attached_submesh[si] = true;
+                    can_absorb_into_node[si] = false;
+                } else if !single_leaf {
                     can_absorb_into_node[si] = false;
                 }
             }
@@ -2098,10 +2135,11 @@ fn recenter_scene_submesh_pivots(
         }
     }
 
-    for sub in submeshes.iter_mut() {
+    for (si, sub) in submeshes.iter_mut().enumerate() {
         if sub.mesh.positions.is_empty()
             || !sub.mesh.skin_joints.is_empty()
             || !sub.mesh.bind_positions.is_empty()
+            || bone_attached_submesh[si]
         {
             sub.pivot_offset = [0.0, 0.0, 0.0];
             continue;
@@ -2226,8 +2264,10 @@ fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     } else {
         r0.cross(r1).normalize_or_zero()
     };
+    let mut neg_z = false;
     if r0.cross(r1).dot(r2) < 0.0 {
         r2 = -r2;
+        neg_z = true;
     }
     let rot_q = Quat::from_mat3(&Mat3::from_cols(r0, r1, r2)).normalize();
     let rotation_deg = quat_to_euler_yxz_deg(rot_q);
@@ -2244,7 +2284,8 @@ fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     };
     let c2_len = c2.length();
     let sz = if c2_len > 1e-8 {
-        if sz_orth > 1e-8 { sz_orth } else { c2_len }
+        let mag = if sz_orth > 1e-8 { sz_orth } else { c2_len };
+        if neg_z { -mag } else { mag }
     } else {
         0.0
     };
@@ -4422,29 +4463,48 @@ fn build_imported_skeletons(
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Bone_{bi}"));
             let world_m = node_worlds.get(ni).copied().unwrap_or(Mat4::IDENTITY);
-            let local_m = if let Some(pbi) = parent_bones[bi] {
-                let p_world = node_worlds.get(skin.joints[pbi]).copied().unwrap_or(Mat4::IDENTITY);
+            let (raw_t, raw_r, raw_s, _) = nodes_arr
+                .get(ni)
+                .map(gltf_node_trs_and_matrix)
+                .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], Mat4::IDENTITY));
+            let direct_parent = gltf_parent.get(ni).copied().flatten();
+            let (local_m, parent_prefix_mat) = if let Some(pbi) = parent_bones[bi] {
+                let pni = skin.joints[pbi];
+                let p_world = node_worlds.get(pni).copied().unwrap_or(Mat4::IDENTITY);
                 let sx = p_world.x_axis.truncate().length();
                 let sy = p_world.y_axis.truncate().length();
                 let sz = p_world.z_axis.truncate().length();
                 let scale_cube = sx * sy * sz;
                 let det_abs = p_world.determinant().abs();
-                if scale_cube.is_finite()
+                let p_inv_opt = if scale_cube.is_finite()
                     && scale_cube > 0.0
                     && det_abs > 1e-24
                     && (det_abs / scale_cube) > 1e-6
                 {
                     let inv = p_world.inverse();
-                    if inv.is_finite() {
-                        inv * world_m
-                    } else {
-                        world_m
-                    }
+                    if inv.is_finite() { Some(inv) } else { None }
                 } else {
-                    world_m
-                }
+                    None
+                };
+                let lm = p_inv_opt.map(|inv| inv * world_m).unwrap_or(world_m);
+                let prefix = if direct_parent == Some(pni) {
+                    Mat4::IDENTITY
+                } else if let Some(dp) = direct_parent {
+                    let dp_world = node_worlds.get(dp).copied().unwrap_or(Mat4::IDENTITY);
+                    p_inv_opt
+                        .map(|inv| inv * dp_world)
+                        .filter(|m| m.is_finite())
+                        .unwrap_or(Mat4::IDENTITY)
+                } else {
+                    p_inv_opt.unwrap_or(Mat4::IDENTITY)
+                };
+                (lm, prefix)
             } else {
-                world_m
+                let prefix = direct_parent
+                    .and_then(|dp| node_worlds.get(dp).copied())
+                    .filter(|m| m.is_finite())
+                    .unwrap_or(Mat4::IDENTITY);
+                (world_m, prefix)
             };
             let (translation, rotation_deg, scale) = decompose_mat4_trs_yxz_deg(local_m);
             let length = first_child_pos[bi]
@@ -4464,9 +4524,13 @@ fn build_imported_skeletons(
                 translation,
                 rotation_deg,
                 scale,
+                raw_local_translation: raw_t,
+                raw_local_rotation_deg: raw_r,
+                raw_local_scale: raw_s,
+                parent_prefix_matrix: parent_prefix_mat.to_cols_array(),
+                rest_local_matrix: local_m.to_cols_array(),
                 length,
                 inverse_bind_matrix: ibm,
-                ..Default::default()
             });
         }
         out.push(ImportedSkeleton {
@@ -13195,5 +13259,116 @@ Connections: {
         assert_eq!(body.parent_bone, None);
         assert_eq!(body.skin_index, Some(0));
     }
-}
 
+    #[test]
+    fn gltf_non_joint_ancestor_prefix_and_bone_prop_pivot_are_preserved() {
+        let mut bin = Vec::new();
+        let positions: [[f32; 3]; 3] = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.2, 1.0, 0.0],
+        ];
+        for p in &positions {
+            for &c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for &c in &[0.0f32, 0.0, 1.0] {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let j0_off = bin.len();
+        for _ in 0..3 {
+            bin.extend_from_slice(&[0u8, 0, 0, 0]);
+        }
+        let w0_off = bin.len();
+        for _ in 0..3 {
+            for &c in &[1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let ibm_off = bin.len();
+        let ancestor = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.01),
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Vec3::ZERO,
+        );
+        let joint_local = Mat4::from_translation(Vec3::new(0.0, 100.0, 0.0));
+        let joint_world = ancestor * joint_local;
+        for &v in &joint_world.inverse().to_cols_array() {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let prop_pos_off = bin.len();
+        let prop_positions: [[f32; 3]; 3] = [
+            [0.0, 5.0, 0.0],
+            [0.0, 15.0, 0.0],
+            [1.0, 15.0, 0.0],
+        ];
+        for p in &prop_positions {
+            for &c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":12}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":64}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[0.2,1,0]}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5126,"count":1,"type":"MAT4"}},
+                    {{"bufferView":5,"componentType":5126,"count":3,"type":"VEC3","min":[0,5,0],"max":[1,15,0]}}
+                ],
+                "meshes":[
+                    {{"name":"Body","primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}}}]}},
+                    {{"name":"Bat","primitives":[{{"attributes":{{"POSITION":5,"NORMAL":1}}}}]}}
+                ],
+                "skins":[{{"joints":[1],"inverseBindMatrices":4}}],
+                "nodes":[
+                    {{"name":"RootScale","rotation":[-0.70710677,0.0,0.0,0.70710677],"scale":[0.01,0.01,0.01],"children":[1]}},
+                    {{"name":"HandJoint","translation":[0.0,100.0,0.0],"children":[2]}},
+                    {{"name":"BatNode","mesh":1}},
+                    {{"name":"BodyNode","mesh":0,"skin":0}}
+                ],
+                "scenes":[{{"nodes":[0,3]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            norm_off,
+            j0_off,
+            w0_off,
+            ibm_off,
+            prop_pos_off
+        );
+
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin], None, "PrefixRig", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.skeletons.len(), 1);
+        let bone = &scene.skeletons[0].bones[0];
+        assert!((bone.raw_local_translation[1] - 100.0).abs() < 1e-4);
+        let prefix = Mat4::from_cols_array(&bone.parent_prefix_matrix);
+        let rest_m = Mat4::from_cols_array(&bone.rest_local_matrix);
+        let recomposed = prefix * joint_local;
+        for (a, b) in recomposed.to_cols_array().iter().zip(rest_m.to_cols_array().iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+        let bat = scene.nodes.iter().find(|n| n.name == "BatNode").unwrap();
+        assert_eq!(bat.parent_bone, Some((0, 0)));
+        let bat_sub = &scene.submeshes[bat.submesh_indices[0]];
+        assert_eq!(bat_sub.pivot_offset, [0.0, 0.0, 0.0]);
+        assert!((bat_sub.mesh.positions[0][1] - 5.0).abs() < 1e-4);
+    }
+}

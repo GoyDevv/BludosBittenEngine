@@ -506,7 +506,7 @@ impl BbeStudioUi {
             editor_joystick_origin_logical: [0.0, 0.0],
             editor_joystick_axis: [0.0, 0.0],
             snap_popover_open: false,
-            camera_dist: 4.8,
+            camera_dist: 4.6,
             show_grid: default_settings.show_grid,
             wireframe: default_settings.wireframe_shading,
             is_ortho: default_settings.orthographic,
