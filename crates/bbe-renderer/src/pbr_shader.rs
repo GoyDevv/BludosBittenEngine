@@ -624,7 +624,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let f = f_schlick(v_dot_h, f0);
     let spec_direct = (d * vis) * f * energy_comp;
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metal);
-    let diff_direct = kd * albedo / 3.14159265;
+    let diff_direct = kd * albedo * 0.31830989;
 
     var shadow = 0.0;
     if (n_dot_l > 0.0) {
@@ -697,7 +697,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
 
     let irradiance = eval_sh_irradiance(n) * 0.16;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
-    let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance;
+    let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance;
 
     let ibl = diff_ibl + spec_ibl;
     var color = (direct + ibl) * 0.95 + emissive;
@@ -858,14 +858,19 @@ fn vs_pbr(
     let c0 = pc.model[0].xyz;
     let c1 = pc.model[1].xyz;
     let c2 = pc.model[2].xyz;
-    let cof0 = cross(c1, c2);
-    let cof1 = cross(c2, c0);
-    let cof2 = cross(c0, c1);
-    let det = dot(c0, cof0);
+    let col_scale = max(length(c0), max(length(c1), length(c2)));
+    let inv_scale = select(1.0, 1.0 / max(col_scale, 1e-12), col_scale > 1e-12);
+    let s0 = c0 * inv_scale;
+    let s1 = c1 * inv_scale;
+    let s2 = c2 * inv_scale;
+    let cof0 = cross(s1, s2);
+    let cof1 = cross(s2, s0);
+    let cof2 = cross(s0, s1);
+    let det = dot(s0, cof0);
     let adj_n = cof0 * normal.x + cof1 * normal.y + cof2 * normal.z;
     let raw_n = select(adj_n, -adj_n, det < 0.0);
-    let n_len = length(raw_n);
-    let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
+    let n_len2 = dot(raw_n, raw_n);
+    let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n * inverseSqrt(max(n_len2, 1e-12)), n_len2 > 1e-12);
     out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.normal = n_vs;
@@ -905,10 +910,10 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3
     let raw_dp2 = dpdy(world_pos);
     let raw_duv1 = dpdx(uv);
     let raw_duv2 = dpdy(uv);
-    let dp_max = max(length(raw_dp1), length(raw_dp2));
-    let duv_max = max(length(raw_duv1), length(raw_duv2));
-    let inv_dp = 1.0 / max(dp_max, 1e-12);
-    let inv_duv = 1.0 / max(duv_max, 1e-12);
+    let dp_sq = max(dot(raw_dp1, raw_dp1), dot(raw_dp2, raw_dp2));
+    let duv_sq = max(dot(raw_duv1, raw_duv1), dot(raw_duv2, raw_duv2));
+    let inv_dp = inverseSqrt(max(dp_sq, 1e-24));
+    let inv_duv = inverseSqrt(max(duv_sq, 1e-24));
     let dp1 = raw_dp1 * inv_dp;
     let dp2 = raw_dp2 * inv_dp;
     let duv1 = raw_duv1 * inv_duv;
@@ -918,7 +923,7 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3
     let t = dp2perp * duv1.x + dp1perp * duv2.x;
     let b = dp2perp * duv1.y + dp1perp * duv2.y;
     let max_sq = max(dot(t, t), dot(b, b));
-    if (max_sq < 1e-10 || dp_max < 1e-12 || duv_max < 1e-12) {
+    if (max_sq < 1e-10 || dp_sq < 1e-24 || duv_sq < 1e-24) {
         return n;
     }
     let invmax = inverseSqrt(max_sq);
@@ -1148,8 +1153,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let has_uv = (flag_bits & 2u) != 0u;
     let is_mirrored = (flag_bits & 4u) != 0u;
     let effective_front_facing = front_facing != is_mirrored;
-    let n_in_len = length(in.normal);
-    let n_in = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / n_in_len, n_in_len > 1e-6);
+    let n_in_sq = dot(in.normal, in.normal);
+    let n_in = select(vec3<f32>(0.0, 1.0, 0.0), in.normal * inverseSqrt(max(n_in_sq, 1e-12)), n_in_sq > 1e-12);
     let n_geom = select(-n_in, n_in, effective_front_facing);
     let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
@@ -1440,7 +1445,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     var irradiance = eval_sh_irradiance(n) * 0.16;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
-    let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance * mat_ao;
+    let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
 
     let ibl = diff_ibl + spec_ibl;
     var color = (direct + ibl) * 0.95 + emission;
@@ -1916,14 +1921,19 @@ fn vs_pbr_skinned(
     let c0 = pc.model[0].xyz;
     let c1 = pc.model[1].xyz;
     let c2 = pc.model[2].xyz;
-    let cof0 = cross(c1, c2);
-    let cof1 = cross(c2, c0);
-    let cof2 = cross(c0, c1);
-    let det = dot(c0, cof0);
+    let col_scale = max(length(c0), max(length(c1), length(c2)));
+    let inv_scale = select(1.0, 1.0 / max(col_scale, 1e-12), col_scale > 1e-12);
+    let s0 = c0 * inv_scale;
+    let s1 = c1 * inv_scale;
+    let s2 = c2 * inv_scale;
+    let cof0 = cross(s1, s2);
+    let cof1 = cross(s2, s0);
+    let cof2 = cross(s0, s1);
+    let det = dot(s0, cof0);
     let adj_n = cof0 * sk.normal.x + cof1 * sk.normal.y + cof2 * sk.normal.z;
     let raw_n = select(adj_n, -adj_n, det < 0.0);
-    let n_len = length(raw_n);
-    let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / n_len, n_len > 1e-6);
+    let n_len2 = dot(raw_n, raw_n);
+    let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n * inverseSqrt(max(n_len2, 1e-12)), n_len2 > 1e-12);
     out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.normal = n_vs;
@@ -1964,10 +1974,10 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3
     let raw_dp2 = dpdy(world_pos);
     let raw_duv1 = dpdx(uv);
     let raw_duv2 = dpdy(uv);
-    let dp_max = max(length(raw_dp1), length(raw_dp2));
-    let duv_max = max(length(raw_duv1), length(raw_duv2));
-    let inv_dp = 1.0 / max(dp_max, 1e-12);
-    let inv_duv = 1.0 / max(duv_max, 1e-12);
+    let dp_sq = max(dot(raw_dp1, raw_dp1), dot(raw_dp2, raw_dp2));
+    let duv_sq = max(dot(raw_duv1, raw_duv1), dot(raw_duv2, raw_duv2));
+    let inv_dp = inverseSqrt(max(dp_sq, 1e-24));
+    let inv_duv = inverseSqrt(max(duv_sq, 1e-24));
     let dp1 = raw_dp1 * inv_dp;
     let dp2 = raw_dp2 * inv_dp;
     let duv1 = raw_duv1 * inv_duv;
@@ -1977,7 +1987,7 @@ fn perturb_normal(n: vec3<f32>, world_pos: vec3<f32>, uv: vec2<f32>, map_n: vec3
     let t = dp2perp * duv1.x + dp1perp * duv2.x;
     let b = dp2perp * duv1.y + dp1perp * duv2.y;
     let max_sq = max(dot(t, t), dot(b, b));
-    if (max_sq < 1e-10 || dp_max < 1e-12 || duv_max < 1e-12) {
+    if (max_sq < 1e-10 || dp_sq < 1e-24 || duv_sq < 1e-24) {
         return n;
     }
     let invmax = inverseSqrt(max_sq);
@@ -2207,8 +2217,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let has_uv = (flag_bits & 2u) != 0u;
     let is_mirrored = (flag_bits & 4u) != 0u;
     let effective_front_facing = front_facing != is_mirrored;
-    let n_in_len = length(in.normal);
-    let n_in = select(vec3<f32>(0.0, 1.0, 0.0), in.normal / n_in_len, n_in_len > 1e-6);
+    let n_in_sq = dot(in.normal, in.normal);
+    let n_in = select(vec3<f32>(0.0, 1.0, 0.0), in.normal * inverseSqrt(max(n_in_sq, 1e-12)), n_in_sq > 1e-12);
     let n_geom = select(-n_in, n_in, effective_front_facing);
     let base_uv = select(compute_surface_uv(in.world_pos, n_geom), in.uv, has_uv);
     let mat_uv = base_uv * material.uv_transform.xy + material.uv_transform.zw;
@@ -2499,7 +2509,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     var irradiance = eval_sh_irradiance(n) * 0.16;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
-    let diff_ibl = kd_ibl * (albedo / 3.14159265) * irradiance * mat_ao;
+    let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
 
     let ibl = diff_ibl + spec_ibl;
     var color = (direct + ibl) * 0.95 + emission;

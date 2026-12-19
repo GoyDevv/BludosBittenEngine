@@ -335,11 +335,10 @@ fn vs_bloom(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn soft_threshold(c: vec3<f32>, thresh: f32, knee: f32) -> vec3<f32> {
+fn soft_threshold(c: vec3<f32>, thresh: f32, k: f32, two_k: f32, inv_4k: f32) -> vec3<f32> {
     let br = max(c.r, max(c.g, c.b));
-    let k = max(thresh * knee, 1e-4);
-    let soft = clamp(br - thresh + k, 0.0, 2.0 * k);
-    let soft_contrib = (soft * soft) / (4.0 * k + 1e-5);
+    let soft = clamp(br - thresh + k, 0.0, two_k);
+    let soft_contrib = (soft * soft) * inv_4k;
     let contrib = max(soft_contrib, br - thresh);
     return max(c, vec3<f32>(0.0)) * (contrib / max(br, 1e-5));
 }
@@ -370,29 +369,31 @@ fn fs_bloom_down(in: VsOut) -> @location(0) vec4<f32> {
 
     if (use_karis) {
         let th = bloom.threshold;
-        let kn = bloom.knee;
+        let k = max(th * bloom.knee, 1e-4);
+        let two_k = 2.0 * k;
+        let inv_4k = 1.0 / (4.0 * k + 1e-5);
 
-        let t0 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv, uv_lo, uv_hi), 0.0).rgb, th, kn);
+        let t0 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv, uv_lo, uv_hi), 0.0).rgb, th, k, two_k, inv_4k);
         let w0 = 0.2 * karis_weight(t0);
         var acc = t0 * w0;
         var w_sum = w0;
 
-        let t1 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv + vec2<f32>(-off.x, -off.y), uv_lo, uv_hi), 0.0).rgb, th, kn);
+        let t1 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv + vec2<f32>(-off.x, -off.y), uv_lo, uv_hi), 0.0).rgb, th, k, two_k, inv_4k);
         let w1 = 0.2 * karis_weight(t1);
         acc = acc + t1 * w1;
         w_sum = w_sum + w1;
 
-        let t2 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv + vec2<f32>(off.x, -off.y), uv_lo, uv_hi), 0.0).rgb, th, kn);
+        let t2 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv + vec2<f32>(off.x, -off.y), uv_lo, uv_hi), 0.0).rgb, th, k, two_k, inv_4k);
         let w2 = 0.2 * karis_weight(t2);
         acc = acc + t2 * w2;
         w_sum = w_sum + w2;
 
-        let t3 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv + vec2<f32>(-off.x, off.y), uv_lo, uv_hi), 0.0).rgb, th, kn);
+        let t3 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv + vec2<f32>(-off.x, off.y), uv_lo, uv_hi), 0.0).rgb, th, k, two_k, inv_4k);
         let w3 = 0.2 * karis_weight(t3);
         acc = acc + t3 * w3;
         w_sum = w_sum + w3;
 
-        let t4 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv + vec2<f32>(off.x, off.y), uv_lo, uv_hi), 0.0).rgb, th, kn);
+        let t4 = soft_threshold(textureSampleLevel(t_src, s_linear, clamp(base_uv + vec2<f32>(off.x, off.y), uv_lo, uv_hi), 0.0).rgb, th, k, two_k, inv_4k);
         let w4 = 0.2 * karis_weight(t4);
         acc = acc + t4 * w4;
         w_sum = w_sum + w4;

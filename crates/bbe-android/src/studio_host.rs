@@ -541,8 +541,11 @@ impl EditorParticleSim {
         self.particles.retain(|pt| pt.age < pt.max_life);
     }
 
-    fn to_live_particles(&self) -> Vec<LiveParticle> {
-        let mut out = Vec::with_capacity(self.particles.len());
+    fn fill_live_particles(&self, out: &mut Vec<LiveParticle>) {
+        out.clear();
+        if out.capacity() < self.particles.len() {
+            out.reserve(self.particles.len() - out.capacity());
+        }
         for pt in &self.particles {
             let t = (pt.age / pt.max_life).clamp(0.0, 1.0);
             let alpha = ((1.0 - t) * pt.color[3].clamp(0.0, 1.0)).clamp(0.0, 1.0);
@@ -570,7 +573,6 @@ impl EditorParticleSim {
                 uv_rect,
             });
         }
-        out
     }
 }
 
@@ -1638,6 +1640,52 @@ impl StudioHost {
             }
         }
 
+        let mut skeleton_reparented = vec![false; import.scene.skeletons.len()];
+        for (si, skel) in import.scene.skeletons.iter().enumerate() {
+            let Some(p_src) = skel.parent_source_node else {
+                continue;
+            };
+            let Some(p_nid) = import
+                .scene
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(_, n)| n.source_node_index == Some(p_src))
+                .and_then(|(idx, _)| node_id_map.get(idx).copied().flatten())
+            else {
+                continue;
+            };
+            let Some(&sid) = spawned_skeleton_ids.get(si) else {
+                continue;
+            };
+            if let Some(snode) = self.ui.scene.node_by_id_mut(sid) {
+                snode.parent_id = Some(p_nid);
+                skeleton_reparented[si] = true;
+            }
+            if let Some(bone_ids) = spawned_bone_ids.get(si) {
+                for (bi, bone) in skel.bones.iter().enumerate() {
+                    if bone.parent_bone.is_some() {
+                        continue;
+                    }
+                    let Some(bid) = bone_ids.get(bi).copied().flatten() else {
+                        continue;
+                    };
+                    let prefix = bbe_core::Mat4::from_cols_array(&bone.parent_prefix_matrix);
+                    let raw_rest = prefix.inverse()
+                        * bbe_core::Mat4::from_cols_array(&bone.rest_local_matrix);
+                    if let Some(bnode) = self.ui.scene.node_by_id_mut(bid) {
+                        bnode.transform.position = bone.raw_local_translation;
+                        bnode.transform.rotation_deg = bone.raw_local_rotation_deg;
+                        bnode.transform.scale = bone.raw_local_scale;
+                        bnode.bone.bind_position = bone.raw_local_translation;
+                        bnode.bone.bind_rotation_deg = bone.raw_local_rotation_deg;
+                        bnode.bone.bind_scale = bone.raw_local_scale;
+                        bnode.bone.rest_local_matrix = Some(raw_rest.to_cols_array());
+                    }
+                }
+            }
+        }
+
         let anim_clips_count = import.scene.animations.len();
         if anim_clips_count > 0 {
             let owner_id = root_id_opt.or(first_spawned_id);
@@ -1663,14 +1711,33 @@ impl StudioHost {
                         let Some(bid) = bone_ids.get(bi).copied().flatten() else {
                             continue;
                         };
-                        let prefix = bbe_core::Mat4::from_cols_array(&bone.parent_prefix_matrix);
+                        let stripped_root =
+                            skeleton_reparented.get(si).copied().unwrap_or(false)
+                                && bone.parent_bone.is_none();
+                        let prefix = if stripped_root {
+                            bbe_core::Mat4::IDENTITY
+                        } else {
+                            bbe_core::Mat4::from_cols_array(&bone.parent_prefix_matrix)
+                        };
                         bone_targets.push(AnimBoneTarget {
                             node_index: bone.node_index,
                             scene_node_id: bid,
                             name: bone.name.clone(),
-                            baked_pos: bone.translation,
-                            baked_rot: bone.rotation_deg,
-                            baked_scl: bone.scale,
+                            baked_pos: if stripped_root {
+                                bone.raw_local_translation
+                            } else {
+                                bone.translation
+                            },
+                            baked_rot: if stripped_root {
+                                bone.raw_local_rotation_deg
+                            } else {
+                                bone.rotation_deg
+                            },
+                            baked_scl: if stripped_root {
+                                bone.raw_local_scale
+                            } else {
+                                bone.scale
+                            },
                             raw_pos: bone.raw_local_translation,
                             raw_rot: bone.raw_local_rotation_deg,
                             raw_scl: bone.raw_local_scale,
@@ -6958,7 +7025,7 @@ impl StudioHost {
                 .settings
                 .far_clip
                 .max((scene.params.camera_dist * 2.0).min(5000.0));
-            scene.params.particles = self.particle_sim.to_live_particles();
+            self.particle_sim.fill_live_particles(&mut scene.params.particles);
 
             if self.ui.playtest_running {
                 if !scene.params.selected_ids.is_empty() || scene.params.highlight_selected {
@@ -7013,9 +7080,12 @@ impl StudioHost {
                 scene.params.scene_revision = self.ui.scene_revision;
                 scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
-                let mut rp = scene.render_params();
-                rp.viewport_rect_px = frame_out.viewport_rect_px;
-                self.cached_render_params = rp;
+                if scene.objects_in_world_space {
+                    self.cached_render_params.clone_from(&scene.params);
+                } else {
+                    self.cached_render_params = scene.render_params();
+                }
+                self.cached_render_params.viewport_rect_px = frame_out.viewport_rect_px;
                 self.cached_render_params_valid = true;
             } else {
                 if self.ui.animator.playing {
@@ -8747,7 +8817,8 @@ f 1 2 3
         host.particle_sim.burst_node(&host.ui.scene, em_id, 6);
         assert_eq!(host.particle_sim.particles.len(), 6);
         host.particle_sim.step(&host.ui.scene, Some(em_id), 0.0, 0.1);
-        let live = host.particle_sim.to_live_particles();
+        let mut live = Vec::new();
+        host.particle_sim.fill_live_particles(&mut live);
         assert!(!live.is_empty());
         assert!(((live[0].uv_rect[2] - live[0].uv_rect[0]) - 0.5).abs() < 1e-4);
         assert!(((live[0].uv_rect[3] - live[0].uv_rect[1]) - 0.5).abs() < 1e-4);

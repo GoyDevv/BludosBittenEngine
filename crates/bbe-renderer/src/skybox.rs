@@ -614,21 +614,24 @@ fn eval_procedural_sky(dir: vec3<f32>, sun_dir: vec3<f32>, sun_intensity: f32, t
     let cos_moon = clamp(dot(dir, moon_dir), -1.0, 1.0);
     let moon_disc = smoothstep(0.99855, 0.99918, cos_moon) * moon_above;
     let night_factor = 1.0 - smoothstep(-0.10, 0.14, sun_y);
-    if (moon_above > 0.001) {
-        let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(moon_dir.y) > 0.95);
-        let m_right = normalize(cross(up_ref, moon_dir));
-        let m_up = cross(moon_dir, m_right);
-        let m_uv = vec2<f32>(dot(dir, m_right), dot(dir, m_up)) / 0.048;
-        let r2 = dot(m_uv, m_uv);
-        let limb = sqrt(max(1.0 - r2 * 0.65, 0.08));
-        let mare_a = sin(m_uv.x * 5.2 + 0.7) * cos(m_uv.y * 4.6 - 0.4);
-        let mare_b = sin((m_uv.x - m_uv.y) * 9.5 + 1.3) * cos((m_uv.x + m_uv.y) * 8.1);
-        let mare = clamp(0.84 + 0.14 * mare_a + 0.07 * mare_b, 0.56, 1.08);
-        let moon_col = vec3<f32>(0.88, 0.92, 1.0) * (limb * mare);
-        let moon_halo = (pow(max(cos_moon, 0.0), 96.0) * 0.85 + pow(max(cos_moon, 0.0), 14.0) * 0.16) * moon_above;
-        let moon_glow_col = vec3<f32>(0.48, 0.64, 0.95);
+    if (moon_above > 0.001 && cos_moon > 0.0) {
         let moon_vis_gain = mix(0.25, 1.0, night_factor) * sun_scale;
-        sky_col = sky_col + moon_col * (moon_disc * 9.5 * moon_vis_gain) + moon_glow_col * (moon_halo * 1.45 * moon_vis_gain);
+        if (cos_moon > 0.99855) {
+            let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(moon_dir.y) > 0.95);
+            let m_right = normalize(cross(up_ref, moon_dir));
+            let m_up = cross(moon_dir, m_right);
+            let m_uv = vec2<f32>(dot(dir, m_right), dot(dir, m_up)) * 20.833333;
+            let r2 = dot(m_uv, m_uv);
+            let limb = sqrt(max(1.0 - r2 * 0.65, 0.08));
+            let mare_a = sin(m_uv.x * 5.2 + 0.7) * cos(m_uv.y * 4.6 - 0.4);
+            let mare_b = sin((m_uv.x - m_uv.y) * 9.5 + 1.3) * cos((m_uv.x + m_uv.y) * 8.1);
+            let mare = clamp(0.84 + 0.14 * mare_a + 0.07 * mare_b, 0.56, 1.08);
+            let moon_col = vec3<f32>(0.88, 0.92, 1.0) * (limb * mare);
+            sky_col = sky_col + moon_col * (moon_disc * 9.5 * moon_vis_gain);
+        }
+        let moon_halo = (pow(cos_moon, 96.0) * 0.85 + pow(cos_moon, 14.0) * 0.16) * moon_above;
+        let moon_glow_col = vec3<f32>(0.48, 0.64, 0.95);
+        sky_col = sky_col + moon_glow_col * (moon_halo * 1.45 * moon_vis_gain);
     }
     if (night_factor > 0.01 && y > 0.02) {
         let star_grid = floor(dir * 190.0);
