@@ -1,6 +1,7 @@
 #![deny(warnings)]
 
 pub(crate) mod fbx_scene;
+pub(crate) mod gltf_backend;
 pub mod file_manager;
 pub(crate) mod import_guard;
 pub mod mesh_import;

@@ -1834,14 +1834,16 @@ mod tests {
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             easing: AnimEasing::Linear,
-        });
+                    ..Default::default()
+                });
         track.upsert_keyframe(AnimKeyframeData {
             frame: 30,
             position: [0.0, 2.0, 0.0],
             rotation_deg: [0.0, 90.0, 0.0],
             scale: [2.0, 2.0, 2.0],
             easing: AnimEasing::Linear,
-        });
+                    ..Default::default()
+                });
         clip.tracks.push(track);
 
         clip.save_anim_file(&anim_path).expect("save .anim");

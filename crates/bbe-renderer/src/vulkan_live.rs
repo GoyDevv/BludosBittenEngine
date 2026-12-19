@@ -6168,6 +6168,9 @@ impl VulkanLiveRenderer {
                 if !self.params.selected_ids.contains(&obj.id) {
                     continue;
                 }
+                if obj.effective_alpha_mode() == 2 && obj.opacity <= 0.01 {
+                    continue;
+                }
                 if obj.effective_alpha_mode() == 1 {
                     if let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) {
                         if meta.mesh_index_count > 0 {
@@ -10139,6 +10142,7 @@ fn selected_primitive_outline_objects(params: &LiveSceneParams) -> Vec<LiveScene
         .filter(|obj| {
             params.selected_ids.contains(&obj.id)
                 && obj.effective_alpha_mode() != 1
+                && !(obj.effective_alpha_mode() == 2 && obj.opacity <= 0.01)
                 && !is_valid_custom_mesh_object(obj, &params.custom_meshes)
         })
         .cloned()

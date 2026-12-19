@@ -1272,6 +1272,7 @@ pub enum AnimEasing {
     Step,
     Bounce,
     Elastic,
+    CubicSpline,
 }
 
 impl Default for AnimEasing {
@@ -1281,7 +1282,7 @@ impl Default for AnimEasing {
 }
 
 impl AnimEasing {
-    pub const ALL: [AnimEasing; 7] = [
+    pub const ALL: [AnimEasing; 8] = [
         AnimEasing::Linear,
         AnimEasing::EaseIn,
         AnimEasing::EaseOut,
@@ -1289,6 +1290,7 @@ impl AnimEasing {
         AnimEasing::Step,
         AnimEasing::Bounce,
         AnimEasing::Elastic,
+        AnimEasing::CubicSpline,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1300,6 +1302,7 @@ impl AnimEasing {
             Self::Step => "Constant",
             Self::Bounce => "Bounce",
             Self::Elastic => "Elastic",
+            Self::CubicSpline => "Cubic Spline",
         }
     }
 
@@ -1344,6 +1347,7 @@ impl AnimEasing {
                     2.0f32.powf(-10.0 * t) * ((t * 10.0 - 0.75) * c4).sin() + 1.0
                 }
             }
+            Self::CubicSpline => t,
         }
     }
 }
@@ -1356,6 +1360,22 @@ pub struct AnimKeyframeData {
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
     pub easing: AnimEasing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_secs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_quat: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_tangent_pos: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_tangent_pos: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_tangent_rot: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_tangent_rot: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_tangent_scale: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_tangent_scale: Option<[f32; 3]>,
 }
 
 impl Default for AnimKeyframeData {
@@ -1366,6 +1386,29 @@ impl Default for AnimKeyframeData {
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             easing: AnimEasing::Linear,
+            time_secs: None,
+            rotation_quat: None,
+            in_tangent_pos: None,
+            out_tangent_pos: None,
+            in_tangent_rot: None,
+            out_tangent_rot: None,
+            in_tangent_scale: None,
+            out_tangent_scale: None,
+        }
+    }
+}
+
+impl AnimKeyframeData {
+    pub fn effective_time_secs(&self, fps: u32) -> f32 {
+        self.time_secs
+            .unwrap_or_else(|| self.frame as f32 / fps.max(1) as f32)
+    }
+
+    pub fn effective_quat(&self) -> [f32; 4] {
+        if let Some(q) = self.rotation_quat {
+            normalize_quat_arr(q)
+        } else {
+            euler_yxz_deg_to_quat(self.rotation_deg)
         }
     }
 }
@@ -1406,41 +1449,76 @@ impl AnimTrackData {
         self.keyframes.len() != before
     }
 
-    pub fn sample_at_frame(&self, frame: f32) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    pub fn sample_at_time(
+        &self,
+        time_secs: f32,
+        fps: u32,
+    ) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
         if self.keyframes.is_empty() {
             return None;
         }
-        if frame <= self.keyframes[0].frame as f32 {
-            let k = &self.keyframes[0];
-            return Some((k.position, k.rotation_deg, k.scale));
+        let first = &self.keyframes[0];
+        if time_secs <= first.effective_time_secs(fps) {
+            return Some((first.position, first.effective_quat(), first.scale));
         }
         let last = self.keyframes.last()?;
-        if frame >= last.frame as f32 {
-            return Some((last.position, last.rotation_deg, last.scale));
+        if time_secs >= last.effective_time_secs(fps) {
+            return Some((last.position, last.effective_quat(), last.scale));
         }
         for w in self.keyframes.windows(2) {
             let a = &w[0];
             let b = &w[1];
-            if frame >= a.frame as f32 && frame < b.frame as f32 {
-                let span = (b.frame.saturating_sub(a.frame)).max(1) as f32;
-                let raw_t = ((frame - a.frame as f32) / span).clamp(0.0, 1.0);
+            let ta = a.effective_time_secs(fps);
+            let tb = b.effective_time_secs(fps);
+            if time_secs >= ta && time_secs < tb {
+                let dt = tb - ta;
+                if a.easing == AnimEasing::Step || dt <= 1e-6 {
+                    return Some((a.position, a.effective_quat(), a.scale));
+                }
+                let raw_t = ((time_secs - ta) / dt).clamp(0.0, 1.0);
+                let qa = a.effective_quat();
+                let qb = b.effective_quat();
+                if a.easing == AnimEasing::CubicSpline {
+                    let pos = if let (Some(out_t), Some(in_t)) = (a.out_tangent_pos, b.in_tangent_pos) {
+                        cubic_hermite_vec3(a.position, out_t, b.position, in_t, dt, raw_t)
+                    } else {
+                        lerp_vec3(a.position, b.position, raw_t)
+                    };
+                    let rot = if let (Some(out_t), Some(in_t)) = (a.out_tangent_rot, b.in_tangent_rot) {
+                        cubic_hermite_quat(qa, out_t, qb, in_t, dt, raw_t)
+                    } else {
+                        slerp_quat_arr(qa, qb, raw_t)
+                    };
+                    let scl = if let (Some(out_t), Some(in_t)) = (a.out_tangent_scale, b.in_tangent_scale) {
+                        cubic_hermite_vec3(a.scale, out_t, b.scale, in_t, dt, raw_t)
+                    } else {
+                        lerp_vec3(a.scale, b.scale, raw_t)
+                    };
+                    return Some((pos, rot, scl));
+                }
                 let t = a.easing.eval(raw_t);
-                let lerp3 = |u: [f32; 3], v: [f32; 3]| -> [f32; 3] {
-                    [
-                        u[0] + (v[0] - u[0]) * t,
-                        u[1] + (v[1] - u[1]) * t,
-                        u[2] + (v[2] - u[2]) * t,
-                    ]
-                };
-                let rot = slerp_euler_yxz_deg(a.rotation_deg, b.rotation_deg, t);
                 return Some((
-                    lerp3(a.position, b.position),
-                    rot,
-                    lerp3(a.scale, b.scale),
+                    lerp_vec3(a.position, b.position, t),
+                    slerp_quat_arr(qa, qb, t),
+                    lerp_vec3(a.scale, b.scale, t),
                 ));
             }
         }
-        None
+        Some((last.position, last.effective_quat(), last.scale))
+    }
+
+    pub fn sample_at_frame_with_fps(
+        &self,
+        frame: f32,
+        fps: u32,
+    ) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+        let fps = fps.max(1);
+        let (pos, rot_q, scl) = self.sample_at_time(frame / fps as f32, fps)?;
+        Some((pos, quat_to_euler_yxz_deg(rot_q), scl))
+    }
+
+    pub fn sample_at_frame(&self, frame: f32) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+        self.sample_at_frame_with_fps(frame, 30)
     }
 }
 
@@ -5839,6 +5917,98 @@ fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
     }
 }
 
+fn lerp_vec3(u: [f32; 3], v: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        u[0] + (v[0] - u[0]) * t,
+        u[1] + (v[1] - u[1]) * t,
+        u[2] + (v[2] - u[2]) * t,
+    ]
+}
+
+fn normalize_quat_arr(q: [f32; 4]) -> [f32; 4] {
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        let inv = len_sq.sqrt().recip();
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn slerp_quat_arr(qa: [f32; 4], mut qb: [f32; 4], t: f32) -> [f32; 4] {
+    let qa = normalize_quat_arr(qa);
+    qb = normalize_quat_arr(qb);
+    let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    if dot < 0.0 {
+        dot = -dot;
+        qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+    }
+    if dot > 0.9995 {
+        return normalize_quat_arr([
+            qa[0] + (qb[0] - qa[0]) * t,
+            qa[1] + (qb[1] - qa[1]) * t,
+            qa[2] + (qb[2] - qa[2]) * t,
+            qa[3] + (qb[3] - qa[3]) * t,
+        ]);
+    }
+    let theta_0 = dot.clamp(-1.0, 1.0).acos();
+    let theta = theta_0 * t;
+    let sin_theta = theta.sin();
+    let sin_theta_0 = theta_0.sin().max(1e-6);
+    let s0 = theta.cos() - dot * sin_theta / sin_theta_0;
+    let s1 = sin_theta / sin_theta_0;
+    normalize_quat_arr([
+        s0 * qa[0] + s1 * qb[0],
+        s0 * qa[1] + s1 * qb[1],
+        s0 * qa[2] + s1 * qb[2],
+        s0 * qa[3] + s1 * qb[3],
+    ])
+}
+
+fn cubic_hermite_vec3(
+    v0: [f32; 3],
+    out_t0: [f32; 3],
+    v1: [f32; 3],
+    in_t1: [f32; 3],
+    dt: f32,
+    s: f32,
+) -> [f32; 3] {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    let h10 = (s3 - 2.0 * s2 + s) * dt;
+    let h01 = -2.0 * s3 + 3.0 * s2;
+    let h11 = (s3 - s2) * dt;
+    [
+        h00 * v0[0] + h10 * out_t0[0] + h01 * v1[0] + h11 * in_t1[0],
+        h00 * v0[1] + h10 * out_t0[1] + h01 * v1[1] + h11 * in_t1[1],
+        h00 * v0[2] + h10 * out_t0[2] + h01 * v1[2] + h11 * in_t1[2],
+    ]
+}
+
+fn cubic_hermite_quat(
+    q0: [f32; 4],
+    out_t0: [f32; 4],
+    q1: [f32; 4],
+    in_t1: [f32; 4],
+    dt: f32,
+    s: f32,
+) -> [f32; 4] {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    let h10 = (s3 - 2.0 * s2 + s) * dt;
+    let h01 = -2.0 * s3 + 3.0 * s2;
+    let h11 = (s3 - s2) * dt;
+    normalize_quat_arr([
+        h00 * q0[0] + h10 * out_t0[0] + h01 * q1[0] + h11 * in_t1[0],
+        h00 * q0[1] + h10 * out_t0[1] + h01 * q1[1] + h11 * in_t1[1],
+        h00 * q0[2] + h10 * out_t0[2] + h01 * q1[2] + h11 * in_t1[2],
+        h00 * q0[3] + h10 * out_t0[3] + h01 * q1[3] + h11 * in_t1[3],
+    ])
+}
+
+#[allow(dead_code)]
 fn slerp_euler_yxz_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let qa = euler_yxz_deg_to_quat(a);
     let mut qb = euler_yxz_deg_to_quat(b);
@@ -6826,6 +6996,7 @@ mod wave1d_tests {
                     rotation_deg: [f32::NEG_INFINITY, 0.0, 0.0],
                     scale: [f32::NAN, f32::INFINITY, 1.0],
                     easing: AnimEasing::Linear,
+                    ..Default::default()
                 }],
                 expanded: true,
             });
@@ -6920,6 +7091,7 @@ mod wave1d_tests {
                     rotation_deg: [0.0, 0.0, 0.0],
                     scale: [1.0, 1.0, 1.0],
                     easing: AnimEasing::Step,
+                    ..Default::default()
                 },
                 AnimKeyframeData {
                     frame: 10,
@@ -6927,6 +7099,7 @@ mod wave1d_tests {
                     rotation_deg: [0.0, 45.0, 0.0],
                     scale: [1.0, 1.0, 1.0],
                     easing: AnimEasing::Step,
+                    ..Default::default()
                 },
                 AnimKeyframeData {
                     frame: 20,
@@ -6934,6 +7107,7 @@ mod wave1d_tests {
                     rotation_deg: [0.0, 90.0, 0.0],
                     scale: [1.0, 1.0, 1.0],
                     easing: AnimEasing::Step,
+                    ..Default::default()
                 },
             ],
             expanded: true,
@@ -6973,4 +7147,69 @@ mod wave1d_tests {
             assert!((bat_world.scale[axis] - 1.0).abs() < 1e-3);
         }
     }
+    #[test]
+    fn anim_track_sample_at_time_preserves_native_slerp_and_cubic_spline() {
+        let q0 = [0.0f32, 0.0, 0.0, 1.0];
+        let half_angle = std::f32::consts::FRAC_PI_4;
+        let q1_neg = [0.0f32, -half_angle.sin(), 0.0, -half_angle.cos()];
+        let track = AnimTrackData {
+            target_node_id: Some(7),
+            target_name: "Bone".to_string(),
+            keyframes: vec![
+                AnimKeyframeData {
+                    frame: 0,
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Linear,
+                    time_secs: Some(0.0),
+                    rotation_quat: Some(q0),
+                    ..Default::default()
+                },
+                AnimKeyframeData {
+                    frame: 4,
+                    position: [1.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 90.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Linear,
+                    time_secs: Some(0.125),
+                    rotation_quat: Some(q1_neg),
+                    ..Default::default()
+                },
+            ],
+            expanded: true,
+        };
+        let (pos_mid, q_mid, _) = track.sample_at_time(0.0625, 30).unwrap();
+        assert!((pos_mid[0] - 0.5).abs() < 1e-5);
+        let expected_half = (std::f32::consts::FRAC_PI_4 * 0.5).sin();
+        assert!((q_mid[1].abs() - expected_half).abs() < 1e-4);
+
+        let cubic_track = AnimTrackData {
+            target_node_id: Some(8),
+            target_name: "SplineBone".to_string(),
+            keyframes: vec![
+                AnimKeyframeData {
+                    frame: 0,
+                    position: [0.0, 0.0, 0.0],
+                    easing: AnimEasing::CubicSpline,
+                    time_secs: Some(0.0),
+                    out_tangent_pos: Some([0.0, 4.0, 0.0]),
+                    ..Default::default()
+                },
+                AnimKeyframeData {
+                    frame: 30,
+                    position: [1.0, 0.0, 0.0],
+                    easing: AnimEasing::CubicSpline,
+                    time_secs: Some(1.0),
+                    in_tangent_pos: Some([0.0, -4.0, 0.0]),
+                    ..Default::default()
+                },
+            ],
+            expanded: true,
+        };
+        let (p_cubic, _, _) = cubic_track.sample_at_time(0.5, 30).unwrap();
+        assert!((p_cubic[0] - 0.5).abs() < 1e-5);
+        assert!((p_cubic[1] - 1.0).abs() < 1e-5);
+    }
+
 }

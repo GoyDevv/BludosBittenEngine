@@ -184,7 +184,7 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
             .or_else(|| player.animation_player.clips.first())?;
         let mut out: Vec<(Option<u32>, String, [f32; 3], [f32; 3], [f32; 3])> = Vec::new();
         for tr in &clip.tracks {
-            if let Some((pos, rot, scl)) = tr.sample_at_frame(frame) {
+            if let Some((pos, rot, scl)) = tr.sample_at_frame_with_fps(frame, clip.fps) {
                 out.push((tr.target_node_id, tr.target_name.clone(), pos, rot, scl));
             }
         }
@@ -295,7 +295,8 @@ pub fn capture_auto_keyframe_for_node(studio: &mut BbeStudioUi, moved_node_id: u
                 rotation_deg: rot,
                 scale: scl,
                 easing,
-            };
+                    ..Default::default()
+                };
             if let Some(tr) = clip
                 .tracks
                 .iter_mut()
@@ -1115,7 +1116,8 @@ pub fn render_animator_panel(
                                                 rotation_deg: rot,
                                                 scale: scl,
                                                 easing: studio.animator.default_easing,
-                                            });
+                    ..Default::default()
+                });
                                             studio.animator.selected_keyframe =
                                                 Some((tr_idx, cur_f));
                                             clip_modified = true;
@@ -2137,7 +2139,8 @@ pub fn render_animator_panel(
                                     rotation_deg: pnode.transform.rotation_deg,
                                     scale: pnode.transform.scale,
                                     easing: AnimEasing::Linear,
-                                };
+                    ..Default::default()
+                };
                                 let tr = &mut slot.tracks[track_idx];
                                 if let Some(ex) = tr.keyframes.iter_mut().find(|k| k.frame == cur_f) {
                                     *ex = kf;

@@ -3168,6 +3168,7 @@ pub(crate) fn load_fbx_scene_bytes(
                 duration_secs: ch_dur,
                 times,
                 values,
+                ..Default::default()
             });
         }
 

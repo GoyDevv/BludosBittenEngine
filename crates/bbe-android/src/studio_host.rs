@@ -1715,27 +1715,125 @@ impl StudioHost {
                             let t0 = ch.times[i];
                             let t1 = ch.times[i + 1];
                             if time_secs >= t0 && time_secs < t1 {
+                                let dt = t1 - t0;
                                 if ch.interpolation == bbe_assets::mesh_import::ImportedAnimInterpolation::Step
-                                    || (t1 - t0).abs() < 1e-6
+                                    || dt.abs() < 1e-6
                                 {
                                     return ch.values[i];
                                 }
-                                let alpha = ((time_secs - t0) / (t1 - t0)).clamp(0.0, 1.0);
+                                let s = ((time_secs - t0) / dt).clamp(0.0, 1.0);
                                 let a = ch.values[i];
                                 let b = ch.values[i + 1];
-                                if ch.property == "rotation" {
-                                    return bbe_assets::mesh_import::slerp_euler_yxz_deg(
-                                        a, b, alpha,
-                                    );
+                                if ch.interpolation == bbe_assets::mesh_import::ImportedAnimInterpolation::CubicSpline
+                                    && i < ch.out_tangents.len()
+                                    && (i + 1) < ch.in_tangents.len()
+                                {
+                                    let s2 = s * s;
+                                    let s3 = s2 * s;
+                                    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+                                    let h10 = (s3 - 2.0 * s2 + s) * dt;
+                                    let h01 = -2.0 * s3 + 3.0 * s2;
+                                    let h11 = (s3 - s2) * dt;
+                                    let ot = ch.out_tangents[i];
+                                    let it = ch.in_tangents[i + 1];
+                                    return [
+                                        h00 * a[0] + h10 * ot[0] + h01 * b[0] + h11 * it[0],
+                                        h00 * a[1] + h10 * ot[1] + h01 * b[1] + h11 * it[1],
+                                        h00 * a[2] + h10 * ot[2] + h01 * b[2] + h11 * it[2],
+                                    ];
                                 }
                                 return [
-                                    a[0] + (b[0] - a[0]) * alpha,
-                                    a[1] + (b[1] - a[1]) * alpha,
-                                    a[2] + (b[2] - a[2]) * alpha,
+                                    a[0] + (b[0] - a[0]) * s,
+                                    a[1] + (b[1] - a[1]) * s,
+                                    a[2] + (b[2] - a[2]) * s,
                                 ];
                             }
                         }
                         ch.values[n - 1]
+                    };
+
+                let sample_channel_quat =
+                    |ch: &bbe_assets::mesh_import::ImportedAnimChannel, time_secs: f32, fallback: bbe_core::Quat| -> bbe_core::Quat {
+                        if !ch.rotations.is_empty() {
+                            let n = ch.times.len().min(ch.rotations.len());
+                            if n == 0 {
+                                return fallback;
+                            }
+                            let to_q = |arr: [f32; 4]| {
+                                bbe_core::Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]).normalize()
+                            };
+                            if n == 1 || time_secs <= ch.times[0] {
+                                return to_q(ch.rotations[0]);
+                            }
+                            if time_secs >= ch.times[n - 1] {
+                                return to_q(ch.rotations[n - 1]);
+                            }
+                            for i in 0..(n - 1) {
+                                let t0 = ch.times[i];
+                                let t1 = ch.times[i + 1];
+                                if time_secs >= t0 && time_secs < t1 {
+                                    let dt = t1 - t0;
+                                    if ch.interpolation == bbe_assets::mesh_import::ImportedAnimInterpolation::Step
+                                        || dt.abs() < 1e-6
+                                    {
+                                        return to_q(ch.rotations[i]);
+                                    }
+                                    let s = ((time_secs - t0) / dt).clamp(0.0, 1.0);
+                                    if ch.interpolation == bbe_assets::mesh_import::ImportedAnimInterpolation::CubicSpline
+                                        && i < ch.out_tangents.len()
+                                        && (i + 1) < ch.in_tangents.len()
+                                    {
+                                        let a = ch.rotations[i];
+                                        let b = ch.rotations[i + 1];
+                                        let ot = ch.out_tangents[i];
+                                        let it = ch.in_tangents[i + 1];
+                                        let s2 = s * s;
+                                        let s3 = s2 * s;
+                                        let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+                                        let h10 = (s3 - 2.0 * s2 + s) * dt;
+                                        let h01 = -2.0 * s3 + 3.0 * s2;
+                                        let h11 = (s3 - s2) * dt;
+                                        return bbe_core::Quat::from_xyzw(
+                                            h00 * a[0] + h10 * ot[0] + h01 * b[0] + h11 * it[0],
+                                            h00 * a[1] + h10 * ot[1] + h01 * b[1] + h11 * it[1],
+                                            h00 * a[2] + h10 * ot[2] + h01 * b[2] + h11 * it[2],
+                                            h00 * a[3] + h10 * ot[3] + h01 * b[3] + h11 * it[3],
+                                        )
+                                        .normalize();
+                                    }
+                                    let qa = to_q(ch.rotations[i]);
+                                    let qb = to_q(ch.rotations[i + 1]);
+                                    return qa.slerp(qb, s);
+                                }
+                            }
+                            return to_q(ch.rotations[n - 1]);
+                        }
+                        let n = ch.times.len().min(ch.values.len());
+                        if n == 0 {
+                            return fallback;
+                        }
+                        if n == 1 || time_secs <= ch.times[0] {
+                            return euler_yxz_deg_to_quat(ch.values[0]);
+                        }
+                        if time_secs >= ch.times[n - 1] {
+                            return euler_yxz_deg_to_quat(ch.values[n - 1]);
+                        }
+                        for i in 0..(n - 1) {
+                            let t0 = ch.times[i];
+                            let t1 = ch.times[i + 1];
+                            if time_secs >= t0 && time_secs < t1 {
+                                let dt = t1 - t0;
+                                if ch.interpolation == bbe_assets::mesh_import::ImportedAnimInterpolation::Step
+                                    || dt.abs() < 1e-6
+                                {
+                                    return euler_yxz_deg_to_quat(ch.values[i]);
+                                }
+                                let s = ((time_secs - t0) / dt).clamp(0.0, 1.0);
+                                return euler_yxz_deg_to_quat(ch.values[i])
+                                    .slerp(euler_yxz_deg_to_quat(ch.values[i + 1]), s);
+                            }
+                        }
+                        euler_yxz_deg_to_quat(ch.values[n - 1])
                     };
 
                 let mut built_clips = Vec::with_capacity(import.scene.animations.len());
@@ -1823,55 +1921,114 @@ impl StudioHost {
                             .get(&(tid, tname.clone()))
                             .map(|v| v.as_slice())
                             .unwrap_or(&[]);
-                        let mut frame_set: std::collections::BTreeSet<u32> =
-                            std::collections::BTreeSet::new();
+                        let mut time_map: std::collections::BTreeMap<i64, f32> =
+                            std::collections::BTreeMap::new();
                         for ch in chs {
                             for &t in &ch.times {
                                 if t.is_finite() && t >= 0.0 {
-                                    frame_set.insert((t * fps as f32).round() as u32);
+                                    let key = (t as f64 * 1_000_000.0).round() as i64;
+                                    time_map.entry(key).or_insert(t);
                                 }
                             }
                         }
-                        if frame_set.is_empty() {
-                            frame_set.insert(0);
+                        if time_map.is_empty() {
+                            time_map.insert(0, 0.0);
                         }
                         let has_prefix = prefix != bbe_core::Mat4::IDENTITY;
-                        let keyframes: Vec<bbe_editor_ui::model::AnimKeyframeData> = frame_set
-                            .into_iter()
-                            .map(|frame| {
-                                let t_sec = frame as f32 / fps as f32;
+                        let rest_quat = euler_yxz_deg_to_quat(rest_rot);
+                        let keyframes: Vec<bbe_editor_ui::model::AnimKeyframeData> = time_map
+                            .into_values()
+                            .map(|t_sec| {
+                                let frame = (t_sec * fps as f32).round() as u32;
                                 let mut pos = rest_pos;
-                                let mut rot = rest_rot;
+                                let mut rot_q = rest_quat;
                                 let mut scl = rest_scl;
                                 let mut easing = bbe_editor_ui::model::AnimEasing::Linear;
+                                let mut in_tangent_pos = None;
+                                let mut out_tangent_pos = None;
+                                let mut in_tangent_rot = None;
+                                let mut out_tangent_rot = None;
+                                let mut in_tangent_scale = None;
+                                let mut out_tangent_scale = None;
                                 for ch in chs {
-                                    if ch.interpolation
-                                        == bbe_assets::mesh_import::ImportedAnimInterpolation::Step
-                                    {
-                                        easing = bbe_editor_ui::model::AnimEasing::Step;
+                                    match ch.interpolation {
+                                        bbe_assets::mesh_import::ImportedAnimInterpolation::Step => {
+                                            easing = bbe_editor_ui::model::AnimEasing::Step;
+                                        }
+                                        bbe_assets::mesh_import::ImportedAnimInterpolation::CubicSpline => {
+                                            if easing != bbe_editor_ui::model::AnimEasing::Step {
+                                                easing = bbe_editor_ui::model::AnimEasing::CubicSpline;
+                                            }
+                                        }
+                                        bbe_assets::mesh_import::ImportedAnimInterpolation::Linear => {}
                                     }
+                                    let exact_idx = if ch.interpolation
+                                        == bbe_assets::mesh_import::ImportedAnimInterpolation::CubicSpline
+                                        && !has_prefix
+                                    {
+                                        ch.times.iter().position(|&ct| (ct - t_sec).abs() < 1e-5)
+                                    } else {
+                                        None
+                                    };
                                     match ch.property.as_str() {
                                         "translation" => {
                                             pos = sample_channel_vec3(ch, t_sec, pos);
+                                            if let Some(ki) = exact_idx {
+                                                if let Some(t) = ch.in_tangents.get(ki) {
+                                                    in_tangent_pos = Some([t[0], t[1], t[2]]);
+                                                }
+                                                if let Some(t) = ch.out_tangents.get(ki) {
+                                                    out_tangent_pos = Some([t[0], t[1], t[2]]);
+                                                }
+                                            }
                                         }
                                         "rotation" => {
-                                            rot = sample_channel_vec3(ch, t_sec, rot);
+                                            rot_q = sample_channel_quat(ch, t_sec, rot_q);
+                                            if let Some(ki) = exact_idx {
+                                                if let Some(&t) = ch.in_tangents.get(ki) {
+                                                    in_tangent_rot = Some(t);
+                                                }
+                                                if let Some(&t) = ch.out_tangents.get(ki) {
+                                                    out_tangent_rot = Some(t);
+                                                }
+                                            }
                                         }
                                         "scale" => {
                                             scl = sample_channel_vec3(ch, t_sec, scl);
+                                            if let Some(ki) = exact_idx {
+                                                if let Some(t) = ch.in_tangents.get(ki) {
+                                                    in_tangent_scale = Some([t[0], t[1], t[2]]);
+                                                }
+                                                if let Some(t) = ch.out_tangents.get(ki) {
+                                                    out_tangent_scale = Some([t[0], t[1], t[2]]);
+                                                }
+                                            }
                                         }
                                         _ => {}
                                     }
                                 }
-                                let (out_pos, out_rot, out_scl) = if has_prefix {
+                                let (out_pos, out_rot, out_quat, out_scl) = if has_prefix {
                                     let l_mat = bbe_core::Mat4::from_scale_rotation_translation(
                                         bbe_core::Vec3::from_array(scl),
-                                        euler_yxz_deg_to_quat(rot),
+                                        rot_q,
                                         bbe_core::Vec3::from_array(pos),
                                     );
-                                    bbe_core::math::decompose_mat4_trs_yxz_deg(prefix * l_mat)
+                                    let combined = prefix * l_mat;
+                                    let (p, r_deg, s) =
+                                        bbe_core::math::decompose_mat4_trs_yxz_deg(combined);
+                                    let (_, q, _) = combined.to_scale_rotation_translation();
+                                    let q_arr = if q.is_finite() {
+                                        let qn = q.normalize();
+                                        [qn.x, qn.y, qn.z, qn.w]
+                                    } else {
+                                        let qn = euler_yxz_deg_to_quat(r_deg);
+                                        [qn.x, qn.y, qn.z, qn.w]
+                                    };
+                                    (p, r_deg, q_arr, s)
                                 } else {
-                                    (pos, rot, scl)
+                                    let qn = rot_q.normalize();
+                                    let r_deg = bbe_assets::mesh_import::quat_to_euler_yxz_deg(qn);
+                                    (pos, r_deg, [qn.x, qn.y, qn.z, qn.w], scl)
                                 };
                                 bbe_editor_ui::model::AnimKeyframeData {
                                     frame,
@@ -1879,6 +2036,14 @@ impl StudioHost {
                                     rotation_deg: out_rot,
                                     scale: out_scl,
                                     easing,
+                                    time_secs: Some(t_sec),
+                                    rotation_quat: Some(out_quat),
+                                    in_tangent_pos,
+                                    out_tangent_pos,
+                                    in_tangent_rot,
+                                    out_tangent_rot,
+                                    in_tangent_scale,
+                                    out_tangent_scale,
                                 }
                             })
                             .collect();
@@ -1901,6 +2066,7 @@ impl StudioHost {
                                     rotation_deg: bt.baked_rot,
                                     scale: bt.baked_scl,
                                     easing: bbe_editor_ui::model::AnimEasing::Linear,
+                                    ..Default::default()
                                 }],
                                 expanded: true,
                             });

@@ -228,6 +228,9 @@ pub struct ImportedAnimChannel {
     pub duration_secs: f32,
     pub times: Vec<f32>,
     pub values: Vec<[f32; 3]>,
+    pub rotations: Vec<[f32; 4]>,
+    pub in_tangents: Vec<[f32; 4]>,
+    pub out_tangents: Vec<[f32; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1013,8 +1016,14 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
 }
 
 pub fn load_glb_scene_bytes(bytes: &[u8], root_name: &str) -> Result<ImportedScene, String> {
-    let (root, buffers) = parse_glb_to_json_and_buffers(bytes)?;
-    load_gltf_scene_document(&root, &buffers, None, root_name, &mut |_, _| {})
+    match crate::gltf_backend::load_glb_scene_bytes_v2(bytes, root_name, &mut |_, _| {}) {
+        Ok(scene) => Ok(scene),
+        Err(ref e) if e == "FALLBACK_LEGACY" => {
+            let (root, buffers) = parse_glb_to_json_and_buffers(bytes)?;
+            load_gltf_scene_document(&root, &buffers, None, root_name, &mut |_, _| {})
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn load_gltf_str(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
@@ -1027,8 +1036,14 @@ pub fn load_gltf_scene_str(
     base_dir: Option<&Path>,
     root_name: &str,
 ) -> Result<ImportedScene, String> {
-    let (root, buffers) = parse_gltf_to_json_and_buffers(src, base_dir)?;
-    load_gltf_scene_document(&root, &buffers, base_dir, root_name, &mut |_, _| {})
+    match crate::gltf_backend::load_gltf_scene_str_v2(src, base_dir, root_name, &mut |_, _| {}) {
+        Ok(scene) => Ok(scene),
+        Err(ref e) if e == "FALLBACK_LEGACY" => {
+            let (root, buffers) = parse_gltf_to_json_and_buffers(src, base_dir)?;
+            load_gltf_scene_document(&root, &buffers, base_dir, root_name, &mut |_, _| {})
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn load_gltf_file(path: &Path) -> Result<ImportedMesh, String> {
@@ -1129,16 +1144,28 @@ pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read GLB file: {e}"))?;
             on_progress(0.30, "Parsing GLB document");
-            let (root, buffers) = parse_glb_to_json_and_buffers(&bytes)?;
-            load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+            match crate::gltf_backend::load_glb_scene_bytes_v2(&bytes, &root_name, &mut on_progress) {
+                Ok(scene) => scene,
+                Err(ref e) if e == "FALLBACK_LEGACY" => {
+                    let (root, buffers) = parse_glb_to_json_and_buffers(&bytes)?;
+                    load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+                }
+                Err(e) => return Err(e),
+            }
         }
         "gltf" => {
             on_progress(0.15, "Reading glTF file");
             let src = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed to read glTF file: {e}"))?;
             on_progress(0.30, "Parsing glTF document");
-            let (root, buffers) = parse_gltf_to_json_and_buffers(&src, path.parent())?;
-            load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+            match crate::gltf_backend::load_gltf_scene_str_v2(&src, path.parent(), &root_name, &mut on_progress) {
+                Ok(scene) => scene,
+                Err(ref e) if e == "FALLBACK_LEGACY" => {
+                    let (root, buffers) = parse_gltf_to_json_and_buffers(&src, path.parent())?;
+                    load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+                }
+                Err(e) => return Err(e),
+            }
         }
         "obj" => {
             on_progress(0.15, "Reading OBJ file");
@@ -1209,7 +1236,7 @@ pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
     Ok(scene)
 }
 
-fn compute_scene_root_normalization(
+pub(crate) fn compute_scene_root_normalization(
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
     has_bounds: bool,
@@ -2077,7 +2104,7 @@ fn apply_texture_transform(uvs: &mut [[f32; 2]], tf: TextureTransform) {
     }
 }
 
-fn recenter_scene_submesh_pivots(
+pub(crate) fn recenter_scene_submesh_pivots(
     nodes: &mut [ImportedSceneNode],
     submeshes: &mut [ImportedSubMesh],
 ) {
@@ -2211,7 +2238,7 @@ pub fn slerp_euler_yxz_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     quat_to_euler_yxz_deg(qa.slerp(qb, t.clamp(0.0, 1.0)).normalize())
 }
 
-fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
+pub fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
     let n = if q.length_squared() > 1e-12 {
         q.normalize()
     } else {
@@ -2234,7 +2261,7 @@ fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
     [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
 }
 
-fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
+pub(crate) fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     let translation = [mat.w_axis.x, mat.w_axis.y, mat.w_axis.z];
     let mut c0 = mat.x_axis.truncate();
     let c1 = mat.y_axis.truncate();
@@ -4263,7 +4290,7 @@ fn emit_gltf_mesh(
     Ok(())
 }
 
-fn expand_gltf_primitive_indices(mode: u32, raw: &[u32]) -> Vec<u32> {
+pub(crate) fn expand_gltf_primitive_indices(mode: u32, raw: &[u32]) -> Vec<u32> {
     match mode {
         4 => {
             let count = (raw.len() / 3) * 3;
@@ -4333,9 +4360,9 @@ struct AccessorDef {
 }
 
 #[derive(Clone, Debug)]
-struct SkinDef {
-    joints: Vec<usize>,
-    inverse_bind_matrices: Vec<Mat4>,
+pub(crate) struct SkinDef {
+    pub(crate) joints: Vec<usize>,
+    pub(crate) inverse_bind_matrices: Vec<Mat4>,
 }
 
 fn fill_gltf_node_world(
@@ -5144,7 +5171,7 @@ fn compute_bind_pose_offset_correction(
     }
 }
 
-fn pack_gltf_skin_influences(
+pub(crate) fn pack_gltf_skin_influences(
     joints0: &[[u16; 4]],
     weights0: &[[f32; 4]],
     joints1: Option<&[[u16; 4]]>,
@@ -5282,7 +5309,7 @@ fn transform_bind_vertices_to_ibm_space(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_gltf_bind_pose_skinning(
+pub(crate) fn apply_gltf_bind_pose_skinning(
     positions: &mut [[f32; 3]],
     mut normals: Option<&mut [[f32; 3]]>,
     indices: &mut [u32],
@@ -6130,7 +6157,7 @@ fn read_weights_accessor(
     }
 }
 
-fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
     let comma = uri
         .find(',')
         .ok_or_else(|| "invalid glTF data URI: missing comma".to_string())?;
@@ -7448,7 +7475,7 @@ fn resolve_obj_index(
     Ok(resolved as usize)
 }
 
-fn compute_bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn compute_bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     if positions.is_empty() {
         return ([0.0; 3], [0.0; 3]);
     }
@@ -7467,7 +7494,7 @@ fn compute_bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     (min_b, max_b)
 }
 
-fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+pub(crate) fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut accum = vec![[0.0f32; 3]; positions.len()];
     for tri in indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
