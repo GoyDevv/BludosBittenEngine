@@ -327,6 +327,8 @@ struct SharedEditorScene {
     pending_ui_color_updates: Vec<(u64, [f32; 4])>,
     pending_ui_pos_updates: Vec<(u64, [f32; 2])>,
     pending_active_camera: Option<u64>,
+    pending_camera_pos_updates: Vec<(u64, [f32; 3])>,
+    pending_camera_rot_updates: Vec<(u64, [f32; 3])>,
     nodes_2d: HashMap<u64, Node2DState>,
     saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
     tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
@@ -376,6 +378,8 @@ impl Default for SharedEditorScene {
             pending_ui_color_updates: Vec::new(),
             pending_ui_pos_updates: Vec::new(),
             pending_active_camera: None,
+            pending_camera_pos_updates: Vec::new(),
+            pending_camera_rot_updates: Vec::new(),
             nodes_2d: HashMap::new(),
             saved_nodes_2d: None,
             tilemaps_2d: HashMap::new(),
@@ -1012,9 +1016,15 @@ impl SharedEditorScene {
                             obj.position = pos;
                         }
                     }
+                    for (&nid, entry) in &mut self.non_mesh_physics_transforms {
+                        if id == 0 || nid == id {
+                            entry.0 = pos;
+                        }
+                    }
                     for (&nid, cam) in &mut self.camera_nodes {
                         if cam.enabled && (id == 0 || nid == id) {
                             cam.position = pos;
+                            self.pending_camera_pos_updates.push((nid, pos));
                         }
                     }
                 }
@@ -1024,9 +1034,15 @@ impl SharedEditorScene {
                             obj.rotation_deg = rot_deg;
                         }
                     }
+                    for (&nid, entry) in &mut self.non_mesh_physics_transforms {
+                        if id == 0 || nid == id {
+                            entry.1 = rot_deg;
+                        }
+                    }
                     for (&nid, cam) in &mut self.camera_nodes {
                         if cam.enabled && (id == 0 || nid == id) {
                             cam.rotation_deg = rot_deg;
+                            self.pending_camera_rot_updates.push((nid, rot_deg));
                         }
                     }
                 }
@@ -1077,6 +1093,14 @@ impl SharedEditorScene {
 
     fn take_pending_active_camera(&mut self) -> Option<u64> {
         self.pending_active_camera.take()
+    }
+
+    fn drain_camera_pos_updates(&mut self) -> Vec<(u64, [f32; 3])> {
+        std::mem::take(&mut self.pending_camera_pos_updates)
+    }
+
+    fn drain_camera_rot_updates(&mut self) -> Vec<(u64, [f32; 3])> {
+        std::mem::take(&mut self.pending_camera_rot_updates)
     }
 
     fn drain_visibility_updates(&mut self) -> Vec<(u32, bool)> {
@@ -1320,6 +1344,18 @@ impl SharedEditorScene {
                     });
                 }
             }
+            let known_ids: HashSet<u64> = snapshots.iter().map(|s| s.id).collect();
+            for (&nid, cam) in &self.camera_nodes {
+                if cam.enabled && !known_ids.contains(&nid) {
+                    snapshots.push(TransformSnapshot {
+                        id: nid,
+                        position: cam.position,
+                        rotation_deg: cam.rotation_deg,
+                        scale: [1.0, 1.0, 1.0],
+                        physics: PhysicsBodyConfig::default(),
+                    });
+                }
+            }
             for (&nid, n2) in &self.nodes_2d {
                 if n2.enabled {
                     snapshots.push(TransformSnapshot {
@@ -1349,6 +1385,8 @@ impl SharedEditorScene {
                     self.pending_ui_color_updates.clear();
                     self.pending_ui_pos_updates.clear();
                     self.pending_active_camera = None;
+                    self.pending_camera_pos_updates.clear();
+                    self.pending_camera_rot_updates.clear();
                     self.saved_time_of_day = Some(self.params.time_of_day_hours);
                     let attachments: Vec<NodeScriptAttachment> = self
                         .node_scripts
@@ -1459,9 +1497,15 @@ impl SharedEditorScene {
                             obj.position = pos;
                         }
                     }
+                    for (&nid, entry) in &mut self.non_mesh_physics_transforms {
+                        if id == 0 || nid == id {
+                            entry.0 = pos;
+                        }
+                    }
                     for (&nid, cam) in &mut self.camera_nodes {
                         if cam.enabled && (id == 0 || nid == id) {
                             cam.position = pos;
+                            self.pending_camera_pos_updates.push((nid, pos));
                         }
                     }
                     for (&nid, n2) in &mut self.nodes_2d {
@@ -1499,9 +1543,15 @@ impl SharedEditorScene {
                             obj.rotation_deg = rot_deg;
                         }
                     }
+                    for (&nid, entry) in &mut self.non_mesh_physics_transforms {
+                        if id == 0 || nid == id {
+                            entry.1 = rot_deg;
+                        }
+                    }
                     for (&nid, cam) in &mut self.camera_nodes {
                         if cam.enabled && (id == 0 || nid == id) {
                             cam.rotation_deg = rot_deg;
+                            self.pending_camera_rot_updates.push((nid, rot_deg));
                         }
                     }
                     for (&nid, n2) in &mut self.nodes_2d {

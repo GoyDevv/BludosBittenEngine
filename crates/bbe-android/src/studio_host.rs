@@ -6041,6 +6041,35 @@ impl StudioHost {
                 }
             }
         }
+        for (nid, pos) in scene.drain_camera_pos_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                node.transform.position = pos;
+            }
+        }
+        for (nid, rot_deg) in scene.drain_camera_rot_updates() {
+            if let Some(node) = self.ui.scene.node_by_id_mut(nid as u32) {
+                node.transform.rotation_deg = rot_deg;
+            }
+        }
+        let cam_ids: Vec<u32> = self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::Camera)
+            .map(|n| n.id)
+            .collect();
+        for cid in cam_ids {
+            let wt = self.ui.scene.world_transform(cid);
+            if let Some(cam) = scene.camera_nodes.get_mut(&u64::from(cid)) {
+                cam.position = wt.position;
+                cam.rotation_deg = wt.rotation_deg;
+                if let Some(node) = self.ui.scene.node_by_id(cid) {
+                    cam.is_main = node.camera.is_active;
+                    cam.enabled = self.ui.scene.is_effectively_visible(cid);
+                }
+            }
+        }
         self.ui.scene.environment.time_of_day = scene.params.time_of_day_hours;
     }
 
@@ -10342,6 +10371,20 @@ f 5 7 8
             rot_after_look[1].abs() > 1.0,
             "LookPad on_touch_drag must rotate player yaw: {:?}",
             rot_after_look
+        );
+        let cam_ov = scene
+            .render_params()
+            .active_camera_override
+            .expect("active playtest camera override");
+        assert!(
+            cam_ov.position[2] < 3.0,
+            "Child PlayerCam world position must follow moved Player: {:?}",
+            cam_ov.position
+        );
+        assert!(
+            cam_ov.rotation_deg[1].abs() > 1.0,
+            "Child PlayerCam world yaw must follow rotated Player: {:?}",
+            cam_ov.rotation_deg
         );
 
         host.apply_studio_actions(&mut scene, vec![StudioAction::StopPlaytest]);
