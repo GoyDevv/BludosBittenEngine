@@ -26,7 +26,7 @@ use crate::viewport::{
 use bbe_bb::{LineIndex, Severity, Span, compile_source};
 use bbe_engine::PlaytestState;
 use bbe_engine::gizmo::{Mat4, Vec3};
-use bbe_renderer::mesh::{LiveLight, LiveSceneObject};
+use bbe_renderer::mesh::{LiveLight, LiveReflectionProbe, LiveSceneObject};
 use bbe_renderer::vulkan_live::{CustomPostFxPassSpec, DebugWireframeCollider, LiveSceneParams, PlaytestCameraOverride};
 use egui::{
     Align, Align2, Area, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame,
@@ -3077,6 +3077,7 @@ impl BbeStudioUi {
 
         params.objects.clear();
         params.lights.clear();
+        params.reflection_probes.clear();
         params.collider_wireframes.clear();
         for node in &self.scene.nodes {
             if !self.scene.is_effectively_visible(node.id) {
@@ -3289,7 +3290,125 @@ impl BbeStudioUi {
                     shadow_bias: node.light.shadow_bias,
                     shadow_range: node.light.shadow_distance.min(node.light.range),
                     shadow_resolution: node.light.shadow_resolution,
+                    ..LiveLight::default()
                 });
+            } else if node.kind == NodeKind::AreaLight && node.light.enabled {
+                let wt = self.scene.world_transform(node.id);
+                let direction = spot_direction_from_euler_deg(wt.rotation_deg);
+                let area_right = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [1.0, 0.0, 0.0]);
+                let area_shape: u8 = match node.area_light.shape {
+                    crate::model::AreaLightShape::Rectangle => 1,
+                    crate::model::AreaLightShape::Disk => 2,
+                    crate::model::AreaLightShape::Tube => 3,
+                };
+                let area_w = (node.area_light.width.abs() * wt.scale[0].abs()).max(0.1);
+                let area_h = (node.area_light.height.abs() * wt.scale[2].abs()).max(0.05);
+                params.lights.push(LiveLight {
+                    id: node.id as u64,
+                    position: wt.position,
+                    color: node.light.color,
+                    intensity: node.light.intensity.max(0.0),
+                    range: node.light.range.max(0.5),
+                    direction,
+                    spot_angle_deg: 0.0,
+                    inner_cone_cos: 0.0,
+                    is_lite: false,
+                    cast_shadows: node.light.cast_shadows
+                        && self.settings.shadow_enabled
+                        && self.project_settings.shadows_enabled,
+                    shadow_bias: node.light.shadow_bias,
+                    shadow_range: node.light.shadow_distance.min(node.light.range),
+                    shadow_resolution: node.light.shadow_resolution,
+                    area_shape,
+                    area_width: area_w,
+                    area_height: area_h,
+                    area_two_sided: node.area_light.two_sided,
+                    area_specular_scale: node.area_light.specular_scale.clamp(0.0, 3.98),
+                    area_right,
+                });
+                if node.visible && node.area_light.show_fixture {
+                    let glow = node.light.intensity.clamp(0.4, 4.0) * 1.4;
+                    let (shape, scale, rot) = match node.area_light.shape {
+                        crate::model::AreaLightShape::Rectangle => (
+                            bbe_renderer::PrimitiveShape::Cube,
+                            [area_w, 0.06, area_h],
+                            wt.rotation_deg,
+                        ),
+                        crate::model::AreaLightShape::Disk => (
+                            bbe_renderer::PrimitiveShape::Cylinder,
+                            [area_w, 0.06, area_w],
+                            wt.rotation_deg,
+                        ),
+                        crate::model::AreaLightShape::Tube => (
+                            bbe_renderer::PrimitiveShape::Capsule,
+                            [area_h.clamp(0.08, 0.6), area_w.max(0.25), area_h.clamp(0.08, 0.6)],
+                            [wt.rotation_deg[0], wt.rotation_deg[1], wt.rotation_deg[2] + 90.0],
+                        ),
+                    };
+                    params.objects.push(LiveSceneObject {
+                        id: node.id as u64,
+                        shape,
+                        position: wt.position,
+                        rotation_deg: rot,
+                        scale,
+                        base_color: node.light.color,
+                        metallic: 0.0,
+                        roughness: 0.2,
+                        emissive: [
+                            node.light.color[0] * glow,
+                            node.light.color[1] * glow,
+                            node.light.color[2] * glow,
+                        ],
+                        cast_shadows: false,
+                        receive_shadows: false,
+                        ..LiveSceneObject::default()
+                    });
+                }
+            } else if node.kind == NodeKind::ReflectionProbe && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                let bs = [
+                    (node.reflection_probe.box_size[0].abs() * wt.scale[0].abs()).max(0.5),
+                    (node.reflection_probe.box_size[1].abs() * wt.scale[1].abs()).max(0.5),
+                    (node.reflection_probe.box_size[2].abs() * wt.scale[2].abs()).max(0.5),
+                ];
+                params.reflection_probes.push(LiveReflectionProbe {
+                    id: node.id as u64,
+                    position: wt.position,
+                    box_size: bs,
+                    intensity: node.reflection_probe.intensity.clamp(0.0, 8.0),
+                    box_projection: node.reflection_probe.box_projection,
+                    interior: node.reflection_probe.interior,
+                    blend_distance: node.reflection_probe.blend_distance.max(0.05),
+                    sky_color: node.reflection_probe.sky_tint,
+                    ground_color: node.reflection_probe.ground_tint,
+                });
+                if !self.playtest_running && node.reflection_probe.show_preview {
+                    params.objects.push(LiveSceneObject {
+                        id: node.id as u64,
+                        shape: bbe_renderer::PrimitiveShape::Sphere,
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: [0.65, 0.65, 0.65],
+                        base_color: [0.96, 0.96, 0.98],
+                        metallic: 1.0,
+                        roughness: 0.03,
+                        cast_shadows: false,
+                        receive_shadows: false,
+                        ..LiveSceneObject::default()
+                    });
+                }
+                let probe_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || probe_selected) {
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: bs,
+                        shape: 0,
+                        color: [0.35, 0.85, 1.0, 0.85],
+                        custom_edges: None,
+                    });
+                }
             }
 
             let cb_selected = self.selected_node_id == Some(node.id)

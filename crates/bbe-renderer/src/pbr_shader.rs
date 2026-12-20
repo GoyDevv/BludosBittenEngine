@@ -59,6 +59,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 struct LocalShadowUniform {
@@ -124,6 +129,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 struct ObjectPushConstants {
@@ -174,6 +184,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 struct LocalShadowUniform {
@@ -309,6 +324,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0)
@@ -747,6 +767,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 struct ObjectPushConstants {
@@ -1346,6 +1371,117 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 bits = bits & (bits - 1u);
                 let li = base_idx + bit;
                 let pos_inv_r2 = scene.point_lights_pos_range[li];
+                let col_flags = scene.point_lights_color_int[li];
+                let flags = bitcast<u32>(col_flags.w);
+                let kind = flags & 3u;
+                let shadow_slot = (flags >> 2u) & 31u;
+                let dir_scale = scene.point_lights_dir_cos_outer[li];
+                if (kind == 2u) {
+                    let l_fwd = dir_scale.xyz;
+                    let half_w = max(dir_scale.w, 0.02);
+                    let sp = scene.point_lights_spot_params[li];
+                    let l_right = sp.xyz;
+                    let half_h = max(sp.w, 0.02);
+                    let l_up = normalize(cross(l_fwd, l_right));
+                    let rel = in.world_pos - pos_inv_r2.xyz;
+                    let area_shape = (flags >> 8u) & 3u;
+                    let two_sided = ((flags >> 10u) & 1u) != 0u;
+                    let spec_scale = f32((flags >> 11u) & 255u) * 0.015625;
+                    var diff_pt = pos_inv_r2.xyz;
+                    if (area_shape == 1u) {
+                        let cx = clamp(dot(rel, l_right), -half_w, half_w);
+                        let cy = clamp(dot(rel, l_up), -half_h, half_h);
+                        diff_pt = pos_inv_r2.xyz + l_right * cx + l_up * cy;
+                    } else if (area_shape == 2u) {
+                        let px = dot(rel, l_right);
+                        let py = dot(rel, l_up);
+                        let pr_len = length(vec2<f32>(px, py));
+                        let r_cl = min(pr_len, half_w);
+                        let sd = select(0.0, r_cl / pr_len, pr_len > 1e-5);
+                        diff_pt = pos_inv_r2.xyz + (l_right * px + l_up * py) * sd;
+                    } else {
+                        let tx = clamp(dot(rel, l_right), -half_w, half_w);
+                        diff_pt = pos_inv_r2.xyz + l_right * tx;
+                    }
+                    let to_diff = diff_pt - in.world_pos;
+                    let d_dist_sq = dot(to_diff, to_diff);
+                    let d_r2 = d_dist_sq * pos_inv_r2.w;
+                    let d_ndl_raw = dot(n, to_diff);
+                    if (d_r2 >= 1.0 || d_dist_sq <= 1e-8 || d_ndl_raw <= 0.0) {
+                        continue;
+                    }
+                    let d_inv = inverseSqrt(d_dist_sq);
+                    let pl_d = to_diff * d_inv;
+                    let pn_dot_l = d_ndl_raw * d_inv;
+                    var side_atten = 1.0;
+                    if (area_shape != 3u) {
+                        let face_cos = dot(-pl_d, l_fwd);
+                        side_atten = select(max(face_cos, 0.0), abs(face_cos), two_sided);
+                        if (side_atten <= 1e-4) {
+                            continue;
+                        }
+                    }
+                    let win = max(1.0 - d_r2 * d_r2, 0.0);
+                    let area_gain = clamp(1.0 + (half_w * half_h) * 0.35, 1.0, 4.0);
+                    let atten = ((win * win) / (d_dist_sq + 1.0)) * side_atten * area_gain;
+                    var l_shadow = 1.0;
+                    if (receive_shadows && shadow_slot > 0u) {
+                        l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, max(dot(n_geom, pl_d), 0.0));
+                    }
+                    if (l_shadow <= 1e-4) {
+                        continue;
+                    }
+                    let r_vec = reflect(-v, n);
+                    var spec_pt = diff_pt;
+                    if (area_shape != 3u) {
+                        let denom = dot(r_vec, l_fwd);
+                        if (abs(denom) > 1e-4) {
+                            let t_hit = dot(pos_inv_r2.xyz - in.world_pos, l_fwd) / denom;
+                            if (t_hit > 0.0) {
+                                let hp = in.world_pos + r_vec * t_hit - pos_inv_r2.xyz;
+                                if (area_shape == 1u) {
+                                    let sx = clamp(dot(hp, l_right), -half_w, half_w);
+                                    let sy = clamp(dot(hp, l_up), -half_h, half_h);
+                                    spec_pt = pos_inv_r2.xyz + l_right * sx + l_up * sy;
+                                } else {
+                                    let sx = dot(hp, l_right);
+                                    let sy = dot(hp, l_up);
+                                    let sl = length(vec2<f32>(sx, sy));
+                                    let sd = select(0.0, min(sl, half_w) / sl, sl > 1e-5);
+                                    spec_pt = pos_inv_r2.xyz + (l_right * sx + l_up * sy) * sd;
+                                }
+                            }
+                        }
+                    } else {
+                        let seg_a = pos_inv_r2.xyz - l_right * half_w;
+                        let seg_b = pos_inv_r2.xyz + l_right * half_w;
+                        let l0 = seg_a - in.world_pos;
+                        let ld = seg_b - seg_a;
+                        let r_dot_ld = dot(r_vec, ld);
+                        let t_num = dot(r_vec, l0) * r_dot_ld - dot(l0, ld);
+                        let t_den = max(dot(ld, ld) - r_dot_ld * r_dot_ld, 1e-5);
+                        let t_seg = clamp(t_num / t_den, 0.0, 1.0);
+                        spec_pt = seg_a + ld * t_seg;
+                    }
+                    let to_spec = spec_pt - in.world_pos;
+                    let s_len = max(length(to_spec), 1e-4);
+                    let pl_s = to_spec / s_len;
+                    let pn_dot_ls = max(dot(n, pl_s), 0.001);
+                    let light_rad = select(max(half_w, half_h) * 0.5, half_h, area_shape == 3u);
+                    let a_prime = clamp(a + light_rad / (2.0 * s_len), 0.02, 1.0);
+                    let norm_a = a / a_prime;
+                    let spec_norm = norm_a * norm_a * spec_scale;
+                    let ph = normalize(v + pl_s);
+                    let pn_dot_h = max(dot(n, ph), 0.0);
+                    let pv_dot_h = max(dot(v, ph), 0.0);
+                    let pd = d_ggx(pn_dot_h, a_prime);
+                    let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_ls, a_prime);
+                    let pf = f_schlick(pv_dot_h, f0);
+                    let pspec = (pd * pvis) * pf * energy_comp * spec_norm;
+                    let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
+                    direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
+                    continue;
+                }
                 let to_light = pos_inv_r2.xyz - in.world_pos;
                 let dist_sq = dot(to_light, to_light);
                 let r2 = dist_sq * pos_inv_r2.w;
@@ -1356,11 +1492,6 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let inv_dist = inverseSqrt(dist_sq);
                 let pl = to_light * inv_dist;
                 let pn_dot_l = n_dot_to * inv_dist;
-                let col_flags = scene.point_lights_color_int[li];
-                let flags = bitcast<u32>(col_flags.w);
-                let kind = flags & 3u;
-                let shadow_slot = (flags >> 2u) & 31u;
-                let dir_scale = scene.point_lights_dir_cos_outer[li];
                 var spot_atten = 1.0;
                 if (kind == 1u && dir_scale.w > 0.0) {
                     let cos_theta = dot(-pl, dir_scale.xyz);
@@ -1448,10 +1579,60 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     let r_dir = reflect(-v, n);
-    let prefiltered = max(
+    var prefiltered = max(
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
+    var irradiance = eval_sh_irradiance(n) * 0.16;
+    let probe_count = min(scene.probe_counts.x, 8u);
+    if (probe_count > 0u) {
+        for (var pi: u32 = 0u; pi < probe_count; pi = pi + 1u) {
+            let p_pos_int = scene.probe_pos_intensity[pi];
+            let p_ext_bld = scene.probe_extents_blend[pi];
+            let margin = p_ext_bld.xyz - abs(in.world_pos - p_pos_int.xyz);
+            let min_margin = min(margin.x, min(margin.y, margin.z));
+            if (min_margin <= 0.0) {
+                continue;
+            }
+            let w_p = clamp(min_margin / max(p_ext_bld.w, 0.05), 0.0, 1.0);
+            let w_smooth = w_p * w_p * (3.0 - 2.0 * w_p);
+            let p_sky_f = scene.probe_sky_flags[pi];
+            let p_gnd = scene.probe_ground_pad[pi].xyz;
+            let p_flags = bitcast<u32>(p_sky_f.w);
+            let use_box = (p_flags & 1u) != 0u;
+            let is_interior = (p_flags & 2u) != 0u;
+            var probe_r = r_dir;
+            if (use_box) {
+                let bmin = p_pos_int.xyz - p_ext_bld.xyz;
+                let bmax = p_pos_int.xyz + p_ext_bld.xyz;
+                let safe_r = select(r_dir, vec3<f32>(1e-5), abs(r_dir) < vec3<f32>(1e-5));
+                let t1 = (bmax - in.world_pos) / safe_r;
+                let t2 = (bmin - in.world_pos) / safe_r;
+                let tmax = max(t1, t2);
+                let t_hit = min(tmax.x, min(tmax.y, tmax.z));
+                let hit_w = in.world_pos + r_dir * max(t_hit, 0.0);
+                probe_r = normalize(hit_w - p_pos_int.xyz);
+            }
+            let up_f = clamp(probe_r.y * 0.5 + 0.5, 0.0, 1.0);
+            let local_grad = mix(p_gnd, p_sky_f.xyz, up_f);
+            let local_diff = mix(p_gnd, p_sky_f.xyz, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+            if (is_interior) {
+                let p_spec = local_grad * p_pos_int.w;
+                let p_irr = local_diff * (p_pos_int.w * 0.85);
+                prefiltered = mix(prefiltered, p_spec, w_smooth);
+                irradiance = mix(irradiance, p_irr, w_smooth);
+            } else {
+                let box_env = max(
+                    textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(probe_r), rough * 4.0).rgb,
+                    vec3<f32>(0.0),
+                );
+                let p_spec = mix(box_env, local_grad, 0.25) * p_pos_int.w;
+                let p_irr = mix(irradiance, local_diff * 0.85, 0.35) * p_pos_int.w;
+                prefiltered = mix(prefiltered, p_spec, w_smooth);
+                irradiance = mix(irradiance, p_irr, w_smooth);
+            }
+        }
+    }
     let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
     let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
     let gf_x2 = gf_x * gf_x;
@@ -1469,8 +1650,6 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
     let horizon_occ = horiz_r * horiz_r;
     var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
-
-    var irradiance = eval_sh_irradiance(n) * 0.16;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
 
@@ -1779,6 +1958,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 struct ObjectPushConstants {
@@ -2410,6 +2594,117 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 bits = bits & (bits - 1u);
                 let li = base_idx + bit;
                 let pos_inv_r2 = scene.point_lights_pos_range[li];
+                let col_flags = scene.point_lights_color_int[li];
+                let flags = bitcast<u32>(col_flags.w);
+                let kind = flags & 3u;
+                let shadow_slot = (flags >> 2u) & 31u;
+                let dir_scale = scene.point_lights_dir_cos_outer[li];
+                if (kind == 2u) {
+                    let l_fwd = dir_scale.xyz;
+                    let half_w = max(dir_scale.w, 0.02);
+                    let sp = scene.point_lights_spot_params[li];
+                    let l_right = sp.xyz;
+                    let half_h = max(sp.w, 0.02);
+                    let l_up = normalize(cross(l_fwd, l_right));
+                    let rel = in.world_pos - pos_inv_r2.xyz;
+                    let area_shape = (flags >> 8u) & 3u;
+                    let two_sided = ((flags >> 10u) & 1u) != 0u;
+                    let spec_scale = f32((flags >> 11u) & 255u) * 0.015625;
+                    var diff_pt = pos_inv_r2.xyz;
+                    if (area_shape == 1u) {
+                        let cx = clamp(dot(rel, l_right), -half_w, half_w);
+                        let cy = clamp(dot(rel, l_up), -half_h, half_h);
+                        diff_pt = pos_inv_r2.xyz + l_right * cx + l_up * cy;
+                    } else if (area_shape == 2u) {
+                        let px = dot(rel, l_right);
+                        let py = dot(rel, l_up);
+                        let pr_len = length(vec2<f32>(px, py));
+                        let r_cl = min(pr_len, half_w);
+                        let sd = select(0.0, r_cl / pr_len, pr_len > 1e-5);
+                        diff_pt = pos_inv_r2.xyz + (l_right * px + l_up * py) * sd;
+                    } else {
+                        let tx = clamp(dot(rel, l_right), -half_w, half_w);
+                        diff_pt = pos_inv_r2.xyz + l_right * tx;
+                    }
+                    let to_diff = diff_pt - in.world_pos;
+                    let d_dist_sq = dot(to_diff, to_diff);
+                    let d_r2 = d_dist_sq * pos_inv_r2.w;
+                    let d_ndl_raw = dot(n, to_diff);
+                    if (d_r2 >= 1.0 || d_dist_sq <= 1e-8 || d_ndl_raw <= 0.0) {
+                        continue;
+                    }
+                    let d_inv = inverseSqrt(d_dist_sq);
+                    let pl_d = to_diff * d_inv;
+                    let pn_dot_l = d_ndl_raw * d_inv;
+                    var side_atten = 1.0;
+                    if (area_shape != 3u) {
+                        let face_cos = dot(-pl_d, l_fwd);
+                        side_atten = select(max(face_cos, 0.0), abs(face_cos), two_sided);
+                        if (side_atten <= 1e-4) {
+                            continue;
+                        }
+                    }
+                    let win = max(1.0 - d_r2 * d_r2, 0.0);
+                    let area_gain = clamp(1.0 + (half_w * half_h) * 0.35, 1.0, 4.0);
+                    let atten = ((win * win) / (d_dist_sq + 1.0)) * side_atten * area_gain;
+                    var l_shadow = 1.0;
+                    if (receive_shadows && shadow_slot > 0u) {
+                        l_shadow = sample_local_shadow(shadow_slot - 1u, kind, in.world_pos, pos_inv_r2.xyz, n_geom, max(dot(n_geom, pl_d), 0.0));
+                    }
+                    if (l_shadow <= 1e-4) {
+                        continue;
+                    }
+                    let r_vec = reflect(-v, n);
+                    var spec_pt = diff_pt;
+                    if (area_shape != 3u) {
+                        let denom = dot(r_vec, l_fwd);
+                        if (abs(denom) > 1e-4) {
+                            let t_hit = dot(pos_inv_r2.xyz - in.world_pos, l_fwd) / denom;
+                            if (t_hit > 0.0) {
+                                let hp = in.world_pos + r_vec * t_hit - pos_inv_r2.xyz;
+                                if (area_shape == 1u) {
+                                    let sx = clamp(dot(hp, l_right), -half_w, half_w);
+                                    let sy = clamp(dot(hp, l_up), -half_h, half_h);
+                                    spec_pt = pos_inv_r2.xyz + l_right * sx + l_up * sy;
+                                } else {
+                                    let sx = dot(hp, l_right);
+                                    let sy = dot(hp, l_up);
+                                    let sl = length(vec2<f32>(sx, sy));
+                                    let sd = select(0.0, min(sl, half_w) / sl, sl > 1e-5);
+                                    spec_pt = pos_inv_r2.xyz + (l_right * sx + l_up * sy) * sd;
+                                }
+                            }
+                        }
+                    } else {
+                        let seg_a = pos_inv_r2.xyz - l_right * half_w;
+                        let seg_b = pos_inv_r2.xyz + l_right * half_w;
+                        let l0 = seg_a - in.world_pos;
+                        let ld = seg_b - seg_a;
+                        let r_dot_ld = dot(r_vec, ld);
+                        let t_num = dot(r_vec, l0) * r_dot_ld - dot(l0, ld);
+                        let t_den = max(dot(ld, ld) - r_dot_ld * r_dot_ld, 1e-5);
+                        let t_seg = clamp(t_num / t_den, 0.0, 1.0);
+                        spec_pt = seg_a + ld * t_seg;
+                    }
+                    let to_spec = spec_pt - in.world_pos;
+                    let s_len = max(length(to_spec), 1e-4);
+                    let pl_s = to_spec / s_len;
+                    let pn_dot_ls = max(dot(n, pl_s), 0.001);
+                    let light_rad = select(max(half_w, half_h) * 0.5, half_h, area_shape == 3u);
+                    let a_prime = clamp(a + light_rad / (2.0 * s_len), 0.02, 1.0);
+                    let norm_a = a / a_prime;
+                    let spec_norm = norm_a * norm_a * spec_scale;
+                    let ph = normalize(v + pl_s);
+                    let pn_dot_h = max(dot(n, ph), 0.0);
+                    let pv_dot_h = max(dot(v, ph), 0.0);
+                    let pd = d_ggx(pn_dot_h, a_prime);
+                    let pvis = v_smith_ggx_correlated(n_dot_v, pn_dot_ls, a_prime);
+                    let pf = f_schlick(pv_dot_h, f0);
+                    let pspec = (pd * pvis) * pf * energy_comp * spec_norm;
+                    let pdiff = (vec3<f32>(1.0) - pf) * diff_base;
+                    direct = direct + (pdiff + pspec) * (col_flags.xyz * (atten * pn_dot_l * l_shadow));
+                    continue;
+                }
                 let to_light = pos_inv_r2.xyz - in.world_pos;
                 let dist_sq = dot(to_light, to_light);
                 let r2 = dist_sq * pos_inv_r2.w;
@@ -2420,11 +2715,6 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
                 let inv_dist = inverseSqrt(dist_sq);
                 let pl = to_light * inv_dist;
                 let pn_dot_l = n_dot_to * inv_dist;
-                let col_flags = scene.point_lights_color_int[li];
-                let flags = bitcast<u32>(col_flags.w);
-                let kind = flags & 3u;
-                let shadow_slot = (flags >> 2u) & 31u;
-                let dir_scale = scene.point_lights_dir_cos_outer[li];
                 var spot_atten = 1.0;
                 if (kind == 1u && dir_scale.w > 0.0) {
                     let cos_theta = dot(-pl, dir_scale.xyz);
@@ -2512,10 +2802,60 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     }
 
     let r_dir = reflect(-v, n);
-    let prefiltered = max(
+    var prefiltered = max(
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
     );
+    var irradiance = eval_sh_irradiance(n) * 0.16;
+    let probe_count = min(scene.probe_counts.x, 8u);
+    if (probe_count > 0u) {
+        for (var pi: u32 = 0u; pi < probe_count; pi = pi + 1u) {
+            let p_pos_int = scene.probe_pos_intensity[pi];
+            let p_ext_bld = scene.probe_extents_blend[pi];
+            let margin = p_ext_bld.xyz - abs(in.world_pos - p_pos_int.xyz);
+            let min_margin = min(margin.x, min(margin.y, margin.z));
+            if (min_margin <= 0.0) {
+                continue;
+            }
+            let w_p = clamp(min_margin / max(p_ext_bld.w, 0.05), 0.0, 1.0);
+            let w_smooth = w_p * w_p * (3.0 - 2.0 * w_p);
+            let p_sky_f = scene.probe_sky_flags[pi];
+            let p_gnd = scene.probe_ground_pad[pi].xyz;
+            let p_flags = bitcast<u32>(p_sky_f.w);
+            let use_box = (p_flags & 1u) != 0u;
+            let is_interior = (p_flags & 2u) != 0u;
+            var probe_r = r_dir;
+            if (use_box) {
+                let bmin = p_pos_int.xyz - p_ext_bld.xyz;
+                let bmax = p_pos_int.xyz + p_ext_bld.xyz;
+                let safe_r = select(r_dir, vec3<f32>(1e-5), abs(r_dir) < vec3<f32>(1e-5));
+                let t1 = (bmax - in.world_pos) / safe_r;
+                let t2 = (bmin - in.world_pos) / safe_r;
+                let tmax = max(t1, t2);
+                let t_hit = min(tmax.x, min(tmax.y, tmax.z));
+                let hit_w = in.world_pos + r_dir * max(t_hit, 0.0);
+                probe_r = normalize(hit_w - p_pos_int.xyz);
+            }
+            let up_f = clamp(probe_r.y * 0.5 + 0.5, 0.0, 1.0);
+            let local_grad = mix(p_gnd, p_sky_f.xyz, up_f);
+            let local_diff = mix(p_gnd, p_sky_f.xyz, clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+            if (is_interior) {
+                let p_spec = local_grad * p_pos_int.w;
+                let p_irr = local_diff * (p_pos_int.w * 0.85);
+                prefiltered = mix(prefiltered, p_spec, w_smooth);
+                irradiance = mix(irradiance, p_irr, w_smooth);
+            } else {
+                let box_env = max(
+                    textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(probe_r), rough * 4.0).rgb,
+                    vec3<f32>(0.0),
+                );
+                let p_spec = mix(box_env, local_grad, 0.25) * p_pos_int.w;
+                let p_irr = mix(irradiance, local_diff * 0.85, 0.35) * p_pos_int.w;
+                prefiltered = mix(prefiltered, p_spec, w_smooth);
+                irradiance = mix(irradiance, p_irr, w_smooth);
+            }
+        }
+    }
     let f_env_base = f0 * dfg.x + vec3<f32>(dfg.y);
     let gf_x = clamp(1.0 - n_dot_v, 0.0, 1.0);
     let gf_x2 = gf_x * gf_x;
@@ -2533,8 +2873,6 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let horiz_r = clamp(1.0 + dot(r_dir, n_geom), 0.0, 1.0);
     let horizon_occ = horiz_r * horiz_r;
     var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
-
-    var irradiance = eval_sh_irradiance(n) * 0.16;
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
     let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
 
@@ -2581,6 +2919,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 struct ObjectPushConstants {
@@ -2660,6 +3003,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 struct LocalShadowUniform {
@@ -2753,6 +3101,11 @@ struct SceneUniform {
     camera_velocity: vec4<f32>,
     screen_size: vec4<f32>,
     light_tile_masks: array<vec4<u32>, 72>,
+    probe_counts: vec4<u32>,
+    probe_pos_intensity: array<vec4<f32>, 8>,
+    probe_extents_blend: array<vec4<f32>, 8>,
+    probe_sky_flags: array<vec4<f32>, 8>,
+    probe_ground_pad: array<vec4<f32>, 8>,
 };
 
 struct LocalShadowUniform {

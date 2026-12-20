@@ -4022,6 +4022,39 @@ impl StudioHost {
                     shadow_bias: node.light.shadow_bias,
                     shadow_range: node.light.shadow_distance.min(node.light.range),
                     shadow_resolution: node.light.shadow_resolution,
+                    ..LiveLight::default()
+                });
+            } else if node.kind == NodeKind::AreaLight && node.light.enabled {
+                let wt = self.ui.scene.world_transform(node.id);
+                let direction = spot_direction_from_euler(wt.rotation_deg);
+                let area_right = bbe_editor_ui::model::rotate_vec_by_euler_deg(wt.rotation_deg, [1.0, 0.0, 0.0]);
+                let area_shape: u8 = match node.area_light.shape {
+                    bbe_editor_ui::model::AreaLightShape::Rectangle => 1,
+                    bbe_editor_ui::model::AreaLightShape::Disk => 2,
+                    bbe_editor_ui::model::AreaLightShape::Tube => 3,
+                };
+                params.lights.push(LiveLight {
+                    id: node.id as u64,
+                    position: wt.position,
+                    color: node.light.color,
+                    intensity: node.light.intensity.max(0.0),
+                    range: node.light.range.max(0.5),
+                    direction,
+                    spot_angle_deg: 0.0,
+                    inner_cone_cos: 0.0,
+                    is_lite: false,
+                    cast_shadows: node.light.cast_shadows
+                        && self.ui.settings.shadow_enabled
+                        && self.ui.project_settings.shadows_enabled,
+                    shadow_bias: node.light.shadow_bias,
+                    shadow_range: node.light.shadow_distance.min(node.light.range),
+                    shadow_resolution: node.light.shadow_resolution,
+                    area_shape,
+                    area_width: (node.area_light.width.abs() * wt.scale[0].abs()).max(0.1),
+                    area_height: (node.area_light.height.abs() * wt.scale[2].abs()).max(0.05),
+                    area_two_sided: node.area_light.two_sided,
+                    area_specular_scale: node.area_light.specular_scale.clamp(0.0, 3.98),
+                    area_right,
                 });
             }
         }

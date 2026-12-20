@@ -2120,6 +2120,18 @@ impl AreaLightShape {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_probe_sky_tint() -> [f32; 3] {
+    [0.72, 0.84, 1.0]
+}
+
+fn default_probe_ground_tint() -> [f32; 3] {
+    [0.24, 0.23, 0.22]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AreaLightProps {
@@ -2128,6 +2140,8 @@ pub struct AreaLightProps {
     pub height: f32,
     pub two_sided: bool,
     pub specular_scale: f32,
+    #[serde(default = "default_true")]
+    pub show_fixture: bool,
 }
 
 impl Default for AreaLightProps {
@@ -2138,6 +2152,7 @@ impl Default for AreaLightProps {
             height: 1.0,
             two_sided: false,
             specular_scale: 1.0,
+            show_fixture: true,
         }
     }
 }
@@ -2149,7 +2164,7 @@ pub struct ReflectionProbeProps {
     pub box_size: [f32; 3],
     #[serde(default = "default_one")]
     pub intensity: f32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub box_projection: bool,
     #[serde(default)]
     pub interior: bool,
@@ -2159,6 +2174,12 @@ pub struct ReflectionProbeProps {
     pub resolution: u16,
     #[serde(default = "default_probe_blend_distance")]
     pub blend_distance: f32,
+    #[serde(default = "default_true")]
+    pub show_preview: bool,
+    #[serde(default = "default_probe_sky_tint")]
+    pub sky_tint: [f32; 3],
+    #[serde(default = "default_probe_ground_tint")]
+    pub ground_tint: [f32; 3],
 }
 
 impl Default for ReflectionProbeProps {
@@ -2166,11 +2187,14 @@ impl Default for ReflectionProbeProps {
         Self {
             box_size: default_probe_box_size(),
             intensity: default_one(),
-            box_projection: false,
+            box_projection: true,
             interior: false,
             update_mode: 0,
             resolution: default_probe_resolution(),
             blend_distance: default_probe_blend_distance(),
+            show_preview: true,
+            sky_tint: default_probe_sky_tint(),
+            ground_tint: default_probe_ground_tint(),
         }
     }
 }
@@ -6304,7 +6328,7 @@ pub(crate) fn quat_to_euler_yxz_deg(q: [f32; 4]) -> [f32; 3] {
     ]
 }
 
-pub(crate) fn rotate_vec_by_euler_deg(rot_deg: [f32; 3], v: [f32; 3]) -> [f32; 3] {
+pub fn rotate_vec_by_euler_deg(rot_deg: [f32; 3], v: [f32; 3]) -> [f32; 3] {
     quat_rotate_vec(euler_yxz_deg_to_quat(rot_deg), v)
 }
 

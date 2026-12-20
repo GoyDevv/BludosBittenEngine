@@ -262,6 +262,169 @@ pub fn render_world_window(
                             }
                         }
 
+                        let selected_area = studio
+                            .selected_node_id
+                            .and_then(|id| studio.scene.node_by_id(id))
+                            .filter(|n| n.kind == NodeKind::AreaLight)
+                            .map(|n| n.id);
+                        if let Some(aid) = selected_area {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("AREA LIGHT")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            let mut a_changed = false;
+                            if let Some(an) = studio.scene.node_by_id_mut(aid) {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (lbl, shp, w, h, col, inten, two_s) in [
+                                        ("Softbox", crate::model::AreaLightShape::Rectangle, 2.4_f32, 1.4_f32, [1.0_f32, 0.96, 0.90], 3.2_f32, false),
+                                        ("Ring", crate::model::AreaLightShape::Disk, 1.8, 1.8, [0.95, 0.98, 1.0], 3.6, false),
+                                        ("Neon Tube", crate::model::AreaLightShape::Tube, 3.2, 0.16, [0.20, 0.85, 1.0], 4.0, true),
+                                        ("Ceiling", crate::model::AreaLightShape::Rectangle, 4.5, 2.5, [1.0, 0.98, 0.95], 2.5, false),
+                                    ] {
+                                        if ui.small_button(lbl).clicked() {
+                                            an.area_light.shape = shp;
+                                            an.area_light.width = w;
+                                            an.area_light.height = h;
+                                            an.area_light.two_sided = two_s;
+                                            an.light.color = col;
+                                            an.light.intensity = inten;
+                                            a_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    for shp in [
+                                        crate::model::AreaLightShape::Rectangle,
+                                        crate::model::AreaLightShape::Disk,
+                                        crate::model::AreaLightShape::Tube,
+                                    ] {
+                                        let active = an.area_light.shape == shp;
+                                        if ui.selectable_label(active, shp.label()).clicked() {
+                                            an.area_light.shape = shp;
+                                            a_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Size").size(10.0).color(Palette::TEXT_MUTED));
+                                    a_changed |= ui
+                                        .add(egui::DragValue::new(&mut an.area_light.width).speed(0.05).range(0.1..=30.0).prefix("W "))
+                                        .changed();
+                                    a_changed |= ui
+                                        .add(egui::DragValue::new(&mut an.area_light.height).speed(0.05).range(0.05..=30.0).prefix("H "))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Power").size(10.0).color(Palette::TEXT_MUTED));
+                                    a_changed |= ui
+                                        .add(egui::Slider::new(&mut an.light.intensity, 0.0..=16.0))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Range").size(10.0).color(Palette::TEXT_MUTED));
+                                    a_changed |= ui
+                                        .add(egui::Slider::new(&mut an.light.range, 0.5..=80.0).suffix("m"))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Spec").size(10.0).color(Palette::TEXT_MUTED));
+                                    a_changed |= ui
+                                        .add(egui::Slider::new(&mut an.area_light.specular_scale, 0.0..=3.5))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Color").size(10.0).color(Palette::TEXT_MUTED));
+                                    a_changed |= ui.color_edit_button_rgb(&mut an.light.color).changed();
+                                    a_changed |= ui.checkbox(&mut an.area_light.two_sided, "2-Sided").changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    a_changed |= ui.checkbox(&mut an.area_light.show_fixture, "Fixture").changed();
+                                    a_changed |= ui.checkbox(&mut an.light.cast_shadows, "Shadows").changed();
+                                });
+                            }
+                            if a_changed {
+                                studio.dirty = true;
+                                studio.bump_scene_revision();
+                            }
+                        }
+
+                        let selected_probe = studio
+                            .selected_node_id
+                            .and_then(|id| studio.scene.node_by_id(id))
+                            .filter(|n| n.kind == NodeKind::ReflectionProbe)
+                            .map(|n| n.id);
+                        if let Some(pid) = selected_probe {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("REFLECTION PROBE")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            let mut p_changed = false;
+                            if let Some(pn) = studio.scene.node_by_id_mut(pid) {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (lbl, box_proj, intr, inten, sky, gnd) in [
+                                        ("Outdoor", true, false, 1.0_f32, [0.72_f32, 0.84, 1.0], [0.24_f32, 0.23, 0.22]),
+                                        ("Interior", true, true, 1.15, [0.88, 0.85, 0.80], [0.18, 0.16, 0.14]),
+                                        ("Chrome", true, false, 1.6, [0.92, 0.96, 1.0], [0.12, 0.14, 0.18]),
+                                        ("Warm Room", true, true, 1.2, [1.0, 0.82, 0.62], [0.26, 0.16, 0.10]),
+                                    ] {
+                                        if ui.small_button(lbl).clicked() {
+                                            pn.reflection_probe.box_projection = box_proj;
+                                            pn.reflection_probe.interior = intr;
+                                            pn.reflection_probe.intensity = inten;
+                                            pn.reflection_probe.sky_tint = sky;
+                                            pn.reflection_probe.ground_tint = gnd;
+                                            p_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Box").size(10.0).color(Palette::TEXT_MUTED));
+                                    p_changed |= ui
+                                        .add(egui::DragValue::new(&mut pn.reflection_probe.box_size[0]).speed(0.1).range(0.5..=200.0).prefix("X "))
+                                        .changed();
+                                    p_changed |= ui
+                                        .add(egui::DragValue::new(&mut pn.reflection_probe.box_size[1]).speed(0.1).range(0.5..=200.0).prefix("Y "))
+                                        .changed();
+                                    p_changed |= ui
+                                        .add(egui::DragValue::new(&mut pn.reflection_probe.box_size[2]).speed(0.1).range(0.5..=200.0).prefix("Z "))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Intensity").size(10.0).color(Palette::TEXT_MUTED));
+                                    p_changed |= ui
+                                        .add(egui::Slider::new(&mut pn.reflection_probe.intensity, 0.0..=4.0))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Blend").size(10.0).color(Palette::TEXT_MUTED));
+                                    p_changed |= ui
+                                        .add(egui::Slider::new(&mut pn.reflection_probe.blend_distance, 0.05..=15.0).suffix("m"))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    p_changed |= ui.checkbox(&mut pn.reflection_probe.box_projection, "Box Proj").changed();
+                                    p_changed |= ui.checkbox(&mut pn.reflection_probe.interior, "Interior").changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    p_changed |= ui.checkbox(&mut pn.reflection_probe.show_preview, "Preview").changed();
+                                    ui.label(RichText::new("Sky").size(10.0).color(Palette::TEXT_MUTED));
+                                    p_changed |= ui.color_edit_button_rgb(&mut pn.reflection_probe.sky_tint).changed();
+                                    ui.label(RichText::new("Gnd").size(10.0).color(Palette::TEXT_MUTED));
+                                    p_changed |= ui.color_edit_button_rgb(&mut pn.reflection_probe.ground_tint).changed();
+                                });
+                            }
+                            if p_changed {
+                                studio.dirty = true;
+                                studio.bump_scene_revision();
+                            }
+                        }
+
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("WORLD NODES")

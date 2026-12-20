@@ -197,6 +197,12 @@ pub struct LiveLight {
     pub shadow_bias: f32,
     pub shadow_range: f32,
     pub shadow_resolution: u16,
+    pub area_shape: u8,
+    pub area_width: f32,
+    pub area_height: f32,
+    pub area_two_sided: bool,
+    pub area_specular_scale: f32,
+    pub area_right: [f32; 3],
 }
 
 impl Default for LiveLight {
@@ -215,6 +221,41 @@ impl Default for LiveLight {
             shadow_bias: 0.002,
             shadow_range: 0.0,
             shadow_resolution: 512,
+            area_shape: 0,
+            area_width: 2.0,
+            area_height: 1.0,
+            area_two_sided: false,
+            area_specular_scale: 1.0,
+            area_right: [1.0, 0.0, 0.0],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveReflectionProbe {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub box_size: [f32; 3],
+    pub intensity: f32,
+    pub box_projection: bool,
+    pub interior: bool,
+    pub blend_distance: f32,
+    pub sky_color: [f32; 3],
+    pub ground_color: [f32; 3],
+}
+
+impl Default for LiveReflectionProbe {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            position: [0.0, 2.0, 0.0],
+            box_size: [10.0, 6.0, 10.0],
+            intensity: 1.0,
+            box_projection: true,
+            interior: false,
+            blend_distance: 1.5,
+            sky_color: [0.65, 0.78, 0.95],
+            ground_color: [0.22, 0.21, 0.20],
         }
     }
 }

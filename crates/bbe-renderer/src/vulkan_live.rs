@@ -6,7 +6,7 @@ use crate::gizmo_mesh::{
     build_scale_gizmo_oriented, build_translate_gizmo_oriented,
 };
 use crate::mesh::{
-    AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, MaterialCullMode, PositionVertex,
+    AttributeVertex, CpuMesh, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
     PrimitiveShape, SkinVertex, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
     srgb_to_linear_rgb,
 };
@@ -60,6 +60,7 @@ const HDR_MIN_EXTENT: u32 = 64;
 const MAX_MATERIAL_SLOTS: usize = 512;
 const MATERIAL_UBO_STRIDE: usize = 256;
 const MAX_LIGHTS: usize = 64;
+const MAX_REFLECTION_PROBES: usize = 8;
 const LIGHT_TILE_COLS: usize = 16;
 const LIGHT_TILE_ROWS: usize = 9;
 const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
@@ -549,6 +550,7 @@ pub struct LiveSceneParams {
     pub object_materials: HashMap<u64, SceneObjectMaterial>,
     pub object_overlay_materials: HashMap<u64, SceneObjectMaterial>,
     pub lights: Vec<LiveLight>,
+    pub reflection_probes: Vec<LiveReflectionProbe>,
     pub camera_fov_deg: f32,
     pub camera_near: f32,
     pub camera_far: f32,
@@ -650,6 +652,7 @@ impl PartialEq for LiveSceneParams {
             && self.object_materials == other.object_materials
             && self.object_overlay_materials == other.object_overlay_materials
             && self.lights == other.lights
+            && self.reflection_probes == other.reflection_probes
             && self.camera_fov_deg == other.camera_fov_deg
             && self.camera_near == other.camera_near
             && self.camera_far == other.camera_far
@@ -748,6 +751,7 @@ impl Default for LiveSceneParams {
             object_materials: HashMap::new(),
             object_overlay_materials: HashMap::new(),
             lights: Vec::new(),
+            reflection_probes: Vec::new(),
             camera_fov_deg: 42.0,
             camera_near: 0.1,
             camera_far: 400.0,
@@ -1280,6 +1284,9 @@ impl LiveSceneParams {
         if let Some(light) = self.lights.iter().find(|l| l.id == id) {
             return Some(light.position);
         }
+        if let Some(probe) = self.reflection_probes.iter().find(|p| p.id == id) {
+            return Some(probe.position);
+        }
         None
     }
 }
@@ -1308,6 +1315,11 @@ struct SceneUniform {
     camera_velocity: [f32; 4],
     screen_size: [f32; 4],
     light_tile_masks: [[u32; 4]; LIGHT_TILE_PACKED],
+    probe_counts: [u32; 4],
+    probe_pos_intensity: [[f32; 4]; MAX_REFLECTION_PROBES],
+    probe_extents_blend: [[f32; 4]; MAX_REFLECTION_PROBES],
+    probe_sky_flags: [[f32; 4]; MAX_REFLECTION_PROBES],
+    probe_ground_pad: [[f32; 4]; MAX_REFLECTION_PROBES],
 }
 
 struct BufferAlloc {
@@ -5027,6 +5039,9 @@ impl VulkanLiveRenderer {
             self.params.playtest_foreground = params.playtest_foreground;
             if self.params.lights != params.lights {
                 self.params.lights.clone_from(&params.lights);
+            }
+            if self.params.reflection_probes != params.reflection_probes {
+                self.params.reflection_probes.clone_from(&params.reflection_probes);
             }
             self.params.volumetric_fog = params.volumetric_fog.clone();
             if self.params.skin_palettes_version != params.skin_palettes_version {
@@ -11457,7 +11472,8 @@ fn build_uniforms_with_local_shadows_into(
         } else {
             Vec3::NEG_Y
         };
-        let is_spot = light.spot_angle_deg > 0.0;
+        let is_area = light.area_shape > 0;
+        let is_spot = !is_area && light.spot_angle_deg > 0.0;
         let (spot_scale, spot_offset, outer_rad) = if is_spot {
             let outer_r = light.spot_angle_deg.clamp(1.0, 89.0).to_radians();
             let cos_outer = outer_r.cos();
@@ -11469,12 +11485,14 @@ fn build_uniforms_with_local_shadows_into(
             let scale = 1.0 / (cos_inner - cos_outer).max(1e-4);
             let offset = -cos_outer * scale;
             (scale, offset, outer_r)
+        } else if is_area {
+            (0.0, 0.0, 65.0_f32.to_radians())
         } else {
             (0.0, 0.0, 0.0)
         };
 
         let mut shadow_slot: u32 = 0;
-        let needed_tiles = if is_spot { 1usize } else { 6usize };
+        let needed_tiles = if is_spot || is_area { 1usize } else { 6usize };
         if params.cast_shadows
             && light.cast_shadows
             && local_shadow_light_count < MAX_LOCAL_SHADOW_LIGHTS
@@ -11494,7 +11512,7 @@ fn build_uniforms_with_local_shadows_into(
             let s_bias = light.shadow_bias.clamp(0.0001, 0.05);
             let light_pos = Vec3::from_array(light.position);
             let base_tile = next_tile_idx;
-            if is_spot {
+            if is_spot || is_area {
                 let tile_res = ((light.shadow_resolution as u32).clamp(128, quad_size) / 16) * 16;
                 let up = if spot_dir.y.abs() > 0.98 {
                     Vec3::Z
@@ -11573,9 +11591,28 @@ fn build_uniforms_with_local_shadows_into(
             local_shadow_light_count += 1;
         }
 
-        let kind_bits: u32 = if is_spot { 1 } else { 0 };
+        let kind_bits: u32 = if is_area {
+            2
+        } else if is_spot {
+            1
+        } else {
+            0
+        };
         let lite_bit: u32 = if light.is_lite { 1 } else { 0 };
-        let flags: u32 = 0x3F80_0000 | (kind_bits & 3) | ((shadow_slot & 31) << 2) | (lite_bit << 7);
+        let area_shape_bits: u32 = if is_area { (light.area_shape as u32) & 3 } else { 0 };
+        let area_two_sided_bit: u32 = if is_area && light.area_two_sided { 1 } else { 0 };
+        let area_spec_q: u32 = if is_area {
+            ((light.area_specular_scale.clamp(0.0, 3.98) * 64.0).round() as u32).min(255)
+        } else {
+            64
+        };
+        let flags: u32 = 0x3F80_0000
+            | (kind_bits & 3)
+            | ((shadow_slot & 31) << 2)
+            | (lite_bit << 7)
+            | (area_shape_bits << 8)
+            | (area_two_sided_bit << 10)
+            | (area_spec_q << 11);
         let intensity_exp = light.intensity.max(0.0) * exposure;
 
         point_lights_pos_range[idx] = [
@@ -11584,7 +11621,27 @@ fn build_uniforms_with_local_shadows_into(
             light.position[2],
             inv_range_sq,
         ];
-        if is_spot {
+        if is_area {
+            let half_w = (light.area_width.abs().max(0.05)) * 0.5;
+            let half_h = (light.area_height.abs().max(0.05)) * 0.5;
+            let br = (range + half_w.max(half_h)).max(0.05);
+            light_cull_spheres[idx] = [
+                light.position[0],
+                light.position[1],
+                light.position[2],
+                1.0 / (br * br),
+            ];
+            let raw_right = Vec3::from_array(light.area_right);
+            let ortho_right = raw_right - spot_dir * raw_right.dot(spot_dir);
+            let area_right = if ortho_right.length_squared() > 1e-6 {
+                ortho_right.normalize()
+            } else {
+                let fallback = if spot_dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+                spot_dir.cross(fallback).normalize()
+            };
+            point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, half_w];
+            point_lights_spot_params[idx] = [area_right.x, area_right.y, area_right.z, half_h];
+        } else if is_spot {
             let pos = Vec3::from_array(light.position);
             let (bound_center, bound_r) = if outer_rad > std::f32::consts::FRAC_PI_4 {
                 (pos + spot_dir * (range * outer_rad.cos()), range * outer_rad.sin())
@@ -11594,8 +11651,12 @@ fn build_uniforms_with_local_shadows_into(
             };
             let br = bound_r.max(0.05);
             light_cull_spheres[idx] = [bound_center.x, bound_center.y, bound_center.z, 1.0 / (br * br)];
+            point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, spot_scale];
+            point_lights_spot_params[idx] = [spot_offset, 0.0, 0.0, 0.0];
         } else {
             light_cull_spheres[idx] = point_lights_pos_range[idx];
+            point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, spot_scale];
+            point_lights_spot_params[idx] = [spot_offset, 0.0, 0.0, 0.0];
         }
         let lin_light_col = srgb_to_linear_rgb(light.color);
         point_lights_color_int[idx] = [
@@ -11604,8 +11665,6 @@ fn build_uniforms_with_local_shadows_into(
             lin_light_col[2] * intensity_exp,
             f32::from_bits(flags),
         ];
-        point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, spot_scale];
-        point_lights_spot_params[idx] = [spot_offset, 0.0, 0.0, 0.0];
     }
 
     let screen_size = [vp_w, vp_h, 1.0 / vp_w, 1.0 / vp_h];
@@ -11657,6 +11716,46 @@ fn build_uniforms_with_local_shadows_into(
         &light_cull_spheres[..total_count],
     );
     let sun_col = cel.active_light_color * exposure;
+    let mut probe_pos_intensity = [[0.0_f32; 4]; MAX_REFLECTION_PROBES];
+    let mut probe_extents_blend = [[0.0_f32; 4]; MAX_REFLECTION_PROBES];
+    let mut probe_sky_flags = [[0.0_f32; 4]; MAX_REFLECTION_PROBES];
+    let mut probe_ground_pad = [[0.0_f32; 4]; MAX_REFLECTION_PROBES];
+    let mut probe_order: Vec<(usize, f32)> = params
+        .reflection_probes
+        .iter()
+        .enumerate()
+        .filter(|(_, pr)| pr.intensity > 0.001)
+        .map(|(i, pr)| {
+            let d = (Vec3::from_array(pr.position) - camera_pos).length_squared();
+            (i, d)
+        })
+        .collect();
+    probe_order.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    probe_order.truncate(MAX_REFLECTION_PROBES);
+    let probe_count = probe_order.len() as u32;
+    for (dst_i, &(src_i, _)) in probe_order.iter().enumerate() {
+        let pr = &params.reflection_probes[src_i];
+        let hx = (pr.box_size[0].abs().max(0.25)) * 0.5;
+        let hy = (pr.box_size[1].abs().max(0.25)) * 0.5;
+        let hz = (pr.box_size[2].abs().max(0.25)) * 0.5;
+        let blend = pr.blend_distance.clamp(0.05, hx.min(hy).min(hz).max(0.05));
+        let pflags: u32 = 0x3F80_0000
+            | u32::from(pr.box_projection)
+            | (u32::from(pr.interior) << 1);
+        let lin_sky = srgb_to_linear_rgb(pr.sky_color);
+        let lin_gnd = srgb_to_linear_rgb(pr.ground_color);
+        probe_pos_intensity[dst_i] = [
+            pr.position[0],
+            pr.position[1],
+            pr.position[2],
+            pr.intensity.clamp(0.0, 8.0),
+        ];
+        probe_extents_blend[dst_i] = [hx, hy, hz, blend];
+        probe_sky_flags[dst_i] = [lin_sky[0], lin_sky[1], lin_sky[2], f32::from_bits(pflags)];
+        probe_ground_pad[dst_i] = [lin_gnd[0], lin_gnd[1], lin_gnd[2], 0.0];
+    }
+    let probe_counts = [probe_count, 0, 0, 0];
+
     let scene_u = SceneUniform {
         view_proj: view_proj_arr,
         light_view_proj: light_view_proj.to_cols_array_2d(),
@@ -11694,6 +11793,11 @@ fn build_uniforms_with_local_shadows_into(
         camera_velocity,
         screen_size,
         light_tile_masks,
+        probe_counts,
+        probe_pos_intensity,
+        probe_extents_blend,
+        probe_sky_flags,
+        probe_ground_pad,
     };
 
     let atmo_params = params.atmosphere_params();
@@ -15338,7 +15442,7 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 5776);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 6304);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -15556,7 +15660,7 @@ mod tests {
 
     #[test]
     fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 5776);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 6304);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -16016,6 +16120,7 @@ mod tests {
                 shadow_bias: 0.003,
                 shadow_range: if i == 0 { 12.0 } else { 0.0 },
                 shadow_resolution: 512,
+            ..Default::default()
             });
         }
         let extent = vk::Extent2D {
@@ -16043,6 +16148,50 @@ mod tests {
         assert!(jobs.len() >= 4 && jobs.len() <= super::MAX_LOCAL_SHADOW_TILES);
         assert!((local_shadow_u.tile_params[0][0] - 0.003).abs() < 1e-6);
         assert!(jobs.iter().all(|j| j.shadow_mode == 1));
+    }
+
+    #[test]
+    fn area_light_and_reflection_probe_pack_into_scene_uniform() {
+        let mut params = LiveSceneParams::default();
+        params.lights.push(super::LiveLight {
+            id: 42,
+            position: [1.0, 4.0, -2.0],
+            color: [1.0, 0.9, 0.8],
+            intensity: 3.0,
+            range: 12.0,
+            direction: [0.0, -1.0, 0.0],
+            area_shape: 1,
+            area_width: 3.0,
+            area_height: 1.5,
+            area_two_sided: true,
+            area_specular_scale: 1.5,
+            area_right: [1.0, 0.0, 0.0],
+            ..super::LiveLight::default()
+        });
+        params.reflection_probes.push(super::LiveReflectionProbe {
+            id: 99,
+            position: [0.0, 2.0, 0.0],
+            box_size: [12.0, 6.0, 12.0],
+            intensity: 1.25,
+            box_projection: true,
+            interior: true,
+            blend_distance: 1.5,
+            sky_color: [0.9, 0.85, 0.8],
+            ground_color: [0.2, 0.18, 0.16],
+        });
+        let (scene_u, _, _, _) = super::build_uniforms_with_local_shadows(&params, vk::Extent2D { width: 1280, height: 720 }, &ShL2::default(), 0, [0.0; 4], true);
+        assert_eq!(scene_u.point_light_count[0], 1);
+        let flags = scene_u.point_lights_color_int[0][3].to_bits();
+        assert_eq!(flags & 3, 2);
+        assert_eq!((flags >> 8) & 3, 1);
+        assert_eq!((flags >> 10) & 1, 1);
+        assert!((scene_u.point_lights_dir_cos_outer[0][3] - 1.5).abs() < 1e-4);
+        assert!((scene_u.point_lights_spot_params[0][3] - 0.75).abs() < 1e-4);
+        assert_eq!(scene_u.probe_counts[0], 1);
+        assert!((scene_u.probe_pos_intensity[0][3] - 1.25).abs() < 1e-4);
+        assert!((scene_u.probe_extents_blend[0][0] - 6.0).abs() < 1e-4);
+        let pflags = scene_u.probe_sky_flags[0][3].to_bits();
+        assert_eq!(pflags & 3, 3);
     }
 
     #[test]
