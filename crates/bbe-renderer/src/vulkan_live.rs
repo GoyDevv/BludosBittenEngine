@@ -1710,6 +1710,12 @@ struct GpuCachedCustomMesh {
     idx_buf: BufferAlloc,
     index_type: vk::IndexType,
     index_count: u32,
+    lod1_idx_buf: Option<BufferAlloc>,
+    lod1_index_type: vk::IndexType,
+    lod1_index_count: u32,
+    lod2_idx_buf: Option<BufferAlloc>,
+    lod2_index_type: vk::IndexType,
+    lod2_index_count: u32,
     outline_vb: Option<BufferAlloc>,
     outline_ib: Option<BufferAlloc>,
     outline_index_type: vk::IndexType,
@@ -1734,6 +1740,9 @@ struct CachedCustomDrawMeta {
     mesh_ib: vk::Buffer,
     mesh_index_type: vk::IndexType,
     mesh_index_count: u32,
+    lod_ib: [vk::Buffer; 3],
+    lod_index_type: [vk::IndexType; 3],
+    lod_index_count: [u32; 3],
 }
 
 struct DeferredCustomMeshDestroy {
@@ -2072,6 +2081,7 @@ pub struct VulkanLiveRenderer {
     cached_batch_slots: [Vec<(usize, Option<usize>)>; FRAMES_IN_FLIGHT],
     cached_custom_meta_rev: Option<(u64, u64, usize)>,
     cached_custom_meta: Vec<Option<CachedCustomDrawMeta>>,
+    custom_lod_state: HashMap<u64, u8>,
     scratch_shadow_custom_draws: Vec<(usize, usize)>,
     scratch_shadow_alpha_custom_draws: Vec<(usize, usize, usize)>,
     synced_custom_meshes_version: u64,
@@ -4832,6 +4842,7 @@ impl VulkanLiveRenderer {
             cached_batch_slots: std::array::from_fn(|_| Vec::new()),
             cached_custom_meta_rev: None,
             cached_custom_meta: Vec::new(),
+            custom_lod_state: HashMap::new(),
             scratch_shadow_custom_draws: Vec::new(),
             scratch_shadow_alpha_custom_draws: Vec::new(),
             synced_custom_meshes_version: u64::MAX,
@@ -6248,6 +6259,37 @@ impl VulkanLiveRenderer {
                                 mesh_ib: cached.idx_buf.buffer,
                                 mesh_index_type: cached.index_type,
                                 mesh_index_count: cached.index_count,
+                                lod_ib: [
+                                    cached.idx_buf.buffer,
+                                    cached
+                                        .lod1_idx_buf
+                                        .as_ref()
+                                        .map(|b| b.buffer)
+                                        .unwrap_or(cached.idx_buf.buffer),
+                                    cached
+                                        .lod2_idx_buf
+                                        .as_ref()
+                                        .map(|b| b.buffer)
+                                        .unwrap_or(cached.idx_buf.buffer),
+                                ],
+                                lod_index_type: [
+                                    cached.index_type,
+                                    if cached.lod1_index_count > 0 {
+                                        cached.lod1_index_type
+                                    } else {
+                                        cached.index_type
+                                    },
+                                    if cached.lod2_index_count > 0 {
+                                        cached.lod2_index_type
+                                    } else {
+                                        cached.index_type
+                                    },
+                                ],
+                                lod_index_count: [
+                                    cached.index_count,
+                                    cached.lod1_index_count,
+                                    cached.lod2_index_count,
+                                ],
                             });
                         }
                     }
@@ -6286,6 +6328,37 @@ impl VulkanLiveRenderer {
             self.custom_bvh = new_bvh;
             self.local_shadow_dirty = true;
             self.shadow_dirty = true;
+        }
+        {
+            let lod_cam_pos = self.params.camera_position();
+            for &(obj_idx, _, _) in &custom_draw_indices {
+                if let Some(meta) = self
+                    .cached_custom_meta
+                    .get_mut(obj_idx)
+                    .and_then(|m| m.as_mut())
+                {
+                    let has_l1 = meta.lod_index_count[1] > 0;
+                    let has_l2 = meta.lod_index_count[2] > 0;
+                    if has_l1 || has_l2 {
+                        let obj = &self.params.objects[obj_idx];
+                        let dist = (meta.center - lod_cam_pos).length();
+                        let prev = self.custom_lod_state.get(&obj.id).copied().unwrap_or(0);
+                        let lod = crate::lod::select_lod_level(
+                            dist,
+                            meta.radius,
+                            obj.lod_bias,
+                            prev,
+                            has_l1,
+                            has_l2,
+                        );
+                        self.custom_lod_state.insert(obj.id, lod);
+                        let li = lod as usize;
+                        meta.mesh_ib = meta.lod_ib[li];
+                        meta.mesh_index_type = meta.lod_index_type[li];
+                        meta.mesh_index_count = meta.lod_index_count[li];
+                    }
+                }
+            }
         }
 
         let mut sel_hash = 0xcbf2_9ce4_8422_2325u64;
@@ -10745,6 +10818,34 @@ fn upload_gpu_custom_mesh(
         &split.indices,
         split.positions.len(),
     )?;
+    let lod_positions: Vec<[f32; 3]> = split.positions.iter().map(|v| v.pos).collect();
+    let generated_lods = crate::lod::generate_mesh_lods(&lod_positions, &split.indices);
+    let (lod1_idx_buf, lod1_index_type, lod1_index_count) =
+        if let Some(ref l1_idx) = generated_lods.lod1 {
+            let (b, t) = create_index_buffer_auto(
+                instance,
+                physical_device,
+                device,
+                l1_idx,
+                split.positions.len(),
+            )?;
+            (Some(b), t, l1_idx.len() as u32)
+        } else {
+            (None, index_type, 0)
+        };
+    let (lod2_idx_buf, lod2_index_type, lod2_index_count) =
+        if let Some(ref l2_idx) = generated_lods.lod2 {
+            let (b, t) = create_index_buffer_auto(
+                instance,
+                physical_device,
+                device,
+                l2_idx,
+                split.positions.len(),
+            )?;
+            (Some(b), t, l2_idx.len() as u32)
+        } else {
+            (None, index_type, 0)
+        };
     let (bounds_min, bounds_max) = compute_mesh_bounds(arc_mesh);
     Ok(GpuCachedCustomMesh {
         pos_buf,
@@ -10753,6 +10854,12 @@ fn upload_gpu_custom_mesh(
         idx_buf,
         index_type,
         index_count: split.indices.len() as u32,
+        lod1_idx_buf,
+        lod1_index_type,
+        lod1_index_count,
+        lod2_idx_buf,
+        lod2_index_type,
+        lod2_index_count,
         outline_vb: None,
         outline_ib: None,
         outline_index_type: vk::IndexType::UINT32,
@@ -10899,6 +11006,12 @@ unsafe fn destroy_gpu_custom_mesh(device: &ash::Device, mesh: &GpuCachedCustomMe
         }
         if let Some(ref ovb) = mesh.outline_vb {
             destroy_buffer(device, ovb);
+        }
+        if let Some(ref l2) = mesh.lod2_idx_buf {
+            destroy_buffer(device, l2);
+        }
+        if let Some(ref l1) = mesh.lod1_idx_buf {
+            destroy_buffer(device, l1);
         }
         if let Some(ref svb) = mesh.skin_vb {
             destroy_buffer(device, svb);

@@ -5,6 +5,7 @@ pub mod egui_pass;
 pub mod gi;
 pub mod gizmo_mesh;
 pub mod gles;
+pub mod lod;
 pub mod mesh;
 pub mod pbr;
 pub mod pbr_shader;
