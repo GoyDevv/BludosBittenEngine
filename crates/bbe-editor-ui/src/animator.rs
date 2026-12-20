@@ -42,6 +42,10 @@ pub struct AnimatorState {
     pub rename_clip_open: bool,
     pub rename_clip_buf: String,
     pub rest_pose_snapshots: std::collections::HashMap<u32, ([f32; 3], [f32; 3], [f32; 3])>,
+    pub crossfade_from_clip: Option<String>,
+    pub crossfade_from_frame: f32,
+    pub crossfade_elapsed: f32,
+    pub crossfade_duration: f32,
 }
 
 impl Default for AnimatorState {
@@ -72,6 +76,10 @@ impl Default for AnimatorState {
             rename_clip_open: false,
             rename_clip_buf: String::new(),
             rest_pose_snapshots: std::collections::HashMap::new(),
+            crossfade_from_clip: None,
+            crossfade_from_frame: 0.0,
+            crossfade_elapsed: 0.0,
+            crossfade_duration: 0.0,
         }
     }
 }
@@ -87,6 +95,32 @@ impl AnimatorState {
         was
     }
 
+    pub fn start_crossfade(&mut self, from_clip: String, from_frame: f32, duration_secs: f32) {
+        if duration_secs > 1e-4 && !from_clip.is_empty() {
+            self.crossfade_from_clip = Some(from_clip);
+            self.crossfade_from_frame = from_frame.max(0.0);
+            self.crossfade_elapsed = 0.0;
+            self.crossfade_duration = duration_secs.clamp(0.01, 5.0);
+        } else {
+            self.clear_crossfade();
+        }
+    }
+
+    pub fn clear_crossfade(&mut self) {
+        self.crossfade_from_clip = None;
+        self.crossfade_from_frame = 0.0;
+        self.crossfade_elapsed = 0.0;
+        self.crossfade_duration = 0.0;
+    }
+
+    pub fn crossfade_weight(&self) -> Option<f32> {
+        if self.crossfade_from_clip.is_none() || self.crossfade_duration <= 1e-4 {
+            return None;
+        }
+        let raw = (self.crossfade_elapsed / self.crossfade_duration).clamp(0.0, 1.0);
+        Some(raw * raw * (3.0 - 2.0 * raw))
+    }
+
     pub fn tick(&mut self, dt_secs: f32, fps: u32, frame_count: u32) -> bool {
         if !self.playing || dt_secs <= 0.0 {
             return false;
@@ -100,6 +134,13 @@ impl AnimatorState {
             } else {
                 self.current_frame = max_f;
                 self.playing = false;
+            }
+        }
+        if self.crossfade_from_clip.is_some() {
+            self.crossfade_from_frame += step;
+            self.crossfade_elapsed += dt_secs;
+            if self.crossfade_elapsed >= self.crossfade_duration {
+                self.clear_crossfade();
             }
         }
         true
@@ -177,6 +218,16 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
         return false;
     };
     let frame = studio.animator.current_frame;
+    let cf_info = studio
+        .animator
+        .crossfade_weight()
+        .and_then(|w| {
+            studio
+                .animator
+                .crossfade_from_clip
+                .as_ref()
+                .map(|c| (c.clone(), studio.animator.crossfade_from_frame, w))
+        });
     let Some((clip_id, samples)) = studio.scene.node_by_id(player_id).and_then(|player| {
         let clip = player
             .animation_player
@@ -186,9 +237,53 @@ pub fn apply_animator_pose_to_scene(studio: &mut BbeStudioUi) -> bool {
             .or_else(|| player.animation_player.clips.first())?;
         let fps = clip.fps.max(1);
         let time_secs = frame / fps as f32;
+        let prev_map: std::collections::HashMap<String, ([f32; 3], [f32; 4], [f32; 3])> =
+            if let Some((ref from_name, from_frame, _)) = cf_info {
+                if let Some(prev_clip) = player
+                    .animation_player
+                    .clips
+                    .iter()
+                    .find(|c| c.name == *from_name || c.id == *from_name)
+                {
+                    let pfps = prev_clip.fps.max(1);
+                    let pmax = prev_clip.frame_count.max(1) as f32;
+                    let ptime = (from_frame % pmax) / pfps as f32;
+                    let mut m = std::collections::HashMap::with_capacity(prev_clip.tracks.len());
+                    for tr in &prev_clip.tracks {
+                        if let Some(sample) = tr.sample_at_time(ptime, pfps) {
+                            m.insert(tr.target_name.clone(), sample);
+                        }
+                    }
+                    m
+                } else {
+                    std::collections::HashMap::new()
+                }
+            } else {
+                std::collections::HashMap::new()
+            };
+        let cf_w = cf_info.as_ref().map(|(_, _, w)| *w).unwrap_or(1.0);
         let mut out: Vec<(Option<u32>, String, [f32; 3], [f32; 4], [f32; 3])> = Vec::new();
         for tr in &clip.tracks {
-            if let Some((pos, rot_q, scl)) = tr.sample_at_time(time_secs, fps) {
+            if let Some((mut pos, mut rot_q, mut scl)) = tr.sample_at_time(time_secs, fps) {
+                if let Some((ppos, prot, pscl)) = prev_map.get(&tr.target_name) {
+                    pos = [
+                        ppos[0] + (pos[0] - ppos[0]) * cf_w,
+                        ppos[1] + (pos[1] - ppos[1]) * cf_w,
+                        ppos[2] + (pos[2] - ppos[2]) * cf_w,
+                    ];
+                    scl = [
+                        pscl[0] + (scl[0] - pscl[0]) * cf_w,
+                        pscl[1] + (scl[1] - pscl[1]) * cf_w,
+                        pscl[2] + (scl[2] - pscl[2]) * cf_w,
+                    ];
+                    let qa = glam::Quat::from_xyzw(prot[0], prot[1], prot[2], prot[3]).normalize();
+                    let mut qb = glam::Quat::from_xyzw(rot_q[0], rot_q[1], rot_q[2], rot_q[3]).normalize();
+                    if qa.dot(qb) < 0.0 {
+                        qb = -qb;
+                    }
+                    let blended = qa.slerp(qb, cf_w).normalize();
+                    rot_q = [blended.x, blended.y, blended.z, blended.w];
+                }
                 out.push((tr.target_node_id, tr.target_name.clone(), pos, rot_q, scl));
             }
         }
@@ -265,6 +360,7 @@ pub fn stop_animator_and_restore_pose(studio: &mut BbeStudioUi) {
     studio.animator.current_frame = 0.0;
     studio.animator.last_evaluated_frame = None;
     studio.animator.last_evaluated_clip_id = None;
+    studio.animator.clear_crossfade();
     studio.animator.dragging_keyframe = None;
 
     let snapshots: Vec<(u32, ([f32; 3], [f32; 3], [f32; 3]))> =
@@ -2289,6 +2385,14 @@ pub fn render_animator_panel(
                 }
                 if let Some(target_clip) = pending_switch_clip {
                     if let Some(player) = studio.scene.node_by_id_mut(player_id) {
+                        let prev = player.animation_player.active_clip.clone();
+                        let blend = player.animation_player.blend_time;
+                        if studio.animator.playing && prev != target_clip && blend > 1e-4 {
+                            let prev_frame = studio.animator.current_frame;
+                            studio.animator.start_crossfade(prev, prev_frame, blend);
+                        } else if prev != target_clip {
+                            studio.animator.clear_crossfade();
+                        }
                         player.animation_player.active_clip = target_clip;
                         studio.animator.current_frame = 0.0;
                         studio.animator.selected_keyframe = None;

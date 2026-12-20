@@ -6058,6 +6058,26 @@ impl StudioHost {
                             }
                         });
                         if let Some(cname) = matched_name {
+                            let prev_clip_and_blend = self.ui.scene.node_by_id(pid).map(|p| {
+                                (
+                                    p.animation_player.active_clip.clone(),
+                                    p.animation_player.blend_time,
+                                )
+                            });
+                            let was_playing = self.ui.animator.playing
+                                && self.playtest_anim_player_id == Some(pid);
+                            let prev_frame = self.ui.animator.current_frame;
+                            if let Some((prev_clip, blend_time)) = prev_clip_and_blend {
+                                if was_playing && prev_clip != cname && blend_time > 1e-4 {
+                                    self.ui.animator.start_crossfade(
+                                        prev_clip,
+                                        prev_frame,
+                                        blend_time,
+                                    );
+                                } else if prev_clip != cname {
+                                    self.ui.animator.clear_crossfade();
+                                }
+                            }
                             if let Some(p) = self.ui.scene.node_by_id_mut(pid) {
                                 p.animation_player.active_clip = cname;
                                 p.animation_player.looping = *looping;

@@ -1,5 +1,8 @@
 #![deny(warnings)]
 
+pub mod graph;
+pub use graph::*;
+
 use bbe_core::{Mat4, Quat, Vec3};
 use std::fmt;
 
@@ -566,7 +569,7 @@ pub fn transform_point_mat3x4(m: &Mat3x4, p: Vec3) -> Vec3 {
     )
 }
 
-fn shortest_slerp(a: Quat, b: Quat, t: f32) -> Quat {
+pub fn shortest_slerp(a: Quat, b: Quat, t: f32) -> Quat {
     let a_norm = a.normalize();
     let mut b_norm = b.normalize();
     if a_norm.dot(b_norm) < 0.0 {
