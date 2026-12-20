@@ -3411,6 +3411,55 @@ impl BbeStudioUi {
                         custom_edges: None,
                     });
                 }
+            } else if node.kind == NodeKind::NavigationRegion3D && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                if !self.playtest_running && node.navigation_region.show_overlay {
+                    let mesh_key = crate::navmesh_ui::navmesh_overlay_key(
+                        node.id,
+                        &node.navigation_region,
+                        wt.position,
+                    );
+                    params.objects.push(LiveSceneObject {
+                        id: node.id as u64,
+                        shape: bbe_renderer::PrimitiveShape::Cube,
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        world_matrix: Some(
+                            glam::Mat4::from_translation(glam::Vec3::from_array(wt.position))
+                                .to_cols_array_2d(),
+                        ),
+                        base_color: [0.18, 0.86, 0.96],
+                        metallic: 0.0,
+                        roughness: 0.9,
+                        emissive: [0.06, 0.28, 0.34],
+                        mesh_path: Some(mesh_key),
+                        opacity: 0.34,
+                        alpha_mode: 2,
+                        alpha_cutoff: 0.5,
+                        cull_mode: bbe_renderer::MaterialCullMode::Disabled,
+                        double_sided: true,
+                        cast_shadows: false,
+                        receive_shadows: false,
+                        transparency: 0.66,
+                        render_layers: node.geometry.render_layers,
+                        skeleton_id: None,
+                        ..LiveSceneObject::default()
+                    });
+                }
+                let nav_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || nav_selected) {
+                    let b = node.navigation_region.bounds_size;
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: [b[0].abs().max(1.0), b[1].abs().max(1.0), b[2].abs().max(1.0)],
+                        shape: 0,
+                        color: [0.22, 0.90, 0.96, 0.82],
+                        custom_edges: None,
+                    });
+                }
             } else if node.kind == NodeKind::FogVolume3D && node.visible {
                 let wt = self.scene.world_transform(node.id);
                 let ex = [

@@ -7,7 +7,7 @@ use egui::{
     CornerRadius, Frame, Margin, Rect, RichText, ScrollArea, Stroke, UiBuilder, vec2,
 };
 
-const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 7] = [
+const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 8] = [
     (NodeKind::Terrain3D, icons::MOUNTAIN, "Terrain3D"),
     (NodeKind::WaterVolume3D, icons::WAVES, "WaterVolume3D"),
     (NodeKind::Spline3D, icons::ACTIVITY, "Spline3D"),
@@ -15,6 +15,7 @@ const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 7] = [
     (NodeKind::ReflectionProbe, icons::ORBIT, "ReflectionProbe"),
     (NodeKind::Decal, icons::LAYERS, "Decal"),
     (NodeKind::FogVolume3D, icons::CLOUD_FOG, "FogVolume3D"),
+    (NodeKind::NavigationRegion3D, icons::COMPASS, "NavigationRegion3D"),
 ];
 
 pub fn render_world_window(
@@ -568,6 +569,82 @@ pub fn render_world_window(
                             }
                         }
 
+                        let selected_nav = studio
+                            .selected_node_id
+                            .and_then(|id| studio.scene.node_by_id(id))
+                            .filter(|n| n.kind == NodeKind::NavigationRegion3D)
+                            .map(|n| n.id);
+                        if let Some(nav_id) = selected_nav {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("NAVIGATION REGION")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            let mut n_changed = false;
+                            if let Some(nav_n) = studio.scene.node_by_id_mut(nav_id) {
+                                ui.horizontal_wrapped(|ui| {
+                                    for preset in crate::navmesh_ui::NavPreset::all() {
+                                        if ui.small_button(preset.label()).clicked() {
+                                            preset.apply(&mut nav_n.navigation_region);
+                                            n_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Bake NavMesh").clicked() {
+                                        nav_n.navigation_region.bake_revision =
+                                            nav_n.navigation_region.bake_revision.wrapping_add(1);
+                                        n_changed = true;
+                                    }
+                                    n_changed |= ui
+                                        .checkbox(&mut nav_n.navigation_region.show_overlay, "Overlay")
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Bounds").size(10.0).color(Palette::TEXT_MUTED));
+                                    n_changed |= ui
+                                        .add(egui::DragValue::new(&mut nav_n.navigation_region.bounds_size[0]).speed(0.5).range(2.0..=256.0).prefix("X "))
+                                        .changed();
+                                    n_changed |= ui
+                                        .add(egui::DragValue::new(&mut nav_n.navigation_region.bounds_size[1]).speed(0.2).range(2.0..=64.0).prefix("Y "))
+                                        .changed();
+                                    n_changed |= ui
+                                        .add(egui::DragValue::new(&mut nav_n.navigation_region.bounds_size[2]).speed(0.5).range(2.0..=256.0).prefix("Z "))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Cell").size(10.0).color(Palette::TEXT_MUTED));
+                                    n_changed |= ui
+                                        .add(egui::Slider::new(&mut nav_n.navigation_region.cell_size, 0.2..=2.0))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Radius").size(10.0).color(Palette::TEXT_MUTED));
+                                    n_changed |= ui
+                                        .add(egui::Slider::new(&mut nav_n.navigation_region.agent_radius, 0.1..=2.0))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Slope").size(10.0).color(Palette::TEXT_MUTED));
+                                    n_changed |= ui
+                                        .add(egui::Slider::new(&mut nav_n.navigation_region.max_slope_deg, 10.0..=75.0))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Climb").size(10.0).color(Palette::TEXT_MUTED));
+                                    n_changed |= ui
+                                        .add(egui::Slider::new(&mut nav_n.navigation_region.max_climb, 0.1..=2.0))
+                                        .changed();
+                                });
+                            }
+                            if n_changed {
+                                studio.dirty = true;
+                                studio.bump_scene_revision();
+                            }
+                        }
+
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("WORLD NODES")
@@ -589,6 +666,7 @@ pub fn render_world_window(
                                         | NodeKind::ReflectionProbe
                                         | NodeKind::Decal
                                         | NodeKind::FogVolume3D
+                                        | NodeKind::NavigationRegion3D
                                 )
                             })
                             .map(|n| (n.id, n.kind, n.name.clone(), n.visible))

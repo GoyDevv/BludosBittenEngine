@@ -1827,6 +1827,8 @@ pub struct NavigationRegion3DProps {
     pub max_climb: f32,
     pub cell_size: f32,
     pub auto_bake: bool,
+    pub show_overlay: bool,
+    pub bake_revision: u32,
 }
 
 impl Default for NavigationRegion3DProps {
@@ -1837,8 +1839,10 @@ impl Default for NavigationRegion3DProps {
             agent_height: 1.8,
             max_slope_deg: 45.0,
             max_climb: 0.4,
-            cell_size: 0.25,
+            cell_size: 0.5,
             auto_bake: true,
+            show_overlay: true,
+            bake_revision: 0,
         }
     }
 }

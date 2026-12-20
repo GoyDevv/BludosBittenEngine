@@ -14,6 +14,7 @@ mod properties;
 pub mod settings;
 pub mod studio;
 pub mod terrain;
+pub mod navmesh_ui;
 pub mod spline;
 pub mod water;
 pub mod world_panel;

@@ -2,6 +2,7 @@
 
 pub mod export;
 pub mod gizmo;
+pub mod navmesh;
 pub mod playtest;
 pub mod rig_cache;
 pub mod scene;
@@ -17,6 +18,7 @@ pub use playtest::{
     NodeScriptAttachment, PlaytestAnimRequest, PlaytestSession, PlaytestState, PlaytestTickOutput,
     TransformSnapshot, TriggerEvent, TriggerZoneConfig,
 };
+pub use navmesh::{NavBakeConfig, NavMesh, NavMeshStats, NavObstacleBox};
 pub use rig_cache::{RigBoneInput, RigRuntimeCache};
 pub use scene::{
     CelestialState, EnvironmentNode, MeshNode, NodeKind, PointLightNode, ResolvedDirectionalLight,

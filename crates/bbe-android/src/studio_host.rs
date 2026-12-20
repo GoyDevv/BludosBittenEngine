@@ -3104,6 +3104,30 @@ impl StudioHost {
                     }
                     continue;
                 }
+                if let Some(rest) = key.strip_prefix("procedural://navmesh/") {
+                    if let Some(id_str) = rest.split('#').next() {
+                        if let Ok(nid) = id_str.parse::<u32>() {
+                            let prefix = format!("procedural://navmesh/{nid}#");
+                            self.loaded_custom_meshes
+                                .retain(|k, _| !k.starts_with(&prefix) || k == key);
+                            if self.ui.scene.node_by_id(nid).is_some() {
+                                let (mesh, bmin, bmax) =
+                                    bbe_editor_ui::navmesh_ui::build_navmesh_overlay_mesh(
+                                        &self.ui.scene,
+                                        nid,
+                                    );
+                                self.insert_cached_mesh(
+                                    key.clone(),
+                                    Arc::new(mesh),
+                                    bmin,
+                                    bmax,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let (base, _) = split_mesh_subkey(key);
                 missing_by_base
                     .entry(base.to_string())
