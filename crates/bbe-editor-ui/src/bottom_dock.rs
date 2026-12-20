@@ -1325,6 +1325,10 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
     let mut editor_state_out: Option<egui::text_edit::TextEditState> = None;
 
     let drag_scroll_id = Id::new(("bbe_script_drag_scrolling", scroll_id));
+    let mut ac_key_accept = false;
+    let mut ac_key_down = false;
+    let mut ac_key_up = false;
+    let mut ac_key_esc = false;
     let mut is_drag_scrolling: bool = ui.ctx().data(|d| d.get_temp(drag_scroll_id)).unwrap_or(false);
     let pointer_down = ui.input(|i| i.pointer.primary_down());
     let pointer_delta = ui.input(|i| i.pointer.delta());
@@ -1370,6 +1374,28 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
                                 let job = highlight_bb_layout_job(text, font_size, wrap_width);
                                 ui.fonts(|f| f.layout_job(job))
                             };
+                        let ac_was_open = ui
+                            .ctx()
+                            .data(|d| d.get_temp::<Rect>(Id::new(("bbe_script_ac_rect", editor_id))))
+                            .is_some();
+                        if ac_was_open && ui.ctx().memory(|m| m.has_focus(editor_id)) {
+                            ui.input_mut(|i| {
+                                if i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
+                                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                {
+                                    ac_key_accept = true;
+                                }
+                                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                                    ac_key_down = true;
+                                }
+                                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                                    ac_key_up = true;
+                                }
+                                if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                                    ac_key_esc = true;
+                                }
+                            });
+                        }
                         let buf = studio.active_script_mut();
                         let mut output = TextEdit::multiline(buf)
                             .id(editor_id)
@@ -1434,6 +1460,8 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
     let cur_len = studio.active_script_str().len();
     let cached_ac_id = Id::new(("bbe_script_ac_cache", editor_id));
     let cached_ac_rect_id = Id::new(("bbe_script_ac_rect", editor_id));
+    let ac_sel_id = Id::new(("bbe_script_ac_sel", editor_id));
+    let ac_prefix_id = Id::new(("bbe_script_ac_prefix", editor_id));
     let cached_ac_rect: Option<Rect> = ui.ctx().data(|d| d.get_temp(cached_ac_rect_id));
     let pointer_on_ac = cached_ac_rect.is_some_and(|r| {
         ui.input(|i| {
@@ -1469,74 +1497,202 @@ fn render_script_tab(studio: &mut BbeStudioUi, ui: &mut egui::Ui, is_center_view
         let items = build_bb_completions(&prefix, &scene_node_names);
         if !items.is_empty() {
             let visible_count = items.len().min(6);
-            let popup_w = 248.0_f32;
-            let popup_h = (visible_count as f32 * 25.0 + 10.0).min(170.0);
-            let screen = ui.ctx().screen_rect();
-            let visible_bottom = (screen.bottom() - studio.ime_inset_px).max(screen.top() + 80.0);
-            let x = caret_rect
-                .left()
-                .clamp(screen.left() + 6.0, (screen.right() - popup_w - 6.0).max(screen.left() + 6.0));
-            let y_below = caret_rect.bottom() + 4.0;
-            let y = if y_below + popup_h <= visible_bottom - 6.0 {
-                y_below
+            let prev_prefix: Option<String> = ui.ctx().data(|d| d.get_temp(ac_prefix_id));
+            let mut sel_idx: usize = if prev_prefix.as_deref() == Some(prefix.as_str()) {
+                ui.ctx().data(|d| d.get_temp::<usize>(ac_sel_id)).unwrap_or(0)
             } else {
-                (caret_rect.top() - popup_h - 4.0).clamp(screen.top() + 6.0, (visible_bottom - popup_h - 6.0).max(screen.top() + 6.0))
+                0
             };
-            let mut chosen: Option<String> = None;
-            let ac_resp = Area::new(Id::new("bbe_script_autocomplete"))
-                .order(Order::Foreground)
-                .fixed_pos(pos2(x, y))
-                .show(ui.ctx(), |ui| {
-                    Frame::new()
-                        .fill(Palette::BG_ELEVATED)
-                        .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::same(4))
-                        .show(ui, |ui| {
-                            ui.set_width(popup_w - 8.0);
-                            for item in items.iter().take(visible_count) {
-                                let row = ui.add(
-                                    Button::new(
-                                        RichText::new(format!("[{}] {}", item.tag, item.display))
-                                            .font(FontId::monospace(10.5))
-                                            .color(Palette::TEXT_PRIMARY),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE)
-                                    .min_size(vec2(popup_w - 12.0, 23.0)),
-                                );
-                                if row.clicked() {
-                                    chosen = Some(item.insert.clone());
-                                }
-                            }
-                        });
-                });
+            if sel_idx >= visible_count {
+                sel_idx = 0;
+            }
+            if ac_key_down {
+                sel_idx = (sel_idx + 1) % visible_count;
+            }
+            if ac_key_up {
+                sel_idx = if sel_idx == 0 { visible_count - 1 } else { sel_idx - 1 };
+            }
             ui.ctx().data_mut(|d| {
-                d.insert_temp(cached_ac_rect_id, ac_resp.response.rect);
+                d.insert_temp(ac_sel_id, sel_idx);
+                d.insert_temp(ac_prefix_id, prefix.clone());
             });
-            if let Some(insert) = chosen {
-                let buf = studio.active_script_mut();
-                if start_b <= end_b && end_b <= buf.len() && buf.is_char_boundary(start_b) && buf.is_char_boundary(end_b) {
-                    buf.replace_range(start_b..end_b, &insert);
-                    let new_byte = start_b + insert.len();
-                    let new_cidx = byte_to_char_idx(buf, new_byte);
-                    ed_state
-                        .cursor
-                        .set_char_range(Some(CCursorRange::one(CCursor::new(new_cidx))));
-                    ed_state.store(ui.ctx(), editor_id);
-                    ui.ctx().memory_mut(|m| m.request_focus(editor_id));
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(prev_len_id, buf.len());
+
+            if ac_key_esc {
+                ui.ctx().data_mut(|d| {
+                    d.remove::<Rect>(cached_ac_rect_id);
+                });
+            } else {
+                let screen = ui.ctx().screen_rect();
+                let popup_w = (screen.width() - 16.0).clamp(260.0, 348.0);
+                let row_h = 24.0_f32;
+                let footer_h = 22.0_f32;
+                let popup_h = (visible_count as f32 * row_h + footer_h + 12.0).min(200.0);
+                let visible_bottom = (screen.bottom() - studio.ime_inset_px).max(screen.top() + 80.0);
+                let x = caret_rect.left().clamp(
+                    screen.left() + 6.0,
+                    (screen.right() - popup_w - 6.0).max(screen.left() + 6.0),
+                );
+                let y_below = caret_rect.bottom() + 4.0;
+                let y = if y_below + popup_h <= visible_bottom - 6.0 {
+                    y_below
+                } else {
+                    (caret_rect.top() - popup_h - 4.0).clamp(
+                        screen.top() + 6.0,
+                        (visible_bottom - popup_h - 6.0).max(screen.top() + 6.0),
+                    )
+                };
+                let mut chosen: Option<String> = if ac_key_accept {
+                    items.get(sel_idx).map(|it| it.insert.clone())
+                } else {
+                    None
+                };
+                let ac_resp = Area::new(Id::new("bbe_script_autocomplete"))
+                    .order(Order::Foreground)
+                    .fixed_pos(pos2(x, y))
+                    .show(ui.ctx(), |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgb(0x1E, 0x1F, 0x22))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x39, 0x3B, 0x40)))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::same(4))
+                            .show(ui, |ui| {
+                                let inner_w = popup_w - 8.0;
+                                ui.set_width(inner_w);
+                                for (idx, item) in items.iter().take(visible_count).enumerate() {
+                                    let is_sel = idx == sel_idx;
+                                    let (row_rect, row_resp) = ui.allocate_exact_size(
+                                        vec2(inner_w, row_h),
+                                        egui::Sense::click(),
+                                    );
+                                    let p = ui.painter();
+                                    if is_sel || row_resp.hovered() {
+                                        let bg = if is_sel {
+                                            Color32::from_rgb(0x2E, 0x43, 0x6E)
+                                        } else {
+                                            Color32::from_rgb(0x2B, 0x2D, 0x30)
+                                        };
+                                        p.rect_filled(row_rect, CornerRadius::same(4), bg);
+                                        if is_sel {
+                                            p.rect_filled(
+                                                Rect::from_min_size(row_rect.min, vec2(2.5, row_h)),
+                                                CornerRadius::same(2),
+                                                item.kind.color(),
+                                            );
+                                        }
+                                    }
+                                    let badge_rect = Rect::from_center_size(
+                                        pos2(row_rect.left() + 13.0, row_rect.center().y),
+                                        vec2(16.0, 16.0),
+                                    );
+                                    let kc = item.kind.color();
+                                    p.rect_filled(
+                                        badge_rect,
+                                        CornerRadius::same(3),
+                                        Color32::from_rgba_unmultiplied(kc.r(), kc.g(), kc.b(), 44),
+                                    );
+                                    p.text(
+                                        badge_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        item.kind.badge(),
+                                        FontId::monospace(10.0),
+                                        kc,
+                                    );
+                                    let mut job = egui::text::LayoutJob::default();
+                                    job.append(
+                                        &item.symbol,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::monospace(10.5),
+                                            color: kc,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if !item.signature.is_empty() {
+                                        job.append(
+                                            item.signature,
+                                            0.0,
+                                            egui::TextFormat {
+                                                font_id: FontId::monospace(9.5),
+                                                color: Color32::from_rgb(0x9A, 0x9E, 0xA6),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                    let galley = ui.fonts(|f| f.layout_job(job));
+                                    let text_x = badge_rect.right() + 6.0;
+                                    let text_pos = pos2(text_x, row_rect.center().y - galley.size().y * 0.5);
+                                    let doc_reserve = 110.0_f32;
+                                    let sym_clip = Rect::from_min_max(
+                                        pos2(text_x, row_rect.top()),
+                                        pos2((row_rect.right() - doc_reserve).max(text_x + 40.0), row_rect.bottom()),
+                                    );
+                                    p.with_clip_rect(sym_clip).galley(text_pos, galley, Color32::WHITE);
+
+                                    let doc_clip = Rect::from_min_max(
+                                        pos2(sym_clip.right() + 4.0, row_rect.top()),
+                                        pos2(row_rect.right() - 4.0, row_rect.bottom()),
+                                    );
+                                    if doc_clip.width() > 24.0 && !item.doc.is_empty() {
+                                        p.with_clip_rect(doc_clip).text(
+                                            pos2(doc_clip.right(), row_rect.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            item.doc,
+                                            FontId::proportional(9.5),
+                                            Color32::from_rgb(0x88, 0x8D, 0x96),
+                                        );
+                                    }
+                                    if row_resp.hovered() && !is_sel {
+                                        ui.ctx().data_mut(|d| d.insert_temp(ac_sel_id, idx));
+                                    }
+                                    if row_resp.clicked() {
+                                        chosen = Some(item.insert.clone());
+                                    }
+                                }
+                                if let Some(active) = items.get(sel_idx) {
+                                    ui.add_space(2.0);
+                                    let (f_rect, _) = ui.allocate_exact_size(vec2(inner_w, footer_h - 4.0), egui::Sense::hover());
+                                    let p = ui.painter();
+                                    p.rect_filled(f_rect, CornerRadius::same(3), Color32::from_rgb(0x16, 0x17, 0x1A));
+                                    p.with_clip_rect(f_rect.shrink2(vec2(4.0, 0.0))).text(
+                                        pos2(f_rect.left() + 5.0, f_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!("{} [{}] - {}", active.display, active.kind.label(), active.doc),
+                                        FontId::proportional(9.5),
+                                        Color32::from_rgb(0xB8, 0xBD, 0xC6),
+                                    );
+                                }
+                            });
                     });
-                    script_changed = true;
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(cached_ac_rect_id, ac_resp.response.rect);
+                });
+                if let Some(insert) = chosen {
+                    let buf = studio.active_script_mut();
+                    if start_b <= end_b && end_b <= buf.len() && buf.is_char_boundary(start_b) && buf.is_char_boundary(end_b) {
+                        buf.replace_range(start_b..end_b, &insert);
+                        let new_byte = start_b + insert.len();
+                        let new_cidx = byte_to_char_idx(buf, new_byte);
+                        ed_state
+                            .cursor
+                            .set_char_range(Some(CCursorRange::one(CCursor::new(new_cidx))));
+                        ed_state.store(ui.ctx(), editor_id);
+                        ui.ctx().memory_mut(|m| m.request_focus(editor_id));
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(prev_len_id, buf.len());
+                            d.remove::<Rect>(cached_ac_rect_id);
+                        });
+                        script_changed = true;
+                    }
                 }
             }
+        } else {
+            ui.ctx().data_mut(|d| {
+                d.remove::<Rect>(cached_ac_rect_id);
+            });
         }
     }
 
-    if has_focus {
-        studio.script_editor_focused = true;
-    }
+    studio.script_editor_focused = has_focus;
     if gained_focus {
         studio.push_script_undo();
     }
@@ -1988,8 +2144,52 @@ fn extract_identifier_prefix(buf: &str, cursor_char: usize) -> Option<(usize, us
     Some((start_b, end_b, prefix.to_string()))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompletionKind {
+    Snippet,
+    Function,
+    Keyword,
+    Type,
+    Node,
+}
+
+impl CompletionKind {
+    fn badge(self) -> &'static str {
+        match self {
+            Self::Snippet => "S",
+            Self::Function => "f",
+            Self::Keyword => "K",
+            Self::Type => "T",
+            Self::Node => "N",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Snippet => "Hook",
+            Self::Function => "Function",
+            Self::Keyword => "Keyword",
+            Self::Type => "Type",
+            Self::Node => "Scene Node",
+        }
+    }
+
+    fn color(self) -> Color32 {
+        match self {
+            Self::Snippet => COL_BB_FN_DECL,
+            Self::Function => COL_BB_CALL,
+            Self::Keyword => COL_BB_KEYWORD,
+            Self::Type => COL_BB_TYPE,
+            Self::Node => COL_BB_STRING,
+        }
+    }
+}
+
 struct CompletionItem {
-    tag: &'static str,
+    kind: CompletionKind,
+    symbol: String,
+    signature: &'static str,
+    doc: &'static str,
     display: String,
     insert: String,
 }
@@ -1998,142 +2198,209 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
     let q = prefix.to_ascii_lowercase();
     let mut out: Vec<CompletionItem> = Vec::new();
 
-    const SNIPPETS: &[(&str, &str)] = &[
-        ("on start", "on start {\n    \n}"),
-        ("on update", "on update(dt: num) {\n    \n}"),
-        ("on once", "on once {\n    \n}"),
-        ("on repeat", "on repeat(dt: num) {\n    \n}"),
-        ("on touch_drag", "on touch_drag(dx: num, dy: num) {\n    \n}"),
-        ("on joystick", "on joystick(jx: num, jy: num) {\n    \n}"),
-        ("on click", "on click {\n    \n}"),
+    const SNIPPETS: &[(&str, &str, &str)] = &[
+        ("on start", "on start {\n    \n}", "Runs once when playtest starts"),
+        ("on update", "on update(dt: num) {\n    \n}", "Runs every frame with delta time"),
+        ("on once", "on once {\n    \n}", "Runs once on node spawn"),
+        ("on repeat", "on repeat(dt: num) {\n    \n}", "Runs every frame (alias of update)"),
+        ("on touch_drag", "on touch_drag(dx: num, dy: num) {\n    \n}", "Fires on touch drag delta"),
+        ("on joystick", "on joystick(jx: num, jy: num) {\n    \n}", "Fires with virtual stick axes"),
+        ("on click", "on click {\n    \n}", "Fires when UI button is clicked"),
     ];
-    for &(label, ins) in SNIPPETS {
+    for &(label, ins, doc) in SNIPPETS {
         let hook_part = label.strip_prefix("on ").unwrap_or(label);
         if (label.starts_with(&q) || hook_part.starts_with(&q)) && label != q {
             out.push(CompletionItem {
-                tag: "snp",
+                kind: CompletionKind::Snippet,
+                symbol: label.to_string(),
+                signature: "",
+                doc,
                 display: label.to_string(),
                 insert: ins.to_string(),
             });
         }
     }
 
-    const BUILTINS: &[(&str, &str)] = &[
-        ("move(id, dx, dy, dz)", "move("),
-        ("set_pos(id, x, y, z)", "set_pos("),
-        ("rotate(id, rx, ry, rz)", "rotate("),
-        ("set_rot(id, rx, ry, rz)", "set_rot("),
-        ("set_scale(id, sx, sy, sz)", "set_scale("),
-        ("get_pos_x(id)", "get_pos_x("),
-        ("get_pos_y(id)", "get_pos_y("),
-        ("get_pos_z(id)", "get_pos_z("),
-        ("get_rot_x(id)", "get_rot_x("),
-        ("get_rot_y(id)", "get_rot_y("),
-        ("get_rot_z(id)", "get_rot_z("),
-        ("get_scale_x(id)", "get_scale_x("),
-        ("get_scale_y(id)", "get_scale_y("),
-        ("get_scale_z(id)", "get_scale_z("),
-        ("get_forward_x(id)", "get_forward_x("),
-        ("get_forward_y(id)", "get_forward_y("),
-        ("get_forward_z(id)", "get_forward_z("),
-        ("get_right_x(id)", "get_right_x("),
-        ("get_right_y(id)", "get_right_y("),
-        ("get_right_z(id)", "get_right_z("),
-        ("get_up_x(id)", "get_up_x("),
-        ("get_up_y(id)", "get_up_y("),
-        ("get_up_z(id)", "get_up_z("),
-        ("look_at(id, tx, ty, tz)", "look_at("),
-        ("dist_3d(x1, y1, z1, x2, y2, z2)", "dist_3d("),
-        ("set_fov(id, fov_deg)", "set_fov("),
-        ("set_active_camera(id)", "set_active_camera("),
-        ("set_time(hours)", "set_time("),
-        ("log(value: num)", "log("),
-        ("log_text(msg: str)", "log_text("),
-        ("input_x()", "input_x()"),
-        ("input_y()", "input_y()"),
-        ("is_pressed(key: int)", "is_pressed("),
-        ("get_joystick_x(id)", "get_joystick_x("),
-        ("get_joystick_y(id)", "get_joystick_y("),
-        ("is_button_pressed(id)", "is_button_pressed("),
-        ("is_button_clicked(id)", "is_button_clicked("),
-        ("set_ui_value(id, val)", "set_ui_value("),
-        ("set_ui_progress(id, val)", "set_ui_progress("),
-        ("set_ui_text(id, text: str)", "set_ui_text("),
-        ("set_ui_color(id, r, g, b, a)", "set_ui_color("),
-        ("set_ui_pos(id, x, y)", "set_ui_pos("),
-        ("set_velocity(id, vx, vy, vz)", "set_velocity("),
-        ("set_angular_velocity(id, wx, wy, wz)", "set_angular_velocity("),
-        ("apply_impulse(id, ix, iy, iz)", "apply_impulse("),
-        ("apply_force(id, fx, fy, fz)", "apply_force("),
-        ("apply_torque(id, tx, ty, tz)", "apply_torque("),
-        ("move_and_slide(id, vx, vy, vz)", "move_and_slide("),
-        ("is_on_floor(id)", "is_on_floor("),
-        ("is_on_wall(id)", "is_on_wall("),
-        ("is_on_ceiling(id)", "is_on_ceiling("),
-        ("get_vel_x(id)", "get_vel_x("),
-        ("get_vel_y(id)", "get_vel_y("),
-        ("get_vel_z(id)", "get_vel_z("),
-        ("raycast_dist(ox, oy, oz, dx, dy, dz, max_d)", "raycast_dist("),
-        ("raycast_node(ox, oy, oz, dx, dy, dz, max_d)", "raycast_node("),
-        ("spherecast_dist(ox, oy, oz, dx, dy, dz, r, max_d)", "spherecast_dist("),
-        ("emit_particles(id, count)", "emit_particles("),
-        ("play_sound(sound_id: int)", "play_sound("),
-        ("load_scene(scene_id: int)", "load_scene("),
-        ("set_visible(id, vis: int)", "set_visible("),
-        ("play_anim(id, clip: str, loop: bool)", "play_anim("),
-        ("stop_anim(id)", "stop_anim("),
-        ("set_anim_speed(id, speed)", "set_anim_speed("),
-        ("find_node(name: str)", "find_node("),
-        ("get_parent(id)", "get_parent("),
-        ("get_self_id()", "get_self_id()"),
-        ("set_var(key: str, val: num)", "set_var("),
-        ("get_var(key: str)", "get_var("),
-        ("elapsed()", "elapsed()"),
-        ("sqrt(x)", "sqrt("),
-        ("abs(x)", "abs("),
-        ("vec3_dot(a, b)", "vec3_dot("),
-        ("list_len(list)", "list_len("),
-        ("sin(x)", "sin("),
-        ("cos(x)", "cos("),
-        ("tan(x)", "tan("),
-        ("atan2(y, x)", "atan2("),
-        ("asin(x)", "asin("),
-        ("acos(x)", "acos("),
-        ("floor(x)", "floor("),
-        ("ceil(x)", "ceil("),
-        ("round(x)", "round("),
-        ("min(a, b)", "min("),
-        ("max(a, b)", "max("),
-        ("clamp(x, lo, hi)", "clamp("),
-        ("lerp(a, b, t)", "lerp("),
-        ("pow(base, exp)", "pow("),
-        ("deg_to_rad(deg)", "deg_to_rad("),
-        ("rad_to_deg(rad)", "rad_to_deg("),
-        ("sign(x)", "sign("),
-        ("rand()", "rand()"),
+    const BUILTINS: &[(&str, &str, &str)] = &[
+        ("move(id, dx, dy, dz)", "move(", "Translate node by world delta"),
+        ("set_pos(id, x, y, z)", "set_pos(", "Set node world position"),
+        ("rotate(id, rx, ry, rz)", "rotate(", "Rotate node by Euler degrees"),
+        ("set_rot(id, rx, ry, rz)", "set_rot(", "Set node Euler rotation in deg"),
+        ("set_scale(id, sx, sy, sz)", "set_scale(", "Set node XYZ scale"),
+        ("get_pos_x(id)", "get_pos_x(", "Read node X position"),
+        ("get_pos_y(id)", "get_pos_y(", "Read node Y position"),
+        ("get_pos_z(id)", "get_pos_z(", "Read node Z position"),
+        ("get_rot_x(id)", "get_rot_x(", "Read node X rotation (deg)"),
+        ("get_rot_y(id)", "get_rot_y(", "Read node Y rotation (deg)"),
+        ("get_rot_z(id)", "get_rot_z(", "Read node Z rotation (deg)"),
+        ("get_scale_x(id)", "get_scale_x(", "Read node X scale"),
+        ("get_scale_y(id)", "get_scale_y(", "Read node Y scale"),
+        ("get_scale_z(id)", "get_scale_z(", "Read node Z scale"),
+        ("get_forward_x(id)", "get_forward_x(", "Node forward vector X"),
+        ("get_forward_y(id)", "get_forward_y(", "Node forward vector Y"),
+        ("get_forward_z(id)", "get_forward_z(", "Node forward vector Z"),
+        ("get_right_x(id)", "get_right_x(", "Node right vector X"),
+        ("get_right_y(id)", "get_right_y(", "Node right vector Y"),
+        ("get_right_z(id)", "get_right_z(", "Node right vector Z"),
+        ("get_up_x(id)", "get_up_x(", "Node up vector X"),
+        ("get_up_y(id)", "get_up_y(", "Node up vector Y"),
+        ("get_up_z(id)", "get_up_z(", "Node up vector Z"),
+        ("look_at(id, tx, ty, tz)", "look_at(", "Aim node toward target point"),
+        ("dist_3d(x1, y1, z1, x2, y2, z2)", "dist_3d(", "Euclidean distance in 3D"),
+        ("set_fov(id, fov_deg)", "set_fov(", "Set Camera3D vertical FOV"),
+        ("set_active_camera(id)", "set_active_camera(", "Switch active playtest camera"),
+        ("set_time(hours)", "set_time(", "Set sky time of day (0-24)"),
+        ("log(value: num)", "log(", "Print numeric value to console"),
+        ("log_text(msg: str)", "log_text(", "Print text string to console"),
+        ("input_x()", "input_x()", "Horizontal movement axis (-1..1)"),
+        ("input_y()", "input_y()", "Vertical movement axis (-1..1)"),
+        ("is_pressed(key: int)", "is_pressed(", "1 if keycode is held, else 0"),
+        ("get_joystick_x(id)", "get_joystick_x(", "UI joystick X axis (-1..1)"),
+        ("get_joystick_y(id)", "get_joystick_y(", "UI joystick Y axis (-1..1)"),
+        ("is_button_pressed(id)", "is_button_pressed(", "1 while UI button is held"),
+        ("is_button_clicked(id)", "is_button_clicked(", "1 on UI button click frame"),
+        ("set_ui_value(id, val)", "set_ui_value(", "Set UI slider/numeric value"),
+        ("set_ui_progress(id, val)", "set_ui_progress(", "Set UI progress bar (0..1)"),
+        ("set_ui_text(id, text: str)", "set_ui_text(", "Update UI label or button text"),
+        ("set_ui_color(id, r, g, b, a)", "set_ui_color(", "Set UI element RGBA color"),
+        ("set_ui_pos(id, x, y)", "set_ui_pos(", "Move UI element position"),
+        ("set_velocity(id, vx, vy, vz)", "set_velocity(", "Set linear physics velocity"),
+        ("set_angular_velocity(id, wx, wy, wz)", "set_angular_velocity(", "Set angular velocity (rad/s)"),
+        ("apply_impulse(id, ix, iy, iz)", "apply_impulse(", "Apply instant linear impulse"),
+        ("apply_force(id, fx, fy, fz)", "apply_force(", "Apply continuous physics force"),
+        ("apply_torque(id, tx, ty, tz)", "apply_torque(", "Apply rotational torque"),
+        ("move_and_slide(id, vx, vy, vz)", "move_and_slide(", "Move CharacterBody3D with slide"),
+        ("is_on_floor(id)", "is_on_floor(", "1 if character is grounded"),
+        ("is_on_wall(id)", "is_on_wall(", "1 if character touches wall"),
+        ("is_on_ceiling(id)", "is_on_ceiling(", "1 if character hits ceiling"),
+        ("get_vel_x(id)", "get_vel_x(", "Read body linear velocity X"),
+        ("get_vel_y(id)", "get_vel_y(", "Read body linear velocity Y"),
+        ("get_vel_z(id)", "get_vel_z(", "Read body linear velocity Z"),
+        ("raycast_dist(ox, oy, oz, dx, dy, dz, max_d)", "raycast_dist(", "Hit distance or -1 if miss"),
+        ("raycast_node(ox, oy, oz, dx, dy, dz, max_d)", "raycast_node(", "Hit node ID or 0 if miss"),
+        ("spherecast_dist(ox, oy, oz, dx, dy, dz, r, max_d)", "spherecast_dist(", "Sphere sweep hit distance"),
+        ("emit_particles(id, count)", "emit_particles(", "Burst N particles from emitter"),
+        ("play_sound(sound_id: int)", "play_sound(", "Trigger audio clip playback"),
+        ("load_scene(scene_id: int)", "load_scene(", "Load scene by index"),
+        ("set_visible(id, vis: int)", "set_visible(", "Show (1) or hide (0) node"),
+        ("play_anim(id, clip: str, loop: bool)", "play_anim(", "Play skeletal animation clip"),
+        ("stop_anim(id)", "stop_anim(", "Stop active animation on node"),
+        ("set_anim_speed(id, speed)", "set_anim_speed(", "Set animation playback speed"),
+        ("find_node(name: str)", "find_node(", "Find node ID by name"),
+        ("get_parent(id)", "get_parent(", "Get parent node ID (0=root)"),
+        ("get_self_id()", "get_self_id()", "Current script owner node ID"),
+        ("set_var(key: str, val: num)", "set_var(", "Write shared scene variable"),
+        ("get_var(key: str)", "get_var(", "Read shared scene variable"),
+        ("elapsed()", "elapsed()", "Seconds since playtest started"),
+        ("sqrt(x)", "sqrt(", "Square root of x"),
+        ("abs(x)", "abs(", "Absolute value of x"),
+        ("vec3_dot(a, b)", "vec3_dot(", "Dot product of two vec3s"),
+        ("list_len(list)", "list_len(", "Number of items in list"),
+        ("sin(x)", "sin(", "Sine of angle in radians"),
+        ("cos(x)", "cos(", "Cosine of angle in radians"),
+        ("tan(x)", "tan(", "Tangent of angle in radians"),
+        ("atan2(y, x)", "atan2(", "Two-argument arctangent (rad)"),
+        ("asin(x)", "asin(", "Arcsine in radians"),
+        ("acos(x)", "acos(", "Arccosine in radians"),
+        ("floor(x)", "floor(", "Round down to integer"),
+        ("ceil(x)", "ceil(", "Round up to integer"),
+        ("round(x)", "round(", "Round to nearest integer"),
+        ("min(a, b)", "min(", "Smaller of two numbers"),
+        ("max(a, b)", "max(", "Larger of two numbers"),
+        ("clamp(x, lo, hi)", "clamp(", "Clamp x between lo and hi"),
+        ("lerp(a, b, t)", "lerp(", "Linear interpolate a to b by t"),
+        ("pow(base, exp)", "pow(", "Raise base to exponent"),
+        ("deg_to_rad(deg)", "deg_to_rad(", "Convert degrees to radians"),
+        ("rad_to_deg(rad)", "rad_to_deg(", "Convert radians to degrees"),
+        ("sign(x)", "sign(", "Returns -1, 0, or 1"),
+        ("rand()", "rand()", "Random float in [0, 1)"),
     ];
-    for &(sig, ins) in BUILTINS {
-        let name = sig.split('(').next().unwrap_or(sig);
+    for &(sig, ins, doc) in BUILTINS {
+        let split_at = sig.find('(').unwrap_or(sig.len());
+        let name = &sig[..split_at];
+        let params = &sig[split_at..];
         if name.starts_with(&q) && name != q {
             out.push(CompletionItem {
-                tag: "fn ",
+                kind: CompletionKind::Function,
+                symbol: name.to_string(),
+                signature: params,
+                doc,
                 display: sig.to_string(),
                 insert: ins.to_string(),
             });
         }
     }
 
-    const KEYWORDS: &[&str] = &[
-        "on", "fn", "act", "let", "var", "bite", "lock", "mut", "shape", "struct", "if", "elif",
-        "else", "while", "for", "in", "repeat", "times", "return", "give", "end", "true", "false",
-        "nil", "none", "and", "or", "not", "is", "isnt",
+    const KEYWORDS: &[(&str, &str)] = &[
+        ("on", "Declare event hook block"),
+        ("fn", "Declare function"),
+        ("act", "Declare action function"),
+        ("let", "Bind immutable variable"),
+        ("var", "Bind mutable variable"),
+        ("bite", "Bind mutable variable (alias)"),
+        ("lock", "Bind immutable constant"),
+        ("mut", "Mark binding mutable"),
+        ("shape", "Declare record/struct type"),
+        ("struct", "Declare struct type"),
+        ("if", "Conditional branch"),
+        ("elif", "Else-if branch"),
+        ("else", "Fallback branch"),
+        ("while", "Condition-controlled loop"),
+        ("for", "Iterator loop"),
+        ("in", "Membership / loop range"),
+        ("repeat", "Fixed-count loop"),
+        ("times", "Repeat loop count keyword"),
+        ("return", "Return value from function"),
+        ("give", "Return value (alias)"),
+        ("end", "Close block"),
+        ("true", "Boolean true literal"),
+        ("false", "Boolean false literal"),
+        ("nil", "Empty/null literal"),
+        ("none", "Empty/null literal"),
+        ("and", "Logical AND operator"),
+        ("or", "Logical OR operator"),
+        ("not", "Logical NOT operator"),
+        ("is", "Equality check"),
+        ("isnt", "Inequality check"),
     ];
-    for &kw in KEYWORDS {
+    for &(kw, doc) in KEYWORDS {
         if kw.starts_with(&q) && kw != q {
             out.push(CompletionItem {
-                tag: "kw ",
+                kind: CompletionKind::Keyword,
+                symbol: kw.to_string(),
+                signature: "",
+                doc,
                 display: kw.to_string(),
                 insert: kw.to_string(),
+            });
+        }
+    }
+
+    const TYPES: &[(&str, &str)] = &[
+        ("num", "64-bit floating-point number"),
+        ("int", "Integer number"),
+        ("i32", "32-bit signed integer"),
+        ("f64", "64-bit floating-point number"),
+        ("bool", "Boolean true/false"),
+        ("flag", "Boolean flag (alias)"),
+        ("str", "UTF-8 text string"),
+        ("text", "UTF-8 text string (alias)"),
+        ("void", "No return value"),
+        ("vec3", "3D vector (x, y, z)"),
+        ("Vec3", "3D vector type"),
+        ("list", "Dynamic array"),
+        ("List", "Dynamic array type"),
+    ];
+    for &(ty, doc) in TYPES {
+        let lower = ty.to_ascii_lowercase();
+        if lower.starts_with(&q) && lower != q {
+            out.push(CompletionItem {
+                kind: CompletionKind::Type,
+                symbol: ty.to_string(),
+                signature: "",
+                doc,
+                display: ty.to_string(),
+                insert: ty.to_string(),
             });
         }
     }
@@ -2142,7 +2409,10 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         let lower = name.to_ascii_lowercase();
         if lower.starts_with(&q) && lower != q {
             out.push(CompletionItem {
-                tag: "nod",
+                kind: CompletionKind::Node,
+                symbol: name.clone(),
+                signature: "",
+                doc: "Scene node name",
                 display: name.clone(),
                 insert: format!("\"{name}\""),
             });

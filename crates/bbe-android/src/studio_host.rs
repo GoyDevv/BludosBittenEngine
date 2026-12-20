@@ -3966,6 +3966,13 @@ impl StudioHost {
                 self.suppress_next_tap_pick = false;
                 self.fps_look_drag_active = self.ui.editor_joystick_active
                     || self.editor_joystick_state.0;
+                self.pending_events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(0),
+                    phase: egui::TouchPhase::Start,
+                    pos,
+                    force: None,
+                });
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -3976,6 +3983,13 @@ impl StudioHost {
             }
             4 => {
                 self.suppress_next_tap_pick = true;
+                self.pending_events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(0),
+                    phase: egui::TouchPhase::Start,
+                    pos,
+                    force: None,
+                });
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -3985,10 +3999,24 @@ impl StudioHost {
                 });
             }
             2 => {
+                self.pending_events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(0),
+                    phase: egui::TouchPhase::Move,
+                    pos,
+                    force: None,
+                });
                 self.pending_events.push(egui::Event::PointerMoved(pos));
             }
             1 => {
                 self.fps_look_drag_active = false;
+                self.pending_events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(0),
+                    phase: egui::TouchPhase::End,
+                    pos,
+                    force: None,
+                });
                 self.pending_events.push(egui::Event::PointerMoved(pos));
                 self.pending_events.push(egui::Event::PointerButton {
                     pos,
@@ -4003,6 +4031,13 @@ impl StudioHost {
                 self.pinch_in_viewport = None;
                 self.suppress_next_tap_pick = true;
                 let offscreen = egui::pos2(-10_000.0, -10_000.0);
+                self.pending_events.push(egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(0),
+                    id: egui::TouchId(0),
+                    phase: egui::TouchPhase::Cancel,
+                    pos: offscreen,
+                    force: None,
+                });
                 self.pending_events.push(egui::Event::PointerButton {
                     pos: offscreen,
                     button: egui::PointerButton::Primary,
@@ -4096,6 +4131,38 @@ impl StudioHost {
 
     fn push_key_event(&mut self, android_key_code: i32, pressed: bool) {
         self.push_key_event_with_meta(android_key_code, pressed, 0);
+    }
+
+    pub fn apply_move_cursor(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        if let Some(focused_id) = self.egui_ctx.memory(|m| m.focused()) {
+            if let Some(mut state) = egui::text_edit::TextEditState::load(&self.egui_ctx, focused_id) {
+                if let Some(range) = state.cursor.char_range() {
+                    let max_chars = if self.ui.script_editor_focused {
+                        self.ui.active_script_str().chars().count()
+                    } else {
+                        usize::MAX
+                    };
+                    let next = (range.primary.index as isize + delta as isize)
+                        .clamp(0, max_chars as isize) as usize;
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(
+                            egui::text::CCursor::new(next),
+                        )));
+                    state.store(&self.egui_ctx, focused_id);
+                    return;
+                }
+            }
+        }
+        let key_code = if delta < 0 { 21 } else { 22 };
+        let steps = delta.unsigned_abs().min(64);
+        for _ in 0..steps {
+            self.push_key_event_with_meta(key_code, true, 0);
+            self.push_key_event_with_meta(key_code, false, 0);
+        }
     }
 
     fn push_key_event_with_meta(&mut self, android_key_code: i32, pressed: bool, meta_state: i32) {
@@ -6725,6 +6792,9 @@ impl StudioHost {
                 }
                 self.ui.script_editor_focused = false;
             }
+            crate::input_queue::QueuedInputEvent::MoveCursor { delta } => {
+                self.apply_move_cursor(delta);
+            }
             crate::input_queue::QueuedInputEvent::MouseRelative {
                 dx,
                 dy,
@@ -7981,6 +8051,19 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioWantsMultili
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnMoveCursor<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    delta: jint,
+) {
+    crate::crash_guard::run_guarded("studioOnMoveCursor", (), || {
+        crate::input_queue::global_input_queue().push(
+            crate::input_queue::QueuedInputEvent::MoveCursor { delta },
+        );
+    });
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnKeyWithMeta<'local>(
     _env: EnvUnowned<'local>,
     _class: JClass<'local>,
@@ -8240,7 +8323,7 @@ mod tests {
         host.push_pointer_event(1, 120.0, 210.0);
         host.push_key_event(67, true);
         host.push_key_event(66, false);
-        assert_eq!(host.pending_events.len(), 8);
+        assert_eq!(host.pending_events.len(), 11);
 
         let _wants_kb = host.render_frame();
         assert!(host.pending_events.is_empty());
@@ -8251,10 +8334,14 @@ mod tests {
         let mut host = StudioHost::new();
         host.ui.gizmo_drag_start = Some([0.5, 0.5]);
         host.push_pointer_event(3, 100.0, 200.0);
-        assert_eq!(host.pending_events.len(), 2);
+        assert_eq!(host.pending_events.len(), 3);
         let expected = egui::pos2(-10_000.0, -10_000.0);
-        assert_eq!(
+        assert!(matches!(
             host.pending_events[0],
+            egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }
+        ));
+        assert_eq!(
+            host.pending_events[1],
             egui::Event::PointerButton {
                 pos: expected,
                 button: egui::PointerButton::Primary,
@@ -8262,7 +8349,7 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }
         );
-        assert_eq!(host.pending_events[1], egui::Event::PointerGone);
+        assert_eq!(host.pending_events[2], egui::Event::PointerGone);
         assert!(host.ui.gizmo_drag_start.is_none());
         assert!(host.ui.ui_drag_state.is_none());
         assert!(host.ui.panel_layout.active_splitter.is_none());
@@ -9153,10 +9240,10 @@ f 5 7 8
         assert!((host.effective_ppp() - 2.5).abs() < 1e-5);
         host.pending_events.clear();
         host.push_pointer_event(0, 250.0, 500.0);
-        assert!(matches!(
-            host.pending_events.first(),
-            Some(egui::Event::PointerMoved(p)) if (p.x - 100.0).abs() < 1e-3 && (p.y - 200.0).abs() < 1e-3
-        ));
+        assert!(host.pending_events.iter().any(|ev| matches!(
+            ev,
+            egui::Event::PointerMoved(p) if (p.x - 100.0).abs() < 1e-3 && (p.y - 200.0).abs() < 1e-3
+        )));
 
         let group_id = host.ui.scene.add_node(NodeKind::Node3D, None);
         if let Some(g) = host.ui.scene.node_by_id_mut(group_id) {
@@ -9271,9 +9358,13 @@ f 5 7 8
         host.pending_events.clear();
         host.push_pointer_event(3, 400.0, 250.0);
         assert!(host.pinch_in_viewport.is_none());
-        assert_eq!(host.pending_events.len(), 2);
+        assert_eq!(host.pending_events.len(), 3);
         assert!(matches!(
             host.pending_events[0],
+            egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }
+        ));
+        assert!(matches!(
+            host.pending_events[1],
             egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -9281,7 +9372,7 @@ f 5 7 8
                 ..
             } if pos.x == -10_000.0 && pos.y == -10_000.0
         ));
-        assert!(matches!(host.pending_events[1], egui::Event::PointerGone));
+        assert!(matches!(host.pending_events[2], egui::Event::PointerGone));
 
         host.ui.active_project = None;
         host.last_viewport_rect_logical =

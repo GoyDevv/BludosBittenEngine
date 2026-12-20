@@ -77,6 +77,7 @@ object BbeNativeBridge {
     external fun studioOnTextInput(text: String)
     external fun studioOnKeyEvent(androidKeyCode: Int, pressed: Boolean)
     external fun studioOnKeyWithMeta(keyCode: Int, isDown: Boolean, metaState: Int)
+    external fun studioOnMoveCursor(delta: Int)
     external fun studioRenderFrame(frameTimeNanos: Long): Int
     external fun drainPlaytestAudioCues(): FloatArray
     external fun studioIsPlaytestRunning(): Boolean
@@ -166,6 +167,7 @@ private class StudioSurfaceView(
                 EditorInfo.IME_ACTION_DONE
         }
         val virtualAnchor = 1000
+        var virtualCursor = virtualAnchor
         outAttrs.initialSelStart = virtualAnchor
         outAttrs.initialSelEnd = virtualAnchor
         composingLength = 0
@@ -228,26 +230,25 @@ private class StudioSurfaceView(
             }
 
             override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
-                val count = n.coerceIn(0, virtualAnchor)
+                val count = n.coerceIn(0, virtualCursor.coerceIn(0, 2000))
                 return " ".repeat(count)
             }
 
             override fun getTextAfterCursor(n: Int, flags: Int): CharSequence {
-                val count = n.coerceIn(0, virtualAnchor)
+                val count = n.coerceIn(0, (2000 - virtualCursor).coerceIn(0, 2000))
                 return " ".repeat(count)
             }
 
             override fun getSelectedText(flags: Int): CharSequence? = null
 
             override fun setSelection(start: Int, end: Int): Boolean {
-                val delta = start - virtualAnchor
+                val delta = start - virtualCursor
+                virtualCursor = start
                 if (delta != 0) {
-                    val keyCode = if (delta < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
-                    val steps = kotlin.math.abs(delta).coerceAtMost(64)
-                    for (i in 0 until steps) {
-                        BbeNativeBridge.studioOnKeyWithMeta(keyCode, true, 0)
-                        BbeNativeBridge.studioOnKeyWithMeta(keyCode, false, 0)
-                    }
+                    BbeNativeBridge.studioOnMoveCursor(delta)
+                }
+                if (virtualCursor < 128 || virtualCursor > 1872) {
+                    virtualCursor = virtualAnchor
                     val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                     imm?.updateSelection(this@StudioSurfaceView, virtualAnchor, virtualAnchor, -1, -1)
                 }
