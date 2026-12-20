@@ -14014,9 +14014,9 @@ fn create_ao_render_pass(
             .dst_subpass(0)
             .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dependency_flags(vk::DependencyFlags::empty()),
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
@@ -14024,7 +14024,7 @@ fn create_ao_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .dependency_flags(vk::DependencyFlags::empty()),
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
     ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
@@ -14059,9 +14059,9 @@ fn create_postfx_overwrite_render_pass(
             .dst_subpass(0)
             .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dependency_flags(vk::DependencyFlags::empty()),
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
@@ -14069,7 +14069,7 @@ fn create_postfx_overwrite_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .dependency_flags(vk::DependencyFlags::empty()),
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
     ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)

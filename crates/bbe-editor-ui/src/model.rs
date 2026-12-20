@@ -4287,7 +4287,8 @@ impl SceneDocument {
     }
 
     pub fn world_matrix(&self, node_id: u32) -> Mat4 {
-        let mut chain = Vec::new();
+        let mut chain = [Mat4::IDENTITY; 128];
+        let mut chain_len = 0usize;
         let mut cur = Some(node_id);
         let mut guard = 0usize;
         while let Some(nid) = cur {
@@ -4326,13 +4327,14 @@ impl SceneDocument {
                 } else {
                     local_transform_matrix(&node.transform)
                 };
-                chain.push(local_mat);
+                chain[chain_len] = local_mat;
+                chain_len += 1;
             }
             cur = node.parent_id;
         }
         let mut mat = Mat4::IDENTITY;
-        for m in chain.into_iter().rev() {
-            mat *= m;
+        for i in (0..chain_len).rev() {
+            mat *= chain[i];
         }
         mat
     }
