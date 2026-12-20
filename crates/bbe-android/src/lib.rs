@@ -232,6 +232,30 @@ struct AudioSourceConfig {
     looping: bool,
     play_on_start: bool,
     enabled: bool,
+    position: [f32; 3],
+    spatial: bool,
+    min_distance: f32,
+    max_distance: f32,
+    rolloff_mode: u8,
+    spatial_blend: f32,
+}
+
+impl Default for AudioSourceConfig {
+    fn default() -> Self {
+        Self {
+            volume: 0.8,
+            pitch: 1.0,
+            looping: false,
+            play_on_start: false,
+            enabled: true,
+            position: [0.0, 0.0, 0.0],
+            spatial: false,
+            min_distance: 1.0,
+            max_distance: 25.0,
+            rolloff_mode: 0,
+            spatial_blend: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1423,11 +1447,26 @@ impl SharedEditorScene {
                     self.pending_particle_bursts.clear();
                     self.pending_scene_loads.clear();
                     self.pending_visibility_updates.clear();
+                    let listener_pos = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
+                    let listener_fwd = [0.0, 0.0, -1.0];
                     for (&nid, src) in &self.audio_sources {
                         if src.enabled && src.play_on_start {
+                            let spatial_mult = if src.spatial {
+                                bbe_engine::compute_spatial_volume(
+                                    listener_pos,
+                                    listener_fwd,
+                                    src.position,
+                                    src.min_distance,
+                                    src.max_distance,
+                                    src.rolloff_mode,
+                                    src.spatial_blend,
+                                )
+                            } else {
+                                1.0
+                            };
                             self.pending_audio_cues.push(AudioCueEvent {
                                 sound_id: nid as u32,
-                                volume: src.volume,
+                                volume: (src.volume * spatial_mult).clamp(0.0, 1.0),
                                 pitch: src.pitch,
                                 looping: src.looping,
                             });
@@ -1598,8 +1637,24 @@ impl SharedEditorScene {
                         .get(&(sound_id as u64))
                         .copied()
                         .filter(|a| a.enabled);
+                    let listener_pos = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
                     let (volume, pitch, looping) = match src {
-                        Some(a) => (a.volume, a.pitch, a.looping),
+                        Some(a) => {
+                            let spatial_mult = if a.spatial {
+                                bbe_engine::compute_spatial_volume(
+                                    listener_pos,
+                                    [0.0, 0.0, -1.0],
+                                    a.position,
+                                    a.min_distance,
+                                    a.max_distance,
+                                    a.rolloff_mode,
+                                    a.spatial_blend,
+                                )
+                            } else {
+                                1.0
+                            };
+                            ((a.volume * spatial_mult).clamp(0.0, 1.0), a.pitch, a.looping)
+                        }
                         None => (0.85, 1.0, false),
                     };
                     self.pending_audio_cues.push(AudioCueEvent {
@@ -1675,7 +1730,9 @@ impl SharedEditorScene {
                 | HostCommand::SetAngularVelocity { .. }
                 | HostCommand::SetVar { .. }
                 | HostCommand::NavMoveTo { .. }
-                | HostCommand::NavStop { .. } => {}
+                | HostCommand::NavStop { .. }
+                | HostCommand::PhysicsExplosion { .. }
+                | HostCommand::JointSetMotor { .. } => {}
                 HostCommand::SetFov { node_id, fov_deg } => {
                     for (&nid, cam) in &mut self.camera_nodes {
                         if node_id == 0 || nid == u64::from(node_id) {
@@ -3068,6 +3125,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertAudioSource<
                     looping,
                     play_on_start,
                     enabled,
+                    ..crate::AudioSourceConfig::default()
                 },
             );
         }
@@ -3938,6 +3996,7 @@ on repeat(dt) {
                 looping: false,
                 play_on_start: true,
                 enabled: true,
+                ..crate::AudioSourceConfig::default()
             },
         );
 

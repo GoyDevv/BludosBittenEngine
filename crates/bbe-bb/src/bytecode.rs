@@ -150,6 +150,8 @@ pub enum HostFn {
     NavMoveTo = 86,
     NavStop = 87,
     NavRemaining = 88,
+    PhysicsExplosion = 89,
+    JointSetMotor = 90,
 }
 
 #[inline]

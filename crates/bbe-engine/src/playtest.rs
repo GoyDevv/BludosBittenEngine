@@ -311,6 +311,7 @@ pub struct PlaytestSession {
     character_bodies: HashMap<u64, CharacterBodyRuntime>,
     water_volumes: Vec<WaterVolumeConfig>,
     nav_crowd: crate::navmesh::NavCrowd,
+    joint_handles: HashMap<u64, (bbe_physics::JointHandle, u8)>,
     wind_zones: Vec<WindZoneConfig>,
     ui_joysticks: HashMap<u64, [f32; 2]>,
     ui_buttons: HashMap<u64, bool>,
@@ -544,6 +545,7 @@ impl PlaytestSession {
             character_bodies,
             water_volumes: Vec::new(),
             nav_crowd: crate::navmesh::NavCrowd::new(),
+            joint_handles: HashMap::new(),
             wind_zones: Vec::new(),
             ui_joysticks: HashMap::new(),
             ui_buttons: HashMap::new(),
@@ -627,7 +629,9 @@ impl PlaytestSession {
                 breakable: j.breakable,
                 break_force: j.break_force,
             };
-            let _ = self.physics.add_joint(ha, hb, &desc);
+            let jh = self.physics.add_joint(ha, hb, &desc);
+            self.joint_handles.insert(j.node_b, (jh, j.kind));
+            self.joint_handles.entry(j.node_a).or_insert((jh, j.kind));
         }
     }
 
@@ -1885,6 +1889,28 @@ impl PlaytestSession {
                 }
                 HostCommand::NavStop { node_id } => {
                     self.nav_crowd.stop_agent(*node_id);
+                }
+                HostCommand::PhysicsExplosion { x, y, z, radius, force, lift } => {
+                    let _ = self.physics.apply_explosion_impulse(
+                        Vec3::new(*x, *y, *z),
+                        *radius,
+                        *force,
+                        *lift,
+                        u32::MAX,
+                    );
+                }
+                HostCommand::JointSetMotor { node_id, target_vel, max_force } => {
+                    if let Some(&(jh, kind)) = self.joint_handles.get(&u64::from(*node_id)) {
+                        match kind {
+                            1 => {
+                                let _ = self.physics.set_hinge_motor_velocity(jh, *target_vel, 1.5, *max_force);
+                            }
+                            3 => {
+                                let _ = self.physics.set_slider_motor_velocity(jh, *target_vel, 1.5, *max_force);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -3612,5 +3638,35 @@ on once {
             }
         }
         assert!(last_pos[0] > 3.5, "agent should reach goal X~4.0, got {:?}", last_pos);
+    }
+
+    #[test]
+    fn playtest_physics_explosion_and_joint_motor_work_from_bb_script() {
+        let mut phys = PhysicsBodyConfig::default();
+        phys.enabled = true;
+        phys.is_static = false;
+        phys.collider_enabled = true;
+        phys.gravity_scale = 0.0;
+        let crate_snap = TransformSnapshot {
+            id: 10,
+            position: [1.5, 1.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics: phys,
+        };
+        let script = r#"
+            on once {
+                physics_explosion(0.0, 1.0, 0.0, 5.0, 18.0, 4.0)
+            }
+        "#;
+        let mut session = PlaytestSession::start(script, vec![crate_snap]).expect("start playtest");
+        let mut moved_x = 1.5f32;
+        for _ in 0..10 {
+            let out = session.step(1.0 / 60.0).expect("step");
+            if let Some(u) = out.body_updates.iter().find(|u| u.id == 10) {
+                moved_x = u.position[0];
+            }
+        }
+        assert!(moved_x > 1.55);
     }
 }

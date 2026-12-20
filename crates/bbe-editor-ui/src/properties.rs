@@ -2478,6 +2478,40 @@ pub fn render_properties_card_with_all_assets(
                                                         "",
                                                     ));
                                                 }
+                                                if matches_filter(&filter, "Material Preset")
+                                                    || matches_filter(&filter, "Friction")
+                                                    || matches_filter(&filter, "Ice")
+                                                    || matches_filter(&filter, "Rubber")
+                                                {
+                                                    kv_row(ui, split_x, "Mat Preset", |ui| {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                                            for (lbl, fric, rest) in [
+                                                                ("Ice", 0.04f32, 0.05f32),
+                                                                ("Rubber", 0.95, 0.82),
+                                                                ("Wood", 0.48, 0.15),
+                                                                ("Metal", 0.32, 0.25),
+                                                                ("Concrete", 0.78, 0.05),
+                                                                ("Mud", 0.92, 0.0),
+                                                            ] {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            egui::RichText::new(lbl)
+                                                                                .size(9.5),
+                                                                        )
+                                                                        .min_size(egui::vec2(0.0, 17.0)),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    node.collider.friction = fric;
+                                                                    node.physics.restitution = rest;
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
                                                 if matches_filter(&filter, "Friction") {
                                                     t.merge(kv_drag_row(
                                                         ui,

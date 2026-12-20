@@ -5699,6 +5699,7 @@ impl StudioHost {
                     }
                 }
                 NodeKind::AudioSource => {
+                    let wt = self.ui.scene.world_transform(node.id);
                     scene.upsert_audio_source(
                         nid,
                         super::AudioSourceConfig {
@@ -5707,6 +5708,12 @@ impl StudioHost {
                             looping: node.audio.looping,
                             play_on_start: node.audio.play_on_start,
                             enabled: self.ui.scene.is_effectively_visible(node.id),
+                            position: wt.position,
+                            spatial: node.audio.spatial,
+                            min_distance: node.audio.min_distance,
+                            max_distance: node.audio.max_distance,
+                            rolloff_mode: node.audio.rolloff_mode,
+                            spatial_blend: node.audio.spatial_blend,
                         },
                     );
                 }

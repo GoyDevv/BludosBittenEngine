@@ -93,6 +93,8 @@ pub enum HostCommand {
     SetFov { node_id: u32, fov_deg: f32 },
     NavMoveTo { node_id: u32, x: f32, y: f32, z: f32, speed: f32 },
     NavStop { node_id: u32 },
+    PhysicsExplosion { x: f32, y: f32, z: f32, radius: f32, force: f32, lift: f32 },
+    JointSetMotor { node_id: u32, target_vel: f32, max_force: f32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -1442,6 +1444,34 @@ impl Vm {
                             let node_id = id_u64.min(u32::MAX as u64) as u32;
                             let rem = self.nav_remaining_map.get(&node_id).copied().unwrap_or(0.0);
                             *regs.add(base + a) = Value::from_f64(f64::from(rem));
+                        }
+                        x if x == HostFn::PhysicsExplosion as u8 => {
+                            let x_p = f32_at(0);
+                            let y_p = f32_at(1);
+                            let z_p = f32_at(2);
+                            let rad = f32_at(3);
+                            let frc = f32_at(4);
+                            let lft = f32_at(5);
+                            self.host_commands.push(HostCommand::PhysicsExplosion {
+                                x: x_p,
+                                y: y_p,
+                                z: z_p,
+                                radius: if rad.is_finite() && rad > 0.1 { rad } else { 4.0 },
+                                force: if frc.is_finite() { frc } else { 10.0 },
+                                lift: if lft.is_finite() { lft } else { 2.0 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::JointSetMotor as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let target_vel = f32_at(1);
+                            let max_force = f32_at(2);
+                            self.host_commands.push(HostCommand::JointSetMotor {
+                                node_id,
+                                target_vel: if target_vel.is_finite() { target_vel } else { 0.0 },
+                                max_force: if max_force.is_finite() && max_force > 0.0 { max_force } else { 100.0 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }
