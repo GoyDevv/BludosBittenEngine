@@ -412,19 +412,20 @@ pub const CREATE_NODE_CATEGORIES: &[(&str, &[NodeKind])] = &[
     ),
     ("Script", &[NodeKind::Script]),
     (
-        "2D",
-        &[NodeKind::Sprite2D, NodeKind::Camera2D, NodeKind::Tilemap2D],
-    ),
-    (
         "UI",
         &[
-            NodeKind::ScreenGui,
-            NodeKind::UiPanel,
-            NodeKind::UiLabel,
-            NodeKind::UiButton,
-            NodeKind::UiProgressBar,
-            NodeKind::UiJoystick,
+            NodeKind::Gui,
+            NodeKind::UiFrame,
+            NodeKind::UiTextView,
+            NodeKind::UiTextButton,
+            NodeKind::UiJoyStick,
+            NodeKind::UiImageView,
+            NodeKind::UiImageButton,
         ],
+    ),
+    (
+        "2D",
+        &[NodeKind::Sprite2D, NodeKind::Camera2D, NodeKind::Tilemap2D],
     ),
 ];
 
@@ -467,15 +468,16 @@ pub fn node_kind_description(kind: NodeKind) -> &'static str {
         NodeKind::PointLightLite => "Lightweight fast-path point light optimized for mobile GPUs.",
         NodeKind::SpotLightLite => "Lightweight fast-path spotlight optimized for mobile GPUs.",
         NodeKind::Script => "Attachable .bb v1.0 script node with on once and on repeat hooks.",
+        NodeKind::Gui => "Root GUI container node for all HUD and touch-control UI elements.",
+        NodeKind::UiFrame => "Interactive 2D UI panel with background, stroke, radius, and touch drag hooks.",
+        NodeKind::UiTextView => "2D text label element with font size, alignment, and live script updates.",
+        NodeKind::UiTextButton => "Clickable 2D button with text label and scriptable on_click hooks.",
+        NodeKind::UiJoyStick => "Touch virtual joystick returning normalized X/Y axes to .bb scripts.",
+        NodeKind::UiImageView => "2D image display element with tint, rounded corners, and stroke.",
+        NodeKind::UiImageButton => "Clickable 2D image button with tint, stroke, and on_click hooks.",
         NodeKind::Sprite2D => "2D colored sprite with transform, z-index, and 2D physics.",
         NodeKind::Camera2D => "2D orthographic viewport camera with zoom control.",
         NodeKind::Tilemap2D => "Grid-based 2D tilemap with interactive paint and erase brush.",
-        NodeKind::ScreenGui => "HUD overlay container for grouping screen-space UI controls.",
-        NodeKind::UiPanel => "Screen-space container panel with background fill and anchor.",
-        NodeKind::UiLabel => "Screen-space text label for HUD readouts and titles.",
-        NodeKind::UiButton => "Interactive touch and click button bound to an action ID.",
-        NodeKind::UiProgressBar => "Horizontal progress bar for health, stamina, or loading.",
-        NodeKind::UiJoystick => "Virtual on-screen thumbstick outputting 2D input axes.",
     }
 }
 
@@ -489,6 +491,13 @@ pub fn node_icon_and_color(kind: NodeKind) -> (&'static str, Color32) {
         NodeKind::PointLightLite => (icons::ZAP, Color32::from_rgb(0xF6, 0xD3, 0x65)),
         NodeKind::SpotLightLite => (icons::ZAP, Color32::from_rgb(0xF6, 0xD3, 0x65)),
         NodeKind::Script => (icons::FILE_CODE_2, Color32::from_rgb(0x6E, 0xC8, 0x8E)),
+        NodeKind::Gui => (icons::LAYOUT_DASHBOARD, Color32::from_rgb(0xE8, 0xEC, 0xF4)),
+        NodeKind::UiFrame => (icons::SQUARE, Color32::from_rgb(0xE8, 0xEC, 0xF4)),
+        NodeKind::UiTextView => (icons::TYPE, Color32::from_rgb(0xE8, 0xEC, 0xF4)),
+        NodeKind::UiTextButton => (icons::MOUSE_POINTER_2, Color32::from_rgb(0xE8, 0xEC, 0xF4)),
+        NodeKind::UiJoyStick => (icons::GAMEPAD_2, Color32::from_rgb(0xE8, 0xEC, 0xF4)),
+        NodeKind::UiImageView => (icons::IMAGE, Color32::from_rgb(0xE8, 0xEC, 0xF4)),
+        NodeKind::UiImageButton => (icons::IMAGE, Color32::from_rgb(0xE8, 0xEC, 0xF4)),
         NodeKind::Cube => (icons::BOX, Color32::from_rgb(0x7C, 0xA8, 0xF0)),
         NodeKind::Sphere => (icons::CIRCLE, Color32::from_rgb(0x7C, 0xA8, 0xF0)),
         NodeKind::Cylinder | NodeKind::Capsule => {
@@ -522,12 +531,6 @@ pub fn node_icon_and_color(kind: NodeKind) -> (&'static str, Color32) {
         NodeKind::Sprite2D => (icons::IMAGE, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
         NodeKind::Camera2D => (icons::CAMERA, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
         NodeKind::Tilemap2D => (icons::GRID_3X3, Color32::from_rgb(0xA8, 0x8B, 0xF5)),
-        NodeKind::ScreenGui => (icons::LAYOUT_DASHBOARD, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiPanel => (icons::SQUARE, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiLabel => (icons::TYPE, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiButton => (icons::MOUSE_POINTER_2, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiProgressBar => (icons::GAUGE, Color32::from_rgb(0x56, 0xC8, 0xC8)),
-        NodeKind::UiJoystick => (icons::GAMEPAD_2, Color32::from_rgb(0x56, 0xC8, 0xC8)),
     }
 }
 
@@ -1997,13 +2000,25 @@ pub fn render_explorer_card_with_state(
                         studio.selected_node_id = Some(id);
                         studio.bump_scene_revision();
                     }
+                    if studio.scene.node_by_id(id).is_some_and(|n| n.kind.is_ui_node()) {
+                        studio.ui_mode_active = true;
+                        studio.script_mode_active = false;
+                        studio.top_ribbon_tab = 2;
+                    }
                 }
                 if let Some(id) = actions.open_script {
                     studio.selected_node_id = Some(id);
-                    studio.bottom_expanded = true;
-                    studio.bottom_tab = BottomTab::Script;
-                    studio.active_script_tab = ScriptTab::Node(id);
-                    studio.refresh_syntax_check();
+                    let existing_path = studio.scene.node_by_id(id).and_then(|n| n.script_path.clone());
+                    if let Some(rel) = existing_path {
+                        studio.open_script_file(&rel);
+                        studio.script_mode_active = true;
+                        studio.top_ribbon_tab = 3;
+                    } else {
+                        studio.bottom_expanded = true;
+                        studio.bottom_tab = BottomTab::Script;
+                        studio.active_script_tab = ScriptTab::Node(id);
+                        studio.refresh_syntax_check();
+                    }
                 }
                 if let Some(id) = actions.start_rename {
                     if let Some(node) = studio.scene.node_by_id(id) {
@@ -2207,7 +2222,6 @@ fn flatten_explorer_tree(
             .node(&studio.scene, *id)
             .map(|n| match n.kind {
                 NodeKind::Environment => 0,
-                NodeKind::ScreenGui => 1,
                 _ => 2,
             })
             .unwrap_or(3)

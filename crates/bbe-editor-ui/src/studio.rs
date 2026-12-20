@@ -15,7 +15,7 @@ use crate::model::{
     PrefabSubtree, ProjectEntry, ProjectSettings, ProjectSortMode, SceneDocument, StorageManager,
     UndoStack, WorkspaceMode, now_unix_secs,
 };
-use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_windowed_playtest};
+use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_docked_playtest_overlay};
 use crate::properties::render_properties_card_with_all_assets;
 use crate::settings::{self, SettingsCategory, StudioSettings};
 use crate::theme::{DockMetrics, Palette, apply_input_visuals, apply_studio_theme};
@@ -26,7 +26,7 @@ use crate::viewport::{
 use bbe_bb::{LineIndex, Severity, Span, compile_source};
 use bbe_engine::PlaytestState;
 use bbe_engine::gizmo::{Mat4, Vec3};
-use bbe_renderer::mesh::{LiveLight, LiveSceneObject};
+use bbe_renderer::mesh::{LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject};
 use bbe_renderer::vulkan_live::{CustomPostFxPassSpec, DebugWireframeCollider, LiveSceneParams, PlaytestCameraOverride};
 use egui::{
     Align, Align2, Area, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame,
@@ -68,8 +68,24 @@ pub enum StudioAction {
         dy: f32,
         phase: u8,
     },
-    UiInputAxis(f32, f32),
-    UiButtonState(u32, bool),
+    UiJoystick {
+        node_id: u32,
+        x: f32,
+        y: f32,
+    },
+    UiButton {
+        node_id: u32,
+        pressed: bool,
+        clicked: bool,
+    },
+    UiTouch {
+        node_id: u32,
+        phase: u8,
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,6 +107,8 @@ pub enum BottomTab {
 pub enum ScriptTab {
     Main,
     Node(u32),
+    File,
+    None,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -342,9 +360,24 @@ pub struct BbeStudioUi {
     pub selected_node_id: Option<u32>,
     pub workspace_mode: WorkspaceMode,
     pub script_mode_active: bool,
+    pub ui_mode_active: bool,
+    pub ui_gizmo_mode: crate::ui_mode::UiGizmoMode,
+    pub ui_snap_grid: bool,
+    pub ui_device_preset_idx: usize,
+    pub ui_device_orientation: crate::ui_mode::DeviceOrientation,
+    pub ui_device_zoom: f32,
+    pub ui_device_fit: bool,
+    pub ui_show_safe_area: bool,
+    pub ui_show_device_frame: bool,
+    pub runtime_joystick_axes: HashMap<u32, [f32; 2]>,
+    pub runtime_button_states: HashMap<u32, bool>,
+    pub playtest_touches: HashMap<i32, [f32; 2]>,
+    pub playtest_touch_events: Vec<(i32, u8, [f32; 2])>,
+    pub playtest_touch_captures: HashMap<i32, u32>,
+    pub using_multitouch_backend: bool,
+    pub playtest_touch_prev_pos: HashMap<i32, [f32; 2]>,
     pub script_editor_focused: bool,
     pub ime_inset_px: f32,
-    pub ui_overlay_enabled: bool,
     pub gizmo_mode: GizmoMode,
     pub gizmo_space_local: bool,
     pub snap_enabled: bool,
@@ -367,8 +400,23 @@ pub struct BbeStudioUi {
     pub animator_split_mode: bool,
     pub animator_fullscreen: bool,
     pub active_script_tab: ScriptTab,
+    pub active_script_file_path: Option<String>,
+    pub active_script_file_buf: String,
+    pub project_scripts: Vec<String>,
+    pub script_undo_stack: Vec<String>,
+    pub script_redo_stack: Vec<String>,
+    pub script_find_open: bool,
+    pub script_find_case_sensitive: bool,
+    pub script_find_match_idx: usize,
+    pub script_rename_target: Option<String>,
+    pub script_rename_buf: String,
+    pub script_find_query: String,
+    pub script_replace_query: String,
+    pub script_new_name: String,
     pub panel_layout: PanelLayoutState,
     pub dock: DockLayout,
+    pub terrain_tool: crate::terrain::TerrainToolState,
+    pub water_time_secs: f32,
     pub file_browser: FileBrowserState,
     pub settings: StudioSettings,
     pub settings_tab: SettingsCategory,
@@ -482,7 +530,6 @@ impl BbeStudioUi {
     pub fn new(storage_root: PathBuf) -> Self {
         let mut scene = SceneDocument::default_3d();
         let env_id = scene.ensure_hierarchy_roots();
-        let ui_overlay_enabled = scene.nodes.iter().any(|n| n.kind.is_ui_or_root());
         let default_settings = StudioSettings::default();
         let mut studio = Self {
             storage: StorageManager::new(storage_root),
@@ -496,9 +543,24 @@ impl BbeStudioUi {
             selected_node_id: Some(env_id),
             workspace_mode: WorkspaceMode::Mode3D,
             script_mode_active: false,
+            ui_mode_active: false,
+            ui_gizmo_mode: crate::ui_mode::UiGizmoMode::Move,
+            ui_snap_grid: false,
+            ui_device_preset_idx: 0,
+            ui_device_orientation: crate::ui_mode::DeviceOrientation::Landscape,
+            ui_device_zoom: 1.0,
+            ui_device_fit: true,
+            ui_show_safe_area: true,
+            ui_show_device_frame: true,
+            runtime_joystick_axes: HashMap::new(),
+            runtime_button_states: HashMap::new(),
+            playtest_touches: HashMap::new(),
+            playtest_touch_events: Vec::new(),
+            playtest_touch_captures: HashMap::new(),
+            using_multitouch_backend: false,
+            playtest_touch_prev_pos: HashMap::new(),
             script_editor_focused: false,
             ime_inset_px: 0.0,
-            ui_overlay_enabled,
             gizmo_mode: GizmoMode::Select,
             gizmo_space_local: false,
             snap_enabled: false,
@@ -506,7 +568,7 @@ impl BbeStudioUi {
             editor_joystick_origin_logical: [0.0, 0.0],
             editor_joystick_axis: [0.0, 0.0],
             snap_popover_open: false,
-            camera_dist: 8.0,
+            camera_dist: 4.6,
             show_grid: default_settings.show_grid,
             wireframe: default_settings.wireframe_shading,
             is_ortho: default_settings.orthographic,
@@ -520,9 +582,24 @@ impl BbeStudioUi {
             animator: crate::animator::AnimatorState::default(),
             animator_split_mode: false,
             animator_fullscreen: false,
-            active_script_tab: ScriptTab::Main,
+            active_script_tab: ScriptTab::None,
+            active_script_file_path: None,
+            active_script_file_buf: String::new(),
+            project_scripts: Vec::new(),
+            script_undo_stack: Vec::new(),
+            script_redo_stack: Vec::new(),
+            script_find_open: false,
+            script_find_case_sensitive: false,
+            script_find_match_idx: 0,
+            script_rename_target: None,
+            script_rename_buf: String::new(),
+            script_find_query: String::new(),
+            script_replace_query: String::new(),
+            script_new_name: String::new(),
             panel_layout: PanelLayoutState::default(),
             dock: DockLayout::default(),
+            terrain_tool: crate::terrain::TerrainToolState::default(),
+            water_time_secs: 0.0,
             file_browser: FileBrowserState::default(),
             settings: default_settings,
             settings_tab: SettingsCategory::General,
@@ -711,7 +788,11 @@ impl BbeStudioUi {
         }
         if let Some(mesh_path) = node.mesh.mesh_path.as_deref() {
             if let Some(&(bmin, bmax)) = custom_mesh_bounds.get(mesh_path) {
-                let mat = self.scene.world_matrix(node.id);
+                let mat = node
+                    .mesh
+                    .skeleton_id
+                    .map(|sid| self.scene.world_matrix(sid))
+                    .unwrap_or_else(|| self.scene.world_matrix(node.id));
                 Self::include_local_aabb(bounds, mat, Vec3::from_array(bmin), Vec3::from_array(bmax));
                 return true;
             }
@@ -951,12 +1032,8 @@ impl BbeStudioUi {
             self.stop_playtest(actions);
             return true;
         }
-        if self.animator_fullscreen {
-            self.animator_fullscreen = false;
-            return true;
-        }
-        if self.animator_split_mode {
-            self.animator_split_mode = false;
+        if self.animator_fullscreen || self.animator_split_mode {
+            self.close_animator();
             return true;
         }
         if self.script_mode_active {
@@ -1697,9 +1774,6 @@ impl BbeStudioUi {
     }
 
     pub fn sync_ui_overlay_default(&mut self) {
-        if self.scene.nodes.iter().any(|n| n.kind.is_ui_or_root()) {
-            self.ui_overlay_enabled = true;
-        }
     }
 
     pub fn expand_ancestors(&mut self, node_id: u32) {
@@ -1770,7 +1844,72 @@ impl BbeStudioUi {
         }
     }
 
+    pub fn select_single_node(&mut self, id: u32) {
+        self.selected_node_id = Some(id);
+        self.scene.select_node(Some(id));
+        self.explorer_state.multi_selected_ids.clear();
+        self.explorer_state.multi_selected_ids.insert(id);
+        if self.scene.node_by_id(id).is_some_and(|n| n.kind.is_ui_node()) {
+            self.ui_mode_active = true;
+            self.script_mode_active = false;
+            self.top_ribbon_tab = 2;
+        }
+        self.bump_scene_revision();
+    }
+
+    pub fn ensure_gui_root(&mut self) -> u32 {
+        if let Some(existing) = self.scene.nodes.iter().find(|n| n.kind == NodeKind::Gui) {
+            return existing.id;
+        }
+        let gui_id = self.scene.add_node_with_defaults(
+            NodeKind::Gui,
+            None,
+            false,
+            false,
+        );
+        if let Some(n) = self.scene.node_by_id_mut(gui_id) {
+            n.name = "GUI".to_string();
+        }
+        gui_id
+    }
+
+    pub fn add_ui_element_auto_parent(&mut self, kind: NodeKind) -> u32 {
+        self.push_undo();
+        if kind == NodeKind::Gui {
+            let gui_id = self.ensure_gui_root();
+            self.expand_ancestors(gui_id);
+            self.select_single_node(gui_id);
+            self.dirty = true;
+            self.log_info("Added GUI root".to_string());
+            return gui_id;
+        }
+        let parent_id = if let Some(sel) = self.selected_node_id {
+            if let Some(sel_node) = self.scene.node_by_id(sel) {
+                if sel_node.kind == NodeKind::Gui || sel_node.kind == NodeKind::UiFrame {
+                    sel
+                } else if sel_node.kind.is_ui_element() {
+                    sel_node.parent_id.unwrap_or_else(|| self.ensure_gui_root())
+                } else {
+                    self.ensure_gui_root()
+                }
+            } else {
+                self.ensure_gui_root()
+            }
+        } else {
+            self.ensure_gui_root()
+        };
+        let id = self.scene.add_node_with_defaults(kind, Some(parent_id), false, false);
+        self.expand_ancestors(id);
+        self.select_single_node(id);
+        self.dirty = true;
+        self.log_info(format!("Added {}", kind.display_name()));
+        id
+    }
+
     pub fn add_node_and_select(&mut self, kind: NodeKind) -> u32 {
+        if kind.is_ui_node() {
+            return self.add_ui_element_auto_parent(kind);
+        }
         self.push_undo();
         let id = self.scene.add_node_with_defaults(
             kind,
@@ -1781,9 +1920,6 @@ impl BbeStudioUi {
         self.expand_ancestors(id);
         self.selected_node_id = Some(id);
         self.scene.select_node(Some(id));
-        if kind.is_ui_or_root() {
-            self.ui_overlay_enabled = true;
-        }
         if kind.is_2d() {
             self.workspace_mode = WorkspaceMode::Mode2D;
         }
@@ -2314,6 +2450,7 @@ impl BbeStudioUi {
             );
             return;
         }
+        self.sync_active_script_to_disk_and_nodes();
         let Some(proj) = self.active_project.clone() else {
             return;
         };
@@ -2332,7 +2469,7 @@ impl BbeStudioUi {
     }
 
     pub fn is_playtest_foreground(&self) -> bool {
-        self.playtest_running && self.playtest_window_mode == PlaytestWindowMode::Windowed
+        false
     }
 
     pub fn start_playtest(&mut self, actions: &mut Vec<StudioAction>) {
@@ -2341,12 +2478,20 @@ impl BbeStudioUi {
             self.log_warn("Playtest requires a Camera3D node in the scene.");
             return;
         }
+        self.sync_active_script_to_disk_and_nodes();
+        self.using_multitouch_backend = false;
         self.playtest_running = true;
         self.playtest_paused = false;
         self.playtest_window_mode = PlaytestWindowMode::Fullscreen;
         self.playtest_2d_elapsed = 0.0;
         self.joystick_axis = [0.0, 0.0];
         self.pressed_ui_buttons.clear();
+        self.runtime_joystick_axes.clear();
+        self.runtime_button_states.clear();
+        self.playtest_touches.clear();
+        self.playtest_touch_events.clear();
+        self.playtest_touch_captures.clear();
+        self.playtest_touch_prev_pos.clear();
         self.bump_scene_revision();
         actions.push(StudioAction::StartPlaytest);
         self.log_info("Playtest started.");
@@ -2364,12 +2509,15 @@ impl BbeStudioUi {
         self.playtest_running = false;
         self.playtest_paused = false;
         self.joystick_axis = [0.0, 0.0];
-        actions.push(StudioAction::UiInputAxis(0.0, 0.0));
+        self.runtime_joystick_axes.clear();
+        self.runtime_button_states.clear();
+        self.playtest_touches.clear();
+        self.playtest_touch_events.clear();
+        self.playtest_touch_captures.clear();
+        self.playtest_touch_prev_pos.clear();
         let mut released: Vec<u32> = self.pressed_ui_buttons.drain().collect();
         released.sort_unstable();
-        for id in released {
-            actions.push(StudioAction::UiButtonState(id, false));
-        }
+        let _ = released;
         self.bump_scene_revision();
         actions.push(StudioAction::StopPlaytest);
         self.log_info("Playtest stopped.");
@@ -2381,8 +2529,17 @@ impl BbeStudioUi {
             ScriptTab::Node(id) => self
                 .scene
                 .node_by_id(id)
-                .map(|n| format!("{}.bb", n.name))
-                .unwrap_or_else(|| "main.bb".to_string()),
+                .map(|n| {
+                    n.script_path
+                        .clone()
+                        .unwrap_or_else(|| format!("{}.bb", n.name))
+                })
+                .unwrap_or_else(|| "No Script".to_string()),
+            ScriptTab::File => self
+                .active_script_file_path
+                .clone()
+                .unwrap_or_else(|| "No Script".to_string()),
+            ScriptTab::None => "No Script".to_string(),
         }
     }
 
@@ -2393,7 +2550,9 @@ impl BbeStudioUi {
                 .scene
                 .node_by_id(id)
                 .map(|n| n.script_source.as_str())
-                .unwrap_or(&self.scene.main_script),
+                .unwrap_or(""),
+            ScriptTab::File => &self.active_script_file_buf,
+            ScriptTab::None => &self.scene.main_script,
         }
     }
 
@@ -2408,17 +2567,227 @@ impl BbeStudioUi {
                         .expect("node verified above")
                         .script_source
                 } else {
-                    &mut self.scene.main_script
+                    &mut self.active_script_file_buf
                 }
             }
+            ScriptTab::File | ScriptTab::None => &mut self.active_script_file_buf,
+        }
+    }
+
+    pub fn refresh_project_scripts_cache(&mut self) {
+        if let Some(proj) = self.active_project.clone() {
+            self.project_scripts = self.storage.list_project_scripts(&proj);
+        } else {
+            self.project_scripts.clear();
+        }
+    }
+
+    pub fn push_script_undo(&mut self) {
+        let cur = self.active_script_str().to_string();
+        if self.script_undo_stack.last().map(|s| s.as_str()) != Some(cur.as_str()) {
+            if self.script_undo_stack.len() >= 100 {
+                self.script_undo_stack.remove(0);
+            }
+            self.script_undo_stack.push(cur);
+            self.script_redo_stack.clear();
+        }
+    }
+
+    pub fn script_undo(&mut self) {
+        if let Some(prev) = self.script_undo_stack.pop() {
+            let cur = self.active_script_str().to_string();
+            self.script_redo_stack.push(cur);
+            *self.active_script_mut() = prev;
+            self.sync_active_script_to_disk_and_nodes();
+            self.refresh_syntax_check();
+        }
+    }
+
+    pub fn script_redo(&mut self) {
+        if let Some(next) = self.script_redo_stack.pop() {
+            let cur = self.active_script_str().to_string();
+            self.script_undo_stack.push(cur);
+            *self.active_script_mut() = next;
+            self.sync_active_script_to_disk_and_nodes();
+            self.refresh_syntax_check();
+        }
+    }
+
+    pub fn open_script_file(&mut self, rel_path: &str) {
+        if !matches!(self.active_script_tab, ScriptTab::None)
+            && !(self.active_script_tab == ScriptTab::File
+                && self.active_script_file_path.as_deref() == Some(rel_path))
+        {
+            self.sync_active_script_to_disk_and_nodes();
+        }
+        let content = self
+            .active_project
+            .as_deref()
+            .and_then(|p| self.storage.read_project_script(p, rel_path))
+            .unwrap_or_default();
+        self.active_script_file_path = Some(rel_path.to_string());
+        self.active_script_file_buf = content;
+        self.active_script_tab = ScriptTab::File;
+        self.script_undo_stack.clear();
+        self.script_redo_stack.clear();
+        self.refresh_syntax_check();
+    }
+
+    pub fn rename_script_file(&mut self, old_rel: &str, raw_new_name: &str) -> Option<String> {
+        let trimmed = raw_new_name.trim();
+        let stripped = if trimmed.to_ascii_lowercase().ends_with(".bb") && trimmed.len() > 3 {
+            &trimmed[..trimmed.len() - 3]
+        } else {
+            trimmed
+        };
+        let cleaned: String = stripped
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let new_rel = format!("Scripts/{cleaned}.bb");
+        if new_rel == old_rel {
+            return Some(new_rel);
+        }
+        if self.active_script_tab == ScriptTab::File
+            && self.active_script_file_path.as_deref() == Some(old_rel)
+        {
+            self.sync_active_script_to_disk_and_nodes();
+        }
+        if let Some(proj) = self.active_project.clone() {
+            if let Err(err) = self.storage.rename_project_script(&proj, old_rel, &new_rel) {
+                self.log_error(err);
+                return None;
+            }
+        }
+        for n in &mut self.scene.nodes {
+            if n.script_path.as_deref() == Some(old_rel) {
+                n.script_path = Some(new_rel.clone());
+            }
+        }
+        if self.active_script_file_path.as_deref() == Some(old_rel) {
+            self.active_script_file_path = Some(new_rel.clone());
+        }
+        self.dirty = true;
+        self.bump_scene_revision();
+        self.refresh_project_scripts_cache();
+        self.log_info(format!("Renamed '{old_rel}' to '{new_rel}'"));
+        Some(new_rel)
+    }
+
+    pub fn sync_active_script_to_disk_and_nodes(&mut self) {
+        let proj_opt = self.active_project.clone();
+        match self.active_script_tab {
+            ScriptTab::File => {
+                if let Some(rel) = self.active_script_file_path.clone() {
+                    let content = self.active_script_file_buf.clone();
+                    if let Some(proj) = proj_opt {
+                        if let Err(err) = self.storage.write_project_script(&proj, &rel, &content) {
+                            self.log_error(err);
+                        }
+                    }
+                    for node in &mut self.scene.nodes {
+                        if node.script_path.as_deref() == Some(rel.as_str()) {
+                            node.script_source = content.clone();
+                        }
+                    }
+                    self.dirty = true;
+                }
+            }
+            ScriptTab::Node(id) => {
+                let (rel_opt, content) = self
+                    .scene
+                    .node_by_id(id)
+                    .map(|n| (n.script_path.clone(), n.script_source.clone()))
+                    .unwrap_or((None, String::new()));
+                if let Some(rel) = rel_opt {
+                    if let Some(proj) = proj_opt {
+                        if let Err(err) = self.storage.write_project_script(&proj, &rel, &content) {
+                            self.log_error(err);
+                        }
+                    }
+                    for node in &mut self.scene.nodes {
+                        if node.id != id && node.script_path.as_deref() == Some(rel.as_str()) {
+                            node.script_source = content.clone();
+                        }
+                    }
+                }
+                self.dirty = true;
+            }
+            ScriptTab::Main => {
+                self.dirty = true;
+            }
+            ScriptTab::None => {}
+        }
+    }
+
+    pub fn create_new_script_file(&mut self, raw_name: &str) -> Option<String> {
+        let trimmed = raw_name.trim();
+        let stripped = if trimmed.to_ascii_lowercase().ends_with(".bb") && trimmed.len() > 3 {
+            &trimmed[..trimmed.len() - 3]
+        } else {
+            trimmed
+        };
+        let cleaned: String = stripped
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let base = if cleaned.is_empty() { "NewScript".to_string() } else { cleaned };
+        self.refresh_project_scripts_cache();
+        let mut candidate = format!("Scripts/{base}.bb");
+        let mut idx = 2usize;
+        while self.project_scripts.iter().any(|p| p.eq_ignore_ascii_case(&candidate)) {
+            candidate = format!("Scripts/{base}_{idx}.bb");
+            idx += 1;
+        }
+        let starter = "on update(dt: num) {
+}
+";
+        if let Some(proj) = self.active_project.clone() {
+            if let Err(err) = self.storage.write_project_script(&proj, &candidate, starter) {
+                self.log_error(err);
+                return None;
+            }
+        }
+        self.refresh_project_scripts_cache();
+        self.active_script_file_path = Some(candidate.clone());
+        self.active_script_file_buf = starter.to_string();
+        self.active_script_tab = ScriptTab::File;
+        self.script_undo_stack.clear();
+        self.script_redo_stack.clear();
+        self.refresh_syntax_check();
+        self.log_info(format!("Created script '{candidate}'"));
+        Some(candidate)
+    }
+
+    pub fn create_and_attach_script_for_node(&mut self, node_id: u32) {
+        let node_name = self
+            .scene
+            .node_by_id(node_id)
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| format!("Node_{node_id}"));
+        if let Some(rel_path) = self.create_new_script_file(&node_name) {
+            let content = self.active_script_file_buf.clone();
+            self.push_undo();
+            if let Some(n) = self.scene.node_by_id_mut(node_id) {
+                n.script_path = Some(rel_path.clone());
+                n.script_source = content;
+            }
+            self.dirty = true;
+            self.bump_scene_revision();
+            self.script_mode_active = true;
+            self.top_ribbon_tab = 3;
+            self.log_info(format!("Attached '{rel_path}' to '{node_name}'"));
         }
     }
 
     pub fn refresh_syntax_check(&mut self) {
-        let src = self.active_script_str().to_string();
-        if src == self.syntax_cache_src {
+        if self.active_script_str() == self.syntax_cache_src {
             return;
         }
+        let src = self.active_script_str().to_string();
         self.syntax_cache_src = src.clone();
         self.syntax_diagnostics.clear();
         if src.trim().is_empty() {
@@ -2556,6 +2925,12 @@ impl BbeStudioUi {
             0.0
         };
         params.bloom_threshold = pp.bloom_threshold;
+        params.bloom_quality = pp.bloom_quality.min(2);
+        params.bloom_radius = pp.bloom_radius.clamp(0.5, 2.5);
+        params.auto_exposure_enabled = pp.auto_exposure_enabled;
+        params.auto_exposure_min_ev = pp.auto_exposure_min_ev.clamp(-4.0, 0.0);
+        params.auto_exposure_max_ev = pp.auto_exposure_max_ev.clamp(params.auto_exposure_min_ev, 4.0);
+        params.auto_exposure_speed = pp.auto_exposure_speed.clamp(0.2, 8.0);
         params.vignette_intensity = if pp.vignette_enabled {
             pp.vignette_intensity
         } else {
@@ -2636,8 +3011,8 @@ impl BbeStudioUi {
                 .filter(|n| {
                     !matches!(
                         n.kind,
-                        NodeKind::Environment | NodeKind::Script | NodeKind::ScreenGui
-                    ) && !n.kind.is_ui()
+                        NodeKind::Environment | NodeKind::Script
+                    )
                         && !n.kind.is_2d()
                 })
                 .map(|n| self.scene.world_transform(n.id).position)
@@ -2672,7 +3047,7 @@ impl BbeStudioUi {
         params.selected_has_collider = self
             .selected_node_id
             .and_then(|id| self.scene.node_by_id(id))
-            .is_some_and(|n| n.collider.enabled);
+            .is_some_and(|n| n.collider.enabled || n.is_character_body());
 
         params.playtest_foreground = self.is_playtest_foreground();
         params.scene_revision = self.scene_revision;
@@ -2702,12 +3077,156 @@ impl BbeStudioUi {
 
         params.objects.clear();
         params.lights.clear();
+        params.reflection_probes.clear();
+        params.fog_volumes.clear();
+        params.decals.clear();
         params.collider_wireframes.clear();
         for node in &self.scene.nodes {
             if !self.scene.is_effectively_visible(node.id) {
                 continue;
             }
-            if let Some(shape) = node.kind.primitive_shape() {
+            if node.kind == NodeKind::Terrain3D {
+                let wt = self.scene.world_transform(node.id);
+                let mesh_key =
+                    crate::terrain::terrain_mesh_key(node.id, node.terrain.sculpt_revision);
+                params.objects.push(LiveSceneObject {
+                    id: node.id as u64,
+                    shape: bbe_renderer::PrimitiveShape::Cube,
+                    position: wt.position,
+                    rotation_deg: wt.rotation_deg,
+                    scale: wt.scale,
+                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                    base_color: [1.0, 1.0, 1.0],
+                    metallic: 0.0,
+                    roughness: 0.88,
+                    emissive: [0.0, 0.0, 0.0],
+                    mesh_path: Some(mesh_key),
+                    opacity: 1.0,
+                    alpha_mode: 0,
+                    alpha_cutoff: 0.5,
+                    cull_mode: bbe_renderer::MaterialCullMode::Back,
+                    double_sided: false,
+                    cast_shadows: node.terrain.cast_shadows,
+                    receive_shadows: true,
+                    transparency: 0.0,
+                    visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                    visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                    lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                    extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                    render_layers: node.geometry.render_layers,
+                    skeleton_id: None,
+                    ..LiveSceneObject::default()
+                });
+                if node.terrain.foliage.enabled && node.terrain.foliage.density > 0 {
+                    let f_key = crate::foliage::foliage_mesh_key(node.id, &node.terrain);
+                    params.objects.push(LiveSceneObject {
+                        id: crate::foliage::foliage_object_id(node.id),
+                        shape: bbe_renderer::PrimitiveShape::Cube,
+                        position: wt.position,
+                        rotation_deg: wt.rotation_deg,
+                        scale: wt.scale,
+                        world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                        base_color: [1.0, 1.0, 1.0],
+                        metallic: 0.0,
+                        roughness: 0.62,
+                        emissive: [0.0, 0.0, 0.0],
+                        mesh_path: Some(f_key),
+                        opacity: 1.0,
+                        alpha_mode: 0,
+                        alpha_cutoff: 0.5,
+                        cull_mode: bbe_renderer::MaterialCullMode::Disabled,
+                        double_sided: true,
+                        cast_shadows: node.terrain.foliage.style == crate::model::FoliageStyle::ForestCanopy,
+                        receive_shadows: true,
+                        transparency: 0.0,
+                        visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                        visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                        lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                        extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                        render_layers: node.geometry.render_layers,
+                        skeleton_id: None,
+                        ..LiveSceneObject::default()
+                    });
+                }
+            } else if node.kind == NodeKind::WaterVolume3D {
+                let wt = self.scene.world_transform(node.id);
+                let mesh_key = crate::water::water_mesh_key(node.id, &node.water_volume);
+                let opacity = (1.0 - node.water_volume.clarity.clamp(0.0, 1.0) * 0.65).clamp(0.22, 0.95);
+                params.objects.push(LiveSceneObject {
+                    id: node.id as u64,
+                    shape: bbe_renderer::PrimitiveShape::Cube,
+                    position: wt.position,
+                    rotation_deg: wt.rotation_deg,
+                    scale: wt.scale,
+                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                    base_color: [1.0, 1.0, 1.0],
+                    metallic: 0.05,
+                    roughness: 0.06,
+                    emissive: [0.0, 0.0, 0.0],
+                    mesh_path: Some(mesh_key),
+                    opacity,
+                    alpha_mode: 2,
+                    alpha_cutoff: 0.5,
+                    cull_mode: bbe_renderer::MaterialCullMode::Disabled,
+                    double_sided: true,
+                    cast_shadows: false,
+                    receive_shadows: true,
+                    transparency: 1.0 - opacity,
+                    visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                    visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                    lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                    extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                    render_layers: node.geometry.render_layers,
+                    skeleton_id: None,
+                    water_wave_height: node.water_volume.wave_height.clamp(0.0, 3.0).max(0.005),
+                    water_phase: self.water_time_secs * node.water_volume.wave_speed.clamp(0.0, 10.0),
+                    ..LiveSceneObject::default()
+                });
+            } else if node.kind == NodeKind::Spline3D {
+                let wt = self.scene.world_transform(node.id);
+                let mesh_key = crate::spline::spline_mesh_key(node.id, &node.spline);
+                let is_ribbon = node.spline.profile == crate::model::SplineProfile::Ribbon;
+                params.objects.push(LiveSceneObject {
+                    id: node.id as u64,
+                    shape: bbe_renderer::PrimitiveShape::Cube,
+                    position: wt.position,
+                    rotation_deg: wt.rotation_deg,
+                    scale: wt.scale,
+                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                    base_color: [1.0, 1.0, 1.0],
+                    metallic: if node.spline.profile == crate::model::SplineProfile::Rail {
+                        0.65
+                    } else {
+                        0.05
+                    },
+                    roughness: if node.spline.profile == crate::model::SplineProfile::Rail {
+                        0.32
+                    } else {
+                        0.78
+                    },
+                    emissive: [0.0, 0.0, 0.0],
+                    mesh_path: Some(mesh_key),
+                    opacity: 1.0,
+                    alpha_mode: 0,
+                    alpha_cutoff: 0.5,
+                    cull_mode: if is_ribbon {
+                        bbe_renderer::MaterialCullMode::Disabled
+                    } else {
+                        bbe_renderer::MaterialCullMode::Back
+                    },
+                    double_sided: is_ribbon,
+                    cast_shadows: node.spline.cast_shadows,
+                    receive_shadows: true,
+                    transparency: 0.0,
+                    visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                    visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                    lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                    extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                    render_layers: node.geometry.render_layers,
+                    skeleton_id: None,
+                    ..LiveSceneObject::default()
+                });
+            } else if let Some(shape) = node.kind.primitive_shape() {
                 let wt = self.scene.world_transform(node.id);
                 let eff_mat = node
                     .geometry
@@ -2736,7 +3255,13 @@ impl BbeStudioUi {
                     position: wt.position,
                     rotation_deg: wt.rotation_deg,
                     scale: wt.scale,
-                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                    world_matrix: Some(
+                        match node.mesh.skeleton_id {
+                            Some(sid) => self.scene.world_matrix(sid),
+                            None => self.scene.world_matrix(node.id),
+                        }
+                        .to_cols_array_2d(),
+                    ),
                     base_color: c,
                     metallic: eff_mat.metallic,
                     roughness: eff_mat.roughness,
@@ -2798,10 +3323,279 @@ impl BbeStudioUi {
                     shadow_bias: node.light.shadow_bias,
                     shadow_range: node.light.shadow_distance.min(node.light.range),
                     shadow_resolution: node.light.shadow_resolution,
+                    ..LiveLight::default()
                 });
+            } else if node.kind == NodeKind::AreaLight && node.light.enabled {
+                let wt = self.scene.world_transform(node.id);
+                let direction = spot_direction_from_euler_deg(wt.rotation_deg);
+                let area_right = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [1.0, 0.0, 0.0]);
+                let area_shape: u8 = match node.area_light.shape {
+                    crate::model::AreaLightShape::Rectangle => 1,
+                    crate::model::AreaLightShape::Disk => 2,
+                    crate::model::AreaLightShape::Tube => 3,
+                };
+                let area_w = (node.area_light.width.abs() * wt.scale[0].abs()).max(0.1);
+                let area_h = (node.area_light.height.abs() * wt.scale[2].abs()).max(0.05);
+                params.lights.push(LiveLight {
+                    id: node.id as u64,
+                    position: wt.position,
+                    color: node.light.color,
+                    intensity: node.light.intensity.max(0.0),
+                    range: node.light.range.max(0.5),
+                    direction,
+                    spot_angle_deg: 0.0,
+                    inner_cone_cos: 0.0,
+                    is_lite: false,
+                    cast_shadows: node.light.cast_shadows
+                        && self.settings.shadow_enabled
+                        && self.project_settings.shadows_enabled,
+                    shadow_bias: node.light.shadow_bias,
+                    shadow_range: node.light.shadow_distance.min(node.light.range),
+                    shadow_resolution: node.light.shadow_resolution,
+                    area_shape,
+                    area_width: area_w,
+                    area_height: area_h,
+                    area_two_sided: node.area_light.two_sided,
+                    area_specular_scale: node.area_light.specular_scale.clamp(0.0, 3.98),
+                    area_right,
+                });
+                if node.visible && node.area_light.show_fixture {
+                    let glow = node.light.intensity.clamp(0.4, 4.0) * 1.4;
+                    let (shape, scale, rot) = match node.area_light.shape {
+                        crate::model::AreaLightShape::Rectangle => (
+                            bbe_renderer::PrimitiveShape::Cube,
+                            [area_w, 0.06, area_h],
+                            wt.rotation_deg,
+                        ),
+                        crate::model::AreaLightShape::Disk => (
+                            bbe_renderer::PrimitiveShape::Cylinder,
+                            [area_w, 0.06, area_w],
+                            wt.rotation_deg,
+                        ),
+                        crate::model::AreaLightShape::Tube => (
+                            bbe_renderer::PrimitiveShape::Capsule,
+                            [area_h.clamp(0.08, 0.6), area_w.max(0.25), area_h.clamp(0.08, 0.6)],
+                            [wt.rotation_deg[0], wt.rotation_deg[1], wt.rotation_deg[2] + 90.0],
+                        ),
+                    };
+                    params.objects.push(LiveSceneObject {
+                        id: node.id as u64,
+                        shape,
+                        position: wt.position,
+                        rotation_deg: rot,
+                        scale,
+                        base_color: node.light.color,
+                        metallic: 0.0,
+                        roughness: 0.2,
+                        emissive: [
+                            node.light.color[0] * glow,
+                            node.light.color[1] * glow,
+                            node.light.color[2] * glow,
+                        ],
+                        cast_shadows: false,
+                        receive_shadows: false,
+                        ..LiveSceneObject::default()
+                    });
+                }
+            } else if node.kind == NodeKind::ReflectionProbe && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                let bs = [
+                    (node.reflection_probe.box_size[0].abs() * wt.scale[0].abs()).max(0.5),
+                    (node.reflection_probe.box_size[1].abs() * wt.scale[1].abs()).max(0.5),
+                    (node.reflection_probe.box_size[2].abs() * wt.scale[2].abs()).max(0.5),
+                ];
+                params.reflection_probes.push(LiveReflectionProbe {
+                    id: node.id as u64,
+                    position: wt.position,
+                    box_size: bs,
+                    intensity: node.reflection_probe.intensity.clamp(0.0, 8.0),
+                    box_projection: node.reflection_probe.box_projection,
+                    interior: node.reflection_probe.interior,
+                    blend_distance: node.reflection_probe.blend_distance.max(0.05),
+                    sky_color: node.reflection_probe.sky_tint,
+                    ground_color: node.reflection_probe.ground_tint,
+                });
+                if !self.playtest_running && node.reflection_probe.show_preview {
+                    params.objects.push(LiveSceneObject {
+                        id: node.id as u64,
+                        shape: bbe_renderer::PrimitiveShape::Sphere,
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: [0.65, 0.65, 0.65],
+                        base_color: [0.96, 0.96, 0.98],
+                        metallic: 1.0,
+                        roughness: 0.03,
+                        cast_shadows: false,
+                        receive_shadows: false,
+                        ..LiveSceneObject::default()
+                    });
+                }
+                let probe_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || probe_selected) {
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: bs,
+                        shape: 0,
+                        color: [0.35, 0.85, 1.0, 0.85],
+                        custom_edges: None,
+                    });
+                }
+            } else if node.kind == NodeKind::NavigationRegion3D && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                if !self.playtest_running && node.navigation_region.show_overlay {
+                    let mesh_key = crate::navmesh_ui::navmesh_overlay_key(
+                        node.id,
+                        &node.navigation_region,
+                        wt.position,
+                    );
+                    params.objects.push(LiveSceneObject {
+                        id: node.id as u64,
+                        shape: bbe_renderer::PrimitiveShape::Cube,
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: [1.0, 1.0, 1.0],
+                        world_matrix: Some(
+                            glam::Mat4::from_translation(glam::Vec3::from_array(wt.position))
+                                .to_cols_array_2d(),
+                        ),
+                        base_color: [0.18, 0.86, 0.96],
+                        metallic: 0.0,
+                        roughness: 0.9,
+                        emissive: [0.06, 0.28, 0.34],
+                        mesh_path: Some(mesh_key),
+                        opacity: 0.34,
+                        alpha_mode: 2,
+                        alpha_cutoff: 0.5,
+                        cull_mode: bbe_renderer::MaterialCullMode::Disabled,
+                        double_sided: true,
+                        cast_shadows: false,
+                        receive_shadows: false,
+                        transparency: 0.66,
+                        render_layers: node.geometry.render_layers,
+                        skeleton_id: None,
+                        ..LiveSceneObject::default()
+                    });
+                }
+                let nav_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || nav_selected) {
+                    let b = node.navigation_region.bounds_size;
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: [b[0].abs().max(1.0), b[1].abs().max(1.0), b[2].abs().max(1.0)],
+                        shape: 0,
+                        color: [0.22, 0.90, 0.96, 0.82],
+                        custom_edges: None,
+                    });
+                }
+            } else if node.kind == NodeKind::FogVolume3D && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                let ex = [
+                    (node.fog_volume.extents[0].abs() * wt.scale[0].abs()).max(0.25),
+                    (node.fog_volume.extents[1].abs() * wt.scale[1].abs()).max(0.25),
+                    (node.fog_volume.extents[2].abs() * wt.scale[2].abs()).max(0.25),
+                ];
+                params.fog_volumes.push(LiveFogVolume {
+                    id: node.id as u64,
+                    position: wt.position,
+                    extents: ex,
+                    density: node.fog_volume.density.clamp(0.0, 5.0),
+                    albedo: node.fog_volume.albedo,
+                    emission: node.fog_volume.emission,
+                    edge_fade: node.fog_volume.edge_fade.clamp(0.02, 1.0),
+                });
+                let fv_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || fv_selected) {
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: ex,
+                        shape: 0,
+                        color: [0.75, 0.90, 1.0, 0.75],
+                        custom_edges: None,
+                    });
+                }
+            } else if node.kind == NodeKind::Decal && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                let sz = [
+                    (node.decal.size[0].abs() * wt.scale[0].abs()).max(0.1),
+                    (node.decal.size[1].abs() * wt.scale[1].abs()).max(0.1),
+                    (node.decal.size[2].abs() * wt.scale[2].abs()).max(0.1),
+                ];
+                let right = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [1.0, 0.0, 0.0]);
+                let up = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [0.0, 1.0, 0.0]);
+                let forward = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [0.0, 0.0, 1.0]);
+                params.decals.push(LiveDecal {
+                    id: node.id as u64,
+                    position: wt.position,
+                    right,
+                    up,
+                    forward,
+                    size: sz,
+                    color: node.decal.color,
+                    opacity: node.decal.opacity.clamp(0.0, 1.0),
+                    fade_angle_deg: node.decal.fade_angle_deg.clamp(1.0, 89.0),
+                    pattern: node.decal.pattern.code(),
+                });
+                let dc_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || dc_selected) {
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: wt.rotation_deg,
+                        scale: sz,
+                        shape: 0,
+                        color: [1.0, 0.78, 0.25, 0.85],
+                        custom_edges: None,
+                    });
+                }
             }
 
-            if params.show_collider_wireframes
+            let cb_selected = self.selected_node_id == Some(node.id)
+                || self.scene.selected_ids.contains(&node.id);
+            if !self.playtest_running
+                && node.is_character_body()
+                && (params.show_collider_wireframes || cb_selected)
+            {
+                let wt = self.scene.world_transform(node.id);
+                let (shape_code, scale) = match node.character_body.collider_shape {
+                    crate::model::CharacterColliderShape::Sphere => {
+                        let d = (node.character_body.capsule_radius * 2.0).max(0.05);
+                        (1u32, [wt.scale[0] * d, wt.scale[1] * d, wt.scale[2] * d])
+                    }
+                    crate::model::CharacterColliderShape::Capsule => {
+                        let d = (node.character_body.capsule_radius * 2.0).max(0.05);
+                        let h = node.character_body.capsule_height.max(0.05);
+                        (2u32, [wt.scale[0] * d, wt.scale[1] * h, wt.scale[2] * d])
+                    }
+                    crate::model::CharacterColliderShape::Cylinder => {
+                        let d = (node.character_body.capsule_radius * 2.0).max(0.05);
+                        let h = node.character_body.capsule_height.max(0.05);
+                        (3u32, [wt.scale[0] * d, wt.scale[1] * h, wt.scale[2] * d])
+                    }
+                };
+                let rot_offset = crate::model::rotate_vec_by_euler_deg(
+                    wt.rotation_deg,
+                    node.character_body.collider_offset,
+                );
+                let pos = [
+                    wt.position[0] + rot_offset[0],
+                    wt.position[1] + rot_offset[1],
+                    wt.position[2] + rot_offset[2],
+                ];
+                params.collider_wireframes.push(DebugWireframeCollider {
+                    position: pos,
+                    rotation_deg: wt.rotation_deg,
+                    scale,
+                    shape: shape_code,
+                    color: [1.0, 0.88, 0.14, 0.96],
+                    custom_edges: None,
+                });
+            } else if params.show_collider_wireframes
                 && ((node.collider.enabled && node.collider.shape != ColliderShapeKind::None)
                     || node.kind == NodeKind::TriggerZone)
             {
@@ -3069,7 +3863,7 @@ impl BbeStudioUi {
         self.render_status_bar(ctx, backend_label);
 
         let mut center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
-        let central_frame = if self.script_mode_active || self.animator_fullscreen || self.workspace_mode == WorkspaceMode::Mode2D {
+        let central_frame = if self.script_mode_active || self.ui_mode_active || self.animator_fullscreen || self.workspace_mode == WorkspaceMode::Mode2D {
             Frame::new()
                 .fill(Palette::BG_DEEP)
                 .inner_margin(Margin::same(6))
@@ -3104,8 +3898,7 @@ impl BbeStudioUi {
                 .resolve_animation_player_node(self.selected_node_id)
                 .is_none()
         {
-            self.animator_split_mode = false;
-            self.animator_fullscreen = false;
+            self.close_animator();
         }
         self.dock.bottom_expanded = self.bottom_expanded;
 
@@ -3175,6 +3968,8 @@ impl BbeStudioUi {
                             camera_pitch,
                             &mut actions,
                         );
+                    } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                        render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
                     }
                     let _ = ui.interact(
                         anim_rect,
@@ -3237,6 +4032,11 @@ impl BbeStudioUi {
                     ui.painter()
                         .rect_filled(vp_rect, CornerRadius::same(7), Palette::BG_DEEP);
                     render_center_script_editor(self, ui, vp_rect);
+                } else if self.ui_mode_active {
+                    center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
+                    ui.painter()
+                        .rect_filled(vp_rect, CornerRadius::same(7), Palette::BG_DEEP);
+                    crate::ui_mode::render_ui_mode_canvas(self, ui, vp_rect);
                 } else {
                     match self.workspace_mode {
                         WorkspaceMode::Mode3D => {
@@ -3252,12 +4052,16 @@ impl BbeStudioUi {
                                     camera_pitch,
                                     &mut actions,
                                 );
+                            } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                                render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
                             }
                         }
                         WorkspaceMode::Mode2D => {
                             center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
                             if !self.playtest_running {
                                 render_2d_canvas(self, ui, vp_rect, false, &mut actions);
+                            } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                                render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
                             }
                         }
                     }
@@ -3301,13 +4105,7 @@ impl BbeStudioUi {
                 dock::render_drop_overlay(ctx, area, &mut self.dock);
             });
 
-        let viewport_rect_px = if self.playtest_running
-            && self.playtest_window_mode == PlaytestWindowMode::Windowed
-        {
-            render_windowed_playtest(self, ctx, screen_px, pixels_per_point, &mut actions)
-        } else {
-            center_vp_px
-        };
+        let viewport_rect_px = center_vp_px;
 
         self.render_import_progress_overlay(ctx, last_vp_rect);
         self.render_hamburger_menu(ctx);
@@ -3425,10 +4223,15 @@ impl BbeStudioUi {
                 }
             }
         }
-        if self.dock.find_panel_zone(DockPanelId::Properties).is_none()
-            && !panels.contains(&DockPanelId::Properties)
-        {
-            panels.push(DockPanelId::Properties);
+        for p in [
+            DockPanelId::Properties,
+            DockPanelId::Terrain,
+            DockPanelId::Spline,
+            DockPanelId::World,
+        ] {
+            if self.dock.find_panel_zone(p).is_none() && !panels.contains(&p) {
+                panels.push(p);
+            }
         }
         panels
     }
@@ -3792,6 +4595,15 @@ impl BbeStudioUi {
                 self.available_textures = textures;
                 self.available_meshes = meshes;
                 self.available_audio = audio;
+            }
+            DockPanelId::Terrain => {
+                crate::terrain::render_terrain_window(self, ui, content_rect, actions);
+            }
+            DockPanelId::Spline => {
+                crate::world_panel::render_spline_window(self, ui, content_rect, actions);
+            }
+            DockPanelId::World => {
+                crate::world_panel::render_world_window(self, ui, content_rect, actions);
             }
             DockPanelId::Output => {
                 render_bottom_dock_card(self, ui, content_rect, bottom_solo_output);
@@ -5064,12 +5876,9 @@ impl BbeStudioUi {
                                     0.0,
                                 );
                                 let script_active = self.script_mode_active;
-                                let ui_active = !script_active
-                                    && (self.ui_overlay_enabled
-                                        || self.workspace_mode == WorkspaceMode::Mode2D);
-                                let model_active =
-                                    !script_active && !ui_active && self.top_ribbon_tab == 1;
-                                let home_active = !script_active && !model_active && !ui_active;
+                                let ui_active = !script_active && self.ui_mode_active;
+                                let model_active = !script_active && !ui_active && self.top_ribbon_tab == 1;
+                                let home_active = !script_active && !ui_active && !model_active;
 
                                 for (idx, lbl, active) in [
                                     (0u8, "Home", home_active),
@@ -5099,14 +5908,14 @@ impl BbeStudioUi {
                                     {
                                         match idx {
                                             0 => {
-                                                self.ui_overlay_enabled = false;
                                                 self.script_mode_active = false;
+                                                self.ui_mode_active = false;
                                                 self.top_ribbon_tab = 0;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                             }
                                             1 => {
-                                                self.ui_overlay_enabled = false;
                                                 self.script_mode_active = false;
+                                                self.ui_mode_active = false;
                                                 self.top_ribbon_tab = 1;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                                 if let Some(zone) =
@@ -5140,19 +5949,18 @@ impl BbeStudioUi {
                                             }
                                             2 => {
                                                 self.script_mode_active = false;
-                                                self.ui_overlay_enabled = !self.ui_overlay_enabled;
-                                                self.top_ribbon_tab = if self.ui_overlay_enabled {
+                                                self.ui_mode_active = !self.ui_mode_active;
+                                                self.top_ribbon_tab = if self.ui_mode_active {
                                                     2
                                                 } else {
                                                     0
                                                 };
                                             }
                                             3 => {
+                                                self.ui_mode_active = false;
                                                 self.script_mode_active = !self.script_mode_active;
                                                 self.top_ribbon_tab = if self.script_mode_active {
                                                     3
-                                                } else if self.ui_overlay_enabled {
-                                                    2
                                                 } else {
                                                     0
                                                 };
@@ -5345,6 +6153,11 @@ impl BbeStudioUi {
         let syntax_ok = diag_count == 0;
         let script_name_ref = match self.active_script_tab {
             ScriptTab::Main => "main",
+            ScriptTab::File => self
+                .active_script_file_path
+                .as_deref()
+                .unwrap_or("script"),
+            ScriptTab::None => "none",
             ScriptTab::Node(id) => self
                 .scene
                 .node_by_id(id)
@@ -5361,16 +6174,25 @@ impl BbeStudioUi {
                 diag_count,
             );
             self.cached_status_script.clear();
-            if syntax_ok {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut self.cached_status_script,
-                    format_args!("{script_name_ref}.bb OK"),
-                );
+            if self.active_script_tab == ScriptTab::None {
+                self.cached_status_script.push_str("No script");
             } else {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut self.cached_status_script,
-                    format_args!("{script_name_ref}.bb ({diag_count} err)"),
-                );
+                let base = if script_name_ref.to_ascii_lowercase().ends_with(".bb") && script_name_ref.len() > 3 {
+                    &script_name_ref[..script_name_ref.len() - 3]
+                } else {
+                    script_name_ref
+                };
+                if syntax_ok {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut self.cached_status_script,
+                        format_args!("{base}.bb OK"),
+                    );
+                } else {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut self.cached_status_script,
+                        format_args!("{base}.bb ({diag_count} err)"),
+                    );
+                }
             }
         }
 
@@ -5443,9 +6265,47 @@ impl BbeStudioUi {
                         self.script_mode_active = !self.script_mode_active;
                     }
 
+                    ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
+                    let anim_active = self.is_animator_active();
+                    let (anim_rect, anim_resp) =
+                        ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
+                    let anim_fill = if anim_active {
+                        Palette::BG_ACTIVE
+                    } else if anim_resp.hovered() {
+                        Palette::BG_HOVER
+                    } else {
+                        Palette::BG_SURFACE
+                    };
+                    let anim_border = if anim_active {
+                        Palette::ACCENT
+                    } else {
+                        Palette::BORDER
+                    };
+                    ui.painter()
+                        .rect_filled(anim_rect, CornerRadius::same(4), anim_fill);
+                    ui.painter().rect_stroke(
+                        anim_rect,
+                        CornerRadius::same(4),
+                        Stroke::new(1.0_f32, anim_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        anim_rect.center(),
+                        Align2::CENTER_CENTER,
+                        icons::CLAPPERBOARD,
+                        FontId::proportional(10.5),
+                        if anim_active || anim_resp.hovered() {
+                            Color32::WHITE
+                        } else {
+                            Palette::TEXT_MUTED
+                        },
+                    );
+                    if anim_resp.on_hover_text("BludosMate").clicked() {
+                        self.toggle_animator_status_button();
+                    }
+
                     let bottom_restore = self.bottom_rail_panels();
                     if !bottom_restore.is_empty() {
-                        ui.label(RichText::new("|").size(9.5).color(Palette::BORDER_BRIGHT));
                         for panel_id in bottom_restore {
                             let (btn_rect, btn_resp) =
                                 ui.allocate_exact_size(vec2(22.0, 18.0), Sense::click());
@@ -5501,6 +6361,27 @@ impl BbeStudioUi {
                     });
                 });
             });
+    }
+
+    pub fn close_animator(&mut self) {
+        crate::animator::stop_animator_and_restore_pose(self);
+        self.animator_fullscreen = false;
+        self.animator_split_mode = false;
+        if self.bottom_expanded && self.bottom_tab == BottomTab::Animator {
+            self.set_bottom_expanded(false);
+        }
+    }
+
+    fn toggle_animator_status_button(&mut self) {
+        if self.animator_split_mode
+            || self.animator_fullscreen
+            || (self.bottom_expanded && self.bottom_tab == BottomTab::Animator)
+        {
+            self.close_animator();
+        } else {
+            self.animator_split_mode = true;
+            self.animator_fullscreen = false;
+        }
     }
 
     fn render_hamburger_menu(&mut self, ctx: &egui::Context) {
@@ -5598,6 +6479,9 @@ impl BbeStudioUi {
                                     DockPanelId::Explorer,
                                     DockPanelId::Files,
                                     DockPanelId::Properties,
+                                    DockPanelId::Terrain,
+                                    DockPanelId::Spline,
+                                    DockPanelId::World,
                                     DockPanelId::Output,
                                 ] {
                                     let is_open = self.is_panel_open(panel_id);
@@ -5666,11 +6550,6 @@ impl BbeStudioUi {
                 self.scene.environment.volumetric_fog.color = rgb;
                 self.scene.environment.volumetric_fog.preset = 4;
             }
-            ColorTarget::NodeUiColor(id) => {
-                if let Some(node) = self.scene.node_by_id_mut(id) {
-                    node.ui.color = rgba;
-                }
-            }
             ColorTarget::NodeSprite2DColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {
                     node.node_2d.color = rgba;
@@ -5684,6 +6563,11 @@ impl BbeStudioUi {
             ColorTarget::NodeParticleColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {
                     node.particles.color = rgba;
+                }
+            }
+            ColorTarget::NodeParticleEndColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.particles.end_color = rgba;
                 }
             }
         }
@@ -7763,6 +8647,60 @@ mod wave4b_tests {
         assert!((sc[1] - 3.0).abs() < 1e-4);
         assert!((sc[2] - 3.0).abs() < 1e-4);
         assert!((sr - 1.0).abs() < 1e-4);
+
+        let skinned_mesh = studio.scene.add_node(NodeKind::Mesh3D, None);
+        if let Some(m) = studio.scene.node_by_id_mut(skinned_mesh) {
+            m.transform.position = [100.0, 200.0, 300.0];
+            m.mesh.mesh_path = Some("rig/hero.glb".to_string());
+            m.mesh.skeleton_id = Some(empty_skel);
+        }
+        let mut skinned_bounds = HashMap::new();
+        skinned_bounds.insert(
+            "rig/hero.glb".to_string(),
+            ([-0.5, 0.0, -0.5], [0.5, 2.0, 0.5]),
+        );
+        let (smc, _) = studio
+            .compute_focus_bounds(Some(skinned_mesh), &skinned_bounds)
+            .expect("skinned mesh bounds in skeleton space");
+        assert!((smc[0] - 1.0).abs() < 1e-4);
+        assert!((smc[1] - 3.0).abs() < 1e-4);
+        assert!((smc[2] - 3.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bottom_animator_status_button_toggles_cleanly() {
+        let (mut studio, dir) = make_studio("bottom_animator_status_button");
+        studio.animator_split_mode = false;
+        studio.animator_fullscreen = false;
+        studio.set_bottom_expanded(false);
+        studio.bottom_tab = BottomTab::Output;
+        assert!(!studio.is_animator_active());
+
+        studio.toggle_animator_status_button();
+        assert!(studio.animator_split_mode);
+        assert!(!studio.animator_fullscreen);
+        assert!(studio.is_animator_active());
+
+        studio.toggle_animator_status_button();
+        assert!(!studio.animator_split_mode);
+        assert!(!studio.animator_fullscreen);
+        assert!(!studio.is_animator_active());
+
+        studio.animator_fullscreen = true;
+        assert!(studio.is_animator_active());
+        studio.toggle_animator_status_button();
+        assert!(!studio.animator_split_mode);
+        assert!(!studio.animator_fullscreen);
+        assert!(!studio.is_animator_active());
+
+        studio.bottom_tab = BottomTab::Animator;
+        studio.set_bottom_expanded(true);
+        assert!(studio.is_animator_active());
+        studio.toggle_animator_status_button();
+        assert!(!studio.bottom_expanded);
+        assert!(!studio.is_animator_active());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -10,7 +10,6 @@ pub const MAX_UNDO_STEPS: usize = 128;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeKind {
     Environment,
-    ScreenGui,
     Cube,
     Sphere,
     Cylinder,
@@ -49,19 +48,20 @@ pub enum NodeKind {
     Camera2D,
     Tilemap2D,
     ParticleEmitter,
-    UiPanel,
-    UiLabel,
-    UiButton,
-    UiProgressBar,
-    UiJoystick,
     Script,
+    Gui,
+    UiFrame,
+    UiTextView,
+    UiTextButton,
+    UiJoyStick,
+    UiImageView,
+    UiImageButton,
 }
 
 impl NodeKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Environment => "Environment",
-            Self::ScreenGui => "ScreenGUI",
             Self::Cube => "Cube",
             Self::Sphere => "Sphere",
             Self::Cylinder => "Cylinder",
@@ -100,19 +100,20 @@ impl NodeKind {
             Self::Camera2D => "Camera2D",
             Self::Tilemap2D => "Tilemap2D",
             Self::ParticleEmitter => "ParticleEmitter",
-            Self::UiPanel => "Frame",
-            Self::UiLabel => "UiLabel",
-            Self::UiButton => "UiButton",
-            Self::UiProgressBar => "UiProgressBar",
-            Self::UiJoystick => "UiJoystick",
             Self::Script => "Script",
+            Self::Gui => "GUI",
+            Self::UiFrame => "Frame",
+            Self::UiTextView => "TextView",
+            Self::UiTextButton => "TextButton",
+            Self::UiJoyStick => "JoyStick",
+            Self::UiImageView => "ImageView",
+            Self::UiImageButton => "ImageButton",
         }
     }
 
     pub fn badge(self) -> &'static str {
         match self {
             Self::Environment => "ENV",
-            Self::ScreenGui => "GUI",
             Self::Cube => "BOX",
             Self::Sphere => "SPH",
             Self::Cylinder => "CYL",
@@ -151,29 +152,17 @@ impl NodeKind {
             Self::Camera2D => "C2D",
             Self::Tilemap2D => "TIL",
             Self::ParticleEmitter => "VFX",
-            Self::UiPanel => "FRM",
-            Self::UiLabel => "TXT",
-            Self::UiButton => "BTN",
-            Self::UiProgressBar => "BAR",
-            Self::UiJoystick => "JOY",
             Self::Script => "SCR",
+            Self::Gui => "GUI",
+            Self::UiFrame => "FRM",
+            Self::UiTextView => "TXT",
+            Self::UiTextButton => "BTN",
+            Self::UiJoyStick => "JOY",
+            Self::UiImageView => "IMG",
+            Self::UiImageButton => "IBT",
         }
     }
 
-    pub fn is_ui(self) -> bool {
-        matches!(
-            self,
-            Self::UiPanel
-                | Self::UiLabel
-                | Self::UiButton
-                | Self::UiProgressBar
-                | Self::UiJoystick
-        )
-    }
-
-    pub fn is_ui_or_root(self) -> bool {
-        self == Self::ScreenGui || self.is_ui()
-    }
 
     pub fn is_2d(self) -> bool {
         matches!(self, Self::Sprite2D | Self::Camera2D | Self::Tilemap2D)
@@ -191,10 +180,35 @@ impl NodeKind {
         )
     }
 
+    pub fn is_ui_node(self) -> bool {
+        matches!(
+            self,
+            Self::Gui
+                | Self::UiFrame
+                | Self::UiTextView
+                | Self::UiTextButton
+                | Self::UiJoyStick
+                | Self::UiImageView
+                | Self::UiImageButton
+        )
+    }
+
+    pub fn is_ui_element(self) -> bool {
+        matches!(
+            self,
+            Self::UiFrame
+                | Self::UiTextView
+                | Self::UiTextButton
+                | Self::UiJoyStick
+                | Self::UiImageView
+                | Self::UiImageButton
+        )
+    }
+
     pub fn is_3d(self) -> bool {
-        !matches!(self, Self::Environment | Self::ScreenGui | Self::Script)
-            && !self.is_ui()
+        !matches!(self, Self::Environment | Self::Script)
             && !self.is_2d()
+            && !self.is_ui_node()
     }
 
     pub fn short_tag(self) -> &'static str {
@@ -258,6 +272,8 @@ pub struct Transform3DProps {
     pub scale: [f32; 3],
     #[serde(default)]
     pub uniform_scale: bool,
+    #[serde(skip)]
+    pub runtime_rotation_quat: Option<[f32; 4]>,
 }
 
 impl Default for Transform3DProps {
@@ -267,6 +283,7 @@ impl Default for Transform3DProps {
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             uniform_scale: false,
+            runtime_rotation_quat: None,
         }
     }
 }
@@ -277,6 +294,14 @@ fn default_opacity() -> f32 {
 
 fn default_alpha_cutoff() -> f32 {
     0.5
+}
+
+fn default_clearcoat_roughness() -> f32 {
+    0.1
+}
+
+fn default_detail_scale() -> f32 {
+    8.0
 }
 
 fn default_ao_strength() -> f32 {
@@ -469,6 +494,14 @@ struct MaterialPropsSerde {
     specular: f32,
     shading_mode: ShadingMode,
     vertex_color_use_as_albedo: bool,
+    clearcoat: f32,
+    clearcoat_roughness: f32,
+    subsurface: f32,
+    transmission: f32,
+    anisotropy: f32,
+    foliage_wind_sway: f32,
+    detail_scale: f32,
+    detail_strength: f32,
 }
 
 impl Default for MaterialPropsSerde {
@@ -506,6 +539,14 @@ impl Default for MaterialPropsSerde {
             specular: d.specular,
             shading_mode: d.shading_mode,
             vertex_color_use_as_albedo: d.vertex_color_use_as_albedo,
+            clearcoat: d.clearcoat,
+            clearcoat_roughness: d.clearcoat_roughness,
+            subsurface: d.subsurface,
+            transmission: d.transmission,
+            anisotropy: d.anisotropy,
+            foliage_wind_sway: d.foliage_wind_sway,
+            detail_scale: d.detail_scale,
+            detail_strength: d.detail_strength,
         }
     }
 }
@@ -579,8 +620,132 @@ pub struct MaterialProps {
     pub shading_mode: ShadingMode,
     #[serde(default, skip_serializing_if = "is_false")]
     pub vertex_color_use_as_albedo: bool,
+    #[serde(default)]
+    pub clearcoat: f32,
+    #[serde(default = "default_clearcoat_roughness")]
+    pub clearcoat_roughness: f32,
+    #[serde(default)]
+    pub subsurface: f32,
+    #[serde(default)]
+    pub transmission: f32,
+    #[serde(default)]
+    pub anisotropy: f32,
+    #[serde(default)]
+    pub foliage_wind_sway: f32,
+    #[serde(default = "default_detail_scale")]
+    pub detail_scale: f32,
+    #[serde(default)]
+    pub detail_strength: f32,
     #[serde(skip)]
     pub(crate) cull_mode_unspecified: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PbrSurfacePreset {
+    CarPaint,
+    Glass,
+    SkinWax,
+    BrushedMetal,
+    FoliageCutout,
+}
+
+impl PbrSurfacePreset {
+    pub const ALL: [Self; 5] = [
+        Self::CarPaint,
+        Self::Glass,
+        Self::SkinWax,
+        Self::BrushedMetal,
+        Self::FoliageCutout,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CarPaint => "Car Paint",
+            Self::Glass => "Glass",
+            Self::SkinWax => "Skin/Wax",
+            Self::BrushedMetal => "Brushed",
+            Self::FoliageCutout => "Foliage",
+        }
+    }
+}
+
+impl MaterialProps {
+    pub fn apply_surface_preset(&mut self, preset: PbrSurfacePreset) {
+        match preset {
+            PbrSurfacePreset::CarPaint => {
+                self.metallic = 0.72;
+                self.roughness = 0.24;
+                self.opacity = 1.0;
+                self.alpha_mode = 0;
+                self.clearcoat = 1.0;
+                self.clearcoat_roughness = 0.06;
+                self.subsurface = 0.0;
+                self.transmission = 0.0;
+                self.anisotropy = 0.0;
+                self.foliage_wind_sway = 0.0;
+                self.detail_scale = 24.0;
+                self.detail_strength = 0.14;
+            }
+            PbrSurfacePreset::Glass => {
+                self.metallic = 0.0;
+                self.roughness = 0.06;
+                self.opacity = 0.28;
+                self.alpha_mode = 2;
+                self.clearcoat = 0.65;
+                self.clearcoat_roughness = 0.04;
+                self.subsurface = 0.0;
+                self.transmission = 0.92;
+                self.anisotropy = 0.0;
+                self.foliage_wind_sway = 0.0;
+                self.detail_strength = 0.0;
+            }
+            PbrSurfacePreset::SkinWax => {
+                self.metallic = 0.0;
+                self.roughness = 0.42;
+                self.opacity = 1.0;
+                self.alpha_mode = 0;
+                self.clearcoat = 0.12;
+                self.clearcoat_roughness = 0.28;
+                self.subsurface = 0.75;
+                self.transmission = 0.0;
+                self.anisotropy = 0.0;
+                self.foliage_wind_sway = 0.0;
+                self.detail_scale = 32.0;
+                self.detail_strength = 0.12;
+            }
+            PbrSurfacePreset::BrushedMetal => {
+                self.metallic = 0.96;
+                self.roughness = 0.28;
+                self.opacity = 1.0;
+                self.alpha_mode = 0;
+                self.clearcoat = 0.0;
+                self.clearcoat_roughness = 0.1;
+                self.subsurface = 0.0;
+                self.transmission = 0.0;
+                self.anisotropy = 0.78;
+                self.foliage_wind_sway = 0.0;
+                self.detail_scale = 40.0;
+                self.detail_strength = 0.22;
+            }
+            PbrSurfacePreset::FoliageCutout => {
+                self.metallic = 0.0;
+                self.roughness = 0.58;
+                self.opacity = 1.0;
+                self.alpha_mode = 1;
+                self.alpha_cutoff = 0.45;
+                self.cull_mode = CullMode::Disabled;
+                self.double_sided = true;
+                self.clearcoat = 0.08;
+                self.clearcoat_roughness = 0.35;
+                self.subsurface = 0.55;
+                self.transmission = 0.0;
+                self.anisotropy = 0.0;
+                self.foliage_wind_sway = 0.65;
+                self.detail_scale = 16.0;
+                self.detail_strength = 0.14;
+            }
+        }
+    }
 }
 
 impl From<MaterialPropsSerde> for MaterialProps {
@@ -624,6 +789,14 @@ impl From<MaterialPropsSerde> for MaterialProps {
             specular: raw.specular,
             shading_mode: raw.shading_mode,
             vertex_color_use_as_albedo: raw.vertex_color_use_as_albedo,
+            clearcoat: raw.clearcoat,
+            clearcoat_roughness: raw.clearcoat_roughness,
+            subsurface: raw.subsurface,
+            transmission: raw.transmission,
+            anisotropy: raw.anisotropy,
+            foliage_wind_sway: raw.foliage_wind_sway,
+            detail_scale: raw.detail_scale,
+            detail_strength: raw.detail_strength,
             cull_mode_unspecified,
         }
     }
@@ -663,6 +836,14 @@ impl Default for MaterialProps {
             specular: default_specular(),
             shading_mode: ShadingMode::PerPixel,
             vertex_color_use_as_albedo: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: default_clearcoat_roughness(),
+            subsurface: 0.0,
+            transmission: 0.0,
+            anisotropy: 0.0,
+            foliage_wind_sway: 0.0,
+            detail_scale: default_detail_scale(),
+            detail_strength: 0.0,
             cull_mode_unspecified: false,
         }
     }
@@ -1093,6 +1274,52 @@ fn default_max_particles() -> u32 {
     256
 }
 
+fn default_shape_radius() -> f32 {
+    0.5
+}
+
+fn default_particle_end_color() -> [f32; 4] {
+    [0.96, 0.32, 0.04, 0.0]
+}
+
+fn default_end_size_scale() -> f32 {
+    0.65
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParticlePreset {
+    Fire,
+    Smoke,
+    Sparks,
+    Rain,
+    Snow,
+    Magic,
+}
+
+impl ParticlePreset {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::Fire,
+            Self::Smoke,
+            Self::Sparks,
+            Self::Rain,
+            Self::Snow,
+            Self::Magic,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fire => "Fire",
+            Self::Smoke => "Smoke",
+            Self::Sparks => "Sparks",
+            Self::Rain => "Rain",
+            Self::Snow => "Snow",
+            Self::Magic => "Magic",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParticleEmitterProps {
@@ -1119,6 +1346,22 @@ pub struct ParticleEmitterProps {
     pub blend_mode: u8,
     #[serde(default = "default_max_particles")]
     pub max_particles: u32,
+    #[serde(default = "default_shape_radius")]
+    pub shape_radius: f32,
+    #[serde(default = "default_particle_end_color")]
+    pub end_color: [f32; 4],
+    #[serde(default = "default_end_size_scale")]
+    pub end_size_scale: f32,
+    #[serde(default)]
+    pub drag: f32,
+    #[serde(default)]
+    pub turbulence: f32,
+    #[serde(default = "default_one")]
+    pub wind_influence: f32,
+    #[serde(default)]
+    pub spin_speed_deg: f32,
+    #[serde(default)]
+    pub collision_bounce: f32,
 }
 
 impl Default for ParticleEmitterProps {
@@ -1143,6 +1386,136 @@ impl Default for ParticleEmitterProps {
             local_space: false,
             blend_mode: 0,
             max_particles: default_max_particles(),
+            shape_radius: default_shape_radius(),
+            end_color: default_particle_end_color(),
+            end_size_scale: default_end_size_scale(),
+            drag: 0.0,
+            turbulence: 0.0,
+            wind_influence: 1.0,
+            spin_speed_deg: 0.0,
+            collision_bounce: 0.0,
+        }
+    }
+}
+
+impl ParticleEmitterProps {
+    pub fn apply_preset(&mut self, preset: ParticlePreset) {
+        self.playing = true;
+        match preset {
+            ParticlePreset::Fire => {
+                self.emission_rate = 48.0;
+                self.lifetime = 0.95;
+                self.speed = 2.4;
+                self.size = 0.28;
+                self.spread_deg = 22.0;
+                self.gravity = 1.8;
+                self.color = [1.0, 0.72, 0.14, 1.0];
+                self.end_color = [0.88, 0.14, 0.02, 0.0];
+                self.end_size_scale = 0.25;
+                self.emitter_shape = 3;
+                self.shape_radius = 0.35;
+                self.blend_mode = 1;
+                self.drag = 0.6;
+                self.turbulence = 1.4;
+                self.wind_influence = 0.85;
+                self.spin_speed_deg = 90.0;
+                self.collision_bounce = 0.0;
+            }
+            ParticlePreset::Smoke => {
+                self.emission_rate = 18.0;
+                self.lifetime = 3.2;
+                self.speed = 1.1;
+                self.size = 0.35;
+                self.spread_deg = 28.0;
+                self.gravity = 0.45;
+                self.color = [0.48, 0.50, 0.54, 0.72];
+                self.end_color = [0.22, 0.24, 0.28, 0.0];
+                self.end_size_scale = 2.4;
+                self.emitter_shape = 1;
+                self.shape_radius = 0.4;
+                self.blend_mode = 0;
+                self.drag = 0.8;
+                self.turbulence = 0.9;
+                self.wind_influence = 1.25;
+                self.spin_speed_deg = 35.0;
+                self.collision_bounce = 0.0;
+            }
+            ParticlePreset::Sparks => {
+                self.emission_rate = 60.0;
+                self.lifetime = 0.85;
+                self.speed = 6.5;
+                self.size = 0.08;
+                self.spread_deg = 65.0;
+                self.gravity = -9.8;
+                self.color = [1.0, 0.88, 0.35, 1.0];
+                self.end_color = [1.0, 0.25, 0.04, 0.0];
+                self.end_size_scale = 0.2;
+                self.emitter_shape = 0;
+                self.shape_radius = 0.15;
+                self.blend_mode = 1;
+                self.drag = 0.25;
+                self.turbulence = 0.4;
+                self.wind_influence = 0.35;
+                self.spin_speed_deg = 180.0;
+                self.collision_bounce = 0.62;
+            }
+            ParticlePreset::Rain => {
+                self.emission_rate = 110.0;
+                self.lifetime = 1.4;
+                self.speed = 12.0;
+                self.size = 0.07;
+                self.spread_deg = 6.0;
+                self.gravity = -14.0;
+                self.color = [0.72, 0.86, 1.0, 0.78];
+                self.end_color = [0.72, 0.86, 1.0, 0.25];
+                self.end_size_scale = 0.8;
+                self.emitter_shape = 2;
+                self.shape_radius = 4.5;
+                self.blend_mode = 0;
+                self.drag = 0.05;
+                self.turbulence = 0.15;
+                self.wind_influence = 1.1;
+                self.spin_speed_deg = 0.0;
+                self.collision_bounce = 0.28;
+            }
+            ParticlePreset::Snow => {
+                self.emission_rate = 55.0;
+                self.lifetime = 4.5;
+                self.speed = 0.6;
+                self.size = 0.11;
+                self.spread_deg = 35.0;
+                self.gravity = -1.2;
+                self.color = [0.95, 0.98, 1.0, 0.92];
+                self.end_color = [0.90, 0.95, 1.0, 0.0];
+                self.end_size_scale = 0.7;
+                self.emitter_shape = 2;
+                self.shape_radius = 5.0;
+                self.blend_mode = 0;
+                self.drag = 1.2;
+                self.turbulence = 1.1;
+                self.wind_influence = 1.6;
+                self.spin_speed_deg = 45.0;
+                self.collision_bounce = 0.05;
+            }
+            ParticlePreset::Magic => {
+                self.emission_rate = 40.0;
+                self.lifetime = 1.8;
+                self.speed = 1.8;
+                self.size = 0.16;
+                self.spread_deg = 120.0;
+                self.gravity = 0.6;
+                self.color = [0.45, 0.82, 1.0, 1.0];
+                self.end_color = [0.78, 0.28, 1.0, 0.0];
+                self.end_size_scale = 0.15;
+                self.emitter_shape = 4;
+                self.shape_radius = 0.9;
+                self.blend_mode = 1;
+                self.drag = 0.9;
+                self.turbulence = 2.2;
+                self.wind_influence = 0.5;
+                self.spin_speed_deg = 140.0;
+                self.collision_bounce = 0.0;
+            }
         }
     }
 }
@@ -1157,6 +1530,52 @@ fn default_decal_size() -> [f32; 3] {
 
 fn default_decal_fade_angle() -> f32 {
     45.0
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DecalPattern {
+    #[default]
+    SoftSpot,
+    Target,
+    Hazard,
+    Scorch,
+    Puddle,
+    Solid,
+}
+
+impl DecalPattern {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::SoftSpot,
+            Self::Target,
+            Self::Hazard,
+            Self::Scorch,
+            Self::Puddle,
+            Self::Solid,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SoftSpot => "Spot",
+            Self::Target => "Target",
+            Self::Hazard => "Hazard",
+            Self::Scorch => "Scorch",
+            Self::Puddle => "Puddle",
+            Self::Solid => "Solid",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::SoftSpot => 0,
+            Self::Target => 1,
+            Self::Hazard => 2,
+            Self::Scorch => 3,
+            Self::Puddle => 4,
+            Self::Solid => 5,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1176,6 +1595,8 @@ pub struct DecalProps {
     pub fade_angle_deg: f32,
     #[serde(default = "default_cull_mask")]
     pub cull_mask: u32,
+    #[serde(default)]
+    pub pattern: DecalPattern,
 }
 
 impl Default for DecalProps {
@@ -1188,6 +1609,7 @@ impl Default for DecalProps {
             size: default_decal_size(),
             fade_angle_deg: default_decal_fade_angle(),
             cull_mask: default_cull_mask(),
+            pattern: DecalPattern::SoftSpot,
         }
     }
 }
@@ -1244,6 +1666,8 @@ pub struct BoneProps {
     pub bind_scale: [f32; 3],
     #[serde(default = "default_identity_mat4")]
     pub inverse_bind_matrix: [f32; 16],
+    #[serde(default)]
+    pub rest_local_matrix: Option<[f32; 16]>,
 }
 
 impl Default for BoneProps {
@@ -1256,6 +1680,7 @@ impl Default for BoneProps {
             bind_rotation_deg: [0.0, 0.0, 0.0],
             bind_scale: [1.0, 1.0, 1.0],
             inverse_bind_matrix: default_identity_mat4(),
+            rest_local_matrix: None,
         }
     }
 }
@@ -1269,6 +1694,7 @@ pub enum AnimEasing {
     Step,
     Bounce,
     Elastic,
+    CubicSpline,
 }
 
 impl Default for AnimEasing {
@@ -1278,7 +1704,7 @@ impl Default for AnimEasing {
 }
 
 impl AnimEasing {
-    pub const ALL: [AnimEasing; 7] = [
+    pub const ALL: [AnimEasing; 8] = [
         AnimEasing::Linear,
         AnimEasing::EaseIn,
         AnimEasing::EaseOut,
@@ -1286,6 +1712,7 @@ impl AnimEasing {
         AnimEasing::Step,
         AnimEasing::Bounce,
         AnimEasing::Elastic,
+        AnimEasing::CubicSpline,
     ];
 
     pub fn label(self) -> &'static str {
@@ -1297,6 +1724,7 @@ impl AnimEasing {
             Self::Step => "Constant",
             Self::Bounce => "Bounce",
             Self::Elastic => "Elastic",
+            Self::CubicSpline => "Cubic Spline",
         }
     }
 
@@ -1341,6 +1769,7 @@ impl AnimEasing {
                     2.0f32.powf(-10.0 * t) * ((t * 10.0 - 0.75) * c4).sin() + 1.0
                 }
             }
+            Self::CubicSpline => t,
         }
     }
 }
@@ -1353,6 +1782,22 @@ pub struct AnimKeyframeData {
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
     pub easing: AnimEasing,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_secs: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_quat: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_tangent_pos: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_tangent_pos: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_tangent_rot: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_tangent_rot: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_tangent_scale: Option<[f32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_tangent_scale: Option<[f32; 3]>,
 }
 
 impl Default for AnimKeyframeData {
@@ -1363,6 +1808,29 @@ impl Default for AnimKeyframeData {
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             easing: AnimEasing::Linear,
+            time_secs: None,
+            rotation_quat: None,
+            in_tangent_pos: None,
+            out_tangent_pos: None,
+            in_tangent_rot: None,
+            out_tangent_rot: None,
+            in_tangent_scale: None,
+            out_tangent_scale: None,
+        }
+    }
+}
+
+impl AnimKeyframeData {
+    pub fn effective_time_secs(&self, fps: u32) -> f32 {
+        self.time_secs
+            .unwrap_or_else(|| self.frame as f32 / fps.max(1) as f32)
+    }
+
+    pub fn effective_quat(&self) -> [f32; 4] {
+        if let Some(q) = self.rotation_quat {
+            normalize_quat_arr(q)
+        } else {
+            euler_yxz_deg_to_quat(self.rotation_deg)
         }
     }
 }
@@ -1403,40 +1871,76 @@ impl AnimTrackData {
         self.keyframes.len() != before
     }
 
-    pub fn sample_at_frame(&self, frame: f32) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+    pub fn sample_at_time(
+        &self,
+        time_secs: f32,
+        fps: u32,
+    ) -> Option<([f32; 3], [f32; 4], [f32; 3])> {
         if self.keyframes.is_empty() {
             return None;
         }
-        if frame <= self.keyframes[0].frame as f32 {
-            let k = &self.keyframes[0];
-            return Some((k.position, k.rotation_deg, k.scale));
+        let first = &self.keyframes[0];
+        if time_secs <= first.effective_time_secs(fps) {
+            return Some((first.position, first.effective_quat(), first.scale));
         }
         let last = self.keyframes.last()?;
-        if frame >= last.frame as f32 {
-            return Some((last.position, last.rotation_deg, last.scale));
+        if time_secs >= last.effective_time_secs(fps) {
+            return Some((last.position, last.effective_quat(), last.scale));
         }
         for w in self.keyframes.windows(2) {
             let a = &w[0];
             let b = &w[1];
-            if frame >= a.frame as f32 && frame <= b.frame as f32 {
-                let span = (b.frame.saturating_sub(a.frame)).max(1) as f32;
-                let raw_t = ((frame - a.frame as f32) / span).clamp(0.0, 1.0);
+            let ta = a.effective_time_secs(fps);
+            let tb = b.effective_time_secs(fps);
+            if time_secs >= ta && time_secs < tb {
+                let dt = tb - ta;
+                if a.easing == AnimEasing::Step || dt <= 1e-6 {
+                    return Some((a.position, a.effective_quat(), a.scale));
+                }
+                let raw_t = ((time_secs - ta) / dt).clamp(0.0, 1.0);
+                let qa = a.effective_quat();
+                let qb = b.effective_quat();
+                if a.easing == AnimEasing::CubicSpline {
+                    let pos = if let (Some(out_t), Some(in_t)) = (a.out_tangent_pos, b.in_tangent_pos) {
+                        cubic_hermite_vec3(a.position, out_t, b.position, in_t, dt, raw_t)
+                    } else {
+                        lerp_vec3(a.position, b.position, raw_t)
+                    };
+                    let rot = if let (Some(out_t), Some(in_t)) = (a.out_tangent_rot, b.in_tangent_rot) {
+                        cubic_hermite_quat(qa, out_t, qb, in_t, dt, raw_t)
+                    } else {
+                        slerp_quat_arr(qa, qb, raw_t)
+                    };
+                    let scl = if let (Some(out_t), Some(in_t)) = (a.out_tangent_scale, b.in_tangent_scale) {
+                        cubic_hermite_vec3(a.scale, out_t, b.scale, in_t, dt, raw_t)
+                    } else {
+                        lerp_vec3(a.scale, b.scale, raw_t)
+                    };
+                    return Some((pos, rot, scl));
+                }
                 let t = a.easing.eval(raw_t);
-                let lerp3 = |u: [f32; 3], v: [f32; 3]| -> [f32; 3] {
-                    [
-                        u[0] + (v[0] - u[0]) * t,
-                        u[1] + (v[1] - u[1]) * t,
-                        u[2] + (v[2] - u[2]) * t,
-                    ]
-                };
                 return Some((
-                    lerp3(a.position, b.position),
-                    lerp3(a.rotation_deg, b.rotation_deg),
-                    lerp3(a.scale, b.scale),
+                    lerp_vec3(a.position, b.position, t),
+                    slerp_quat_arr(qa, qb, t),
+                    lerp_vec3(a.scale, b.scale, t),
                 ));
             }
         }
-        None
+        Some((last.position, last.effective_quat(), last.scale))
+    }
+
+    pub fn sample_at_frame_with_fps(
+        &self,
+        frame: f32,
+        fps: u32,
+    ) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+        let fps = fps.max(1);
+        let (pos, rot_q, scl) = self.sample_at_time(frame / fps as f32, fps)?;
+        Some((pos, quat_to_euler_yxz_deg(rot_q), scl))
+    }
+
+    pub fn sample_at_frame(&self, frame: f32) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+        self.sample_at_frame_with_fps(frame, 30)
     }
 }
 
@@ -1542,11 +2046,31 @@ impl Default for AnimationPlayerProps {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum CharacterColliderShape {
+    #[default]
+    Capsule,
+    Sphere,
+    Cylinder,
+}
+
+impl CharacterColliderShape {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Capsule => "Capsule",
+            Self::Sphere => "Sphere",
+            Self::Cylinder => "Cylinder",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CharacterBody3DProps {
+    pub collider_shape: CharacterColliderShape,
     pub capsule_radius: f32,
     pub capsule_height: f32,
+    pub collider_offset: [f32; 3],
     pub move_speed: f32,
     pub sprint_multiplier: f32,
     pub jump_velocity: f32,
@@ -1559,8 +2083,10 @@ pub struct CharacterBody3DProps {
 impl Default for CharacterBody3DProps {
     fn default() -> Self {
         Self {
+            collider_shape: CharacterColliderShape::Capsule,
             capsule_radius: 0.35,
             capsule_height: 1.8,
+            collider_offset: [0.0, 0.0, 0.0],
             move_speed: 6.0,
             sprint_multiplier: 1.6,
             jump_velocity: 7.5,
@@ -1657,6 +2183,8 @@ pub struct NavigationRegion3DProps {
     pub max_climb: f32,
     pub cell_size: f32,
     pub auto_bake: bool,
+    pub show_overlay: bool,
+    pub bake_revision: u32,
 }
 
 impl Default for NavigationRegion3DProps {
@@ -1667,8 +2195,10 @@ impl Default for NavigationRegion3DProps {
             agent_height: 1.8,
             max_slope_deg: 45.0,
             max_climb: 0.4,
-            cell_size: 0.25,
+            cell_size: 0.5,
             auto_bake: true,
+            show_overlay: true,
+            bake_revision: 0,
         }
     }
 }
@@ -1715,6 +2245,40 @@ impl Default for Billboard3DProps {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerrainPreset {
+    RollingHills,
+    Mountains,
+    Canyon,
+    Island,
+    Plateau,
+    Flat,
+}
+
+impl TerrainPreset {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::RollingHills,
+            Self::Mountains,
+            Self::Canyon,
+            Self::Island,
+            Self::Plateau,
+            Self::Flat,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RollingHills => "Hills",
+            Self::Mountains => "Mountains",
+            Self::Canyon => "Canyon",
+            Self::Island => "Island",
+            Self::Plateau => "Plateau",
+            Self::Flat => "Flat",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Terrain3DProps {
@@ -1725,18 +2289,120 @@ pub struct Terrain3DProps {
     pub chunk_size: u32,
     pub splat_layers: u32,
     pub cast_shadows: bool,
+    pub seed: u32,
+    pub noise_scale: f32,
+    pub octaves: u32,
+    pub roughness: f32,
+    pub preset: TerrainPreset,
+    pub heights: Vec<f32>,
+    pub sand_color: [f32; 3],
+    pub grass_color: [f32; 3],
+    pub rock_color: [f32; 3],
+    pub snow_color: [f32; 3],
+    pub sand_height: f32,
+    pub snow_height: f32,
+    pub rock_slope: f32,
+    pub sculpt_revision: u64,
+    #[serde(default)]
+    pub foliage: TerrainFoliageProps,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FoliageStyle {
+    GrassTufts,
+    MeadowWildflowers,
+    FernClusters,
+    ShrubBushes,
+    ForestCanopy,
+}
+
+impl FoliageStyle {
+    pub const ALL: [Self; 5] = [
+        Self::GrassTufts,
+        Self::MeadowWildflowers,
+        Self::FernClusters,
+        Self::ShrubBushes,
+        Self::ForestCanopy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GrassTufts => "Grass",
+            Self::MeadowWildflowers => "Wildflowers",
+            Self::FernClusters => "Ferns",
+            Self::ShrubBushes => "Shrubs",
+            Self::ForestCanopy => "Canopy",
+        }
+    }
+}
+
+impl Default for FoliageStyle {
+    fn default() -> Self {
+        Self::GrassTufts
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerrainFoliageProps {
+    pub enabled: bool,
+    pub style: FoliageStyle,
+    pub density: u32,
+    pub scale: f32,
+    pub scale_jitter: f32,
+    pub max_slope_deg: f32,
+    pub min_height: f32,
+    pub max_height: f32,
+    pub wind_sway: f32,
+    pub subsurface: f32,
+    pub color_tint: [f32; 3],
+    pub seed: u32,
+}
+
+impl Default for TerrainFoliageProps {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            style: FoliageStyle::GrassTufts,
+            density: 800,
+            scale: 0.9,
+            scale_jitter: 0.45,
+            max_slope_deg: 32.0,
+            min_height: 0.12,
+            max_height: 0.78,
+            wind_sway: 0.65,
+            subsurface: 0.55,
+            color_tint: [0.32, 0.62, 0.24],
+            seed: 1337,
+        }
+    }
 }
 
 impl Default for Terrain3DProps {
     fn default() -> Self {
         Self {
-            size_x: 128.0,
-            size_z: 128.0,
-            max_height: 24.0,
-            resolution: 129,
+            size_x: 64.0,
+            size_z: 64.0,
+            max_height: 16.0,
+            resolution: 65,
             chunk_size: 32,
             splat_layers: 4,
             cast_shadows: true,
+            seed: 42,
+            noise_scale: 3.5,
+            octaves: 5,
+            roughness: 0.52,
+            preset: TerrainPreset::RollingHills,
+            heights: Vec::new(),
+            sand_color: [0.76, 0.70, 0.52],
+            grass_color: [0.24, 0.48, 0.22],
+            rock_color: [0.42, 0.40, 0.38],
+            snow_color: [0.92, 0.94, 0.97],
+            sand_height: 0.14,
+            snow_height: 0.78,
+            rock_slope: 0.28,
+            sculpt_revision: 1,
+            foliage: TerrainFoliageProps::default(),
         }
     }
 }
@@ -1769,6 +2435,37 @@ impl Default for WaterVolume3DProps {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplineProfile {
+    Road,
+    Ribbon,
+    Tube,
+    Wall,
+    Rail,
+}
+
+impl SplineProfile {
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Road,
+            Self::Ribbon,
+            Self::Tube,
+            Self::Wall,
+            Self::Rail,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Road => "Road",
+            Self::Ribbon => "Ribbon",
+            Self::Tube => "Tube",
+            Self::Wall => "Wall",
+            Self::Rail => "Rail",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Spline3DProps {
@@ -1776,6 +2473,12 @@ pub struct Spline3DProps {
     pub tension: f32,
     pub subdivisions: u32,
     pub points: Vec<[f32; 3]>,
+    pub profile: SplineProfile,
+    pub width: f32,
+    pub thickness: f32,
+    pub color: [f32; 3],
+    pub cast_shadows: bool,
+    pub generate_collider: bool,
 }
 
 impl Default for Spline3DProps {
@@ -1784,7 +2487,18 @@ impl Default for Spline3DProps {
             closed: false,
             tension: 0.5,
             subdivisions: 16,
-            points: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 2.0], [4.0, 0.0, 0.0]],
+            points: vec![
+                [-6.0, 0.0, -2.0],
+                [-2.0, 0.0, 2.5],
+                [2.0, 0.0, -2.5],
+                [6.0, 0.0, 2.0],
+            ],
+            profile: SplineProfile::Road,
+            width: 2.0,
+            thickness: 0.25,
+            color: [0.30, 0.33, 0.38],
+            cast_shadows: true,
+            generate_collider: true,
         }
     }
 }
@@ -1889,6 +2603,18 @@ impl AreaLightShape {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_probe_sky_tint() -> [f32; 3] {
+    [0.72, 0.84, 1.0]
+}
+
+fn default_probe_ground_tint() -> [f32; 3] {
+    [0.24, 0.23, 0.22]
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AreaLightProps {
@@ -1897,6 +2623,8 @@ pub struct AreaLightProps {
     pub height: f32,
     pub two_sided: bool,
     pub specular_scale: f32,
+    #[serde(default = "default_true")]
+    pub show_fixture: bool,
 }
 
 impl Default for AreaLightProps {
@@ -1907,6 +2635,7 @@ impl Default for AreaLightProps {
             height: 1.0,
             two_sided: false,
             specular_scale: 1.0,
+            show_fixture: true,
         }
     }
 }
@@ -1918,7 +2647,7 @@ pub struct ReflectionProbeProps {
     pub box_size: [f32; 3],
     #[serde(default = "default_one")]
     pub intensity: f32,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub box_projection: bool,
     #[serde(default)]
     pub interior: bool,
@@ -1928,6 +2657,12 @@ pub struct ReflectionProbeProps {
     pub resolution: u16,
     #[serde(default = "default_probe_blend_distance")]
     pub blend_distance: f32,
+    #[serde(default = "default_true")]
+    pub show_preview: bool,
+    #[serde(default = "default_probe_sky_tint")]
+    pub sky_tint: [f32; 3],
+    #[serde(default = "default_probe_ground_tint")]
+    pub ground_tint: [f32; 3],
 }
 
 impl Default for ReflectionProbeProps {
@@ -1935,11 +2670,14 @@ impl Default for ReflectionProbeProps {
         Self {
             box_size: default_probe_box_size(),
             intensity: default_one(),
-            box_projection: false,
+            box_projection: true,
             interior: false,
             update_mode: 0,
             resolution: default_probe_resolution(),
             blend_distance: default_probe_blend_distance(),
+            show_preview: true,
+            sky_tint: default_probe_sky_tint(),
+            ground_tint: default_probe_ground_tint(),
         }
     }
 }
@@ -2001,66 +2739,66 @@ impl UiAnchor {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct UiControlProps {
-    pub anchor: UiAnchor,
-    pub offset_x_pct: f32,
-    pub offset_y_pct: f32,
-    pub width_pct: f32,
-    pub height_pct: f32,
+pub struct UiElementProps {
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub rotation_deg: f32,
+    pub z_index: i32,
+    pub opacity: f32,
+    pub bg_color: [f32; 4],
+    pub corner_radius: f32,
+    pub stroke_width: f32,
+    pub stroke_color: [f32; 4],
+    pub padding: [f32; 4],
+    pub clip_children: bool,
+    pub interactive: bool,
+    pub pass_through: bool,
     pub text: String,
-    pub value: f32,
-    pub color: [f32; 4],
-    pub action_id: String,
+    pub text_color: [f32; 4],
+    pub font_size: f32,
+    pub text_align: u8,
+    pub image_path: Option<String>,
+    pub image_tint: [f32; 4],
+    pub joystick_outer_radius: f32,
+    pub joystick_knob_radius: f32,
+    pub joystick_deadzone: f32,
+    pub joystick_knob_color: [f32; 4],
 }
 
-impl UiControlProps {
-    pub fn clamp_to_viewport(&mut self) {
-        self.width_pct = self.width_pct.clamp(4.0, 100.0);
-        self.height_pct = self.height_pct.clamp(3.0, 100.0);
-        let max_x = (100.0 - self.width_pct).max(0.0);
-        let max_y = (100.0 - self.height_pct).max(0.0);
-        self.offset_x_pct = self.offset_x_pct.clamp(0.0, max_x);
-        self.offset_y_pct = self.offset_y_pct.clamp(0.0, max_y);
-    }
-
-    pub fn snap_to_anchor(&mut self, anchor: UiAnchor) {
-        self.anchor = anchor;
-        self.width_pct = self.width_pct.clamp(4.0, 100.0);
-        self.height_pct = self.height_pct.clamp(3.0, 100.0);
-        let max_x = (100.0 - self.width_pct).max(0.0);
-        let max_y = (100.0 - self.height_pct).max(0.0);
-        let [ox, oy] = anchor.normalized_origin();
-        let pad: f32 = 4.0;
-        self.offset_x_pct = if ox <= 0.01 {
-            pad.min(max_x)
-        } else if ox >= 0.99 {
-            (max_x - pad).max(0.0)
-        } else {
-            max_x * 0.5
-        };
-        self.offset_y_pct = if oy <= 0.01 {
-            pad.min(max_y)
-        } else if oy >= 0.99 {
-            (max_y - pad).max(0.0)
-        } else {
-            max_y * 0.5
-        };
-        self.clamp_to_viewport();
-    }
-}
-
-impl Default for UiControlProps {
+impl Default for UiElementProps {
     fn default() -> Self {
         Self {
-            anchor: UiAnchor::Center,
-            offset_x_pct: 40.0,
-            offset_y_pct: 45.0,
-            width_pct: 20.0,
-            height_pct: 10.0,
-            text: "Label".to_string(),
-            value: 0.75,
-            color: [0.18, 0.22, 0.30, 0.88],
-            action_id: "action_primary".to_string(),
+            anchor_x: 0.5,
+            anchor_y: 0.5,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            width: 180.0,
+            height: 60.0,
+            rotation_deg: 0.0,
+            z_index: 0,
+            opacity: 1.0,
+            bg_color: [1.0, 1.0, 1.0, 1.0],
+            corner_radius: 8.0,
+            stroke_width: 1.5,
+            stroke_color: [0.0, 0.0, 0.0, 0.25],
+            padding: [8.0, 8.0, 8.0, 8.0],
+            clip_children: false,
+            interactive: true,
+            pass_through: false,
+            text: String::new(),
+            text_color: [0.0, 0.0, 0.0, 1.0],
+            font_size: 18.0,
+            text_align: 1,
+            image_path: None,
+            image_tint: [1.0, 1.0, 1.0, 1.0],
+            joystick_outer_radius: 72.0,
+            joystick_knob_radius: 28.0,
+            joystick_deadzone: 0.08,
+            joystick_knob_color: [1.0, 1.0, 1.0, 0.95],
         }
     }
 }
@@ -2080,6 +2818,8 @@ pub struct SceneNode {
     pub prefab_source: Option<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub script_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<String>,
     pub transform: Transform3DProps,
     #[serde(default)]
     pub mesh: MeshProps,
@@ -2108,6 +2848,8 @@ pub struct SceneNode {
     pub has_animation_player: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub animation_player: AnimationPlayerProps,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_character_body: bool,
     #[serde(default, skip_serializing_if = "is_default")]
     pub character_body: CharacterBody3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -2134,7 +2876,8 @@ pub struct SceneNode {
     pub wind_zone: WindZone3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
     pub area_light: AreaLightProps,
-    pub ui: UiControlProps,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub ui: UiElementProps,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub custom_properties: std::collections::BTreeMap<String, String>,
 }
@@ -2176,6 +2919,14 @@ fn sanitize_material_props(m: &mut MaterialProps) {
     sanitize_f32_slice(&mut m.uv_offset, 0.0);
     sanitize_f32(&mut m.normal_scale, 1.0);
     sanitize_f32(&mut m.specular, 0.5);
+    sanitize_f32(&mut m.clearcoat, 0.0);
+    sanitize_f32(&mut m.clearcoat_roughness, 0.1);
+    sanitize_f32(&mut m.subsurface, 0.0);
+    sanitize_f32(&mut m.transmission, 0.0);
+    sanitize_f32(&mut m.anisotropy, 0.0);
+    sanitize_f32(&mut m.foliage_wind_sway, 0.0);
+    sanitize_f32(&mut m.detail_scale, 8.0);
+    sanitize_f32(&mut m.detail_strength, 0.0);
 }
 
 impl SceneNode {
@@ -2263,6 +3014,9 @@ impl SceneNode {
         sanitize_f32(&mut self.character_body.gravity_scale, 1.0);
         sanitize_f32(&mut self.character_body.max_slope_deg, 45.0);
         sanitize_f32(&mut self.character_body.step_height, 0.0);
+        for v in &mut self.character_body.collider_offset {
+            sanitize_f32(v, 0.0);
+        }
         sanitize_f32_slice(&mut self.joint.axis, 0.0);
         sanitize_f32(&mut self.joint.lower_limit, 0.0);
         sanitize_f32(&mut self.joint.upper_limit, 0.0);
@@ -2311,12 +3065,6 @@ impl SceneNode {
         sanitize_f32(&mut self.area_light.width, 1.0);
         sanitize_f32(&mut self.area_light.height, 1.0);
         sanitize_f32(&mut self.area_light.specular_scale, 1.0);
-        sanitize_f32(&mut self.ui.offset_x_pct, 0.0);
-        sanitize_f32(&mut self.ui.offset_y_pct, 0.0);
-        sanitize_f32(&mut self.ui.width_pct, 0.0);
-        sanitize_f32(&mut self.ui.height_pct, 0.0);
-        sanitize_f32(&mut self.ui.value, 0.0);
-        sanitize_f32_slice(&mut self.ui.color, 1.0);
     }
 }
 
@@ -2346,6 +3094,19 @@ impl Default for SceneNode {
 }
 
 impl SceneNode {
+    pub fn is_character_body(&self) -> bool {
+        self.has_character_body || self.kind == NodeKind::CharacterBody3D
+    }
+
+    pub fn set_character_body_enabled(&mut self, enabled: bool) {
+        self.has_character_body = enabled || self.kind == NodeKind::CharacterBody3D;
+        if self.has_character_body {
+            self.collider.enabled = false;
+            self.collider.shape = ColliderShapeKind::None;
+            self.physics.enabled = false;
+        }
+    }
+
     pub fn new(id: u32, parent_id: Option<u32>, kind: NodeKind, name: impl Into<String>) -> Self {
         let mut node = Self {
             id,
@@ -2356,6 +3117,7 @@ impl SceneNode {
             locked: false,
             prefab_source: None,
             script_source: String::new(),
+            script_path: None,
             transform: Transform3DProps::default(),
             mesh: MeshProps::default(),
             geometry: GeometryProps::default(),
@@ -2375,6 +3137,7 @@ impl SceneNode {
             bone: BoneProps::default(),
             has_animation_player: kind == NodeKind::AnimationPlayer,
             animation_player: AnimationPlayerProps::default(),
+            has_character_body: kind == NodeKind::CharacterBody3D,
             character_body: CharacterBody3DProps::default(),
             joint: Joint3DProps::default(),
             spawn_point: SpawnPointProps::default(),
@@ -2388,7 +3151,7 @@ impl SceneNode {
             occluder: Occluder3DProps::default(),
             wind_zone: WindZone3DProps::default(),
             area_light: AreaLightProps::default(),
-            ui: UiControlProps::default(),
+            ui: UiElementProps::default(),
             custom_properties: std::collections::BTreeMap::new(),
         };
         match kind {
@@ -2411,7 +3174,7 @@ impl SceneNode {
             NodeKind::Plane => {
                 node.transform.position = [0.0, 0.0, 0.0];
                 node.transform.scale = [8.0, 1.0, 8.0];
-                node.material.base_color = [0.35, 0.38, 0.43];
+                node.material.base_color = [0.62, 0.65, 0.69];
                 node.material.roughness = 0.8;
                 node.physics.is_static = true;
                 node.physics.body_type = BodyType3D::Static;
@@ -2425,6 +3188,7 @@ impl SceneNode {
             NodeKind::SunLight => {
                 node.transform.position = [0.0, 10.0, 0.0];
                 node.light.intensity = 1.0;
+                node.light.color = [1.0, 0.96, 0.88];
                 node.light.cast_shadows = true;
             }
             NodeKind::DirectionalLight => {
@@ -2432,6 +3196,61 @@ impl SceneNode {
                 node.transform.rotation_deg = [-45.0, 35.0, 0.0];
                 node.light.intensity = 1.5;
                 node.light.cast_shadows = true;
+            }
+            NodeKind::UiFrame => {
+                node.ui.width = 280.0;
+                node.ui.height = 180.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 0.85];
+                node.ui.stroke_width = 1.5;
+                node.ui.stroke_color = [0.0, 0.0, 0.0, 0.25];
+                node.ui.corner_radius = 10.0;
+            }
+            NodeKind::UiTextView => {
+                node.ui.width = 220.0;
+                node.ui.height = 48.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 0.92];
+                node.ui.text = "TextView".to_string();
+                node.ui.text_color = [0.0, 0.0, 0.0, 1.0];
+                node.ui.font_size = 18.0;
+                node.ui.interactive = false;
+            }
+            NodeKind::UiTextButton => {
+                node.ui.width = 160.0;
+                node.ui.height = 54.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 1.0];
+                node.ui.text = "Button".to_string();
+                node.ui.text_color = [0.0, 0.0, 0.0, 1.0];
+                node.ui.font_size = 18.0;
+                node.ui.corner_radius = 10.0;
+                node.ui.stroke_width = 1.5;
+                node.ui.stroke_color = [0.0, 0.0, 0.0, 0.35];
+            }
+            NodeKind::UiJoyStick => {
+                node.ui.anchor_x = 0.16;
+                node.ui.anchor_y = 0.78;
+                node.ui.width = 148.0;
+                node.ui.height = 148.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 0.85];
+                node.ui.joystick_knob_color = [1.0, 1.0, 1.0, 0.96];
+                node.ui.stroke_width = 2.0;
+                node.ui.stroke_color = [1.0, 1.0, 1.0, 0.95];
+                node.ui.corner_radius = 74.0;
+            }
+            NodeKind::UiImageView => {
+                node.ui.width = 140.0;
+                node.ui.height = 140.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 1.0];
+                node.ui.text_color = [0.0, 0.0, 0.0, 1.0];
+                node.ui.interactive = false;
+            }
+            NodeKind::UiImageButton => {
+                node.ui.width = 96.0;
+                node.ui.height = 96.0;
+                node.ui.bg_color = [1.0, 1.0, 1.0, 1.0];
+                node.ui.text_color = [0.0, 0.0, 0.0, 1.0];
+                node.ui.corner_radius = 12.0;
+                node.ui.stroke_width = 1.5;
+                node.ui.stroke_color = [0.0, 0.0, 0.0, 0.35];
             }
             NodeKind::Decal => {
                 node.transform.position = [0.0, 0.05, 0.0];
@@ -2448,8 +3267,9 @@ impl SceneNode {
             }
             NodeKind::CharacterBody3D => {
                 node.transform.position = [0.0, 1.0, 0.0];
-                node.collider.enabled = true;
-                node.collider.shape = ColliderShapeKind::Capsule;
+                node.collider.enabled = false;
+                node.collider.shape = ColliderShapeKind::None;
+                node.physics.enabled = false;
             }
             NodeKind::Joint3D => {
                 node.transform.position = [0.0, 1.0, 0.0];
@@ -2506,57 +3326,6 @@ impl SceneNode {
             NodeKind::Camera => {
                 node.transform.position = [0.0, 2.5, 7.0];
                 node.transform.rotation_deg = [-12.0, 0.0, 0.0];
-            }
-            NodeKind::UiPanel => {
-                node.ui.anchor = UiAnchor::TopLeft;
-                node.ui.offset_x_pct = 4.0;
-                node.ui.offset_y_pct = 6.0;
-                node.ui.width_pct = 26.0;
-                node.ui.height_pct = 18.0;
-                node.ui.text = String::new();
-                node.ui.color = [0.12, 0.15, 0.21, 0.85];
-            }
-            NodeKind::UiLabel => {
-                node.ui.anchor = UiAnchor::TopCenter;
-                node.ui.offset_x_pct = 38.0;
-                node.ui.offset_y_pct = 5.0;
-                node.ui.width_pct = 24.0;
-                node.ui.height_pct = 8.0;
-                node.ui.text = "Score: 0".to_string();
-                node.ui.color = [0.90, 0.92, 0.96, 1.0];
-            }
-            NodeKind::UiButton => {
-                node.ui.anchor = UiAnchor::BottomRight;
-                node.ui.offset_x_pct = 80.0;
-                node.ui.offset_y_pct = 82.0;
-                node.ui.width_pct = 16.0;
-                node.ui.height_pct = 11.0;
-                node.ui.text = "JUMP".to_string();
-                node.ui.color = [0.23, 0.51, 0.96, 0.92];
-                node.ui.action_id = "jump".to_string();
-            }
-            NodeKind::UiProgressBar => {
-                node.ui.anchor = UiAnchor::TopLeft;
-                node.ui.offset_x_pct = 4.0;
-                node.ui.offset_y_pct = 6.0;
-                node.ui.width_pct = 24.0;
-                node.ui.height_pct = 5.0;
-                node.ui.text = "HP".to_string();
-                node.ui.value = 0.82;
-                node.ui.color = [0.13, 0.77, 0.37, 0.95];
-            }
-            NodeKind::UiJoystick => {
-                node.ui.anchor = UiAnchor::BottomLeft;
-                node.ui.offset_x_pct = 5.0;
-                node.ui.offset_y_pct = 64.0;
-                node.ui.width_pct = 18.0;
-                node.ui.height_pct = 30.0;
-                node.ui.text = "Move".to_string();
-                node.ui.color = [0.23, 0.51, 0.96, 0.65];
-                node.ui.action_id = "move_stick".to_string();
-            }
-            NodeKind::Script => {
-                node.script_source = String::new();
             }
             _ => {}
         }
@@ -2748,6 +3517,18 @@ pub struct PostProcessSettings {
     pub bloom_enabled: bool,
     pub bloom_intensity: f32,
     pub bloom_threshold: f32,
+    #[serde(default = "default_bloom_quality")]
+    pub bloom_quality: u8,
+    #[serde(default = "default_bloom_radius")]
+    pub bloom_radius: f32,
+    #[serde(default = "default_auto_exposure_enabled")]
+    pub auto_exposure_enabled: bool,
+    #[serde(default = "default_auto_exposure_min_ev")]
+    pub auto_exposure_min_ev: f32,
+    #[serde(default = "default_auto_exposure_max_ev")]
+    pub auto_exposure_max_ev: f32,
+    #[serde(default = "default_auto_exposure_speed")]
+    pub auto_exposure_speed: f32,
     pub vignette_enabled: bool,
     pub vignette_intensity: f32,
     pub vignette_smoothness: f32,
@@ -2783,16 +3564,22 @@ impl Default for PostProcessSettings {
         Self {
             tonemap_mode: 0,
             exposure: 1.00,
-            contrast: 1.03,
-            saturation: 1.04,
+            contrast: 1.00,
+            saturation: 1.00,
             bloom_enabled: true,
-            bloom_intensity: 0.08,
-            bloom_threshold: 1.05,
+            bloom_intensity: 0.25,
+            bloom_threshold: 0.90,
+            bloom_quality: default_bloom_quality(),
+            bloom_radius: default_bloom_radius(),
+            auto_exposure_enabled: default_auto_exposure_enabled(),
+            auto_exposure_min_ev: default_auto_exposure_min_ev(),
+            auto_exposure_max_ev: default_auto_exposure_max_ev(),
+            auto_exposure_speed: default_auto_exposure_speed(),
             vignette_enabled: true,
-            vignette_intensity: 1.00,
-            vignette_smoothness: 0.68,
+            vignette_intensity: 0.48,
+            vignette_smoothness: 0.45,
             ao_enabled: true,
-            ao_intensity: 0.85,
+            ao_intensity: 0.65,
             ao_radius: default_ao_radius(),
             ao_bias: default_ao_bias(),
             ao_power: default_ao_power(),
@@ -2816,6 +3603,30 @@ impl Default for PostProcessSettings {
     }
 }
 
+fn default_bloom_quality() -> u8 {
+    1
+}
+
+fn default_bloom_radius() -> f32 {
+    1.0
+}
+
+fn default_auto_exposure_enabled() -> bool {
+    true
+}
+
+fn default_auto_exposure_min_ev() -> f32 {
+    -1.5
+}
+
+fn default_auto_exposure_max_ev() -> f32 {
+    2.0
+}
+
+fn default_auto_exposure_speed() -> f32 {
+    2.0
+}
+
 fn default_ao_radius() -> f32 {
     0.75
 }
@@ -2825,7 +3636,7 @@ fn default_ao_bias() -> f32 {
 }
 
 fn default_ao_power() -> f32 {
-    1.5
+    1.25
 }
 
 fn default_shadows_enabled() -> bool {
@@ -3292,8 +4103,6 @@ impl SceneDocument {
                     n.node_2d.color = [0.96, 0.62, 0.04, 1.0];
                     n.node_2d.physics_enabled = true;
                 }
-                let _joy = doc.add_node(NodeKind::UiJoystick, None);
-                let _btn = doc.add_node(NodeKind::UiButton, None);
             }
             "day_night" => {
                 doc.environment.time_of_day = 17.6;
@@ -3359,22 +4168,12 @@ impl SceneDocument {
                     n.material.metallic = 0.4;
                     n.material.roughness = 0.22;
                 }
-                let _joy = doc.add_node(NodeKind::UiJoystick, None);
-                let _btn = doc.add_node(NodeKind::UiButton, None);
             }
             "ui_dashboard" => {
                 let sun = doc.add_node(NodeKind::SunLight, Some(1));
                 if let Some(n) = doc.node_by_id_mut(sun) {
                     n.name = "SunLight".to_string();
                 }
-                let panel = doc.add_node(NodeKind::UiPanel, None);
-                if let Some(n) = doc.node_by_id_mut(panel) {
-                    n.name = "HudPanel".to_string();
-                    n.ui.text = "HUD".to_string();
-                }
-                let _lbl = doc.add_node(NodeKind::UiLabel, None);
-                let _bar = doc.add_node(NodeKind::UiProgressBar, None);
-                let _btn = doc.add_node(NodeKind::UiButton, None);
             }
             _ => {
                 let sun = doc.add_node(NodeKind::SunLight, Some(1));
@@ -3386,7 +4185,7 @@ impl SceneDocument {
                     n.name = "Floor".to_string();
                     n.transform.position = [0.0, 0.0, 0.0];
                     n.transform.scale = [10.0, 1.0, 10.0];
-                    n.material.base_color = [0.32, 0.34, 0.38];
+                    n.material.base_color = [0.60, 0.62, 0.65];
                     n.material.metallic = 0.05;
                     n.material.roughness = 0.78;
                     n.physics.enabled = true;
@@ -3399,8 +4198,8 @@ impl SceneDocument {
                 if let Some(n) = doc.node_by_id_mut(cube) {
                     n.name = "HeroCube".to_string();
                     n.transform.position = [0.0, 0.5, 0.0];
-                    n.material.base_color = [0.23, 0.51, 0.96];
-                    n.material.metallic = 0.2;
+                    n.material.base_color = [0.52, 0.74, 0.98];
+                    n.material.metallic = 0.20;
                     n.material.roughness = 0.35;
                     n.collider.enabled = true;
                     n.collider.shape = ColliderShapeKind::Box;
@@ -3419,12 +4218,6 @@ impl SceneDocument {
             .map(|n| n.id)
     }
 
-    pub fn screen_gui_id(&self) -> Option<u32> {
-        self.nodes
-            .iter()
-            .find(|n| n.kind == NodeKind::ScreenGui)
-            .map(|n| n.id)
-    }
 
     pub fn alloc_id(&mut self) -> u32 {
         let max_existing = self.nodes.iter().map(|n| n.id).max().unwrap_or(0);
@@ -3455,7 +4248,7 @@ impl SceneDocument {
                 node.parent_id = None;
             } else {
                 let valid_parent = match node.parent_id {
-                    None => node.kind == NodeKind::ScreenGui,
+                    None => false,
                     Some(pid) => pid != node.id && valid_ids.contains(&pid),
                 };
                 if !valid_parent {
@@ -3495,16 +4288,6 @@ impl SceneDocument {
         env_id
     }
 
-    pub fn ensure_screen_gui_root(&mut self) -> u32 {
-        self.ensure_hierarchy_roots();
-        if let Some(id) = self.screen_gui_id() {
-            return id;
-        }
-        let id = self.alloc_id();
-        self.nodes
-            .push(SceneNode::new(id, None, NodeKind::ScreenGui, "ScreenGUI"));
-        id
-    }
 
     pub fn is_descendant(&self, candidate_id: u32, ancestor_id: u32) -> bool {
         let mut current = Some(candidate_id);
@@ -3546,8 +4329,57 @@ impl SceneDocument {
                 rotation_deg: [0.0, 0.0, 0.0],
                 scale: [1.0, 1.0, 1.0],
                 uniform_scale: false,
+                runtime_rotation_quat: None,
             },
         }
+    }
+
+    pub fn attach_node_to_bone(
+        &mut self,
+        node_id: u32,
+        bone_id: u32,
+        snap_to_bone: bool,
+    ) -> bool {
+        if !self.can_reparent(node_id, bone_id) {
+            return false;
+        }
+        let is_bone = self
+            .node_by_id(bone_id)
+            .map(|n| n.kind == NodeKind::Bone3D)
+            .unwrap_or(false);
+        if !is_bone {
+            return false;
+        }
+        if snap_to_bone {
+            let old_world = self.world_transform(node_id);
+            let bone_world = self.world_transform(bone_id);
+            let local_scale = [
+                if bone_world.scale[0].abs() > 1e-5 {
+                    old_world.scale[0] / bone_world.scale[0]
+                } else {
+                    old_world.scale[0]
+                },
+                if bone_world.scale[1].abs() > 1e-5 {
+                    old_world.scale[1] / bone_world.scale[1]
+                } else {
+                    old_world.scale[1]
+                },
+                if bone_world.scale[2].abs() > 1e-5 {
+                    old_world.scale[2] / bone_world.scale[2]
+                } else {
+                    old_world.scale[2]
+                },
+            ];
+            if let Some(node) = self.node_by_id_mut(node_id) {
+                node.parent_id = Some(bone_id);
+                node.transform.position = [0.0, 0.0, 0.0];
+                node.transform.rotation_deg = [0.0, 0.0, 0.0];
+                node.transform.scale = local_scale;
+                return true;
+            }
+            return false;
+        }
+        self.reparent_node(node_id, bone_id)
     }
 
     pub fn reparent_node(&mut self, node_id: u32, new_parent_id: u32) -> bool {
@@ -3633,16 +4465,9 @@ impl SceneDocument {
             return env_id;
         }
 
-        let parent_id = if kind.is_ui() {
-            match selected_id.and_then(|pid| self.node_by_id(pid)) {
-                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
-                _ => Some(self.ensure_screen_gui_root()),
-            }
-        } else {
-            selected_id
-                .filter(|pid| self.node_by_id(*pid).is_some())
-                .or(Some(env_id))
-        };
+        let parent_id = selected_id
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
 
         let id = self.alloc_id();
         let name = self.unique_name(kind.display_name());
@@ -3894,6 +4719,7 @@ impl SceneDocument {
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             uniform_scale: false,
+            runtime_rotation_quat: None,
         };
         let parent_world = self.parent_world_transform(target_parent);
 
@@ -4008,17 +4834,9 @@ impl SceneDocument {
             .find(|n| n.id == subtree.root_id)
             .unwrap_or(&subtree.nodes[0]);
         let root_old_id = root_orig.id;
-        let root_kind = root_orig.kind;
-        let root_parent = if root_kind.is_ui() {
-            match selected_id.and_then(|pid| self.node_by_id(pid)) {
-                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
-                _ => Some(self.ensure_screen_gui_root()),
-            }
-        } else {
-            selected_id
-                .filter(|pid| self.node_by_id(*pid).is_some())
-                .or(Some(env_id))
-        };
+        let root_parent = selected_id
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
 
         let mut id_map = HashMap::new();
         for n in &subtree.nodes {
@@ -4069,16 +4887,9 @@ impl SceneDocument {
         let id = self.alloc_id();
         node.id = id;
         node.name = self.unique_name(&node.name);
-        node.parent_id = if node.kind.is_ui() {
-            match selected_id.and_then(|pid| self.node_by_id(pid)) {
-                Some(p) if p.kind.is_ui_or_root() => Some(p.id),
-                _ => Some(self.ensure_screen_gui_root()),
-            }
-        } else {
-            selected_id
-                .filter(|pid| self.node_by_id(*pid).is_some())
-                .or(Some(env_id))
-        };
+        node.parent_id = selected_id
+            .filter(|pid| self.node_by_id(*pid).is_some())
+            .or(Some(env_id));
         self.nodes.push(node);
         self.ensure_hierarchy_roots();
         id
@@ -4101,7 +4912,8 @@ impl SceneDocument {
     }
 
     pub fn world_matrix(&self, node_id: u32) -> Mat4 {
-        let mut chain = Vec::new();
+        let mut chain = [Mat4::IDENTITY; 128];
+        let mut chain_len = 0usize;
         let mut cur = Some(node_id);
         let mut guard = 0usize;
         while let Some(nid) = cur {
@@ -4113,45 +4925,62 @@ impl SceneDocument {
                 break;
             };
             if node.kind != NodeKind::Environment {
-                chain.push(node.transform.clone());
+                let local_mat = if node.kind == NodeKind::Bone3D {
+                    if let Some(rest_m) = node.bone.rest_local_matrix {
+                        let t = &node.transform;
+                        let bp = node.bone.bind_position;
+                        let br = node.bone.bind_rotation_deg;
+                        let bs = node.bone.bind_scale;
+                        let at_rest = t.runtime_rotation_quat.is_none()
+                            && (t.position[0] - bp[0]).abs() < 1e-5
+                            && (t.position[1] - bp[1]).abs() < 1e-5
+                            && (t.position[2] - bp[2]).abs() < 1e-5
+                            && (t.rotation_deg[0] - br[0]).abs() < 1e-4
+                            && (t.rotation_deg[1] - br[1]).abs() < 1e-4
+                            && (t.rotation_deg[2] - br[2]).abs() < 1e-4
+                            && (t.scale[0] - bs[0]).abs() < 1e-5
+                            && (t.scale[1] - bs[1]).abs() < 1e-5
+                            && (t.scale[2] - bs[2]).abs() < 1e-5;
+                        if at_rest {
+                            Mat4::from_cols_array(&rest_m)
+                        } else {
+                            local_transform_matrix(t)
+                        }
+                    } else {
+                        local_transform_matrix(&node.transform)
+                    }
+                } else {
+                    local_transform_matrix(&node.transform)
+                };
+                chain[chain_len] = local_mat;
+                chain_len += 1;
             }
             cur = node.parent_id;
         }
         let mut mat = Mat4::IDENTITY;
-        for t in chain.into_iter().rev() {
-            mat *= local_transform_matrix(&t);
+        for i in (0..chain_len).rev() {
+            mat *= chain[i];
         }
         mat
     }
 
     pub fn world_transform(&self, node_id: u32) -> Transform3DProps {
-        let mut chain = Vec::new();
-        let mut cur = Some(node_id);
-        let mut guard = 0usize;
-        while let Some(nid) = cur {
-            if guard >= 128 {
-                break;
-            }
-            guard += 1;
-            let Some(node) = self.node_by_id(nid) else {
-                break;
-            };
-            if node.kind != NodeKind::Environment {
-                chain.push(node.transform.clone());
-            }
-            cur = node.parent_id;
-        }
-        if chain.is_empty() {
+        let Some(node) = self.node_by_id(node_id) else {
+            return Transform3DProps::default();
+        };
+        if node.kind == NodeKind::Environment {
             return Transform3DProps::default();
         }
-        if chain.len() == 1 {
-            return chain[0].clone();
+        let has_non_env_parent = node
+            .parent_id
+            .and_then(|pid| self.node_by_id(pid))
+            .is_some_and(|p| p.kind != NodeKind::Environment);
+        if !has_non_env_parent
+            && (node.kind != NodeKind::Bone3D || node.bone.rest_local_matrix.is_none())
+        {
+            return node.transform.clone();
         }
-        let mut mat = Mat4::IDENTITY;
-        for t in chain.into_iter().rev() {
-            mat *= local_transform_matrix(&t);
-        }
-        decompose_world_matrix(mat)
+        decompose_world_matrix(self.world_matrix(node_id))
     }
 
     pub fn descendant_mesh_ids(&self, root_id: u32) -> Vec<u32> {
@@ -5279,7 +6108,18 @@ impl StorageManager {
     pub fn load_scene(&self, project: &str, scene_name: &str) -> Result<SceneDocument, String> {
         let path = self.scene_path(project, scene_name);
         let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let mut doc: SceneDocument = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let mut doc_val: serde_json::Value =
+            serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        if let Some(nodes) = doc_val.get_mut("nodes").and_then(|v| v.as_array_mut()) {
+            nodes.retain(|n| {
+                !matches!(
+                    n.get("kind").and_then(|k| k.as_str()),
+                    Some("ScreenGui" | "UiPanel" | "UiLabel" | "UiButton" | "UiProgressBar" | "UiJoystick")
+                )
+            });
+        }
+        let mut doc: SceneDocument =
+            serde_json::from_value(doc_val).map_err(|e| e.to_string())?;
         if doc.main_script.contains("fn on_once()")
             || doc.main_script.contains("fn on_repeat(dt: f32)")
         {
@@ -5380,6 +6220,87 @@ impl StorageManager {
             root_id: node.id,
             nodes: vec![node],
         })
+    }
+
+    pub fn list_project_scripts(&self, project_name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let proj_dir = self.project_dir(project_name);
+        if !proj_dir.exists() {
+            return out;
+        }
+        fn walk(root: &std::path::Path, cur: &std::path::Path, depth: usize, out: &mut Vec<String>) {
+            if depth > 6 {
+                return;
+            }
+            let Ok(rd) = std::fs::read_dir(cur) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    let name = entry.file_name();
+                    let name_s = name.to_string_lossy();
+                    if name_s.starts_with('.') || name_s == "scenes" || name_s == "prefabs" {
+                        continue;
+                    }
+                    walk(root, &path, depth + 1, out);
+                } else if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("bb")).unwrap_or(false) {
+                    if let Ok(rel) = path.strip_prefix(root) {
+                        out.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        walk(&proj_dir, &proj_dir, 0, &mut out);
+        out.sort();
+        out
+    }
+
+    pub fn read_project_script(&self, project_name: &str, rel_path: &str) -> Option<String> {
+        let clean = rel_path.trim_start_matches('/').replace("..", "");
+        let full = self.project_dir(project_name).join(clean);
+        std::fs::read_to_string(full).ok()
+    }
+
+    pub fn write_project_script(&self, project_name: &str, rel_path: &str, content: &str) -> Result<(), String> {
+        let clean = rel_path.trim_start_matches('/').replace("..", "");
+        let full = self.project_dir(project_name).join(clean);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create Scripts folder: {e}"))?;
+        }
+        std::fs::write(&full, content).map_err(|e| format!("Failed to write script: {e}"))
+    }
+
+    pub fn delete_project_script(&self, project_name: &str, rel_path: &str) -> Result<(), String> {
+        let clean = rel_path.trim_start_matches('/').replace("..", "");
+        let full = self.project_dir(project_name).join(clean);
+        if full.exists() {
+            std::fs::remove_file(&full).map_err(|e| format!("Failed to delete script: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub fn rename_project_script(
+        &self,
+        project_name: &str,
+        old_rel: &str,
+        new_rel: &str,
+    ) -> Result<(), String> {
+        let dir = self.project_dir(project_name);
+        let old_safe = old_rel.trim_start_matches('/').replace("..", "");
+        let new_safe = new_rel.trim_start_matches('/').replace("..", "");
+        let old_path = dir.join(old_safe);
+        let new_path = dir.join(new_safe);
+        if let Some(parent) = new_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create Scripts folder: {e}"))?;
+        }
+        if new_path.exists() && new_path != old_path {
+            return Err(format!("Script '{new_rel}' already exists"));
+        }
+        if old_path.exists() {
+            std::fs::rename(&old_path, &new_path).map_err(|e| format!("Failed to rename script: {e}"))?;
+        }
+        Ok(())
     }
 
     pub fn delete_prefab(&self, project: &str, name: &str) -> Result<(), String> {
@@ -5569,16 +6490,7 @@ mod model_tests {
             [120.0, 80.0]
         );
 
-        let btn = doc.add_node(NodeKind::UiButton, None);
-        if let Some(n) = doc.node_by_id_mut(btn) {
-            n.ui.offset_x_pct = 12.0;
-            n.ui.offset_y_pct = 18.0;
-        }
-        let dup_btn = doc.duplicate_node(btn).expect("dup btn");
-        let dup_ui = &doc.node_by_id(dup_btn).unwrap().ui;
-        assert!((dup_ui.offset_x_pct - 12.0).abs() < 1e-6);
-        assert!((dup_ui.offset_y_pct - 18.0).abs() < 1e-6);
-    }
+            }
 
     #[test]
     fn group_and_ungroup_nodes_preserve_world_positions() {
@@ -5648,7 +6560,17 @@ mod model_tests {
 }
 
 fn local_transform_matrix(t: &Transform3DProps) -> Mat4 {
-    let q = bbe_engine::gizmo::euler_yxz_deg_to_quat(t.rotation_deg);
+    let q = t
+        .runtime_rotation_quat
+        .map(|a| {
+            let q = Quat::from_xyzw(a[0], a[1], a[2], a[3]);
+            if q.length_squared() > 1e-8 {
+                q.normalize()
+            } else {
+                Quat::IDENTITY
+            }
+        })
+        .unwrap_or_else(|| bbe_engine::gizmo::euler_yxz_deg_to_quat(t.rotation_deg));
     Mat4::from_scale_rotation_translation(
         Vec3::from_array(t.scale),
         q,
@@ -5704,6 +6626,7 @@ fn decompose_world_matrix(mat: Mat4) -> Transform3DProps {
         rotation_deg: rot_deg,
         scale: [sx, sy, sz],
         uniform_scale: false,
+        runtime_rotation_quat: None,
     }
 }
 
@@ -5729,6 +6652,138 @@ fn quat_normalize(q: [f32; 4]) -> [f32; 4] {
     }
 }
 
+fn lerp_vec3(u: [f32; 3], v: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        u[0] + (v[0] - u[0]) * t,
+        u[1] + (v[1] - u[1]) * t,
+        u[2] + (v[2] - u[2]) * t,
+    ]
+}
+
+fn normalize_quat_arr(q: [f32; 4]) -> [f32; 4] {
+    let len_sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if len_sq.is_finite() && len_sq > 1e-12 {
+        let inv = len_sq.sqrt().recip();
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn slerp_quat_arr(qa: [f32; 4], mut qb: [f32; 4], t: f32) -> [f32; 4] {
+    let qa = normalize_quat_arr(qa);
+    qb = normalize_quat_arr(qb);
+    let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    if dot < 0.0 {
+        dot = -dot;
+        qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+    }
+    if dot > 0.9995 {
+        return normalize_quat_arr([
+            qa[0] + (qb[0] - qa[0]) * t,
+            qa[1] + (qb[1] - qa[1]) * t,
+            qa[2] + (qb[2] - qa[2]) * t,
+            qa[3] + (qb[3] - qa[3]) * t,
+        ]);
+    }
+    let theta_0 = dot.clamp(-1.0, 1.0).acos();
+    let theta = theta_0 * t;
+    let sin_theta = theta.sin();
+    let sin_theta_0 = theta_0.sin().max(1e-6);
+    let s0 = theta.cos() - dot * sin_theta / sin_theta_0;
+    let s1 = sin_theta / sin_theta_0;
+    normalize_quat_arr([
+        s0 * qa[0] + s1 * qb[0],
+        s0 * qa[1] + s1 * qb[1],
+        s0 * qa[2] + s1 * qb[2],
+        s0 * qa[3] + s1 * qb[3],
+    ])
+}
+
+fn cubic_hermite_vec3(
+    v0: [f32; 3],
+    out_t0: [f32; 3],
+    v1: [f32; 3],
+    in_t1: [f32; 3],
+    dt: f32,
+    s: f32,
+) -> [f32; 3] {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    let h10 = (s3 - 2.0 * s2 + s) * dt;
+    let h01 = -2.0 * s3 + 3.0 * s2;
+    let h11 = (s3 - s2) * dt;
+    [
+        h00 * v0[0] + h10 * out_t0[0] + h01 * v1[0] + h11 * in_t1[0],
+        h00 * v0[1] + h10 * out_t0[1] + h01 * v1[1] + h11 * in_t1[1],
+        h00 * v0[2] + h10 * out_t0[2] + h01 * v1[2] + h11 * in_t1[2],
+    ]
+}
+
+fn cubic_hermite_quat(
+    q0: [f32; 4],
+    out_t0: [f32; 4],
+    q1: [f32; 4],
+    in_t1: [f32; 4],
+    dt: f32,
+    s: f32,
+) -> [f32; 4] {
+    let s2 = s * s;
+    let s3 = s2 * s;
+    let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+    let h10 = (s3 - 2.0 * s2 + s) * dt;
+    let h01 = -2.0 * s3 + 3.0 * s2;
+    let h11 = (s3 - s2) * dt;
+    normalize_quat_arr([
+        h00 * q0[0] + h10 * out_t0[0] + h01 * q1[0] + h11 * in_t1[0],
+        h00 * q0[1] + h10 * out_t0[1] + h01 * q1[1] + h11 * in_t1[1],
+        h00 * q0[2] + h10 * out_t0[2] + h01 * q1[2] + h11 * in_t1[2],
+        h00 * q0[3] + h10 * out_t0[3] + h01 * q1[3] + h11 * in_t1[3],
+    ])
+}
+
+#[allow(dead_code)]
+fn slerp_euler_yxz_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let qa = euler_yxz_deg_to_quat(a);
+    let mut qb = euler_yxz_deg_to_quat(b);
+    let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+    if dot < 0.0 {
+        dot = -dot;
+        qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+    }
+    let out = if dot > 0.9995 {
+        let q = [
+            qa[0] + (qb[0] - qa[0]) * t,
+            qa[1] + (qb[1] - qa[1]) * t,
+            qa[2] + (qb[2] - qa[2]) * t,
+            qa[3] + (qb[3] - qa[3]) * t,
+        ];
+        let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+            .sqrt()
+            .max(1e-6);
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        let theta_0 = dot.clamp(-1.0, 1.0).acos();
+        let theta = theta_0 * t;
+        let sin_theta = theta.sin();
+        let sin_theta_0 = theta_0.sin().max(1e-6);
+        let s0 = theta.cos() - dot * sin_theta / sin_theta_0;
+        let s1 = sin_theta / sin_theta_0;
+        let q = [
+            s0 * qa[0] + s1 * qb[0],
+            s0 * qa[1] + s1 * qb[1],
+            s0 * qa[2] + s1 * qb[2],
+            s0 * qa[3] + s1 * qb[3],
+        ];
+        let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3])
+            .sqrt()
+            .max(1e-6);
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    };
+    quat_to_euler_yxz_deg(out)
+}
+
 fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> [f32; 4] {
     let (sx, cx) = (rot_deg[0].to_radians() * 0.5).sin_cos();
     let (sy, cy) = (rot_deg[1].to_radians() * 0.5).sin_cos();
@@ -5739,7 +6794,7 @@ fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> [f32; 4] {
     quat_normalize(quat_mul(quat_mul(qy, qx), qz))
 }
 
-fn quat_to_euler_yxz_deg(q: [f32; 4]) -> [f32; 3] {
+pub(crate) fn quat_to_euler_yxz_deg(q: [f32; 4]) -> [f32; 3] {
     let q = quat_normalize(q);
     let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
     let m00 = 1.0 - 2.0 * (y * y + z * z);
@@ -5764,7 +6819,7 @@ fn quat_to_euler_yxz_deg(q: [f32; 4]) -> [f32; 3] {
     ]
 }
 
-pub(crate) fn rotate_vec_by_euler_deg(rot_deg: [f32; 3], v: [f32; 3]) -> [f32; 3] {
+pub fn rotate_vec_by_euler_deg(rot_deg: [f32; 3], v: [f32; 3]) -> [f32; 3] {
     quat_rotate_vec(euler_yxz_deg_to_quat(rot_deg), v)
 }
 
@@ -5810,6 +6865,7 @@ fn world_to_local_transform(
         rotation_deg: local_rot,
         scale: local_scale,
         uniform_scale: world.uniform_scale,
+        runtime_rotation_quat: None,
     }
 }
 
@@ -5820,17 +6876,21 @@ mod wave1d_tests {
     #[test]
     fn post_process_defaults_and_empty_scripts() {
         let pp = PostProcessSettings::default();
+        assert_eq!(pp.tonemap_mode, 0);
         assert!((pp.exposure - 1.00).abs() < 1e-5);
-        assert!((pp.contrast - 1.03).abs() < 1e-5);
-        assert!((pp.saturation - 1.04).abs() < 1e-5);
+        assert!((pp.contrast - 1.00).abs() < 1e-5);
+        assert!((pp.saturation - 1.00).abs() < 1e-5);
+        assert!(pp.bloom_enabled);
+        assert!((pp.bloom_intensity - 0.25).abs() < 1e-5);
+        assert!((pp.bloom_threshold - 0.90).abs() < 1e-5);
         assert!(pp.vignette_enabled);
-        assert!((pp.vignette_intensity - 1.00).abs() < 1e-5);
-        assert!((pp.vignette_smoothness - 0.68).abs() < 1e-5);
+        assert!((pp.vignette_intensity - 0.48).abs() < 1e-5);
+        assert!((pp.vignette_smoothness - 0.45).abs() < 1e-5);
         assert!(pp.ao_enabled);
-        assert!((pp.ao_intensity - 0.85).abs() < 1e-5);
+        assert!((pp.ao_intensity - 0.65).abs() < 1e-5);
         assert!((pp.ao_radius - 0.75).abs() < 1e-5);
         assert!((pp.ao_bias - 0.03).abs() < 1e-5);
-        assert!((pp.ao_power - 1.5).abs() < 1e-5);
+        assert!((pp.ao_power - 1.25).abs() < 1e-5);
         assert!(pp.custom_passes.is_empty());
 
         assert!(SceneDocument::default_main_script().is_empty());
@@ -5875,17 +6935,6 @@ mod wave1d_tests {
         assert!(scene.reorder_node(extra_id, env_id, 0));
         let siblings = scene.children_of(Some(env_id));
         assert_eq!(siblings[0], extra_id);
-    }
-
-    #[test]
-    fn ui_nodes_auto_parent_under_screen_gui() {
-        let mut scene = SceneDocument::from_template("UiTest", "3D");
-        let cube_id = scene.add_node(NodeKind::Cube, None);
-        scene.select_node(Some(cube_id));
-        let btn_id = scene.add_node(NodeKind::UiButton, Some(cube_id));
-        let gui_id = scene.screen_gui_id().expect("ScreenGui created");
-        let btn = scene.node_by_id(btn_id).unwrap();
-        assert_eq!(btn.parent_id, Some(gui_id));
     }
 
     #[test]
@@ -6672,6 +7721,7 @@ mod wave1d_tests {
                     rotation_deg: [f32::NEG_INFINITY, 0.0, 0.0],
                     scale: [f32::NAN, f32::INFINITY, 1.0],
                     easing: AnimEasing::Linear,
+                    ..Default::default()
                 }],
                 expanded: true,
             });
@@ -6722,5 +7772,210 @@ mod wave1d_tests {
         let restored = stack.undo(s2).expect("undo occupied_anim_ids change");
         assert!(restored.occupied_anim_ids.contains("anm_deadbeef"));
         assert!(!restored.occupied_anim_ids.contains("anm_cafebabe"));
+    }
+
+    #[test]
+    fn bone_rest_local_matrix_preserves_shear_and_step_easing_switches_at_boundary() {
+        let mut doc = SceneDocument::from_template("ShearRig", "3D");
+        let skel_id = doc.add_node(NodeKind::Skeleton3D, None);
+        let bone_id = doc.add_node(NodeKind::Bone3D, Some(skel_id));
+        let sheared = Mat4::from_cols(
+            Vec4::new(1.0, 0.35, 0.0, 0.0),
+            Vec4::new(0.25, 1.2, 0.0, 0.0),
+            Vec4::new(0.0, 0.0, 0.9, 0.0),
+            Vec4::new(0.5, 1.0, -0.2, 1.0),
+        );
+        let (bt, br, bs) = ([0.5, 1.0, -0.2], [0.0, 0.0, 15.0], [1.0, 1.2, 0.9]);
+        if let Some(b) = doc.node_by_id_mut(bone_id) {
+            b.transform.position = bt;
+            b.transform.rotation_deg = br;
+            b.transform.scale = bs;
+            b.bone.bind_position = bt;
+            b.bone.bind_rotation_deg = br;
+            b.bone.bind_scale = bs;
+            b.bone.rest_local_matrix = Some(sheared.to_cols_array());
+        }
+        let wm_rest = doc.world_matrix(bone_id);
+        for (a, b) in wm_rest.to_cols_array().iter().zip(sheared.to_cols_array().iter()) {
+            assert!((a - b).abs() < 1e-5);
+        }
+        if let Some(b) = doc.node_by_id_mut(bone_id) {
+            b.transform.position = [2.0, 3.0, 4.0];
+        }
+        let wm_anim = doc.world_matrix(bone_id);
+        assert!((wm_anim.w_axis.x - 2.0).abs() < 1e-5);
+        assert!((wm_anim.w_axis.y - 3.0).abs() < 1e-5);
+
+        let track = AnimTrackData {
+            target_node_id: Some(bone_id),
+            target_name: "Bone".to_string(),
+            keyframes: vec![
+                AnimKeyframeData {
+                    frame: 0,
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Step,
+                    ..Default::default()
+                },
+                AnimKeyframeData {
+                    frame: 10,
+                    position: [1.0, 2.0, 3.0],
+                    rotation_deg: [0.0, 45.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Step,
+                    ..Default::default()
+                },
+                AnimKeyframeData {
+                    frame: 20,
+                    position: [4.0, 5.0, 6.0],
+                    rotation_deg: [0.0, 90.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Step,
+                    ..Default::default()
+                },
+            ],
+            expanded: true,
+        };
+        let (p_mid, _, _) = track.sample_at_frame(5.0).unwrap();
+        assert!((p_mid[0] - 0.0).abs() < 1e-5);
+        let (p_b, _, _) = track.sample_at_frame(10.0).unwrap();
+        assert!((p_b[0] - 1.0).abs() < 1e-5);
+        assert!((p_b[1] - 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn attach_node_to_bone_snap_preserves_world_scale_on_scaled_rig() {
+        let mut doc = SceneDocument::default();
+        let env = doc.add_node(NodeKind::Environment, None);
+        let rig = doc.add_node(NodeKind::Node3D, Some(env));
+        if let Some(r) = doc.node_by_id_mut(rig) {
+            r.transform.scale = [21.102, 21.102, 21.102];
+        }
+        let skel = doc.add_node(NodeKind::Skeleton3D, Some(rig));
+        let hand = doc.add_node(NodeKind::Bone3D, Some(skel));
+        if let Some(b) = doc.node_by_id_mut(hand) {
+            b.name = "Bip01 R Hand".to_string();
+            b.transform.position = [0.02, 0.04, 0.01];
+        }
+        let bat = doc.add_node(NodeKind::Mesh3D, Some(env));
+        if let Some(n) = doc.node_by_id_mut(bat) {
+            n.name = "BaseballBat".to_string();
+            n.transform.position = [5.0, 2.0, -3.0];
+            n.transform.scale = [1.0, 1.0, 1.0];
+        }
+        assert!(doc.attach_node_to_bone(bat, hand, true));
+        let bat_world = doc.world_transform(bat);
+        let hand_world = doc.world_transform(hand);
+        for axis in 0..3 {
+            assert!((bat_world.position[axis] - hand_world.position[axis]).abs() < 1e-3);
+            assert!((bat_world.scale[axis] - 1.0).abs() < 1e-3);
+        }
+    }
+    #[test]
+    fn anim_track_sample_at_time_preserves_native_slerp_and_cubic_spline() {
+        let q0 = [0.0f32, 0.0, 0.0, 1.0];
+        let half_angle = std::f32::consts::FRAC_PI_4;
+        let q1_neg = [0.0f32, -half_angle.sin(), 0.0, -half_angle.cos()];
+        let track = AnimTrackData {
+            target_node_id: Some(7),
+            target_name: "Bone".to_string(),
+            keyframes: vec![
+                AnimKeyframeData {
+                    frame: 0,
+                    position: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Linear,
+                    time_secs: Some(0.0),
+                    rotation_quat: Some(q0),
+                    ..Default::default()
+                },
+                AnimKeyframeData {
+                    frame: 4,
+                    position: [1.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 90.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    easing: AnimEasing::Linear,
+                    time_secs: Some(0.125),
+                    rotation_quat: Some(q1_neg),
+                    ..Default::default()
+                },
+            ],
+            expanded: true,
+        };
+        let (pos_mid, q_mid, _) = track.sample_at_time(0.0625, 30).unwrap();
+        assert!((pos_mid[0] - 0.5).abs() < 1e-5);
+        let expected_half = (std::f32::consts::FRAC_PI_4 * 0.5).sin();
+        assert!((q_mid[1].abs() - expected_half).abs() < 1e-4);
+
+        let cubic_track = AnimTrackData {
+            target_node_id: Some(8),
+            target_name: "SplineBone".to_string(),
+            keyframes: vec![
+                AnimKeyframeData {
+                    frame: 0,
+                    position: [0.0, 0.0, 0.0],
+                    easing: AnimEasing::CubicSpline,
+                    time_secs: Some(0.0),
+                    out_tangent_pos: Some([0.0, 4.0, 0.0]),
+                    ..Default::default()
+                },
+                AnimKeyframeData {
+                    frame: 30,
+                    position: [1.0, 0.0, 0.0],
+                    easing: AnimEasing::CubicSpline,
+                    time_secs: Some(1.0),
+                    in_tangent_pos: Some([0.0, -4.0, 0.0]),
+                    ..Default::default()
+                },
+            ],
+            expanded: true,
+        };
+        let (p_cubic, _, _) = cubic_track.sample_at_time(0.5, 30).unwrap();
+        assert!((p_cubic[0] - 0.5).abs() < 1e-5);
+        assert!((p_cubic[1] - 1.0).abs() < 1e-5);
+    }
+
+
+    #[test]
+    fn pbr_surface_presets_and_depth_fields_roundtrip_and_sanitize() {
+        for preset in PbrSurfacePreset::ALL {
+            let mut m = MaterialProps::default();
+            m.apply_surface_preset(preset);
+            let json = serde_json::to_string(&m).expect("serialize");
+            let back: MaterialProps = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(m, back);
+        }
+        let mut foliage = MaterialProps::default();
+        foliage.apply_surface_preset(PbrSurfacePreset::FoliageCutout);
+        assert_eq!(foliage.alpha_mode, 1);
+        assert!(foliage.foliage_wind_sway > 0.5);
+        assert!(foliage.subsurface > 0.4);
+        assert_eq!(foliage.cull_mode, CullMode::Disabled);
+
+        let mut glass = MaterialProps::default();
+        glass.apply_surface_preset(PbrSurfacePreset::Glass);
+        assert!(glass.transmission > 0.8);
+        assert_eq!(glass.alpha_mode, 2);
+
+        let mut node = SceneNode::new(1, None, NodeKind::Cube, "Probe");
+        node.material.clearcoat = f32::NAN;
+        node.material.clearcoat_roughness = f32::INFINITY;
+        node.material.subsurface = f32::NAN;
+        node.material.transmission = f32::NEG_INFINITY;
+        node.material.anisotropy = f32::NAN;
+        node.material.foliage_wind_sway = f32::NAN;
+        node.material.detail_scale = f32::NAN;
+        node.material.detail_strength = f32::NAN;
+        node.sanitize_non_finite_floats();
+        assert_eq!(node.material.clearcoat, 0.0);
+        assert_eq!(node.material.clearcoat_roughness, 0.1);
+        assert_eq!(node.material.subsurface, 0.0);
+        assert_eq!(node.material.transmission, 0.0);
+        assert_eq!(node.material.anisotropy, 0.0);
+        assert_eq!(node.material.foliage_wind_sway, 0.0);
+        assert_eq!(node.material.detail_scale, 8.0);
+        assert_eq!(node.material.detail_strength, 0.0);
     }
 }

@@ -129,8 +129,28 @@ impl DeviceQuirks {
             disable_msaa: is_mali_g52 || is_powervr,
             disable_extended_dynamic_state: is_adreno_6xx,
             isolate_compute_cmd_buffers: is_adreno_6xx,
-            use_r11g11b10f_hdr: is_mobile_tbdr || matches!(tier, DeviceTier::Low),
+            use_r11g11b10f_hdr: is_mobile_tbdr,
         }
+    }
+
+    pub fn prefer_16bit_shadows(&self) -> bool {
+        true
+    }
+
+    pub fn max_anisotropy(&self) -> f32 {
+        8.0
+    }
+
+    pub fn compact_mobile_bloom(&self) -> bool {
+        false
+    }
+
+    pub fn use_nearest_sky_env_mips(&self) -> bool {
+        false
+    }
+
+    pub fn default_render_scale_cap(&self) -> f32 {
+        1.0
     }
 }
 
@@ -253,5 +273,49 @@ mod tests {
         assert!(!lavapipe.avoid_subpass_post_process);
         assert!(!lavapipe.disable_extended_dynamic_state);
         assert!(!lavapipe.isolate_compute_cmd_buffers);
+        assert!(lavapipe.prefer_16bit_shadows());
+        assert_eq!(lavapipe.max_anisotropy(), 8.0);
+        assert!(!lavapipe.compact_mobile_bloom());
+        assert!(!lavapipe.use_nearest_sky_env_mips());
+        assert_eq!(lavapipe.default_render_scale_cap(), 1.0);
+    }
+
+    #[test]
+    fn mobile_tiers_share_equal_shadow_anisotropy_bloom_and_scale_tuning() {
+        let mali_low = DeviceQuirks::detect(
+            DeviceQuirks::VENDOR_ARM,
+            "Mali-G52 MC2",
+            ash::vk::make_api_version(0, 1, 1, 130),
+        );
+        let adreno_low = DeviceQuirks::detect(
+            DeviceQuirks::VENDOR_QUALCOMM,
+            "Adreno (TM) 618",
+            ash::vk::make_api_version(0, 1, 1, 128),
+        );
+        let mali_mid = DeviceQuirks::detect(
+            DeviceQuirks::VENDOR_ARM,
+            "Mali-G68 MC4",
+            ash::vk::make_api_version(0, 1, 2, 182),
+        );
+        let adreno_mid = DeviceQuirks::detect(
+            DeviceQuirks::VENDOR_QUALCOMM,
+            "Adreno 642L",
+            ash::vk::make_api_version(0, 1, 1, 128),
+        );
+        for q in [mali_low, adreno_low] {
+            assert!(q.prefer_16bit_shadows());
+        }
+        for q in [mali_mid, adreno_mid] {
+            assert!(q.prefer_16bit_shadows());
+        }
+        for q in [mali_low, adreno_low, mali_mid, adreno_mid] {
+            assert_eq!(q.max_anisotropy(), 8.0);
+            assert!(!q.compact_mobile_bloom());
+            assert!(!q.use_nearest_sky_env_mips());
+        }
+        assert_eq!(mali_low.default_render_scale_cap(), 1.0);
+        assert_eq!(adreno_low.default_render_scale_cap(), 1.0);
+        assert_eq!(mali_mid.default_render_scale_cap(), 1.0);
+        assert_eq!(adreno_mid.default_render_scale_cap(), 1.0);
     }
 }

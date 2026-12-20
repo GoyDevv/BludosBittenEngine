@@ -6,8 +6,9 @@ use crate::gizmo_mesh::{
     build_scale_gizmo_oriented, build_translate_gizmo_oriented,
 };
 use crate::mesh::{
-    AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, MaterialCullMode, PositionVertex,
+    AttributeVertex, CpuMesh, LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
     PrimitiveShape, SkinVertex, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
+    srgb_to_linear_rgb,
 };
 use crate::pbr_shader::{
     DEBUG_LINE_WGSL, DEPTH_PREPASS_SKINNED_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL,
@@ -20,11 +21,11 @@ use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWr
 use crate::postfx_pass::{
     AO_BLUR_WGSL, AoUniform, BLOOM_DOWN_WGSL, BLOOM_UP_WGSL, BloomPassUniform, GTAO_WGSL,
     POSTFX_FAST_WGSL, POSTFX_WGSL, PostFxUniform, VOLUMETRIC_BLUR_WGSL, VOLUMETRIC_MARCH_WGSL,
-    VolumetricUniform, is_srgb_format, select_ao_packed_format, select_hdr_format,
-    select_sampled_depth_format, select_volumetric_format,
+    VolumetricUniform, is_srgb_format, select_ao_packed_format, select_bloom_hdr_format,
+    select_hdr_format, select_sampled_depth_format, select_volumetric_format,
 };
 use crate::profiler::{BandwidthEstimateInput, FrameTimings, estimate_frame_bandwidth_bytes};
-use crate::quirks::{DeviceQuirks, DeviceTier};
+use crate::quirks::DeviceQuirks;
 use crate::spatial_bvh::{AsyncSceneBvhBuilder, BvhEntry, CoarseOccluderGrid, SceneSpatialBvh};
 use crate::skybox::{
     AtmosphereParams, AtmosphereUniform, SKY_ENV_OCT_MIPS, SKY_ENV_OCT_SIZE, SKYBOX_LUT_WGSL,
@@ -44,9 +45,6 @@ use std::ffi::CStr;
 use std::sync::Arc;
 use std::time::Instant;
 
-#[cfg(target_os = "android")]
-const SHADOW_SIZE: u32 = 1024;
-#[cfg(not(target_os = "android"))]
 const SHADOW_SIZE: u32 = 2048;
 const SKY_SH_SAMPLES: u32 = 256;
 const FRAMES_IN_FLIGHT: usize = 2;
@@ -55,12 +53,16 @@ const GIZMO_MAX_VERTICES: usize = 4096;
 const GIZMO_MAX_INDICES: usize = 16384;
 const BLOOM_MIP_COUNT: usize = 4;
 const BLOOM_UP_COUNT: usize = BLOOM_MIP_COUNT - 1;
-const BLOOM_PASS_SLOTS: usize = BLOOM_MIP_COUNT + BLOOM_UP_COUNT;
+const BLOOM_UP_SET_COUNT: usize = BLOOM_UP_COUNT + 1;
+const BLOOM_PASS_SLOTS: usize = BLOOM_MIP_COUNT + BLOOM_UP_SET_COUNT;
 const BLOOM_UBO_STRIDE: usize = 256;
 const HDR_MIN_EXTENT: u32 = 64;
 const MAX_MATERIAL_SLOTS: usize = 512;
 const MATERIAL_UBO_STRIDE: usize = 256;
 const MAX_LIGHTS: usize = 64;
+const MAX_REFLECTION_PROBES: usize = 8;
+const MAX_FOG_VOLUMES: usize = 8;
+const MAX_DECALS: usize = 8;
 const LIGHT_TILE_COLS: usize = 16;
 const LIGHT_TILE_ROWS: usize = 9;
 const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
@@ -115,6 +117,14 @@ pub struct SceneObjectMaterial {
     pub metallic: f32,
     pub roughness: f32,
     pub lod_bias: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    pub subsurface: f32,
+    pub transmission: f32,
+    pub anisotropy: f32,
+    pub foliage_wind_sway: f32,
+    pub detail_scale: f32,
+    pub detail_strength: f32,
 }
 
 impl Default for SceneObjectMaterial {
@@ -153,6 +163,14 @@ impl Default for SceneObjectMaterial {
             metallic: 0.05,
             roughness: 0.45,
             lod_bias: 1.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+            subsurface: 0.0,
+            transmission: 0.0,
+            anisotropy: 0.0,
+            foliage_wind_sway: 0.0,
+            detail_scale: 8.0,
+            detail_strength: 0.0,
         }
     }
 }
@@ -213,6 +231,8 @@ pub struct PbrMaterialUniform {
     pub uv_transform: [f32; 4],
     pub pbr_params: [f32; 4],
     pub channel_params: [f32; 4],
+    pub surface_ext: [f32; 4],
+    pub surface_ext2: [f32; 4],
 }
 
 impl Default for PbrMaterialUniform {
@@ -226,6 +246,8 @@ impl Default for PbrMaterialUniform {
             uv_transform: [1.0, 1.0, 0.0, 0.0],
             pbr_params: [1.0, 0.5, 0.0, 0.0],
             channel_params: [2.0, 1.0, 0.0, 0.0],
+            surface_ext: [0.0, 0.1, 0.0, 0.0],
+            surface_ext2: [0.0, 0.0, 8.0, 0.0],
         }
     }
 }
@@ -298,12 +320,13 @@ impl PbrMaterialUniform {
         has_metallic_tex: bool,
         has_roughness_tex: bool,
     ) -> Self {
+        let lin_emission = srgb_to_linear_rgb(mat.emission_color);
         Self {
             albedo_tint: [1.0, 1.0, 1.0, 1.0],
             emission_color_strength: [
-                mat.emission_color[0].max(0.0),
-                mat.emission_color[1].max(0.0),
-                mat.emission_color[2].max(0.0),
+                lin_emission[0],
+                lin_emission[1],
+                lin_emission[2],
                 mat.emission_strength.max(0.0),
             ],
             tex_flags: [
@@ -341,6 +364,18 @@ impl PbrMaterialUniform {
                 mat.roughness_channel.min(3) as f32,
                 compute_lod_bias_offset(mat.lod_bias),
                 0.0,
+            ],
+            surface_ext: [
+                mat.clearcoat.clamp(0.0, 1.0),
+                mat.clearcoat_roughness.clamp(0.04, 1.0),
+                mat.subsurface.clamp(0.0, 1.0),
+                mat.transmission.clamp(0.0, 1.0),
+            ],
+            surface_ext2: [
+                mat.anisotropy.clamp(-1.0, 1.0),
+                mat.foliage_wind_sway.clamp(0.0, 2.0),
+                mat.detail_scale.clamp(1.0, 64.0),
+                mat.detail_strength.clamp(0.0, 1.0),
             ],
         }
     }
@@ -520,6 +555,13 @@ pub struct LiveSceneParams {
     pub vignette_smoothness: f32,
     pub bloom_intensity: f32,
     pub bloom_threshold: f32,
+    pub bloom_quality: u8,
+    pub bloom_radius: f32,
+    pub auto_exposure_enabled: bool,
+    pub auto_exposure_min_ev: f32,
+    pub auto_exposure_max_ev: f32,
+    pub auto_exposure_speed: f32,
+    pub auto_exposure_reset_seq: u64,
     pub ao_intensity: f32,
     pub ao_radius: f32,
     pub ao_bias: f32,
@@ -542,6 +584,9 @@ pub struct LiveSceneParams {
     pub object_materials: HashMap<u64, SceneObjectMaterial>,
     pub object_overlay_materials: HashMap<u64, SceneObjectMaterial>,
     pub lights: Vec<LiveLight>,
+    pub reflection_probes: Vec<LiveReflectionProbe>,
+    pub fog_volumes: Vec<LiveFogVolume>,
+    pub decals: Vec<LiveDecal>,
     pub camera_fov_deg: f32,
     pub camera_near: f32,
     pub camera_far: f32,
@@ -565,6 +610,7 @@ pub struct LiveSceneParams {
     pub show_collider_wireframes: bool,
     pub custom_postfx: Vec<CustomPostFxPassSpec>,
     pub ui_pixels_per_point: f32,
+    pub gpu_profiler_enabled: bool,
     pub playtest_foreground: bool,
     pub scene_revision: u64,
     pub volumetric_fog: LiveVolumetricFogParams,
@@ -609,6 +655,13 @@ impl PartialEq for LiveSceneParams {
             && self.vignette_smoothness == other.vignette_smoothness
             && self.bloom_intensity == other.bloom_intensity
             && self.bloom_threshold == other.bloom_threshold
+            && self.bloom_quality == other.bloom_quality
+            && self.bloom_radius == other.bloom_radius
+            && self.auto_exposure_enabled == other.auto_exposure_enabled
+            && self.auto_exposure_min_ev == other.auto_exposure_min_ev
+            && self.auto_exposure_max_ev == other.auto_exposure_max_ev
+            && self.auto_exposure_speed == other.auto_exposure_speed
+            && self.auto_exposure_reset_seq == other.auto_exposure_reset_seq
             && self.ao_intensity == other.ao_intensity
             && self.ao_radius == other.ao_radius
             && self.ao_bias == other.ao_bias
@@ -635,6 +688,9 @@ impl PartialEq for LiveSceneParams {
             && self.object_materials == other.object_materials
             && self.object_overlay_materials == other.object_overlay_materials
             && self.lights == other.lights
+            && self.reflection_probes == other.reflection_probes
+            && self.fog_volumes == other.fog_volumes
+            && self.decals == other.decals
             && self.camera_fov_deg == other.camera_fov_deg
             && self.camera_near == other.camera_near
             && self.camera_far == other.camera_far
@@ -671,7 +727,7 @@ impl Default for LiveSceneParams {
         Self {
             time_of_day_hours: 10.5,
             turbidity: 2.0,
-            exposure: 0.95,
+            exposure: 1.0,
             sky_mode: 1,
             sun_enabled: true,
             sun_intensity: 1.0,
@@ -680,10 +736,10 @@ impl Default for LiveSceneParams {
             fog_color: [0.68, 0.76, 0.86],
             fog_density: 0.025,
             cast_shadows: true,
-            camera_yaw: 0.0,
-            camera_pitch: 0.14,
-            camera_dist: 8.8,
-            camera_target: [0.0, 0.75, 0.0],
+            camera_yaw: 2.22,
+            camera_pitch: 0.48,
+            camera_dist: 4.6,
+            camera_target: [0.0, 0.5, 0.0],
             gizmo_mode: 0,
             active_gizmo_axis: 0,
             selected_node_id: None,
@@ -700,10 +756,17 @@ impl Default for LiveSceneParams {
             pp_exposure: 1.0,
             contrast: 1.03,
             saturation: 1.04,
-            vignette_intensity: 0.14,
-            vignette_smoothness: 0.70,
+            vignette_intensity: 0.42,
+            vignette_smoothness: 0.45,
             bloom_intensity: 0.08,
             bloom_threshold: 1.05,
+            bloom_quality: 1,
+            bloom_radius: 1.0,
+            auto_exposure_enabled: true,
+            auto_exposure_min_ev: -1.5,
+            auto_exposure_max_ev: 2.0,
+            auto_exposure_speed: 2.0,
+            auto_exposure_reset_seq: 0,
             ao_intensity: 0.50,
             ao_radius: 0.75,
             ao_bias: 0.03,
@@ -726,6 +789,9 @@ impl Default for LiveSceneParams {
             object_materials: HashMap::new(),
             object_overlay_materials: HashMap::new(),
             lights: Vec::new(),
+            reflection_probes: Vec::new(),
+            fog_volumes: Vec::new(),
+            decals: Vec::new(),
             camera_fov_deg: 42.0,
             camera_near: 0.1,
             camera_far: 400.0,
@@ -738,7 +804,7 @@ impl Default for LiveSceneParams {
             focus_lerp_speed: 10.0,
             render_scale: 1.0,
             shadow_bias: 0.0001,
-            shadow_distance: 36.0,
+            shadow_distance: 24.0,
             shadow_resolution: SHADOW_SIZE,
             soft_shadows: true,
             gizmo_rotation_deg: [0.0, 0.0, 0.0],
@@ -749,6 +815,7 @@ impl Default for LiveSceneParams {
             show_collider_wireframes: false,
             custom_postfx: Vec::new(),
             ui_pixels_per_point: 1.0,
+            gpu_profiler_enabled: false,
             playtest_foreground: false,
             scene_revision: 0,
             volumetric_fog: LiveVolumetricFogParams::default(),
@@ -794,7 +861,7 @@ impl LiveSceneParams {
         let moon_factor = ((moon_y + 0.05) / 0.35).clamp(0.0, 1.0);
         let moon_color = Vec3::new(0.55, 0.68, 0.96);
 
-        let user_sun_tint = Vec3::from_array(self.sun_color).max(Vec3::ZERO);
+        let user_sun_tint = Vec3::from_array(srgb_to_linear_rgb(self.sun_color));
         let scale = self.sun_intensity.max(0.0);
         let (active_light_dir, active_light_color) = if !self.sun_enabled {
             (if is_day { sun_dir } else { moon_dir }, Vec3::ZERO)
@@ -867,6 +934,7 @@ impl LiveSceneParams {
             || (self.turbidity - prev.turbidity).abs() > 1e-3
             || (self.sun_angle_deg - prev.sun_angle_deg).abs() > 1e-2
             || (self.atmosphere_density - prev.atmosphere_density).abs() > 1e-3
+            || (self.exposure * 1000.0).round() as i32 != (prev.exposure * 1000.0).round() as i32
             || self.sky_mode != prev.sky_mode
             || self.sun_enabled != prev.sun_enabled
     }
@@ -1256,6 +1324,15 @@ impl LiveSceneParams {
         if let Some(light) = self.lights.iter().find(|l| l.id == id) {
             return Some(light.position);
         }
+        if let Some(probe) = self.reflection_probes.iter().find(|p| p.id == id) {
+            return Some(probe.position);
+        }
+        if let Some(fv) = self.fog_volumes.iter().find(|f| f.id == id) {
+            return Some(fv.position);
+        }
+        if let Some(dc) = self.decals.iter().find(|d| d.id == id) {
+            return Some(dc.position);
+        }
         None
     }
 }
@@ -1284,6 +1361,20 @@ struct SceneUniform {
     camera_velocity: [f32; 4],
     screen_size: [f32; 4],
     light_tile_masks: [[u32; 4]; LIGHT_TILE_PACKED],
+    probe_counts: [u32; 4],
+    probe_pos_intensity: [[f32; 4]; MAX_REFLECTION_PROBES],
+    probe_extents_blend: [[f32; 4]; MAX_REFLECTION_PROBES],
+    probe_sky_flags: [[f32; 4]; MAX_REFLECTION_PROBES],
+    probe_ground_pad: [[f32; 4]; MAX_REFLECTION_PROBES],
+    fog_vol_pos_density: [[f32; 4]; MAX_FOG_VOLUMES],
+    fog_vol_extents_fade: [[f32; 4]; MAX_FOG_VOLUMES],
+    fog_vol_albedo_pad: [[f32; 4]; MAX_FOG_VOLUMES],
+    fog_vol_emission_pad: [[f32; 4]; MAX_FOG_VOLUMES],
+    decal_pos_opacity: [[f32; 4]; MAX_DECALS],
+    decal_right_hx: [[f32; 4]; MAX_DECALS],
+    decal_up_hy: [[f32; 4]; MAX_DECALS],
+    decal_fwd_hz: [[f32; 4]; MAX_DECALS],
+    decal_color_params: [[f32; 4]; MAX_DECALS],
 }
 
 struct BufferAlloc {
@@ -1429,6 +1520,14 @@ struct MaterialDedupKey {
     unshaded: bool,
     vertex_color_use_as_albedo: bool,
     lod_bias: u32,
+    clearcoat: u32,
+    clearcoat_roughness: u32,
+    subsurface: u32,
+    transmission: u32,
+    anisotropy: u32,
+    foliage_wind_sway: u32,
+    detail_scale: u32,
+    detail_strength: u32,
 }
 
 impl MaterialDedupKey {
@@ -1464,6 +1563,14 @@ impl MaterialDedupKey {
             unshaded: mat.unshaded,
             vertex_color_use_as_albedo: mat.vertex_color_use_as_albedo,
             lod_bias: mat.lod_bias.to_bits(),
+            clearcoat: mat.clearcoat.to_bits(),
+            clearcoat_roughness: mat.clearcoat_roughness.to_bits(),
+            subsurface: mat.subsurface.to_bits(),
+            transmission: mat.transmission.to_bits(),
+            anisotropy: mat.anisotropy.to_bits(),
+            foliage_wind_sway: mat.foliage_wind_sway.to_bits(),
+            detail_scale: mat.detail_scale.to_bits(),
+            detail_strength: mat.detail_strength.to_bits(),
         }
     }
 }
@@ -1490,21 +1597,23 @@ impl ObjectPushConstants {
     }
 
     pub fn for_custom_object_with_model(obj: &LiveSceneObject, model: &Mat4) -> Self {
+        let lin_base = srgb_to_linear_rgb(obj.base_color);
+        let lin_emissive = srgb_to_linear_rgb(obj.emissive);
         Self {
             model: model.to_cols_array_2d(),
             base_color_metallic: [
-                obj.base_color[0],
-                obj.base_color[1],
-                obj.base_color[2],
+                lin_base[0],
+                lin_base[1],
+                lin_base[2],
                 obj.metallic,
             ],
             emissive_roughness: [
-                obj.emissive[0],
-                obj.emissive[1],
-                obj.emissive[2],
+                lin_emissive[0],
+                lin_emissive[1],
+                lin_emissive[2],
                 obj.roughness,
             ],
-            obj_flags: [if obj.receive_shadows { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+            obj_flags: [if obj.receive_shadows { 1.0 } else { 0.0 }, 1.0, obj.water_wave_height, obj.water_phase],
             skin_params: [0; 4],
         }
     }
@@ -1516,12 +1625,13 @@ impl ObjectPushConstants {
 
     pub fn for_custom_object_with_overlay(obj: &LiveSceneObject, ov: &SceneObjectMaterial) -> Self {
         let (model, _, _) = object_transform_matrices(obj);
+        let lin_base = srgb_to_linear_rgb(ov.base_color);
         Self {
             model: model.to_cols_array_2d(),
             base_color_metallic: [
-                ov.base_color[0],
-                ov.base_color[1],
-                ov.base_color[2],
+                lin_base[0],
+                lin_base[1],
+                lin_base[2],
                 ov.metallic,
             ],
             emissive_roughness: [0.0, 0.0, 0.0, ov.roughness],
@@ -1531,12 +1641,13 @@ impl ObjectPushConstants {
     }
 
     pub fn for_primitive_overlay(ov: &SceneObjectMaterial) -> Self {
+        let lin_base = srgb_to_linear_rgb(ov.base_color);
         Self {
             model: Mat4::IDENTITY.to_cols_array_2d(),
             base_color_metallic: [
-                ov.base_color[0],
-                ov.base_color[1],
-                ov.base_color[2],
+                lin_base[0],
+                lin_base[1],
+                lin_base[2],
                 ov.metallic,
             ],
             emissive_roughness: [0.0, 0.0, 0.0, ov.roughness],
@@ -1599,6 +1710,12 @@ struct GpuCachedCustomMesh {
     idx_buf: BufferAlloc,
     index_type: vk::IndexType,
     index_count: u32,
+    lod1_idx_buf: Option<BufferAlloc>,
+    lod1_index_type: vk::IndexType,
+    lod1_index_count: u32,
+    lod2_idx_buf: Option<BufferAlloc>,
+    lod2_index_type: vk::IndexType,
+    lod2_index_count: u32,
     outline_vb: Option<BufferAlloc>,
     outline_ib: Option<BufferAlloc>,
     outline_index_type: vk::IndexType,
@@ -1623,6 +1740,9 @@ struct CachedCustomDrawMeta {
     mesh_ib: vk::Buffer,
     mesh_index_type: vk::IndexType,
     mesh_index_count: u32,
+    lod_ib: [vk::Buffer; 3],
+    lod_index_type: [vk::IndexType; 3],
+    lod_index_count: [u32; 3],
 }
 
 struct DeferredCustomMeshDestroy {
@@ -1719,6 +1839,7 @@ pub struct VulkanLiveRenderer {
     last_timings: FrameTimings,
     surface_format: vk::SurfaceFormatKHR,
     hdr_format: vk::Format,
+    bloom_format: vk::Format,
     ao_format: vk::Format,
     vol_format: vk::Format,
     depth_format: vk::Format,
@@ -1790,7 +1911,7 @@ pub struct VulkanLiveRenderer {
     particle_bound_views: [vk::ImageView; FRAMES_IN_FLIGHT],
     outline_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     bloom_down_sets: [[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
-    bloom_up_sets: [[vk::DescriptorSet; BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT],
+    bloom_up_sets: [[vk::DescriptorSet; BLOOM_UP_SET_COUNT]; FRAMES_IN_FLIGHT],
     gtao_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     ao_blur_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_march_sets: [vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -1931,6 +2052,8 @@ pub struct VulkanLiveRenderer {
     cached_local_tile_keys: [Option<LocalShadowSingleTileKey>; MAX_LOCAL_SHADOW_TILES],
     last_local_shadow_key: Option<LocalShadowCacheKey>,
     cached_gizmo_key: Option<GizmoCacheKey>,
+    cached_debug_line_hashes: [u64; FRAMES_IN_FLIGHT],
+    cached_debug_line_counts: [u32; FRAMES_IN_FLIGHT],
     cached_gizmo_verts: Vec<GizmoVertex>,
     cached_gizmo_indices: Vec<u32>,
     gizmo_slot_keys: [Option<GizmoCacheKey>; FRAMES_IN_FLIGHT],
@@ -1958,6 +2081,7 @@ pub struct VulkanLiveRenderer {
     cached_batch_slots: [Vec<(usize, Option<usize>)>; FRAMES_IN_FLIGHT],
     cached_custom_meta_rev: Option<(u64, u64, usize)>,
     cached_custom_meta: Vec<Option<CachedCustomDrawMeta>>,
+    custom_lod_state: HashMap<u64, u8>,
     scratch_shadow_custom_draws: Vec<(usize, usize)>,
     scratch_shadow_alpha_custom_draws: Vec<(usize, usize, usize)>,
     synced_custom_meshes_version: u64,
@@ -1969,6 +2093,10 @@ pub struct VulkanLiveRenderer {
     packed_skin_version: Option<u64>,
     last_seen_skin_version: u64,
     frame_skin_offsets: HashMap<u32, (u32, u32)>,
+    frame_skin_has_neg_det: HashSet<u32>,
+    adapted_ev: f32,
+    last_ae_reset_seq: u64,
+    last_ae_instant: Instant,
     scratch_skin_palette_data: Vec<[f32; 4]>,
     logged_material_diag: HashSet<String>,
     pending_material_diag: Vec<String>,
@@ -2084,6 +2212,8 @@ impl VulkanLiveRenderer {
         let outline_spv = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline")?;
         let outline_alpha_spv =
             compile_wgsl(OUTLINE_ALPHA_WGSL, "vs_outline_alpha", "fs_outline_alpha")?;
+        let pbr_skinned_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_SKINNED_WGSL);
+        let pbr_skinned_opaque_spv = compile_wgsl_spirv(&pbr_skinned_opaque_src)?;
         let pbr_skinned_spv = compile_wgsl_spirv(PBR_TEXTURED_SKINNED_WGSL)?;
         let depth_prepass_skinned_spv = compile_wgsl_spirv(DEPTH_PREPASS_SKINNED_WGSL)?;
         let shadow_skinned_spv = compile_wgsl_spirv(LIVE_SHADOW_SKINNED_WGSL)?;
@@ -2161,10 +2291,7 @@ impl VulkanLiveRenderer {
         let supports_wireframe = supported_features.fill_mode_non_solid == vk::TRUE;
         let supports_anisotropy = supported_features.sampler_anisotropy != 0;
         let max_anisotropy = if supports_anisotropy {
-            let tier_cap = match quirks.tier {
-                DeviceTier::Low => 4.0f32,
-                DeviceTier::Mid | DeviceTier::Flagship => 8.0f32,
-            };
+            let tier_cap = quirks.max_anisotropy();
             physical_device_properties
                 .limits
                 .max_sampler_anisotropy
@@ -2242,9 +2369,11 @@ impl VulkanLiveRenderer {
         let shadow_depth_format = select_shadow_depth_format(
             &instance,
             physical_device,
-            quirks.tier == DeviceTier::Low,
+            quirks.prefer_16bit_shadows(),
         );
         let hdr_format = select_hdr_format(&instance, physical_device, quirks.use_r11g11b10f_hdr);
+        let bloom_format =
+            select_bloom_hdr_format(&instance, physical_device, quirks.use_r11g11b10f_hdr);
         let ao_format = select_ao_packed_format(&instance, physical_device);
         let vol_format = select_volumetric_format(&instance, physical_device);
         let depth_format =
@@ -2279,7 +2408,7 @@ impl VulkanLiveRenderer {
             depth_format,
             vk::AttachmentStoreOp::STORE,
         )?;
-        let bloom_rp = create_postfx_overwrite_render_pass(&device, hdr_format)?;
+        let bloom_rp = create_postfx_overwrite_render_pass(&device, bloom_format)?;
         let ao_rp = create_ao_render_pass(&device, ao_format)?;
         let vol_rp = create_postfx_overwrite_render_pass(&device, vol_format)?;
         let swapchain_rp =
@@ -2352,7 +2481,8 @@ impl VulkanLiveRenderer {
         };
 
         let init_vp = resolve_viewport_3d(initial_params.viewport_rect_px, logical_extent);
-        let hdr_extent = compute_hdr_extent(init_vp, logical_extent, initial_params.render_scale);
+        let init_render_scale = effective_render_scale(initial_params.render_scale, &quirks);
+        let hdr_extent = compute_hdr_extent(init_vp, logical_extent, init_render_scale);
 
         let (hdr_color_img, hdr_depth_img, hdr_depth_transient_img, scene_fb_discard, scene_fb_store) =
             create_offscreen_scene_target(
@@ -2372,7 +2502,7 @@ impl VulkanLiveRenderer {
                 physical_device,
                 &device,
                 bloom_rp,
-                hdr_format,
+                bloom_format,
                 hdr_extent,
             )?;
 
@@ -2383,6 +2513,7 @@ impl VulkanLiveRenderer {
             ao_rp,
             ao_format,
             hdr_extent,
+            2,
         )?;
 
         let init_vol_enabled =
@@ -2427,7 +2558,8 @@ impl VulkanLiveRenderer {
             depth_format,
         )?;
 
-        let shadow_size = initial_params.shadow_resolution.clamp(256, 4096);
+        let max_shadow = 4096;
+        let shadow_size = initial_params.shadow_resolution.clamp(256, max_shadow);
         let shadow_img = create_image(
             &instance,
             physical_device,
@@ -2853,7 +2985,7 @@ impl VulkanLiveRenderer {
         let shadow_sampler = create_shadow_sampler(&device)?;
         let shadow_compare_sampler = create_shadow_compare_sampler(&device)?;
         let dfg_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
-        let sky_env_sampler = create_sky_env_sampler(&device)?;
+        let sky_env_sampler = create_sky_env_sampler(&device, quirks.use_nearest_sky_env_mips())?;
         let postfx_sampler = create_sampler(&device, vk::Filter::LINEAR)?;
 
         let pbr_bindings = [
@@ -2959,7 +3091,7 @@ impl VulkanLiveRenderer {
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
@@ -3416,7 +3548,7 @@ impl VulkanLiveRenderer {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_COUNT + 24)) as u32,
+                descriptor_count: (FRAMES_IN_FLIGHT * (BLOOM_PASS_SLOTS + BLOOM_UP_SET_COUNT + 24)) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
@@ -3461,7 +3593,7 @@ impl VulkanLiveRenderer {
             for _ in 0..BLOOM_MIP_COUNT {
                 alloc_layouts.push(bloom_ds_layout);
             }
-            for _ in 0..BLOOM_UP_COUNT {
+            for _ in 0..BLOOM_UP_SET_COUNT {
                 alloc_layouts.push(bloom_up_ds_layout);
             }
         }
@@ -3489,14 +3621,14 @@ impl VulkanLiveRenderer {
         let vol_march_sets = [sets[12], sets[13]];
         let vol_blur_sets = [sets[14], sets[15]];
         let mut bloom_down_sets = [[vk::DescriptorSet::null(); BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT];
-        let mut bloom_up_sets = [[vk::DescriptorSet::null(); BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT];
+        let mut bloom_up_sets = [[vk::DescriptorSet::null(); BLOOM_UP_SET_COUNT]; FRAMES_IN_FLIGHT];
         let mut cursor = 16usize;
         for fi in 0..FRAMES_IN_FLIGHT {
             for m in 0..BLOOM_MIP_COUNT {
                 bloom_down_sets[fi][m] = sets[cursor];
                 cursor += 1;
             }
-            for m in 0..BLOOM_UP_COUNT {
+            for m in 0..BLOOM_UP_SET_COUNT {
                 bloom_up_sets[fi][m] = sets[cursor];
                 cursor += 1;
             }
@@ -3713,6 +3845,7 @@ impl VulkanLiveRenderer {
             &volumetric_ubos,
             shadow_img.view,
             shadow_compare_sampler,
+            quirks.compact_mobile_bloom(),
         );
 
         let pbr_layouts = [pbr_ds_layout, material_ds_layout];
@@ -3857,6 +3990,7 @@ impl VulkanLiveRenderer {
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
         let outline_mod = create_shader_module(&device, &outline_spv.spirv)?;
         let outline_alpha_mod = create_shader_module(&device, &outline_alpha_spv.spirv)?;
+        let pbr_skinned_opaque_mod = create_shader_module(&device, &pbr_skinned_opaque_spv)?;
         let pbr_skinned_mod = create_shader_module(&device, &pbr_skinned_spv)?;
         let depth_prepass_skinned_mod = create_shader_module(&device, &depth_prepass_skinned_spv)?;
         let shadow_skinned_mod = create_shader_module(&device, &shadow_skinned_spv)?;
@@ -4119,7 +4253,7 @@ impl VulkanLiveRenderer {
             pipeline_cache,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_skinned_mod,
+            pbr_skinned_opaque_mod,
             vk::CullModeFlags::BACK,
             false,
             vk::PolygonMode::FILL,
@@ -4130,7 +4264,7 @@ impl VulkanLiveRenderer {
             pipeline_cache,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_skinned_mod,
+            pbr_skinned_opaque_mod,
             vk::CullModeFlags::FRONT,
             false,
             vk::PolygonMode::FILL,
@@ -4141,7 +4275,7 @@ impl VulkanLiveRenderer {
             pipeline_cache,
             scene_rp_depth_discard,
             pbr_pipeline_layout,
-            pbr_skinned_mod,
+            pbr_skinned_opaque_mod,
             vk::CullModeFlags::NONE,
             false,
             vk::PolygonMode::FILL,
@@ -4219,7 +4353,7 @@ impl VulkanLiveRenderer {
                 pipeline_cache,
                 scene_rp_depth_discard,
                 pbr_pipeline_layout,
-                pbr_skinned_mod,
+                pbr_skinned_opaque_mod,
                 vk::CullModeFlags::NONE,
                 false,
                 vk::PolygonMode::LINE,
@@ -4392,6 +4526,7 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(grid_mod, None);
             device.destroy_shader_module(outline_mod, None);
             device.destroy_shader_module(outline_alpha_mod, None);
+            device.destroy_shader_module(pbr_skinned_opaque_mod, None);
             device.destroy_shader_module(pbr_skinned_mod, None);
             device.destroy_shader_module(depth_prepass_skinned_mod, None);
             device.destroy_shader_module(shadow_skinned_mod, None);
@@ -4456,6 +4591,7 @@ impl VulkanLiveRenderer {
             last_timings: FrameTimings::default(),
             surface_format,
             hdr_format,
+            bloom_format,
             ao_format,
             vol_format,
             depth_format,
@@ -4649,6 +4785,10 @@ impl VulkanLiveRenderer {
             last_uploaded_skin_version: [None; FRAMES_IN_FLIGHT],
             packed_skin_version: None,
             frame_skin_offsets: HashMap::new(),
+            frame_skin_has_neg_det: HashSet::new(),
+            adapted_ev: 1.15,
+            last_ae_reset_seq: 0,
+            last_ae_instant: Instant::now(),
             scratch_skin_palette_data: Vec::with_capacity(BONE_PALETTE_VEC4_CAPACITY),
             baked_sky_params: initial_params.clone(),
             baked_objects: init_prim_objects,
@@ -4674,6 +4814,8 @@ impl VulkanLiveRenderer {
             cached_local_tile_keys: [None; MAX_LOCAL_SHADOW_TILES],
             last_local_shadow_key: None,
             cached_gizmo_key: None,
+            cached_debug_line_hashes: [0; FRAMES_IN_FLIGHT],
+            cached_debug_line_counts: [0; FRAMES_IN_FLIGHT],
             cached_gizmo_verts: Vec::new(),
             cached_gizmo_indices: Vec::new(),
             gizmo_slot_keys: [None; FRAMES_IN_FLIGHT],
@@ -4700,6 +4842,7 @@ impl VulkanLiveRenderer {
             cached_batch_slots: std::array::from_fn(|_| Vec::new()),
             cached_custom_meta_rev: None,
             cached_custom_meta: Vec::new(),
+            custom_lod_state: HashMap::new(),
             scratch_shadow_custom_draws: Vec::new(),
             scratch_shadow_alpha_custom_draws: Vec::new(),
             synced_custom_meshes_version: u64::MAX,
@@ -4920,6 +5063,13 @@ impl VulkanLiveRenderer {
             self.params.vignette_smoothness = params.vignette_smoothness;
             self.params.bloom_intensity = params.bloom_intensity;
             self.params.bloom_threshold = params.bloom_threshold;
+            self.params.bloom_quality = params.bloom_quality;
+            self.params.bloom_radius = params.bloom_radius;
+            self.params.auto_exposure_enabled = params.auto_exposure_enabled;
+            self.params.auto_exposure_min_ev = params.auto_exposure_min_ev;
+            self.params.auto_exposure_max_ev = params.auto_exposure_max_ev;
+            self.params.auto_exposure_speed = params.auto_exposure_speed;
+            self.params.auto_exposure_reset_seq = params.auto_exposure_reset_seq;
             self.params.ao_intensity = params.ao_intensity;
             self.params.ao_radius = params.ao_radius;
             self.params.ao_bias = params.ao_bias;
@@ -4967,9 +5117,19 @@ impl VulkanLiveRenderer {
                 self.params.custom_postfx.clone_from(&params.custom_postfx);
             }
             self.params.ui_pixels_per_point = params.ui_pixels_per_point;
+        self.params.gpu_profiler_enabled = params.gpu_profiler_enabled;
             self.params.playtest_foreground = params.playtest_foreground;
             if self.params.lights != params.lights {
                 self.params.lights.clone_from(&params.lights);
+            }
+            if self.params.reflection_probes != params.reflection_probes {
+                self.params.reflection_probes.clone_from(&params.reflection_probes);
+            }
+            if self.params.fog_volumes != params.fog_volumes {
+                self.params.fog_volumes.clone_from(&params.fog_volumes);
+            }
+            if self.params.decals != params.decals {
+                self.params.decals.clone_from(&params.decals);
             }
             self.params.volumetric_fog = params.volumetric_fog.clone();
             if self.params.skin_palettes_version != params.skin_palettes_version {
@@ -4993,7 +5153,8 @@ impl VulkanLiveRenderer {
         foreground_egui_start: Option<usize>,
     ) -> Result<(), String> {
         self.set_params_ref(params);
-        let desired_shadow_size = self.params.shadow_resolution.clamp(256, 4096);
+        let max_shadow = 4096;
+        let desired_shadow_size = self.params.shadow_resolution.clamp(256, max_shadow);
         if desired_shadow_size != self.shadow_size {
             let _ = self.recreate_shadow_target(desired_shadow_size);
         }
@@ -5063,6 +5224,110 @@ impl VulkanLiveRenderer {
         Ok(())
     }
 
+    pub fn detach_surface(&mut self) {
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            for fb in self.framebuffers.drain(..) {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            for v in self.image_views.drain(..) {
+                self.device.destroy_image_view(v, None);
+            }
+            for sem in self.render_finished.drain(..) {
+                self.device.destroy_semaphore(sem, None);
+            }
+            if let (Some(sw_loader), Some(old_sw)) =
+                (self.swapchain_loader.as_ref(), self.swapchain.take())
+            {
+                sw_loader.destroy_swapchain(old_sw, None);
+            }
+            if let (Some(sl), Some(old_surf)) =
+                (self.surface_loader.as_ref(), self.surface.take())
+            {
+                sl.destroy_surface(old_surf, None);
+            }
+        }
+    }
+
+    pub fn has_surface(&self) -> bool {
+        self.surface.is_some() && self.swapchain.is_some()
+    }
+
+    #[cfg(target_os = "android")]
+    pub unsafe fn attach_android_surface(
+        &mut self,
+        native_window: *mut std::ffi::c_void,
+        width: u32,
+        height: u32,
+    ) -> Result<(), RenderError> {
+        self.detach_surface();
+        let (Some(sl), Some(sw_loader)) =
+            (self.surface_loader.as_ref(), self.swapchain_loader.as_ref())
+        else {
+            return Err(RenderError::ShaderCompile(
+                "Vulkan surface loaders unavailable".to_string(),
+            ));
+        };
+        let android_surface_loader = ash::khr::android_surface::Instance::new(&self._entry, &self.instance);
+        let surface_ci = vk::AndroidSurfaceCreateInfoKHR::default().window(native_window);
+        let surface = unsafe {
+            android_surface_loader
+                .create_android_surface(&surface_ci, None)
+                .map_err(RenderError::Vulkan)?
+        };
+        let (
+            new_swapchain,
+            new_logical_extent,
+            new_physical_extent,
+            new_pre_transform,
+            new_views,
+            new_fbs,
+            new_sems,
+        ) = match create_swapchain_bundle(
+            sl,
+            sw_loader,
+            self.physical_device,
+            &self.device,
+            surface,
+            self.surface_format,
+            self.swapchain_rp,
+            width.max(1),
+            height.max(1),
+            vk::SwapchainKHR::null(),
+        ) {
+            Ok(bundle) => bundle,
+            Err(e) => {
+                unsafe {
+                    sl.destroy_surface(surface, None);
+                }
+                return Err(e);
+            }
+        };
+        self.surface = Some(surface);
+        self.swapchain = Some(new_swapchain);
+        self.logical_extent = new_logical_extent;
+        self.physical_extent = new_physical_extent;
+        self.pre_transform = new_pre_transform;
+        self.image_views = new_views;
+        self.framebuffers = new_fbs;
+        self.render_finished = new_sems;
+        self.egui_pass.set_surface_transform(
+            self.logical_extent,
+            self.physical_extent,
+            self.pre_transform,
+        );
+        let vp = resolve_viewport_3d(self.params.viewport_rect_px, new_logical_extent);
+        let desired_hdr = compute_hdr_extent(
+            vp,
+            new_logical_extent,
+            effective_render_scale(self.params.render_scale, &self.quirks),
+        );
+        if desired_hdr != self.hdr_extent {
+            self.recreate_offscreen_targets(desired_hdr)?;
+        }
+        Ok(())
+    }
+
     fn recreate_swapchain(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
         if width == 0 || height == 0 {
             return Ok(());
@@ -5129,7 +5394,11 @@ impl VulkanLiveRenderer {
         );
 
         let vp = resolve_viewport_3d(self.params.viewport_rect_px, new_logical_extent);
-        let desired_hdr = compute_hdr_extent(vp, new_logical_extent, self.params.render_scale);
+        let desired_hdr = compute_hdr_extent(
+            vp,
+            new_logical_extent,
+            effective_render_scale(self.params.render_scale, &self.quirks),
+        );
         self.recreate_offscreen_targets(desired_hdr)?;
         Ok(())
     }
@@ -5163,7 +5432,7 @@ impl VulkanLiveRenderer {
                 self.physical_device,
                 &self.device,
                 self.bloom_rp,
-                self.hdr_format,
+                self.bloom_format,
                 new_hdr_extent,
             )?;
         let (new_ao_raw, new_ao_blur, new_ao_extent, new_ao_raw_fb, new_ao_blur_fb) =
@@ -5174,6 +5443,7 @@ impl VulkanLiveRenderer {
                 self.ao_rp,
                 self.ao_format,
                 new_hdr_extent,
+                2,
             )?;
         let (new_vol_raw, new_vol_blur, new_vol_extent, new_vol_raw_fb, new_vol_blur_fb) =
             if self.vol_raw_img.is_some() {
@@ -5313,6 +5583,7 @@ impl VulkanLiveRenderer {
             &self.volumetric_ubos,
             self.shadow_img.view,
             self.shadow_compare_sampler,
+            self.quirks.compact_mobile_bloom(),
         );
         Ok(())
     }
@@ -5469,6 +5740,9 @@ impl VulkanLiveRenderer {
         primitives: &[egui::ClippedPrimitive],
         foreground_egui_start: Option<usize>,
     ) -> Result<(), RenderError> {
+        if self.surface_loader.is_some() && self.swapchain.is_none() {
+            return Ok(());
+        }
         let fi = self.frame_index;
         let fence = self.in_flight[fi];
         unsafe {
@@ -5476,7 +5750,9 @@ impl VulkanLiveRenderer {
                 .wait_for_fences(&[fence], true, u64::MAX)
                 .map_err(RenderError::Vulkan)?;
         }
-        self.read_frame_timestamps(fi);
+        if self.params.gpu_profiler_enabled || self.headless_image.is_some() {
+            self.read_frame_timestamps(fi);
+        }
         let t_frame_start = Instant::now();
 
         self.texture_cache.begin_frame(&self.device, self.frame_counter);
@@ -5610,8 +5886,9 @@ impl VulkanLiveRenderer {
         }
 
         let viewport_3d = resolve_viewport_3d(self.params.viewport_rect_px, self.logical_extent);
+        let eff_render_scale = effective_render_scale(self.params.render_scale, &self.quirks);
         let desired_hdr_extent =
-            compute_hdr_extent(viewport_3d, self.logical_extent, self.params.render_scale);
+            compute_hdr_extent(viewport_3d, self.logical_extent, eff_render_scale);
         if desired_hdr_extent != self.hdr_extent {
             self.recreate_offscreen_targets(desired_hdr_extent)?;
         }
@@ -5646,6 +5923,10 @@ impl VulkanLiveRenderer {
                     self.recreate_swapchain(self.logical_extent.width, self.logical_extent.height)?;
                     return Ok(());
                 }
+                Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                    self.detach_surface();
+                    return Ok(());
+                }
                 Err(e) => return Err(RenderError::Vulkan(e)),
             }
         } else {
@@ -5678,7 +5959,7 @@ impl VulkanLiveRenderer {
                     &self.device,
                     self.hdr_extent.width.max(1),
                     self.hdr_extent.height.max(1),
-                    self.hdr_format,
+                    self.bloom_format,
                     vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
                     vk::ImageAspectFlags::COLOR,
                 )?;
@@ -5737,6 +6018,8 @@ impl VulkanLiveRenderer {
                 cam_vel,
                 self.supports_wireframe,
                 Some(stable_shadow_focus),
+                Some(self.shadow_size),
+                false,
                 &mut self.scratch_local_shadow_jobs,
                 &mut self.scratch_scored_lights,
                 &mut self.scratch_partitioned_lights,
@@ -5747,6 +6030,13 @@ impl VulkanLiveRenderer {
         let hdr_w = self.hdr_extent.width.max(1) as f32;
         let hdr_h = self.hdr_extent.height.max(1) as f32;
         scene_u.screen_size = [hdr_w, hdr_h, 1.0 / hdr_w, 1.0 / hdr_h];
+        let ae_now = Instant::now();
+        let ae_dt = ae_now.saturating_duration_since(self.last_ae_instant).as_secs_f32().clamp(0.001, 0.1);
+        self.last_ae_instant = ae_now;
+        if self.params.auto_exposure_reset_seq != self.last_ae_reset_seq {
+            self.last_ae_reset_seq = self.params.auto_exposure_reset_seq;
+            self.adapted_ev = 1.15;
+        }
         let mut postfx_u = build_postfx_uniform(
             &self.params,
             self.hdr_extent,
@@ -5755,6 +6045,17 @@ impl VulkanLiveRenderer {
             self.frame_counter,
             cam_vel,
         );
+        if self.params.auto_exposure_enabled {
+            let target_ev = compute_auto_exposure_target_ev(&self.params);
+            let min_ev = self.params.auto_exposure_min_ev.clamp(-4.0, 0.0);
+            let max_ev = self.params.auto_exposure_max_ev.clamp(min_ev, 4.0);
+            let clamped_target = target_ev.clamp(min_ev, max_ev);
+            let speed = self.params.auto_exposure_speed.clamp(0.2, 8.0);
+            let alpha = 1.0 - (-ae_dt * speed).exp();
+            self.adapted_ev += (clamped_target - self.adapted_ev) * alpha;
+            let adapted_gain = (-self.adapted_ev).exp2().clamp(0.2, 4.0);
+            postfx_u.post_params_a[1] = (postfx_u.post_params_a[1] * adapted_gain).clamp(0.1, 4.0);
+        }
         postfx_u.pre_transform_mat = pre_transform_wgsl_mat2(self.pre_transform);
         write_buffer_data(
             &self.device,
@@ -5814,12 +6115,14 @@ impl VulkanLiveRenderer {
                 build_ao_uniform(&self.params, self.hdr_extent, self.ao_extent, viewport_3d);
             write_buffer_data(&self.device, &self.ao_ubos[fi], std::slice::from_ref(&ao_u))?;
         }
+        let use_compact_bloom = should_use_compact_bloom(self.params.bloom_quality, &self.quirks);
         if run_bloom {
             let bloom_packed = build_bloom_pass_ubo_bytes(
                 &self.params,
                 self.hdr_extent,
                 &self.bloom_extents,
                 [0.0, 0.0, 1.0, 1.0],
+                use_compact_bloom,
             );
             write_buffer_data(&self.device, &self.bloom_ubos[fi], &bloom_packed)?;
         }
@@ -5927,11 +6230,19 @@ impl VulkanLiveRenderer {
                     if let Some(cached) = self.gpu_custom_meshes.get(mp) {
                         if cached.index_count > 0 {
                             let (model, _, flip_winding) = object_transform_matrices(obj);
-                            let (center, radius, aabb_min, aabb_max) = transform_bounds_aabb(
-                                &model,
-                                cached.bounds_min,
-                                cached.bounds_max,
-                            );
+                            let (center, raw_radius, raw_aabb_min, raw_aabb_max) =
+                                transform_bounds_aabb(
+                                    &model,
+                                    cached.bounds_min,
+                                    cached.bounds_max,
+                                );
+                            let (radius, aabb_min, aabb_max) = if obj.skeleton_id.is_some() {
+                                let inflated_r = (raw_radius * 2.5).max(2.0);
+                                let pad = Vec3::splat(inflated_r);
+                                (inflated_r, center - pad, center + pad)
+                            } else {
+                                (raw_radius, raw_aabb_min, raw_aabb_max)
+                            };
                             let push_const =
                                 ObjectPushConstants::for_custom_object_with_model(obj, &model);
                             self.cached_custom_meta[obj_idx] = Some(CachedCustomDrawMeta {
@@ -5948,6 +6259,37 @@ impl VulkanLiveRenderer {
                                 mesh_ib: cached.idx_buf.buffer,
                                 mesh_index_type: cached.index_type,
                                 mesh_index_count: cached.index_count,
+                                lod_ib: [
+                                    cached.idx_buf.buffer,
+                                    cached
+                                        .lod1_idx_buf
+                                        .as_ref()
+                                        .map(|b| b.buffer)
+                                        .unwrap_or(cached.idx_buf.buffer),
+                                    cached
+                                        .lod2_idx_buf
+                                        .as_ref()
+                                        .map(|b| b.buffer)
+                                        .unwrap_or(cached.idx_buf.buffer),
+                                ],
+                                lod_index_type: [
+                                    cached.index_type,
+                                    if cached.lod1_index_count > 0 {
+                                        cached.lod1_index_type
+                                    } else {
+                                        cached.index_type
+                                    },
+                                    if cached.lod2_index_count > 0 {
+                                        cached.lod2_index_type
+                                    } else {
+                                        cached.index_type
+                                    },
+                                ],
+                                lod_index_count: [
+                                    cached.index_count,
+                                    cached.lod1_index_count,
+                                    cached.lod2_index_count,
+                                ],
                             });
                         }
                     }
@@ -5986,6 +6328,37 @@ impl VulkanLiveRenderer {
             self.custom_bvh = new_bvh;
             self.local_shadow_dirty = true;
             self.shadow_dirty = true;
+        }
+        {
+            let lod_cam_pos = self.params.camera_position();
+            for &(obj_idx, _, _) in &custom_draw_indices {
+                if let Some(meta) = self
+                    .cached_custom_meta
+                    .get_mut(obj_idx)
+                    .and_then(|m| m.as_mut())
+                {
+                    let has_l1 = meta.lod_index_count[1] > 0;
+                    let has_l2 = meta.lod_index_count[2] > 0;
+                    if has_l1 || has_l2 {
+                        let obj = &self.params.objects[obj_idx];
+                        let dist = (meta.center - lod_cam_pos).length();
+                        let prev = self.custom_lod_state.get(&obj.id).copied().unwrap_or(0);
+                        let lod = crate::lod::select_lod_level(
+                            dist,
+                            meta.radius,
+                            obj.lod_bias,
+                            prev,
+                            has_l1,
+                            has_l2,
+                        );
+                        self.custom_lod_state.insert(obj.id, lod);
+                        let li = lod as usize;
+                        meta.mesh_ib = meta.lod_ib[li];
+                        meta.mesh_index_type = meta.lod_index_type[li];
+                        meta.mesh_index_count = meta.lod_index_count[li];
+                    }
+                }
+            }
         }
 
         let mut sel_hash = 0xcbf2_9ce4_8422_2325u64;
@@ -6084,6 +6457,9 @@ impl VulkanLiveRenderer {
                 if !self.params.selected_ids.contains(&obj.id) {
                     continue;
                 }
+                if obj.effective_alpha_mode() == 2 && obj.opacity <= 0.01 {
+                    continue;
+                }
                 if obj.effective_alpha_mode() == 1 {
                     if let Some(meta) = self.cached_custom_meta.get(obj_idx).and_then(|m| *m) {
                         if meta.mesh_index_count > 0 {
@@ -6145,7 +6521,7 @@ impl VulkanLiveRenderer {
         if has_any_outlines && viewport_3d.is_some() {
             let thickness_px = (2.4
                 * self.params.ui_pixels_per_point.clamp(1.0, 4.0)
-                * self.params.render_scale)
+                * eff_render_scale)
                 .clamp(3.8, 9.5);
             let outline_vis = OutlineUniform {
                 view_proj: scene_u.view_proj,
@@ -6223,12 +6599,26 @@ impl VulkanLiveRenderer {
         }
 
         let mut debug_line_vertex_count = 0u32;
-        if self.params.show_collider_wireframes
-            && !self.params.collider_wireframes.is_empty()
-            && viewport_3d.is_some()
+        if !self.params.collider_wireframes.is_empty() && viewport_3d.is_some()
         {
-            let line_verts = build_collider_wireframe_lines(&self.params.collider_wireframes);
-            if !line_verts.is_empty() {
+            let mut h: u64 = 0xcbf29ce484222325 ^ (self.params.collider_wireframes.len() as u64);
+            for wf in &self.params.collider_wireframes {
+                h = h.wrapping_mul(0x100000001b3) ^ (wf.shape as u64);
+                for v in wf.position.iter().chain(wf.rotation_deg.iter()).chain(wf.scale.iter()).chain(wf.color.iter()) {
+                    h = h.wrapping_mul(0x100000001b3) ^ (v.to_bits() as u64);
+                }
+                if let Some(edges) = wf.custom_edges.as_ref() {
+                    h = h.wrapping_mul(0x100000001b3) ^ (std::sync::Arc::as_ptr(edges) as usize as u64);
+                    h = h.wrapping_mul(0x100000001b3) ^ (edges.len() as u64);
+                }
+            }
+            if h == 0 {
+                h = 1;
+            }
+            if self.cached_debug_line_hashes[fi] == h {
+                debug_line_vertex_count = self.cached_debug_line_counts[fi];
+            } else {
+                let line_verts = build_collider_wireframe_lines(&self.params.collider_wireframes);
                 let clamped = line_verts.len().min(DEBUG_LINE_MAX_VERTICES) & !1;
                 if clamped > 0 {
                     write_buffer_data(
@@ -6238,6 +6628,8 @@ impl VulkanLiveRenderer {
                     )?;
                     debug_line_vertex_count = clamped as u32;
                 }
+                self.cached_debug_line_hashes[fi] = h;
+                self.cached_debug_line_counts[fi] = debug_line_vertex_count;
             }
         }
 
@@ -6386,7 +6778,7 @@ impl VulkanLiveRenderer {
         let mut stat_local_shadow_rendered = false;
         self.timestamp_pass_written[fi] = [false; 8];
         let ts_base = (fi as u32) * TIMESTAMP_QUERIES_PER_FRAME;
-        let ts_pool = self.timestamp_pool;
+        let ts_pool = if self.params.gpu_profiler_enabled || self.headless_image.is_some() { self.timestamp_pool } else { None };
 
         unsafe {
             self.device
@@ -7749,7 +8141,13 @@ impl VulkanLiveRenderer {
                             continue;
                         }
                         let base_cull = obj.effective_cull_mode();
-                        let eff_cull = if flip_winding {
+                        let skin_has_neg_det = obj
+                            .skeleton_id
+                            .map(|sid| self.frame_skin_has_neg_det.contains(&sid))
+                            .unwrap_or(false);
+                        let eff_cull = if skin_has_neg_det {
+                            MaterialCullMode::Disabled
+                        } else if flip_winding {
                             base_cull.flipped_for_negative_scale()
                         } else {
                             base_cull
@@ -7778,14 +8176,16 @@ impl VulkanLiveRenderer {
                             });
                         }
                         if eff_alpha_mode == 2 && !use_hw_wireframe {
-                            self.scratch_blend_indices.push(BlendDrawItem {
-                                is_custom: true,
-                                idx: obj_idx,
-                                slot,
-                                cull_mode: eff_cull,
-                                dist_sq: d2,
-                                is_overlay: false,
-                            });
+                            if obj.opacity > 0.01 {
+                                self.scratch_blend_indices.push(BlendDrawItem {
+                                    is_custom: true,
+                                    idx: obj_idx,
+                                    slot,
+                                    cull_mode: eff_cull,
+                                    dist_sq: d2,
+                                    is_overlay: false,
+                                });
+                            }
                             continue;
                         }
                         let dist_bucket = (d2.sqrt() * 0.5) as u32;
@@ -7808,7 +8208,7 @@ impl VulkanLiveRenderer {
                         .iter()
                         .filter(|&&(am, _, _, _, _, _)| am == 0)
                         .count();
-                    if self.quirks.tier != DeviceTier::Low
+                    if !self.quirks.use_r11g11b10f_hdr
                         && opaque_custom_count >= 8
                         && !use_hw_wireframe
                     {
@@ -8797,7 +9197,13 @@ impl VulkanLiveRenderer {
                         self.device.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, pool, ts_base + 10);
                         self.timestamp_pass_written[fi][5] = true;
                     }
-                    for m in 0..BLOOM_MIP_COUNT {
+                    let compact_bloom = use_compact_bloom;
+                    let bloom_down_passes = if compact_bloom {
+                        BLOOM_MIP_COUNT - 1
+                    } else {
+                        BLOOM_MIP_COUNT
+                    };
+                    for m in 0..bloom_down_passes {
                         let ext = self.bloom_extents[m];
                         let b_vp = [vk::Viewport {
                             x: 0.0,
@@ -8839,8 +9245,12 @@ impl VulkanLiveRenderer {
                         self.device.cmd_end_render_pass(cmd);
                     }
 
-                    for step in 0..BLOOM_UP_COUNT {
-                        let dst_mip = (BLOOM_MIP_COUNT - 2) - step;
+                    let bloom_up_schedule: &[(usize, usize)] = if compact_bloom {
+                        &[(1, BLOOM_UP_COUNT), (0, BLOOM_UP_COUNT - 1)]
+                    } else {
+                        &[(2, 0), (1, 1), (0, 2)]
+                    };
+                    for &(dst_mip, set_idx) in bloom_up_schedule {
                         let ext = self.bloom_extents[dst_mip];
                         let b_vp = [vk::Viewport {
                             x: 0.0,
@@ -8875,7 +9285,7 @@ impl VulkanLiveRenderer {
                             vk::PipelineBindPoint::GRAPHICS,
                             self.bloom_up_pipeline_layout,
                             0,
-                            &[self.bloom_up_sets[fi][step]],
+                            &[self.bloom_up_sets[fi][set_idx]],
                             &[],
                         );
                         self.device.cmd_draw(cmd, 3, 1, 0, 0);
@@ -9092,6 +9502,10 @@ impl VulkanLiveRenderer {
                     }
                     Err(vk::Result::SUBOPTIMAL_KHR) => self.surface_transform_or_extent_changed(),
                     Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => true,
+                    Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
+                        self.detach_surface();
+                        return Ok(());
+                    }
                     Err(e) => return Err(RenderError::Vulkan(e)),
                 };
                 if needs_recreate {
@@ -9541,6 +9955,30 @@ impl VulkanLiveRenderer {
                 &mut self.scratch_skin_palette_data,
                 &mut self.frame_skin_offsets,
             );
+            self.frame_skin_has_neg_det.clear();
+            for (&sid, &(off, cnt)) in &self.frame_skin_offsets {
+                let start = (off as usize) * 3;
+                let bones = cnt as usize;
+                let mut has_neg = false;
+                for b in 0..bones {
+                    let i = start + b * 3;
+                    if i + 2 < self.scratch_skin_palette_data.len() {
+                        let r0 = self.scratch_skin_palette_data[i];
+                        let r1 = self.scratch_skin_palette_data[i + 1];
+                        let r2 = self.scratch_skin_palette_data[i + 2];
+                        let c0 = Vec3::new(r0[0], r1[0], r2[0]);
+                        let c1 = Vec3::new(r0[1], r1[1], r2[1]);
+                        let c2 = Vec3::new(r0[2], r1[2], r2[2]);
+                        if c0.dot(c1.cross(c2)) < -1e-5 {
+                            has_neg = true;
+                            break;
+                        }
+                    }
+                }
+                if has_neg {
+                    self.frame_skin_has_neg_det.insert(sid);
+                }
+            }
             self.packed_skin_version = Some(ver);
         }
         if self.last_uploaded_skin_version[fi] != Some(ver) {
@@ -9665,6 +10103,12 @@ impl VulkanLiveRenderer {
                 || mat.unshaded
                 || mat.vertex_color_use_as_albedo
                 || (mat.lod_bias - 1.0).abs() > 1e-4
+                || mat.clearcoat > 1e-4
+                || mat.subsurface > 1e-4
+                || mat.transmission > 1e-4
+                || mat.anisotropy.abs() > 1e-4
+                || mat.foliage_wind_sway > 1e-4
+                || mat.detail_strength > 1e-4
         });
         if !needs_custom {
             return 0;
@@ -10015,6 +10459,7 @@ fn selected_primitive_outline_objects(params: &LiveSceneParams) -> Vec<LiveScene
         .filter(|obj| {
             params.selected_ids.contains(&obj.id)
                 && obj.effective_alpha_mode() != 1
+                && !(obj.effective_alpha_mode() == 2 && obj.opacity <= 0.01)
                 && !is_valid_custom_mesh_object(obj, &params.custom_meshes)
         })
         .cloned()
@@ -10373,6 +10818,34 @@ fn upload_gpu_custom_mesh(
         &split.indices,
         split.positions.len(),
     )?;
+    let lod_positions: Vec<[f32; 3]> = split.positions.iter().map(|v| v.pos).collect();
+    let generated_lods = crate::lod::generate_mesh_lods(&lod_positions, &split.indices);
+    let (lod1_idx_buf, lod1_index_type, lod1_index_count) =
+        if let Some(ref l1_idx) = generated_lods.lod1 {
+            let (b, t) = create_index_buffer_auto(
+                instance,
+                physical_device,
+                device,
+                l1_idx,
+                split.positions.len(),
+            )?;
+            (Some(b), t, l1_idx.len() as u32)
+        } else {
+            (None, index_type, 0)
+        };
+    let (lod2_idx_buf, lod2_index_type, lod2_index_count) =
+        if let Some(ref l2_idx) = generated_lods.lod2 {
+            let (b, t) = create_index_buffer_auto(
+                instance,
+                physical_device,
+                device,
+                l2_idx,
+                split.positions.len(),
+            )?;
+            (Some(b), t, l2_idx.len() as u32)
+        } else {
+            (None, index_type, 0)
+        };
     let (bounds_min, bounds_max) = compute_mesh_bounds(arc_mesh);
     Ok(GpuCachedCustomMesh {
         pos_buf,
@@ -10381,6 +10854,12 @@ fn upload_gpu_custom_mesh(
         idx_buf,
         index_type,
         index_count: split.indices.len() as u32,
+        lod1_idx_buf,
+        lod1_index_type,
+        lod1_index_count,
+        lod2_idx_buf,
+        lod2_index_type,
+        lod2_index_count,
         outline_vb: None,
         outline_ib: None,
         outline_index_type: vk::IndexType::UINT32,
@@ -10527,6 +11006,12 @@ unsafe fn destroy_gpu_custom_mesh(device: &ash::Device, mesh: &GpuCachedCustomMe
         }
         if let Some(ref ovb) = mesh.outline_vb {
             destroy_buffer(device, ovb);
+        }
+        if let Some(ref l2) = mesh.lod2_idx_buf {
+            destroy_buffer(device, l2);
+        }
+        if let Some(ref l1) = mesh.lod1_idx_buf {
+            destroy_buffer(device, l1);
         }
         if let Some(ref svb) = mesh.skin_vb {
             destroy_buffer(device, svb);
@@ -10899,6 +11384,15 @@ fn build_collider_wireframe_lines(colliders: &[DebugWireframeCollider]) -> Vec<G
     out
 }
 
+fn effective_render_scale(requested_scale: f32, quirks: &DeviceQuirks) -> f32 {
+    let clamped = requested_scale.clamp(0.5, 1.0);
+    if (clamped - 1.0).abs() < 1e-4 {
+        quirks.default_render_scale_cap()
+    } else {
+        clamped
+    }
+}
+
 fn compute_hdr_extent(
     viewport_3d: Option<(vk::Viewport, vk::Rect2D)>,
     swapchain_extent: vk::Extent2D,
@@ -11042,6 +11536,8 @@ fn build_uniforms_with_local_shadows(
         camera_velocity,
         supports_wireframe,
         None,
+        None,
+        false,
         &mut local_shadow_jobs,
         &mut scored_lights,
         &mut partitioned,
@@ -11058,6 +11554,8 @@ fn build_uniforms_with_local_shadows_into(
     camera_velocity: [f32; 4],
     supports_wireframe: bool,
     shadow_focus_override: Option<Vec3>,
+    actual_shadow_res: Option<u32>,
+    fast_pcf_only: bool,
     local_shadow_jobs: &mut Vec<LocalShadowTileJob>,
     scored_lights: &mut Vec<(usize, f32)>,
     partitioned: &mut Vec<usize>,
@@ -11091,7 +11589,9 @@ fn build_uniforms_with_local_shadows_into(
         }
     });
     let shadow_dist = params.shadow_distance.clamp(12.0, 120.0);
-    let shadow_res = params.shadow_resolution.clamp(256, 4096);
+    let shadow_res = actual_shadow_res.unwrap_or(params.shadow_resolution).clamp(256, 4096);
+    let shadow_radius = ((shadow_dist * 0.5) * 4.0).ceil() / 4.0;
+    let shadow_texel_world = (2.0 * shadow_radius) / shadow_res as f32;
     let light_view_proj = compute_camera_following_shadow_matrix(
         shadow_focus,
         shadow_dir,
@@ -11102,7 +11602,6 @@ fn build_uniforms_with_local_shadows_into(
     let exposure = params.exposure.max(0.05);
     let gi_scale = exposure;
     let mut scaled_sh = *sky_sh;
-    scaled_sh.scale(gi_scale);
     if !cel.is_day {
         let night_ambient = Vec3::new(0.08, 0.12, 0.24) * gi_scale;
         scaled_sh.coeffs[0] += night_ambient;
@@ -11169,7 +11668,8 @@ fn build_uniforms_with_local_shadows_into(
         } else {
             Vec3::NEG_Y
         };
-        let is_spot = light.spot_angle_deg > 0.0;
+        let is_area = light.area_shape > 0;
+        let is_spot = !is_area && light.spot_angle_deg > 0.0;
         let (spot_scale, spot_offset, outer_rad) = if is_spot {
             let outer_r = light.spot_angle_deg.clamp(1.0, 89.0).to_radians();
             let cos_outer = outer_r.cos();
@@ -11181,12 +11681,14 @@ fn build_uniforms_with_local_shadows_into(
             let scale = 1.0 / (cos_inner - cos_outer).max(1e-4);
             let offset = -cos_outer * scale;
             (scale, offset, outer_r)
+        } else if is_area {
+            (0.0, 0.0, 65.0_f32.to_radians())
         } else {
             (0.0, 0.0, 0.0)
         };
 
         let mut shadow_slot: u32 = 0;
-        let needed_tiles = if is_spot { 1usize } else { 6usize };
+        let needed_tiles = if is_spot || is_area { 1usize } else { 6usize };
         if params.cast_shadows
             && light.cast_shadows
             && local_shadow_light_count < MAX_LOCAL_SHADOW_LIGHTS
@@ -11206,7 +11708,7 @@ fn build_uniforms_with_local_shadows_into(
             let s_bias = light.shadow_bias.clamp(0.0001, 0.05);
             let light_pos = Vec3::from_array(light.position);
             let base_tile = next_tile_idx;
-            if is_spot {
+            if is_spot || is_area {
                 let tile_res = ((light.shadow_resolution as u32).clamp(128, quad_size) / 16) * 16;
                 let up = if spot_dir.y.abs() > 0.98 {
                     Vec3::Z
@@ -11285,9 +11787,28 @@ fn build_uniforms_with_local_shadows_into(
             local_shadow_light_count += 1;
         }
 
-        let kind_bits: u32 = if is_spot { 1 } else { 0 };
+        let kind_bits: u32 = if is_area {
+            2
+        } else if is_spot {
+            1
+        } else {
+            0
+        };
         let lite_bit: u32 = if light.is_lite { 1 } else { 0 };
-        let flags: u32 = 0x3F80_0000 | (kind_bits & 3) | ((shadow_slot & 31) << 2) | (lite_bit << 7);
+        let area_shape_bits: u32 = if is_area { (light.area_shape as u32) & 3 } else { 0 };
+        let area_two_sided_bit: u32 = if is_area && light.area_two_sided { 1 } else { 0 };
+        let area_spec_q: u32 = if is_area {
+            ((light.area_specular_scale.clamp(0.0, 3.98) * 64.0).round() as u32).min(255)
+        } else {
+            64
+        };
+        let flags: u32 = 0x3F80_0000
+            | (kind_bits & 3)
+            | ((shadow_slot & 31) << 2)
+            | (lite_bit << 7)
+            | (area_shape_bits << 8)
+            | (area_two_sided_bit << 10)
+            | (area_spec_q << 11);
         let intensity_exp = light.intensity.max(0.0) * exposure;
 
         point_lights_pos_range[idx] = [
@@ -11296,7 +11817,27 @@ fn build_uniforms_with_local_shadows_into(
             light.position[2],
             inv_range_sq,
         ];
-        if is_spot {
+        if is_area {
+            let half_w = (light.area_width.abs().max(0.05)) * 0.5;
+            let half_h = (light.area_height.abs().max(0.05)) * 0.5;
+            let br = (range + half_w.max(half_h)).max(0.05);
+            light_cull_spheres[idx] = [
+                light.position[0],
+                light.position[1],
+                light.position[2],
+                1.0 / (br * br),
+            ];
+            let raw_right = Vec3::from_array(light.area_right);
+            let ortho_right = raw_right - spot_dir * raw_right.dot(spot_dir);
+            let area_right = if ortho_right.length_squared() > 1e-6 {
+                ortho_right.normalize()
+            } else {
+                let fallback = if spot_dir.y.abs() > 0.9 { Vec3::X } else { Vec3::Y };
+                spot_dir.cross(fallback).normalize()
+            };
+            point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, half_w];
+            point_lights_spot_params[idx] = [area_right.x, area_right.y, area_right.z, half_h];
+        } else if is_spot {
             let pos = Vec3::from_array(light.position);
             let (bound_center, bound_r) = if outer_rad > std::f32::consts::FRAC_PI_4 {
                 (pos + spot_dir * (range * outer_rad.cos()), range * outer_rad.sin())
@@ -11306,17 +11847,20 @@ fn build_uniforms_with_local_shadows_into(
             };
             let br = bound_r.max(0.05);
             light_cull_spheres[idx] = [bound_center.x, bound_center.y, bound_center.z, 1.0 / (br * br)];
+            point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, spot_scale];
+            point_lights_spot_params[idx] = [spot_offset, 0.0, 0.0, 0.0];
         } else {
             light_cull_spheres[idx] = point_lights_pos_range[idx];
+            point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, spot_scale];
+            point_lights_spot_params[idx] = [spot_offset, 0.0, 0.0, 0.0];
         }
+        let lin_light_col = srgb_to_linear_rgb(light.color);
         point_lights_color_int[idx] = [
-            light.color[0].max(0.0) * intensity_exp,
-            light.color[1].max(0.0) * intensity_exp,
-            light.color[2].max(0.0) * intensity_exp,
+            lin_light_col[0] * intensity_exp,
+            lin_light_col[1] * intensity_exp,
+            lin_light_col[2] * intensity_exp,
             f32::from_bits(flags),
         ];
-        point_lights_dir_cos_outer[idx] = [spot_dir.x, spot_dir.y, spot_dir.z, spot_scale];
-        point_lights_spot_params[idx] = [spot_offset, 0.0, 0.0, 0.0];
     }
 
     let screen_size = [vp_w, vp_h, 1.0 / vp_w, 1.0 / vp_h];
@@ -11331,7 +11875,7 @@ fn build_uniforms_with_local_shadows_into(
         params.vignette_intensity.clamp(0.0, 1.0),
         params.vignette_smoothness.clamp(0.05, 1.0),
         params.bloom_intensity.clamp(0.0, 2.5),
-        params.bloom_threshold.clamp(0.1, 3.0),
+        params.bloom_threshold.clamp(0.1, 4.0),
     ];
     let post_params_c = [
         params.ao_intensity.clamp(0.0, 2.0),
@@ -11352,10 +11896,11 @@ fn build_uniforms_with_local_shadows_into(
         params.motion_blur_shutter.clamp(0.05, 1.0),
     ];
 
+    let lin_fog = srgb_to_linear_rgb(params.fog_color);
     let fog_color_density = [
-        params.fog_color[0].max(0.0),
-        params.fog_color[1].max(0.0),
-        params.fog_color[2].max(0.0),
+        lin_fog[0],
+        lin_fog[1],
+        lin_fog[2],
         if params.fog_enabled {
             params.fog_density.max(0.0)
         } else {
@@ -11367,16 +11912,128 @@ fn build_uniforms_with_local_shadows_into(
         &light_cull_spheres[..total_count],
     );
     let sun_col = cel.active_light_color * exposure;
+    let mut probe_pos_intensity = [[0.0_f32; 4]; MAX_REFLECTION_PROBES];
+    let mut probe_extents_blend = [[0.0_f32; 4]; MAX_REFLECTION_PROBES];
+    let mut probe_sky_flags = [[0.0_f32; 4]; MAX_REFLECTION_PROBES];
+    let mut probe_ground_pad = [[0.0_f32; 4]; MAX_REFLECTION_PROBES];
+    let mut probe_order: Vec<(usize, f32)> = params
+        .reflection_probes
+        .iter()
+        .enumerate()
+        .filter(|(_, pr)| pr.intensity > 0.001)
+        .map(|(i, pr)| {
+            let d = (Vec3::from_array(pr.position) - camera_pos).length_squared();
+            (i, d)
+        })
+        .collect();
+    probe_order.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    probe_order.truncate(MAX_REFLECTION_PROBES);
+    let probe_count = probe_order.len() as u32;
+    for (dst_i, &(src_i, _)) in probe_order.iter().enumerate() {
+        let pr = &params.reflection_probes[src_i];
+        let hx = (pr.box_size[0].abs().max(0.25)) * 0.5;
+        let hy = (pr.box_size[1].abs().max(0.25)) * 0.5;
+        let hz = (pr.box_size[2].abs().max(0.25)) * 0.5;
+        let blend = pr.blend_distance.clamp(0.05, hx.min(hy).min(hz).max(0.05));
+        let pflags: u32 = 0x3F80_0000
+            | u32::from(pr.box_projection)
+            | (u32::from(pr.interior) << 1);
+        let lin_sky = srgb_to_linear_rgb(pr.sky_color);
+        let lin_gnd = srgb_to_linear_rgb(pr.ground_color);
+        probe_pos_intensity[dst_i] = [
+            pr.position[0],
+            pr.position[1],
+            pr.position[2],
+            pr.intensity.clamp(0.0, 8.0),
+        ];
+        probe_extents_blend[dst_i] = [hx, hy, hz, blend];
+        probe_sky_flags[dst_i] = [lin_sky[0], lin_sky[1], lin_sky[2], f32::from_bits(pflags)];
+        probe_ground_pad[dst_i] = [lin_gnd[0], lin_gnd[1], lin_gnd[2], 0.0];
+    }
+    let mut fog_vol_pos_density = [[0.0_f32; 4]; MAX_FOG_VOLUMES];
+    let mut fog_vol_extents_fade = [[0.0_f32; 4]; MAX_FOG_VOLUMES];
+    let mut fog_vol_albedo_pad = [[0.0_f32; 4]; MAX_FOG_VOLUMES];
+    let mut fog_vol_emission_pad = [[0.0_f32; 4]; MAX_FOG_VOLUMES];
+    let mut fog_order: Vec<(usize, f32)> = params
+        .fog_volumes
+        .iter()
+        .enumerate()
+        .filter(|(_, fv)| fv.density > 0.0005)
+        .map(|(i, fv)| (i, (Vec3::from_array(fv.position) - camera_pos).length_squared()))
+        .collect();
+    fog_order.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    fog_order.truncate(MAX_FOG_VOLUMES);
+    let fog_vol_count = fog_order.len() as u32;
+    for (dst_i, &(src_i, _)) in fog_order.iter().enumerate() {
+        let fv = &params.fog_volumes[src_i];
+        let hx = (fv.extents[0].abs().max(0.2)) * 0.5;
+        let hy = (fv.extents[1].abs().max(0.2)) * 0.5;
+        let hz = (fv.extents[2].abs().max(0.2)) * 0.5;
+        let lin_alb = srgb_to_linear_rgb(fv.albedo);
+        let lin_emi = srgb_to_linear_rgb(fv.emission);
+        fog_vol_pos_density[dst_i] = [
+            fv.position[0],
+            fv.position[1],
+            fv.position[2],
+            fv.density.clamp(0.0, 5.0),
+        ];
+        fog_vol_extents_fade[dst_i] = [hx, hy, hz, fv.edge_fade.clamp(0.02, 1.0)];
+        fog_vol_albedo_pad[dst_i] = [lin_alb[0], lin_alb[1], lin_alb[2], 0.0];
+        fog_vol_emission_pad[dst_i] = [lin_emi[0], lin_emi[1], lin_emi[2], 0.0];
+    }
+
+    let mut decal_pos_opacity = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_right_hx = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_up_hy = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_fwd_hz = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_color_params = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_order: Vec<(usize, f32)> = params
+        .decals
+        .iter()
+        .enumerate()
+        .filter(|(_, dc)| dc.opacity > 0.005)
+        .map(|(i, dc)| (i, (Vec3::from_array(dc.position) - camera_pos).length_squared()))
+        .collect();
+    decal_order.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    decal_order.truncate(MAX_DECALS);
+    let decal_count = decal_order.len() as u32;
+    for (dst_i, &(src_i, _)) in decal_order.iter().enumerate() {
+        let dc = &params.decals[src_i];
+        let r = Vec3::from_array(dc.right).normalize_or(Vec3::X);
+        let u = Vec3::from_array(dc.up).normalize_or(Vec3::Y);
+        let f = Vec3::from_array(dc.forward).normalize_or(Vec3::Z);
+        let inv_hx = 2.0 / dc.size[0].abs().max(0.05);
+        let inv_hy = 2.0 / dc.size[1].abs().max(0.05);
+        let inv_hz = 2.0 / dc.size[2].abs().max(0.05);
+        let cos_fade = dc.fade_angle_deg.clamp(1.0, 89.0).to_radians().cos();
+        let cos_q = ((cos_fade.clamp(0.0, 1.0) * 255.0).round() as u32).min(255);
+        let pat = (dc.pattern as u32) & 15;
+        let dflags: u32 = 0x3F80_0000 | pat | (cos_q << 4);
+        let lin_col = srgb_to_linear_rgb(dc.color);
+        decal_pos_opacity[dst_i] = [
+            dc.position[0],
+            dc.position[1],
+            dc.position[2],
+            dc.opacity.clamp(0.0, 1.0),
+        ];
+        decal_right_hx[dst_i] = [r.x, r.y, r.z, inv_hx];
+        decal_up_hy[dst_i] = [u.x, u.y, u.z, inv_hy];
+        decal_fwd_hz[dst_i] = [f.x, f.y, f.z, inv_hz];
+        decal_color_params[dst_i] = [lin_col[0], lin_col[1], lin_col[2], f32::from_bits(dflags)];
+    }
+
+    let probe_counts = [probe_count, fog_vol_count, decal_count, 0];
+
     let scene_u = SceneUniform {
         view_proj: view_proj_arr,
         light_view_proj: light_view_proj.to_cols_array_2d(),
         inv_view_proj: inv_view_proj_arr,
-        camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, 1.0],
+        camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, shadow_texel_world],
         sun_dir: [
             light_dir.x,
             light_dir.y,
             light_dir.z,
-            if params.soft_shadows { 1.0 / shadow_res as f32 } else { 0.0 },
+            if params.soft_shadows && !fast_pcf_only { 1.0 / shadow_res as f32 } else { 0.0 },
         ],
         sun_color: [
             sun_col.x,
@@ -11404,6 +12061,20 @@ fn build_uniforms_with_local_shadows_into(
         camera_velocity,
         screen_size,
         light_tile_masks,
+        probe_counts,
+        probe_pos_intensity,
+        probe_extents_blend,
+        probe_sky_flags,
+        probe_ground_pad,
+        fog_vol_pos_density,
+        fog_vol_extents_fade,
+        fog_vol_albedo_pad,
+        fog_vol_emission_pad,
+        decal_pos_opacity,
+        decal_right_hx,
+        decal_up_hy,
+        decal_fwd_hz,
+        decal_color_params,
     };
 
     let atmo_params = params.atmosphere_params();
@@ -11539,7 +12210,7 @@ fn build_postfx_uniform(
             } else {
                 0.0
             },
-            params.bloom_threshold.clamp(0.1, 3.0),
+            params.bloom_threshold.clamp(0.1, 4.0),
         ],
         post_params_c: [
             params.ao_intensity.clamp(0.0, 2.0),
@@ -11651,6 +12322,12 @@ fn should_use_object_batches(params: &LiveSceneParams) -> bool {
             || mat.unshaded
             || mat.vertex_color_use_as_albedo
             || (mat.lod_bias - 1.0).abs() > 1e-4
+            || mat.clearcoat > 1e-4
+            || mat.subsurface > 1e-4
+            || mat.transmission > 1e-4
+            || mat.anisotropy.abs() > 1e-4
+            || mat.foliage_wind_sway > 1e-4
+            || mat.detail_strength > 1e-4
     }) || !params.object_overlay_materials.is_empty()
 }
 
@@ -11659,15 +12336,50 @@ fn is_object_highlighted(params: &LiveSceneParams, object_id: u64) -> bool {
     params.highlight_selected && params.selected_ids.contains(&object_id)
 }
 
+fn should_use_compact_bloom(bloom_quality: u8, _quirks: &DeviceQuirks) -> bool {
+    bloom_quality <= 1
+}
+
+fn compute_auto_exposure_target_ev(params: &LiveSceneParams) -> f32 {
+    let sun_dir = params.evaluate_celestial().sun_dir.normalize_or_zero();
+    let sun_elev = sun_dir.y.clamp(-0.2, 1.0);
+    let day_factor = ((sun_elev + 0.12) / 0.65).clamp(0.0, 1.0);
+    let cam_pos = params.camera_position();
+    let cam_fwd = (Vec3::from_array(params.camera_target) - cam_pos).normalize_or_zero();
+    let sun_align = cam_fwd.dot(sun_dir).clamp(0.0, 1.0);
+    let sky_view = cam_fwd.y.clamp(-0.5, 1.0) * 0.5 + 0.5;
+    let light_energy = params
+        .lights
+        .iter()
+        .take(8)
+        .map(|l| l.intensity.clamp(0.0, 10.0) * 0.06)
+        .sum::<f32>()
+        .min(1.2);
+    let scene_lum = (0.18 + day_factor * (0.65 + 0.25 * sky_view) + sun_align * day_factor * 0.35 + light_energy)
+        * params.exposure.clamp(0.2, 3.0);
+    (scene_lum.max(0.08) / 0.92).log2()
+}
+
 fn build_bloom_pass_ubo_bytes(
     params: &LiveSceneParams,
     extent: vk::Extent2D,
     bloom_extents: &[vk::Extent2D; BLOOM_MIP_COUNT],
     viewport_uv_min_max: [f32; 4],
+    _compact_bloom: bool,
 ) -> [u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE] {
     let mut buf = [0u8; BLOOM_PASS_SLOTS * BLOOM_UBO_STRIDE];
-    let threshold = params.bloom_threshold.clamp(0.1, 3.0);
-    let knee = 0.5_f32;
+    let threshold = params.bloom_threshold.clamp(0.1, 4.0);
+    let knee = match params.bloom_quality {
+        0 => 0.45_f32,
+        2 => 0.65_f32,
+        _ => 0.55_f32,
+    };
+    let radius_mul = match params.bloom_quality {
+        0 => 0.9_f32,
+        2 => 1.15_f32,
+        _ => 1.0_f32,
+    };
+    let radius = (params.bloom_radius.clamp(0.5, 2.5) * radius_mul).clamp(0.5, 2.5);
     let mut passes = [BloomPassUniform::default(); BLOOM_PASS_SLOTS];
 
     passes[0] = BloomPassUniform {
@@ -11675,7 +12387,7 @@ fn build_bloom_pass_ubo_bytes(
         threshold,
         knee,
         viewport_uv_min_max,
-        pass_flags: [1.0, 1.0, 0.0, 0.0],
+        pass_flags: [1.0, radius, 0.0, 0.0],
     };
     for m in 1..BLOOM_MIP_COUNT {
         let src_ext = bloom_extents[m - 1];
@@ -11684,9 +12396,10 @@ fn build_bloom_pass_ubo_bytes(
             threshold,
             knee,
             viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
-            pass_flags: [0.0, 1.0, 0.0, 0.0],
+            pass_flags: [0.0, radius, 0.0, 0.0],
         };
     }
+    let compact_flag = if params.bloom_quality <= 1 { 1.0 } else { 0.0 };
     for step in 0..BLOOM_UP_COUNT {
         let src_mip = (BLOOM_MIP_COUNT - 1) - step;
         let src_ext = bloom_extents[src_mip];
@@ -11695,9 +12408,20 @@ fn build_bloom_pass_ubo_bytes(
             threshold,
             knee,
             viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
-            pass_flags: [0.0, 1.15, 0.0, 0.0],
+            pass_flags: [0.0, radius, compact_flag, 0.0],
         };
     }
+    let compact_src_ext = bloom_extents[BLOOM_MIP_COUNT - 2];
+    passes[BLOOM_MIP_COUNT + BLOOM_UP_COUNT] = BloomPassUniform {
+        src_texel_size: [
+            1.0 / compact_src_ext.width.max(1) as f32,
+            1.0 / compact_src_ext.height.max(1) as f32,
+        ],
+        threshold,
+        knee,
+        viewport_uv_min_max: [0.0, 0.0, 1.0, 1.0],
+        pass_flags: [0.0, radius, compact_flag, 0.0],
+    };
 
     let elem_size = std::mem::size_of::<BloomPassUniform>();
     for (slot, item) in passes.iter().enumerate() {
@@ -11714,7 +12438,7 @@ fn build_bloom_pass_ubo_bytes(
 fn update_multipass_descriptor_sets(
     device: &ash::Device,
     bloom_down_sets: &[[vk::DescriptorSet; BLOOM_MIP_COUNT]; FRAMES_IN_FLIGHT],
-    bloom_up_sets: &[[vk::DescriptorSet; BLOOM_UP_COUNT]; FRAMES_IN_FLIGHT],
+    bloom_up_sets: &[[vk::DescriptorSet; BLOOM_UP_SET_COUNT]; FRAMES_IN_FLIGHT],
     gtao_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     ao_blur_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
     vol_march_sets: &[vk::DescriptorSet; FRAMES_IN_FLIGHT],
@@ -11735,6 +12459,7 @@ fn update_multipass_descriptor_sets(
     volumetric_ubos: &[BufferAlloc; FRAMES_IN_FLIGHT],
     shadow_view: vk::ImageView,
     shadow_sampler: vk::Sampler,
+    compact_bloom: bool,
 ) {
     let smp_info = [vk::DescriptorImageInfo::default().sampler(sampler)];
     let shadow_smp_info = [vk::DescriptorImageInfo::default().sampler(shadow_sampler)];
@@ -11915,12 +12640,18 @@ fn update_multipass_descriptor_sets(
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
 
-        for step in 0..BLOOM_UP_COUNT {
-            let dst_mip = (BLOOM_MIP_COUNT - 2) - step;
-            let src_info = if step == 0 {
-                &bloom_infos[BLOOM_MIP_COUNT - 1]
+        let _ = compact_bloom;
+        for step in 0..BLOOM_UP_SET_COUNT {
+            let (dst_mip, src_info) = if step == BLOOM_UP_COUNT {
+                (1usize, &bloom_infos[BLOOM_MIP_COUNT - 2])
             } else {
-                &bloom_up_infos[dst_mip + 1]
+                let d = (BLOOM_MIP_COUNT - 2) - step;
+                let s = if step == 0 {
+                    &bloom_infos[BLOOM_MIP_COUNT - 1]
+                } else {
+                    &bloom_up_infos[d + 1]
+                };
+                (d, s)
             };
             let base_info = &bloom_infos[dst_mip];
             let slot = BLOOM_MIP_COUNT + step;
@@ -11978,7 +12709,7 @@ fn create_bloom_pyramid_targets(
     let mut up_fbs = [vk::Framebuffer::null(); BLOOM_UP_COUNT];
 
     for m in 0..BLOOM_MIP_COUNT {
-        let div = 1u32 << (m + 2);
+        let div = 1u32 << (m + 1);
         let w = (extent.width / div).max(1);
         let h = (extent.height / div).max(1);
         let img = create_image(
@@ -12157,6 +12888,7 @@ fn create_ao_targets(
     ao_rp: vk::RenderPass,
     ao_format: vk::Format,
     extent: vk::Extent2D,
+    divisor: u32,
 ) -> Result<
     (
         ImageAlloc,
@@ -12167,8 +12899,9 @@ fn create_ao_targets(
     ),
     RenderError,
 > {
-    let w = (extent.width / 2).max(1);
-    let h = (extent.height / 2).max(1);
+    let d = divisor.max(1);
+    let w = (extent.width / d).max(1);
+    let h = (extent.height / d).max(1);
     let ao_raw = create_image(
         instance,
         physical_device,
@@ -12763,11 +13496,19 @@ fn create_sky_env_image(
     })
 }
 
-fn create_sky_env_sampler(device: &ash::Device) -> Result<vk::Sampler, RenderError> {
+fn create_sky_env_sampler(
+    device: &ash::Device,
+    nearest_mips: bool,
+) -> Result<vk::Sampler, RenderError> {
+    let mipmap_mode = if nearest_mips {
+        vk::SamplerMipmapMode::NEAREST
+    } else {
+        vk::SamplerMipmapMode::LINEAR
+    };
     let info = vk::SamplerCreateInfo::default()
         .mag_filter(vk::Filter::LINEAR)
         .min_filter(vk::Filter::LINEAR)
-        .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+        .mipmap_mode(mipmap_mode)
         .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
         .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
@@ -13660,9 +14401,9 @@ fn create_ao_render_pass(
             .dst_subpass(0)
             .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dependency_flags(vk::DependencyFlags::empty()),
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
@@ -13670,7 +14411,7 @@ fn create_ao_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .dependency_flags(vk::DependencyFlags::empty()),
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
     ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
@@ -13705,9 +14446,9 @@ fn create_postfx_overwrite_render_pass(
             .dst_subpass(0)
             .src_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .dst_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
-            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .src_access_mask(vk::AccessFlags::empty())
             .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .dependency_flags(vk::DependencyFlags::empty()),
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
         vk::SubpassDependency::default()
             .src_subpass(0)
             .dst_subpass(vk::SUBPASS_EXTERNAL)
@@ -13715,7 +14456,7 @@ fn create_postfx_overwrite_render_pass(
             .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
             .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
             .dst_access_mask(vk::AccessFlags::SHADER_READ)
-            .dependency_flags(vk::DependencyFlags::empty()),
+            .dependency_flags(vk::DependencyFlags::BY_REGION),
     ];
     let info = vk::RenderPassCreateInfo::default()
         .attachments(&attachments)
@@ -13850,8 +14591,8 @@ fn create_shadow_pipeline(
         .cull_mode(vk::CullModeFlags::BACK)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
-        .depth_bias_constant_factor(1.25)
-        .depth_bias_slope_factor(2.0)
+        .depth_bias_constant_factor(0.5)
+        .depth_bias_slope_factor(1.0)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -13992,8 +14733,8 @@ fn create_shadow_alpha_pipeline(
         .cull_mode(vk::CullModeFlags::NONE)
         .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
         .depth_bias_enable(true)
-        .depth_bias_constant_factor(1.25)
-        .depth_bias_slope_factor(2.0)
+        .depth_bias_constant_factor(0.5)
+        .depth_bias_slope_factor(1.0)
         .line_width(1.0);
     let multisample = vk::PipelineMultisampleStateCreateInfo::default()
         .rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -14975,11 +15716,16 @@ mod tests {
 
         moved.time_of_day_hours = 18.0;
         assert!(moved.sky_cache_key_changed(&base));
+
+        let mut exposed = base.clone();
+        exposed.exposure = 1.5;
+        assert!(exposed.sky_cache_key_changed(&base));
+        assert!((exposed.atmosphere_params().exposure - 0.375).abs() < 1e-5);
     }
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 5776);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 7456);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -15197,7 +15943,7 @@ mod tests {
 
     #[test]
     fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 5776);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 7456);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -15213,10 +15959,11 @@ mod tests {
             height: 720,
         };
         let (default_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
+        let expected_default_fog = crate::mesh::srgb_to_linear_rgb([0.68, 0.76, 0.86]);
         assert_eq!(default_u.fog_color_density[3], 0.0);
-        assert_eq!(default_u.fog_color_density[0], 0.68);
-        assert_eq!(default_u.fog_color_density[1], 0.76);
-        assert_eq!(default_u.fog_color_density[2], 0.86);
+        assert_eq!(default_u.fog_color_density[0], expected_default_fog[0]);
+        assert_eq!(default_u.fog_color_density[1], expected_default_fog[1]);
+        assert_eq!(default_u.fog_color_density[2], expected_default_fog[2]);
 
         params.sun_color = [0.25, 0.50, 1.0];
         params.fog_enabled = true;
@@ -15237,7 +15984,16 @@ mod tests {
 
         let (custom_u, _) = build_uniforms(&params, extent, &ShL2::default(), 0, [0.0; 4], false);
         assert!(custom_u.sun_color[2] > custom_u.sun_color[0]);
-        assert_eq!(custom_u.fog_color_density, [0.4, 0.5, 0.6, 0.04]);
+        let expected_custom_fog = crate::mesh::srgb_to_linear_rgb([0.4, 0.5, 0.6]);
+        assert_eq!(
+            custom_u.fog_color_density,
+            [
+                expected_custom_fog[0],
+                expected_custom_fog[1],
+                expected_custom_fog[2],
+                0.04
+            ]
+        );
 
         let dir_spot = custom_u.point_lights_dir_cos_outer[0];
         assert!((dir_spot[0]).abs() < 1e-5);
@@ -15259,14 +16015,15 @@ mod tests {
     fn filmic_defaults_and_selected_origin_override_match_wave1a_contract() {
         let mut params = LiveSceneParams::default();
         assert_eq!(params.tonemap_mode, 0);
+        assert!((params.exposure - 1.0).abs() < 1e-6);
         assert!((params.pp_exposure - 1.0).abs() < 1e-6);
         assert!((params.contrast - 1.03).abs() < 1e-6);
         assert!((params.saturation - 1.04).abs() < 1e-6);
         assert!((params.bloom_intensity - 0.08).abs() < 1e-6);
         assert!((params.bloom_threshold - 1.05).abs() < 1e-6);
         assert!((params.ao_intensity - 0.50).abs() < 1e-6);
-        assert!((params.vignette_intensity - 0.14).abs() < 1e-6);
-        assert!((params.vignette_smoothness - 0.70).abs() < 1e-6);
+        assert!((params.vignette_intensity - 0.42).abs() < 1e-6);
+        assert!((params.vignette_smoothness - 0.45).abs() < 1e-6);
         assert_eq!(params.sharpen_strength, 0.0);
         assert_eq!(params.grain_intensity, 0.0);
         assert_eq!(params.dof_aperture, 0.0);
@@ -15315,6 +16072,7 @@ mod tests {
     #[test]
     fn teleport_focus_to_smoothly_interpolates_target_and_distance() {
         let mut params = LiveSceneParams::default();
+        params.camera_dist = 8.8;
         assert_eq!(params.focus_lerp_speed, 10.0);
         assert!(!params.camera_locked_to_selection);
         assert_eq!(params.focus_target_goal, None);
@@ -15374,7 +16132,7 @@ mod tests {
 
     #[test]
     fn material_uniform_alignment_and_scene_draw_batches_match_objects() {
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 160);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
 
         let def_mat = super::SceneObjectMaterial::default();
@@ -15391,7 +16149,11 @@ mod tests {
             ..super::SceneObjectMaterial::default()
         };
         let u = super::PbrMaterialUniform::from_material(&mat, true, true);
-        assert_eq!(u.emission_color_strength, [1.0, 0.5, 0.25, 3.5]);
+        let expected_emit = crate::mesh::srgb_to_linear_rgb([1.0, 0.5, 0.25]);
+        assert_eq!(
+            u.emission_color_strength,
+            [expected_emit[0], expected_emit[1], expected_emit[2], 3.5]
+        );
         assert_eq!(u.tex_flags, [1.0, 1.0, 0.0, 0.0]);
 
         let objs = vec![
@@ -15641,6 +16403,7 @@ mod tests {
                 shadow_bias: 0.003,
                 shadow_range: if i == 0 { 12.0 } else { 0.0 },
                 shadow_resolution: 512,
+            ..Default::default()
             });
         }
         let extent = vk::Extent2D {
@@ -15668,6 +16431,92 @@ mod tests {
         assert!(jobs.len() >= 4 && jobs.len() <= super::MAX_LOCAL_SHADOW_TILES);
         assert!((local_shadow_u.tile_params[0][0] - 0.003).abs() < 1e-6);
         assert!(jobs.iter().all(|j| j.shadow_mode == 1));
+    }
+
+    #[test]
+    fn area_light_and_reflection_probe_pack_into_scene_uniform() {
+        let mut params = LiveSceneParams::default();
+        params.lights.push(super::LiveLight {
+            id: 42,
+            position: [1.0, 4.0, -2.0],
+            color: [1.0, 0.9, 0.8],
+            intensity: 3.0,
+            range: 12.0,
+            direction: [0.0, -1.0, 0.0],
+            area_shape: 1,
+            area_width: 3.0,
+            area_height: 1.5,
+            area_two_sided: true,
+            area_specular_scale: 1.5,
+            area_right: [1.0, 0.0, 0.0],
+            ..super::LiveLight::default()
+        });
+        params.reflection_probes.push(super::LiveReflectionProbe {
+            id: 99,
+            position: [0.0, 2.0, 0.0],
+            box_size: [12.0, 6.0, 12.0],
+            intensity: 1.25,
+            box_projection: true,
+            interior: true,
+            blend_distance: 1.5,
+            sky_color: [0.9, 0.85, 0.8],
+            ground_color: [0.2, 0.18, 0.16],
+        });
+        let (scene_u, _, _, _) = super::build_uniforms_with_local_shadows(&params, vk::Extent2D { width: 1280, height: 720 }, &ShL2::default(), 0, [0.0; 4], true);
+        assert_eq!(scene_u.point_light_count[0], 1);
+        let flags = scene_u.point_lights_color_int[0][3].to_bits();
+        assert_eq!(flags & 3, 2);
+        assert_eq!((flags >> 8) & 3, 1);
+        assert_eq!((flags >> 10) & 1, 1);
+        assert!((scene_u.point_lights_dir_cos_outer[0][3] - 1.5).abs() < 1e-4);
+        assert!((scene_u.point_lights_spot_params[0][3] - 0.75).abs() < 1e-4);
+        assert_eq!(scene_u.probe_counts[0], 1);
+        assert!((scene_u.probe_pos_intensity[0][3] - 1.25).abs() < 1e-4);
+        assert!((scene_u.probe_extents_blend[0][0] - 6.0).abs() < 1e-4);
+        let pflags = scene_u.probe_sky_flags[0][3].to_bits();
+        assert_eq!(pflags & 3, 3);
+    }
+
+    #[test]
+    fn fog_volume_and_decal_pack_into_scene_uniform() {
+        let mut params = LiveSceneParams::default();
+        params.fog_volumes.push(super::LiveFogVolume {
+            id: 71,
+            position: [0.0, 2.0, 0.0],
+            extents: [10.0, 4.0, 10.0],
+            density: 0.45,
+            albedo: [0.8, 0.9, 1.0],
+            emission: [0.05, 0.1, 0.15],
+            edge_fade: 0.3,
+        });
+        params.decals.push(super::LiveDecal {
+            id: 72,
+            position: [1.0, 0.0, 1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+            size: [4.0, 2.0, 4.0],
+            color: [1.0, 0.8, 0.1],
+            opacity: 0.85,
+            fade_angle_deg: 60.0,
+            pattern: 2,
+        });
+        let (scene_u, _, _, _) = super::build_uniforms_with_local_shadows(
+            &params,
+            vk::Extent2D { width: 1280, height: 720 },
+            &ShL2::default(),
+            0,
+            [0.0; 4],
+            true,
+        );
+        assert_eq!(scene_u.probe_counts[1], 1);
+        assert!((scene_u.fog_vol_pos_density[0][3] - 0.45).abs() < 1e-4);
+        assert!((scene_u.fog_vol_extents_fade[0][0] - 5.0).abs() < 1e-4);
+        assert_eq!(scene_u.probe_counts[2], 1);
+        assert!((scene_u.decal_pos_opacity[0][3] - 0.85).abs() < 1e-4);
+        assert!((scene_u.decal_right_hx[0][3] - 0.5).abs() < 1e-4);
+        let dflags = scene_u.decal_color_params[0][3].to_bits();
+        assert_eq!(dflags & 15, 2);
     }
 
     #[test]
@@ -15719,7 +16568,7 @@ mod tests {
     #[test]
     fn shadow_distance_and_focus_distance_goal_zoom_clearing_behave_as_expected() {
         let mut params = LiveSceneParams::default();
-        assert!((params.shadow_distance - 36.0).abs() < 1e-6);
+        assert!((params.shadow_distance - 24.0).abs() < 1e-6);
 
         let extent = vk::Extent2D {
             width: 1280,
@@ -15750,7 +16599,7 @@ mod tests {
         assert!(std::mem::size_of::<super::ObjectPushConstants>() <= 128);
         assert_eq!(std::mem::size_of::<super::OutlinePushConstants>(), 80);
         assert_eq!(std::mem::size_of::<super::ParticleUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 160);
         assert_eq!(super::DEBUG_LINE_MAX_VERTICES, 32768);
 
         let mat_default = super::SceneObjectMaterial::default();
@@ -15944,7 +16793,7 @@ mod tests {
 
     #[test]
     fn task4_material_uniform_std140_and_cull_mode_behavior() {
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 160);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
         assert!(std::mem::size_of::<super::PbrMaterialUniform>() <= super::MATERIAL_UBO_STRIDE);
 
@@ -15955,6 +16804,14 @@ mod tests {
         mat.specular = 0.75;
         mat.unshaded = true;
         mat.vertex_color_use_as_albedo = true;
+        mat.clearcoat = 0.85;
+        mat.clearcoat_roughness = 0.08;
+        mat.subsurface = 0.35;
+        mat.transmission = 0.2;
+        mat.anisotropy = 0.6;
+        mat.foliage_wind_sway = 0.4;
+        mat.detail_scale = 16.0;
+        mat.detail_strength = 0.5;
         mat.metallic_path = Some("tex/metal.png".to_string());
         mat.metallic_channel = 0;
         mat.roughness_path = Some("tex/rough.png".to_string());
@@ -15966,6 +16823,8 @@ mod tests {
         );
         assert_eq!(u.uv_transform, [3.0, 2.0, 0.25, -0.5]);
         assert_eq!(u.pbr_params, [2.5, 0.75, 1.0, 1.0]);
+        assert_eq!(u.surface_ext, [0.85, 0.08, 0.35, 0.2]);
+        assert_eq!(u.surface_ext2, [0.6, 0.4, 16.0, 0.5]);
         assert_eq!(u.channel_params, [0.0, 3.0, 0.0, 0.0]);
         assert!((u.ao_params[2] - 1.0).abs() < 1e-6);
         assert!((u.ao_params[3] - 1.0).abs() < 1e-6);
@@ -16237,7 +17096,11 @@ mod tests {
         ov.receive_shadows = false;
 
         let pc = super::ObjectPushConstants::for_primitive_overlay(&ov);
-        assert_eq!(pc.base_color_metallic, [0.2, 0.7, 0.9, 0.85]);
+        let expected_base = crate::mesh::srgb_to_linear_rgb([0.2, 0.7, 0.9]);
+        assert_eq!(
+            pc.base_color_metallic,
+            [expected_base[0], expected_base[1], expected_base[2], 0.85]
+        );
         assert_eq!(pc.emissive_roughness, [0.0, 0.0, 0.0, 0.22]);
         assert_eq!(pc.obj_flags[0], 0.0);
         assert_eq!(pc.obj_flags[1], 1.0);
@@ -16592,5 +17455,115 @@ mod tests {
         let ortho_top = vp_ortho * bbe_core::Vec4::new(1.0, -2.0 + 3.0, -4.0, 1.0);
         assert!((ortho_top.y - 0.60).abs() < 1e-2);
         assert!(ortho_top.z > 0.0 && ortho_top.z < 1.0);
+    }
+
+    #[test]
+    fn effective_render_scale_caps_low_tier_default_without_overriding_explicit_scale() {
+        let low = crate::quirks::DeviceQuirks::detect(
+            crate::quirks::DeviceQuirks::VENDOR_ARM,
+            "Mali-G52 MC2",
+            ash::vk::make_api_version(0, 1, 1, 130),
+        );
+        let mid = crate::quirks::DeviceQuirks::detect(
+            crate::quirks::DeviceQuirks::VENDOR_ARM,
+            "Mali-G68 MC4",
+            ash::vk::make_api_version(0, 1, 2, 182),
+        );
+        assert!((super::effective_render_scale(1.0, &low) - 1.0).abs() < 1e-6);
+        assert!((super::effective_render_scale(0.75, &low) - 0.75).abs() < 1e-6);
+        assert!((super::effective_render_scale(1.0, &mid) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn compact_bloom_ubo_uses_mip2_source_for_single_upsample_step() {
+        let params = LiveSceneParams::default();
+        let hdr_ext = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let bloom_exts = [
+            vk::Extent2D { width: 640, height: 360 },
+            vk::Extent2D { width: 320, height: 180 },
+            vk::Extent2D { width: 160, height: 90 },
+            vk::Extent2D { width: 80, height: 45 },
+        ];
+        let compact = super::build_bloom_pass_ubo_bytes(
+            &params,
+            hdr_ext,
+            &bloom_exts,
+            [0.0, 0.0, 1.0, 1.0],
+            true,
+        );
+        let full = super::build_bloom_pass_ubo_bytes(
+            &params,
+            hdr_ext,
+            &bloom_exts,
+            [0.0, 0.0, 1.0, 1.0],
+            false,
+        );
+        let compact_off = (super::BLOOM_MIP_COUNT + super::BLOOM_UP_COUNT) * super::BLOOM_UBO_STRIDE;
+        let up0_off = super::BLOOM_MIP_COUNT * super::BLOOM_UBO_STRIDE;
+        let compact_dx = f32::from_le_bytes(compact[compact_off..compact_off + 4].try_into().unwrap());
+        let full_dx = f32::from_le_bytes(full[up0_off..up0_off + 4].try_into().unwrap());
+        assert!((compact_dx - (1.0 / 160.0)).abs() < 1e-6);
+        assert!((full_dx - (1.0 / 80.0)).abs() < 1e-6);
+        let mut high_params = LiveSceneParams::default();
+        high_params.bloom_quality = 2;
+        let high = super::build_bloom_pass_ubo_bytes(
+            &high_params,
+            hdr_ext,
+            &bloom_exts,
+            [0.0, 0.0, 1.0, 1.0],
+            false,
+        );
+        let default_flag = f32::from_le_bytes(compact[compact_off + 40..compact_off + 44].try_into().unwrap());
+        let high_flag = f32::from_le_bytes(high[up0_off + 40..up0_off + 44].try_into().unwrap());
+        assert!((default_flag - 1.0).abs() < 1e-6);
+        assert!(high_flag.abs() < 1e-6);
+    }
+
+    #[test]
+    fn low_tier_fast_pcf_and_actual_shadow_res_uniforms() {
+        let params = LiveSceneParams::default();
+        let extent = vk::Extent2D {
+            width: 1280,
+            height: 720,
+        };
+        let sky_sh = ShL2::default();
+        let mut jobs = Vec::new();
+        let mut scored = Vec::new();
+        let mut partitioned = Vec::new();
+        let (scene_low, _, _, _) = super::build_uniforms_with_local_shadows_into(
+            &params,
+            extent,
+            &sky_sh,
+            0,
+            [0.0; 4],
+            true,
+            None,
+            Some(1024),
+            true,
+            &mut jobs,
+            &mut scored,
+            &mut partitioned,
+        );
+        assert!(scene_low.sun_dir[3].abs() < 1e-6);
+
+        let (scene_high, _, _, _) = super::build_uniforms_with_local_shadows_into(
+            &params,
+            extent,
+            &sky_sh,
+            0,
+            [0.0; 4],
+            true,
+            None,
+            Some(2048),
+            false,
+            &mut jobs,
+            &mut scored,
+            &mut partitioned,
+        );
+        assert!((scene_low.camera_pos[3] / scene_high.camera_pos[3] - 2.0).abs() < 1e-4);
+        assert!(scene_high.sun_dir[3] > 0.0);
     }
 }

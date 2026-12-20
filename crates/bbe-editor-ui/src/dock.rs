@@ -16,6 +16,9 @@ pub enum DockPanelId {
     Explorer,
     Files,
     Properties,
+    Terrain,
+    Spline,
+    World,
     Output,
 }
 
@@ -25,6 +28,9 @@ impl DockPanelId {
             Self::Explorer => "Explorer",
             Self::Files => "Files",
             Self::Properties => "Properties",
+            Self::Terrain => "Terrain",
+            Self::Spline => "Spline",
+            Self::World => "World",
             Self::Output => "Output",
         }
     }
@@ -34,6 +40,9 @@ impl DockPanelId {
             Self::Explorer => icons::LIST_TREE,
             Self::Files => icons::FOLDER,
             Self::Properties => icons::SLIDERS_HORIZONTAL,
+            Self::Terrain => icons::MOUNTAIN,
+            Self::Spline => icons::ACTIVITY,
+            Self::World => icons::GLOBE,
             Self::Output => icons::TERMINAL,
         }
     }
@@ -41,7 +50,7 @@ impl DockPanelId {
     pub fn default_zone(self) -> DockZone {
         match self {
             Self::Explorer | Self::Files => DockZone::LeftTop,
-            Self::Properties => DockZone::RightTop,
+            Self::Properties | Self::Terrain | Self::Spline | Self::World => DockZone::RightTop,
             Self::Output => DockZone::Bottom,
         }
     }
@@ -178,7 +187,15 @@ impl Default for DockLayout {
                 DockPanelId::Explorer,
             )),
             left_bottom: None,
-            right_top: Some(DockGroup::single(DockPanelId::Properties)),
+            right_top: Some(DockGroup::new(
+                vec![
+                    DockPanelId::Properties,
+                    DockPanelId::Terrain,
+                    DockPanelId::Spline,
+                    DockPanelId::World,
+                ],
+                DockPanelId::Properties,
+            )),
             right_bottom: None,
             bottom: Some(DockGroup::single(DockPanelId::Output)),
             bottom_expanded: false,
@@ -685,8 +702,13 @@ pub fn render_tab_bar(
                         let active = group.active == panel;
                         let is_being_dragged = *dragging == Some(panel);
 
-                        let label_text = format!("{} {}", panel.icon(), panel.title());
-                        let font_id = FontId::proportional(font_size);
+                        let icon_only = tabs.len() >= 3;
+                        let label_text = if icon_only {
+                            panel.icon().to_string()
+                        } else {
+                            format!("{} {}", panel.icon(), panel.title())
+                        };
+                        let font_id = FontId::proportional(if icon_only { 12.5 } else { font_size });
                         let galley = ui.painter().layout_no_wrap(
                             label_text.clone(),
                             font_id.clone(),
@@ -696,7 +718,7 @@ pub fn render_tab_bar(
                                 Palette::TEXT_MUTED
                             },
                         );
-                        let tab_w = galley.size().x + pad_x;
+                        let tab_w = if icon_only { 26.0 } else { galley.size().x + pad_x };
                         let (rect, resp) =
                             ui.allocate_exact_size(vec2(tab_w, 22.0), Sense::click_and_drag());
 
@@ -1032,7 +1054,15 @@ mod tests {
         assert!(layout.left_bottom.is_none());
 
         let right_top = layout.right_top.as_ref().expect("right_top must exist");
-        assert_eq!(right_top.tabs, vec![DockPanelId::Properties]);
+        assert_eq!(
+            right_top.tabs,
+            vec![
+                DockPanelId::Properties,
+                DockPanelId::Terrain,
+                DockPanelId::Spline,
+                DockPanelId::World,
+            ]
+        );
         assert_eq!(right_top.active, DockPanelId::Properties);
         assert!(layout.right_bottom.is_none());
 
@@ -1067,6 +1097,9 @@ mod tests {
     #[test]
     fn move_properties_to_left_bottom_empties_right_dock_cleanly() {
         let mut layout = DockLayout::default();
+        layout.remove_panel(DockPanelId::Terrain);
+        layout.remove_panel(DockPanelId::Spline);
+        layout.remove_panel(DockPanelId::World);
         layout.move_panel(DockPanelId::Properties, DockZone::LeftBottom);
 
         assert!(layout.right_top.is_none());

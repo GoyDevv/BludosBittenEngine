@@ -1,0 +1,1292 @@
+use crate::icons;
+use crate::model::NodeKind;
+use crate::studio::{BbeStudioUi, StudioAction};
+use crate::theme::Palette;
+use egui::{
+    Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, Pos2, Rect,
+    RichText, Sense, Stroke, StrokeKind, UiBuilder, pos2, vec2,
+};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum UiGizmoMode {
+    Select,
+    Move,
+    Resize,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DeviceOrientation {
+    Portrait,
+    Landscape,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CutoutKind {
+    None,
+    DynamicIsland,
+    PunchHoleCenter,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DeviceFrameKind {
+    Iphone15Pro,
+    Pixel9,
+}
+
+pub struct DevicePreset {
+    pub label: &'static str,
+    pub aspect_label: &'static str,
+    pub portrait_size: [f32; 2],
+    pub safe_insets_portrait: [f32; 4],
+    pub cutout: CutoutKind,
+    pub has_home_indicator: bool,
+    pub frame: Option<(DeviceFrameKind, [f32; 4])>,
+    pub default_landscape: bool,
+}
+
+pub const DEVICE_PRESETS: &[DevicePreset] = &[
+    DevicePreset {
+        label: "iPhone 15 / 16 Pro",
+        aspect_label: "19.5:9",
+        portrait_size: [393.0, 852.0],
+        safe_insets_portrait: [59.0, 0.0, 34.0, 0.0],
+        cutout: CutoutKind::DynamicIsland,
+        has_home_indicator: true,
+        frame: Some((DeviceFrameKind::Iphone15Pro, [0.0437, 0.0198, 0.9563, 0.9797])),
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "Pixel 9",
+        aspect_label: "20:9",
+        portrait_size: [412.0, 924.0],
+        safe_insets_portrait: [44.0, 0.0, 24.0, 0.0],
+        cutout: CutoutKind::PunchHoleCenter,
+        has_home_indicator: true,
+        frame: Some((DeviceFrameKind::Pixel9, [0.0469, 0.0222, 0.9458, 0.9773])),
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "Galaxy S24 Ultra",
+        aspect_label: "19.5:9",
+        portrait_size: [412.0, 892.0],
+        safe_insets_portrait: [40.0, 0.0, 24.0, 0.0],
+        cutout: CutoutKind::PunchHoleCenter,
+        has_home_indicator: true,
+        frame: Some((DeviceFrameKind::Pixel9, [0.0469, 0.0222, 0.9458, 0.9773])),
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "Generic 16:9",
+        aspect_label: "16:9",
+        portrait_size: [720.0, 1280.0],
+        safe_insets_portrait: [0.0, 0.0, 0.0, 0.0],
+        cutout: CutoutKind::None,
+        has_home_indicator: false,
+        frame: None,
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "iPad Air (4:3)",
+        aspect_label: "4:3",
+        portrait_size: [820.0, 1180.0],
+        safe_insets_portrait: [24.0, 0.0, 20.0, 0.0],
+        cutout: CutoutKind::None,
+        has_home_indicator: true,
+        frame: None,
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "Ultrawide 21:9",
+        aspect_label: "21:9",
+        portrait_size: [1080.0, 2520.0],
+        safe_insets_portrait: [36.0, 0.0, 20.0, 0.0],
+        cutout: CutoutKind::PunchHoleCenter,
+        has_home_indicator: true,
+        frame: None,
+        default_landscape: true,
+    },
+];
+
+static IPHONE_15_PRO_PNG: &[u8] = include_bytes!("../assets/device_frames/iphone_15_pro.png");
+static PIXEL_9_PNG: &[u8] = include_bytes!("../assets/device_frames/pixel_9.png");
+
+fn load_device_frame_texture(
+    ctx: &egui::Context,
+    kind: DeviceFrameKind,
+) -> Option<egui::TextureHandle> {
+    let key = match kind {
+        DeviceFrameKind::Iphone15Pro => "bbe_device_frame_iphone15pro",
+        DeviceFrameKind::Pixel9 => "bbe_device_frame_pixel9",
+    };
+    let id = Id::new(key);
+    if let Some(existing) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(existing);
+    }
+    let bytes = match kind {
+        DeviceFrameKind::Iphone15Pro => IPHONE_15_PRO_PNG,
+        DeviceFrameKind::Pixel9 => PIXEL_9_PNG,
+    };
+    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let tex = ctx.load_texture(key, color_img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
+fn rgba_to_color32(rgba: [f32; 4], opacity: f32) -> Color32 {
+    let r = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (rgba[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = (rgba[3].clamp(0.0, 1.0) * opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+
+fn compute_device_rects(
+    outer: Rect,
+    preset: &DevicePreset,
+    orientation: DeviceOrientation,
+    fit: bool,
+    zoom: f32,
+    show_frame: bool,
+) -> (Rect, Rect, f32) {
+    let (dev_w, dev_h) = match orientation {
+        DeviceOrientation::Portrait => (preset.portrait_size[0], preset.portrait_size[1]),
+        DeviceOrientation::Landscape => (preset.portrait_size[1], preset.portrait_size[0]),
+    };
+    let pad = if show_frame { 22.0 } else { 16.0 };
+    let avail_w = (outer.width() - pad * 2.0).max(120.0);
+    let avail_h = (outer.height() - pad * 2.0).max(80.0);
+    let target_aspect = dev_w / dev_h.max(1.0);
+    let (mut cw, mut ch) = if avail_w / avail_h > target_aspect {
+        (avail_h * target_aspect, avail_h)
+    } else {
+        (avail_w, avail_w / target_aspect)
+    };
+    if !fit {
+        let z = zoom.clamp(0.4, 2.0);
+        cw = (cw * z).min(avail_w * 1.45);
+        ch = (ch * z).min(avail_h * 1.45);
+    }
+    let screen_rect = Rect::from_center_size(outer.center(), vec2(cw, ch));
+    let scale = (cw / dev_w).min(ch / dev_h);
+    let frame_rect = if show_frame {
+        if let Some((_, uv)) = preset.frame {
+            let (u0, v0, u1, v1) = match orientation {
+                DeviceOrientation::Portrait => (uv[0], uv[1], uv[2], uv[3]),
+                DeviceOrientation::Landscape => (uv[1], 1.0 - uv[2], uv[3], 1.0 - uv[0]),
+            };
+            let uw = (u1 - u0).max(0.5);
+            let vh = (v1 - v0).max(0.5);
+            let fw = cw / uw;
+            let fh = ch / vh;
+            let left = screen_rect.left() - u0 * fw;
+            let top = screen_rect.top() - v0 * fh;
+            Rect::from_min_size(pos2(left, top), vec2(fw, fh))
+        } else {
+            screen_rect.expand(10.0)
+        }
+    } else {
+        screen_rect
+    };
+    (frame_rect, screen_rect, scale)
+}
+
+fn paint_device_overlays(
+    painter: &egui::Painter,
+    screen_rect: Rect,
+    preset: &DevicePreset,
+    orientation: DeviceOrientation,
+    scale: f32,
+    show_safe_area: bool,
+    has_png_frame: bool,
+) {
+    let insets = preset.safe_insets_portrait;
+    let (top_i, right_i, bottom_i, left_i) = match orientation {
+        DeviceOrientation::Portrait => (
+            insets[0] * scale,
+            insets[1] * scale,
+            insets[2] * scale,
+            insets[3] * scale,
+        ),
+        DeviceOrientation::Landscape => (
+            insets[1] * scale,
+            insets[2] * scale,
+            insets[3] * scale,
+            insets[0] * scale,
+        ),
+    };
+    if show_safe_area && (top_i > 1.0 || right_i > 1.0 || bottom_i > 1.0 || left_i > 1.0) {
+        let band_col = Color32::from_rgba_unmultiplied(0xE8, 0x5D, 0x4A, 28);
+        let line_col = Color32::from_rgba_unmultiplied(0xE8, 0x5D, 0x4A, 140);
+        if top_i > 1.0 {
+            painter.rect_filled(
+                Rect::from_min_max(screen_rect.min, pos2(screen_rect.right(), screen_rect.top() + top_i)),
+                CornerRadius::ZERO,
+                band_col,
+            );
+        }
+        if bottom_i > 1.0 {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(screen_rect.left(), screen_rect.bottom() - bottom_i), screen_rect.max),
+                CornerRadius::ZERO,
+                band_col,
+            );
+        }
+        if left_i > 1.0 {
+            painter.rect_filled(
+                Rect::from_min_max(screen_rect.min, pos2(screen_rect.left() + left_i, screen_rect.bottom())),
+                CornerRadius::ZERO,
+                band_col,
+            );
+        }
+        if right_i > 1.0 {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(screen_rect.right() - right_i, screen_rect.top()), screen_rect.max),
+                CornerRadius::ZERO,
+                band_col,
+            );
+        }
+        let safe_rect = Rect::from_min_max(
+            pos2(screen_rect.left() + left_i, screen_rect.top() + top_i),
+            pos2(screen_rect.right() - right_i, screen_rect.bottom() - bottom_i),
+        );
+        if safe_rect.width() > 4.0 && safe_rect.height() > 4.0 {
+            painter.rect_stroke(
+                safe_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, line_col),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    if !has_png_frame {
+        let cutout_col = Color32::from_rgb(0x09, 0x0A, 0x0D);
+        match preset.cutout {
+            CutoutKind::DynamicIsland => {
+                let (w, h, center) = match orientation {
+                    DeviceOrientation::Portrait => (
+                        (118.0 * scale).max(24.0),
+                        (32.0 * scale).max(8.0),
+                        pos2(screen_rect.center().x, screen_rect.top() + (26.0 * scale).max(10.0)),
+                    ),
+                    DeviceOrientation::Landscape => (
+                        (32.0 * scale).max(8.0),
+                        (118.0 * scale).max(24.0),
+                        pos2(screen_rect.left() + (26.0 * scale).max(10.0), screen_rect.center().y),
+                    ),
+                };
+                painter.rect_filled(
+                    Rect::from_center_size(center, vec2(w, h)),
+                    CornerRadius::same((w.min(h) * 0.5).round() as u8),
+                    cutout_col,
+                );
+            }
+            CutoutKind::PunchHoleCenter => {
+                let r = (9.0 * scale).clamp(3.0, 9.0);
+                let center = match orientation {
+                    DeviceOrientation::Portrait => {
+                        pos2(screen_rect.center().x, screen_rect.top() + (22.0 * scale).max(8.0))
+                    }
+                    DeviceOrientation::Landscape => {
+                        pos2(screen_rect.left() + (22.0 * scale).max(8.0), screen_rect.center().y)
+                    }
+                };
+                painter.circle_filled(center, r, cutout_col);
+            }
+            CutoutKind::None => {}
+        }
+    }
+    if preset.has_home_indicator && show_safe_area {
+        let bar_w = (screen_rect.width() * 0.34).clamp(40.0, 140.0);
+        let bar_h = (4.5 * scale).clamp(2.5, 5.0);
+        let center = pos2(screen_rect.center().x, screen_rect.bottom() - (8.0 * scale).max(5.0));
+        painter.rect_filled(
+            Rect::from_center_size(center, vec2(bar_w, bar_h)),
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+        );
+    }
+}
+
+fn paint_device_frame(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    frame_rect: Rect,
+    preset: &DevicePreset,
+    orientation: DeviceOrientation,
+) -> bool {
+    if let Some((kind, _)) = preset.frame {
+        if let Some(tex) = load_device_frame_texture(ctx, kind) {
+            let mut mesh = egui::Mesh::with_texture(tex.id());
+            let (uv_tl, uv_tr, uv_br, uv_bl) = match orientation {
+                DeviceOrientation::Portrait => (
+                    pos2(0.0, 0.0),
+                    pos2(1.0, 0.0),
+                    pos2(1.0, 1.0),
+                    pos2(0.0, 1.0),
+                ),
+                DeviceOrientation::Landscape => (
+                    pos2(0.0, 1.0),
+                    pos2(0.0, 0.0),
+                    pos2(1.0, 0.0),
+                    pos2(1.0, 1.0),
+                ),
+            };
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: frame_rect.left_top(),
+                uv: uv_tl,
+                color: Color32::WHITE,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: frame_rect.right_top(),
+                uv: uv_tr,
+                color: Color32::WHITE,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: frame_rect.right_bottom(),
+                uv: uv_br,
+                color: Color32::WHITE,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: frame_rect.left_bottom(),
+                uv: uv_bl,
+                color: Color32::WHITE,
+            });
+            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            painter.add(egui::Shape::mesh(mesh));
+            return true;
+        }
+    }
+    painter.rect_stroke(
+        frame_rect,
+        CornerRadius::same(16),
+        Stroke::new(3.0_f32, Color32::from_rgb(0x3A, 0x3E, 0x47)),
+        StrokeKind::Inside,
+    );
+    false
+}
+
+fn ui_node_screen_rect(
+    canvas: Rect,
+    anchor_x: f32,
+    anchor_y: f32,
+    pos_x: f32,
+    pos_y: f32,
+    width: f32,
+    height: f32,
+) -> Rect {
+    let sx = canvas.width() / 1280.0;
+    let sy = canvas.height() / 720.0;
+    let cx = canvas.left() + anchor_x.clamp(0.0, 1.0) * canvas.width() + pos_x * sx;
+    let cy = canvas.top() + anchor_y.clamp(0.0, 1.0) * canvas.height() + pos_y * sy;
+    let w = (width.max(16.0)) * sx;
+    let h = (height.max(16.0)) * sy;
+    Rect::from_center_size(pos2(cx, cy), vec2(w, h))
+}
+
+fn paint_ui_element(
+    painter: &egui::Painter,
+    node_kind: NodeKind,
+    rect: Rect,
+    ui_props: &crate::model::UiElementProps,
+    knob_offset: [f32; 2],
+    pressed: bool,
+    scale_factor: f32,
+) {
+    let op = ui_props.opacity.clamp(0.0, 1.0);
+    let mut bg = rgba_to_color32(ui_props.bg_color, op);
+    if pressed {
+        bg = Color32::from_rgba_unmultiplied(
+            bg.r().saturating_sub(28),
+            bg.g().saturating_sub(28),
+            bg.b().saturating_sub(28),
+            bg.a(),
+        );
+    }
+    let stroke_col = rgba_to_color32(ui_props.stroke_color, op);
+    let stroke_w = (ui_props.stroke_width.max(0.0) * scale_factor).clamp(0.0, 12.0);
+    let cr = ((ui_props.corner_radius.max(0.0) * scale_factor).round() as u8).min(64);
+    let stroke = if stroke_w > 0.05 {
+        Stroke::new(stroke_w, stroke_col)
+    } else {
+        Stroke::NONE
+    };
+
+    match node_kind {
+        NodeKind::UiJoyStick => {
+            let center = rect.center();
+            let outer_r = (rect.width().min(rect.height()) * 0.5).max(16.0);
+            let knob_ratio = (ui_props.joystick_knob_radius / ui_props.joystick_outer_radius.max(1.0))
+                .clamp(0.2, 0.7);
+            let knob_r = (outer_r * knob_ratio).max(8.0);
+            let ring_fill = Color32::from_rgba_unmultiplied(
+                bg.r(),
+                bg.g(),
+                bg.b(),
+                ((f32::from(bg.a()) * 0.28).round() as u8).max(24),
+            );
+            painter.circle_filled(center, outer_r, ring_fill);
+            painter.circle_stroke(
+                center,
+                outer_r,
+                Stroke::new((stroke_w.max(1.8)).min(6.0), bg),
+            );
+            let max_travel = (outer_r - knob_r * 0.65).max(4.0);
+            let knob_center = pos2(
+                center.x + knob_offset[0].clamp(-1.0, 1.0) * max_travel,
+                center.y + knob_offset[1].clamp(-1.0, 1.0) * max_travel,
+            );
+            let knob_col = rgba_to_color32(ui_props.joystick_knob_color, op);
+            painter.circle_filled(knob_center, knob_r, knob_col);
+            painter.circle_stroke(
+                knob_center,
+                knob_r,
+                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 70)),
+            );
+        }
+        NodeKind::UiFrame => {
+            painter.rect_filled(rect, CornerRadius::same(cr), bg);
+            if stroke_w > 0.05 {
+                painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+            }
+        }
+        NodeKind::UiTextView | NodeKind::UiTextButton => {
+            painter.rect_filled(rect, CornerRadius::same(cr), bg);
+            if stroke_w > 0.05 {
+                painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+            }
+            let text_col = rgba_to_color32(ui_props.text_color, op);
+            let fsize = (ui_props.font_size.max(8.0) * scale_factor).clamp(8.0, 64.0);
+            let align = match ui_props.text_align {
+                0 => Align2::LEFT_CENTER,
+                2 => Align2::RIGHT_CENTER,
+                _ => Align2::CENTER_CENTER,
+            };
+            let pad_x = ui_props.padding[3].max(6.0) * scale_factor;
+            let text_pos = match ui_props.text_align {
+                0 => pos2(rect.left() + pad_x, rect.center().y),
+                2 => pos2(rect.right() - pad_x, rect.center().y),
+                _ => rect.center(),
+            };
+            painter.text(
+                text_pos,
+                align,
+                &ui_props.text,
+                FontId::proportional(fsize),
+                text_col,
+            );
+        }
+        NodeKind::UiImageView | NodeKind::UiImageButton => {
+            let tint = rgba_to_color32(ui_props.image_tint, op);
+            let fill = if bg.a() > 0 { bg } else { tint };
+            painter.rect_filled(rect, CornerRadius::same(cr), fill);
+            if stroke_w > 0.05 {
+                painter.rect_stroke(rect, CornerRadius::same(cr), stroke, StrokeKind::Inside);
+            }
+            let icon_glyph = if node_kind == NodeKind::UiImageButton {
+                icons::IMAGE
+            } else {
+                icons::IMAGE
+            };
+            let label = ui_props
+                .image_path
+                .as_deref()
+                .and_then(|p| p.rsplit('/').next())
+                .unwrap_or(if node_kind == NodeKind::UiImageButton {
+                    "ImageButton"
+                } else {
+                    "ImageView"
+                });
+            let text_col = rgba_to_color32(ui_props.text_color, op);
+            let fsize = (12.0 * scale_factor).clamp(8.0, 22.0);
+            painter.text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                format!("{icon_glyph} {label}"),
+                FontId::proportional(fsize),
+                text_col,
+            );
+        }
+        _ => {}
+    }
+}
+
+pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: Rect) {
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_clip_rect(rect);
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, Palette::BG_DEEP);
+
+        let toolbar_h = 34.0;
+        let emu_bar_h = 28.0;
+        let toolbar_rect = Rect::from_min_size(rect.min, vec2(rect.width(), toolbar_h));
+        let emu_bar_rect = Rect::from_min_size(pos2(rect.left(), rect.top() + toolbar_h), vec2(rect.width(), emu_bar_h));
+        let canvas_outer = Rect::from_min_max(pos2(rect.left(), rect.top() + toolbar_h + emu_bar_h), rect.max);
+
+        ui.scope_builder(UiBuilder::new().max_rect(toolbar_rect), |ui| {
+            Frame::new()
+                .fill(Palette::BG_PANEL)
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .inner_margin(Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2(toolbar_rect.width() - 16.0, toolbar_h - 8.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            RichText::new(format!("{} UI Mode", icons::LAYOUT_GRID))
+                                .size(11.0)
+                                .strong()
+                                .color(Palette::TEXT_PRIMARY),
+                        );
+                        ui.separator();
+
+                        for (mode, lbl) in [
+                            (UiGizmoMode::Select, "Select"),
+                            (UiGizmoMode::Move, "Move"),
+                            (UiGizmoMode::Resize, "Resize"),
+                        ] {
+                            let active = studio.ui_gizmo_mode == mode;
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(lbl).size(10.0).color(if active {
+                                            Color32::WHITE
+                                        } else {
+                                            Palette::TEXT_MUTED
+                                        }),
+                                    )
+                                    .fill(if active {
+                                        Palette::ACCENT
+                                    } else {
+                                        Palette::BG_SURFACE
+                                    })
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                studio.ui_gizmo_mode = mode;
+                            }
+                        }
+
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(if studio.ui_snap_grid {
+                                        "Snap: ON"
+                                    } else {
+                                        "Snap: OFF"
+                                    })
+                                    .size(9.5)
+                                    .color(if studio.ui_snap_grid {
+                                        Color32::WHITE
+                                    } else {
+                                        Palette::TEXT_MUTED
+                                    }),
+                                )
+                                .fill(if studio.ui_snap_grid {
+                                    Palette::BG_ACTIVE
+                                } else {
+                                    Palette::BG_SURFACE
+                                })
+                                .corner_radius(CornerRadius::same(4))
+                                .min_size(vec2(0.0, 22.0)),
+                            )
+                            .clicked()
+                        {
+                            studio.ui_snap_grid = !studio.ui_snap_grid;
+                        }
+
+                        ui.separator();
+
+                        for (kind, lbl) in [
+                            (NodeKind::UiFrame, "+ Frame"),
+                            (NodeKind::UiTextView, "+ Text"),
+                            (NodeKind::UiTextButton, "+ Button"),
+                            (NodeKind::UiJoyStick, "+ JoyStick"),
+                            (NodeKind::UiImageView, "+ Image"),
+                            (NodeKind::UiImageButton, "+ ImgBtn"),
+                        ] {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(lbl)
+                                            .size(9.5)
+                                            .color(Palette::TEXT_PRIMARY),
+                                    )
+                                    .fill(Palette::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(vec2(0.0, 22.0)),
+                                )
+                                .clicked()
+                            {
+                                studio.add_ui_element_auto_parent(kind);
+                            }
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(icons::X)
+                                            .size(11.0)
+                                            .color(Palette::TEXT_MUTED),
+                                    )
+                                    .fill(Palette::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(22.0, 22.0)),
+                                )
+                                .on_hover_text("Return to 3D Viewport")
+                                .clicked()
+                            {
+                                studio.ui_mode_active = false;
+                                if studio.top_ribbon_tab == 2 {
+                                    studio.top_ribbon_tab = 0;
+                                }
+                            }
+                        });
+                    });
+                });
+        });
+
+        let preset_idx = studio.ui_device_preset_idx.min(DEVICE_PRESETS.len() - 1);
+        let preset = &DEVICE_PRESETS[preset_idx];
+        let (dev_w, dev_h) = match studio.ui_device_orientation {
+            DeviceOrientation::Portrait => (preset.portrait_size[0] as u32, preset.portrait_size[1] as u32),
+            DeviceOrientation::Landscape => (preset.portrait_size[1] as u32, preset.portrait_size[0] as u32),
+        };
+
+        ui.scope_builder(UiBuilder::new().max_rect(emu_bar_rect), |ui| {
+            Frame::new()
+                .fill(Color32::from_rgb(0x13, 0x15, 0x1B))
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2(emu_bar_rect.width() - 16.0, emu_bar_h - 6.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        egui::ComboBox::from_id_salt("bbe_ui_device_preset")
+                            .width(136.0)
+                            .selected_text(RichText::new(preset.label).size(10.0).color(Palette::TEXT_PRIMARY))
+                            .show_ui(ui, |ui| {
+                                for (idx, p) in DEVICE_PRESETS.iter().enumerate() {
+                                    let lbl = format!("{} ({})", p.label, p.aspect_label);
+                                    if ui
+                                        .selectable_label(idx == preset_idx, RichText::new(lbl).size(10.0))
+                                        .clicked()
+                                    {
+                                        studio.ui_device_preset_idx = idx;
+                                        studio.ui_device_orientation = if p.default_landscape {
+                                            DeviceOrientation::Landscape
+                                        } else {
+                                            DeviceOrientation::Portrait
+                                        };
+                                    }
+                                }
+                            });
+
+                        let orient_lbl = match studio.ui_device_orientation {
+                            DeviceOrientation::Portrait => "Portrait",
+                            DeviceOrientation::Landscape => "Landscape",
+                        };
+                        if ui
+                            .add(Button::new(RichText::new(orient_lbl).size(10.0)).min_size(vec2(64.0, 20.0)))
+                            .on_hover_text("Rotate device orientation")
+                            .clicked()
+                        {
+                            studio.ui_device_orientation = match studio.ui_device_orientation {
+                                DeviceOrientation::Portrait => DeviceOrientation::Landscape,
+                                DeviceOrientation::Landscape => DeviceOrientation::Portrait,
+                            };
+                        }
+
+                        let zoom_lbl = if studio.ui_device_fit {
+                            "Fit".to_string()
+                        } else {
+                            format!("{}%", (studio.ui_device_zoom * 100.0).round() as i32)
+                        };
+                        egui::ComboBox::from_id_salt("bbe_ui_device_zoom")
+                            .width(56.0)
+                            .selected_text(RichText::new(zoom_lbl).size(10.0))
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(studio.ui_device_fit, "Fit").clicked() {
+                                    studio.ui_device_fit = true;
+                                    studio.ui_device_zoom = 1.0;
+                                }
+                                for &z in &[0.5_f32, 0.75, 1.0, 1.25] {
+                                    let active = !studio.ui_device_fit && (studio.ui_device_zoom - z).abs() < 0.01;
+                                    if ui
+                                        .selectable_label(active, format!("{}%", (z * 100.0).round() as i32))
+                                        .clicked()
+                                    {
+                                        studio.ui_device_fit = false;
+                                        studio.ui_device_zoom = z;
+                                    }
+                                }
+                            });
+
+                        let frame_col = if studio.ui_show_device_frame {
+                            Palette::ACCENT
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        if ui
+                            .add(Button::new(RichText::new("Frame").size(10.0).color(frame_col)).min_size(vec2(46.0, 20.0)))
+                            .on_hover_text("Toggle device bezel frame")
+                            .clicked()
+                        {
+                            studio.ui_show_device_frame = !studio.ui_show_device_frame;
+                        }
+
+                        let safe_col = if studio.ui_show_safe_area {
+                            Palette::ACCENT
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        if ui
+                            .add(Button::new(RichText::new("Safe").size(10.0).color(safe_col)).min_size(vec2(38.0, 20.0)))
+                            .on_hover_text("Toggle safe area & cutout guides")
+                            .clicked()
+                        {
+                            studio.ui_show_safe_area = !studio.ui_show_safe_area;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{dev_w}x{dev_h}  {}", preset.aspect_label))
+                                    .font(FontId::monospace(9.5))
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        });
+                    });
+                });
+        });
+
+        let preset = &DEVICE_PRESETS[studio.ui_device_preset_idx.min(DEVICE_PRESETS.len() - 1)];
+        let (frame_rect, canvas, dev_scale) = compute_device_rects(
+            canvas_outer,
+            preset,
+            studio.ui_device_orientation,
+            studio.ui_device_fit,
+            studio.ui_device_zoom,
+            studio.ui_show_device_frame,
+        );
+        let outer_painter = ui.painter_at(canvas_outer);
+        let painter = ui.painter_at(canvas);
+        painter.rect_filled(canvas, CornerRadius::same(6), Color32::from_rgb(20, 22, 28));
+        if !studio.ui_show_device_frame {
+            outer_painter.rect_stroke(
+                canvas,
+                CornerRadius::same(6),
+                Stroke::new(1.5_f32, Palette::BORDER_BRIGHT),
+                StrokeKind::Outside,
+            );
+        }
+
+        let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
+        let cols = 16;
+        let rows = 9;
+        for i in 1..cols {
+            let x = canvas.left() + (i as f32 / cols as f32) * canvas.width();
+            painter.line_segment([pos2(x, canvas.top()), pos2(x, canvas.bottom())], Stroke::new(1.0_f32, grid_col));
+        }
+        for j in 1..rows {
+            let y = canvas.top() + (j as f32 / rows as f32) * canvas.height();
+            painter.line_segment([pos2(canvas.left(), y), pos2(canvas.right(), y)], Stroke::new(1.0_f32, grid_col));
+        }
+
+        let mut ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps)> = studio
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| n.kind.is_ui_element() && studio.scene.is_effectively_visible(n.id))
+            .map(|n| (n.id, n.kind, n.ui.clone()))
+            .collect();
+        ui_nodes.sort_by_key(|(_, _, u)| u.z_index);
+
+        let scale_factor = (canvas.width() / 1280.0).clamp(0.25, 2.0);
+        let sx = canvas.width() / 1280.0;
+        let sy = canvas.height() / 720.0;
+
+        let mut clicked_id: Option<u32> = None;
+        let mut move_delta: Option<(u32, f32, f32)> = None;
+        let mut resize_delta: Option<(u32, f32, f32, f32, f32)> = None;
+        let mut drag_started = false;
+
+        for (nid, kind, props) in &ui_nodes {
+            let r = ui_node_screen_rect(
+                canvas,
+                props.anchor_x,
+                props.anchor_y,
+                props.pos_x,
+                props.pos_y,
+                props.width,
+                props.height,
+            );
+            paint_ui_element(&painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+
+            let resp = ui.interact(r, Id::new(("bbe_ui_canvas_el", *nid)), Sense::click_and_drag());
+            if resp.clicked() || resp.drag_started() {
+                clicked_id = Some(*nid);
+            }
+            if resp.drag_started() {
+                drag_started = true;
+            }
+            if resp.dragged() && studio.ui_gizmo_mode != UiGizmoMode::Resize {
+                let d = resp.drag_delta();
+                if d.x.abs() > 0.0 || d.y.abs() > 0.0 {
+                    move_delta = Some((*nid, d.x / sx.max(0.01), d.y / sy.max(0.01)));
+                }
+            }
+        }
+
+        if let Some(sel_id) = studio.selected_node_id {
+            if let Some((_, _, props)) = ui_nodes.iter().find(|(id, _, _)| *id == sel_id) {
+                let r = ui_node_screen_rect(
+                    canvas,
+                    props.anchor_x,
+                    props.anchor_y,
+                    props.pos_x,
+                    props.pos_y,
+                    props.width,
+                    props.height,
+                );
+                let gizmo_col = Color32::from_rgb(0x38, 0xBD, 0xF8);
+                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.8_f32, gizmo_col), StrokeKind::Outside);
+                painter.text(
+                    pos2(r.center().x, r.top() - 10.0),
+                    Align2::CENTER_BOTTOM,
+                    format!("{:.0} x {:.0}", props.width, props.height),
+                    FontId::monospace(9.5),
+                    gizmo_col,
+                );
+
+                let handle_sz = 10.0;
+                let handles: [(Pos2, f32, f32, f32, f32, &str); 4] = [
+                    (r.left_top(), 0.5, 0.5, -1.0, -1.0, "lt"),
+                    (r.right_top(), 0.5, 0.5, 1.0, -1.0, "rt"),
+                    (r.left_bottom(), 0.5, 0.5, -1.0, 1.0, "lb"),
+                    (r.right_bottom(), 0.5, 0.5, 1.0, 1.0, "rb"),
+                ];
+                for (hpos, px_mul, py_mul, w_mul, h_mul, tag) in handles {
+                    let hrect = Rect::from_center_size(hpos, vec2(handle_sz, handle_sz));
+                    painter.rect_filled(hrect, CornerRadius::same(2), Color32::WHITE);
+                    painter.rect_stroke(hrect, CornerRadius::same(2), Stroke::new(1.5_f32, gizmo_col), StrokeKind::Outside);
+                    let hresp = ui.interact(
+                        hrect.expand(4.0),
+                        Id::new(("bbe_ui_resize_handle", sel_id, tag)),
+                        Sense::drag(),
+                    );
+                    if hresp.drag_started() {
+                        drag_started = true;
+                    }
+                    if hresp.dragged() {
+                        let d = hresp.drag_delta();
+                        let dx = d.x / sx.max(0.01);
+                        let dy = d.y / sy.max(0.01);
+                        resize_delta = Some((
+                            sel_id,
+                            dx * px_mul,
+                            dy * py_mul,
+                            dx * w_mul,
+                            dy * h_mul,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if drag_started {
+            studio.push_undo();
+        }
+        let has_png_frame = if studio.ui_show_device_frame {
+            paint_device_frame(
+                ui.ctx(),
+                &outer_painter,
+                frame_rect,
+                preset,
+                studio.ui_device_orientation,
+            )
+        } else {
+            false
+        };
+        paint_device_overlays(
+            &painter,
+            canvas,
+            preset,
+            studio.ui_device_orientation,
+            dev_scale,
+            studio.ui_show_safe_area,
+            has_png_frame,
+        );
+
+        if let Some(cid) = clicked_id {
+            studio.select_single_node(cid);
+        }
+        if let Some((nid, dx, dy)) = move_delta {
+            if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                n.ui.pos_x += dx;
+                n.ui.pos_y += dy;
+                if studio.ui_snap_grid {
+                    n.ui.pos_x = (n.ui.pos_x / 8.0).round() * 8.0;
+                    n.ui.pos_y = (n.ui.pos_y / 8.0).round() * 8.0;
+                }
+                studio.dirty = true;
+            }
+        }
+        if let Some((nid, dpx, dpy, dw, dh)) = resize_delta {
+            if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                n.ui.pos_x += dpx;
+                n.ui.pos_y += dpy;
+                n.ui.width = (n.ui.width + dw).clamp(24.0, 1280.0);
+                n.ui.height = (n.ui.height + dh).clamp(20.0, 720.0);
+                if studio.ui_snap_grid {
+                    n.ui.width = (n.ui.width / 8.0).round() * 8.0;
+                    n.ui.height = (n.ui.height / 8.0).round() * 8.0;
+                }
+                studio.dirty = true;
+            }
+        }
+    });
+}
+
+fn compute_joystick_axis(r: Rect, pos: Pos2, deadzone: f32) -> [f32; 2] {
+    let center = r.center();
+    let outer_r = (r.width().min(r.height()) * 0.5).max(16.0);
+    let mut dx = (pos.x - center.x) / outer_r;
+    let mut dy = (pos.y - center.y) / outer_r;
+    let len = (dx * dx + dy * dy).sqrt();
+    if len > 1.0 {
+        dx /= len;
+        dy /= len;
+    }
+    let dz = deadzone.clamp(0.0, 0.5);
+    if len >= dz {
+        [dx, -dy]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+pub fn render_playtest_gui_overlay(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    actions: &mut Vec<StudioAction>,
+) {
+    let mut ui_nodes: Vec<(u32, NodeKind, crate::model::UiElementProps, Rect)> = studio
+        .scene
+        .nodes
+        .iter()
+        .filter(|n| n.kind.is_ui_element() && studio.scene.is_effectively_visible(n.id))
+        .map(|n| {
+            let r = ui_node_screen_rect(
+                rect,
+                n.ui.anchor_x,
+                n.ui.anchor_y,
+                n.ui.pos_x,
+                n.ui.pos_y,
+                n.ui.width,
+                n.ui.height,
+            );
+            (n.id, n.kind, n.ui.clone(), r)
+        })
+        .collect();
+    if ui_nodes.is_empty() {
+        studio.playtest_touch_events.clear();
+        return;
+    }
+    ui_nodes.sort_by_key(|(_, _, u, _)| u.z_index);
+
+    let scale_factor = (rect.width() / 1280.0).clamp(0.3, 2.0);
+    let painter = ui.painter_at(rect);
+
+    if !studio.playtest_touch_events.is_empty()
+        || !studio.playtest_touches.is_empty()
+        || !studio.playtest_touch_captures.is_empty()
+    {
+        studio.using_multitouch_backend = true;
+    }
+    let use_multitouch = studio.using_multitouch_backend;
+
+    if use_multitouch {
+        let events: Vec<(i32, u8, [f32; 2])> = std::mem::take(&mut studio.playtest_touch_events);
+        for (pid, action, pos_arr) in events {
+            let pos = Pos2::new(pos_arr[0], pos_arr[1]);
+            match action {
+                0 => {
+                    if !rect.contains(pos) {
+                        continue;
+                    }
+                    let hit = ui_nodes.iter().rev().find(|(_, kind, props, r)| {
+                        let interactive = match kind {
+                            NodeKind::UiJoyStick => true,
+                            NodeKind::UiTextButton | NodeKind::UiImageButton | NodeKind::UiFrame => {
+                                props.interactive && !props.pass_through
+                            }
+                            _ => false,
+                        };
+                        interactive && r.contains(pos)
+                    });
+                    if let Some((nid, kind, props, r)) = hit {
+                        let nid = *nid;
+                        let kind = *kind;
+                        let r = *r;
+                        studio.playtest_touch_captures.insert(pid, nid);
+                        studio.playtest_touch_prev_pos.insert(pid, pos_arr);
+                        match kind {
+                            NodeKind::UiJoyStick => {
+                                let axis = compute_joystick_axis(r, pos, props.joystick_deadzone);
+                                studio.runtime_joystick_axes.insert(nid, axis);
+                                actions.push(StudioAction::UiJoystick {
+                                    node_id: nid,
+                                    x: axis[0],
+                                    y: axis[1],
+                                });
+                            }
+                            NodeKind::UiTextButton | NodeKind::UiImageButton => {
+                                studio.runtime_button_states.insert(nid, true);
+                                actions.push(StudioAction::UiButton {
+                                    node_id: nid,
+                                    pressed: true,
+                                    clicked: false,
+                                });
+                            }
+                            NodeKind::UiFrame => {
+                                actions.push(StudioAction::UiTouch {
+                                    node_id: nid,
+                                    phase: 0,
+                                    x: pos.x - r.left(),
+                                    y: pos.y - r.top(),
+                                    dx: 0.0,
+                                    dy: 0.0,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                2 => {
+                    if let Some(&nid) = studio.playtest_touch_captures.get(&pid) {
+                        let prev = studio
+                            .playtest_touch_prev_pos
+                            .insert(pid, pos_arr)
+                            .unwrap_or(pos_arr);
+                        let dx = pos_arr[0] - prev[0];
+                        let dy = pos_arr[1] - prev[1];
+                        if let Some((_, kind, props, r)) = ui_nodes.iter().find(|(id, _, _, _)| *id == nid) {
+                            match kind {
+                                NodeKind::UiJoyStick => {
+                                    let axis = compute_joystick_axis(*r, pos, props.joystick_deadzone);
+                                    studio.runtime_joystick_axes.insert(nid, axis);
+                                    actions.push(StudioAction::UiJoystick {
+                                        node_id: nid,
+                                        x: axis[0],
+                                        y: axis[1],
+                                    });
+                                }
+                                NodeKind::UiFrame => {
+                                    if dx.abs() > 0.0 || dy.abs() > 0.0 {
+                                        actions.push(StudioAction::UiTouch {
+                                            node_id: nid,
+                                            phase: 1,
+                                            x: pos.x - r.left(),
+                                            y: pos.y - r.top(),
+                                            dx,
+                                            dy,
+                                        });
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                1 | 3 => {
+                    studio.playtest_touch_prev_pos.remove(&pid);
+                    if let Some(nid) = studio.playtest_touch_captures.remove(&pid) {
+                        let still_held = studio.playtest_touch_captures.values().any(|&v| v == nid);
+                        if let Some((_, kind, _, r)) = ui_nodes.iter().find(|(id, _, _, _)| *id == nid) {
+                            match kind {
+                                NodeKind::UiJoyStick => {
+                                    if !still_held {
+                                        studio.runtime_joystick_axes.insert(nid, [0.0, 0.0]);
+                                        actions.push(StudioAction::UiJoystick {
+                                            node_id: nid,
+                                            x: 0.0,
+                                            y: 0.0,
+                                        });
+                                    }
+                                }
+                                NodeKind::UiTextButton | NodeKind::UiImageButton => {
+                                    if !still_held {
+                                        let clicked = action == 1 && r.contains(pos);
+                                        studio.runtime_button_states.insert(nid, false);
+                                        actions.push(StudioAction::UiButton {
+                                            node_id: nid,
+                                            pressed: false,
+                                            clicked,
+                                        });
+                                    }
+                                }
+                                NodeKind::UiFrame => {
+                                    actions.push(StudioAction::UiTouch {
+                                        node_id: nid,
+                                        phase: 2,
+                                        x: pos.x - r.left(),
+                                        y: pos.y - r.top(),
+                                        dx: 0.0,
+                                        dy: 0.0,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (nid, kind, props, r) in &ui_nodes {
+            match kind {
+                NodeKind::UiJoyStick => {
+                    let live_axis = studio
+                        .runtime_joystick_axes
+                        .get(nid)
+                        .copied()
+                        .unwrap_or([0.0, 0.0]);
+                    let active = studio.playtest_touch_captures.values().any(|&v| v == *nid);
+                    paint_ui_element(
+                        &painter,
+                        *kind,
+                        *r,
+                        props,
+                        [live_axis[0], -live_axis[1]],
+                        active,
+                        scale_factor,
+                    );
+                }
+                NodeKind::UiTextButton | NodeKind::UiImageButton => {
+                    let pressed = studio.runtime_button_states.get(nid).copied().unwrap_or(false);
+                    paint_ui_element(&painter, *kind, *r, props, [0.0, 0.0], pressed, scale_factor);
+                }
+                NodeKind::UiFrame | NodeKind::UiTextView | NodeKind::UiImageView => {
+                    paint_ui_element(&painter, *kind, *r, props, [0.0, 0.0], false, scale_factor);
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    for (nid, kind, props, r) in &ui_nodes {
+        let r = *r;
+        match kind {
+            NodeKind::UiJoyStick => {
+                let resp = ui.interact(r, Id::new(("bbe_pt_joy", *nid)), Sense::drag());
+                if resp.dragged() {
+                    let axis = resp
+                        .interact_pointer_pos()
+                        .map(|pos| compute_joystick_axis(r, pos, props.joystick_deadzone))
+                        .unwrap_or([0.0, 0.0]);
+                    studio.runtime_joystick_axes.insert(*nid, axis);
+                    actions.push(StudioAction::UiJoystick {
+                        node_id: *nid,
+                        x: axis[0],
+                        y: axis[1],
+                    });
+                } else if resp.drag_stopped() {
+                    studio.runtime_joystick_axes.insert(*nid, [0.0, 0.0]);
+                    actions.push(StudioAction::UiJoystick {
+                        node_id: *nid,
+                        x: 0.0,
+                        y: 0.0,
+                    });
+                }
+                let live_axis = studio
+                    .runtime_joystick_axes
+                    .get(nid)
+                    .copied()
+                    .unwrap_or([0.0, 0.0]);
+                paint_ui_element(
+                    &painter,
+                    *kind,
+                    r,
+                    props,
+                    [live_axis[0], -live_axis[1]],
+                    resp.dragged(),
+                    scale_factor,
+                );
+            }
+            NodeKind::UiTextButton | NodeKind::UiImageButton => {
+                let resp = if props.interactive && !props.pass_through {
+                    Some(ui.interact(r, Id::new(("bbe_pt_btn", *nid)), Sense::click_and_drag()))
+                } else {
+                    None
+                };
+                let pressed = resp.as_ref().is_some_and(|r| r.is_pointer_button_down_on());
+                let clicked = resp.as_ref().is_some_and(|r| r.clicked());
+                let prev = studio.runtime_button_states.get(nid).copied().unwrap_or(false);
+                if pressed != prev || clicked {
+                    studio.runtime_button_states.insert(*nid, pressed);
+                    actions.push(StudioAction::UiButton {
+                        node_id: *nid,
+                        pressed,
+                        clicked,
+                    });
+                }
+                paint_ui_element(&painter, *kind, r, props, [0.0, 0.0], pressed, scale_factor);
+            }
+            NodeKind::UiFrame => {
+                paint_ui_element(&painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+                if props.interactive && !props.pass_through {
+                    let resp = ui.interact(r, Id::new(("bbe_pt_frame", *nid)), Sense::click_and_drag());
+                    if resp.drag_started() {
+                        let p = resp.interact_pointer_pos().unwrap_or(r.center());
+                        actions.push(StudioAction::UiTouch {
+                            node_id: *nid,
+                            phase: 0,
+                            x: p.x - r.left(),
+                            y: p.y - r.top(),
+                            dx: 0.0,
+                            dy: 0.0,
+                        });
+                    }
+                    if resp.dragged() {
+                        let p = resp.interact_pointer_pos().unwrap_or(r.center());
+                        let d = resp.drag_delta();
+                        if d.x.abs() > 0.0 || d.y.abs() > 0.0 {
+                            actions.push(StudioAction::UiTouch {
+                                node_id: *nid,
+                                phase: 1,
+                                x: p.x - r.left(),
+                                y: p.y - r.top(),
+                                dx: d.x,
+                                dy: d.y,
+                            });
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        let p = resp.interact_pointer_pos().unwrap_or(r.center());
+                        actions.push(StudioAction::UiTouch {
+                            node_id: *nid,
+                            phase: 2,
+                            x: p.x - r.left(),
+                            y: p.y - r.top(),
+                            dx: 0.0,
+                            dy: 0.0,
+                        });
+                    }
+                }
+            }
+            NodeKind::UiTextView | NodeKind::UiImageView => {
+                paint_ui_element(&painter, *kind, r, props, [0.0, 0.0], false, scale_factor);
+            }
+            _ => {}
+        }
+    }
+}

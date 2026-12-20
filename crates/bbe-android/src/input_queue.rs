@@ -268,6 +268,9 @@ pub enum QueuedInputEvent {
         meta_state: i32,
     },
     ClearTextFocus,
+    MoveCursor {
+        delta: i32,
+    },
     MouseRelative {
         dx: f32,
         dy: f32,
@@ -414,6 +417,13 @@ impl InputQueue {
                     *lv += *vscroll;
                     *lx = *x_px;
                     *ly = *y_px;
+                    return;
+                }
+                (
+                    QueuedInputEvent::MoveCursor { delta: ld },
+                    QueuedInputEvent::MoveCursor { delta },
+                ) => {
+                    *ld = ld.saturating_add(*delta);
                     return;
                 }
                 (

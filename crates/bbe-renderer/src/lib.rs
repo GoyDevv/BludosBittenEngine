@@ -5,6 +5,7 @@ pub mod egui_pass;
 pub mod gi;
 pub mod gizmo_mesh;
 pub mod gles;
+pub mod lod;
 pub mod mesh;
 pub mod pbr;
 pub mod pbr_shader;
@@ -28,7 +29,7 @@ pub use gizmo_mesh::{
     build_translate_gizmo, build_translate_gizmo_oriented,
 };
 pub use mesh::{
-    AttributeVertex, CpuMesh, LiveLight, LiveSceneObject, MaterialCullMode, PositionVertex,
+    AttributeVertex, CpuMesh, LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
     PrimitiveShape, SkinVertex, SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz,
 };
 pub use pbr::VulkanPbrOffscreenRenderer;

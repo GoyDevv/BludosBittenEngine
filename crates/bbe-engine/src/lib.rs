@@ -2,10 +2,42 @@
 
 pub mod export;
 pub mod gizmo;
+pub mod navmesh;
 pub mod playtest;
 pub mod rig_cache;
 pub mod scene;
 
+pub use bbe_anim::solve_two_bone_ik_world_chain;
+pub use bbe_audio::{
+    AudioBus, AudioListener, ReverbParams, ReverbPreset, RolloffMode, SpatialParams,
+    compute_doppler_pitch, compute_spatial_gains,
+};
+
+pub fn compute_spatial_volume(
+    listener_pos: [f32; 3],
+    listener_forward: [f32; 3],
+    source_pos: [f32; 3],
+    min_distance: f32,
+    max_distance: f32,
+    rolloff_mode: u8,
+    spatial_blend: f32,
+) -> f32 {
+    let listener = AudioListener {
+        position: bbe_core::Vec3::from_array(listener_pos),
+        forward: bbe_core::Vec3::from_array(listener_forward)
+            .try_normalize()
+            .unwrap_or(bbe_core::Vec3::NEG_Z),
+        up: bbe_core::Vec3::Y,
+        velocity: bbe_core::Vec3::ZERO,
+    };
+    let mut sp = SpatialParams::new(bbe_core::Vec3::from_array(source_pos))
+        .with_rolloff_mode(RolloffMode::from_u8(rolloff_mode))
+        .with_spatial_blend(spatial_blend);
+    sp.ref_distance = min_distance.max(0.1);
+    sp.max_distance = max_distance.max(sp.ref_distance + 0.1);
+    let (l, r) = compute_spatial_gains(&listener, &sp);
+    ((l * l + r * r) * 0.5).sqrt().clamp(0.0, 1.0)
+}
 pub use bbe_core::write_atomic_bytes;
 pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
 pub use gizmo::{
@@ -16,6 +48,7 @@ pub use playtest::{
     NodeScriptAttachment, PlaytestAnimRequest, PlaytestSession, PlaytestState, PlaytestTickOutput,
     TransformSnapshot, TriggerEvent, TriggerZoneConfig,
 };
+pub use navmesh::{NavAgent, NavBakeConfig, NavCrowd, NavMesh, NavMeshStats, NavObstacleBox};
 pub use rig_cache::{RigBoneInput, RigRuntimeCache};
 pub use scene::{
     CelestialState, EnvironmentNode, MeshNode, NodeKind, PointLightNode, ResolvedDirectionalLight,

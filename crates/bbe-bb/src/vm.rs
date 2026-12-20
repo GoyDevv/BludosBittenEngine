@@ -80,6 +80,21 @@ pub enum HostCommand {
     PlayAnim { node_id: u32, clip_name: String, looping: bool },
     StopAnim { node_id: u32 },
     SetAnimSpeed { node_id: u32, speed: f32 },
+    MoveAndSlide { node_id: u32, dx: f32, dy: f32, dz: f32 },
+    ApplyForce { node_id: u32, fx: f32, fy: f32, fz: f32 },
+    ApplyTorque { node_id: u32, tx: f32, ty: f32, tz: f32 },
+    SetAngularVelocity { node_id: u32, vx: f32, vy: f32, vz: f32 },
+    SetActiveCamera { node_id: u32 },
+    SetUiText { id: u64, text: String },
+    SetUiColor { id: u64, rgba: [f32; 4] },
+    SetUiPos { id: u64, x: f32, y: f32 },
+    LogText { text: String },
+    SetVar { key: String, value: f64 },
+    SetFov { node_id: u32, fov_deg: f32 },
+    NavMoveTo { node_id: u32, x: f32, y: f32, z: f32, speed: f32 },
+    NavStop { node_id: u32 },
+    PhysicsExplosion { x: f32, y: f32, z: f32, radius: f32, force: f32, lift: f32 },
+    JointSetMotor { node_id: u32, target_vel: f32, max_force: f32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -129,6 +144,19 @@ pub struct Vm {
     host_pressed_mask: u64,
     elapsed_secs: f32,
     rng_state: u64,
+    host_rotations: HashMap<u64, [f32; 3]>,
+    host_velocities: HashMap<u64, [f32; 3]>,
+    host_char_flags: HashMap<u64, u8>,
+    host_node_names: HashMap<String, u64>,
+    host_node_parents: HashMap<u64, u64>,
+    host_joysticks: HashMap<u64, [f32; 2]>,
+    host_buttons: HashMap<u64, bool>,
+    host_colliders: Vec<(u64, [f32; 3], [f32; 3])>,
+    host_self_id: u64,
+    host_scales: HashMap<u64, [f32; 3]>,
+    host_vars: HashMap<String, f64>,
+    host_button_clicked: HashMap<u64, bool>,
+    nav_remaining_map: HashMap<u32, f32>,
 }
 
 impl Vm {
@@ -161,6 +189,19 @@ impl Vm {
             host_pressed_mask: 0,
             elapsed_secs: 0.0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            host_rotations: HashMap::new(),
+            host_velocities: HashMap::new(),
+            host_char_flags: HashMap::new(),
+            host_node_names: HashMap::new(),
+            host_node_parents: HashMap::new(),
+            host_joysticks: HashMap::new(),
+            host_buttons: HashMap::new(),
+            host_colliders: Vec::new(),
+            host_self_id: 0,
+            host_scales: HashMap::new(),
+            host_vars: HashMap::new(),
+            host_button_clicked: HashMap::new(),
+            nav_remaining_map: HashMap::new(),
         }
     }
 
@@ -192,6 +233,150 @@ impl Vm {
 
     pub fn set_host_position(&mut self, id: u64, pos: [f32; 3]) {
         self.host_positions.insert(id, pos);
+    }
+
+    pub fn set_host_rotation(&mut self, id: u64, rot_deg: [f32; 3]) {
+        self.host_rotations.insert(id, rot_deg);
+    }
+
+    pub fn set_host_velocity(&mut self, id: u64, vel: [f32; 3]) {
+        self.host_velocities.insert(id, vel);
+    }
+
+    pub fn set_host_char_flags(&mut self, id: u64, on_floor: bool, on_wall: bool, on_ceiling: bool) {
+        let mut flags = 0u8;
+        if on_floor {
+            flags |= 1;
+        }
+        if on_wall {
+            flags |= 2;
+        }
+        if on_ceiling {
+            flags |= 4;
+        }
+        self.host_char_flags.insert(id, flags);
+    }
+
+    pub fn set_host_node_name(&mut self, name: String, id: u64) {
+        self.host_node_names.insert(name, id);
+    }
+
+    pub fn set_host_node_parent(&mut self, id: u64, parent_id: u64) {
+        self.host_node_parents.insert(id, parent_id);
+    }
+
+    pub fn set_host_joystick(&mut self, id: u64, x: f32, y: f32) {
+        self.host_joysticks.insert(id, [x.clamp(-1.0, 1.0), y.clamp(-1.0, 1.0)]);
+    }
+
+    pub fn set_host_button(&mut self, id: u64, pressed: bool) {
+        self.host_buttons.insert(id, pressed);
+    }
+
+    pub fn set_host_colliders(&mut self, colliders: Vec<(u64, [f32; 3], [f32; 3])>) {
+        self.host_colliders = colliders;
+    }
+
+    pub fn set_host_self_id(&mut self, id: u64) {
+        self.host_self_id = id;
+    }
+
+    pub fn set_host_scale(&mut self, id: u64, scale: [f32; 3]) {
+        self.host_scales.insert(id, scale);
+    }
+
+    pub fn set_host_var(&mut self, key: String, value: f64) {
+        self.host_vars.insert(key, value);
+    }
+
+    pub fn set_host_button_clicked(&mut self, id: u64, clicked: bool) {
+        self.host_button_clicked.insert(id, clicked);
+    }
+
+    pub fn set_nav_remaining(&mut self, node_id: u32, dist: f32) {
+        self.nav_remaining_map.insert(node_id, dist.max(0.0));
+    }
+
+    pub fn clear_nav_remaining(&mut self) {
+        self.nav_remaining_map.clear();
+    }
+
+    pub fn clear_host_button_clicks(&mut self) {
+        self.host_button_clicked.clear();
+    }
+
+    fn up_from_euler_deg(rot_deg: [f32; 3]) -> [f64; 3] {
+        let rx = f64::from(rot_deg[0]).to_radians();
+        let ry = f64::from(rot_deg[1]).to_radians();
+        let sp = rx.sin();
+        let cp = rx.cos();
+        [ry.sin() * sp, cp, ry.cos() * sp]
+    }
+
+    fn forward_from_euler_deg(rot_deg: [f32; 3]) -> [f64; 3] {
+        let rx = f64::from(rot_deg[0]).to_radians();
+        let ry = f64::from(rot_deg[1]).to_radians();
+        let cp = rx.cos();
+        [-ry.sin() * cp, rx.sin(), -ry.cos() * cp]
+    }
+
+    fn right_from_euler_deg(rot_deg: [f32; 3]) -> [f64; 3] {
+        let ry = f64::from(rot_deg[1]).to_radians();
+        [ry.cos(), 0.0, -ry.sin()]
+    }
+
+    fn cast_aabb_query(
+        &self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        radius: f32,
+        max_dist: f32,
+    ) -> Option<(u64, f32)> {
+        let len_sq = dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2];
+        if len_sq < 1.0e-12 || !max_dist.is_finite() || max_dist <= 0.0 {
+            return None;
+        }
+        let inv_len = len_sq.sqrt().recip();
+        let d = [dir[0] * inv_len, dir[1] * inv_len, dir[2] * inv_len];
+        let pad = radius.max(0.0);
+        let mut best: Option<(u64, f32)> = None;
+        for &(nid, bmin, bmax) in &self.host_colliders {
+            if nid == self.host_self_id && self.host_self_id != 0 {
+                continue;
+            }
+            let min = [bmin[0] - pad, bmin[1] - pad, bmin[2] - pad];
+            let max = [bmax[0] + pad, bmax[1] + pad, bmax[2] + pad];
+            let mut tmin = 0.0_f32;
+            let mut tmax = max_dist;
+            let mut hit = true;
+            for axis in 0..3 {
+                if d[axis].abs() < 1.0e-8 {
+                    if origin[axis] < min[axis] || origin[axis] > max[axis] {
+                        hit = false;
+                        break;
+                    }
+                } else {
+                    let inv = 1.0 / d[axis];
+                    let mut t1 = (min[axis] - origin[axis]) * inv;
+                    let mut t2 = (max[axis] - origin[axis]) * inv;
+                    if t1 > t2 {
+                        std::mem::swap(&mut t1, &mut t2);
+                    }
+                    tmin = tmin.max(t1);
+                    tmax = tmax.min(t2);
+                    if tmin > tmax {
+                        hit = false;
+                        break;
+                    }
+                }
+            }
+            if hit && tmin >= 0.0 && tmin <= max_dist {
+                if best.map(|(_, bd)| tmin < bd).unwrap_or(true) {
+                    best = Some((nid, tmin));
+                }
+            }
+        }
+        best
     }
 
     pub fn set_host_input(&mut self, input_x: f32, input_y: f32, pressed_mask: u64) {
@@ -691,6 +876,16 @@ impl Vm {
                     } else {
                         0
                     };
+                    let f64_at = |offset: usize| -> f64 {
+                        let v = *regs.add(base + b + offset);
+                        if v.is_f64() {
+                            v.as_f64_unchecked()
+                        } else if v.is_i32() {
+                            f64::from(v.as_i32_unchecked())
+                        } else {
+                            0.0
+                        }
+                    };
                     let f32_at = |offset: usize| -> f32 {
                         let v = *regs.add(base + b + offset);
                         if v.is_f64() {
@@ -891,6 +1086,391 @@ impl Vm {
                                 1.0
                             };
                             self.host_commands.push(HostCommand::SetAnimSpeed { node_id, speed });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::MathTan as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).tan());
+                        }
+                        x if x == HostFn::MathAtan2 as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).atan2(f64::from(f32_at(1))));
+                        }
+                        x if x == HostFn::MathAsin as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).clamp(-1.0, 1.0).asin());
+                        }
+                        x if x == HostFn::MathAcos as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).clamp(-1.0, 1.0).acos());
+                        }
+                        x if x == HostFn::MathFloor as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).floor());
+                        }
+                        x if x == HostFn::MathCeil as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).ceil());
+                        }
+                        x if x == HostFn::MathRound as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).round());
+                        }
+                        x if x == HostFn::MathMin as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).min(f64::from(f32_at(1))));
+                        }
+                        x if x == HostFn::MathMax as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).max(f64::from(f32_at(1))));
+                        }
+                        x if x == HostFn::MathClamp as u8 => {
+                            let lo = f64::from(f32_at(1));
+                            let hi = f64::from(f32_at(2));
+                            let (min_v, max_v) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).clamp(min_v, max_v));
+                        }
+                        x if x == HostFn::MathLerp as u8 => {
+                            let av = f64::from(f32_at(0));
+                            let bv = f64::from(f32_at(1));
+                            let tv = f64::from(f32_at(2));
+                            *regs.add(base + a) = Value::from_f64(av + (bv - av) * tv);
+                        }
+                        x if x == HostFn::MathPow as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).powf(f64::from(f32_at(1))));
+                        }
+                        x if x == HostFn::MathDegToRad as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).to_radians());
+                        }
+                        x if x == HostFn::MathRadToDeg as u8 => {
+                            *regs.add(base + a) = Value::from_f64(f64::from(f32_at(0)).to_degrees());
+                        }
+                        x if x == HostFn::MathSign as u8 => {
+                            let v = f64::from(f32_at(0));
+                            let s = if v > 0.0 { 1.0 } else if v < 0.0 { -1.0 } else { 0.0 };
+                            *regs.add(base + a) = Value::from_f64(s);
+                        }
+                        x if x == HostFn::MoveAndSlide as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::MoveAndSlide {
+                                node_id,
+                                dx: f32_at(1),
+                                dy: f32_at(2),
+                                dz: f32_at(3),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::IsOnFloor as u8 => {
+                            let flags = self.host_char_flags.get(&id_u64).copied().unwrap_or(0);
+                            *regs.add(base + a) = Value::from_f64(if (flags & 1) != 0 { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::IsOnWall as u8 => {
+                            let flags = self.host_char_flags.get(&id_u64).copied().unwrap_or(0);
+                            *regs.add(base + a) = Value::from_f64(if (flags & 2) != 0 { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::IsOnCeiling as u8 => {
+                            let flags = self.host_char_flags.get(&id_u64).copied().unwrap_or(0);
+                            *regs.add(base + a) = Value::from_f64(if (flags & 4) != 0 { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::ApplyForce as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::ApplyForce {
+                                node_id,
+                                fx: f32_at(1),
+                                fy: f32_at(2),
+                                fz: f32_at(3),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::ApplyTorque as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::ApplyTorque {
+                                node_id,
+                                tx: f32_at(1),
+                                ty: f32_at(2),
+                                tz: f32_at(3),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetAngularVelocity as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::SetAngularVelocity {
+                                node_id,
+                                vx: f32_at(1),
+                                vy: f32_at(2),
+                                vz: f32_at(3),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetVelX as u8 => {
+                            let v = self.host_velocities.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(v[0]));
+                        }
+                        x if x == HostFn::GetVelY as u8 => {
+                            let v = self.host_velocities.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(v[1]));
+                        }
+                        x if x == HostFn::GetVelZ as u8 => {
+                            let v = self.host_velocities.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(v[2]));
+                        }
+                        x if x == HostFn::RaycastDist as u8 => {
+                            let origin = [f32_at(0), f32_at(1), f32_at(2)];
+                            let dir = [f32_at(3), f32_at(4), f32_at(5)];
+                            let max_dist = f32_at(6);
+                            let dist = self
+                                .cast_aabb_query(origin, dir, 0.0, max_dist)
+                                .map(|(_, d)| f64::from(d))
+                                .unwrap_or(-1.0);
+                            *regs.add(base + a) = Value::from_f64(dist);
+                        }
+                        x if x == HostFn::RaycastNode as u8 => {
+                            let origin = [f32_at(0), f32_at(1), f32_at(2)];
+                            let dir = [f32_at(3), f32_at(4), f32_at(5)];
+                            let max_dist = f32_at(6);
+                            let hit_id = self
+                                .cast_aabb_query(origin, dir, 0.0, max_dist)
+                                .map(|(nid, _)| nid.min(i32::MAX as u64) as i32)
+                                .unwrap_or(0);
+                            *regs.add(base + a) = Value::from_i32(hit_id);
+                        }
+                        x if x == HostFn::SpherecastDist as u8 => {
+                            let origin = [f32_at(0), f32_at(1), f32_at(2)];
+                            let dir = [f32_at(3), f32_at(4), f32_at(5)];
+                            let radius = f32_at(6);
+                            let max_dist = f32_at(7);
+                            let dist = self
+                                .cast_aabb_query(origin, dir, radius, max_dist)
+                                .map(|(_, d)| f64::from(d))
+                                .unwrap_or(-1.0);
+                            *regs.add(base + a) = Value::from_f64(dist);
+                        }
+                        x if x == HostFn::GetRotX as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(r[0]));
+                        }
+                        x if x == HostFn::GetRotY as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(r[1]));
+                        }
+                        x if x == HostFn::GetRotZ as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(r[2]));
+                        }
+                        x if x == HostFn::GetForwardX as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::forward_from_euler_deg(r)[0]);
+                        }
+                        x if x == HostFn::GetForwardY as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::forward_from_euler_deg(r)[1]);
+                        }
+                        x if x == HostFn::GetForwardZ as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::forward_from_euler_deg(r)[2]);
+                        }
+                        x if x == HostFn::GetRightX as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::right_from_euler_deg(r)[0]);
+                        }
+                        x if x == HostFn::GetRightY as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::right_from_euler_deg(r)[1]);
+                        }
+                        x if x == HostFn::GetRightZ as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::right_from_euler_deg(r)[2]);
+                        }
+                        x if x == HostFn::FindNode as u8 => {
+                            let name = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(s)) => s.as_str(),
+                                _ => "",
+                            };
+                            let found = self
+                                .host_node_names
+                                .get(name)
+                                .copied()
+                                .unwrap_or(0)
+                                .min(i32::MAX as u64) as i32;
+                            *regs.add(base + a) = Value::from_i32(found);
+                        }
+                        x if x == HostFn::GetParent as u8 => {
+                            let parent = self
+                                .host_node_parents
+                                .get(&id_u64)
+                                .copied()
+                                .unwrap_or(0)
+                                .min(i32::MAX as u64) as i32;
+                            *regs.add(base + a) = Value::from_i32(parent);
+                        }
+                        x if x == HostFn::SetActiveCamera as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::SetActiveCamera { node_id });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetJoystickX as u8 => {
+                            let j = self.host_joysticks.get(&id_u64).copied().unwrap_or([0.0, 0.0]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(j[0]));
+                        }
+                        x if x == HostFn::GetJoystickY as u8 => {
+                            let j = self.host_joysticks.get(&id_u64).copied().unwrap_or([0.0, 0.0]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(j[1]));
+                        }
+                        x if x == HostFn::IsButtonPressed as u8 => {
+                            let p = self.host_buttons.get(&id_u64).copied().unwrap_or(false);
+                            *regs.add(base + a) = Value::from_f64(if p { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::SetUiText as u8 => {
+                            let arg1 = *regs.add(base + b + 1);
+                            let text = match arg1.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            self.host_commands.push(HostCommand::SetUiText { id: id_u64, text });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetUiColor as u8 => {
+                            let rgba = [
+                                f32_at(1).clamp(0.0, 1.0),
+                                f32_at(2).clamp(0.0, 1.0),
+                                f32_at(3).clamp(0.0, 1.0),
+                                f32_at(4).clamp(0.0, 1.0),
+                            ];
+                            self.host_commands.push(HostCommand::SetUiColor { id: id_u64, rgba });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::SetUiPos as u8 => {
+                            self.host_commands.push(HostCommand::SetUiPos {
+                                id: id_u64,
+                                x: f32_at(1),
+                                y: f32_at(2),
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::LogText as u8 => {
+                            let text = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(s)) => s.clone(),
+                                _ => String::new(),
+                            };
+                            self.host_commands.push(HostCommand::LogText { text });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetSelfId as u8 => {
+                            *regs.add(base + a) = Value::from_i32(self.host_self_id.min(i32::MAX as u64) as i32);
+                        }
+                        x if x == HostFn::SetVar as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.clone(),
+                                _ => String::new(),
+                            };
+                            let val = f64_at(1);
+                            self.host_vars.insert(key.clone(), val);
+                            self.host_commands.push(HostCommand::SetVar { key, value: val });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::GetVar as u8 => {
+                            let key = match arg0.as_handle().and_then(|h| self.heap.get(h)) {
+                                Some(ObjKind::String(st)) => st.as_str(),
+                                _ => "",
+                            };
+                            let val = self.host_vars.get(key).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(val);
+                        }
+                        x if x == HostFn::GetUpX as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::up_from_euler_deg(r)[0]);
+                        }
+                        x if x == HostFn::GetUpY as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::up_from_euler_deg(r)[1]);
+                        }
+                        x if x == HostFn::GetUpZ as u8 => {
+                            let r = self.host_rotations.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(Self::up_from_euler_deg(r)[2]);
+                        }
+                        x if x == HostFn::GetScaleX as u8 => {
+                            let sc = self.host_scales.get(&id_u64).copied().unwrap_or([1.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(sc[0]));
+                        }
+                        x if x == HostFn::GetScaleY as u8 => {
+                            let sc = self.host_scales.get(&id_u64).copied().unwrap_or([1.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(sc[1]));
+                        }
+                        x if x == HostFn::GetScaleZ as u8 => {
+                            let sc = self.host_scales.get(&id_u64).copied().unwrap_or([1.0; 3]);
+                            *regs.add(base + a) = Value::from_f64(f64::from(sc[2]));
+                        }
+                        x if x == HostFn::Dist3D as u8 => {
+                            let dx = f64_at(3) - f64_at(0);
+                            let dy = f64_at(4) - f64_at(1);
+                            let dz = f64_at(5) - f64_at(2);
+                            *regs.add(base + a) = Value::from_f64((dx * dx + dy * dy + dz * dz).sqrt());
+                        }
+                        x if x == HostFn::LookAt as u8 => {
+                            let pos = self.host_positions.get(&id_u64).copied().unwrap_or([0.0; 3]);
+                            let dx = f64_at(1) - f64::from(pos[0]);
+                            let dy = f64_at(2) - f64::from(pos[1]);
+                            let dz = f64_at(3) - f64::from(pos[2]);
+                            let horiz = (dx * dx + dz * dz).sqrt();
+                            let yaw = (-dx).atan2(-dz).to_degrees() as f32;
+                            let pitch = dy.atan2(horiz.max(1e-6)).to_degrees().clamp(-89.0, 89.0) as f32;
+                            let rot_deg = [pitch, yaw, 0.0];
+                            self.host_rotations.insert(id_u64, rot_deg);
+                            self.host_commands.push(HostCommand::SetRot { id: id_u64, rot_deg });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::IsButtonClicked as u8 => {
+                            let c = self.host_button_clicked.get(&id_u64).copied().unwrap_or(false);
+                            *regs.add(base + a) = Value::from_f64(if c { 1.0 } else { 0.0 });
+                        }
+                        x if x == HostFn::SetFov as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let fov_deg = f32_at(1).clamp(20.0, 120.0);
+                            self.host_commands.push(HostCommand::SetFov { node_id, fov_deg });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::NavMoveTo as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let x_pos = f32_at(1);
+                            let y_pos = f32_at(2);
+                            let z_pos = f32_at(3);
+                            let speed = f32_at(4);
+                            self.host_commands.push(HostCommand::NavMoveTo {
+                                node_id,
+                                x: x_pos,
+                                y: y_pos,
+                                z: z_pos,
+                                speed: if speed.is_finite() && speed > 0.0 { speed } else { 3.5 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::NavStop as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::NavStop { node_id });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::NavRemaining as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let rem = self.nav_remaining_map.get(&node_id).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(rem));
+                        }
+                        x if x == HostFn::PhysicsExplosion as u8 => {
+                            let x_p = f32_at(0);
+                            let y_p = f32_at(1);
+                            let z_p = f32_at(2);
+                            let rad = f32_at(3);
+                            let frc = f32_at(4);
+                            let lft = f32_at(5);
+                            self.host_commands.push(HostCommand::PhysicsExplosion {
+                                x: x_p,
+                                y: y_p,
+                                z: z_p,
+                                radius: if rad.is_finite() && rad > 0.1 { rad } else { 4.0 },
+                                force: if frc.is_finite() { frc } else { 10.0 },
+                                lift: if lft.is_finite() { lft } else { 2.0 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::JointSetMotor as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let target_vel = f32_at(1);
+                            let max_force = f32_at(2);
+                            self.host_commands.push(HostCommand::JointSetMotor {
+                                node_id,
+                                target_vel: if target_vel.is_finite() { target_vel } else { 0.0 },
+                                max_force: if max_force.is_finite() && max_force > 0.0 { max_force } else { 100.0 },
+                            });
                             *regs.add(base + a) = Value::NIL;
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),

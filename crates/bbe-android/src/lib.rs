@@ -21,7 +21,7 @@ use bbe_engine::gizmo::{
 };
 use bbe_engine::playtest::{
     NodeScriptAttachment, PhysicsBodyConfig, PlaytestSession, TransformSnapshot, TriggerEvent,
-    TriggerZoneConfig,
+    JointSceneConfig, TriggerZoneConfig, WaterVolumeConfig, WindZoneConfig,
 };
 use std::collections::{HashMap, HashSet};
 use bbe_engine::scene::SkyMode;
@@ -232,6 +232,30 @@ struct AudioSourceConfig {
     looping: bool,
     play_on_start: bool,
     enabled: bool,
+    position: [f32; 3],
+    spatial: bool,
+    min_distance: f32,
+    max_distance: f32,
+    rolloff_mode: u8,
+    spatial_blend: f32,
+}
+
+impl Default for AudioSourceConfig {
+    fn default() -> Self {
+        Self {
+            volume: 0.8,
+            pitch: 1.0,
+            looping: false,
+            play_on_start: false,
+            enabled: true,
+            position: [0.0, 0.0, 0.0],
+            spatial: false,
+            min_distance: 1.0,
+            max_distance: 25.0,
+            rolloff_mode: 0,
+            spatial_blend: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -308,6 +332,7 @@ struct SharedEditorScene {
     camera_nodes: HashMap<u64, CameraNodeConfig>,
     trigger_zones: HashMap<u64, TriggerZoneConfig>,
     audio_sources: HashMap<u64, AudioSourceConfig>,
+    audio_listener_pose: Option<([f32; 3], [f32; 3])>,
     pending_audio_cues: Vec<AudioCueEvent>,
     pending_console_logs: Vec<String>,
     saved_time_of_day: Option<f32>,
@@ -319,6 +344,17 @@ struct SharedEditorScene {
     pending_particle_bursts: Vec<(u32, u32)>,
     pending_scene_loads: Vec<u32>,
     pending_visibility_updates: Vec<(u32, bool)>,
+    node_metadata: Vec<(u64, String, Option<u64>)>,
+    joints: Vec<JointSceneConfig>,
+    water_volumes: Vec<WaterVolumeConfig>,
+    navmeshes: Vec<bbe_engine::NavMesh>,
+    wind_zones: Vec<WindZoneConfig>,
+    pending_ui_text_updates: Vec<(u64, String)>,
+    pending_ui_color_updates: Vec<(u64, [f32; 4])>,
+    pending_ui_pos_updates: Vec<(u64, [f32; 2])>,
+    pending_active_camera: Option<u64>,
+    pending_camera_pos_updates: Vec<(u64, [f32; 3])>,
+    pending_camera_rot_updates: Vec<(u64, [f32; 3])>,
     nodes_2d: HashMap<u64, Node2DState>,
     saved_nodes_2d: Option<HashMap<u64, Node2DState>>,
     tilemaps_2d: HashMap<u64, Tilemap2DCollider>,
@@ -349,6 +385,7 @@ impl Default for SharedEditorScene {
             camera_nodes: HashMap::new(),
             trigger_zones: HashMap::new(),
             audio_sources: HashMap::new(),
+            audio_listener_pose: None,
             pending_audio_cues: Vec::new(),
             pending_console_logs: Vec::new(),
             saved_time_of_day: None,
@@ -360,6 +397,17 @@ impl Default for SharedEditorScene {
             pending_particle_bursts: Vec::new(),
             pending_scene_loads: Vec::new(),
             pending_visibility_updates: Vec::new(),
+            node_metadata: Vec::new(),
+            joints: Vec::new(),
+            water_volumes: Vec::new(),
+            navmeshes: Vec::new(),
+            wind_zones: Vec::new(),
+            pending_ui_text_updates: Vec::new(),
+            pending_ui_color_updates: Vec::new(),
+            pending_ui_pos_updates: Vec::new(),
+            pending_active_camera: None,
+            pending_camera_pos_updates: Vec::new(),
+            pending_camera_rot_updates: Vec::new(),
             nodes_2d: HashMap::new(),
             saved_nodes_2d: None,
             tilemaps_2d: HashMap::new(),
@@ -940,6 +988,156 @@ impl SharedEditorScene {
         std::mem::take(&mut self.pending_scene_loads)
     }
 
+    pub fn dispatch_ui_joystick(&mut self, node_id: u64, x: f32, y: f32) {
+        let cmds = match self.playtest.as_mut() {
+            Some(session) => match session.set_ui_joystick(node_id, x, y) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.pending_console_logs.push(format!("[.bb] {err}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_ui_host_commands(&cmds);
+    }
+
+    pub fn dispatch_ui_button(&mut self, node_id: u64, pressed: bool, clicked: bool) {
+        let cmds = match self.playtest.as_mut() {
+            Some(session) => match session.set_ui_button(node_id, pressed, clicked) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.pending_console_logs.push(format!("[.bb] {err}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_ui_host_commands(&cmds);
+    }
+
+    pub fn dispatch_ui_touch(&mut self, node_id: u64, phase: u8, x: f32, y: f32, dx: f32, dy: f32) {
+        let touch_phase = match phase {
+            0 => bbe_engine::playtest::UiTouchPhase::Down,
+            1 => bbe_engine::playtest::UiTouchPhase::Drag,
+            _ => bbe_engine::playtest::UiTouchPhase::Up,
+        };
+        let cmds = match self.playtest.as_mut() {
+            Some(session) => match session.fire_ui_touch(node_id, touch_phase, x, y, dx, dy) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.pending_console_logs.push(format!("[.bb] {err}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        self.apply_ui_host_commands(&cmds);
+    }
+
+    fn apply_ui_host_commands(&mut self, cmds: &[HostCommand]) {
+        for cmd in cmds {
+            match *cmd {
+                HostCommand::SetPos { id, pos } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.position = pos;
+                        }
+                    }
+                    for (&nid, entry) in &mut self.non_mesh_physics_transforms {
+                        if id == 0 || nid == id {
+                            entry.0 = pos;
+                        }
+                    }
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if cam.enabled && (id == 0 || nid == id) {
+                            cam.position = pos;
+                            self.pending_camera_pos_updates.push((nid, pos));
+                        }
+                    }
+                }
+                HostCommand::SetRot { id, rot_deg } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.rotation_deg = rot_deg;
+                        }
+                    }
+                    for (&nid, entry) in &mut self.non_mesh_physics_transforms {
+                        if id == 0 || nid == id {
+                            entry.1 = rot_deg;
+                        }
+                    }
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if cam.enabled && (id == 0 || nid == id) {
+                            cam.rotation_deg = rot_deg;
+                            self.pending_camera_rot_updates.push((nid, rot_deg));
+                        }
+                    }
+                }
+                HostCommand::SetScale { id, scale } => {
+                    for obj in &mut self.params.objects {
+                        if obj.id != 0 && (id == 0 || obj.id == id) {
+                            obj.scale = [scale[0].max(0.05), scale[1].max(0.05), scale[2].max(0.05)];
+                        }
+                    }
+                }
+                HostCommand::LogValue { value } => {
+                    self.pending_console_logs.push(format!("[.bb] {:.3}", value));
+                }
+                HostCommand::LogText { ref text } => {
+                    self.pending_console_logs.push(text.clone());
+                }
+                HostCommand::SetUiText { id, ref text } => {
+                    self.pending_ui_text_updates.push((id, text.clone()));
+                }
+                HostCommand::SetUiColor { id, rgba } => {
+                    self.pending_ui_color_updates.push((id, rgba));
+                }
+                HostCommand::SetUiPos { id, x, y } => {
+                    self.pending_ui_pos_updates.push((id, [x, y]));
+                }
+                HostCommand::SetActiveCamera { node_id } => {
+                    self.pending_active_camera = if node_id == 0 { None } else { Some(u64::from(node_id)) };
+                }
+                HostCommand::SetFov { node_id, fov_deg } => {
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if node_id == 0 || nid == u64::from(node_id) {
+                            cam.fov_deg = fov_deg.clamp(20.0, 120.0);
+                        }
+                    }
+                }
+                HostCommand::SetVisible { node_id, visible } => {
+                    self.pending_visibility_updates.push((node_id, visible));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn drain_ui_text_updates(&mut self) -> Vec<(u64, String)> {
+        std::mem::take(&mut self.pending_ui_text_updates)
+    }
+
+    fn drain_ui_color_updates(&mut self) -> Vec<(u64, [f32; 4])> {
+        std::mem::take(&mut self.pending_ui_color_updates)
+    }
+
+    fn drain_ui_pos_updates(&mut self) -> Vec<(u64, [f32; 2])> {
+        std::mem::take(&mut self.pending_ui_pos_updates)
+    }
+
+    fn take_pending_active_camera(&mut self) -> Option<u64> {
+        self.pending_active_camera.take()
+    }
+
+    fn drain_camera_pos_updates(&mut self) -> Vec<(u64, [f32; 3])> {
+        std::mem::take(&mut self.pending_camera_pos_updates)
+    }
+
+    fn drain_camera_rot_updates(&mut self) -> Vec<(u64, [f32; 3])> {
+        std::mem::take(&mut self.pending_camera_rot_updates)
+    }
+
     fn drain_visibility_updates(&mut self) -> Vec<(u32, bool)> {
         std::mem::take(&mut self.pending_visibility_updates)
     }
@@ -1181,6 +1379,18 @@ impl SharedEditorScene {
                     });
                 }
             }
+            let known_ids: HashSet<u64> = snapshots.iter().map(|s| s.id).collect();
+            for (&nid, cam) in &self.camera_nodes {
+                if cam.enabled && !known_ids.contains(&nid) {
+                    snapshots.push(TransformSnapshot {
+                        id: nid,
+                        position: cam.position,
+                        rotation_deg: cam.rotation_deg,
+                        scale: [1.0, 1.0, 1.0],
+                        physics: PhysicsBodyConfig::default(),
+                    });
+                }
+            }
             for (&nid, n2) in &self.nodes_2d {
                 if n2.enabled {
                     snapshots.push(TransformSnapshot {
@@ -1202,6 +1412,17 @@ impl SharedEditorScene {
                     let triggers: Vec<TriggerZoneConfig> =
                         self.trigger_zones.values().copied().collect();
                     session.set_triggers(triggers);
+                    session.set_node_metadata(self.node_metadata.clone());
+                    session.set_joints(self.joints.clone());
+                    session.set_water_volumes(self.water_volumes.clone());
+                    session.set_navmeshes(self.navmeshes.clone());
+                    session.set_wind_zones(self.wind_zones.clone());
+                    self.pending_ui_text_updates.clear();
+                    self.pending_ui_color_updates.clear();
+                    self.pending_ui_pos_updates.clear();
+                    self.pending_active_camera = None;
+                    self.pending_camera_pos_updates.clear();
+                    self.pending_camera_rot_updates.clear();
                     self.saved_time_of_day = Some(self.params.time_of_day_hours);
                     let attachments: Vec<NodeScriptAttachment> = self
                         .node_scripts
@@ -1228,11 +1449,28 @@ impl SharedEditorScene {
                     self.pending_particle_bursts.clear();
                     self.pending_scene_loads.clear();
                     self.pending_visibility_updates.clear();
+                    let (listener_pos, listener_fwd) = self.audio_listener_pose.unwrap_or_else(|| {
+                        let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
+                        (p, [0.0, 0.0, -1.0])
+                    });
                     for (&nid, src) in &self.audio_sources {
                         if src.enabled && src.play_on_start {
+                            let spatial_mult = if src.spatial {
+                                bbe_engine::compute_spatial_volume(
+                                    listener_pos,
+                                    listener_fwd,
+                                    src.position,
+                                    src.min_distance,
+                                    src.max_distance,
+                                    src.rolloff_mode,
+                                    src.spatial_blend,
+                                )
+                            } else {
+                                1.0
+                            };
                             self.pending_audio_cues.push(AudioCueEvent {
                                 sound_id: nid as u32,
-                                volume: src.volume,
+                                volume: (src.volume * spatial_mult).clamp(0.0, 1.0),
                                 pitch: src.pitch,
                                 looping: src.looping,
                             });
@@ -1312,9 +1550,15 @@ impl SharedEditorScene {
                             obj.position = pos;
                         }
                     }
+                    for (&nid, entry) in &mut self.non_mesh_physics_transforms {
+                        if id == 0 || nid == id {
+                            entry.0 = pos;
+                        }
+                    }
                     for (&nid, cam) in &mut self.camera_nodes {
                         if cam.enabled && (id == 0 || nid == id) {
                             cam.position = pos;
+                            self.pending_camera_pos_updates.push((nid, pos));
                         }
                     }
                     for (&nid, n2) in &mut self.nodes_2d {
@@ -1352,9 +1596,15 @@ impl SharedEditorScene {
                             obj.rotation_deg = rot_deg;
                         }
                     }
+                    for (&nid, entry) in &mut self.non_mesh_physics_transforms {
+                        if id == 0 || nid == id {
+                            entry.1 = rot_deg;
+                        }
+                    }
                     for (&nid, cam) in &mut self.camera_nodes {
                         if cam.enabled && (id == 0 || nid == id) {
                             cam.rotation_deg = rot_deg;
+                            self.pending_camera_rot_updates.push((nid, rot_deg));
                         }
                     }
                     for (&nid, n2) in &mut self.nodes_2d {
@@ -1391,8 +1641,27 @@ impl SharedEditorScene {
                         .get(&(sound_id as u64))
                         .copied()
                         .filter(|a| a.enabled);
+                    let (listener_pos, listener_fwd) = self.audio_listener_pose.unwrap_or_else(|| {
+                        let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
+                        (p, [0.0, 0.0, -1.0])
+                    });
                     let (volume, pitch, looping) = match src {
-                        Some(a) => (a.volume, a.pitch, a.looping),
+                        Some(a) => {
+                            let spatial_mult = if a.spatial {
+                                bbe_engine::compute_spatial_volume(
+                                    listener_pos,
+                                    listener_fwd,
+                                    a.position,
+                                    a.min_distance,
+                                    a.max_distance,
+                                    a.rolloff_mode,
+                                    a.spatial_blend,
+                                )
+                            } else {
+                                1.0
+                            };
+                            ((a.volume * spatial_mult).clamp(0.0, 1.0), a.pitch, a.looping)
+                        }
                         None => (0.85, 1.0, false),
                     };
                     self.pending_audio_cues.push(AudioCueEvent {
@@ -1444,9 +1713,40 @@ impl SharedEditorScene {
                     }
                     self.pending_visibility_updates.push((node_id, visible));
                 }
+                HostCommand::LogText { ref text } => {
+                    self.pending_console_logs.push(text.clone());
+                }
+                HostCommand::SetUiText { id, ref text } => {
+                    self.pending_ui_text_updates.push((id, text.clone()));
+                }
+                HostCommand::SetUiColor { id, rgba } => {
+                    self.pending_ui_color_updates.push((id, rgba));
+                }
+                HostCommand::SetUiPos { id, x, y } => {
+                    self.pending_ui_pos_updates.push((id, [x, y]));
+                }
+                HostCommand::SetActiveCamera { node_id } => {
+                    self.pending_active_camera = if node_id == 0 { None } else { Some(u64::from(node_id)) };
+                }
                 HostCommand::PlayAnim { .. }
                 | HostCommand::StopAnim { .. }
-                | HostCommand::SetAnimSpeed { .. } => {}
+                | HostCommand::SetAnimSpeed { .. }
+                | HostCommand::MoveAndSlide { .. }
+                | HostCommand::ApplyForce { .. }
+                | HostCommand::ApplyTorque { .. }
+                | HostCommand::SetAngularVelocity { .. }
+                | HostCommand::SetVar { .. }
+                | HostCommand::NavMoveTo { .. }
+                | HostCommand::NavStop { .. }
+                | HostCommand::PhysicsExplosion { .. }
+                | HostCommand::JointSetMotor { .. } => {}
+                HostCommand::SetFov { node_id, fov_deg } => {
+                    for (&nid, cam) in &mut self.camera_nodes {
+                        if node_id == 0 || nid == u64::from(node_id) {
+                            cam.fov_deg = fov_deg.clamp(20.0, 120.0);
+                        }
+                    }
+                }
             }
         }
     }
@@ -2832,6 +3132,7 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_upsertAudioSource<
                     looping,
                     play_on_start,
                     enabled,
+                    ..crate::AudioSourceConfig::default()
                 },
             );
         }
@@ -3464,12 +3765,18 @@ mod tests {
         scene.params.selected_node_id = picked;
         scene.params.gizmo_mode = 1;
         let vp = bbe_core::Mat4::from_cols_array_2d(&scene.params.view_proj_matrix(scene.aspect));
-        let clip = vp * bbe_core::Vec4::new(0.7, 0.5, 0.0, 1.0);
+        let clip0 = vp * bbe_core::Vec4::new(0.0, 0.5, 0.0, 1.0);
+        let clip = vp * bbe_core::Vec4::new(0.55, 0.5, 0.0, 1.0);
+        let nx0 = (clip0.x / clip0.w) * 0.5 + 0.5;
+        let ny0 = (1.0 - (clip0.y / clip0.w)) * 0.5;
         let nx = (clip.x / clip.w) * 0.5 + 0.5;
         let ny = (1.0 - (clip.y / clip.w)) * 0.5;
+        let d_len = ((nx - nx0).hypot(ny - ny0)).max(1e-4);
+        let step_x = 0.08 * (nx - nx0) / d_len;
+        let step_y = 0.08 * (ny - ny0) / d_len;
         let axis = scene.start_drag(nx, ny);
         assert_eq!(axis, 1);
-        let moved = scene.move_drag(nx + 0.08, ny);
+        let moved = scene.move_drag(nx + step_x, ny + step_y);
         let vals = moved.expect("gizmo drag should return updated TRS");
         assert!(vals[0] > 0.1);
         scene.end_drag();
@@ -3696,6 +4003,7 @@ on repeat(dt) {
                 looping: false,
                 play_on_start: true,
                 enabled: true,
+                ..crate::AudioSourceConfig::default()
             },
         );
 

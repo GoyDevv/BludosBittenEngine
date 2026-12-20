@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Bbe.Launch" parent="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen">
+        <item name="android:windowBackground">@drawable/bg_launch_obsidian</item>
+        <item name="android:statusBarColor">@color/bbe_obsidian_bg</item>
+        <item name="android:navigationBarColor">@color/bbe_obsidian_bg</item>
+        <item name="android:windowSplashScreenBackground">@color/bbe_obsidian_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_launcher_foreground</item>
+    </style>
+</resources>

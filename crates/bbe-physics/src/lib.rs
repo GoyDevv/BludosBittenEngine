@@ -1,12 +1,19 @@
 #![deny(warnings)]
 
 use bbe_core::{Quat, Vec3};
+use rapier3d::control::{
+    CharacterAutostep, CharacterCollision, CharacterLength, KinematicCharacterController,
+};
 use rapier3d::math::{Pose, Rotation, Vector};
+use rapier3d::parry::query::ShapeCastOptions;
+use rapier3d::parry::utils::Array2;
 use rapier3d::pipeline::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
-    CollisionEvent, CollisionEventFlags, Group, InteractionGroups, InteractionTestMode,
-    LockedAxes, QueryFilter, Ray, RigidBodyBuilder, RigidBodyHandle, SharedShape,
+    CollisionEvent, CollisionEventFlags, FixedJointBuilder, GenericJoint, Group,
+    ImpulseJointHandle, InteractionGroups, InteractionTestMode, JointAxis, LockedAxes, PrismaticJointBuilder,
+    QueryFilter, Ray, RevoluteJointBuilder, RigidBodyBuilder, RigidBodyHandle, SharedShape,
+    SphericalJointBuilder, SpringJointBuilder,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
@@ -16,6 +23,228 @@ pub struct BodyHandle(RigidBodyHandle);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ColliderId(ColliderHandle);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct JointHandle(ImpulseJointHandle);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CharacterShapeDesc {
+    Capsule { radius: f32, height: f32 },
+    Sphere { radius: f32 },
+    Cylinder { radius: f32, height: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMoveConfig {
+    pub shape: CharacterShapeDesc,
+    pub max_slope_deg: f32,
+    pub step_height: f32,
+    pub ground_snap: bool,
+    pub offset: f32,
+    pub collision_layer: u32,
+    pub collision_mask: u32,
+    pub character_mass: f32,
+}
+
+impl Default for CharacterMoveConfig {
+    fn default() -> Self {
+        Self {
+            shape: CharacterShapeDesc::Capsule {
+                radius: 0.35,
+                height: 1.8,
+            },
+            max_slope_deg: 45.0,
+            step_height: 0.35,
+            ground_snap: true,
+            offset: 0.01,
+            collision_layer: 1,
+            collision_mask: u32::MAX,
+            character_mass: 70.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterMoveResult {
+    pub translation: Vec3,
+    pub grounded: bool,
+    pub on_wall: bool,
+    pub on_ceiling: bool,
+    pub sliding_down_slope: bool,
+    pub floor_normal: Vec3,
+    pub ground_body: Option<BodyHandle>,
+    pub ground_node_id: Option<u64>,
+    pub ground_velocity: Vec3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharacterControllerState {
+    pub vertical_velocity: f32,
+    pub coyote_time: f32,
+    pub jump_buffer_time: f32,
+    pub time_since_grounded: f32,
+    pub jump_buffer_remaining: f32,
+    pub carry_platform_velocity: bool,
+    pub last_ground_velocity: Vec3,
+    pub jumped_this_step: bool,
+}
+
+impl Default for CharacterControllerState {
+    fn default() -> Self {
+        Self {
+            vertical_velocity: 0.0,
+            coyote_time: 0.12,
+            jump_buffer_time: 0.12,
+            time_since_grounded: 999.0,
+            jump_buffer_remaining: 0.0,
+            carry_platform_velocity: true,
+            last_ground_velocity: Vec3::ZERO,
+            jumped_this_step: false,
+        }
+    }
+}
+
+impl CharacterControllerState {
+    pub fn reset(&mut self) {
+        self.vertical_velocity = 0.0;
+        self.time_since_grounded = 999.0;
+        self.jump_buffer_remaining = 0.0;
+        self.last_ground_velocity = Vec3::ZERO;
+        self.jumped_this_step = false;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_feel(
+        &mut self,
+        world: &mut PhysicsWorld,
+        body: BodyHandle,
+        dt: f32,
+        horizontal_velocity: Vec3,
+        jump_pressed: bool,
+        jump_speed: f32,
+        gravity_y: f32,
+        config: &CharacterMoveConfig,
+    ) -> CharacterMoveResult {
+        self.jumped_this_step = false;
+        let dt_safe = if dt.is_finite() && dt > 0.0 {
+            dt.min(0.1)
+        } else {
+            return CharacterMoveResult {
+                translation: Vec3::ZERO,
+                grounded: false,
+                on_wall: false,
+                on_ceiling: false,
+                sliding_down_slope: false,
+                floor_normal: Vec3::Y,
+                ground_body: None,
+                ground_node_id: None,
+                ground_velocity: Vec3::ZERO,
+            };
+        };
+
+        if jump_pressed {
+            self.jump_buffer_remaining = self.jump_buffer_time.max(0.0);
+        } else {
+            self.jump_buffer_remaining = (self.jump_buffer_remaining - dt_safe).max(0.0);
+        }
+
+        let can_coyote = self.time_since_grounded <= self.coyote_time.max(0.0);
+        if self.jump_buffer_remaining > 0.0 && can_coyote {
+            self.vertical_velocity = jump_speed.max(0.0);
+            self.time_since_grounded = self.coyote_time + 1.0;
+            self.jump_buffer_remaining = 0.0;
+            self.jumped_this_step = true;
+        } else {
+            self.vertical_velocity += gravity_y * dt_safe;
+        }
+
+        let platform_carry = if self.carry_platform_velocity && self.time_since_grounded <= dt_safe * 1.5 {
+            self.last_ground_velocity
+        } else {
+            Vec3::ZERO
+        };
+
+        let desired = Vec3::new(
+            horizontal_velocity.x + platform_carry.x,
+            self.vertical_velocity + platform_carry.y.min(0.0),
+            horizontal_velocity.z + platform_carry.z,
+        ) * dt_safe;
+
+        let res = world.move_character(body, dt_safe, desired, config);
+
+        if res.grounded && !self.jumped_this_step {
+            self.time_since_grounded = 0.0;
+            if self.vertical_velocity < 0.0 {
+                self.vertical_velocity = -0.1;
+            }
+            self.last_ground_velocity = res.ground_velocity;
+        } else {
+            self.time_since_grounded += dt_safe;
+            if self.time_since_grounded > self.coyote_time {
+                self.last_ground_velocity = Vec3::ZERO;
+            }
+        }
+
+        if res.on_ceiling && self.vertical_velocity > 0.0 {
+            self.vertical_velocity = 0.0;
+        }
+
+        res
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PhysicsMaterialPreset {
+    Default,
+    Ice,
+    Rubber,
+    Wood,
+    Metal,
+    Concrete,
+    Mud,
+}
+
+impl PhysicsMaterialPreset {
+    pub fn properties(self) -> (f32, f32, f32) {
+        match self {
+            Self::Default => (0.5, 0.0, 1.0),
+            Self::Ice => (0.04, 0.05, 0.92),
+            Self::Rubber => (0.95, 0.82, 1.15),
+            Self::Wood => (0.48, 0.15, 0.65),
+            Self::Metal => (0.32, 0.25, 7.8),
+            Self::Concrete => (0.78, 0.05, 2.4),
+            Self::Mud => (0.92, 0.0, 1.6),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JointDescKind {
+    Fixed,
+    Hinge { axis: Vec3, limits: Option<[f32; 2]> },
+    Ball,
+    Slider { axis: Vec3, limits: Option<[f32; 2]> },
+    Spring { rest_length: f32, stiffness: f32, damping: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JointDesc {
+    pub kind: JointDescKind,
+    pub local_anchor1: Vec3,
+    pub local_anchor2: Vec3,
+    pub contacts_enabled: bool,
+    pub breakable: bool,
+    pub break_force: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeCastHitInfo {
+    pub body: Option<BodyHandle>,
+    pub node_id: Option<u64>,
+    pub distance: f32,
+    pub point: Vec3,
+    pub normal: Vec3,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BodyType {
@@ -129,6 +358,12 @@ pub enum ColliderShape {
     Compound {
         shapes: Vec<(Vec3, Quat, ColliderShape)>,
     },
+    Heightfield {
+        nrows: usize,
+        ncols: usize,
+        heights: Vec<f32>,
+        scale: Vec3,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +427,23 @@ impl ColliderDesc {
     pub fn compound(shapes: Vec<(Vec3, Quat, ColliderShape)>) -> Self {
         Self::new(ColliderShape::Compound { shapes })
     }
+
+    pub fn heightfield(nrows: usize, ncols: usize, heights: Vec<f32>, scale: Vec3) -> Self {
+        Self::new(ColliderShape::Heightfield {
+            nrows,
+            ncols,
+            heights,
+            scale,
+        })
+    }
+
+    pub fn with_material_preset(mut self, preset: PhysicsMaterialPreset) -> Self {
+        let (friction, restitution, density) = preset.properties();
+        self.friction = friction;
+        self.restitution = restitution;
+        self.density = density;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -223,6 +475,7 @@ pub struct PhysicsWorld {
     body_to_node: HashMap<RigidBodyHandle, u64>,
     collider_to_body: HashMap<ColliderHandle, RigidBodyHandle>,
     sensor_colliders: HashSet<ColliderHandle>,
+    breakable_joints: Vec<(ImpulseJointHandle, RigidBodyHandle, RigidBodyHandle, f32)>,
 }
 
 impl Default for PhysicsWorld {
@@ -255,6 +508,7 @@ impl PhysicsWorld {
             body_to_node: HashMap::new(),
             collider_to_body: HashMap::new(),
             sensor_colliders: HashSet::new(),
+            breakable_joints: Vec::new(),
         }
     }
 
@@ -471,16 +725,27 @@ impl PhysicsWorld {
             }
             ColliderShape::Compound { shapes } => {
                 let mut parts: Vec<(Pose, SharedShape)> = Vec::with_capacity(shapes.len());
-                for (pos, rot, sub_shape) in &shapes {
-                    if let Some(shared) = build_shared_shape(sub_shape) {
-                        let pose = Pose::from_parts(to_rapier_vec(*pos), to_rapier_rot(*rot));
-                        parts.push((pose, shared));
-                    }
-                }
+                flatten_compound_parts(Pose::IDENTITY, &shapes, &mut parts, 0);
                 if !parts.is_empty() {
                     ColliderBuilder::compound(parts)
                 } else {
                     ColliderBuilder::cuboid(0.5, 0.5, 0.5)
+                }
+            }
+            ColliderShape::Heightfield {
+                nrows,
+                ncols,
+                heights,
+                scale,
+            } => {
+                if let Some(shared) = build_heightfield_shape(nrows, ncols, &heights, scale) {
+                    ColliderBuilder::new(shared)
+                } else {
+                    ColliderBuilder::cuboid(
+                        (scale.x.abs() * 0.5).max(0.5),
+                        0.25,
+                        (scale.z.abs() * 0.5).max(0.5),
+                    )
                 }
             }
         };
@@ -730,6 +995,7 @@ impl PhysicsWorld {
         while self.accumulator + 1e-6 >= self.fixed_dt && steps < self.max_substeps {
             self.inner.integration_parameters.dt = self.fixed_dt;
             self.inner.step_with_events(&(), &self.event_collector);
+            self.check_breakable_joints();
             self.accumulator = (self.accumulator - self.fixed_dt).max(0.0);
             steps += 1;
             self.queries_dirty = false;
@@ -820,6 +1086,552 @@ impl PhysicsWorld {
             point,
             normal: from_rapier_vec(intersection.normal),
         })
+    }
+
+    pub fn body_handle_for_node(&self, node_id: u64) -> Option<BodyHandle> {
+        self.node_to_body.get(&node_id).copied()
+    }
+
+    pub fn linear_velocity(&self, handle: BodyHandle) -> Option<Vec3> {
+        self.inner
+            .bodies
+            .get(handle.0)
+            .map(|b| from_rapier_vec(b.linvel()))
+    }
+
+    pub fn angular_velocity(&self, handle: BodyHandle) -> Option<Vec3> {
+        self.inner
+            .bodies
+            .get(handle.0)
+            .map(|b| from_rapier_vec(b.angvel()))
+    }
+
+    pub fn raycast_excluding_node(
+        &mut self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+        exclude_node_id: Option<u64>,
+        collision_mask: u32,
+    ) -> Option<(RaycastHit, Option<u64>)> {
+        if !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
+        let dir_norm = direction.try_normalize()?;
+        if !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        self.sync_queries();
+        let ray = Ray::new(to_rapier_vec(origin), to_rapier_vec(dir_norm));
+        let mut filter = QueryFilter::default()
+            .exclude_sensors()
+            .groups(InteractionGroups::new(
+                Group::ALL,
+                Group::from_bits_truncate(collision_mask),
+                InteractionTestMode::And,
+            ));
+        if let Some(ex_id) = exclude_node_id {
+            if let Some(bh) = self.node_to_body.get(&ex_id) {
+                filter = filter.exclude_rigid_body(bh.0);
+            }
+        }
+        let (collider_handle, intersection) =
+            self.inner
+                .cast_ray_and_get_normal(&ray, max_distance, true, filter)?;
+        let parent_body = self
+            .inner
+            .colliders
+            .get(collider_handle)
+            .and_then(|c| c.parent())
+            .map(BodyHandle);
+        let hit_node = parent_body.and_then(|bh| self.body_to_node.get(&bh.0).copied());
+        let distance = intersection.time_of_impact;
+        let point = origin + dir_norm * distance;
+        Some((
+            RaycastHit {
+                body: parent_body,
+                collider: ColliderId(collider_handle),
+                distance,
+                point,
+                normal: from_rapier_vec(intersection.normal),
+            },
+            hit_node,
+        ))
+    }
+
+    pub fn cast_sphere(
+        &mut self,
+        origin: Vec3,
+        direction: Vec3,
+        radius: f32,
+        max_distance: f32,
+        exclude_node_id: Option<u64>,
+        collision_mask: u32,
+    ) -> Option<ShapeCastHitInfo> {
+        if !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
+        let dir_norm = direction.try_normalize()?;
+        let rad = sanitize_pos(radius, 0.25);
+        if !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        self.sync_queries();
+        let shape = SharedShape::ball(rad);
+        let pose = Pose::from_translation(to_rapier_vec(origin));
+        let vel = to_rapier_vec(dir_norm);
+        let options = ShapeCastOptions {
+            max_time_of_impact: max_distance,
+            target_distance: 0.0,
+            stop_at_penetration: true,
+            compute_impact_geometry_on_penetration: true,
+        };
+        let mut filter = QueryFilter::default()
+            .exclude_sensors()
+            .groups(InteractionGroups::new(
+                Group::ALL,
+                Group::from_bits_truncate(collision_mask),
+                InteractionTestMode::And,
+            ));
+        if let Some(ex_id) = exclude_node_id {
+            if let Some(bh) = self.node_to_body.get(&ex_id) {
+                filter = filter.exclude_rigid_body(bh.0);
+            }
+        }
+        let (collider_handle, hit) =
+            self.inner
+                .cast_shape(&pose, vel, shape.as_ref(), options, filter)?;
+        let parent_body = self
+            .inner
+            .colliders
+            .get(collider_handle)
+            .and_then(|c| c.parent())
+            .map(BodyHandle);
+        let node_id = parent_body.and_then(|bh| self.body_to_node.get(&bh.0).copied());
+        Some(ShapeCastHitInfo {
+            body: parent_body,
+            node_id,
+            distance: hit.time_of_impact,
+            point: from_rapier_vec(hit.witness1),
+            normal: from_rapier_vec(hit.normal1),
+        })
+    }
+
+    pub fn move_character(
+        &mut self,
+        body_handle: BodyHandle,
+        dt: f32,
+        desired_translation: Vec3,
+        config: &CharacterMoveConfig,
+    ) -> CharacterMoveResult {
+        let zero = CharacterMoveResult {
+            translation: Vec3::ZERO,
+            grounded: false,
+            on_wall: false,
+            on_ceiling: false,
+            sliding_down_slope: false,
+            floor_normal: Vec3::Y,
+            ground_body: None,
+            ground_node_id: None,
+            ground_velocity: Vec3::ZERO,
+        };
+        if !desired_translation.is_finite() || !dt.is_finite() || dt <= 0.0 {
+            return zero;
+        }
+        self.sync_queries();
+        let Some(body_pose) = self.inner.bodies.get(body_handle.0).map(|b| *b.position()) else {
+            return zero;
+        };
+        let shape = match config.shape {
+            CharacterShapeDesc::Sphere { radius } => SharedShape::ball(sanitize_pos(radius, 0.35)),
+            CharacterShapeDesc::Capsule { radius, height } => {
+                let r = sanitize_pos(radius, 0.35);
+                let half_h = ((sanitize_pos(height, 1.8) - 2.0 * r) * 0.5).max(0.01);
+                SharedShape::capsule_y(half_h, r)
+            }
+            CharacterShapeDesc::Cylinder { radius, height } => {
+                let r = sanitize_pos(radius, 0.35);
+                let half_h = (sanitize_pos(height, 1.8) * 0.5).max(0.01);
+                SharedShape::cylinder(half_h, r)
+            }
+        };
+        let slope_rad = config.max_slope_deg.clamp(1.0, 89.0).to_radians();
+        let mut controller = KinematicCharacterController {
+            up: Vector::Y,
+            offset: CharacterLength::Absolute(config.offset.clamp(0.002, 0.1)),
+            slide: true,
+            max_slope_climb_angle: slope_rad,
+            min_slope_slide_angle: slope_rad,
+            autostep: if config.step_height > 0.005 {
+                Some(CharacterAutostep {
+                    max_height: CharacterLength::Absolute(config.step_height.clamp(0.01, 2.0)),
+                    min_width: CharacterLength::Absolute(0.12),
+                    include_dynamic_bodies: false,
+                })
+            } else {
+                None
+            },
+            snap_to_ground: if config.ground_snap {
+                Some(CharacterLength::Absolute(0.25))
+            } else {
+                None
+            },
+            normal_nudge_factor: 1.0e-4,
+        };
+        if desired_translation.y > 0.001 {
+            controller.snap_to_ground = None;
+        }
+        let filter = QueryFilter::default()
+            .exclude_rigid_body(body_handle.0)
+            .exclude_sensors()
+            .groups(InteractionGroups::new(
+                Group::from_bits_truncate(config.collision_layer),
+                Group::from_bits_truncate(config.collision_mask),
+                InteractionTestMode::And,
+            ));
+        let mut collisions: Vec<CharacterCollision> = Vec::new();
+        let effective = {
+            let queries = self.inner.query_pipeline_with_filter(filter);
+            controller.move_shape(
+                dt,
+                &queries,
+                shape.as_ref(),
+                &body_pose,
+                to_rapier_vec(desired_translation),
+                |col| collisions.push(col),
+            )
+        };
+        if !collisions.is_empty() {
+            let mut queries_mut = self.inner.broad_phase.as_query_pipeline_mut(
+                self.inner.narrow_phase.query_dispatcher(),
+                &mut self.inner.bodies,
+                &mut self.inner.colliders,
+                filter,
+            );
+            controller.solve_character_collision_impulses(
+                dt,
+                &mut queries_mut,
+                shape.as_ref(),
+                sanitize_pos(config.character_mass, 70.0),
+                collisions.iter(),
+            );
+        }
+        let mut on_wall = false;
+        let mut on_ceiling = false;
+        let mut floor_normal = Vec3::Y;
+        let mut ground_body: Option<BodyHandle> = None;
+        let mut ground_node_id: Option<u64> = None;
+        let mut ground_velocity = Vec3::ZERO;
+        let cos_slope = slope_rad.cos();
+        for col in &collisions {
+            let n = from_rapier_vec(col.hit.normal1);
+            if n.y >= cos_slope {
+                floor_normal = n;
+                if let Some(collider) = self.inner.colliders.get(col.handle) {
+                    if let Some(parent_rb) = collider.parent() {
+                        let bh = BodyHandle(parent_rb);
+                        ground_body = Some(bh);
+                        ground_node_id = self.body_to_node.get(&parent_rb).copied();
+                        if let Some(rb) = self.inner.bodies.get(parent_rb) {
+                            ground_velocity = from_rapier_vec(rb.linvel());
+                        }
+                    }
+                }
+            } else if n.y <= -0.5 {
+                on_ceiling = true;
+            } else {
+                on_wall = true;
+            }
+        }
+        let applied = from_rapier_vec(effective.translation);
+        let new_pos = from_rapier_vec(body_pose.translation) + applied;
+        if effective.grounded && ground_body.is_none() {
+            let probe_dist = match config.shape {
+                CharacterShapeDesc::Sphere { radius } => sanitize_pos(radius, 0.35) + 0.35,
+                CharacterShapeDesc::Capsule { height, .. }
+                | CharacterShapeDesc::Cylinder { height, .. } => {
+                    sanitize_pos(height, 1.8) * 0.5 + 0.35
+                }
+            };
+            let ray = Ray::new(to_rapier_vec(new_pos), Vector::new(0.0, -1.0, 0.0));
+            let queries = self.inner.query_pipeline_with_filter(filter);
+            if let Some((col_handle, hit)) = queries.cast_ray_and_get_normal(&ray, probe_dist, true) {
+                let n = from_rapier_vec(hit.normal);
+                if n.y >= cos_slope {
+                    floor_normal = n;
+                }
+                if let Some(collider) = self.inner.colliders.get(col_handle) {
+                    if let Some(parent_rb) = collider.parent() {
+                        ground_body = Some(BodyHandle(parent_rb));
+                        ground_node_id = self.body_to_node.get(&parent_rb).copied();
+                        if let Some(rb) = self.inner.bodies.get(parent_rb) {
+                            ground_velocity = from_rapier_vec(rb.linvel());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(body) = self.inner.bodies.get_mut(body_handle.0) {
+            body.set_next_kinematic_translation(to_rapier_vec(new_pos));
+            body.set_translation(to_rapier_vec(new_pos), true);
+        }
+        self.queries_dirty = true;
+        CharacterMoveResult {
+            translation: applied,
+            grounded: effective.grounded,
+            on_wall,
+            on_ceiling,
+            sliding_down_slope: effective.is_sliding_down_slope,
+            floor_normal,
+            ground_body,
+            ground_node_id,
+            ground_velocity,
+        }
+    }
+
+    pub fn add_joint(
+        &mut self,
+        body1: BodyHandle,
+        body2: BodyHandle,
+        desc: &JointDesc,
+    ) -> JointHandle {
+        let a1 = to_rapier_vec(desc.local_anchor1);
+        let a2 = to_rapier_vec(desc.local_anchor2);
+        let joint: GenericJoint = match desc.kind {
+            JointDescKind::Fixed => FixedJointBuilder::new()
+                .local_anchor1(a1)
+                .local_anchor2(a2)
+                .contacts_enabled(desc.contacts_enabled)
+                .build()
+                .into(),
+            JointDescKind::Hinge { axis, limits } => {
+                let ax = axis.try_normalize().unwrap_or(Vec3::Y);
+                let mut b = RevoluteJointBuilder::new(to_rapier_vec(ax))
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .contacts_enabled(desc.contacts_enabled);
+                if let Some([lo, hi]) = limits {
+                    b = b.limits([lo.to_radians(), hi.to_radians()]);
+                }
+                b.build().into()
+            }
+            JointDescKind::Ball => SphericalJointBuilder::new()
+                .local_anchor1(a1)
+                .local_anchor2(a2)
+                .contacts_enabled(desc.contacts_enabled)
+                .build()
+                .into(),
+            JointDescKind::Slider { axis, limits } => {
+                let ax = axis.try_normalize().unwrap_or(Vec3::X);
+                let mut b = PrismaticJointBuilder::new(to_rapier_vec(ax))
+                    .local_anchor1(a1)
+                    .local_anchor2(a2)
+                    .contacts_enabled(desc.contacts_enabled);
+                if let Some([lo, hi]) = limits {
+                    b = b.limits([lo, hi]);
+                }
+                b.build().into()
+            }
+            JointDescKind::Spring {
+                rest_length,
+                stiffness,
+                damping,
+            } => SpringJointBuilder::new(
+                sanitize_nonneg(rest_length),
+                sanitize_nonneg(stiffness),
+                sanitize_nonneg(damping),
+            )
+            .local_anchor1(a1)
+            .local_anchor2(a2)
+            .contacts_enabled(desc.contacts_enabled)
+            .build()
+            .into(),
+        };
+        let handle = self.inner.insert_impulse_joint(body1.0, body2.0, joint);
+        if desc.breakable && desc.break_force > 0.0 {
+            self.breakable_joints
+                .push((handle, body1.0, body2.0, desc.break_force));
+        }
+        JointHandle(handle)
+    }
+
+    pub fn remove_joint(&mut self, handle: JointHandle) {
+        let _ = self.inner.remove_impulse_joint(handle.0);
+        self.breakable_joints.retain(|(h, _, _, _)| *h != handle.0);
+    }
+
+    pub fn set_hinge_motor_velocity(
+        &mut self,
+        handle: JointHandle,
+        target_vel_rad_s: f32,
+        damping: f32,
+        max_force: f32,
+    ) -> bool {
+        let Some(joint) = self.inner.impulse_joints.get_mut(handle.0, true) else {
+            return false;
+        };
+        let vel = if target_vel_rad_s.is_finite() { target_vel_rad_s } else { 0.0 };
+        joint.data.set_motor_velocity(JointAxis::AngX, vel, sanitize_nonneg(damping));
+        if max_force.is_finite() && max_force > 0.0 {
+            joint.data.set_motor_max_force(JointAxis::AngX, max_force);
+        }
+        true
+    }
+
+    pub fn set_hinge_motor_position(
+        &mut self,
+        handle: JointHandle,
+        target_angle_rad: f32,
+        stiffness: f32,
+        damping: f32,
+        max_force: f32,
+    ) -> bool {
+        let Some(joint) = self.inner.impulse_joints.get_mut(handle.0, true) else {
+            return false;
+        };
+        let pos = if target_angle_rad.is_finite() { target_angle_rad } else { 0.0 };
+        joint.data.set_motor_position(
+            JointAxis::AngX,
+            pos,
+            sanitize_nonneg(stiffness),
+            sanitize_nonneg(damping),
+        );
+        if max_force.is_finite() && max_force > 0.0 {
+            joint.data.set_motor_max_force(JointAxis::AngX, max_force);
+        }
+        true
+    }
+
+    pub fn set_slider_motor_velocity(
+        &mut self,
+        handle: JointHandle,
+        target_vel: f32,
+        damping: f32,
+        max_force: f32,
+    ) -> bool {
+        let Some(joint) = self.inner.impulse_joints.get_mut(handle.0, true) else {
+            return false;
+        };
+        let vel = if target_vel.is_finite() { target_vel } else { 0.0 };
+        joint.data.set_motor_velocity(JointAxis::LinX, vel, sanitize_nonneg(damping));
+        if max_force.is_finite() && max_force > 0.0 {
+            joint.data.set_motor_max_force(JointAxis::LinX, max_force);
+        }
+        true
+    }
+
+    pub fn set_slider_motor_position(
+        &mut self,
+        handle: JointHandle,
+        target_pos: f32,
+        stiffness: f32,
+        damping: f32,
+        max_force: f32,
+    ) -> bool {
+        let Some(joint) = self.inner.impulse_joints.get_mut(handle.0, true) else {
+            return false;
+        };
+        let pos = if target_pos.is_finite() { target_pos } else { 0.0 };
+        joint.data.set_motor_position(
+            JointAxis::LinX,
+            pos,
+            sanitize_nonneg(stiffness),
+            sanitize_nonneg(damping),
+        );
+        if max_force.is_finite() && max_force > 0.0 {
+            joint.data.set_motor_max_force(JointAxis::LinX, max_force);
+        }
+        true
+    }
+
+    pub fn overlap_sphere(
+        &mut self,
+        center: Vec3,
+        radius: f32,
+        collision_mask: u32,
+    ) -> Vec<(BodyHandle, Option<u64>)> {
+        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+            return Vec::new();
+        }
+        self.sync_queries();
+        let shape = SharedShape::ball(radius.max(0.01));
+        let pose = Pose::from_translation(to_rapier_vec(center));
+        let filter = QueryFilter::default().groups(InteractionGroups::new(
+            Group::ALL,
+            Group::from_bits_truncate(collision_mask),
+            InteractionTestMode::And,
+        ));
+        let queries = self.inner.query_pipeline_with_filter(filter);
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for (col_handle, _) in queries.intersect_shape(pose, shape.as_ref()) {
+            if let Some(col) = self.inner.colliders.get(col_handle) {
+                if let Some(parent_rb) = col.parent() {
+                    if seen.insert(parent_rb) {
+                        let node_id = self.body_to_node.get(&parent_rb).copied();
+                        out.push((BodyHandle(parent_rb), node_id));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn apply_explosion_impulse(
+        &mut self,
+        center: Vec3,
+        radius: f32,
+        max_impulse: f32,
+        upward_lift: f32,
+        collision_mask: u32,
+    ) -> usize {
+        if !center.is_finite() || !radius.is_finite() || radius <= 0.0 || !max_impulse.is_finite() {
+            return 0;
+        }
+        let bodies = self.overlap_sphere(center, radius, collision_mask);
+        let mut affected = 0usize;
+        for (bh, _) in bodies {
+            let Some(rb) = self.inner.bodies.get_mut(bh.0) else {
+                continue;
+            };
+            if !rb.is_dynamic() {
+                continue;
+            }
+            let pos = from_rapier_vec(rb.translation());
+            let delta = pos - center;
+            let dist = delta.length();
+            let falloff = (1.0 - (dist / radius).clamp(0.0, 1.0)).max(0.0);
+            if falloff <= 1e-4 {
+                continue;
+            }
+            let dir = if dist > 1e-4 { delta / dist } else { Vec3::Y };
+            let impulse = (dir * max_impulse + Vec3::Y * upward_lift) * falloff;
+            rb.apply_impulse(to_rapier_vec(impulse), true);
+            affected += 1;
+        }
+        affected
+    }
+
+    fn check_breakable_joints(&mut self) {
+        if self.breakable_joints.is_empty() {
+            return;
+        }
+        let inv_dt = 1.0 / self.fixed_dt.max(1e-4);
+        let mut to_break = Vec::new();
+        for &(jh, b1, b2, break_force) in &self.breakable_joints {
+            if let (Some(rb1), Some(rb2)) = (self.inner.bodies.get(b1), self.inner.bodies.get(b2)) {
+                let rel_v = from_rapier_vec(rb1.linvel()) - from_rapier_vec(rb2.linvel());
+                let eff_mass = rb1.mass().max(rb2.mass()).max(1.0);
+                let est_force = rel_v.length() * eff_mass * inv_dt;
+                if est_force > break_force {
+                    to_break.push(jh);
+                }
+            }
+        }
+        for jh in to_break {
+            let _ = self.inner.remove_impulse_joint(jh);
+            self.breakable_joints.retain(|(h, _, _, _)| *h != jh);
+        }
     }
 }
 
@@ -951,16 +1763,88 @@ fn build_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
         }
         ColliderShape::Compound { shapes } => {
             let mut parts: Vec<(Pose, SharedShape)> = Vec::with_capacity(shapes.len());
-            for (pos, rot, sub) in shapes {
-                if let Some(shared) = build_shared_shape(sub) {
-                    let pose = Pose::from_parts(to_rapier_vec(*pos), to_rapier_rot(*rot));
-                    parts.push((pose, shared));
-                }
-            }
+            flatten_compound_parts(Pose::IDENTITY, shapes, &mut parts, 0);
             if parts.is_empty() {
                 None
             } else {
                 Some(SharedShape::compound(parts))
+            }
+        }
+        ColliderShape::Heightfield {
+            nrows,
+            ncols,
+            heights,
+            scale,
+        } => build_heightfield_shape(*nrows, *ncols, heights, *scale),
+    }
+}
+
+fn build_heightfield_shape(
+    nrows: usize,
+    ncols: usize,
+    heights: &[f32],
+    scale: Vec3,
+) -> Option<SharedShape> {
+    if nrows < 2
+        || ncols < 2
+        || heights.len() != nrows.saturating_mul(ncols)
+        || !scale.x.is_finite()
+        || !scale.y.is_finite()
+        || !scale.z.is_finite()
+        || scale.x.abs() <= 1e-4
+        || scale.z.abs() <= 1e-4
+    {
+        return None;
+    }
+    let sx = scale.x.abs();
+    let sy = scale.y.abs().max(1e-4);
+    let sz = scale.z.abs();
+    let arr = Array2::from_fn(nrows, ncols, |r, c| {
+        let h = heights[r * ncols + c];
+        if h.is_finite() { h } else { 0.0 }
+    });
+    Some(SharedShape::heightfield(arr, Vector::new(sx, sy, sz)))
+}
+
+fn flatten_compound_parts(
+    parent_pose: Pose,
+    shapes: &[(Vec3, Quat, ColliderShape)],
+    out: &mut Vec<(Pose, SharedShape)>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    for (pos, rot, sub) in shapes {
+        let local_pose = Pose::from_parts(to_rapier_vec(*pos), to_rapier_rot(*rot));
+        let world_pose = parent_pose * local_pose;
+        match sub {
+            ColliderShape::Compound { shapes: nested } => {
+                flatten_compound_parts(world_pose, nested, out, depth + 1);
+            }
+            ColliderShape::TriMesh { vertices, .. } => {
+                let rapier_pts: Vec<_> = vertices
+                    .iter()
+                    .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+                    .map(|p| to_rapier_vec(Vec3::from_array(*p)))
+                    .collect();
+                if let Some(hull) = (rapier_pts.len() >= 4)
+                    .then(|| SharedShape::convex_hull(&rapier_pts))
+                    .flatten()
+                {
+                    out.push((world_pose, hull));
+                } else if !vertices.is_empty() {
+                    let (center, half) = aabb_bounds_from_points(vertices);
+                    let offset_pose = world_pose * Pose::from_parts(to_rapier_vec(center), to_rapier_rot(Quat::IDENTITY));
+                    out.push((offset_pose, SharedShape::cuboid(half.x, half.y, half.z)));
+                }
+            }
+            other => {
+                if let Some(shared) = build_shared_shape(other) {
+                    if shared.as_composite_shape().is_none() {
+                        out.push((world_pose, shared));
+                    }
+                }
             }
         }
     }
@@ -1769,6 +2653,33 @@ mod tests {
             RigidBodyDesc::fixed(Vec3::new(5.0, 0.0, 0.0)),
             ColliderDesc::compound(vec![]),
         );
+        let nested_trimesh_compound = ColliderDesc::compound(vec![
+            (
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ColliderShape::TriMesh {
+                    vertices: vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                    indices: vec![[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+                },
+            ),
+            (
+                Vec3::new(1.0, 0.0, 0.0),
+                Quat::IDENTITY,
+                ColliderShape::Compound {
+                    shapes: vec![(
+                        Vec3::new(0.0, 0.5, 0.0),
+                        Quat::IDENTITY,
+                        ColliderShape::Sphere { radius: 0.25 },
+                    )],
+                },
+            ),
+        ]);
+        world.add_body_with_collider(RigidBodyDesc::fixed(Vec3::new(5.0, 0.0, 0.0)), nested_trimesh_compound);
     }
 
     #[test]
@@ -2031,5 +2942,198 @@ mod tests {
             .expect("expected unfiltered raycast hit");
         assert_eq!(hit_unfiltered.body, Some(layer2_body));
         assert_eq!(hit_unfiltered.collider, layer2_col);
+    }
+
+    #[test]
+    fn character_controller_moves_slides_and_reports_grounded() {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        let floor = world.add_body(RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)));
+        world.add_collider(
+            floor,
+            ColliderDesc::new(ColliderShape::Box {
+                half_extents: Vec3::new(20.0, 0.5, 20.0),
+            }),
+        );
+        let wall = world.add_body(RigidBodyDesc::fixed(Vec3::new(3.0, 1.0, 0.0)));
+        world.add_collider(
+            wall,
+            ColliderDesc::new(ColliderShape::Box {
+                half_extents: Vec3::new(0.5, 2.0, 5.0),
+            }),
+        );
+        let mut char_desc = RigidBodyDesc::fixed(Vec3::new(0.0, 1.0, 0.0));
+        char_desc.body_type = BodyType::KinematicPositionBased;
+        let ch = world.add_body(char_desc);
+        let cfg = CharacterMoveConfig::default();
+
+        let res = world.move_character(ch, 1.0 / 60.0, Vec3::new(0.0, -0.5, 0.0), &cfg);
+        assert!(res.grounded);
+
+        let res_wall = world.move_character(ch, 1.0 / 60.0, Vec3::new(5.0, 0.0, 1.0), &cfg);
+        assert!(res_wall.on_wall);
+        assert!(res_wall.translation.x < 2.6);
+        assert!(res_wall.translation.z > 0.5);
+    }
+
+    #[test]
+    fn joints_fixed_hinge_spring_and_breakable_work() {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        let anchor = world.add_body(RigidBodyDesc::fixed(Vec3::new(0.0, 5.0, 0.0)));
+        let bob = world.add_body(RigidBodyDesc::dynamic(Vec3::new(0.0, 3.0, 0.0)));
+        world.add_collider(bob, ColliderDesc::new(ColliderShape::Sphere { radius: 0.4 }));
+        let jh = world.add_joint(
+            anchor,
+            bob,
+            &JointDesc {
+                kind: JointDescKind::Spring {
+                    rest_length: 2.0,
+                    stiffness: 120.0,
+                    damping: 5.0,
+                },
+                local_anchor1: Vec3::ZERO,
+                local_anchor2: Vec3::ZERO,
+                contacts_enabled: false,
+                breakable: false,
+                break_force: 0.0,
+            },
+        );
+        for _ in 0..30 {
+            world.step(1.0 / 60.0);
+        }
+        let pos = world.body_transform(bob).unwrap().position;
+        assert!(pos.y > 1.0);
+        world.remove_joint(jh);
+    }
+
+    #[test]
+    fn spherecast_hits_box_and_respects_exclude_node() {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        let b1 = world.add_body(RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 0.0)));
+        world.bind_node_id(10, b1);
+        world.add_collider(
+            b1,
+            ColliderDesc::new(ColliderShape::Box {
+                half_extents: Vec3::new(0.5, 0.5, 0.5),
+            }),
+        );
+        let b2 = world.add_body(RigidBodyDesc::fixed(Vec3::new(0.0, 0.0, 5.0)));
+        world.bind_node_id(20, b2);
+        world.add_collider(
+            b2,
+            ColliderDesc::new(ColliderShape::Box {
+                half_extents: Vec3::new(1.0, 1.0, 1.0),
+            }),
+        );
+        let hit = world
+            .cast_sphere(Vec3::ZERO, Vec3::Z, 0.25, 10.0, Some(10), u32::MAX)
+            .expect("should hit b2");
+        assert_eq!(hit.node_id, Some(20));
+        assert!(hit.distance > 3.5 && hit.distance < 4.5);
+    }
+
+    #[test]
+    fn heightfield_collider_supports_falling_sphere() {
+        let mut world = PhysicsWorld::default();
+        let grid = 9usize;
+        let heights = vec![0.5_f32; grid * grid];
+        let terrain_body = RigidBodyDesc::fixed(Vec3::ZERO);
+        let terrain_col = ColliderDesc::heightfield(grid, grid, heights, Vec3::new(32.0, 4.0, 32.0));
+        let _ = world.add_body_with_collider(terrain_body, terrain_col);
+
+        let (ball, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 5.0, 0.0)),
+            ColliderDesc::sphere(0.5),
+        );
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+        let tf = world.body_transform(ball).expect("ball transform");
+        assert!(tf.position.y > 2.0 && tf.position.y < 3.2, "ball y={}", tf.position.y);
+    }
+
+    #[test]
+    fn material_presets_set_distinct_friction_and_restitution() {
+        let ice = ColliderDesc::sphere(0.5).with_material_preset(PhysicsMaterialPreset::Ice);
+        let rubber = ColliderDesc::sphere(0.5).with_material_preset(PhysicsMaterialPreset::Rubber);
+        assert!(ice.friction < 0.1);
+        assert!(rubber.friction > 0.8 && rubber.restitution > 0.7);
+    }
+
+    #[test]
+    fn character_controller_state_supports_coyote_jump_and_platform_carry() {
+        let mut world = PhysicsWorld::default();
+        let (platform, _) = world.add_body_with_collider(
+            RigidBodyDesc::kinematic_velocity(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(4.0, 0.5, 4.0)),
+        );
+        world.bind_node_id(99, platform);
+        world.set_linear_velocity(platform, Vec3::new(3.0, 0.0, 0.0));
+
+        let (player, _) = world.add_body_with_collider(
+            RigidBodyDesc::kinematic_position(Vec3::new(0.0, 0.95, 0.0)),
+            ColliderDesc::capsule_y(0.55, 0.35),
+        );
+        let cfg = CharacterMoveConfig::default();
+        let mut state = CharacterControllerState::default();
+
+        let r1 = state.step_with_feel(&mut world, player, 1.0 / 60.0, Vec3::ZERO, false, 6.0, -9.81, &cfg);
+        assert!(r1.grounded);
+        assert_eq!(r1.ground_node_id, Some(99));
+        assert!((r1.ground_velocity.x - 3.0).abs() < 1e-3);
+
+        let r2 = state.step_with_feel(&mut world, player, 1.0 / 60.0, Vec3::ZERO, false, 6.0, -9.81, &cfg);
+        assert!(r2.translation.x > 0.03);
+
+        state.time_since_grounded = 0.08;
+        let _r3 = state.step_with_feel(&mut world, player, 1.0 / 60.0, Vec3::ZERO, true, 6.0, -9.81, &cfg);
+        assert!(state.jumped_this_step);
+        assert!(state.vertical_velocity > 5.0);
+    }
+
+    #[test]
+    fn hinge_motor_and_explosion_impulse_drive_dynamic_bodies() {
+        let mut world = PhysicsWorld::new(Vec3::ZERO, 1.0 / 60.0);
+        let (anchor, _) = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::ZERO),
+            ColliderDesc::sphere(0.2),
+        );
+        let (arm, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(1.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(0.5, 0.1, 0.1)),
+        );
+        let joint = world.add_joint(
+            anchor,
+            arm,
+            &JointDesc {
+                kind: JointDescKind::Hinge {
+                    axis: Vec3::Y,
+                    limits: None,
+                },
+                local_anchor1: Vec3::ZERO,
+                local_anchor2: Vec3::new(-1.0, 0.0, 0.0),
+                contacts_enabled: false,
+                breakable: false,
+                break_force: 0.0,
+            },
+        );
+        assert!(world.set_hinge_motor_velocity(joint, 4.0, 2.0, 100.0));
+        for _ in 0..30 {
+            world.step(1.0 / 60.0);
+        }
+        let ang_v = world.angular_velocity(arm).expect("arm ang vel");
+        assert!(ang_v.length() > 0.2);
+
+        let (crate_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(10.0, 0.0, 0.0)),
+            ColliderDesc::cuboid(Vec3::new(0.5, 0.5, 0.5)),
+        );
+        world.bind_node_id(77, crate_body);
+        let hits = world.overlap_sphere(Vec3::new(9.0, 0.0, 0.0), 3.0, u32::MAX);
+        assert!(hits.iter().any(|&(_, nid)| nid == Some(77)));
+
+        let affected = world.apply_explosion_impulse(Vec3::new(9.0, 0.0, 0.0), 3.0, 15.0, 4.0, u32::MAX);
+        assert!(affected >= 1);
+        let lv = world.linear_velocity(crate_body).expect("crate vel");
+        assert!(lv.x > 1.0 && lv.y > 0.5);
     }
 }

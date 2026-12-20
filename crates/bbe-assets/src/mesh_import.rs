@@ -170,6 +170,11 @@ pub struct ImportedBone {
     pub translation: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
+    pub raw_local_translation: [f32; 3],
+    pub raw_local_rotation_deg: [f32; 3],
+    pub raw_local_scale: [f32; 3],
+    pub parent_prefix_matrix: [f32; 16],
+    pub rest_local_matrix: [f32; 16],
     pub length: f32,
     pub inverse_bind_matrix: [f32; 16],
 }
@@ -183,6 +188,11 @@ impl Default for ImportedBone {
             translation: [0.0; 3],
             rotation_deg: [0.0; 3],
             scale: [1.0; 3],
+            raw_local_translation: [0.0; 3],
+            raw_local_rotation_deg: [0.0; 3],
+            raw_local_scale: [1.0; 3],
+            parent_prefix_matrix: Mat4::IDENTITY.to_cols_array(),
+            rest_local_matrix: Mat4::IDENTITY.to_cols_array(),
             length: 0.0,
             inverse_bind_matrix: [
                 1.0, 0.0, 0.0, 0.0,
@@ -198,6 +208,7 @@ impl Default for ImportedBone {
 pub struct ImportedSkeleton {
     pub name: String,
     pub bones: Vec<ImportedBone>,
+    pub parent_source_node: Option<usize>,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
@@ -218,6 +229,9 @@ pub struct ImportedAnimChannel {
     pub duration_secs: f32,
     pub times: Vec<f32>,
     pub values: Vec<[f32; 3]>,
+    pub rotations: Vec<[f32; 4]>,
+    pub in_tangents: Vec<[f32; 4]>,
+    pub out_tangents: Vec<[f32; 4]>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -231,12 +245,14 @@ pub struct ImportedAnimationClip {
 pub struct ImportedSceneNode {
     pub name: String,
     pub parent: Option<usize>,
+    pub parent_bone: Option<(usize, usize)>,
     pub translation: [f32; 3],
     pub rotation_deg: [f32; 3],
     pub scale: [f32; 3],
     pub submesh_indices: Vec<usize>,
     pub light_index: Option<usize>,
     pub skin_index: Option<usize>,
+    pub source_node_index: Option<usize>,
     pub custom_properties: BTreeMap<String, String>,
 }
 
@@ -245,12 +261,14 @@ impl Default for ImportedSceneNode {
         Self {
             name: String::new(),
             parent: None,
+            parent_bone: None,
             translation: [0.0; 3],
             rotation_deg: [0.0; 3],
             scale: [1.0; 3],
             submesh_indices: Vec::new(),
             light_index: None,
             skin_index: None,
+            source_node_index: None,
             custom_properties: BTreeMap::new(),
         }
     }
@@ -999,8 +1017,14 @@ pub fn load_glb_bytes(bytes: &[u8]) -> Result<ImportedMesh, String> {
 }
 
 pub fn load_glb_scene_bytes(bytes: &[u8], root_name: &str) -> Result<ImportedScene, String> {
-    let (root, buffers) = parse_glb_to_json_and_buffers(bytes)?;
-    load_gltf_scene_document(&root, &buffers, None, root_name, &mut |_, _| {})
+    match crate::gltf_backend::load_glb_scene_bytes_v2(bytes, root_name, &mut |_, _| {}) {
+        Ok(scene) => Ok(scene),
+        Err(ref e) if e == "FALLBACK_LEGACY" => {
+            let (root, buffers) = parse_glb_to_json_and_buffers(bytes)?;
+            load_gltf_scene_document(&root, &buffers, None, root_name, &mut |_, _| {})
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn load_gltf_str(src: &str, base_dir: Option<&Path>) -> Result<ImportedMesh, String> {
@@ -1013,8 +1037,14 @@ pub fn load_gltf_scene_str(
     base_dir: Option<&Path>,
     root_name: &str,
 ) -> Result<ImportedScene, String> {
-    let (root, buffers) = parse_gltf_to_json_and_buffers(src, base_dir)?;
-    load_gltf_scene_document(&root, &buffers, base_dir, root_name, &mut |_, _| {})
+    match crate::gltf_backend::load_gltf_scene_str_v2(src, base_dir, root_name, &mut |_, _| {}) {
+        Ok(scene) => Ok(scene),
+        Err(ref e) if e == "FALLBACK_LEGACY" => {
+            let (root, buffers) = parse_gltf_to_json_and_buffers(src, base_dir)?;
+            load_gltf_scene_document(&root, &buffers, base_dir, root_name, &mut |_, _| {})
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub fn load_gltf_file(path: &Path) -> Result<ImportedMesh, String> {
@@ -1115,16 +1145,28 @@ pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read GLB file: {e}"))?;
             on_progress(0.30, "Parsing GLB document");
-            let (root, buffers) = parse_glb_to_json_and_buffers(&bytes)?;
-            load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+            match crate::gltf_backend::load_glb_scene_bytes_v2(&bytes, &root_name, &mut on_progress) {
+                Ok(scene) => scene,
+                Err(ref e) if e == "FALLBACK_LEGACY" => {
+                    let (root, buffers) = parse_glb_to_json_and_buffers(&bytes)?;
+                    load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+                }
+                Err(e) => return Err(e),
+            }
         }
         "gltf" => {
             on_progress(0.15, "Reading glTF file");
             let src = std::fs::read_to_string(path)
                 .map_err(|e| format!("failed to read glTF file: {e}"))?;
             on_progress(0.30, "Parsing glTF document");
-            let (root, buffers) = parse_gltf_to_json_and_buffers(&src, path.parent())?;
-            load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+            match crate::gltf_backend::load_gltf_scene_str_v2(&src, path.parent(), &root_name, &mut on_progress) {
+                Ok(scene) => scene,
+                Err(ref e) if e == "FALLBACK_LEGACY" => {
+                    let (root, buffers) = parse_gltf_to_json_and_buffers(&src, path.parent())?;
+                    load_gltf_scene_document(&root, &buffers, path.parent(), &root_name, &mut on_progress)?
+                }
+                Err(e) => return Err(e),
+            }
         }
         "obj" => {
             on_progress(0.15, "Reading OBJ file");
@@ -1138,7 +1180,9 @@ pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("failed to read FBX file: {e}"))?;
             on_progress(0.50, "Parsing FBX scene");
-            match crate::fbx_scene::load_fbx_scene_bytes(&bytes, path.parent()) {
+            match crate::ufbx_backend::load_fbx_scene_bytes_v2(&bytes, path.parent(), &root_name)
+                .or_else(|_| crate::fbx_scene::load_fbx_scene_bytes(&bytes, path.parent()))
+            {
                 Ok(mut fbx_scene) => {
                     if fbx_scene.root_name.is_empty() || fbx_scene.root_name == "Model" {
                         fbx_scene.root_name = root_name;
@@ -1195,7 +1239,7 @@ pub fn load_model_scene_with_progress<F: FnMut(f32, &str)>(
     Ok(scene)
 }
 
-fn compute_scene_root_normalization(
+pub(crate) fn compute_scene_root_normalization(
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
     has_bounds: bool,
@@ -2019,7 +2063,7 @@ fn estimate_gltf_counts(meshes: &[JsonValue], accessors: &[AccessorDef]) -> (usi
     (verts, indices)
 }
 
-fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
+pub(crate) fn euler_yxz_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
     (Quat::from_rotation_y(rot_deg[1].to_radians())
         * Quat::from_rotation_x(rot_deg[0].to_radians())
         * Quat::from_rotation_z(rot_deg[2].to_radians()))
@@ -2063,7 +2107,7 @@ fn apply_texture_transform(uvs: &mut [[f32; 2]], tf: TextureTransform) {
     }
 }
 
-fn recenter_scene_submesh_pivots(
+pub(crate) fn recenter_scene_submesh_pivots(
     nodes: &mut [ImportedSceneNode],
     submeshes: &mut [ImportedSubMesh],
 ) {
@@ -2076,15 +2120,42 @@ fn recenter_scene_submesh_pivots(
         }
     }
 
+    let mut under_bone = vec![false; nodes.len()];
+    for (node_idx, node) in nodes.iter().enumerate() {
+        if node.parent_bone.is_some() {
+            under_bone[node_idx] = true;
+        } else {
+            let mut cur = node.parent;
+            let mut depth = 0usize;
+            while let Some(p) = cur {
+                if p >= nodes.len() || depth > 256 {
+                    break;
+                }
+                if nodes[p].parent_bone.is_some() {
+                    under_bone[node_idx] = true;
+                    break;
+                }
+                cur = nodes[p].parent;
+                depth += 1;
+            }
+        }
+    }
+
     let mut referenced = vec![false; submeshes.len()];
     let mut can_absorb_into_node = vec![true; submeshes.len()];
+    let mut bone_attached_submesh = vec![false; submeshes.len()];
     for (node_idx, node) in nodes.iter().enumerate() {
-        let single_leaf =
-            !has_children[node_idx] && node.submesh_indices.len() == 1 && node.light_index.is_none();
+        let single_leaf = !has_children[node_idx]
+            && !under_bone[node_idx]
+            && node.submesh_indices.len() == 1
+            && node.light_index.is_none();
         for &si in &node.submesh_indices {
             if si < submeshes.len() {
                 referenced[si] = true;
-                if !single_leaf {
+                if under_bone[node_idx] {
+                    bone_attached_submesh[si] = true;
+                    can_absorb_into_node[si] = false;
+                } else if !single_leaf {
                     can_absorb_into_node[si] = false;
                 }
             }
@@ -2096,8 +2167,12 @@ fn recenter_scene_submesh_pivots(
         }
     }
 
-    for sub in submeshes.iter_mut() {
-        if sub.mesh.positions.is_empty() {
+    for (si, sub) in submeshes.iter_mut().enumerate() {
+        if sub.mesh.positions.is_empty()
+            || !sub.mesh.skin_joints.is_empty()
+            || !sub.mesh.bind_positions.is_empty()
+            || bone_attached_submesh[si]
+        {
             sub.pivot_offset = [0.0, 0.0, 0.0];
             continue;
         }
@@ -2151,7 +2226,22 @@ fn recenter_scene_submesh_pivots(
     }
 }
 
-fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
+pub fn slerp_euler_yxz_deg(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let qa = (Quat::from_rotation_y(a[1].to_radians())
+        * Quat::from_rotation_x(a[0].to_radians())
+        * Quat::from_rotation_z(a[2].to_radians()))
+    .normalize();
+    let mut qb = (Quat::from_rotation_y(b[1].to_radians())
+        * Quat::from_rotation_x(b[0].to_radians())
+        * Quat::from_rotation_z(b[2].to_radians()))
+    .normalize();
+    if qa.dot(qb) < 0.0 {
+        qb = -qb;
+    }
+    quat_to_euler_yxz_deg(qa.slerp(qb, t.clamp(0.0, 1.0)).normalize())
+}
+
+pub fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
     let n = if q.length_squared() > 1e-12 {
         q.normalize()
     } else {
@@ -2174,7 +2264,7 @@ fn quat_to_euler_yxz_deg(q: Quat) -> [f32; 3] {
     [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()]
 }
 
-fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
+pub(crate) fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     let translation = [mat.w_axis.x, mat.w_axis.y, mat.w_axis.z];
     let mut c0 = mat.x_axis.truncate();
     let c1 = mat.y_axis.truncate();
@@ -2206,8 +2296,10 @@ fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     } else {
         r0.cross(r1).normalize_or_zero()
     };
+    let mut neg_z = false;
     if r0.cross(r1).dot(r2) < 0.0 {
         r2 = -r2;
+        neg_z = true;
     }
     let rot_q = Quat::from_mat3(&Mat3::from_cols(r0, r1, r2)).normalize();
     let rotation_deg = quat_to_euler_yxz_deg(rot_q);
@@ -2224,7 +2316,8 @@ fn decompose_mat4_trs_yxz_deg(mat: Mat4) -> ([f32; 3], [f32; 3], [f32; 3]) {
     };
     let c2_len = c2.length();
     let sz = if c2_len > 1e-8 {
-        if sz_orth > 1e-8 { sz_orth } else { c2_len }
+        let mag = if sz_orth > 1e-8 { sz_orth } else { c2_len };
+        if neg_z { -mag } else { mag }
     } else {
         0.0
     };
@@ -2967,9 +3060,11 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
     let mut imported_skeletons = Vec::new();
 
     let mut skin_joint_nodes = HashSet::new();
-    for s in &skins {
-        for &ji in &s.joints {
+    let mut joint_node_to_bone: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (si, s) in skins.iter().enumerate() {
+        for (bi, &ji) in s.joints.iter().enumerate() {
             skin_joint_nodes.insert(ji);
+            joint_node_to_bone.entry(ji).or_insert((si, bi));
         }
     }
     if let Some(skins_arr) = root.get_array("skins") {
@@ -2990,11 +3085,13 @@ fn load_gltf_scene_document<F: FnMut(f32, &str)>(
             traverse_gltf_scene_node(
                 root_idx,
                 None,
+                None,
                 Mat4::IDENTITY,
                 nodes_arr,
                 meshes,
                 &skins,
                 &skin_joint_nodes,
+                &joint_node_to_bone,
                 &subtree_has_content,
                 &node_worlds,
                 &accessors,
@@ -3145,11 +3242,13 @@ fn compute_gltf_subtree_has_content(
 fn traverse_gltf_scene_node(
     gltf_node_idx: usize,
     parent_scene_node: Option<usize>,
+    parent_bone: Option<(usize, usize)>,
     parent_world: Mat4,
     nodes_arr: &[JsonValue],
     meshes: &[JsonValue],
     skins: &[SkinDef],
     skin_joint_nodes: &HashSet<usize>,
+    joint_node_to_bone: &HashMap<usize, (usize, usize)>,
     subtree_has_content: &[bool],
     node_worlds: &[Mat4],
     accessors: &[AccessorDef],
@@ -3240,6 +3339,91 @@ fn traverse_gltf_scene_node(
         .and_then(|lp| lp.get_usize("light"))
         .and_then(|raw_idx| light_index_map.get(raw_idx).copied().flatten());
 
+    let node_skin_index = node.get_usize("skin").filter(|&si| si < skins.len());
+
+    if let Some((si, bi)) = joint_node_to_bone.get(&gltf_node_idx).copied() {
+        if is_skinned {
+            out_nodes.push(ImportedSceneNode {
+                name: node_name.clone(),
+                parent: None,
+                parent_bone: None,
+                translation: [0.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                submesh_indices,
+                light_index: None,
+                skin_index: node_skin_index,
+                source_node_index: Some(gltf_node_idx),
+                custom_properties: custom_properties.clone(),
+                ..Default::default()
+            });
+            if light_index.is_some() {
+                out_nodes.push(ImportedSceneNode {
+                    name: node_name,
+                    parent: None,
+                    parent_bone: Some((si, bi)),
+                    translation: [0.0, 0.0, 0.0],
+                    rotation_deg: [0.0, 0.0, 0.0],
+                    scale: [1.0, 1.0, 1.0],
+                    submesh_indices: Vec::new(),
+                    light_index,
+                    skin_index: None,
+                    source_node_index: Some(gltf_node_idx),
+                    custom_properties,
+                    ..Default::default()
+                });
+            }
+        } else if !submesh_indices.is_empty() || light_index.is_some() {
+            out_nodes.push(ImportedSceneNode {
+                name: node_name,
+                parent: None,
+                parent_bone: Some((si, bi)),
+                translation: [0.0, 0.0, 0.0],
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                submesh_indices,
+                light_index,
+                skin_index: None,
+                source_node_index: Some(gltf_node_idx),
+                custom_properties,
+                ..Default::default()
+            });
+        }
+        if let Some(children) = node.get_array("children") {
+            for child_val in children {
+                if let Some(child_idx) = child_val.as_usize() {
+                    traverse_gltf_scene_node(
+                        child_idx,
+                        None,
+                        Some((si, bi)),
+                        world,
+                        nodes_arr,
+                        meshes,
+                        skins,
+                        skin_joint_nodes,
+                        joint_node_to_bone,
+                        subtree_has_content,
+                        node_worlds,
+                        accessors,
+                        buffer_views,
+                        buffers,
+                        materials,
+                        light_index_map,
+                        submeshes,
+                        mesh_to_submeshes,
+                        out_nodes,
+                        scene_min,
+                        scene_max,
+                        has_bounds,
+                        warnings,
+                        depth + 1,
+                    )?;
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let has_children = node
         .get_array("children")
         .map(|c| !c.is_empty())
@@ -3253,18 +3437,25 @@ fn traverse_gltf_scene_node(
         None
     };
 
-    let node_skin_index = node.get_usize("skin").filter(|&si| si < skins.len());
+    let effective_parent_bone = if parent_scene_node.is_some() {
+        None
+    } else {
+        parent_bone
+    };
+
     let my_scene_idx = if is_skinned && !has_children && light_index.is_none() {
         let idx = out_nodes.len();
         out_nodes.push(ImportedSceneNode {
             name: node_name,
             parent: skinned_parent,
+            parent_bone: None,
             translation: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             submesh_indices,
             light_index: None,
             skin_index: node_skin_index,
+            source_node_index: Some(gltf_node_idx),
             custom_properties,
             ..Default::default()
         });
@@ -3274,24 +3465,28 @@ fn traverse_gltf_scene_node(
         out_nodes.push(ImportedSceneNode {
             name: node_name.clone(),
             parent: parent_scene_node,
+            parent_bone: effective_parent_bone,
             translation,
             rotation_deg,
             scale,
             submesh_indices: Vec::new(),
             light_index,
             skin_index: None,
+            source_node_index: Some(gltf_node_idx),
             custom_properties: custom_properties.clone(),
             ..Default::default()
         });
         out_nodes.push(ImportedSceneNode {
             name: node_name,
             parent: skinned_parent,
+            parent_bone: None,
             translation: [0.0, 0.0, 0.0],
             rotation_deg: [0.0, 0.0, 0.0],
             scale: [1.0, 1.0, 1.0],
             submesh_indices,
             light_index: None,
             skin_index: node_skin_index,
+            source_node_index: Some(gltf_node_idx),
             custom_properties,
             ..Default::default()
         });
@@ -3301,12 +3496,14 @@ fn traverse_gltf_scene_node(
         out_nodes.push(ImportedSceneNode {
             name: node_name,
             parent: parent_scene_node,
+            parent_bone: effective_parent_bone,
             translation,
             rotation_deg,
             scale,
             submesh_indices,
             light_index,
             skin_index: None,
+            source_node_index: Some(gltf_node_idx),
             custom_properties,
             ..Default::default()
         });
@@ -3319,11 +3516,13 @@ fn traverse_gltf_scene_node(
                 traverse_gltf_scene_node(
                     child_idx,
                     Some(my_scene_idx),
+                    None,
                     world,
                     nodes_arr,
                     meshes,
                     skins,
                     skin_joint_nodes,
+                    joint_node_to_bone,
                     subtree_has_content,
                     node_worlds,
                     accessors,
@@ -3617,6 +3816,7 @@ fn emit_gltf_mesh_submeshes(
                         weights1.as_deref(),
                         skin,
                         node_worlds,
+                        false,
                     );
                     let (ibm_positions, ibm_normals) = transform_bind_vertices_to_ibm_space(
                         raw_bind_positions,
@@ -4041,6 +4241,7 @@ fn emit_gltf_mesh(
                         weights1.as_deref(),
                         skin,
                         node_worlds,
+                        false,
                     );
                     let (ibm_positions, ibm_normals) = transform_bind_vertices_to_ibm_space(
                         raw_bind_positions,
@@ -4092,7 +4293,7 @@ fn emit_gltf_mesh(
     Ok(())
 }
 
-fn expand_gltf_primitive_indices(mode: u32, raw: &[u32]) -> Vec<u32> {
+pub(crate) fn expand_gltf_primitive_indices(mode: u32, raw: &[u32]) -> Vec<u32> {
     match mode {
         4 => {
             let count = (raw.len() / 3) * 3;
@@ -4162,9 +4363,12 @@ struct AccessorDef {
 }
 
 #[derive(Clone, Debug)]
-struct SkinDef {
-    joints: Vec<usize>,
-    inverse_bind_matrices: Vec<Mat4>,
+pub(crate) struct SkinDef {
+    pub(crate) joints: Vec<usize>,
+    pub(crate) inverse_bind_matrices: Vec<Mat4>,
+    pub(crate) joint_children: Vec<Vec<usize>>,
+    pub(crate) shared_bind_correction: Option<(Vec3, Vec3)>,
+    pub(crate) fallback_bind_correction: Option<(Vec3, Vec3)>,
 }
 
 fn fill_gltf_node_world(
@@ -4303,29 +4507,48 @@ fn build_imported_skeletons(
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("Bone_{bi}"));
             let world_m = node_worlds.get(ni).copied().unwrap_or(Mat4::IDENTITY);
-            let local_m = if let Some(pbi) = parent_bones[bi] {
-                let p_world = node_worlds.get(skin.joints[pbi]).copied().unwrap_or(Mat4::IDENTITY);
+            let (raw_t, raw_r, raw_s, _) = nodes_arr
+                .get(ni)
+                .map(gltf_node_trs_and_matrix)
+                .unwrap_or(([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [1.0, 1.0, 1.0], Mat4::IDENTITY));
+            let direct_parent = gltf_parent.get(ni).copied().flatten();
+            let (local_m, parent_prefix_mat) = if let Some(pbi) = parent_bones[bi] {
+                let pni = skin.joints[pbi];
+                let p_world = node_worlds.get(pni).copied().unwrap_or(Mat4::IDENTITY);
                 let sx = p_world.x_axis.truncate().length();
                 let sy = p_world.y_axis.truncate().length();
                 let sz = p_world.z_axis.truncate().length();
                 let scale_cube = sx * sy * sz;
                 let det_abs = p_world.determinant().abs();
-                if scale_cube.is_finite()
+                let p_inv_opt = if scale_cube.is_finite()
                     && scale_cube > 0.0
                     && det_abs > 1e-24
                     && (det_abs / scale_cube) > 1e-6
                 {
                     let inv = p_world.inverse();
-                    if inv.is_finite() {
-                        inv * world_m
-                    } else {
-                        world_m
-                    }
+                    if inv.is_finite() { Some(inv) } else { None }
                 } else {
-                    world_m
-                }
+                    None
+                };
+                let lm = p_inv_opt.map(|inv| inv * world_m).unwrap_or(world_m);
+                let prefix = if direct_parent == Some(pni) {
+                    Mat4::IDENTITY
+                } else if let Some(dp) = direct_parent {
+                    let dp_world = node_worlds.get(dp).copied().unwrap_or(Mat4::IDENTITY);
+                    p_inv_opt
+                        .map(|inv| inv * dp_world)
+                        .filter(|m| m.is_finite())
+                        .unwrap_or(Mat4::IDENTITY)
+                } else {
+                    p_inv_opt.unwrap_or(Mat4::IDENTITY)
+                };
+                (lm, prefix)
             } else {
-                world_m
+                let prefix = direct_parent
+                    .and_then(|dp| node_worlds.get(dp).copied())
+                    .filter(|m| m.is_finite())
+                    .unwrap_or(Mat4::IDENTITY);
+                (world_m, prefix)
             };
             let (translation, rotation_deg, scale) = decompose_mat4_trs_yxz_deg(local_m);
             let length = first_child_pos[bi]
@@ -4345,14 +4568,19 @@ fn build_imported_skeletons(
                 translation,
                 rotation_deg,
                 scale,
+                raw_local_translation: raw_t,
+                raw_local_rotation_deg: raw_r,
+                raw_local_scale: raw_s,
+                parent_prefix_matrix: parent_prefix_mat.to_cols_array(),
+                rest_local_matrix: local_m.to_cols_array(),
                 length,
                 inverse_bind_matrix: ibm,
-                ..Default::default()
             });
         }
         out.push(ImportedSkeleton {
             name: skin_name,
             bones,
+            parent_source_node: None,
         });
     }
     out
@@ -4526,9 +4754,30 @@ fn parse_gltf_skins(
         if inverse_bind_matrices.len() < joints.len() {
             inverse_bind_matrices.resize(joints.len(), Mat4::IDENTITY);
         }
+        let mut joint_to_bi: HashMap<usize, usize> = HashMap::with_capacity(joints.len());
+        for (bi, &jn) in joints.iter().enumerate() {
+            joint_to_bi.insert(jn, bi);
+        }
+        let mut joint_children: Vec<Vec<usize>> = vec![Vec::new(); joints.len()];
+        if let Some(nodes_arr) = root.get_array("nodes") {
+            for (bi, &jn) in joints.iter().enumerate() {
+                if let Some(ch_arr) = nodes_arr.get(jn).and_then(|n| n.get_array("children")) {
+                    for ch in ch_arr {
+                        if let Some(ci) = ch.as_usize()
+                            && let Some(&c_bi) = joint_to_bi.get(&ci)
+                        {
+                            joint_children[bi].push(c_bi);
+                        }
+                    }
+                }
+            }
+        }
         out.push(SkinDef {
             joints,
             inverse_bind_matrices,
+            joint_children,
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         });
     }
     Ok(out)
@@ -4720,7 +4969,543 @@ fn used_joints_match_bind_pose(
     any_used
 }
 
-fn compute_bind_pose_offset_correction(
+fn fit_anomalous_ibm_joint_midpoints(
+    positions: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    joints1: Option<&[[u16; 4]]>,
+    weights1: Option<&[[f32; 4]]>,
+    skin: &SkinDef,
+    node_worlds: &[Mat4],
+    inv_col_scale: Vec3,
+) -> Option<(Vec3, Vec3)> {
+    let n_joints = skin.joints.len();
+    if n_joints < 4 || skin.inverse_bind_matrices.len() < n_joints {
+        return None;
+    }
+    let col_scale = Vec3::new(
+        1.0 / inv_col_scale.x.max(1e-6),
+        1.0 / inv_col_scale.y.max(1e-6),
+        1.0 / inv_col_scale.z.max(1e-6),
+    );
+    let mut bone_mid_bind: Vec<Option<Vec3>> = vec![None; n_joints];
+    for bi in 0..n_joints {
+        let ibm = skin.inverse_bind_matrices[bi];
+        let det = ibm.determinant();
+        if !det.is_finite() || det.abs() <= 1e-12 {
+            continue;
+        }
+        if ibm.w_axis.truncate().length() < 1e-3 {
+            continue;
+        }
+        let inv_ibm = ibm.inverse();
+        let p0 = inv_ibm.w_axis.truncate();
+        if !p0.is_finite() {
+            continue;
+        }
+        let jn = skin.joints[bi];
+        let j_world = node_worlds.get(jn).copied().unwrap_or(Mat4::IDENTITY);
+        let j_world_inv = j_world.inverse();
+        let mut child_sum = Vec3::ZERO;
+        let mut child_cnt = 0usize;
+        if let Some(children) = skin.joint_children.get(bi)
+            && j_world_inv.is_finite()
+        {
+            for &c_bi in children {
+                if let Some(&c_jn) = skin.joints.get(c_bi)
+                    && let Some(&c_world) = node_worlds.get(c_jn)
+                {
+                    let c_local = j_world_inv.transform_point3(c_world.w_axis.truncate());
+                    let p1 = inv_ibm.transform_point3(c_local);
+                    if p1.is_finite() {
+                        child_sum += p1;
+                        child_cnt += 1;
+                    }
+                }
+            }
+        }
+        if child_cnt > 0 {
+            let p1 = child_sum / (child_cnt as f32);
+            bone_mid_bind[bi] = Some((p0 + p1) * 0.5);
+        } else {
+            bone_mid_bind[bi] = Some(p0);
+        }
+    }
+
+    let has_second = joints1
+        .zip(weights1)
+        .is_some_and(|(j1, w1)| j1.len() == positions.len() && w1.len() == positions.len());
+    let mut v_sums = vec![Vec3::ZERO; n_joints];
+    let mut v_counts = vec![0usize; n_joints];
+    for v in 0..positions.len() {
+        let p = Vec3::from(positions[v]);
+        let jv = joints[v];
+        let wv = weights[v];
+        let mut best_j: Option<usize> = None;
+        let mut best_w = 0.5_f32;
+        for k in 0..4 {
+            let w = wv[k];
+            if w.is_finite() && w > best_w {
+                best_w = w;
+                best_j = Some(usize::from(jv[k]));
+            }
+        }
+        if has_second {
+            let jv1 = joints1.unwrap()[v];
+            let wv1 = weights1.unwrap()[v];
+            for k in 0..4 {
+                let w = wv1[k];
+                if w.is_finite() && w > best_w {
+                    best_w = w;
+                    best_j = Some(usize::from(jv1[k]));
+                }
+            }
+        }
+        if let Some(bi) = best_j
+            && bi < n_joints
+        {
+            v_sums[bi] += p;
+            v_counts[bi] += 1;
+        }
+    }
+
+    let mut pairs: Vec<(Vec3, Vec3)> = Vec::new();
+    for bi in 0..n_joints {
+        if v_counts[bi] >= 5
+            && let Some(target) = bone_mid_bind[bi]
+        {
+            let vmean = v_sums[bi] / (v_counts[bi] as f32);
+            if vmean.is_finite() && target.is_finite() {
+                pairs.push((vmean, target));
+            }
+        }
+    }
+    if pairs.len() < 4 {
+        return None;
+    }
+
+    let mut xmin = [f32::INFINITY; 3];
+    let mut xmax = [f32::NEG_INFINITY; 3];
+    for &(x, _) in &pairs {
+        let xa = x.to_array();
+        for ax in 0..3 {
+            xmin[ax] = xmin[ax].min(xa[ax]);
+            xmax[ax] = xmax[ax].max(xa[ax]);
+        }
+    }
+    let spans = [xmax[0] - xmin[0], xmax[1] - xmin[1], xmax[2] - xmin[2]];
+    let max_span = spans[0].max(spans[1]).max(spans[2]);
+    if !max_span.is_finite() || max_span < 1e-4 {
+        return None;
+    }
+
+    let n_f = pairs.len() as f64;
+    let mut fit_s = [1.0f32; 3];
+    let mut well_cond = [false; 3];
+    let mut bone_scales = [1.0f32; 3];
+    let col_arr = col_scale.to_array();
+    let mut well_count = 0usize;
+    for ax in 0..3 {
+        if spans[ax] < max_span * 0.25 {
+            continue;
+        }
+        let mut sx = 0.0f64;
+        let mut sy = 0.0f64;
+        for &(x, y) in &pairs {
+            sx += f64::from(x.to_array()[ax]);
+            sy += f64::from(y.to_array()[ax]);
+        }
+        let mx = sx / n_f;
+        let my = sy / n_f;
+        let mut num = 0.0f64;
+        let mut den = 0.0f64;
+        for &(x, y) in &pairs {
+            let dx = f64::from(x.to_array()[ax]) - mx;
+            let dy = f64::from(y.to_array()[ax]) - my;
+            num += dx * dy;
+            den += dx * dx;
+        }
+        if den > 1e-9 {
+            let slope = (num / den) as f32;
+            if slope.is_finite() && slope > 0.25 && slope < 4.0 {
+                fit_s[ax] = slope;
+                well_cond[ax] = true;
+                bone_scales[ax] = col_arr[ax] * slope;
+                well_count += 1;
+            }
+        }
+    }
+    if well_count < 2 {
+        return None;
+    }
+    let mean_bone_scale = {
+        let mut sum = 0.0f32;
+        for ax in 0..3 {
+            if well_cond[ax] {
+                sum += bone_scales[ax];
+            }
+        }
+        sum / (well_count as f32)
+    };
+    for ax in 0..3 {
+        if !well_cond[ax] {
+            let ref_bs = if ax == 0 && well_cond[2] {
+                bone_scales[2]
+            } else if ax == 2 && well_cond[0] {
+                bone_scales[0]
+            } else {
+                mean_bone_scale
+            };
+            fit_s[ax] = (ref_bs / col_arr[ax]).clamp(0.25, 4.0);
+        }
+    }
+    let scale = Vec3::from_array(fit_s);
+    let mut ox = Vec::with_capacity(pairs.len());
+    let mut oy = Vec::with_capacity(pairs.len());
+    let mut oz = Vec::with_capacity(pairs.len());
+    for &(x, y) in &pairs {
+        let d = y - x * scale;
+        ox.push(d.x);
+        oy.push(d.y);
+        oz.push(d.z);
+    }
+    let offset = Vec3::new(
+        median_f32(&mut ox),
+        median_f32(&mut oy),
+        median_f32(&mut oz),
+    );
+    if !scale.is_finite() || !offset.is_finite() {
+        return None;
+    }
+    let mut raw_j_dists: Vec<f32> = pairs.iter().map(|&(x, y)| (y - x).length()).collect();
+    let mut corr_j_dists: Vec<f32> = pairs
+        .iter()
+        .map(|&(x, y)| (y - (x * scale + offset)).length())
+        .collect();
+    let raw_j_med = median_f32(&mut raw_j_dists);
+    let corr_j_med = median_f32(&mut corr_j_dists);
+    if corr_j_med < raw_j_med * 0.65 {
+        Some((scale, offset))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn detect_permuted_ibm_scale_fix(
+    raw_pos: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    skin: &SkinDef,
+    node_locals: &[Mat4],
+    node_parents: &[Option<usize>],
+    node_worlds: &[Mat4],
+) -> Option<(Vec3, Vec3)> {
+    let ibms = &skin.inverse_bind_matrices;
+    if raw_pos.is_empty()
+        || joints.len() != raw_pos.len()
+        || weights.len() != raw_pos.len()
+        || ibms.len() < 4
+    {
+        return None;
+    }
+    let n_joints = ibms.len();
+    let mut sum_pos = vec![Vec3::ZERO; n_joints];
+    let mut counts = vec![0u32; n_joints];
+    for vi in 0..raw_pos.len() {
+        let p = Vec3::from(raw_pos[vi]);
+        if !p.is_finite() {
+            continue;
+        }
+        let j = joints[vi];
+        let w = weights[vi];
+        let mut best_k = 0usize;
+        for k in 1..4 {
+            if w[k] > w[best_k] {
+                best_k = k;
+            }
+        }
+        let bw = w[best_k];
+        let ji = usize::from(j[best_k]);
+        if bw.is_finite() && bw > 0.5 && ji < n_joints {
+            sum_pos[ji] += p;
+            counts[ji] += 1;
+        }
+    }
+
+    let mut samples: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut weighted_jis: Vec<usize> = Vec::new();
+    let mut scale_samples: Vec<Vec3> = Vec::new();
+    for ji in 0..n_joints {
+        if counts[ji] == 0 {
+            continue;
+        }
+        let ibm = ibms[ji];
+        if !ibm.is_finite() || ibm.determinant().abs() < 1e-12 {
+            continue;
+        }
+        let c0 = ibm.x_axis.truncate();
+        let c1 = ibm.y_axis.truncate();
+        let c2 = ibm.z_axis.truncate();
+        let s = Vec3::new(c0.length(), c1.length(), c2.length());
+        if !s.is_finite() || s.min_element() < 1e-6 {
+            continue;
+        }
+        let n0 = c0 / s.x;
+        let n1 = c1 / s.y;
+        let n2 = c2 / s.z;
+        if n0.dot(n1).abs() > 0.05 || n0.dot(n2).abs() > 0.05 || n1.dot(n2).abs() > 0.05 {
+            continue;
+        }
+        let ibm_inv = ibm.inverse();
+        if !ibm_inv.is_finite() {
+            continue;
+        }
+        let p_vert = sum_pos[ji] / (counts[ji] as f32);
+        let p_bone = ibm_inv.w_axis.truncate();
+        if p_vert.is_finite() && p_bone.is_finite() {
+            samples.push((p_vert, p_bone));
+            weighted_jis.push(ji);
+            scale_samples.push(s);
+        }
+    }
+    if samples.len() < 4 {
+        return None;
+    }
+
+    let mut xs: Vec<f32> = scale_samples.iter().map(|s| s.x).collect();
+    let mut ys: Vec<f32> = scale_samples.iter().map(|s| s.y).collect();
+    let mut zs: Vec<f32> = scale_samples.iter().map(|s| s.z).collect();
+    xs.sort_by(|a, b| a.total_cmp(b));
+    ys.sort_by(|a, b| a.total_cmp(b));
+    zs.sort_by(|a, b| a.total_cmp(b));
+    let mid = scale_samples.len() / 2;
+    let s_ibm = Vec3::new(xs[mid], ys[mid], zs[mid]);
+
+    if s_ibm.max_element() / s_ibm.min_element() <= 1.08 {
+        return None;
+    }
+    let consistent = scale_samples
+        .iter()
+        .filter(|s| {
+            ((s.x - s_ibm.x).abs() / s_ibm.x) < 0.05
+                && ((s.y - s_ibm.y).abs() / s_ibm.y) < 0.05
+                && ((s.z - s_ibm.z).abs() / s_ibm.z) < 0.05
+        })
+        .count();
+    if consistent * 2 < scale_samples.len() {
+        return None;
+    }
+
+    let mut bmin = Vec3::splat(f32::MAX);
+    let mut bmax = Vec3::splat(f32::MIN);
+    for &(_, pb) in &samples {
+        let sb = pb * s_ibm;
+        bmin = bmin.min(sb);
+        bmax = bmax.max(sb);
+    }
+    let skel_diag = (bmax - bmin).length();
+    if !skel_diag.is_finite() || skel_diag < 1e-4 {
+        return None;
+    }
+
+    let n = samples.len() as f32;
+    let rms_with = |k: Vec3, t: Vec3| -> f32 {
+        let sum_sq: f32 = samples
+            .iter()
+            .map(|&(pv, pb)| ((pv * k + t - pb) * s_ibm).length_squared())
+            .sum();
+        (sum_sq / n).sqrt()
+    };
+
+    let err_raw_id = rms_with(Vec3::ONE, Vec3::ZERO);
+    if err_raw_id <= 0.15 * skel_diag {
+        return None;
+    }
+
+    let t_id: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv).sum::<Vec3>() / n;
+    let err_id_t = rms_with(Vec3::ONE, t_id);
+    let s_arr = [s_ibm.x, s_ibm.y, s_ibm.z];
+
+    let mut joint_set = std::collections::HashSet::with_capacity(skin.joints.len());
+    for &jn in &skin.joints {
+        joint_set.insert(jn);
+    }
+    let mut parent_bone_of = vec![None; n_joints];
+    for (p_bi, children) in skin.joint_children.iter().enumerate() {
+        for &c_bi in children {
+            if c_bi < n_joints {
+                parent_bone_of[c_bi] = Some(p_bi);
+            }
+        }
+    }
+    let bone_depth = |ji: usize| -> usize {
+        let mut d = 0usize;
+        let mut cur = parent_bone_of.get(ji).copied().flatten();
+        while let Some(p) = cur {
+            d += 1;
+            if d > 256 {
+                break;
+            }
+            cur = parent_bone_of.get(p).copied().flatten();
+        }
+        d
+    };
+    let root_ji = weighted_jis.iter().copied().min_by_key(|&ji| (bone_depth(ji), ji));
+    let m_root_inv = root_ji
+        .and_then(|ji| {
+            let jn = *skin.joints.get(ji)?;
+            let jw = *node_worlds.get(jn)?;
+            let m = jw * ibms[ji];
+            if m.is_finite() && m.determinant().abs() > 1e-18 {
+                let inv = m.inverse();
+                inv.is_finite().then_some(inv)
+            } else {
+                None
+            }
+        });
+
+    if let Some(m_root_inv) = m_root_inv {
+        let is_under_skin_joint = |ni: usize| -> bool {
+            let mut cur = Some(ni);
+            let mut guard = 0usize;
+            while let Some(idx) = cur {
+                if joint_set.contains(&idx) {
+                    return true;
+                }
+                guard += 1;
+                if guard > 256 {
+                    break;
+                }
+                cur = node_parents.get(idx).copied().flatten();
+            }
+            false
+        };
+        let scale_matches = |a: Vec3, b: Vec3| -> bool {
+            ((a.x - b.x).abs() / b.x.max(1e-6)) < 0.02
+                && ((a.y - b.y).abs() / b.y.max(1e-6)) < 0.02
+                && ((a.z - b.z).abs() / b.z.max(1e-6)) < 0.02
+        };
+
+        let mut best_node_fix: Option<(f32, Vec3, Vec3)> = None;
+        for (ni, &local_m) in node_locals.iter().enumerate() {
+            if is_under_skin_joint(ni) || !local_m.is_finite() {
+                continue;
+            }
+            let (s_node, q_node, _) = local_m.to_scale_rotation_translation();
+            let s_abs = s_node.abs();
+            if !s_abs.is_finite() || s_abs.min_element() < 1e-6 {
+                continue;
+            }
+            let r_mat = Mat3::from_quat(q_node);
+            let cols = [r_mat.x_axis, r_mat.y_axis, r_mat.z_axis];
+            let mut perm = [0usize; 3];
+            let mut valid_perm = true;
+            for c in 0..3 {
+                let a = [cols[c].x.abs(), cols[c].y.abs(), cols[c].z.abs()];
+                let mut best_r = 0usize;
+                if a[1] > a[best_r] {
+                    best_r = 1;
+                }
+                if a[2] > a[best_r] {
+                    best_r = 2;
+                }
+                if a[best_r] < 0.98 {
+                    valid_perm = false;
+                    break;
+                }
+                perm[c] = best_r;
+            }
+            if !valid_perm
+                || perm[0] == perm[1]
+                || perm[0] == perm[2]
+                || perm[1] == perm[2]
+                || perm == [0, 1, 2]
+            {
+                continue;
+            }
+            let Some(&w_node) = node_worlds.get(ni) else {
+                continue;
+            };
+            let p0 = w_node.w_axis.truncate();
+            if !p0.is_finite() {
+                continue;
+            }
+            let origin_in_mesh = m_root_inv.transform_point3(p0);
+            if !origin_in_mesh.is_finite() {
+                continue;
+            }
+
+            let mut inv_perm = [0usize; 3];
+            for c in 0..3 {
+                inv_perm[perm[c]] = c;
+            }
+            let candidates = if inv_perm == perm {
+                vec![perm]
+            } else {
+                vec![perm, inv_perm]
+            };
+            for cand in candidates {
+                let s_mesh = Vec3::new(s_arr[cand[0]], s_arr[cand[1]], s_arr[cand[2]]);
+                if !scale_matches(s_abs, s_ibm) && !scale_matches(s_abs, s_mesh) {
+                    continue;
+                }
+                let k = s_mesh / s_ibm;
+                let t_piv = origin_in_mesh * (Vec3::ONE - k);
+                let err = rms_with(k, t_piv);
+                if err < 0.40 * err_raw_id
+                    && err < 0.50 * err_id_t
+                    && best_node_fix.is_none_or(|(be, _, _)| err < be)
+                {
+                    best_node_fix = Some((err, k, t_piv));
+                }
+            }
+        }
+        if let Some((_, k_best, t_best)) = best_node_fix {
+            return Some((k_best, t_best));
+        }
+    }
+
+    let two_cycles: [[usize; 3]; 3] = [[0, 2, 1], [1, 0, 2], [2, 1, 0]];
+    let three_cycles: [[usize; 3]; 2] = [[1, 2, 0], [2, 0, 1]];
+    let eval_perm = |perm: [usize; 3]| -> (f32, Vec3, Vec3) {
+        let s_mesh = Vec3::new(s_arr[perm[0]], s_arr[perm[1]], s_arr[perm[2]]);
+        let k = s_mesh / s_ibm;
+        let t_full: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv * k).sum::<Vec3>() / n;
+        let err_full = rms_with(k, t_full);
+        (err_full, k, t_full)
+    };
+    let best_2 = two_cycles
+        .into_iter()
+        .map(eval_perm)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let best_3 = three_cycles
+        .into_iter()
+        .map(eval_perm)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+
+    let (_, k_best, mut t_best) = if best_3.0 < 0.85 * best_2.0 {
+        best_3
+    } else {
+        best_2
+    };
+    if (k_best.x - 1.0).abs() < 1e-4 {
+        t_best.x = 0.0;
+    }
+    if (k_best.y - 1.0).abs() < 1e-4 {
+        t_best.y = 0.0;
+    }
+    if (k_best.z - 1.0).abs() < 1e-4 {
+        t_best.z = 0.0;
+    }
+    let err_best = rms_with(k_best, t_best);
+    if err_best < 0.40 * err_raw_id && err_best < 0.50 * err_id_t {
+        Some((k_best, t_best))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn compute_bind_pose_offset_correction(
     positions: &[[f32; 3]],
     joints: &[[u16; 4]],
     weights: &[[f32; 4]],
@@ -4775,6 +5560,10 @@ fn compute_bind_pose_offset_correction(
     let ref_diag = diag.max(skel_diag);
     let mut samples: Vec<(Vec3, Vec3)> = Vec::with_capacity(positions.len());
     let mut raw_dists = Vec::with_capacity(positions.len());
+    let mut used_joint_flags = vec![false; bind_positions.len()];
+    let mut used_skel_min = Vec3::splat(f32::INFINITY);
+    let mut used_skel_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut distinct_used_joints = 0usize;
     let has_second = joints1
         .zip(weights1)
         .is_some_and(|(j1, w1)| j1.len() == positions.len() && w1.len() == positions.len());
@@ -4788,7 +5577,14 @@ fn compute_bind_pose_offset_correction(
             if !w.is_finite() || w <= 1e-6 {
                 continue;
             }
-            if let Some(Some(bp)) = bind_positions.get(usize::from(jv[k])) {
+            let ji = usize::from(jv[k]);
+            if let Some(Some(bp)) = bind_positions.get(ji) {
+                if !used_joint_flags[ji] {
+                    used_joint_flags[ji] = true;
+                    used_skel_min = used_skel_min.min(*bp);
+                    used_skel_max = used_skel_max.max(*bp);
+                    distinct_used_joints += 1;
+                }
                 bp_acc += *bp * w;
                 w_acc += w;
             }
@@ -4801,7 +5597,14 @@ fn compute_bind_pose_offset_correction(
                 if !w.is_finite() || w <= 1e-6 {
                     continue;
                 }
-                if let Some(Some(bp)) = bind_positions.get(usize::from(jv1[k])) {
+                let ji = usize::from(jv1[k]);
+                if let Some(Some(bp)) = bind_positions.get(ji) {
+                    if !used_joint_flags[ji] {
+                        used_joint_flags[ji] = true;
+                        used_skel_min = used_skel_min.min(*bp);
+                        used_skel_max = used_skel_max.max(*bp);
+                        distinct_used_joints += 1;
+                    }
                     bp_acc += *bp * w;
                     w_acc += w;
                 }
@@ -4817,7 +5620,12 @@ fn compute_bind_pose_offset_correction(
             }
         }
     }
-    if samples.len() < 8 {
+    let used_skel_diag = if distinct_used_joints >= 2 {
+        (used_skel_max - used_skel_min).length()
+    } else {
+        0.0
+    };
+    if samples.len() < 8 || distinct_used_joints < 2 || used_skel_diag < diag * 0.25 {
         return (Vec3::ONE, Vec3::ZERO);
     }
     let raw_med = median_f32(&mut raw_dists);
@@ -4827,6 +5635,18 @@ fn compute_bind_pose_offset_correction(
     }
 
     if let Some(scale) = anomalous_scale {
+        if let Some((mid_scale, mid_offset)) = fit_anomalous_ibm_joint_midpoints(
+            positions,
+            joints,
+            weights,
+            joints1,
+            weights1,
+            skin,
+            node_worlds,
+            scale,
+        ) {
+            return (mid_scale, mid_offset);
+        }
         let mut ox = Vec::with_capacity(samples.len());
         let mut oy = Vec::with_capacity(samples.len());
         let mut oz = Vec::with_capacity(samples.len());
@@ -4927,7 +5747,7 @@ fn compute_bind_pose_offset_correction(
     }
 }
 
-fn pack_gltf_skin_influences(
+pub(crate) fn pack_gltf_skin_influences(
     joints0: &[[u16; 4]],
     weights0: &[[f32; 4]],
     joints1: Option<&[[u16; 4]]>,
@@ -5039,7 +5859,120 @@ fn pack_gltf_skin_influences(
     (out_joints, out_weights)
 }
 
-fn transform_bind_vertices_to_ibm_space(
+pub(crate) fn is_binary_cutout_alpha_texture(bytes: &[u8]) -> bool {
+    if bytes.len() < 33 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return false;
+    }
+    let mut pos = 8usize;
+    let mut width = 0usize;
+    let mut height = 0usize;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut idat = Vec::new();
+    while pos + 12 <= bytes.len() {
+        let len = u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as usize;
+        let ctype = &bytes[pos + 4..pos + 8];
+        let data_start = pos + 8;
+        let Some(data_end) = data_start.checked_add(len) else {
+            return false;
+        };
+        if data_end + 4 > bytes.len() {
+            return false;
+        }
+        let chunk = &bytes[data_start..data_end];
+        if ctype == b"IHDR" && chunk.len() >= 13 {
+            width = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            height = u32::from_be_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
+            bit_depth = chunk[8];
+            color_type = chunk[9];
+            if chunk[12] != 0 {
+                return false;
+            }
+        } else if ctype == b"IDAT" {
+            if idat.len().saturating_add(chunk.len()) > 16 * 1024 * 1024 {
+                return false;
+            }
+            idat.extend_from_slice(chunk);
+        } else if ctype == b"IEND" {
+            break;
+        }
+        pos = data_end + 4;
+    }
+    let bpp = match (bit_depth, color_type) {
+        (8, 6) => 4usize,
+        (8, 4) => 2usize,
+        _ => return false,
+    };
+    if width == 0 || height == 0 || width > 4096 || height > 4096 || idat.is_empty() {
+        return false;
+    }
+    let row_bytes = match width.checked_mul(bpp) {
+        Some(v) => v,
+        None => return false,
+    };
+    let expected = match row_bytes.checked_add(1).and_then(|r| r.checked_mul(height)) {
+        Some(v) if v <= 64 * 1024 * 1024 => v,
+        _ => return false,
+    };
+    let mut raw = Vec::new();
+    let mut dec = flate2::read::ZlibDecoder::new(idat.as_slice());
+    if std::io::Read::read_to_end(&mut dec, &mut raw).is_err() || raw.len() < expected {
+        return false;
+    }
+    let mut prev = vec![0u8; row_bytes];
+    let mut cur = vec![0u8; row_bytes];
+    let mut low = 0usize;
+    let mut high = 0usize;
+    let mut mid = 0usize;
+    for y in 0..height {
+        let base = y * (row_bytes + 1);
+        let filter = raw[base];
+        let src = &raw[base + 1..base + 1 + row_bytes];
+        for i in 0..row_bytes {
+            let a = if i >= bpp { cur[i - bpp] } else { 0 };
+            let b = prev[i];
+            let c = if i >= bpp { prev[i - bpp] } else { 0 };
+            let recon = match filter {
+                0 => src[i],
+                1 => src[i].wrapping_add(a),
+                2 => src[i].wrapping_add(b),
+                3 => src[i].wrapping_add(((u16::from(a) + u16::from(b)) / 2) as u8),
+                4 => {
+                    let pa = (i32::from(b) - i32::from(c)).abs();
+                    let pb = (i32::from(a) - i32::from(c)).abs();
+                    let pc = (i32::from(a) + i32::from(b) - 2 * i32::from(c)).abs();
+                    let pr = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    src[i].wrapping_add(pr)
+                }
+                _ => return false,
+            };
+            cur[i] = recon;
+        }
+        for x in 0..width {
+            let alpha = cur[x * bpp + (bpp - 1)];
+            if alpha < 16 {
+                low += 1;
+            } else if alpha > 239 {
+                high += 1;
+            } else {
+                mid += 1;
+            }
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    let total_f = (width * height) as f32;
+    (low as f32 / total_f) >= 0.10
+        && (high as f32 / total_f) >= 0.10
+        && (mid as f32 / total_f) < 0.25
+}
+
+pub(crate) fn transform_bind_vertices_to_ibm_space(
     mut raw_positions: Vec<[f32; 3]>,
     mut raw_normals: Vec<[f32; 3]>,
     bind_scale: Vec3,
@@ -5065,7 +5998,7 @@ fn transform_bind_vertices_to_ibm_space(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_gltf_bind_pose_skinning(
+pub(crate) fn apply_gltf_bind_pose_skinning(
     positions: &mut [[f32; 3]],
     mut normals: Option<&mut [[f32; 3]]>,
     indices: &mut [u32],
@@ -5075,16 +6008,26 @@ fn apply_gltf_bind_pose_skinning(
     weights1: Option<&[[f32; 4]]>,
     skin: &SkinDef,
     node_worlds: &[Mat4],
+    swap_neg_det_indices: bool,
 ) -> (Vec3, Vec3) {
-    let (bind_scale, bind_offset) = compute_bind_pose_offset_correction(
-        positions,
-        joints,
-        weights,
-        joints1,
-        weights1,
-        skin,
-        node_worlds,
-    );
+    let (bind_scale, bind_offset) = if let Some(shared) = skin.shared_bind_correction {
+        shared
+    } else {
+        let local = compute_bind_pose_offset_correction(
+            positions,
+            joints,
+            weights,
+            joints1,
+            weights1,
+            skin,
+            node_worlds,
+        );
+        if local == (Vec3::ONE, Vec3::ZERO) {
+            skin.fallback_bind_correction.unwrap_or(local)
+        } else {
+            local
+        }
+    };
     let joint_matrices: Vec<Mat4> = skin
         .joints
         .iter()
@@ -5206,23 +6149,17 @@ fn apply_gltf_bind_pose_skinning(
         }
     }
 
-    let mut neg_tris = 0usize;
-    let mut total_tris = 0usize;
-    for tri in indices.chunks_exact(3) {
-        total_tris += 1;
-        let mut neg_count = 0usize;
-        for &idx in tri {
-            if neg_det_verts.get(idx as usize).copied().unwrap_or(false) {
-                neg_count += 1;
-            }
-        }
-        if neg_count >= 2 {
-            neg_tris += 1;
-        }
-    }
-    if total_tris > 0 && neg_tris * 2 > total_tris {
+    if swap_neg_det_indices {
         for tri in indices.chunks_exact_mut(3) {
-            tri.swap(1, 2);
+            let mut neg_count = 0usize;
+            for &idx in tri.iter() {
+                if neg_det_verts.get(idx as usize).copied().unwrap_or(false) {
+                    neg_count += 1;
+                }
+            }
+            if neg_count >= 2 {
+                tri.swap(1, 2);
+            }
         }
     }
     (bind_scale, bind_offset)
@@ -5918,7 +6855,7 @@ fn read_weights_accessor(
     }
 }
 
-fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
     let comma = uri
         .find(',')
         .ok_or_else(|| "invalid glTF data URI: missing comma".to_string())?;
@@ -7236,7 +8173,7 @@ fn resolve_obj_index(
     Ok(resolved as usize)
 }
 
-fn compute_bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
+pub(crate) fn compute_bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     if positions.is_empty() {
         return ([0.0; 3], [0.0; 3]);
     }
@@ -7255,7 +8192,7 @@ fn compute_bounds(positions: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     (min_b, max_b)
 }
 
-fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+pub(crate) fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
     let mut accum = vec![[0.0f32; 3]; positions.len()];
     for tri in indices.chunks_exact(3) {
         let i0 = tri[0] as usize;
@@ -12136,6 +13073,9 @@ Connections: {
         let skin = SkinDef {
             joints: vec![0],
             inverse_bind_matrices: vec![Mat4::IDENTITY],
+            joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let mirrored_world = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         apply_gltf_bind_pose_skinning(
@@ -12148,6 +13088,7 @@ Connections: {
             None,
             &skin,
             &[mirrored_world],
+            true,
         );
         assert_eq!(indices, vec![0, 2, 1]);
         assert!((positions[1][0] - (-1.0)).abs() < 1e-5);
@@ -12174,6 +13115,9 @@ Connections: {
                 Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)),
                 Mat4::from_translation(Vec3::new(0.0, -1.5, 0.0)),
             ],
+            joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let valid_worlds = vec![
             Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)),
@@ -12200,6 +13144,9 @@ Connections: {
         let bad_skin = SkinDef {
             joints: vec![0, 1],
             inverse_bind_matrices: vec![bad_ibm_0, bad_ibm_1],
+            joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let shifted_positions: Vec<[f32; 3]> = positions
             .iter()
@@ -12493,6 +13440,9 @@ Connections: {
                 Mat4::from_translation(Vec3::new(0.0, -0.90, 0.0)),
                 Mat4::from_translation(Vec3::new(0.0, -1.52, 0.0)),
             ],
+            joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let worlds = vec![
             Mat4::from_translation(Vec3::new(0.0, 0.90, 0.0)),
@@ -12539,6 +13489,9 @@ Connections: {
         let skin = SkinDef {
             joints: (0..8).collect(),
             inverse_bind_matrices: vec![Mat4::IDENTITY; 8],
+            joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let mut worlds = vec![Mat4::IDENTITY; 8];
         worlds[7] = Mat4::from_translation(Vec3::new(8.0, 0.0, 0.0));
@@ -12552,6 +13505,7 @@ Connections: {
             Some(&weights1),
             &skin,
             &worlds,
+            true,
         );
         assert!((positions[0][0] - 1.0).abs() < 1e-5);
     }
@@ -12836,6 +13790,10 @@ Connections: {
 
         let root = parse_json(&json).unwrap();
         let scene = load_gltf_scene_document(&root, &[bin.clone()], None, "Hero", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.submeshes[0].pivot_offset, [0.0, 0.0, 0.0]);
+        let body_node = scene.nodes.iter().find(|n| n.name == "Body").unwrap();
+        assert_eq!(body_node.translation, [0.0, 0.0, 0.0]);
+        assert_eq!(body_node.scale, [1.0, 1.0, 1.0]);
         let skinned_sub = &scene.submeshes[0].mesh;
         assert_eq!(skinned_sub.positions.len(), 3);
         assert_eq!(skinned_sub.skin_joints.len(), skinned_sub.positions.len());
@@ -12880,6 +13838,7 @@ Connections: {
             for sub in &g_scene.submeshes {
                 if !sub.mesh.skin_joints.is_empty() {
                     found_skinned = true;
+                    assert_eq!(sub.pivot_offset, [0.0, 0.0, 0.0]);
                     assert_eq!(sub.mesh.skin_joints.len(), sub.mesh.positions.len());
                     assert_eq!(sub.mesh.skin_weights.len(), sub.mesh.positions.len());
                     assert_eq!(sub.mesh.bind_positions.len(), sub.mesh.positions.len());
@@ -12891,7 +13850,470 @@ Connections: {
                 }
             }
             assert!(found_skinned);
+            for node in &g_scene.nodes {
+                if node.skin_index.is_some() {
+                    assert_eq!(node.translation, [0.0, 0.0, 0.0]);
+                    assert_eq!(node.scale, [1.0, 1.0, 1.0]);
+                }
+            }
         }
     }
-}
 
+    #[test]
+    fn gltf_skinned_mesh_skips_pivot_recentering_with_offset_bind_pose() {
+        let mut bin = Vec::new();
+        for v in [
+            10.0f32, 5.0, -3.0,
+            11.0, 5.0, -3.0,
+            10.0, 6.0, -3.0,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for v in [0.0f32, 0.0, 1.0] {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let j0_off = bin.len();
+        for _ in 0..3 {
+            for j in [0u16, 0, 0, 0] {
+                bin.extend_from_slice(&j.to_le_bytes());
+            }
+        }
+        let w0_off = bin.len();
+        for _ in 0..3 {
+            for w in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let ibm_off = bin.len();
+        let ibm0 = Mat4::from_translation(Vec3::new(-10.0, -5.0, 3.0));
+        for f in ibm0.to_cols_array() {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":64}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5126,"count":1,"type":"MAT4"}}
+                ],
+                "meshes":[{{
+                    "name":"OffsetBody",
+                    "primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}}}]
+                }}],
+                "skins":[{{"name":"OffsetRig","joints":[0],"inverseBindMatrices":4}}],
+                "nodes":[
+                    {{"name":"RootJoint","translation":[10.0,5.0,-3.0]}},
+                    {{"name":"SkinnedLeaf","mesh":0,"skin":0}}
+                ],
+                "scenes":[{{"nodes":[0,1]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            norm_off,
+            j0_off,
+            w0_off,
+            ibm_off
+        );
+
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin], None, "OffsetHero", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.submeshes.len(), 1);
+        let sub = &scene.submeshes[0];
+        assert_eq!(sub.pivot_offset, [0.0, 0.0, 0.0]);
+        assert!((Vec3::from(sub.mesh.positions[0]) - Vec3::new(10.0, 5.0, -3.0)).length() < 1e-4);
+        let leaf = scene.nodes.iter().find(|n| n.name == "SkinnedLeaf").unwrap();
+        assert_eq!(leaf.translation, [0.0, 0.0, 0.0]);
+        assert_eq!(leaf.scale, [1.0, 1.0, 1.0]);
+        assert_eq!(leaf.skin_index, Some(0));
+    }
+
+    #[test]
+    fn gltf_rigid_prop_parented_to_bone_attaches_to_bone_without_duplicate_joint_node() {
+        let mut bin = Vec::new();
+        for v in [
+            0.0f32, 0.0, 0.0,
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for v in [0.0f32, 0.0, 1.0] {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let j0_off = bin.len();
+        for _ in 0..3 {
+            for j in [0u16, 0, 0, 0] {
+                bin.extend_from_slice(&j.to_le_bytes());
+            }
+        }
+        let w0_off = bin.len();
+        for _ in 0..3 {
+            for w in [1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        let ibm_off = bin.len();
+        for m in [
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, -1.0, 0.0)),
+        ] {
+            for f in m.to_cols_array() {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":24}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":128}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5123,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5126,"count":2,"type":"MAT4"}}
+                ],
+                "meshes":[
+                    {{
+                        "name":"BodyMesh",
+                        "primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}}}]
+                    }},
+                    {{
+                        "name":"BatMesh",
+                        "primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1}}}}]
+                    }}
+                ],
+                "skins":[{{"name":"Rig","joints":[0,1],"inverseBindMatrices":4}}],
+                "nodes":[
+                    {{"name":"RootBone","children":[1]}},
+                    {{"name":"RightHandBone","translation":[0.0,1.0,0.0],"children":[2]}},
+                    {{"name":"BaseballBat","mesh":1,"translation":[0.2,0.0,0.0]}},
+                    {{"name":"SkinnedBody","mesh":0,"skin":0}}
+                ],
+                "scenes":[{{"nodes":[0,3]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            norm_off,
+            j0_off,
+            w0_off,
+            ibm_off
+        );
+
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin], None, "PropRig", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.skeletons.len(), 1);
+        assert_eq!(scene.skeletons[0].bones.len(), 2);
+        assert!(scene.nodes.iter().all(|n| n.name != "RootBone" && n.name != "RightHandBone"));
+        let bat = scene.nodes.iter().find(|n| n.name == "BaseballBat").unwrap();
+        assert_eq!(bat.parent, None);
+        assert_eq!(bat.parent_bone, Some((0, 1)));
+        assert_eq!(bat.skin_index, None);
+        let body = scene.nodes.iter().find(|n| n.name == "SkinnedBody").unwrap();
+        assert_eq!(body.parent_bone, None);
+        assert_eq!(body.skin_index, Some(0));
+    }
+
+    #[test]
+    fn gltf_non_joint_ancestor_prefix_and_bone_prop_pivot_are_preserved() {
+        let mut bin = Vec::new();
+        let positions: [[f32; 3]; 3] = [
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.2, 1.0, 0.0],
+        ];
+        for p in &positions {
+            for &c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let norm_off = bin.len();
+        for _ in 0..3 {
+            for &c in &[0.0f32, 0.0, 1.0] {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let j0_off = bin.len();
+        for _ in 0..3 {
+            bin.extend_from_slice(&[0u8, 0, 0, 0]);
+        }
+        let w0_off = bin.len();
+        for _ in 0..3 {
+            for &c in &[1.0f32, 0.0, 0.0, 0.0] {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let ibm_off = bin.len();
+        let ancestor = Mat4::from_scale_rotation_translation(
+            Vec3::splat(0.01),
+            Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2),
+            Vec3::ZERO,
+        );
+        let joint_local = Mat4::from_translation(Vec3::new(0.0, 100.0, 0.0));
+        let joint_world = ancestor * joint_local;
+        for &v in &joint_world.inverse().to_cols_array() {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let prop_pos_off = bin.len();
+        let prop_positions: [[f32; 3]; 3] = [
+            [0.0, 5.0, 0.0],
+            [0.0, 15.0, 0.0],
+            [1.0, 15.0, 0.0],
+        ];
+        for p in &prop_positions {
+            for &c in p {
+                bin.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+
+        let json = format!(
+            r#"{{
+                "asset":{{"version":"2.0"}},
+                "buffers":[{{"byteLength":{}}}],
+                "bufferViews":[
+                    {{"buffer":0,"byteOffset":0,"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":12}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":48}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":64}},
+                    {{"buffer":0,"byteOffset":{},"byteLength":36}}
+                ],
+                "accessors":[
+                    {{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[0.2,1,0]}},
+                    {{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"}},
+                    {{"bufferView":2,"componentType":5121,"count":3,"type":"VEC4"}},
+                    {{"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"}},
+                    {{"bufferView":4,"componentType":5126,"count":1,"type":"MAT4"}},
+                    {{"bufferView":5,"componentType":5126,"count":3,"type":"VEC3","min":[0,5,0],"max":[1,15,0]}}
+                ],
+                "meshes":[
+                    {{"name":"Body","primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"JOINTS_0":2,"WEIGHTS_0":3}}}}]}},
+                    {{"name":"Bat","primitives":[{{"attributes":{{"POSITION":5,"NORMAL":1}}}}]}}
+                ],
+                "skins":[{{"joints":[1],"inverseBindMatrices":4}}],
+                "nodes":[
+                    {{"name":"RootScale","rotation":[-0.70710677,0.0,0.0,0.70710677],"scale":[0.01,0.01,0.01],"children":[1]}},
+                    {{"name":"HandJoint","translation":[0.0,100.0,0.0],"children":[2]}},
+                    {{"name":"BatNode","mesh":1}},
+                    {{"name":"BodyNode","mesh":0,"skin":0}}
+                ],
+                "scenes":[{{"nodes":[0,3]}}],
+                "scene":0
+            }}"#,
+            bin.len(),
+            norm_off,
+            j0_off,
+            w0_off,
+            ibm_off,
+            prop_pos_off
+        );
+
+        let root = parse_json(&json).unwrap();
+        let scene = load_gltf_scene_document(&root, &[bin], None, "PrefixRig", &mut |_, _| {}).unwrap();
+        assert_eq!(scene.skeletons.len(), 1);
+        let bone = &scene.skeletons[0].bones[0];
+        assert!((bone.raw_local_translation[1] - 100.0).abs() < 1e-4);
+        let prefix = Mat4::from_cols_array(&bone.parent_prefix_matrix);
+        let rest_m = Mat4::from_cols_array(&bone.rest_local_matrix);
+        let recomposed = prefix * joint_local;
+        for (a, b) in recomposed.to_cols_array().iter().zip(rest_m.to_cols_array().iter()) {
+            assert!((a - b).abs() < 1e-4);
+        }
+        let bat = scene.nodes.iter().find(|n| n.name == "BatNode").unwrap();
+        assert_eq!(bat.parent_bone, Some((0, 0)));
+        let bat_sub = &scene.submeshes[bat.submesh_indices[0]];
+        assert_eq!(bat_sub.pivot_offset, [0.0, 0.0, 0.0]);
+        assert!((bat_sub.mesh.positions[0][1] - 5.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn single_bone_eyes_primitive_does_not_shift_onto_head_bone_origin() {
+        let positions: Vec<[f32; 3]> = (0..12)
+            .map(|i| {
+                let a = (i as f32) * 0.5;
+                [0.03 * a.cos(), 1.55 + 0.02 * a.sin(), 0.14]
+            })
+            .collect();
+        let joints = vec![[1u16, 0, 0, 0]; 12];
+        let weights = vec![[1.0f32, 0.0, 0.0, 0.0]; 12];
+        let head_bind = Mat4::from_translation(Vec3::new(0.0, 1.80, 0.0));
+        let skin = SkinDef {
+            joints: vec![0, 1],
+            inverse_bind_matrices: vec![Mat4::IDENTITY, head_bind.inverse()],
+            joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
+        };
+        let node_worlds = vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, 1.80, 0.0))
+                * Mat4::from_rotation_x(0.35),
+        ];
+        let (scale, offset) = compute_bind_pose_offset_correction(
+            &positions,
+            &joints,
+            &weights,
+            None,
+            None,
+            &skin,
+            &node_worlds,
+        );
+        assert_eq!(scale, Vec3::ONE);
+        assert_eq!(offset, Vec3::ZERO);
+    }
+
+    #[test]
+    fn gpu_skinned_indices_are_not_mutated_by_neg_det_bind_pose_skinning() {
+        let mut positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut normals = vec![[0.0, 0.0, 1.0]; 3];
+        let mut indices = vec![0u32, 1, 2];
+        let joints = vec![[0u16, 0, 0, 0]; 3];
+        let weights = vec![[1.0f32, 0.0, 0.0, 0.0]; 3];
+        let skin = SkinDef {
+            joints: vec![0],
+            inverse_bind_matrices: vec![Mat4::IDENTITY],
+            joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
+        };
+        let mirrored_world = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
+        apply_gltf_bind_pose_skinning(
+            &mut positions,
+            Some(&mut normals),
+            &mut indices,
+            &joints,
+            &weights,
+            None,
+            None,
+            &skin,
+            &[mirrored_world],
+            false,
+        );
+        assert_eq!(indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn shared_skin_bind_correction_keeps_single_joint_eye_mesh_aligned_with_body() {
+        let s_ibm = Vec3::new(1.0, 2.0, 1.0);
+        let s_mesh = Vec3::new(1.0, 1.0, 2.0);
+        let k_true = s_mesh / s_ibm;
+        let t_true = Vec3::new(0.0, 0.5, -0.25);
+
+        let bone_pts = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.5, 1.5, 0.2),
+            Vec3::new(-0.5, 1.5, -0.2),
+            Vec3::new(0.0, 2.2, 0.0),
+        ];
+        let mut ibms = Vec::new();
+        let mut node_worlds = Vec::new();
+        let mut node_locals = Vec::new();
+        let mut node_parents = Vec::new();
+
+        let rot_m90x = bbe_core::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let anc_m = Mat4::from_scale_rotation_translation(s_ibm, rot_m90x, Vec3::ZERO);
+        node_locals.push(anc_m);
+        node_worlds.push(anc_m);
+        node_parents.push(None);
+
+        let mut joints = Vec::new();
+        for (i, &bp) in bone_pts.iter().enumerate() {
+            let bind_world = Mat4::from_scale_rotation_translation(
+                Vec3::ONE / s_ibm,
+                bbe_core::Quat::IDENTITY,
+                bp,
+            );
+            let ibm = bind_world.inverse();
+            ibms.push(ibm);
+            let ni = i + 1;
+            joints.push(ni);
+            node_locals.push(Mat4::IDENTITY);
+            node_worlds.push(bind_world);
+            node_parents.push(if i == 0 { Some(0) } else { Some(i) });
+        }
+
+        let mut skin = SkinDef {
+            joints,
+            inverse_bind_matrices: ibms,
+            joint_children: vec![vec![1], vec![2, 3, 4], vec![], vec![], vec![]],
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
+        };
+
+        let mut body_pos = Vec::new();
+        let mut body_j = Vec::new();
+        let mut body_w = Vec::new();
+        for (ji, &bp) in bone_pts.iter().enumerate() {
+            for off in [Vec3::new(0.05, 0.0, 0.0), Vec3::new(-0.05, 0.02, 0.01)] {
+                let raw_p = ((bp + off) - t_true) / k_true;
+                body_pos.push(raw_p.to_array());
+                body_j.push([ji as u16, 0, 0, 0]);
+                body_w.push([1.0, 0.0, 0.0, 0.0]);
+            }
+        }
+
+        let detected = detect_permuted_ibm_scale_fix(
+            &body_pos,
+            &body_j,
+            &body_w,
+            &skin,
+            &node_locals,
+            &node_parents,
+            &node_worlds,
+        );
+        let (k_det, t_det) = detected.expect("permuted IBM scale fix should be detected");
+        assert!((k_det - k_true).length() < 0.05, "k_det={k_det:?} k_true={k_true:?}");
+        assert!((t_det - t_true).length() < 0.10, "t_det={t_det:?} t_true={t_true:?}");
+
+        skin.shared_bind_correction = Some((k_det, t_det));
+        let head_bp = bone_pts[4];
+        let eye_raw = ((head_bp + Vec3::new(0.1, 0.05, 0.12)) - t_true) / k_true;
+        let mut eye_pos = vec![eye_raw.to_array()];
+        let mut eye_idx = vec![0u32];
+        let eye_j = vec![[4u16, 0, 0, 0]];
+        let eye_w = vec![[1.0_f32, 0.0, 0.0, 0.0]];
+        let (bs, bo) = apply_gltf_bind_pose_skinning(
+            &mut eye_pos,
+            None,
+            &mut eye_idx,
+            &eye_j,
+            &eye_w,
+            None,
+            None,
+            &skin,
+            &node_worlds,
+            false,
+        );
+        assert!((bs - k_det).length() < 1e-4);
+        assert!((bo - t_det).length() < 1e-4);
+        let expected_eye = head_bp + Vec3::new(0.1, 0.05, 0.12);
+        let err = (Vec3::from(eye_pos[0]) - expected_eye).length();
+        assert!(err < 0.12, "single-joint eye mesh drifted by {err}");
+    }
+}

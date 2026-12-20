@@ -20,7 +20,11 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
+import android.view.LayoutInflater
 import android.view.SurfaceView
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
@@ -73,6 +77,7 @@ object BbeNativeBridge {
     external fun studioOnTextInput(text: String)
     external fun studioOnKeyEvent(androidKeyCode: Int, pressed: Boolean)
     external fun studioOnKeyWithMeta(keyCode: Int, isDown: Boolean, metaState: Int)
+    external fun studioOnMoveCursor(delta: Int)
     external fun studioRenderFrame(frameTimeNanos: Long): Int
     external fun drainPlaytestAudioCues(): FloatArray
     external fun studioIsPlaytestRunning(): Boolean
@@ -161,6 +166,10 @@ private class StudioSurfaceView(
                 EditorInfo.IME_FLAG_NO_FULLSCREEN or
                 EditorInfo.IME_ACTION_DONE
         }
+        val virtualAnchor = 1000
+        var virtualCursor = virtualAnchor
+        outAttrs.initialSelStart = virtualAnchor
+        outAttrs.initialSelEnd = virtualAnchor
         composingLength = 0
         return object : BaseInputConnection(this, false) {
             private fun clearComposing() {
@@ -217,6 +226,32 @@ private class StudioSurfaceView(
                     return true
                 }
                 onImeActionDone()
+                return true
+            }
+
+            override fun getTextBeforeCursor(n: Int, flags: Int): CharSequence {
+                val count = n.coerceIn(0, virtualCursor.coerceIn(0, 2000))
+                return " ".repeat(count)
+            }
+
+            override fun getTextAfterCursor(n: Int, flags: Int): CharSequence {
+                val count = n.coerceIn(0, (2000 - virtualCursor).coerceIn(0, 2000))
+                return " ".repeat(count)
+            }
+
+            override fun getSelectedText(flags: Int): CharSequence? = null
+
+            override fun setSelection(start: Int, end: Int): Boolean {
+                val delta = start - virtualCursor
+                virtualCursor = start
+                if (delta != 0) {
+                    BbeNativeBridge.studioOnMoveCursor(delta)
+                }
+                if (virtualCursor < 128 || virtualCursor > 1872) {
+                    virtualCursor = virtualAnchor
+                    val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.updateSelection(this@StudioSurfaceView, virtualAnchor, virtualAnchor, -1, -1)
+                }
                 return true
             }
 
@@ -695,6 +730,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private lateinit var surfaceView: StudioSurfaceView
+    private var startupOverlay: View? = null
+    @Volatile
+    private var firstFrameRendered = false
     private lateinit var renderThread: HandlerThread
     private lateinit var renderHandler: Handler
     private var renderSurfaceReady = false
@@ -760,6 +798,12 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }
         val flags = status and BbeNativeBridge.FRAME_STATUS_MASK_12BIT
         if ((flags and BbeNativeBridge.FRAME_STATUS_FRAME_RENDERED) != 0) {
+            if (!firstFrameRendered) {
+                firstFrameRendered = true
+                runOnUiThread {
+                    dismissStartupOverlay()
+                }
+            }
             if ((flags and BbeNativeBridge.FRAME_STATUS_ACTIVE_PROJECT_CHANGED) != 0) {
                 val activeProject = BbeNativeBridge.studioGetActiveProjectName()
                 if (activeProject != lastSyncedProjectName) {
@@ -920,7 +964,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             view.onApplyWindowInsets(insets)
         }
         applyDisplayCutoutSafeArea()
-        setContentView(surfaceView)
+        val rootContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0A0B0F"))
+            addView(
+                surfaceView,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
+        val overlay = LayoutInflater.from(this).inflate(R.layout.startup_overlay, rootContainer, false)
+        startupOverlay = overlay
+        rootContainer.addView(overlay)
+        setContentView(rootContainer)
         enableImmersiveMode()
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -985,9 +1042,11 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
 
     override fun onPause() {
         isActivityResumed = false
-        runOnRenderThreadSync(1500L) {
+        runOnRenderThreadSync(250L) {
             renderResumed = false
             stopRenderFrameOnThread()
+        }
+        renderHandler.post {
             BbeNativeBridge.studioAutoSave()
         }
         pointerCaptureBridge?.releaseCapture()
@@ -1539,13 +1598,30 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private fun applyDisplayCutoutSafeArea() {
-        window.decorView.setBackgroundColor(Color.BLACK)
+        window.decorView.setBackgroundColor(Color.parseColor("#0A0B0F"))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
             }
         }
+    }
+
+    private fun dismissStartupOverlay() {
+        val overlay = startupOverlay ?: return
+        startupOverlay = null
+        if (isActivityDestroyed) {
+            overlay.visibility = View.GONE
+            return
+        }
+        overlay.animate()
+            .alpha(0f)
+            .setDuration(180L)
+            .withEndAction {
+                overlay.visibility = View.GONE
+                (overlay.parent as? ViewGroup)?.removeView(overlay)
+            }
+            .start()
     }
 
     private fun enableImmersiveMode() {
