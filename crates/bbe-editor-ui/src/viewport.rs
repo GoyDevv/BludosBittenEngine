@@ -665,10 +665,21 @@ pub fn render_3d_viewport_overlay(
             studio.surface_hold_aborted = false;
         }
 
+        let terrain_brush_active = studio.is_terrain_brush_active();
         if bg_resp.drag_started_by(egui::PointerButton::Primary) {
             if press_owned_vp {
                 if let Some(pos) = press_origin.or_else(|| bg_resp.interact_pointer_pos()) {
-                    if studio.gizmo_mode == GizmoMode::Select {
+                    if terrain_brush_active {
+                        studio.gizmo_drag_start = None;
+                        studio.terrain_tool.last_stroke_active = true;
+                        let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
+                        let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
+                        actions.push(StudioAction::TerrainBrush3D {
+                            nx,
+                            ny,
+                            stroke_start: true,
+                        });
+                    } else if studio.gizmo_mode == GizmoMode::Select {
                         studio.gizmo_drag_start = None;
                     } else if has_selection && !selected_is_locked {
                         let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
@@ -684,7 +695,19 @@ pub fn render_3d_viewport_overlay(
         }
         if bg_resp.dragged_by(egui::PointerButton::Primary) {
             if press_owned_vp {
-                if studio.surface_drag_active {
+                if terrain_brush_active {
+                    if let Some(pos) = bg_resp.interact_pointer_pos().or(latest_pos) {
+                        let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
+                        let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
+                        let stroke_start = !studio.terrain_tool.last_stroke_active;
+                        studio.terrain_tool.last_stroke_active = true;
+                        actions.push(StudioAction::TerrainBrush3D {
+                            nx,
+                            ny,
+                            stroke_start,
+                        });
+                    }
+                } else if studio.surface_drag_active {
                     let d = bg_resp.drag_delta();
                     if d.length_sq() > 0.01 {
                         if let Some(pos) = bg_resp.interact_pointer_pos().or(latest_pos) {
@@ -736,6 +759,7 @@ pub fn render_3d_viewport_overlay(
         }
         if bg_resp.drag_stopped() || any_released {
             studio.gizmo_drag_start = None;
+            studio.terrain_tool.last_stroke_active = false;
             studio.surface_hold_start_time = None;
             studio.surface_hold_origin = None;
             studio.surface_hold_aborted = false;
@@ -767,7 +791,15 @@ pub fn render_3d_viewport_overlay(
                 if vp_rect.contains(pos) && !point_on_overlay(pos) {
                     let nx = (pos.x - vp_rect.left()) / vp_rect.width().max(1.0);
                     let ny = (pos.y - vp_rect.top()) / vp_rect.height().max(1.0);
-                    actions.push(StudioAction::TapPick3D(nx, ny));
+                    if terrain_brush_active {
+                        actions.push(StudioAction::TerrainBrush3D {
+                            nx,
+                            ny,
+                            stroke_start: true,
+                        });
+                    } else {
+                        actions.push(StudioAction::TapPick3D(nx, ny));
+                    }
                 }
             }
         }

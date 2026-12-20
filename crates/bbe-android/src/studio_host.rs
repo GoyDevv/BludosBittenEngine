@@ -628,9 +628,11 @@ impl EditorParticleSim {
             .filter(|n| n.kind == NodeKind::WindZone3D && scene.is_effectively_visible(n.id))
             .map(|n| {
                 let w = scene.world_transform(n.id);
-                let dir_v = Vec3::from_array(n.wind_zone.direction)
+                let rot = euler_yxz_deg_to_quat(w.rotation_deg);
+                let local_dir = Vec3::from_array(n.wind_zone.direction)
                     .try_normalize()
                     .unwrap_or(Vec3::X);
+                let dir_v = (rot * local_dir).try_normalize().unwrap_or(Vec3::X);
                 ActiveWindField {
                     origin: w.position,
                     dir: dir_v.to_array(),
@@ -663,27 +665,31 @@ impl EditorParticleSim {
 
             if pt.wind_influence > 1e-4 && !wind_fields.is_empty() {
                 for wf in &wind_fields {
+                    if wf.strength <= 1e-4 {
+                        continue;
+                    }
+                    let dx = pt.pos[0] - wf.origin[0];
+                    let dy = pt.pos[1] - wf.origin[1];
+                    let dz = pt.pos[2] - wf.origin[2];
+                    let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                    if dist >= wf.radius {
+                        continue;
+                    }
+                    let norm_d = (dist / wf.radius).clamp(0.0, 1.0);
+                    let falloff = (1.0 - norm_d * norm_d).clamp(0.0, 1.0);
                     let gust = 1.0 + 0.35 * (sim_t * wf.gust_frequency * std::f32::consts::TAU).sin();
+                    let accel = wf.strength * gust * falloff * pt.wind_influence;
                     if wf.directional {
-                        let accel = wf.strength * gust * pt.wind_influence;
                         pt.vel[0] += wf.dir[0] * accel * dt;
                         pt.vel[1] += wf.dir[1] * accel * dt;
                         pt.vel[2] += wf.dir[2] * accel * dt;
-                    } else {
-                        let dx = pt.pos[0] - wf.origin[0];
-                        let dy = pt.pos[1] - wf.origin[1];
-                        let dz = pt.pos[2] - wf.origin[2];
-                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-                        if dist < wf.radius && dist > 1e-4 {
-                            let falloff = 1.0 - dist / wf.radius;
-                            let accel = wf.strength * gust * falloff * pt.wind_influence;
-                            pt.vel[0] += (dx / dist) * accel * dt;
-                            pt.vel[1] += (dy / dist) * accel * dt;
-                            pt.vel[2] += (dz / dist) * accel * dt;
-                        }
+                    } else if dist > 1e-4 {
+                        pt.vel[0] += (dx / dist) * accel * dt;
+                        pt.vel[1] += (dy / dist) * accel * dt;
+                        pt.vel[2] += (dz / dist) * accel * dt;
                     }
                     if wf.turbulence > 1e-4 {
-                        let wt = wf.turbulence * pt.wind_influence;
+                        let wt = wf.turbulence * falloff * pt.wind_influence;
                         let px = pt.pos[0] * 0.7 + sim_t * 1.9;
                         let pz = pt.pos[2] * 0.7 - sim_t * 1.5;
                         pt.vel[0] += pz.sin() * wt * dt;
@@ -4870,6 +4876,118 @@ impl StudioHost {
         Some((best_t, world_n))
     }
 
+    fn raycast_terrain_uv(
+        &self,
+        scene: &super::SharedEditorScene,
+        terrain_id: u32,
+        nx: f32,
+        ny: f32,
+    ) -> Option<(f32, f32)> {
+        let node = self.ui.scene.node_by_id(terrain_id)?;
+        if node.kind != NodeKind::Terrain3D {
+            return None;
+        }
+        let ray = scene.cast_ray(nx, ny);
+        let ro_w = Vec3::from_array(ray.origin);
+        let rd_w = Vec3::from_array(ray.dir).normalize_or_zero();
+        if rd_w.length_squared() < 1e-6 {
+            return None;
+        }
+        let world_mat = self.ui.scene.world_matrix(terrain_id);
+        let inv_mat = world_mat.inverse();
+        let ro = inv_mat.transform_point3(ro_w);
+        let rd = inv_mat.transform_vector3(rd_w).normalize_or_zero();
+        if rd.length_squared() < 1e-6 {
+            return None;
+        }
+
+        let sx = node.terrain.size_x.abs().max(2.0);
+        let sz = node.terrain.size_z.abs().max(2.0);
+        let sy = node.terrain.max_height.abs().max(0.1);
+        let half_x = sx * 0.5;
+        let half_z = sz * 0.5;
+        let bmin = Vec3::new(-half_x, -0.5, -half_z);
+        let bmax = Vec3::new(half_x, sy + 0.5, half_z);
+
+        let mut tmin = 0.0_f32;
+        let mut tmax = 1000.0_f32;
+        for axis in 0..3 {
+            let o = ro[axis];
+            let d = rd[axis];
+            if d.abs() < 1e-7 {
+                if o < bmin[axis] || o > bmax[axis] {
+                    return None;
+                }
+            } else {
+                let mut t1 = (bmin[axis] - o) / d;
+                let mut t2 = (bmax[axis] - o) / d;
+                if t1 > t2 {
+                    std::mem::swap(&mut t1, &mut t2);
+                }
+                tmin = tmin.max(t1);
+                tmax = tmax.min(t2);
+                if tmin > tmax {
+                    return None;
+                }
+            }
+        }
+
+        let res = bbe_editor_ui::terrain::terrain_grid_res(node.terrain.resolution);
+        let heights = bbe_editor_ui::terrain::ensure_terrain_heights(&node.terrain);
+        let sample_h = |lx: f32, lz: f32| -> f32 {
+            let u = ((lx + half_x) / sx).clamp(0.0, 1.0);
+            let v = ((lz + half_z) / sz).clamp(0.0, 1.0);
+            let fx = u * (res - 1) as f32;
+            let fz = v * (res - 1) as f32;
+            let x0 = (fx.floor() as usize).min(res - 1);
+            let z0 = (fz.floor() as usize).min(res - 1);
+            let x1 = (x0 + 1).min(res - 1);
+            let z1 = (z0 + 1).min(res - 1);
+            let tx = fx - x0 as f32;
+            let tz = fz - z0 as f32;
+            let h00 = heights[z0 * res + x0];
+            let h10 = heights[z0 * res + x1];
+            let h01 = heights[z1 * res + x0];
+            let h11 = heights[z1 * res + x1];
+            let hx0 = h00 + (h10 - h00) * tx;
+            let hx1 = h01 + (h11 - h01) * tx;
+            (hx0 + (hx1 - hx0) * tz).clamp(0.0, 1.0) * sy
+        };
+
+        let steps = 96usize;
+        let span = (tmax - tmin).max(1e-4);
+        let dt = span / steps as f32;
+        let mut prev_t = tmin;
+        let p0 = ro + rd * prev_t;
+        let mut prev_diff = p0.y - sample_h(p0.x, p0.z);
+
+        for i in 1..=steps {
+            let t = tmin + dt * i as f32;
+            let pt = ro + rd * t;
+            let diff = pt.y - sample_h(pt.x, pt.z);
+            if diff <= 0.0 || (prev_diff > 0.0 && diff <= 0.0) {
+                let mut lo = prev_t;
+                let mut hi = t;
+                for _ in 0..10 {
+                    let mid = 0.5 * (lo + hi);
+                    let pm = ro + rd * mid;
+                    if pm.y - sample_h(pm.x, pm.z) > 0.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let hit = ro + rd * (0.5 * (lo + hi));
+                let u = ((hit.x + half_x) / sx).clamp(0.0, 1.0);
+                let v = ((hit.z + half_z) / sz).clamp(0.0, 1.0);
+                return Some((u, v));
+            }
+            prev_t = t;
+            prev_diff = diff;
+        }
+        None
+    }
+
     fn raycast_surface_for_drag(
         &self,
         scene: &super::SharedEditorScene,
@@ -5621,7 +5739,9 @@ impl StudioHost {
                     }
                 }
                 NodeKind::Terrain3D => {
-                    if self.ui.scene.is_effectively_visible(node.id) {
+                    if self.ui.scene.is_effectively_visible(node.id)
+                        && node.terrain.collider_enabled
+                    {
                         let wt = self.ui.scene.world_transform(node.id);
                         let res = bbe_editor_ui::terrain::terrain_grid_res(node.terrain.resolution);
                         let heights = bbe_editor_ui::terrain::ensure_terrain_heights(&node.terrain);
@@ -5713,10 +5833,15 @@ impl StudioHost {
                 NodeKind::WindZone3D => {
                     if self.ui.scene.is_effectively_visible(node.id) {
                         let wt = self.ui.scene.world_transform(node.id);
+                        let rot = euler_yxz_deg_to_quat(wt.rotation_deg);
+                        let local_dir = Vec3::from_array(node.wind_zone.direction)
+                            .try_normalize()
+                            .unwrap_or(Vec3::X);
+                        let world_dir = (rot * local_dir).try_normalize().unwrap_or(Vec3::X);
                         scene.wind_zones.push(bbe_engine::playtest::WindZoneConfig {
                             node_id: nid,
                             position: wt.position,
-                            direction: node.wind_zone.direction,
+                            direction: world_dir.to_array(),
                             strength: node.wind_zone.strength,
                             radius: node.wind_zone.radius.max(0.1),
                             is_radial: !node.wind_zone.directional,
@@ -6210,6 +6335,59 @@ impl StudioHost {
                 StudioAction::UiTouch { node_id, phase, x, y, dx, dy } => {
                     scene.dispatch_ui_touch(u64::from(node_id), phase, x, y, dx, dy);
                 }
+                StudioAction::TerrainBrush3D { nx, ny, stroke_start } => {
+                    if let Some(tid) = self.ui.active_terrain_node_id() {
+                        if let Some((u, v)) = self.raycast_terrain_uv(scene, tid, nx, ny) {
+                            if stroke_start {
+                                self.ui.push_undo();
+                            }
+                            let tool_mode = self.ui.terrain_tool.tool_mode;
+                            let brush_mode = self.ui.terrain_tool.brush_mode;
+                            let paint_layer = self.ui.terrain_tool.paint_layer;
+                            let radius = self.ui.terrain_tool.brush_radius;
+                            let strength = self.ui.terrain_tool.brush_strength;
+                            let flatten_target = self.ui.terrain_tool.flatten_target;
+                            let terrace_steps = self.ui.terrain_tool.terrace_steps;
+                            let changed = if let Some(node) = self.ui.scene.node_by_id_mut(tid) {
+                                match tool_mode {
+                                    bbe_editor_ui::terrain::TerrainToolMode::Sculpt => {
+                                        bbe_editor_ui::terrain::apply_terrain_brush(
+                                            &mut node.terrain,
+                                            u,
+                                            v,
+                                            brush_mode,
+                                            radius,
+                                            strength,
+                                            flatten_target,
+                                            terrace_steps,
+                                        )
+                                    }
+                                    bbe_editor_ui::terrain::TerrainToolMode::Paint => {
+                                        bbe_editor_ui::terrain::apply_terrain_paint_brush(
+                                            &mut node.terrain,
+                                            u,
+                                            v,
+                                            paint_layer,
+                                            radius,
+                                            strength,
+                                        )
+                                    }
+                                }
+                            } else {
+                                false
+                            };
+                            if changed {
+                                self.ui.dirty = true;
+                                self.ui.bump_scene_revision();
+                            }
+                        }
+                    }
+                }
+                StudioAction::DismissImportProgress => {
+                    self.ui.import_progress = None;
+                    super::clear_import_progress_bridge();
+                    self.last_import_progress_version = super::import_progress_version();
+                }
                 StudioAction::ExportBbpak {
                     app_name,
                     package_id,
@@ -6587,6 +6765,7 @@ impl StudioHost {
                             {
                                 obj.position = update.position;
                                 obj.rotation_deg = update.rotation_deg;
+                                obj.world_matrix = None;
                             } else if let Some(entry) =
                                 scene.non_mesh_physics_transforms.get_mut(&update.id)
                             {
@@ -6665,6 +6844,7 @@ impl StudioHost {
                                         obj.rotation_deg[1] = (obj.rotation_deg[1]
                                             + tick.rotation_delta_y_deg)
                                             .rem_euclid(360.0);
+                                        obj.world_matrix = None;
                                     }
                                 }
                             }
@@ -6907,6 +7087,25 @@ impl StudioHost {
                 }
             }
         }
+        scene.params.active_camera_override = self.ui.active_camera_3d().map(|cam| {
+            let wt = self.ui.scene.world_transform(cam.id);
+            let clear_color = if cam.camera.clear_color != [0.08, 0.10, 0.14] {
+                Some(cam.camera.clear_color)
+            } else {
+                None
+            };
+            bbe_renderer::PlaytestCameraOverride {
+                position: wt.position,
+                rotation_deg: wt.rotation_deg,
+                fov_deg: cam.camera.fov_deg,
+                near_clip: cam.camera.near_clip,
+                far_clip: cam.camera.far_clip,
+                cull_mask: cam.camera.cull_mask,
+                orthographic: cam.camera.orthographic,
+                ortho_size: cam.camera.ortho_size,
+                clear_color,
+            }
+        });
         self.ui.scene.environment.time_of_day = scene.params.time_of_day_hours;
     }
 
@@ -11410,5 +11609,176 @@ f 5 7 8
         for pt in &sim.particles {
             assert!(pt.pos[1] >= 0.0);
         }
+    }
+
+    #[test]
+    fn playtest_clears_stale_world_matrix_and_updates_camera_override() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let cam_id = host.ui.scene.add_node(NodeKind::Camera, None);
+        if let Some(c) = host.ui.scene.node_by_id_mut(cam_id) {
+            c.camera.is_active = true;
+            c.transform.position = [0.0, 2.0, 6.0];
+        }
+        let box_id = host.ui.scene.add_node(NodeKind::Cube, None);
+        if let Some(b) = host.ui.scene.node_by_id_mut(box_id) {
+            b.transform.position = [0.0, 5.0, 0.0];
+            b.physics.enabled = true;
+            b.physics.body_type = bbe_editor_ui::BodyType3D::Dynamic;
+        }
+        host.ui.scene.main_script = format!(
+            "on repeat(dt) {{ set_pos({}, 3.0, 4.0, 9.0) }}",
+            cam_id
+        );
+        host.ui.playtest_running = true;
+        host.apply_studio_actions(&mut scene, vec![StudioAction::StartPlaytest]);
+        assert!(host.ui.playtest_running);
+
+        for _ in 0..10 {
+            host.step_playtest_with_anim(&mut scene, 1.0 / 60.0, false);
+            host.apply_playtest_outputs(&mut scene);
+        }
+
+        let moved_box = scene
+            .params
+            .objects
+            .iter()
+            .find(|o| o.id == box_id as u64)
+            .expect("box object");
+        assert!(moved_box.position[1] < 4.95);
+        assert!(moved_box.world_matrix.is_none());
+
+        let cam_ov = scene
+            .params
+            .active_camera_override
+            .expect("updated camera override");
+        assert!((cam_ov.position[0] - 3.0).abs() < 0.05);
+        assert!((cam_ov.position[1] - 4.0).abs() < 0.05);
+        assert!((cam_ov.position[2] - 9.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn wind_zone_rotates_with_node_respects_radius_and_stops_at_zero_strength() {
+        let mut scene = bbe_editor_ui::SceneDocument::default();
+        let em_id = scene.add_node(NodeKind::ParticleEmitter, None);
+        if let Some(em) = scene.node_by_id_mut(em_id) {
+            em.transform.position = [0.0, 1.0, 0.0];
+            em.particles.speed = 0.0;
+            em.particles.gravity = 0.0;
+            em.particles.turbulence = 0.0;
+            em.particles.wind_influence = 1.0;
+            em.particles.playing = false;
+        }
+        let wz_id = scene.add_node(NodeKind::WindZone3D, None);
+        if let Some(wz) = scene.node_by_id_mut(wz_id) {
+            wz.transform.position = [0.0, 1.0, 0.0];
+            wz.transform.rotation_deg = [0.0, 90.0, 0.0];
+            wz.wind_zone.direction = [1.0, 0.0, 0.0];
+            wz.wind_zone.strength = 10.0;
+            wz.wind_zone.turbulence = 0.0;
+            wz.wind_zone.radius = 6.0;
+            wz.wind_zone.directional = true;
+        }
+
+        let mut sim = super::EditorParticleSim::new();
+        sim.burst_node(&scene, em_id, 8);
+        for _ in 0..10 {
+            sim.step(&scene, None, 0.0, 1.0 / 60.0);
+        }
+        let avg_vx: f32 = sim.particles.iter().map(|p| p.vel[0]).sum::<f32>() / sim.particles.len() as f32;
+        let avg_vz: f32 = sim.particles.iter().map(|p| p.vel[2]).sum::<f32>() / sim.particles.len() as f32;
+        assert!(avg_vx.abs() < 0.25);
+        assert!(avg_vz < -1.0);
+
+        if let Some(wz) = scene.node_by_id_mut(wz_id) {
+            wz.transform.position = [50.0, 1.0, 0.0];
+            wz.wind_zone.turbulence = 5.0;
+        }
+        let mut sim_far = super::EditorParticleSim::new();
+        sim_far.burst_node(&scene, em_id, 8);
+        for _ in 0..10 {
+            sim_far.step(&scene, None, 0.0, 1.0 / 60.0);
+        }
+        for pt in &sim_far.particles {
+            assert!(pt.vel[0].abs() < 1e-5 && pt.vel[1].abs() < 1e-5 && pt.vel[2].abs() < 1e-5);
+        }
+
+        if let Some(wz) = scene.node_by_id_mut(wz_id) {
+            wz.transform.position = [0.0, 1.0, 0.0];
+            wz.wind_zone.strength = 0.0;
+            wz.wind_zone.turbulence = 5.0;
+        }
+        let mut sim_zero = super::EditorParticleSim::new();
+        sim_zero.burst_node(&scene, em_id, 8);
+        for _ in 0..10 {
+            sim_zero.step(&scene, None, 0.0, 1.0 / 60.0);
+        }
+        for pt in &sim_zero.particles {
+            assert!(pt.vel[0].abs() < 1e-5 && pt.vel[1].abs() < 1e-5 && pt.vel[2].abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn terrain_brush_3d_sculpts_and_paints_directly_in_viewport() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        scene.aspect = 16.0 / 9.0;
+        scene.params.camera_target = [0.0, 0.0, 0.0];
+        scene.params.camera_dist = 18.0;
+        scene.params.camera_yaw = 0.0;
+        scene.params.camera_pitch = 0.85;
+
+        let tid = host.ui.scene.add_node(NodeKind::Terrain3D, None);
+        if let Some(tn) = host.ui.scene.node_by_id_mut(tid) {
+            tn.terrain.preset = bbe_editor_ui::TerrainPreset::Flat;
+            tn.terrain.resolution = 33;
+            bbe_editor_ui::terrain::generate_terrain_heights(&mut tn.terrain);
+        }
+        host.ui.select_single_node(tid);
+        let rev0 = host.ui.scene.node_by_id(tid).unwrap().terrain.sculpt_revision;
+
+        host.ui.terrain_tool.tool_mode = bbe_editor_ui::terrain::TerrainToolMode::Sculpt;
+        host.ui.terrain_tool.brush_mode = bbe_editor_ui::terrain::TerrainBrushMode::Raise;
+        host.apply_studio_actions(
+            &mut scene,
+            vec![StudioAction::TerrainBrush3D {
+                nx: 0.5,
+                ny: 0.5,
+                stroke_start: true,
+            }],
+        );
+        let rev1 = host.ui.scene.node_by_id(tid).unwrap().terrain.sculpt_revision;
+        assert!(rev1 > rev0);
+
+        host.ui.terrain_tool.tool_mode = bbe_editor_ui::terrain::TerrainToolMode::Paint;
+        host.ui.terrain_tool.paint_layer = bbe_editor_ui::terrain::TerrainPaintLayer::Rock;
+        host.apply_studio_actions(
+            &mut scene,
+            vec![StudioAction::TerrainBrush3D {
+                nx: 0.5,
+                ny: 0.5,
+                stroke_start: true,
+            }],
+        );
+        let tn = host.ui.scene.node_by_id(tid).unwrap();
+        assert!(tn.terrain.sculpt_revision > rev1);
+        assert_eq!(tn.terrain.paint_weights.len(), 33 * 33);
+    }
+
+    #[test]
+    fn dismiss_import_progress_clears_ui_and_bridge() {
+        let mut host = StudioHost::new();
+        let mut scene = crate::SharedEditorScene::default();
+        let st = bbe_editor_ui::ImportProgressState {
+            active: true,
+            filename: "hero.glb".to_string(),
+            stage: "Importing".to_string(),
+            ..bbe_editor_ui::ImportProgressState::default()
+        };
+        crate::set_import_progress_bridge(st.clone());
+        host.ui.import_progress = Some(st);
+        host.apply_studio_actions(&mut scene, vec![StudioAction::DismissImportProgress]);
+        assert!(host.ui.import_progress.is_none());
+        assert!(crate::clone_import_progress_bridge().is_none());
     }
 }

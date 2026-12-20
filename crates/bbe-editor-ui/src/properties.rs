@@ -4881,6 +4881,16 @@ fn render_extended_3d_node_sections(
                         t.mark_discrete();
                     }
                 }
+                if matches_filter(filter, "Terrain Collider") || matches_filter(filter, "Collider") {
+                    if kv_checkbox_row(
+                        ui,
+                        split_x,
+                        "Terrain Collider",
+                        &mut node.terrain.collider_enabled,
+                    ) {
+                        t.mark_discrete();
+                    }
+                }
                 if t.changed {
                     node.terrain.sculpt_revision = node.terrain.sculpt_revision.wrapping_add(1);
                 }

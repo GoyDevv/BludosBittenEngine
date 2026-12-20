@@ -2305,6 +2305,10 @@ pub struct Terrain3DProps {
     pub sculpt_revision: u64,
     #[serde(default)]
     pub foliage: TerrainFoliageProps,
+    #[serde(default)]
+    pub paint_weights: Vec<[f32; 4]>,
+    #[serde(default = "default_true")]
+    pub collider_enabled: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2403,6 +2407,8 @@ impl Default for Terrain3DProps {
             rock_slope: 0.28,
             sculpt_revision: 1,
             foliage: TerrainFoliageProps::default(),
+            paint_weights: Vec::new(),
+            collider_enabled: true,
         }
     }
 }

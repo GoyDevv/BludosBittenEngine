@@ -86,6 +86,12 @@ pub enum StudioAction {
         dx: f32,
         dy: f32,
     },
+    TerrainBrush3D {
+        nx: f32,
+        ny: f32,
+        stroke_start: bool,
+    },
+    DismissImportProgress,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1987,6 +1993,40 @@ impl BbeStudioUi {
             Some(DockZone::RightTop | DockZone::RightBottom) => !self.properties_minimized,
             None => false,
         }
+    }
+
+    pub fn is_panel_active(&self, id: DockPanelId) -> bool {
+        if !self.is_panel_open(id) {
+            return false;
+        }
+        self.dock
+            .find_panel_zone(id)
+            .and_then(|z| self.dock.group(z))
+            .is_some_and(|g| g.active == id)
+    }
+
+    pub fn active_terrain_node_id(&self) -> Option<u32> {
+        self.selected_node_id
+            .filter(|id| {
+                self.scene
+                    .node_by_id(*id)
+                    .is_some_and(|n| n.kind == NodeKind::Terrain3D)
+            })
+            .or_else(|| {
+                self.scene
+                    .nodes
+                    .iter()
+                    .find(|n| n.kind == NodeKind::Terrain3D)
+                    .map(|n| n.id)
+            })
+    }
+
+    pub fn is_terrain_brush_active(&self) -> bool {
+        !self.playtest_running
+            && self.workspace_mode == WorkspaceMode::Mode3D
+            && self.terrain_tool.viewport_brush_enabled
+            && self.is_panel_active(DockPanelId::Terrain)
+            && self.active_terrain_node_id().is_some()
     }
 
     pub fn is_animator_active(&self) -> bool {
@@ -4107,7 +4147,7 @@ impl BbeStudioUi {
 
         let viewport_rect_px = center_vp_px;
 
-        self.render_import_progress_overlay(ctx, last_vp_rect);
+        self.render_import_progress_overlay(ctx, last_vp_rect, &mut actions);
         self.render_hamburger_menu(ctx);
         self.render_modals(ctx, &mut actions);
         self.flush_pending_anim_saves();
@@ -7328,7 +7368,7 @@ impl BbeStudioUi {
         }
     }
 
-    fn render_import_progress_overlay(&mut self, ctx: &egui::Context, vp_rect: Rect) {
+    fn render_import_progress_overlay(&mut self, ctx: &egui::Context, vp_rect: Rect, actions: &mut Vec<StudioAction>) {
         if vp_rect.width() < 40.0 || vp_rect.height() < 40.0 {
             return;
         }
@@ -7342,8 +7382,9 @@ impl BbeStudioUi {
         }
         if state.completed && state.error.is_none() {
             let finished_at = *state.finished_at.get_or_insert(now);
-            if now - finished_at >= 7.0 {
+            if now - finished_at >= 2.5 {
                 self.import_progress = None;
+                actions.push(StudioAction::DismissImportProgress);
                 return;
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -7377,7 +7418,7 @@ impl BbeStudioUi {
             .order(Order::Foreground)
             .pivot(Align2::RIGHT_BOTTOM)
             .fixed_pos(anchor_pos)
-            .interactable(completed || error.is_some())
+            .interactable(true)
             .show(ctx, |ui| {
                 Frame::new()
                     .fill(Palette::BG_ELEVATED)
@@ -7403,21 +7444,22 @@ impl BbeStudioUi {
                                 .selectable(false),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if completed || error.is_some() {
-                                    if ui
-                                        .add(
-                                            Button::new(
-                                                RichText::new(icons::X)
-                                                    .size(11.0)
-                                                    .color(Palette::TEXT_MUTED),
-                                            )
-                                            .frame(false),
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new(icons::X)
+                                                .size(12.0)
+                                                .color(Palette::TEXT_PRIMARY),
                                         )
-                                        .on_hover_text("Dismiss")
-                                        .clicked()
-                                    {
-                                        dismiss = true;
-                                    }
+                                        .fill(Palette::BG_SURFACE)
+                                        .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .min_size(vec2(20.0, 20.0)),
+                                    )
+                                    .on_hover_text("Close")
+                                    .clicked()
+                                {
+                                    dismiss = true;
                                 }
                             });
                         });
@@ -7481,6 +7523,7 @@ impl BbeStudioUi {
 
         if dismiss {
             self.import_progress = None;
+            actions.push(StudioAction::DismissImportProgress);
         }
     }
 
@@ -8297,9 +8340,11 @@ mod wave4b_tests {
             custom_props_imported: 2,
         });
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let mut test_actions = Vec::new();
             studio.render_import_progress_overlay(
                 ctx,
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 480.0)),
+                &mut test_actions,
             );
         });
         assert!(studio.import_progress.is_some());

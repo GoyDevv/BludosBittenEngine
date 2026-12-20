@@ -79,6 +79,13 @@ pub(crate) fn clone_import_progress_bridge() -> Option<bbe_editor_ui::ImportProg
         .and_then(|g| g.clone())
 }
 
+pub(crate) fn clear_import_progress_bridge() {
+    if let Ok(mut guard) = import_progress_bridge().lock() {
+        *guard = None;
+        IMPORT_PROGRESS_VERSION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 enum RenderCmd {
     Create {
         window: usize,
@@ -1042,6 +1049,7 @@ impl SharedEditorScene {
                     for obj in &mut self.params.objects {
                         if obj.id != 0 && (id == 0 || obj.id == id) {
                             obj.position = pos;
+                            obj.world_matrix = None;
                         }
                     }
                     for (&nid, entry) in &mut self.non_mesh_physics_transforms {
@@ -1060,6 +1068,7 @@ impl SharedEditorScene {
                     for obj in &mut self.params.objects {
                         if obj.id != 0 && (id == 0 || obj.id == id) {
                             obj.rotation_deg = rot_deg;
+                            obj.world_matrix = None;
                         }
                     }
                     for (&nid, entry) in &mut self.non_mesh_physics_transforms {
@@ -1528,6 +1537,7 @@ impl SharedEditorScene {
                             obj.position[0] += delta[0];
                             obj.position[1] += delta[1];
                             obj.position[2] += delta[2];
+                            obj.world_matrix = None;
                         }
                     }
                     for (&nid, cam) in &mut self.camera_nodes {
@@ -1574,6 +1584,7 @@ impl SharedEditorScene {
                             obj.rotation_deg[0] = (obj.rotation_deg[0] + delta_deg[0]).rem_euclid(360.0);
                             obj.rotation_deg[1] = (obj.rotation_deg[1] + delta_deg[1]).rem_euclid(360.0);
                             obj.rotation_deg[2] = (obj.rotation_deg[2] + delta_deg[2]).rem_euclid(360.0);
+                            obj.world_matrix = None;
                         }
                     }
                     for (&nid, cam) in &mut self.camera_nodes {
@@ -1621,6 +1632,7 @@ impl SharedEditorScene {
                                 scale[1].max(0.05),
                                 scale[2].max(0.05),
                             ];
+                            obj.world_matrix = None;
                         }
                     }
                 }
@@ -1906,6 +1918,7 @@ impl SharedEditorScene {
                     if let Some(obj) = self.params.objects.iter_mut().find(|o| o.id == update.id) {
                         obj.position = update.position;
                         obj.rotation_deg = update.rotation_deg;
+                        obj.world_matrix = None;
                     } else if let Some(entry) = self.non_mesh_physics_transforms.get_mut(&update.id) {
                         entry.0 = update.position;
                         entry.1 = update.rotation_deg;
@@ -1942,6 +1955,7 @@ impl SharedEditorScene {
                             if !has_phys {
                                 obj.rotation_deg[1] =
                                     (obj.rotation_deg[1] + tick.rotation_delta_y_deg).rem_euclid(360.0);
+                                obj.world_matrix = None;
                             }
                         }
                     }
