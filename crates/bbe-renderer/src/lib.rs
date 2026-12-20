@@ -29,7 +29,7 @@ pub use gizmo_mesh::{
     build_translate_gizmo, build_translate_gizmo_oriented,
 };
 pub use mesh::{
-    AttributeVertex, CpuMesh, LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
+    AttributeVertex, CpuMesh, LiveDecal, LiveFogVolume, LiveLight, LiveVolumetricCloudVolume, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
     PrimitiveShape, SkinVertex, SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz,
 };
 pub use pbr::VulkanPbrOffscreenRenderer;
@@ -55,7 +55,7 @@ pub use texture_cache::{
 };
 pub use vulkan_live::{
     CustomPostFxPassSpec, DebugWireframeCollider, LiveParticle, LiveSceneParams,
-    LiveVolumetricFogParams, OutlineVertex,
+    LiveVolumetricCloudsParams, LiveVolumetricFogParams, OutlineVertex,
     PbrMaterialUniform, PlaytestCameraOverride, SceneObjectMaterial, VulkanLiveRenderer,
     build_selection_outline_mesh, format_material_diag_line, validate_custom_postfx_wgsl,
 };

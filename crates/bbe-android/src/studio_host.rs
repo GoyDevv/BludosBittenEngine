@@ -4149,6 +4149,10 @@ impl StudioHost {
         dst.ui_pixels_per_point = src.ui_pixels_per_point;
         dst.gpu_profiler_enabled = src.gpu_profiler_enabled;
         dst.volumetric_fog = src.volumetric_fog.clone();
+        dst.volumetric_clouds = src.volumetric_clouds.clone();
+        dst.volumetric_cloud_volumes.clear();
+        dst.volumetric_cloud_volumes.extend_from_slice(&src.volumetric_cloud_volumes);
+        dst.cloud_wind_dir = src.cloud_wind_dir;
         dst.scene_revision = src.scene_revision;
         dst.playtest_foreground = src.playtest_foreground;
         if dst.skin_palettes_version != src.skin_palettes_version {
@@ -4188,6 +4192,19 @@ impl StudioHost {
             max_distance: env.volumetric_fog.max_distance.clamp(4.0, 200.0),
             height_falloff: env.volumetric_fog.height_falloff.clamp(0.0, 2.0),
             color: env.volumetric_fog.color,
+        };
+        params.volumetric_clouds = bbe_renderer::LiveVolumetricCloudsParams {
+            enabled: env.volumetric_clouds.enabled,
+            preset: env.volumetric_clouds.preset,
+            coverage: env.volumetric_clouds.coverage.clamp(0.05, 0.98),
+            density: env.volumetric_clouds.density.clamp(0.0, 3.0),
+            base_altitude: env.volumetric_clouds.base_altitude.clamp(-20.0, 120.0),
+            thickness: env.volumetric_clouds.thickness.clamp(2.0, 80.0),
+            scale: env.volumetric_clouds.scale.clamp(0.01, 0.25),
+            wind_speed: env.volumetric_clouds.wind_speed.clamp(0.0, 20.0),
+            object_interaction: env.volumetric_clouds.object_interaction.clamp(0.0, 2.0),
+            silver_lining: env.volumetric_clouds.silver_lining.clamp(0.0, 1.5),
+            color: env.volumetric_clouds.color,
         };
 
         if let Some(sun) = self

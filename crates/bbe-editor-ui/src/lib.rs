@@ -128,6 +128,7 @@ mod tests {
             NodeKind::WaterVolume3D,
             NodeKind::Spline3D,
             NodeKind::FogVolume3D,
+            NodeKind::VolumetricCloud3D,
             NodeKind::Occluder3D,
             NodeKind::WindZone3D,
             NodeKind::AreaLight,

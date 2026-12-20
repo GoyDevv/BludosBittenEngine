@@ -41,6 +41,7 @@ pub enum NodeKind {
     WaterVolume3D,
     Spline3D,
     FogVolume3D,
+    VolumetricCloud3D,
     Occluder3D,
     WindZone3D,
     AreaLight,
@@ -93,6 +94,7 @@ impl NodeKind {
             Self::WaterVolume3D => "WaterVolume3D",
             Self::Spline3D => "Spline3D",
             Self::FogVolume3D => "FogVolume3D",
+            Self::VolumetricCloud3D => "VolumetricCloud3D",
             Self::Occluder3D => "Occluder3D",
             Self::WindZone3D => "WindZone3D",
             Self::AreaLight => "AreaLight",
@@ -145,6 +147,7 @@ impl NodeKind {
             Self::WaterVolume3D => "WTR",
             Self::Spline3D => "SPL",
             Self::FogVolume3D => "FOG",
+            Self::VolumetricCloud3D => "SMK",
             Self::Occluder3D => "OCC",
             Self::WindZone3D => "WND",
             Self::AreaLight => "ARL",
@@ -2531,6 +2534,108 @@ impl Default for FogVolume3DProps {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VolumetricCloud3DProps {
+    pub preset: u32,
+    pub shape: u32,
+    pub extents: [f32; 3],
+    pub density: f32,
+    pub coverage: f32,
+    pub scale: f32,
+    pub edge_softness: f32,
+    pub swirl_speed: f32,
+    pub object_interaction: f32,
+    pub color: [f32; 3],
+}
+
+impl Default for VolumetricCloud3DProps {
+    fn default() -> Self {
+        Self {
+            preset: 0,
+            shape: 0,
+            extents: [3.6, 2.6, 3.6],
+            density: 2.2,
+            coverage: 0.72,
+            scale: 0.42,
+            edge_softness: 0.35,
+            swirl_speed: 1.4,
+            object_interaction: 1.45,
+            color: [0.88, 0.90, 0.93],
+        }
+    }
+}
+
+impl VolumetricCloud3DProps {
+    pub fn apply_preset(&mut self, preset: u32) {
+        match preset {
+            0 => {
+                self.preset = 0;
+                self.shape = 0;
+                self.extents = [3.6, 2.6, 3.6];
+                self.density = 2.2;
+                self.coverage = 0.72;
+                self.scale = 0.42;
+                self.edge_softness = 0.35;
+                self.swirl_speed = 1.4;
+                self.object_interaction = 1.45;
+                self.color = [0.88, 0.90, 0.93];
+            }
+            1 => {
+                self.preset = 1;
+                self.shape = 0;
+                self.extents = [7.0, 3.2, 7.0];
+                self.density = 1.45;
+                self.coverage = 0.60;
+                self.scale = 0.24;
+                self.edge_softness = 0.45;
+                self.swirl_speed = 0.7;
+                self.object_interaction = 1.15;
+                self.color = [0.97, 0.98, 1.0];
+            }
+            2 => {
+                self.preset = 2;
+                self.shape = 1;
+                self.extents = [5.0, 3.0, 5.0];
+                self.density = 2.0;
+                self.coverage = 0.78;
+                self.scale = 0.36;
+                self.edge_softness = 0.28;
+                self.swirl_speed = 1.1;
+                self.object_interaction = 1.5;
+                self.color = [0.84, 0.86, 0.90];
+            }
+            3 => {
+                self.preset = 3;
+                self.shape = 0;
+                self.extents = [4.0, 2.4, 4.0];
+                self.density = 2.4;
+                self.coverage = 0.74;
+                self.scale = 0.48;
+                self.edge_softness = 0.34;
+                self.swirl_speed = 1.8;
+                self.object_interaction = 1.35;
+                self.color = [0.44, 0.82, 0.36];
+            }
+            4 => {
+                self.preset = 4;
+                self.shape = 0;
+                self.extents = [2.2, 3.4, 2.2];
+                self.density = 1.35;
+                self.coverage = 0.62;
+                self.scale = 0.58;
+                self.edge_softness = 0.48;
+                self.swirl_speed = 2.6;
+                self.object_interaction = 1.25;
+                self.color = [0.95, 0.97, 1.0];
+            }
+            _ => {
+                self.preset = 5;
+            }
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OccluderShapeKind {
     Box,
@@ -2876,6 +2981,8 @@ pub struct SceneNode {
     pub spline: Spline3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
     pub fog_volume: FogVolume3DProps,
+    #[serde(default)]
+    pub volumetric_cloud: VolumetricCloud3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
     pub occluder: Occluder3DProps,
     #[serde(default, skip_serializing_if = "is_default")]
@@ -3154,6 +3261,7 @@ impl SceneNode {
             water_volume: WaterVolume3DProps::default(),
             spline: Spline3DProps::default(),
             fog_volume: FogVolume3DProps::default(),
+            volumetric_cloud: VolumetricCloud3DProps::default(),
             occluder: Occluder3DProps::default(),
             wind_zone: WindZone3DProps::default(),
             area_light: AreaLightProps::default(),
@@ -3304,6 +3412,9 @@ impl SceneNode {
                 node.transform.position = [0.0, 0.5, 0.0];
             }
             NodeKind::FogVolume3D => {
+                node.transform.position = [0.0, 2.0, 0.0];
+            }
+            NodeKind::VolumetricCloud3D => {
                 node.transform.position = [0.0, 2.0, 0.0];
             }
             NodeKind::Occluder3D => {
@@ -3459,6 +3570,98 @@ impl VolumetricFogSettings {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct VolumetricCloudsSettings {
+    pub enabled: bool,
+    pub preset: u32,
+    pub coverage: f32,
+    pub density: f32,
+    pub base_altitude: f32,
+    pub thickness: f32,
+    pub scale: f32,
+    pub wind_speed: f32,
+    pub object_interaction: f32,
+    pub silver_lining: f32,
+    pub color: [f32; 3],
+}
+
+impl Default for VolumetricCloudsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: 0,
+            coverage: 0.54,
+            density: 1.15,
+            base_altitude: 10.0,
+            thickness: 14.0,
+            scale: 0.065,
+            wind_speed: 1.6,
+            object_interaction: 1.0,
+            silver_lining: 0.85,
+            color: [0.96, 0.97, 1.0],
+        }
+    }
+}
+
+impl VolumetricCloudsSettings {
+    pub fn apply_preset(&mut self, preset: u32) {
+        match preset {
+            0 => {
+                self.preset = 0;
+                self.coverage = 0.54;
+                self.density = 1.15;
+                self.base_altitude = 10.0;
+                self.thickness = 14.0;
+                self.scale = 0.065;
+                self.wind_speed = 1.6;
+                self.object_interaction = 1.0;
+                self.silver_lining = 0.85;
+                self.color = [0.96, 0.97, 1.0];
+            }
+            1 => {
+                self.preset = 1;
+                self.coverage = 0.62;
+                self.density = 0.95;
+                self.base_altitude = 0.5;
+                self.thickness = 7.5;
+                self.scale = 0.11;
+                self.wind_speed = 1.1;
+                self.object_interaction = 1.35;
+                self.silver_lining = 0.75;
+                self.color = [0.92, 0.95, 1.0];
+            }
+            2 => {
+                self.preset = 2;
+                self.coverage = 0.78;
+                self.density = 1.75;
+                self.base_altitude = 9.0;
+                self.thickness = 18.0;
+                self.scale = 0.055;
+                self.wind_speed = 3.4;
+                self.object_interaction = 1.1;
+                self.silver_lining = 0.55;
+                self.color = [0.64, 0.68, 0.76];
+            }
+            3 => {
+                self.preset = 3;
+                self.coverage = 0.50;
+                self.density = 1.05;
+                self.base_altitude = 14.0;
+                self.thickness = 12.0;
+                self.scale = 0.05;
+                self.wind_speed = 1.4;
+                self.object_interaction = 0.9;
+                self.silver_lining = 1.25;
+                self.color = [1.0, 0.84, 0.68];
+            }
+            _ => {
+                self.preset = 4;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct EnvironmentSettings {
     pub sky_mode: u32,
     pub time_of_day: f32,
@@ -3474,6 +3677,8 @@ pub struct EnvironmentSettings {
     pub fog_density: f32,
     #[serde(default)]
     pub volumetric_fog: VolumetricFogSettings,
+    #[serde(default)]
+    pub volumetric_clouds: VolumetricCloudsSettings,
 }
 
 impl Default for EnvironmentSettings {
@@ -3489,6 +3694,7 @@ impl Default for EnvironmentSettings {
             fog_color: default_fog_color(),
             fog_density: default_fog_density(),
             volumetric_fog: VolumetricFogSettings::default(),
+            volumetric_clouds: VolumetricCloudsSettings::default(),
         }
     }
 }
@@ -3989,6 +4195,15 @@ impl SceneDocument {
         sanitize_f32(&mut self.environment.volumetric_fog.max_distance, 0.0);
         sanitize_f32(&mut self.environment.volumetric_fog.height_falloff, 0.0);
         sanitize_f32_slice(&mut self.environment.volumetric_fog.color, 1.0);
+        sanitize_f32(&mut self.environment.volumetric_clouds.coverage, 0.54);
+        sanitize_f32(&mut self.environment.volumetric_clouds.density, 1.15);
+        sanitize_f32(&mut self.environment.volumetric_clouds.base_altitude, 10.0);
+        sanitize_f32(&mut self.environment.volumetric_clouds.thickness, 14.0);
+        sanitize_f32(&mut self.environment.volumetric_clouds.scale, 0.065);
+        sanitize_f32(&mut self.environment.volumetric_clouds.wind_speed, 1.6);
+        sanitize_f32(&mut self.environment.volumetric_clouds.object_interaction, 1.0);
+        sanitize_f32(&mut self.environment.volumetric_clouds.silver_lining, 0.85);
+        sanitize_f32_slice(&mut self.environment.volumetric_clouds.color, 1.0);
         sanitize_f32(&mut self.post_process.exposure, 1.0);
         sanitize_f32(&mut self.post_process.contrast, 1.0);
         sanitize_f32(&mut self.post_process.saturation, 1.0);
@@ -7983,5 +8198,27 @@ mod wave1d_tests {
         assert_eq!(node.material.foliage_wind_sway, 0.0);
         assert_eq!(node.material.detail_scale, 8.0);
         assert_eq!(node.material.detail_strength, 0.0);
+    }
+
+    #[test]
+    fn volumetric_clouds_and_smoke_node_serde_and_presets() {
+        let env: EnvironmentSettings = serde_json::from_str("{}").unwrap();
+        assert!(!env.volumetric_clouds.enabled);
+        assert!((env.volumetric_clouds.object_interaction - 1.0).abs() < 1e-5);
+
+        let mut vc = env.volumetric_clouds.clone();
+        vc.apply_preset(1);
+        assert_eq!(vc.preset, 1);
+        assert!(vc.base_altitude < 2.0);
+        assert!(vc.object_interaction > 1.2);
+
+        let mut node = SceneNode::new(99, None, NodeKind::VolumetricCloud3D, "Smoke".to_string());
+        assert_eq!(node.kind, NodeKind::VolumetricCloud3D);
+        assert_eq!(node.volumetric_cloud.shape, 0);
+        node.volumetric_cloud.apply_preset(2);
+        assert_eq!(node.volumetric_cloud.shape, 1);
+        let json = serde_json::to_string(&node).unwrap();
+        let parsed: SceneNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.volumetric_cloud, node.volumetric_cloud);
     }
 }

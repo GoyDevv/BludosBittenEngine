@@ -26,7 +26,7 @@ use crate::viewport::{
 use bbe_bb::{LineIndex, Severity, Span, compile_source};
 use bbe_engine::PlaytestState;
 use bbe_engine::gizmo::{Mat4, Vec3};
-use bbe_renderer::mesh::{LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject};
+use bbe_renderer::mesh::{LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject, LiveVolumetricCloudVolume};
 use bbe_renderer::vulkan_live::{CustomPostFxPassSpec, DebugWireframeCollider, LiveSceneParams, PlaytestCameraOverride};
 use egui::{
     Align, Align2, Area, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame,
@@ -2905,6 +2905,41 @@ impl BbeStudioUi {
             height_falloff: env.volumetric_fog.height_falloff.clamp(0.0, 2.0),
             color: env.volumetric_fog.color,
         };
+        let mut cloud_wind_dir = [0.96_f32, 0.28_f32];
+        let mut cloud_wind_boost = 0.0_f32;
+        if let Some(wz) = self.scene.nodes.iter().find(|n| {
+            n.kind == NodeKind::WindZone3D
+                && self.scene.is_effectively_visible(n.id)
+                && n.wind_zone.strength.abs() > 1e-4
+        }) {
+            let wt = self.scene.world_transform(wz.id);
+            let local_d = [
+                wz.wind_zone.direction[0],
+                wz.wind_zone.direction[1],
+                wz.wind_zone.direction[2],
+            ];
+            let wd = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, local_d);
+            let hlen = (wd[0] * wd[0] + wd[2] * wd[2]).sqrt();
+            if hlen > 1e-4 {
+                let sign = if wz.wind_zone.strength < 0.0 { -1.0 } else { 1.0 };
+                cloud_wind_dir = [wd[0] / hlen * sign, wd[2] / hlen * sign];
+            }
+            cloud_wind_boost = (wz.wind_zone.strength.abs() * 0.25).min(12.0);
+        }
+        params.cloud_wind_dir = cloud_wind_dir;
+        params.volumetric_clouds = bbe_renderer::LiveVolumetricCloudsParams {
+            enabled: env.volumetric_clouds.enabled,
+            preset: env.volumetric_clouds.preset,
+            coverage: env.volumetric_clouds.coverage.clamp(0.05, 0.98),
+            density: env.volumetric_clouds.density.clamp(0.0, 3.0),
+            base_altitude: env.volumetric_clouds.base_altitude.clamp(-20.0, 120.0),
+            thickness: env.volumetric_clouds.thickness.clamp(2.0, 80.0),
+            scale: env.volumetric_clouds.scale.clamp(0.01, 0.25),
+            wind_speed: (env.volumetric_clouds.wind_speed + cloud_wind_boost).clamp(0.0, 20.0),
+            object_interaction: env.volumetric_clouds.object_interaction.clamp(0.0, 2.0),
+            silver_lining: env.volumetric_clouds.silver_lining.clamp(0.0, 1.5),
+            color: env.volumetric_clouds.color,
+        };
 
         if let Some(sun) = self
             .scene
@@ -3119,6 +3154,7 @@ impl BbeStudioUi {
         params.lights.clear();
         params.reflection_probes.clear();
         params.fog_volumes.clear();
+        params.volumetric_cloud_volumes.clear();
         params.decals.clear();
         params.collider_wireframes.clear();
         for node in &self.scene.nodes {
@@ -3559,6 +3595,38 @@ impl BbeStudioUi {
                         custom_edges: None,
                     });
                 }
+            } else if node.kind == NodeKind::VolumetricCloud3D && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                let ex = [
+                    (node.volumetric_cloud.extents[0].abs() * wt.scale[0].abs()).max(0.25),
+                    (node.volumetric_cloud.extents[1].abs() * wt.scale[1].abs()).max(0.25),
+                    (node.volumetric_cloud.extents[2].abs() * wt.scale[2].abs()).max(0.25),
+                ];
+                params.volumetric_cloud_volumes.push(LiveVolumetricCloudVolume {
+                    id: node.id as u64,
+                    position: wt.position,
+                    extents: ex,
+                    shape: node.volumetric_cloud.shape,
+                    density: node.volumetric_cloud.density.clamp(0.0, 6.0),
+                    coverage: node.volumetric_cloud.coverage.clamp(0.05, 0.98),
+                    scale: node.volumetric_cloud.scale.clamp(0.02, 2.0),
+                    edge_softness: node.volumetric_cloud.edge_softness.clamp(0.05, 0.95),
+                    swirl_speed: node.volumetric_cloud.swirl_speed.clamp(0.0, 10.0),
+                    object_interaction: node.volumetric_cloud.object_interaction.clamp(0.0, 2.0),
+                    color: node.volumetric_cloud.color,
+                });
+                let vc_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || vc_selected) {
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: [ex[0] * 2.0, ex[1] * 2.0, ex[2] * 2.0],
+                        shape: if node.volumetric_cloud.shape == 0 { 1 } else { 0 },
+                        color: [0.82, 0.90, 1.0, 0.65],
+                        custom_edges: None,
+                    });
+                }
             } else if node.kind == NodeKind::Decal && node.visible {
                 let wt = self.scene.world_transform(node.id);
                 let sz = [
@@ -3898,6 +3966,11 @@ impl BbeStudioUi {
             };
         }
 
+        if self.scene.environment.volumetric_clouds.enabled
+            || self.scene.nodes.iter().any(|n| n.kind == NodeKind::VolumetricCloud3D && n.visible)
+        {
+            ctx.request_repaint();
+        }
         self.handle_keyboard_shortcuts(ctx, &mut actions);
         self.render_top_bar(ctx, fps, &mut actions);
         self.render_status_bar(ctx, backend_label);
@@ -6589,6 +6662,16 @@ impl BbeStudioUi {
             ColorTarget::EnvVolumetricFogColor => {
                 self.scene.environment.volumetric_fog.color = rgb;
                 self.scene.environment.volumetric_fog.preset = 4;
+            }
+            ColorTarget::EnvVolumetricCloudColor => {
+                self.scene.environment.volumetric_clouds.color = rgb;
+                self.scene.environment.volumetric_clouds.preset = 4;
+            }
+            ColorTarget::NodeVolumetricCloudColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.volumetric_cloud.color = rgb;
+                    node.volumetric_cloud.preset = 5;
+                }
             }
             ColorTarget::NodeSprite2DColor(id) => {
                 if let Some(node) = self.scene.node_by_id_mut(id) {

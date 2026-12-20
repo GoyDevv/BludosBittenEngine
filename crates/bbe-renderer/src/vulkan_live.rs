@@ -6,7 +6,7 @@ use crate::gizmo_mesh::{
     build_scale_gizmo_oriented, build_translate_gizmo_oriented,
 };
 use crate::mesh::{
-    AttributeVertex, CpuMesh, LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
+    AttributeVertex, CpuMesh, LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject, LiveVolumetricCloudVolume, MaterialCullMode, PositionVertex,
     PrimitiveShape, SkinVertex, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
     srgb_to_linear_rgb,
 };
@@ -518,6 +518,39 @@ impl LiveVolumetricFogParams {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveVolumetricCloudsParams {
+    pub enabled: bool,
+    pub preset: u32,
+    pub coverage: f32,
+    pub density: f32,
+    pub base_altitude: f32,
+    pub thickness: f32,
+    pub scale: f32,
+    pub wind_speed: f32,
+    pub object_interaction: f32,
+    pub silver_lining: f32,
+    pub color: [f32; 3],
+}
+
+impl Default for LiveVolumetricCloudsParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preset: 0,
+            coverage: 0.54,
+            density: 1.15,
+            base_altitude: 10.0,
+            thickness: 14.0,
+            scale: 0.065,
+            wind_speed: 1.6,
+            object_interaction: 1.0,
+            silver_lining: 0.85,
+            color: [0.96, 0.97, 1.0],
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LiveSceneParams {
     pub time_of_day_hours: f32,
@@ -614,6 +647,9 @@ pub struct LiveSceneParams {
     pub playtest_foreground: bool,
     pub scene_revision: u64,
     pub volumetric_fog: LiveVolumetricFogParams,
+    pub volumetric_clouds: LiveVolumetricCloudsParams,
+    pub volumetric_cloud_volumes: Vec<LiveVolumetricCloudVolume>,
+    pub cloud_wind_dir: [f32; 2],
     pub skin_palettes: HashMap<u32, Vec<[f32; 4]>>,
     pub skin_palettes_version: u64,
 }
@@ -717,6 +753,9 @@ impl PartialEq for LiveSceneParams {
             && self.playtest_foreground == other.playtest_foreground
             && self.scene_revision == other.scene_revision
             && self.volumetric_fog == other.volumetric_fog
+            && self.volumetric_clouds == other.volumetric_clouds
+            && self.volumetric_cloud_volumes == other.volumetric_cloud_volumes
+            && self.cloud_wind_dir == other.cloud_wind_dir
             && self.skin_palettes_version == other.skin_palettes_version
             && self.skin_palettes == other.skin_palettes
     }
@@ -819,6 +858,9 @@ impl Default for LiveSceneParams {
             playtest_foreground: false,
             scene_revision: 0,
             volumetric_fog: LiveVolumetricFogParams::default(),
+            volumetric_clouds: LiveVolumetricCloudsParams::default(),
+            volumetric_cloud_volumes: Vec::new(),
+            cloud_wind_dir: [0.96, 0.28],
             skin_palettes: HashMap::new(),
             skin_palettes_version: 0,
         }
@@ -2097,6 +2139,9 @@ pub struct VulkanLiveRenderer {
     adapted_ev: f32,
     last_ae_reset_seq: u64,
     last_ae_instant: Instant,
+    cloud_elapsed_secs: f32,
+    prev_cloud_reactor_pos: HashMap<u64, [f32; 3]>,
+    cloud_reactor_vels: HashMap<u64, [f32; 3]>,
     scratch_skin_palette_data: Vec<[f32; 4]>,
     logged_material_diag: HashSet<String>,
     pending_material_diag: Vec<String>,
@@ -2516,11 +2561,10 @@ impl VulkanLiveRenderer {
             2,
         )?;
 
-        let init_vol_enabled =
-            initial_params.volumetric_fog.enabled && initial_params.volumetric_fog.density > 0.0001;
+        let init_vol_enabled = volumetric_pass_active(&initial_params);
         let (vol_raw_img, vol_blur_img, vol_extent, vol_raw_fb, vol_blur_fb) = if init_vol_enabled {
             let init_vol_extent =
-                compute_volumetric_extent(hdr_extent, initial_params.volumetric_fog.preset);
+                compute_volumetric_extent(hdr_extent, volumetric_effective_preset(&initial_params));
             let (raw, blur, ext, raw_fb, blur_fb) = create_volumetric_targets(
                 &instance,
                 physical_device,
@@ -4789,6 +4833,9 @@ impl VulkanLiveRenderer {
             adapted_ev: 1.15,
             last_ae_reset_seq: 0,
             last_ae_instant: Instant::now(),
+            cloud_elapsed_secs: 0.0,
+            prev_cloud_reactor_pos: HashMap::new(),
+            cloud_reactor_vels: HashMap::new(),
             scratch_skin_palette_data: Vec::with_capacity(BONE_PALETTE_VEC4_CAPACITY),
             baked_sky_params: initial_params.clone(),
             baked_objects: init_prim_objects,
@@ -5132,6 +5179,11 @@ impl VulkanLiveRenderer {
                 self.params.decals.clone_from(&params.decals);
             }
             self.params.volumetric_fog = params.volumetric_fog.clone();
+            self.params.volumetric_clouds = params.volumetric_clouds.clone();
+            if self.params.volumetric_cloud_volumes != params.volumetric_cloud_volumes {
+                self.params.volumetric_cloud_volumes.clone_from(&params.volumetric_cloud_volumes);
+            }
+            self.params.cloud_wind_dir = params.cloud_wind_dir;
             if self.params.skin_palettes_version != params.skin_palettes_version {
                 self.params.skin_palettes.clone_from(&params.skin_palettes);
                 self.params.skin_palettes_version = params.skin_palettes_version;
@@ -5448,7 +5500,7 @@ impl VulkanLiveRenderer {
         let (new_vol_raw, new_vol_blur, new_vol_extent, new_vol_raw_fb, new_vol_blur_fb) =
             if self.vol_raw_img.is_some() {
                 let desired_vol_extent =
-                    compute_volumetric_extent(new_hdr_extent, self.params.volumetric_fog.preset);
+                    compute_volumetric_extent(new_hdr_extent, volumetric_effective_preset(&self.params));
                 let (raw, blur, ext, raw_fb, blur_fb) = create_volumetric_targets(
                     &self.instance,
                     self.physical_device,
@@ -5892,11 +5944,10 @@ impl VulkanLiveRenderer {
         if desired_hdr_extent != self.hdr_extent {
             self.recreate_offscreen_targets(desired_hdr_extent)?;
         }
-        let vol_enabled =
-            self.params.volumetric_fog.enabled && self.params.volumetric_fog.density > 0.0001;
+        let vol_enabled = volumetric_pass_active(&self.params);
         if vol_enabled {
             let desired_vol_extent =
-                compute_volumetric_extent(self.hdr_extent, self.params.volumetric_fog.preset);
+                compute_volumetric_extent(self.hdr_extent, volumetric_effective_preset(&self.params));
             if self.vol_raw_img.is_none() || desired_vol_extent != self.vol_extent {
                 self.recreate_volumetric_targets(desired_vol_extent)?;
             }
@@ -6082,10 +6133,25 @@ impl VulkanLiveRenderer {
             &self.postfx_ubos[fi],
             std::slice::from_ref(&postfx_u),
         )?;
-        let run_volumetric =
-            self.params.volumetric_fog.enabled && self.params.volumetric_fog.density > 0.0001;
+        let run_volumetric = volumetric_pass_active(&self.params);
+        if self.params.volumetric_clouds.enabled || !self.params.volumetric_cloud_volumes.is_empty() {
+            self.cloud_elapsed_secs = (self.cloud_elapsed_secs + ae_dt) % 86400.0;
+            update_cloud_reactor_velocities(
+                &self.params.objects,
+                ae_dt,
+                &mut self.prev_cloud_reactor_pos,
+                &mut self.cloud_reactor_vels,
+            );
+        }
         if run_volumetric {
-            let vol_u = build_volumetric_uniform(&self.params, &scene_u, self.vol_extent, self.frame_counter);
+            let vol_u = build_volumetric_uniform(
+                &self.params,
+                &scene_u,
+                self.vol_extent,
+                self.frame_counter,
+                self.cloud_elapsed_secs,
+                &self.cloud_reactor_vels,
+            );
             write_buffer_data(
                 &self.device,
                 &self.volumetric_ubos[fi],
@@ -6093,7 +6159,14 @@ impl VulkanLiveRenderer {
             )?;
             self.volumetric_ubo_is_disabled[fi] = false;
         } else if !self.volumetric_ubo_is_disabled[fi] {
-            let vol_u = build_volumetric_uniform(&self.params, &scene_u, self.vol_extent, self.frame_counter);
+            let vol_u = build_volumetric_uniform(
+                &self.params,
+                &scene_u,
+                self.vol_extent,
+                self.frame_counter,
+                self.cloud_elapsed_secs,
+                &self.cloud_reactor_vels,
+            );
             write_buffer_data(
                 &self.device,
                 &self.volumetric_ubos[fi],
@@ -12090,21 +12163,98 @@ fn build_uniforms_with_local_shadows_into(
     (scene_u, atmo_u, local_shadow_u, frustum_planes)
 }
 
+fn volumetric_pass_active(params: &LiveSceneParams) -> bool {
+    let fog_on = params.volumetric_fog.enabled && params.volumetric_fog.density > 0.0001;
+    let clouds_on = params.volumetric_clouds.enabled && params.volumetric_clouds.density > 0.0001;
+    let placed_on = params.volumetric_cloud_volumes.iter().any(|v| v.density > 0.0001);
+    fog_on || clouds_on || placed_on
+}
+
+fn volumetric_effective_preset(params: &LiveSceneParams) -> u32 {
+    if params.volumetric_fog.enabled && params.volumetric_fog.density > 0.0001 {
+        params.volumetric_fog.preset
+    } else {
+        1
+    }
+}
+
+fn live_object_world_pos_and_scale(obj: &LiveSceneObject) -> ([f32; 3], [f32; 3]) {
+    if let Some(m) = obj.world_matrix {
+        let pos = [m[3][0], m[3][1], m[3][2]];
+        let sx = Vec3::new(m[0][0], m[0][1], m[0][2]).length();
+        let sy = Vec3::new(m[1][0], m[1][1], m[1][2]).length();
+        let sz = Vec3::new(m[2][0], m[2][1], m[2][2]).length();
+        (pos, [sx, sy, sz])
+    } else {
+        (
+            obj.position,
+            [obj.scale[0].abs(), obj.scale[1].abs(), obj.scale[2].abs()],
+        )
+    }
+}
+
+fn update_cloud_reactor_velocities(
+    objects: &[LiveSceneObject],
+    dt: f32,
+    prev_pos: &mut HashMap<u64, [f32; 3]>,
+    vels: &mut HashMap<u64, [f32; 3]>,
+) {
+    let inv_dt = 1.0 / dt.max(0.001);
+    let mut seen: HashSet<u64> = HashSet::with_capacity(objects.len());
+    for obj in objects {
+        if obj.is_fully_transparent() {
+            continue;
+        }
+        let (pos, _) = live_object_world_pos_and_scale(obj);
+        seen.insert(obj.id);
+        let raw_v = if let Some(prev) = prev_pos.get(&obj.id) {
+            let dv = Vec3::new(pos[0] - prev[0], pos[1] - prev[1], pos[2] - prev[2]) * inv_dt;
+            let len = dv.length();
+            if len > 24.0 {
+                dv * (24.0 / len)
+            } else {
+                dv
+            }
+        } else {
+            Vec3::ZERO
+        };
+        let smooth_v = if let Some(old_v) = vels.get(&obj.id) {
+            Vec3::from(*old_v) * 0.72 + raw_v * 0.28
+        } else {
+            raw_v
+        };
+        prev_pos.insert(obj.id, pos);
+        vels.insert(obj.id, smooth_v.to_array());
+    }
+    prev_pos.retain(|id, _| seen.contains(id));
+    vels.retain(|id, _| seen.contains(id));
+}
+
 fn build_volumetric_uniform(
     params: &LiveSceneParams,
     scene_u: &SceneUniform,
     vol_extent: vk::Extent2D,
     frame_counter: u64,
+    cloud_time_secs: f32,
+    reactor_vels: &HashMap<u64, [f32; 3]>,
 ) -> VolumetricUniform {
     let vf = &params.volumetric_fog;
-    let enabled = if vf.enabled && vf.density > 0.0001 { 1.0 } else { 0.0 };
+    let vc = &params.volumetric_clouds;
+    let fog_on = vf.enabled && vf.density > 0.0001;
+    let clouds_on = vc.enabled && vc.density > 0.0001;
+    let placed_on = params.volumetric_cloud_volumes.iter().any(|v| v.density > 0.0001);
+    let enabled = if fog_on || clouds_on || placed_on { 1.0 } else { 0.0 };
     let sun_dir = Vec3::new(scene_u.sun_dir[0], scene_u.sun_dir[1], scene_u.sun_dir[2]).normalize_or_zero();
     let sun_vis_fade = if params.sun_enabled {
         ((sun_dir.y - 0.02) / 0.16).clamp(0.0, 1.0)
     } else {
         0.0
     };
-    let shaft = vf.shaft_intensity.clamp(0.0, 5.0);
+    let shaft = if fog_on {
+        vf.shaft_intensity.clamp(0.0, 5.0)
+    } else {
+        1.0
+    };
     let vw = vol_extent.width.max(1) as f32;
     let vh = vol_extent.height.max(1) as f32;
     let (near_p, far_p, is_ortho) = if let Some(cam) = params.active_camera_override {
@@ -12115,6 +12265,117 @@ fn build_volumetric_uniform(
         let (near, far, _) = params.editor_clip_planes();
         (near, far, params.is_ortho)
     };
+
+    let base_alt = vc.base_altitude.clamp(-20.0, 120.0);
+    let thickness = vc.thickness.clamp(2.0, 80.0);
+    let top_alt = base_alt + thickness;
+    let cam_pos = Vec3::new(
+        scene_u.camera_pos[0],
+        scene_u.camera_pos[1],
+        scene_u.camera_pos[2],
+    );
+    let mut cloud_vol_pos_shape = [[0.0f32; 4]; 8];
+    let mut cloud_vol_ext_dens = [[0.0f32; 4]; 8];
+    let mut cloud_vol_color_scale = [[0.0f32; 4]; 8];
+    let mut cloud_vol_params = [[0.0f32; 4]; 8];
+    let mut vol_count = 0usize;
+
+    if placed_on {
+        let mut vol_candidates: Vec<(f32, &LiveVolumetricCloudVolume)> = params
+            .volumetric_cloud_volumes
+            .iter()
+            .filter(|v| v.density > 0.0001)
+            .map(|v| {
+                let d2 = (Vec3::from(v.position) - cam_pos).length_squared();
+                (d2, v)
+            })
+            .collect();
+        vol_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, v) in vol_candidates.into_iter().take(8) {
+            cloud_vol_pos_shape[vol_count] = [
+                v.position[0],
+                v.position[1],
+                v.position[2],
+                if v.shape == 0 { 0.0 } else { 1.0 },
+            ];
+            cloud_vol_ext_dens[vol_count] = [
+                v.extents[0].clamp(0.25, 100.0),
+                v.extents[1].clamp(0.25, 100.0),
+                v.extents[2].clamp(0.25, 100.0),
+                v.density.clamp(0.0, 6.0),
+            ];
+            cloud_vol_color_scale[vol_count] = [
+                v.color[0].clamp(0.0, 1.0),
+                v.color[1].clamp(0.0, 1.0),
+                v.color[2].clamp(0.0, 1.0),
+                v.scale.clamp(0.02, 2.0),
+            ];
+            cloud_vol_params[vol_count] = [
+                v.coverage.clamp(0.05, 0.98),
+                v.edge_softness.clamp(0.05, 0.95),
+                v.swirl_speed.clamp(0.0, 10.0),
+                v.object_interaction.clamp(0.0, 2.0),
+            ];
+            vol_count += 1;
+        }
+    }
+
+    let mut cloud_reactors = [[0.0f32; 4]; 8];
+    let mut cloud_reactor_vel = [[0.0f32; 4]; 8];
+    let mut reactor_count = 0usize;
+    let any_react = (clouds_on && vc.object_interaction > 0.001)
+        || (0..vol_count).any(|i| cloud_vol_params[i][3] > 0.001);
+
+    if any_react {
+        let mut candidates: Vec<(f32, [f32; 4], [f32; 4])> = Vec::new();
+        for obj in &params.objects {
+            if obj.is_fully_transparent() {
+                continue;
+            }
+            let (pos, scale) = live_object_world_pos_and_scale(obj);
+            let horiz = scale[0].max(scale[2]);
+            if scale[1] < 0.35 && horiz > 10.0 {
+                continue;
+            }
+            let rad = (0.5 * horiz.max(scale[1])).clamp(0.25, 22.0);
+            let slab_margin = rad * 2.6 + 2.0;
+            let near_slab = clouds_on
+                && vc.object_interaction > 0.001
+                && pos[1] + slab_margin >= base_alt
+                && pos[1] - slab_margin <= top_alt;
+            let near_vol = (0..vol_count).any(|i| {
+                let vp = cloud_vol_pos_shape[i];
+                let ve = cloud_vol_ext_dens[i];
+                let m = rad * 2.2 + 1.5;
+                (pos[0] - vp[0]).abs() <= ve[0] + m
+                    && (pos[1] - vp[1]).abs() <= ve[1] + m
+                    && (pos[2] - vp[2]).abs() <= ve[2] + m
+            });
+            if !near_slab && !near_vol {
+                continue;
+            }
+            let dist_sq = (Vec3::from(pos) - cam_pos).length_squared();
+            let v = reactor_vels.get(&obj.id).copied().unwrap_or([0.0, 0.0, 0.0]);
+            candidates.push((dist_sq, [pos[0], pos[1], pos[2], rad], [v[0], v[1], v[2], 1.0]));
+        }
+        candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, r_pack, v_pack) in candidates.into_iter().take(8) {
+            cloud_reactors[reactor_count] = r_pack;
+            cloud_reactor_vel[reactor_count] = v_pack;
+            reactor_count += 1;
+        }
+    }
+
+    let wx = params.cloud_wind_dir[0];
+    let wz = params.cloud_wind_dir[1];
+    let wlen_sq = wx * wx + wz * wz;
+    let wd_norm = if wlen_sq > 1e-5 {
+        let inv = 1.0 / wlen_sq.sqrt();
+        [wx * inv, wz * inv]
+    } else {
+        [0.96, 0.28]
+    };
+
     VolumetricUniform {
         inv_view_proj: scene_u.inv_view_proj,
         light_view_proj: scene_u.light_view_proj,
@@ -12128,7 +12389,7 @@ fn build_volumetric_uniform(
             sun_dir.x,
             sun_dir.y,
             sun_dir.z,
-            vf.density.clamp(0.0, 0.5),
+            if fog_on { vf.density.clamp(0.0, 0.5) } else { 0.0 },
         ],
         sun_color_g: [
             scene_u.sun_color[0] * shaft,
@@ -12163,6 +12424,37 @@ fn build_volumetric_uniform(
             if is_ortho { 1.0 } else { 0.0 },
             (frame_counter & 63) as f32,
         ],
+        cloud_params_a: [
+            if clouds_on { 1.0 } else { 0.0 },
+            vc.coverage.clamp(0.05, 0.98),
+            vc.density.clamp(0.0, 3.0),
+            base_alt,
+        ],
+        cloud_params_b: [
+            thickness,
+            vc.scale.clamp(0.01, 0.25),
+            vc.wind_speed.clamp(0.0, 20.0),
+            cloud_time_secs,
+        ],
+        cloud_params_c: [
+            vc.object_interaction.clamp(0.0, 2.0),
+            vc.silver_lining.clamp(0.0, 1.5),
+            wd_norm[0],
+            wd_norm[1],
+        ],
+        cloud_color_count: [
+            vc.color[0].clamp(0.0, 1.0),
+            vc.color[1].clamp(0.0, 1.0),
+            vc.color[2].clamp(0.0, 1.0),
+            reactor_count as f32,
+        ],
+        cloud_reactors,
+        cloud_reactor_vel,
+        cloud_volume_count: [vol_count as f32, 0.0, 0.0, 0.0],
+        cloud_vol_pos_shape,
+        cloud_vol_ext_dens,
+        cloud_vol_color_scale,
+        cloud_vol_params,
     }
 }
 
@@ -17565,5 +17857,85 @@ mod tests {
         );
         assert!((scene_low.camera_pos[3] / scene_high.camera_pos[3] - 2.0).abs() < 1e-4);
         assert!(scene_high.sun_dir[3] > 0.0);
+    }
+
+    #[test]
+    fn volumetric_clouds_and_placed_smoke_pack_reactors_and_velocities() {
+        let mut params = LiveSceneParams::default();
+        params.volumetric_fog.enabled = false;
+        params.volumetric_clouds.enabled = false;
+        assert!(!super::volumetric_pass_active(&params));
+
+        params.volumetric_clouds.enabled = true;
+        params.volumetric_clouds.base_altitude = 8.0;
+        params.volumetric_clouds.thickness = 12.0;
+        params.volumetric_cloud_volumes.push(super::LiveVolumetricCloudVolume {
+            id: 77,
+            position: [0.0, 2.0, 0.0],
+            extents: [3.5, 2.5, 3.5],
+            shape: 0,
+            density: 2.2,
+            coverage: 0.72,
+            scale: 0.42,
+            edge_softness: 0.35,
+            swirl_speed: 1.4,
+            object_interaction: 1.45,
+            color: [0.88, 0.90, 0.93],
+        });
+        assert!(super::volumetric_pass_active(&params));
+
+        let mut floor_obj = super::LiveSceneObject::default();
+        floor_obj.id = 1;
+        floor_obj.position = [0.0, 0.0, 0.0];
+        floor_obj.scale = [20.0, 0.2, 20.0];
+
+        let mut actor_obj = super::LiveSceneObject::default();
+        actor_obj.id = 2;
+        actor_obj.position = [0.5, 2.0, 0.0];
+        actor_obj.scale = [1.2, 2.0, 1.2];
+
+        params.objects = vec![floor_obj, actor_obj];
+
+        let mut prev_pos = std::collections::HashMap::new();
+        let mut vels = std::collections::HashMap::new();
+        super::update_cloud_reactor_velocities(&params.objects, 0.016, &mut prev_pos, &mut vels);
+        params.objects[1].position = [1.3, 2.0, 0.0];
+        super::update_cloud_reactor_velocities(&params.objects, 0.016, &mut prev_pos, &mut vels);
+
+        let sky_sh = crate::bake_sky_sh(super::Vec3::new(0.4, 0.8, 0.4).normalize(), 2.0, 16);
+        let mut jobs = Vec::new();
+        let mut scored = Vec::new();
+        let mut partitioned = Vec::new();
+        let (scene_u, _, _, _) = super::build_uniforms_with_local_shadows_into(
+            &params,
+            vk::Extent2D { width: 1280, height: 720 },
+            &sky_sh,
+            0,
+            [0.0; 4],
+            true,
+            None,
+            Some(2048),
+            false,
+            &mut jobs,
+            &mut scored,
+            &mut partitioned,
+        );
+        let vu = super::build_volumetric_uniform(
+            &params,
+            &scene_u,
+            vk::Extent2D { width: 320, height: 180 },
+            4,
+            12.5,
+            &vels,
+        );
+        assert_eq!(vu.height_params[0], 1.0);
+        assert_eq!(vu.sun_dir_density[3], 0.0);
+        assert_eq!(vu.cloud_params_a[0], 1.0);
+        assert_eq!(vu.cloud_volume_count[0], 1.0);
+        assert_eq!(vu.cloud_vol_pos_shape[0], [0.0, 2.0, 0.0, 0.0]);
+        assert_eq!(vu.cloud_color_count[3], 1.0);
+        assert!((vu.cloud_reactors[0][0] - 1.3).abs() < 1e-4);
+        assert!((vu.cloud_reactors[0][3] - 1.0).abs() < 1e-4);
+        assert!(vu.cloud_reactor_vel[0][0] > 1.0);
     }
 }

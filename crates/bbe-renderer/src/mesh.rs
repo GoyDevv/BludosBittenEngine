@@ -286,6 +286,39 @@ impl Default for LiveFogVolume {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct LiveVolumetricCloudVolume {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub extents: [f32; 3],
+    pub shape: u32,
+    pub density: f32,
+    pub coverage: f32,
+    pub scale: f32,
+    pub edge_softness: f32,
+    pub swirl_speed: f32,
+    pub object_interaction: f32,
+    pub color: [f32; 3],
+}
+
+impl Default for LiveVolumetricCloudVolume {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            position: [0.0, 1.8, 0.0],
+            extents: [3.6, 2.6, 3.6],
+            shape: 0,
+            density: 2.2,
+            coverage: 0.72,
+            scale: 0.42,
+            edge_softness: 0.35,
+            swirl_speed: 1.4,
+            object_interaction: 1.45,
+            color: [0.88, 0.90, 0.93],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct LiveDecal {
     pub id: u64,
     pub position: [f32; 3],

@@ -13,6 +13,8 @@ pub enum ColorTarget {
     NodeLightColor(u32),
     EnvFogColor,
     EnvVolumetricFogColor,
+    EnvVolumetricCloudColor,
+    NodeVolumetricCloudColor(u32),
     NodeSprite2DColor(u32),
     NodeTilemap2DColor(u32),
     NodeParticleColor(u32),

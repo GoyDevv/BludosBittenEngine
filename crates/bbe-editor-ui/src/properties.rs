@@ -4161,6 +4161,7 @@ pub fn render_properties_card_with_all_assets(
                                         sel_id,
                                         node,
                                         &filter,
+                                        &mut pending_color_picker,
                                     ));
 
                                     if node.is_character_body() {
@@ -4601,6 +4602,7 @@ fn render_extended_3d_node_sections(
     sel_id: u32,
     node: &mut crate::model::SceneNode,
     filter: &str,
+    pending_color_picker: &mut Option<(String, ColorTarget, [f32; 3])>,
 ) -> EditTrack {
     let mut track = EditTrack::default();
     match node.kind {
@@ -4974,6 +4976,126 @@ fn render_extended_3d_node_sections(
                 }
                 if matches_filter(filter, "Edge Fade") {
                     t.merge(kv_drag_row(ui, split_x, "Edge Fade", &mut node.fog_volume.edge_fade, 0.0..=1.0, 0.02, 2, ""));
+                }
+                t
+            }));
+        }
+        NodeKind::VolumetricCloud3D => {
+            track.merge(section_bar(ui, "prop_sec_vol_cloud3d", "Volumetric Smoke / Cloud", true, |ui| {
+                let mut t = EditTrack::default();
+                let sec_hit = matches_filter(filter, "Volumetric")
+                    || matches_filter(filter, "Smoke")
+                    || matches_filter(filter, "Cloud");
+                if sec_hit || matches_filter(filter, "Preset") {
+                    kv_row(ui, split_x, "Preset", |ui| {
+                        let preset_label = match node.volumetric_cloud.preset {
+                            0 => "Tactical Smoke",
+                            1 => "Fluffy Cloud",
+                            2 => "Room Smoke",
+                            3 => "Toxic Cloud",
+                            4 => "Steam Vent",
+                            _ => "Custom",
+                        };
+                        let mut chosen = node.volumetric_cloud.preset.min(5);
+                        ComboBox::from_id_salt(("vol_cloud_preset", sel_id))
+                            .width(ui.available_width().max(48.0))
+                            .selected_text(preset_label)
+                            .show_ui(ui, |ui| {
+                                for (idx, label) in [
+                                    (0_u32, "Tactical Smoke"),
+                                    (1_u32, "Fluffy Cloud"),
+                                    (2_u32, "Room Smoke"),
+                                    (3_u32, "Toxic Cloud"),
+                                    (4_u32, "Steam Vent"),
+                                    (5_u32, "Custom"),
+                                ] {
+                                    if ui.selectable_value(&mut chosen, idx, label).changed() {
+                                        node.volumetric_cloud.apply_preset(chosen);
+                                        t.mark_discrete();
+                                    }
+                                }
+                            });
+                    });
+                }
+                if sec_hit || matches_filter(filter, "Shape") {
+                    kv_row(ui, split_x, "Shape", |ui| {
+                        let shape_label = if node.volumetric_cloud.shape == 0 {
+                            "Plume / Puff"
+                        } else {
+                            "Room / Box"
+                        };
+                        let mut chosen = node.volumetric_cloud.shape.min(1);
+                        ComboBox::from_id_salt(("vol_cloud_shape", sel_id))
+                            .width(ui.available_width().max(48.0))
+                            .selected_text(shape_label)
+                            .show_ui(ui, |ui| {
+                                for (idx, label) in [(0_u32, "Plume / Puff"), (1_u32, "Room / Box")] {
+                                    if ui.selectable_value(&mut chosen, idx, label).changed() {
+                                        node.volumetric_cloud.shape = chosen;
+                                        node.volumetric_cloud.preset = 5;
+                                        t.mark_discrete();
+                                    }
+                                }
+                            });
+                    });
+                }
+                if sec_hit || matches_filter(filter, "Extents") {
+                    let before = node.volumetric_cloud.extents;
+                    t.merge(kv_vec3_row(ui, split_x, "Extents", &mut node.volumetric_cloud.extents, 0.2));
+                    if node.volumetric_cloud.extents != before {
+                        node.volumetric_cloud.preset = 5;
+                    }
+                }
+                if sec_hit || matches_filter(filter, "Density") {
+                    let before = node.volumetric_cloud.density;
+                    t.merge(kv_drag_row(ui, split_x, "Density", &mut node.volumetric_cloud.density, 0.05..=6.0, 0.05, 2, ""));
+                    if (node.volumetric_cloud.density - before).abs() > 1e-6 {
+                        node.volumetric_cloud.preset = 5;
+                    }
+                }
+                if sec_hit || matches_filter(filter, "Coverage") {
+                    let before = node.volumetric_cloud.coverage;
+                    t.merge(kv_drag_row(ui, split_x, "Coverage", &mut node.volumetric_cloud.coverage, 0.05..=0.98, 0.01, 2, ""));
+                    if (node.volumetric_cloud.coverage - before).abs() > 1e-6 {
+                        node.volumetric_cloud.preset = 5;
+                    }
+                }
+                if sec_hit || matches_filter(filter, "Billow Scale") {
+                    let before = node.volumetric_cloud.scale;
+                    t.merge(kv_drag_row(ui, split_x, "Billow Scale", &mut node.volumetric_cloud.scale, 0.05..=1.5, 0.01, 2, ""));
+                    if (node.volumetric_cloud.scale - before).abs() > 1e-6 {
+                        node.volumetric_cloud.preset = 5;
+                    }
+                }
+                if sec_hit || matches_filter(filter, "Edge Softness") {
+                    let before = node.volumetric_cloud.edge_softness;
+                    t.merge(kv_drag_row(ui, split_x, "Edge Softness", &mut node.volumetric_cloud.edge_softness, 0.05..=0.95, 0.02, 2, ""));
+                    if (node.volumetric_cloud.edge_softness - before).abs() > 1e-6 {
+                        node.volumetric_cloud.preset = 5;
+                    }
+                }
+                if sec_hit || matches_filter(filter, "Swirl Speed") {
+                    let before = node.volumetric_cloud.swirl_speed;
+                    t.merge(kv_drag_row(ui, split_x, "Swirl Speed", &mut node.volumetric_cloud.swirl_speed, 0.0..=8.0, 0.05, 2, ""));
+                    if (node.volumetric_cloud.swirl_speed - before).abs() > 1e-6 {
+                        node.volumetric_cloud.preset = 5;
+                    }
+                }
+                if sec_hit || matches_filter(filter, "Object Reaction") {
+                    let before = node.volumetric_cloud.object_interaction;
+                    t.merge(kv_drag_row(ui, split_x, "Object Reaction", &mut node.volumetric_cloud.object_interaction, 0.0..=2.0, 0.05, 2, ""));
+                    if (node.volumetric_cloud.object_interaction - before).abs() > 1e-6 {
+                        node.volumetric_cloud.preset = 5;
+                    }
+                }
+                if sec_hit || matches_filter(filter, "Color") {
+                    if kv_color_row(ui, split_x, "Color", node.volumetric_cloud.color) {
+                        *pending_color_picker = Some((
+                            "Volumetric Smoke Color".to_string(),
+                            ColorTarget::NodeVolumetricCloudColor(sel_id),
+                            node.volumetric_cloud.color,
+                        ));
+                    }
                 }
                 t
             }));
@@ -5914,6 +6036,223 @@ fn render_environment_properties(
                                 "Volumetric Fog Color".to_string(),
                                 ColorTarget::EnvVolumetricFogColor,
                                 env.volumetric_fog.color,
+                            ));
+                        }
+                    }
+                }
+                t
+            },
+        ));
+    }
+
+    let cloud_matches = matches_filter(filter, "Volumetric Clouds")
+        || matches_filter(filter, "Enable Clouds")
+        || matches_filter(filter, "Preset")
+        || matches_filter(filter, "Coverage")
+        || matches_filter(filter, "Density")
+        || matches_filter(filter, "Base Altitude")
+        || matches_filter(filter, "Thickness")
+        || matches_filter(filter, "Cloud Scale")
+        || matches_filter(filter, "Wind Speed")
+        || matches_filter(filter, "Object Reaction")
+        || matches_filter(filter, "Silver Lining")
+        || matches_filter(filter, "Cloud Color");
+
+    if cloud_matches {
+        track.merge(section_bar(
+            ui,
+            "prop_sec_volumetric_clouds",
+            "Volumetric Clouds",
+            true,
+            |ui| {
+                let mut t = EditTrack::default();
+                let cloud_section_hit = matches_filter(filter, "Volumetric Clouds")
+                    || matches_filter(filter, "Clouds");
+
+                if cloud_section_hit || matches_filter(filter, "Enable Clouds") {
+                    if kv_checkbox_row(
+                        ui,
+                        split_x,
+                        "Enable Clouds",
+                        &mut env.volumetric_clouds.enabled,
+                    ) {
+                        t.mark_discrete();
+                    }
+                }
+
+                if env.volumetric_clouds.enabled {
+                    if cloud_section_hit || matches_filter(filter, "Preset") {
+                        kv_row(ui, split_x, "Preset", |ui| {
+                            let preset_label = match env.volumetric_clouds.preset {
+                                0 => "Cumulus",
+                                1 => "Low Mist",
+                                2 => "Storm",
+                                3 => "Sunset Deck",
+                                _ => "Custom",
+                            };
+                            let mut chosen = env.volumetric_clouds.preset.min(4);
+                            ComboBox::from_id_salt("env_vol_clouds_preset")
+                                .width(ui.available_width().max(48.0))
+                                .selected_text(preset_label)
+                                .show_ui(ui, |ui| {
+                                    for (idx, label) in [
+                                        (0_u32, "Cumulus"),
+                                        (1_u32, "Low Mist"),
+                                        (2_u32, "Storm"),
+                                        (3_u32, "Sunset Deck"),
+                                        (4_u32, "Custom"),
+                                    ] {
+                                        if ui.selectable_value(&mut chosen, idx, label).changed() {
+                                            env.volumetric_clouds.apply_preset(chosen);
+                                            t.mark_discrete();
+                                        }
+                                    }
+                                });
+                        });
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Coverage") {
+                        let before = env.volumetric_clouds.coverage;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Coverage",
+                            &mut env.volumetric_clouds.coverage,
+                            0.05..=0.95,
+                            0.01,
+                            2,
+                            "",
+                        ));
+                        if (env.volumetric_clouds.coverage - before).abs() > 1e-6 {
+                            env.volumetric_clouds.preset = 4;
+                        }
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Density") {
+                        let before = env.volumetric_clouds.density;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Density",
+                            &mut env.volumetric_clouds.density,
+                            0.1..=3.0,
+                            0.02,
+                            2,
+                            "",
+                        ));
+                        if (env.volumetric_clouds.density - before).abs() > 1e-6 {
+                            env.volumetric_clouds.preset = 4;
+                        }
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Base Altitude") {
+                        let before = env.volumetric_clouds.base_altitude;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Base Altitude",
+                            &mut env.volumetric_clouds.base_altitude,
+                            -10.0..=80.0,
+                            0.25,
+                            1,
+                            "m",
+                        ));
+                        if (env.volumetric_clouds.base_altitude - before).abs() > 1e-6 {
+                            env.volumetric_clouds.preset = 4;
+                        }
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Thickness") {
+                        let before = env.volumetric_clouds.thickness;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Thickness",
+                            &mut env.volumetric_clouds.thickness,
+                            2.0..=50.0,
+                            0.25,
+                            1,
+                            "m",
+                        ));
+                        if (env.volumetric_clouds.thickness - before).abs() > 1e-6 {
+                            env.volumetric_clouds.preset = 4;
+                        }
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Cloud Scale") {
+                        let before = env.volumetric_clouds.scale;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Cloud Scale",
+                            &mut env.volumetric_clouds.scale,
+                            0.015..=0.20,
+                            0.002,
+                            3,
+                            "",
+                        ));
+                        if (env.volumetric_clouds.scale - before).abs() > 1e-6 {
+                            env.volumetric_clouds.preset = 4;
+                        }
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Wind Speed") {
+                        let before = env.volumetric_clouds.wind_speed;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Wind Speed",
+                            &mut env.volumetric_clouds.wind_speed,
+                            0.0..=15.0,
+                            0.1,
+                            1,
+                            "m/s",
+                        ));
+                        if (env.volumetric_clouds.wind_speed - before).abs() > 1e-6 {
+                            env.volumetric_clouds.preset = 4;
+                        }
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Object Reaction") {
+                        let before = env.volumetric_clouds.object_interaction;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Object Reaction",
+                            &mut env.volumetric_clouds.object_interaction,
+                            0.0..=2.0,
+                            0.05,
+                            2,
+                            "",
+                        ));
+                        if (env.volumetric_clouds.object_interaction - before).abs() > 1e-6 {
+                            env.volumetric_clouds.preset = 4;
+                        }
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Silver Lining") {
+                        let before = env.volumetric_clouds.silver_lining;
+                        t.merge(kv_drag_row(
+                            ui,
+                            split_x,
+                            "Silver Lining",
+                            &mut env.volumetric_clouds.silver_lining,
+                            0.0..=1.5,
+                            0.05,
+                            2,
+                            "",
+                        ));
+                        if (env.volumetric_clouds.silver_lining - before).abs() > 1e-6 {
+                            env.volumetric_clouds.preset = 4;
+                        }
+                    }
+
+                    if cloud_section_hit || matches_filter(filter, "Cloud Color") {
+                        if kv_color_row(ui, split_x, "Cloud Color", env.volumetric_clouds.color) {
+                            *pending_color_picker = Some((
+                                "Volumetric Cloud Color".to_string(),
+                                ColorTarget::EnvVolumetricCloudColor,
+                                env.volumetric_clouds.color,
                             ));
                         }
                     }

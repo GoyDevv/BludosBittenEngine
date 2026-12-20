@@ -7,7 +7,7 @@ use egui::{
     CornerRadius, Frame, Margin, Rect, RichText, ScrollArea, Stroke, UiBuilder, vec2,
 };
 
-const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 9] = [
+const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 10] = [
     (NodeKind::Terrain3D, icons::MOUNTAIN, "Terrain3D"),
     (NodeKind::WaterVolume3D, icons::WAVES, "WaterVolume3D"),
     (NodeKind::Spline3D, icons::ACTIVITY, "Spline3D"),
@@ -15,6 +15,7 @@ const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 9] = [
     (NodeKind::ReflectionProbe, icons::ORBIT, "ReflectionProbe"),
     (NodeKind::Decal, icons::LAYERS, "Decal"),
     (NodeKind::FogVolume3D, icons::CLOUD_FOG, "FogVolume3D"),
+    (NodeKind::VolumetricCloud3D, icons::CLOUD_FOG, "VolumetricSmoke"),
     (NodeKind::NavigationRegion3D, icons::COMPASS, "NavigationRegion3D"),
     (NodeKind::WindZone3D, icons::WIND, "WindZone3D"),
 ];
@@ -333,6 +334,7 @@ pub fn render_world_window(
                                         | NodeKind::ReflectionProbe
                                         | NodeKind::Decal
                                         | NodeKind::FogVolume3D
+                                        | NodeKind::VolumetricCloud3D
                                         | NodeKind::NavigationRegion3D
                                         | NodeKind::WindZone3D
                                 )
