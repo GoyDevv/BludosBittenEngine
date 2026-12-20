@@ -28,7 +28,7 @@ pub use gizmo_mesh::{
     build_translate_gizmo, build_translate_gizmo_oriented,
 };
 pub use mesh::{
-    AttributeVertex, CpuMesh, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
+    AttributeVertex, CpuMesh, LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
     PrimitiveShape, SkinVertex, SplitMesh, encode_vertex_flags, euler_deg_to_quat_yxz,
 };
 pub use pbr::VulkanPbrOffscreenRenderer;

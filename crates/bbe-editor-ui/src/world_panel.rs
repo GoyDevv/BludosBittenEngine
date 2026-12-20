@@ -425,6 +425,149 @@ pub fn render_world_window(
                             }
                         }
 
+                        let selected_decal = studio
+                            .selected_node_id
+                            .and_then(|id| studio.scene.node_by_id(id))
+                            .filter(|n| n.kind == NodeKind::Decal)
+                            .map(|n| n.id);
+                        if let Some(did) = selected_decal {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("DECAL")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            let mut d_changed = false;
+                            if let Some(dn) = studio.scene.node_by_id_mut(did) {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (lbl, pat, col, op) in [
+                                        ("Target", crate::model::DecalPattern::Target, [0.95_f32, 0.22, 0.22], 0.95_f32),
+                                        ("Hazard", crate::model::DecalPattern::Hazard, [0.98, 0.80, 0.12], 0.95),
+                                        ("Scorch", crate::model::DecalPattern::Scorch, [0.06, 0.05, 0.05], 0.88),
+                                        ("Puddle", crate::model::DecalPattern::Puddle, [0.16, 0.24, 0.30], 0.72),
+                                        ("Paint", crate::model::DecalPattern::SoftSpot, [0.22, 0.72, 1.0], 0.85),
+                                    ] {
+                                        if ui.small_button(lbl).clicked() {
+                                            dn.decal.pattern = pat;
+                                            dn.decal.color = col;
+                                            dn.decal.opacity = op;
+                                            d_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for pat in crate::model::DecalPattern::all() {
+                                        let active = dn.decal.pattern == pat;
+                                        if ui.selectable_label(active, pat.label()).clicked() {
+                                            dn.decal.pattern = pat;
+                                            d_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Box").size(10.0).color(Palette::TEXT_MUTED));
+                                    d_changed |= ui
+                                        .add(egui::DragValue::new(&mut dn.decal.size[0]).speed(0.05).range(0.1..=40.0).prefix("X "))
+                                        .changed();
+                                    d_changed |= ui
+                                        .add(egui::DragValue::new(&mut dn.decal.size[1]).speed(0.05).range(0.1..=20.0).prefix("Y "))
+                                        .changed();
+                                    d_changed |= ui
+                                        .add(egui::DragValue::new(&mut dn.decal.size[2]).speed(0.05).range(0.1..=40.0).prefix("Z "))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Opacity").size(10.0).color(Palette::TEXT_MUTED));
+                                    d_changed |= ui
+                                        .add(egui::Slider::new(&mut dn.decal.opacity, 0.0..=1.0))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Angle").size(10.0).color(Palette::TEXT_MUTED));
+                                    d_changed |= ui
+                                        .add(egui::Slider::new(&mut dn.decal.fade_angle_deg, 5.0..=89.0).suffix("°"))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Color").size(10.0).color(Palette::TEXT_MUTED));
+                                    d_changed |= ui.color_edit_button_rgb(&mut dn.decal.color).changed();
+                                });
+                            }
+                            if d_changed {
+                                studio.dirty = true;
+                                studio.bump_scene_revision();
+                            }
+                        }
+
+                        let selected_fog = studio
+                            .selected_node_id
+                            .and_then(|id| studio.scene.node_by_id(id))
+                            .filter(|n| n.kind == NodeKind::FogVolume3D)
+                            .map(|n| n.id);
+                        if let Some(fid) = selected_fog {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("FOG VOLUME")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            let mut f_changed = false;
+                            if let Some(fn_) = studio.scene.node_by_id_mut(fid) {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (lbl, dens, alb, emi, fade) in [
+                                        ("Mist", 0.25_f32, [0.85_f32, 0.90, 0.98], [0.0_f32, 0.0, 0.0], 0.35_f32),
+                                        ("Toxic", 0.45, [0.35, 0.92, 0.42], [0.06, 0.22, 0.08], 0.25),
+                                        ("Cave", 0.55, [0.28, 0.34, 0.44], [0.0, 0.0, 0.0], 0.40),
+                                        ("Mystic", 0.40, [0.68, 0.45, 0.95], [0.12, 0.05, 0.22], 0.30),
+                                    ] {
+                                        if ui.small_button(lbl).clicked() {
+                                            fn_.fog_volume.density = dens;
+                                            fn_.fog_volume.albedo = alb;
+                                            fn_.fog_volume.emission = emi;
+                                            fn_.fog_volume.edge_fade = fade;
+                                            f_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Box").size(10.0).color(Palette::TEXT_MUTED));
+                                    f_changed |= ui
+                                        .add(egui::DragValue::new(&mut fn_.fog_volume.extents[0]).speed(0.1).range(0.5..=200.0).prefix("X "))
+                                        .changed();
+                                    f_changed |= ui
+                                        .add(egui::DragValue::new(&mut fn_.fog_volume.extents[1]).speed(0.1).range(0.5..=200.0).prefix("Y "))
+                                        .changed();
+                                    f_changed |= ui
+                                        .add(egui::DragValue::new(&mut fn_.fog_volume.extents[2]).speed(0.1).range(0.5..=200.0).prefix("Z "))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Density").size(10.0).color(Palette::TEXT_MUTED));
+                                    f_changed |= ui
+                                        .add(egui::Slider::new(&mut fn_.fog_volume.density, 0.0..=3.0))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Fade").size(10.0).color(Palette::TEXT_MUTED));
+                                    f_changed |= ui
+                                        .add(egui::Slider::new(&mut fn_.fog_volume.edge_fade, 0.02..=1.0))
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Albedo").size(10.0).color(Palette::TEXT_MUTED));
+                                    f_changed |= ui.color_edit_button_rgb(&mut fn_.fog_volume.albedo).changed();
+                                    ui.label(RichText::new("Glow").size(10.0).color(Palette::TEXT_MUTED));
+                                    f_changed |= ui.color_edit_button_rgb(&mut fn_.fog_volume.emission).changed();
+                                });
+                            }
+                            if f_changed {
+                                studio.dirty = true;
+                                studio.bump_scene_revision();
+                            }
+                        }
+
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("WORLD NODES")

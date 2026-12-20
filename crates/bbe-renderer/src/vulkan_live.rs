@@ -6,7 +6,7 @@ use crate::gizmo_mesh::{
     build_scale_gizmo_oriented, build_translate_gizmo_oriented,
 };
 use crate::mesh::{
-    AttributeVertex, CpuMesh, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
+    AttributeVertex, CpuMesh, LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject, MaterialCullMode, PositionVertex,
     PrimitiveShape, SkinVertex, SplitMesh, euler_deg_to_quat_yxz, object_transform_matrices,
     srgb_to_linear_rgb,
 };
@@ -61,6 +61,8 @@ const MAX_MATERIAL_SLOTS: usize = 512;
 const MATERIAL_UBO_STRIDE: usize = 256;
 const MAX_LIGHTS: usize = 64;
 const MAX_REFLECTION_PROBES: usize = 8;
+const MAX_FOG_VOLUMES: usize = 8;
+const MAX_DECALS: usize = 8;
 const LIGHT_TILE_COLS: usize = 16;
 const LIGHT_TILE_ROWS: usize = 9;
 const LIGHT_TILE_COUNT: usize = LIGHT_TILE_COLS * LIGHT_TILE_ROWS;
@@ -551,6 +553,8 @@ pub struct LiveSceneParams {
     pub object_overlay_materials: HashMap<u64, SceneObjectMaterial>,
     pub lights: Vec<LiveLight>,
     pub reflection_probes: Vec<LiveReflectionProbe>,
+    pub fog_volumes: Vec<LiveFogVolume>,
+    pub decals: Vec<LiveDecal>,
     pub camera_fov_deg: f32,
     pub camera_near: f32,
     pub camera_far: f32,
@@ -653,6 +657,8 @@ impl PartialEq for LiveSceneParams {
             && self.object_overlay_materials == other.object_overlay_materials
             && self.lights == other.lights
             && self.reflection_probes == other.reflection_probes
+            && self.fog_volumes == other.fog_volumes
+            && self.decals == other.decals
             && self.camera_fov_deg == other.camera_fov_deg
             && self.camera_near == other.camera_near
             && self.camera_far == other.camera_far
@@ -752,6 +758,8 @@ impl Default for LiveSceneParams {
             object_overlay_materials: HashMap::new(),
             lights: Vec::new(),
             reflection_probes: Vec::new(),
+            fog_volumes: Vec::new(),
+            decals: Vec::new(),
             camera_fov_deg: 42.0,
             camera_near: 0.1,
             camera_far: 400.0,
@@ -1287,6 +1295,12 @@ impl LiveSceneParams {
         if let Some(probe) = self.reflection_probes.iter().find(|p| p.id == id) {
             return Some(probe.position);
         }
+        if let Some(fv) = self.fog_volumes.iter().find(|f| f.id == id) {
+            return Some(fv.position);
+        }
+        if let Some(dc) = self.decals.iter().find(|d| d.id == id) {
+            return Some(dc.position);
+        }
         None
     }
 }
@@ -1320,6 +1334,15 @@ struct SceneUniform {
     probe_extents_blend: [[f32; 4]; MAX_REFLECTION_PROBES],
     probe_sky_flags: [[f32; 4]; MAX_REFLECTION_PROBES],
     probe_ground_pad: [[f32; 4]; MAX_REFLECTION_PROBES],
+    fog_vol_pos_density: [[f32; 4]; MAX_FOG_VOLUMES],
+    fog_vol_extents_fade: [[f32; 4]; MAX_FOG_VOLUMES],
+    fog_vol_albedo_pad: [[f32; 4]; MAX_FOG_VOLUMES],
+    fog_vol_emission_pad: [[f32; 4]; MAX_FOG_VOLUMES],
+    decal_pos_opacity: [[f32; 4]; MAX_DECALS],
+    decal_right_hx: [[f32; 4]; MAX_DECALS],
+    decal_up_hy: [[f32; 4]; MAX_DECALS],
+    decal_fwd_hz: [[f32; 4]; MAX_DECALS],
+    decal_color_params: [[f32; 4]; MAX_DECALS],
 }
 
 struct BufferAlloc {
@@ -5042,6 +5065,12 @@ impl VulkanLiveRenderer {
             }
             if self.params.reflection_probes != params.reflection_probes {
                 self.params.reflection_probes.clone_from(&params.reflection_probes);
+            }
+            if self.params.fog_volumes != params.fog_volumes {
+                self.params.fog_volumes.clone_from(&params.fog_volumes);
+            }
+            if self.params.decals != params.decals {
+                self.params.decals.clone_from(&params.decals);
             }
             self.params.volumetric_fog = params.volumetric_fog.clone();
             if self.params.skin_palettes_version != params.skin_palettes_version {
@@ -11754,7 +11783,79 @@ fn build_uniforms_with_local_shadows_into(
         probe_sky_flags[dst_i] = [lin_sky[0], lin_sky[1], lin_sky[2], f32::from_bits(pflags)];
         probe_ground_pad[dst_i] = [lin_gnd[0], lin_gnd[1], lin_gnd[2], 0.0];
     }
-    let probe_counts = [probe_count, 0, 0, 0];
+    let mut fog_vol_pos_density = [[0.0_f32; 4]; MAX_FOG_VOLUMES];
+    let mut fog_vol_extents_fade = [[0.0_f32; 4]; MAX_FOG_VOLUMES];
+    let mut fog_vol_albedo_pad = [[0.0_f32; 4]; MAX_FOG_VOLUMES];
+    let mut fog_vol_emission_pad = [[0.0_f32; 4]; MAX_FOG_VOLUMES];
+    let mut fog_order: Vec<(usize, f32)> = params
+        .fog_volumes
+        .iter()
+        .enumerate()
+        .filter(|(_, fv)| fv.density > 0.0005)
+        .map(|(i, fv)| (i, (Vec3::from_array(fv.position) - camera_pos).length_squared()))
+        .collect();
+    fog_order.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    fog_order.truncate(MAX_FOG_VOLUMES);
+    let fog_vol_count = fog_order.len() as u32;
+    for (dst_i, &(src_i, _)) in fog_order.iter().enumerate() {
+        let fv = &params.fog_volumes[src_i];
+        let hx = (fv.extents[0].abs().max(0.2)) * 0.5;
+        let hy = (fv.extents[1].abs().max(0.2)) * 0.5;
+        let hz = (fv.extents[2].abs().max(0.2)) * 0.5;
+        let lin_alb = srgb_to_linear_rgb(fv.albedo);
+        let lin_emi = srgb_to_linear_rgb(fv.emission);
+        fog_vol_pos_density[dst_i] = [
+            fv.position[0],
+            fv.position[1],
+            fv.position[2],
+            fv.density.clamp(0.0, 5.0),
+        ];
+        fog_vol_extents_fade[dst_i] = [hx, hy, hz, fv.edge_fade.clamp(0.02, 1.0)];
+        fog_vol_albedo_pad[dst_i] = [lin_alb[0], lin_alb[1], lin_alb[2], 0.0];
+        fog_vol_emission_pad[dst_i] = [lin_emi[0], lin_emi[1], lin_emi[2], 0.0];
+    }
+
+    let mut decal_pos_opacity = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_right_hx = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_up_hy = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_fwd_hz = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_color_params = [[0.0_f32; 4]; MAX_DECALS];
+    let mut decal_order: Vec<(usize, f32)> = params
+        .decals
+        .iter()
+        .enumerate()
+        .filter(|(_, dc)| dc.opacity > 0.005)
+        .map(|(i, dc)| (i, (Vec3::from_array(dc.position) - camera_pos).length_squared()))
+        .collect();
+    decal_order.sort_unstable_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+    decal_order.truncate(MAX_DECALS);
+    let decal_count = decal_order.len() as u32;
+    for (dst_i, &(src_i, _)) in decal_order.iter().enumerate() {
+        let dc = &params.decals[src_i];
+        let r = Vec3::from_array(dc.right).normalize_or(Vec3::X);
+        let u = Vec3::from_array(dc.up).normalize_or(Vec3::Y);
+        let f = Vec3::from_array(dc.forward).normalize_or(Vec3::Z);
+        let inv_hx = 2.0 / dc.size[0].abs().max(0.05);
+        let inv_hy = 2.0 / dc.size[1].abs().max(0.05);
+        let inv_hz = 2.0 / dc.size[2].abs().max(0.05);
+        let cos_fade = dc.fade_angle_deg.clamp(1.0, 89.0).to_radians().cos();
+        let cos_q = ((cos_fade.clamp(0.0, 1.0) * 255.0).round() as u32).min(255);
+        let pat = (dc.pattern as u32) & 15;
+        let dflags: u32 = 0x3F80_0000 | pat | (cos_q << 4);
+        let lin_col = srgb_to_linear_rgb(dc.color);
+        decal_pos_opacity[dst_i] = [
+            dc.position[0],
+            dc.position[1],
+            dc.position[2],
+            dc.opacity.clamp(0.0, 1.0),
+        ];
+        decal_right_hx[dst_i] = [r.x, r.y, r.z, inv_hx];
+        decal_up_hy[dst_i] = [u.x, u.y, u.z, inv_hy];
+        decal_fwd_hz[dst_i] = [f.x, f.y, f.z, inv_hz];
+        decal_color_params[dst_i] = [lin_col[0], lin_col[1], lin_col[2], f32::from_bits(dflags)];
+    }
+
+    let probe_counts = [probe_count, fog_vol_count, decal_count, 0];
 
     let scene_u = SceneUniform {
         view_proj: view_proj_arr,
@@ -11798,6 +11899,15 @@ fn build_uniforms_with_local_shadows_into(
         probe_extents_blend,
         probe_sky_flags,
         probe_ground_pad,
+        fog_vol_pos_density,
+        fog_vol_extents_fade,
+        fog_vol_albedo_pad,
+        fog_vol_emission_pad,
+        decal_pos_opacity,
+        decal_right_hx,
+        decal_up_hy,
+        decal_fwd_hz,
+        decal_color_params,
     };
 
     let atmo_params = params.atmosphere_params();
@@ -15442,7 +15552,7 @@ mod tests {
 
     #[test]
     fn live_scene_params_pan_matrices_and_dynamic_lights() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 6304);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 7456);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -15660,7 +15770,7 @@ mod tests {
 
     #[test]
     fn scene_uniform_alignment_and_sun_fog_spotlight_defaults() {
-        assert_eq!(std::mem::size_of::<SceneUniform>(), 6304);
+        assert_eq!(std::mem::size_of::<SceneUniform>(), 7456);
         assert_eq!(std::mem::size_of::<SceneUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>(), 2304);
         assert_eq!(std::mem::size_of::<super::LocalShadowUniform>() % 16, 0);
@@ -16192,6 +16302,48 @@ mod tests {
         assert!((scene_u.probe_extents_blend[0][0] - 6.0).abs() < 1e-4);
         let pflags = scene_u.probe_sky_flags[0][3].to_bits();
         assert_eq!(pflags & 3, 3);
+    }
+
+    #[test]
+    fn fog_volume_and_decal_pack_into_scene_uniform() {
+        let mut params = LiveSceneParams::default();
+        params.fog_volumes.push(super::LiveFogVolume {
+            id: 71,
+            position: [0.0, 2.0, 0.0],
+            extents: [10.0, 4.0, 10.0],
+            density: 0.45,
+            albedo: [0.8, 0.9, 1.0],
+            emission: [0.05, 0.1, 0.15],
+            edge_fade: 0.3,
+        });
+        params.decals.push(super::LiveDecal {
+            id: 72,
+            position: [1.0, 0.0, 1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+            size: [4.0, 2.0, 4.0],
+            color: [1.0, 0.8, 0.1],
+            opacity: 0.85,
+            fade_angle_deg: 60.0,
+            pattern: 2,
+        });
+        let (scene_u, _, _, _) = super::build_uniforms_with_local_shadows(
+            &params,
+            vk::Extent2D { width: 1280, height: 720 },
+            &ShL2::default(),
+            0,
+            [0.0; 4],
+            true,
+        );
+        assert_eq!(scene_u.probe_counts[1], 1);
+        assert!((scene_u.fog_vol_pos_density[0][3] - 0.45).abs() < 1e-4);
+        assert!((scene_u.fog_vol_extents_fade[0][0] - 5.0).abs() < 1e-4);
+        assert_eq!(scene_u.probe_counts[2], 1);
+        assert!((scene_u.decal_pos_opacity[0][3] - 0.85).abs() < 1e-4);
+        assert!((scene_u.decal_right_hx[0][3] - 0.5).abs() < 1e-4);
+        let dflags = scene_u.decal_color_params[0][3].to_bits();
+        assert_eq!(dflags & 15, 2);
     }
 
     #[test]

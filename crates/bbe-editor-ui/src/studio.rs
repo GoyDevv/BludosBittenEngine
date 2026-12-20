@@ -26,7 +26,7 @@ use crate::viewport::{
 use bbe_bb::{LineIndex, Severity, Span, compile_source};
 use bbe_engine::PlaytestState;
 use bbe_engine::gizmo::{Mat4, Vec3};
-use bbe_renderer::mesh::{LiveLight, LiveReflectionProbe, LiveSceneObject};
+use bbe_renderer::mesh::{LiveDecal, LiveFogVolume, LiveLight, LiveReflectionProbe, LiveSceneObject};
 use bbe_renderer::vulkan_live::{CustomPostFxPassSpec, DebugWireframeCollider, LiveSceneParams, PlaytestCameraOverride};
 use egui::{
     Align, Align2, Area, Button, CentralPanel, Color32, CornerRadius, CursorIcon, FontId, Frame,
@@ -3078,6 +3078,8 @@ impl BbeStudioUi {
         params.objects.clear();
         params.lights.clear();
         params.reflection_probes.clear();
+        params.fog_volumes.clear();
+        params.decals.clear();
         params.collider_wireframes.clear();
         for node in &self.scene.nodes {
             if !self.scene.is_effectively_visible(node.id) {
@@ -3406,6 +3408,68 @@ impl BbeStudioUi {
                         scale: bs,
                         shape: 0,
                         color: [0.35, 0.85, 1.0, 0.85],
+                        custom_edges: None,
+                    });
+                }
+            } else if node.kind == NodeKind::FogVolume3D && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                let ex = [
+                    (node.fog_volume.extents[0].abs() * wt.scale[0].abs()).max(0.25),
+                    (node.fog_volume.extents[1].abs() * wt.scale[1].abs()).max(0.25),
+                    (node.fog_volume.extents[2].abs() * wt.scale[2].abs()).max(0.25),
+                ];
+                params.fog_volumes.push(LiveFogVolume {
+                    id: node.id as u64,
+                    position: wt.position,
+                    extents: ex,
+                    density: node.fog_volume.density.clamp(0.0, 5.0),
+                    albedo: node.fog_volume.albedo,
+                    emission: node.fog_volume.emission,
+                    edge_fade: node.fog_volume.edge_fade.clamp(0.02, 1.0),
+                });
+                let fv_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || fv_selected) {
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: [0.0, 0.0, 0.0],
+                        scale: ex,
+                        shape: 0,
+                        color: [0.75, 0.90, 1.0, 0.75],
+                        custom_edges: None,
+                    });
+                }
+            } else if node.kind == NodeKind::Decal && node.visible {
+                let wt = self.scene.world_transform(node.id);
+                let sz = [
+                    (node.decal.size[0].abs() * wt.scale[0].abs()).max(0.1),
+                    (node.decal.size[1].abs() * wt.scale[1].abs()).max(0.1),
+                    (node.decal.size[2].abs() * wt.scale[2].abs()).max(0.1),
+                ];
+                let right = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [1.0, 0.0, 0.0]);
+                let up = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [0.0, 1.0, 0.0]);
+                let forward = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [0.0, 0.0, 1.0]);
+                params.decals.push(LiveDecal {
+                    id: node.id as u64,
+                    position: wt.position,
+                    right,
+                    up,
+                    forward,
+                    size: sz,
+                    color: node.decal.color,
+                    opacity: node.decal.opacity.clamp(0.0, 1.0),
+                    fade_angle_deg: node.decal.fade_angle_deg.clamp(1.0, 89.0),
+                    pattern: node.decal.pattern.code(),
+                });
+                let dc_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                if !self.playtest_running && (params.show_collider_wireframes || dc_selected) {
+                    params.collider_wireframes.push(DebugWireframeCollider {
+                        position: wt.position,
+                        rotation_deg: wt.rotation_deg,
+                        scale: sz,
+                        shape: 0,
+                        color: [1.0, 0.78, 0.25, 0.85],
                         custom_edges: None,
                     });
                 }

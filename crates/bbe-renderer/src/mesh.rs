@@ -260,6 +260,62 @@ impl Default for LiveReflectionProbe {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveFogVolume {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub extents: [f32; 3],
+    pub density: f32,
+    pub albedo: [f32; 3],
+    pub emission: [f32; 3],
+    pub edge_fade: f32,
+}
+
+impl Default for LiveFogVolume {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            position: [0.0, 2.0, 0.0],
+            extents: [8.0, 4.0, 8.0],
+            density: 0.35,
+            albedo: [0.82, 0.88, 0.96],
+            emission: [0.0, 0.0, 0.0],
+            edge_fade: 0.25,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveDecal {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub right: [f32; 3],
+    pub up: [f32; 3],
+    pub forward: [f32; 3],
+    pub size: [f32; 3],
+    pub color: [f32; 3],
+    pub opacity: f32,
+    pub fade_angle_deg: f32,
+    pub pattern: u8,
+}
+
+impl Default for LiveDecal {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            position: [0.0, 0.0, 0.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            forward: [0.0, 0.0, 1.0],
+            size: [2.0, 1.0, 2.0],
+            color: [0.95, 0.85, 0.25],
+            opacity: 0.9,
+            fade_angle_deg: 45.0,
+            pattern: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct PositionVertex {

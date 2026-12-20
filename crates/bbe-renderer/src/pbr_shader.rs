@@ -64,6 +64,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 struct LocalShadowUniform {
@@ -134,6 +143,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 struct ObjectPushConstants {
@@ -189,6 +207,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 struct LocalShadowUniform {
@@ -329,6 +356,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 @group(0) @binding(0)
@@ -772,6 +808,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 struct ObjectPushConstants {
@@ -1313,6 +1358,65 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         out_alpha = clamp(mix(out_alpha, 0.96, fresnel * 0.65 + crest * 0.25), 0.0, 1.0);
     }
 
+    let decal_count = min(scene.probe_counts.z, 8u);
+    if (decal_count > 0u) {
+        for (var di: u32 = 0u; di < decal_count; di = di + 1u) {
+            let d_pos_op = scene.decal_pos_opacity[di];
+            let d_r = scene.decal_right_hx[di];
+            let d_u = scene.decal_up_hy[di];
+            let d_f = scene.decal_fwd_hz[di];
+            let rel = in.world_pos - d_pos_op.xyz;
+            let lx = dot(rel, d_r.xyz) * d_r.w;
+            let ly = dot(rel, d_u.xyz) * d_u.w;
+            let lz = dot(rel, d_f.xyz) * d_f.w;
+            if (abs(lx) > 1.0 || abs(ly) > 1.0 || abs(lz) > 1.0) {
+                continue;
+            }
+            let d_cp = scene.decal_color_params[di];
+            let d_flags = bitcast<u32>(d_cp.w);
+            let pat = d_flags & 15u;
+            let cos_fade = f32((d_flags >> 4u) & 255u) / 255.0;
+            let cos_a = abs(dot(n_geom, d_u.xyz));
+            let angle_w = smoothstep(cos_fade * 0.85, min(cos_fade + 0.15, 1.0), cos_a);
+            let depth_w = 1.0 - smoothstep(0.65, 1.0, abs(ly));
+            let r_len = length(vec2<f32>(lx, lz));
+            var mask = 1.0;
+            var d_col = d_cp.xyz;
+            var target_rough = rough;
+            var override_rough = 0.0;
+            if (pat == 0u) {
+                mask = 1.0 - smoothstep(0.45, 1.0, r_len);
+            } else if (pat == 1u) {
+                let outer_ring = (1.0 - smoothstep(0.86, 0.96, r_len)) * smoothstep(0.62, 0.70, r_len);
+                let inner_ring = (1.0 - smoothstep(0.42, 0.50, r_len)) * smoothstep(0.24, 0.30, r_len);
+                let dot_c = 1.0 - smoothstep(0.10, 0.15, r_len);
+                mask = clamp(outer_ring + inner_ring + dot_c, 0.0, 1.0);
+            } else if (pat == 2u) {
+                let stripe = fract((lx + lz) * 3.0);
+                let edge_box = (1.0 - smoothstep(0.90, 1.0, abs(lx))) * (1.0 - smoothstep(0.90, 1.0, abs(lz)));
+                d_col = select(vec3<f32>(0.03, 0.03, 0.03), d_cp.xyz, stripe < 0.5);
+                mask = edge_box;
+            } else if (pat == 3u) {
+                let rays = sin(atan2(lz, lx) * 9.0) * 0.16 + cos(atan2(lz, lx) * 5.0) * 0.10;
+                mask = 1.0 - smoothstep(0.25, 0.95 + rays, r_len);
+                target_rough = 0.94;
+                override_rough = 0.85;
+            } else if (pat == 4u) {
+                let wobble = sin(lx * 4.5 + lz * 3.2) * 0.12 + cos(lz * 5.1 - lx * 2.8) * 0.09;
+                mask = 1.0 - smoothstep(0.55, 0.92 + wobble, r_len);
+                target_rough = 0.06;
+                override_rough = 0.95;
+            } else {
+                mask = (1.0 - smoothstep(0.92, 1.0, abs(lx))) * (1.0 - smoothstep(0.92, 1.0, abs(lz)));
+            }
+            let d_alpha = clamp(mask * angle_w * depth_w * d_pos_op.w, 0.0, 1.0);
+            if (d_alpha > 0.001) {
+                albedo = mix(albedo, d_col, d_alpha);
+                rough = mix(rough, target_rough, d_alpha * override_rough);
+            }
+        }
+    }
+
     let a = rough * rough;
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_l = max(dot(n, l), 0.0);
@@ -1659,6 +1763,39 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
     }
+    let fog_vol_count = min(scene.probe_counts.y, 8u);
+    if (fog_vol_count > 0u) {
+        let ro = scene.camera_pos.xyz;
+        let rd = (in.world_pos - ro) / max(cam_dist, 1e-5);
+        let safe_rd = select(rd, vec3<f32>(1e-5), abs(rd) < vec3<f32>(1e-5));
+        let inv_rd = vec3<f32>(1.0) / safe_rd;
+        let sun_scatter = scene.sun_color.xyz * 0.45 + vec3<f32>(0.22);
+        for (var fi: u32 = 0u; fi < fog_vol_count; fi = fi + 1u) {
+            let fv_pos_d = scene.fog_vol_pos_density[fi];
+            let fv_ext_f = scene.fog_vol_extents_fade[fi];
+            let bmin = fv_pos_d.xyz - fv_ext_f.xyz;
+            let bmax = fv_pos_d.xyz + fv_ext_f.xyz;
+            let t1 = (bmin - ro) * inv_rd;
+            let t2 = (bmax - ro) * inv_rd;
+            let tmin = min(t1, t2);
+            let tmax = max(t1, t2);
+            let t_enter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+            let t_exit = min(min(tmax.x, tmax.y), min(tmax.z, cam_dist));
+            if (t_exit > t_enter) {
+                let seg_len = t_exit - t_enter;
+                let mid = ro + rd * (0.5 * (t_enter + t_exit));
+                let norm_d = abs(mid - fv_pos_d.xyz) / max(fv_ext_f.xyz, vec3<f32>(1e-4));
+                let edge_d = 1.0 - max(norm_d.x, max(norm_d.y, norm_d.z));
+                let fw = clamp(edge_d / max(fv_ext_f.w, 0.02), 0.0, 1.0);
+                let smooth_fw = fw * fw * (3.0 - 2.0 * fw);
+                let tau = seg_len * fv_pos_d.w * smooth_fw;
+                let trans = exp(-tau);
+                let in_scatter = scene.fog_vol_albedo_pad[fi].xyz * sun_scatter
+                    + scene.fog_vol_emission_pad[fi].xyz;
+                color = color * trans + in_scatter * (1.0 - trans);
+            }
+        }
+    }
     if (shading_mode > 0.5) {
         if (scene.point_light_count.z != 0u) {
             color = mix(color * 0.35, vec3<f32>(0.35, 0.80, 1.0), 0.85);
@@ -1963,6 +2100,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 struct ObjectPushConstants {
@@ -2536,6 +2682,65 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let v = to_cam / max(cam_dist, 1e-4);
     let l = normalize(scene.sun_dir.xyz);
 
+    let decal_count = min(scene.probe_counts.z, 8u);
+    if (decal_count > 0u) {
+        for (var di: u32 = 0u; di < decal_count; di = di + 1u) {
+            let d_pos_op = scene.decal_pos_opacity[di];
+            let d_r = scene.decal_right_hx[di];
+            let d_u = scene.decal_up_hy[di];
+            let d_f = scene.decal_fwd_hz[di];
+            let rel = in.world_pos - d_pos_op.xyz;
+            let lx = dot(rel, d_r.xyz) * d_r.w;
+            let ly = dot(rel, d_u.xyz) * d_u.w;
+            let lz = dot(rel, d_f.xyz) * d_f.w;
+            if (abs(lx) > 1.0 || abs(ly) > 1.0 || abs(lz) > 1.0) {
+                continue;
+            }
+            let d_cp = scene.decal_color_params[di];
+            let d_flags = bitcast<u32>(d_cp.w);
+            let pat = d_flags & 15u;
+            let cos_fade = f32((d_flags >> 4u) & 255u) / 255.0;
+            let cos_a = abs(dot(n_geom, d_u.xyz));
+            let angle_w = smoothstep(cos_fade * 0.85, min(cos_fade + 0.15, 1.0), cos_a);
+            let depth_w = 1.0 - smoothstep(0.65, 1.0, abs(ly));
+            let r_len = length(vec2<f32>(lx, lz));
+            var mask = 1.0;
+            var d_col = d_cp.xyz;
+            var target_rough = rough;
+            var override_rough = 0.0;
+            if (pat == 0u) {
+                mask = 1.0 - smoothstep(0.45, 1.0, r_len);
+            } else if (pat == 1u) {
+                let outer_ring = (1.0 - smoothstep(0.86, 0.96, r_len)) * smoothstep(0.62, 0.70, r_len);
+                let inner_ring = (1.0 - smoothstep(0.42, 0.50, r_len)) * smoothstep(0.24, 0.30, r_len);
+                let dot_c = 1.0 - smoothstep(0.10, 0.15, r_len);
+                mask = clamp(outer_ring + inner_ring + dot_c, 0.0, 1.0);
+            } else if (pat == 2u) {
+                let stripe = fract((lx + lz) * 3.0);
+                let edge_box = (1.0 - smoothstep(0.90, 1.0, abs(lx))) * (1.0 - smoothstep(0.90, 1.0, abs(lz)));
+                d_col = select(vec3<f32>(0.03, 0.03, 0.03), d_cp.xyz, stripe < 0.5);
+                mask = edge_box;
+            } else if (pat == 3u) {
+                let rays = sin(atan2(lz, lx) * 9.0) * 0.16 + cos(atan2(lz, lx) * 5.0) * 0.10;
+                mask = 1.0 - smoothstep(0.25, 0.95 + rays, r_len);
+                target_rough = 0.94;
+                override_rough = 0.85;
+            } else if (pat == 4u) {
+                let wobble = sin(lx * 4.5 + lz * 3.2) * 0.12 + cos(lz * 5.1 - lx * 2.8) * 0.09;
+                mask = 1.0 - smoothstep(0.55, 0.92 + wobble, r_len);
+                target_rough = 0.06;
+                override_rough = 0.95;
+            } else {
+                mask = (1.0 - smoothstep(0.92, 1.0, abs(lx))) * (1.0 - smoothstep(0.92, 1.0, abs(lz)));
+            }
+            let d_alpha = clamp(mask * angle_w * depth_w * d_pos_op.w, 0.0, 1.0);
+            if (d_alpha > 0.001) {
+                albedo = mix(albedo, d_col, d_alpha);
+                rough = mix(rough, target_rough, d_alpha * override_rough);
+            }
+        }
+    }
+
     let a = rough * rough;
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_l = max(dot(n, l), 0.0);
@@ -2882,6 +3087,39 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
         color = mix(color, scene.fog_color_density.xyz, fog_t);
     }
+    let fog_vol_count = min(scene.probe_counts.y, 8u);
+    if (fog_vol_count > 0u) {
+        let ro = scene.camera_pos.xyz;
+        let rd = (in.world_pos - ro) / max(cam_dist, 1e-5);
+        let safe_rd = select(rd, vec3<f32>(1e-5), abs(rd) < vec3<f32>(1e-5));
+        let inv_rd = vec3<f32>(1.0) / safe_rd;
+        let sun_scatter = scene.sun_color.xyz * 0.45 + vec3<f32>(0.22);
+        for (var fi: u32 = 0u; fi < fog_vol_count; fi = fi + 1u) {
+            let fv_pos_d = scene.fog_vol_pos_density[fi];
+            let fv_ext_f = scene.fog_vol_extents_fade[fi];
+            let bmin = fv_pos_d.xyz - fv_ext_f.xyz;
+            let bmax = fv_pos_d.xyz + fv_ext_f.xyz;
+            let t1 = (bmin - ro) * inv_rd;
+            let t2 = (bmax - ro) * inv_rd;
+            let tmin = min(t1, t2);
+            let tmax = max(t1, t2);
+            let t_enter = max(max(tmin.x, tmin.y), max(tmin.z, 0.0));
+            let t_exit = min(min(tmax.x, tmax.y), min(tmax.z, cam_dist));
+            if (t_exit > t_enter) {
+                let seg_len = t_exit - t_enter;
+                let mid = ro + rd * (0.5 * (t_enter + t_exit));
+                let norm_d = abs(mid - fv_pos_d.xyz) / max(fv_ext_f.xyz, vec3<f32>(1e-4));
+                let edge_d = 1.0 - max(norm_d.x, max(norm_d.y, norm_d.z));
+                let fw = clamp(edge_d / max(fv_ext_f.w, 0.02), 0.0, 1.0);
+                let smooth_fw = fw * fw * (3.0 - 2.0 * fw);
+                let tau = seg_len * fv_pos_d.w * smooth_fw;
+                let trans = exp(-tau);
+                let in_scatter = scene.fog_vol_albedo_pad[fi].xyz * sun_scatter
+                    + scene.fog_vol_emission_pad[fi].xyz;
+                color = color * trans + in_scatter * (1.0 - trans);
+            }
+        }
+    }
     if (shading_mode > 0.5) {
         if (scene.point_light_count.z != 0u) {
             color = mix(color * 0.35, vec3<f32>(0.35, 0.80, 1.0), 0.85);
@@ -2924,6 +3162,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 struct ObjectPushConstants {
@@ -3008,6 +3255,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 struct LocalShadowUniform {
@@ -3106,6 +3362,15 @@ struct SceneUniform {
     probe_extents_blend: array<vec4<f32>, 8>,
     probe_sky_flags: array<vec4<f32>, 8>,
     probe_ground_pad: array<vec4<f32>, 8>,
+    fog_vol_pos_density: array<vec4<f32>, 8>,
+    fog_vol_extents_fade: array<vec4<f32>, 8>,
+    fog_vol_albedo_pad: array<vec4<f32>, 8>,
+    fog_vol_emission_pad: array<vec4<f32>, 8>,
+    decal_pos_opacity: array<vec4<f32>, 8>,
+    decal_right_hx: array<vec4<f32>, 8>,
+    decal_up_hy: array<vec4<f32>, 8>,
+    decal_fwd_hz: array<vec4<f32>, 8>,
+    decal_color_params: array<vec4<f32>, 8>,
 };
 
 struct LocalShadowUniform {

@@ -1176,6 +1176,52 @@ fn default_decal_fade_angle() -> f32 {
     45.0
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DecalPattern {
+    #[default]
+    SoftSpot,
+    Target,
+    Hazard,
+    Scorch,
+    Puddle,
+    Solid,
+}
+
+impl DecalPattern {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::SoftSpot,
+            Self::Target,
+            Self::Hazard,
+            Self::Scorch,
+            Self::Puddle,
+            Self::Solid,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SoftSpot => "Spot",
+            Self::Target => "Target",
+            Self::Hazard => "Hazard",
+            Self::Scorch => "Scorch",
+            Self::Puddle => "Puddle",
+            Self::Solid => "Solid",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::SoftSpot => 0,
+            Self::Target => 1,
+            Self::Hazard => 2,
+            Self::Scorch => 3,
+            Self::Puddle => 4,
+            Self::Solid => 5,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DecalProps {
@@ -1193,6 +1239,8 @@ pub struct DecalProps {
     pub fade_angle_deg: f32,
     #[serde(default = "default_cull_mask")]
     pub cull_mask: u32,
+    #[serde(default)]
+    pub pattern: DecalPattern,
 }
 
 impl Default for DecalProps {
@@ -1205,6 +1253,7 @@ impl Default for DecalProps {
             size: default_decal_size(),
             fade_angle_deg: default_decal_fade_angle(),
             cull_mask: default_cull_mask(),
+            pattern: DecalPattern::SoftSpot,
         }
     }
 }
