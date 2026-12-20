@@ -3522,6 +3522,32 @@ pub fn render_properties_card_with_all_assets(
                                                         1..=500,
                                                     ));
                                                 }
+                                                if matches_filter(&filter, "Preset")
+                                                    || matches_filter(&filter, "Fire")
+                                                    || matches_filter(&filter, "Smoke")
+                                                    || matches_filter(&filter, "Sparks")
+                                                {
+                                                    kv_row(ui, split_x, "Presets", |ui| {
+                                                        ui.horizontal_wrapped(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                                            for preset in crate::model::ParticlePreset::all() {
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            egui::RichText::new(preset.label())
+                                                                                .size(9.5),
+                                                                        )
+                                                                        .min_size(egui::vec2(0.0, 17.0)),
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    node.particles.apply_preset(preset);
+                                                                    t.mark_discrete();
+                                                                }
+                                                            }
+                                                        });
+                                                    });
+                                                }
                                                 if matches_filter(&filter, "Shape") {
                                                     kv_row(ui, split_x, "Shape", |ui| {
                                                         let shape_label =
@@ -3529,6 +3555,7 @@ pub fn render_properties_card_with_all_assets(
                                                                 1 => "Sphere",
                                                                 2 => "Box",
                                                                 3 => "Cone",
+                                                                4 => "Ring",
                                                                 _ => "Point",
                                                             };
                                                         ComboBox::from_id_salt((
@@ -3543,6 +3570,7 @@ pub fn render_properties_card_with_all_assets(
                                                                 (1u8, "Sphere"),
                                                                 (2u8, "Box"),
                                                                 (3u8, "Cone"),
+                                                                (4u8, "Ring"),
                                                             ] {
                                                                 if ui
                                                                     .selectable_value(
@@ -3617,6 +3645,105 @@ pub fn render_properties_card_with_all_assets(
                                                         1..=10000,
                                                     ));
                                                 }
+                                                let forces_active = node.particles.drag > 0.001
+                                                    || node.particles.turbulence > 0.001
+                                                    || node.particles.collision_bounce > 0.001
+                                                    || node.particles.spin_speed_deg.abs() > 0.1
+                                                    || !filter.is_empty();
+                                                egui::CollapsingHeader::new(
+                                                    egui::RichText::new("Simulation & Forces")
+                                                        .size(10.0)
+                                                        .strong(),
+                                                )
+                                                .id_salt(("vfx_forces", sel_id))
+                                                .default_open(forces_active)
+                                                .show(ui, |ui| {
+                                                    if matches_filter(&filter, "Shape Radius")
+                                                        || matches_filter(&filter, "Radius")
+                                                    {
+                                                        t.merge(kv_drag_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Shape Radius",
+                                                            &mut node.particles.shape_radius,
+                                                            0.05..=25.0,
+                                                            0.05,
+                                                            2,
+                                                            "m",
+                                                        ));
+                                                    }
+                                                    if matches_filter(&filter, "Drag") {
+                                                        t.merge(kv_drag_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Drag",
+                                                            &mut node.particles.drag,
+                                                            0.0..=10.0,
+                                                            0.05,
+                                                            2,
+                                                            "",
+                                                        ));
+                                                    }
+                                                    if matches_filter(&filter, "Turbulence") {
+                                                        t.merge(kv_drag_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Turbulence",
+                                                            &mut node.particles.turbulence,
+                                                            0.0..=12.0,
+                                                            0.05,
+                                                            2,
+                                                            "",
+                                                        ));
+                                                    }
+                                                    if matches_filter(&filter, "Wind Influence")
+                                                        || matches_filter(&filter, "Wind")
+                                                    {
+                                                        t.merge(fx_slider(
+                                                            ui,
+                                                            split_x,
+                                                            "Wind Influence",
+                                                            &mut node.particles.wind_influence,
+                                                            0.0..=3.0,
+                                                        ));
+                                                    }
+                                                    if matches_filter(&filter, "Spin Speed")
+                                                        || matches_filter(&filter, "Spin")
+                                                    {
+                                                        t.merge(kv_drag_row(
+                                                            ui,
+                                                            split_x,
+                                                            "Spin Speed",
+                                                            &mut node.particles.spin_speed_deg,
+                                                            -720.0..=720.0,
+                                                            5.0,
+                                                            0,
+                                                            "°/s",
+                                                        ));
+                                                    }
+                                                    if matches_filter(&filter, "Ground Bounce")
+                                                        || matches_filter(&filter, "Bounce")
+                                                    {
+                                                        t.merge(fx_slider(
+                                                            ui,
+                                                            split_x,
+                                                            "Ground Bounce",
+                                                            &mut node.particles.collision_bounce,
+                                                            0.0..=1.0,
+                                                        ));
+                                                    }
+                                                    if matches_filter(&filter, "End Size Scale")
+                                                        || matches_filter(&filter, "Size")
+                                                    {
+                                                        t.merge(fx_slider(
+                                                            ui,
+                                                            split_x,
+                                                            "End Size Scale",
+                                                            &mut node.particles.end_size_scale,
+                                                            0.05..=4.0,
+                                                        ));
+                                                    }
+                                                });
                                                 t.merge(section_bar(
                                                     ui,
                                                     "prop_sec_vfx_flipbook",

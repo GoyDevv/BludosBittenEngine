@@ -366,13 +366,21 @@ fn spot_direction_from_euler(rot_deg: [f32; 3]) -> [f32; 3] {
 
 
 struct SimParticle {
+    emitter_id: u32,
     pos: [f32; 3],
     vel: [f32; 3],
     gravity: f32,
+    drag: f32,
+    turbulence: f32,
+    wind_influence: f32,
+    collision_bounce: f32,
+    spin_rad_s: f32,
     age: f32,
     max_life: f32,
     size: f32,
+    end_size_scale: f32,
     color: [f32; 4],
+    end_color: [f32; 4],
     rotation_rad: f32,
     flipbook_cols: u32,
     flipbook_rows: u32,
@@ -380,10 +388,21 @@ struct SimParticle {
     flipbook_loop: bool,
 }
 
+struct ActiveWindField {
+    origin: [f32; 3],
+    dir: [f32; 3],
+    strength: f32,
+    turbulence: f32,
+    gust_frequency: f32,
+    radius: f32,
+    directional: bool,
+}
+
 struct EditorParticleSim {
     particles: Vec<SimParticle>,
     accum: HashMap<u32, f32>,
     rng: u64,
+    sim_time: f32,
     last_burst_timer: f32,
 }
 
@@ -393,6 +412,7 @@ impl EditorParticleSim {
             particles: Vec::with_capacity(256),
             accum: HashMap::new(),
             rng: 0x5EED_BBE1_2026_1216,
+            sim_time: 0.0,
             last_burst_timer: 0.0,
         }
     }
@@ -400,6 +420,7 @@ impl EditorParticleSim {
     fn clear(&mut self) {
         self.particles.clear();
         self.accum.clear();
+        self.sim_time = 0.0;
         self.last_burst_timer = 0.0;
     }
 
@@ -424,52 +445,110 @@ impl EditorParticleSim {
             return;
         }
         let world = scene.world_transform(node_id);
-        let origin = world.position;
+        let origin = Vec3::from_array(world.position);
         let rot = euler_yxz_deg_to_quat(world.rotation_deg);
         let avg_scale = ((world.scale[0].abs() + world.scale[1].abs() + world.scale[2].abs()) / 3.0)
             .clamp(0.1, 20.0);
         let p = &node.particles;
-        let max_life = p.lifetime.clamp(0.15, 10.0);
-        let speed = p.speed.clamp(0.1, 30.0) * avg_scale;
+        let max_life = p.lifetime.clamp(0.15, 20.0);
+        let speed = p.speed.clamp(0.0, 50.0) * avg_scale;
         let spread_rad = p.spread_deg.clamp(0.0, 180.0).to_radians();
-        let size = (p.size * avg_scale).clamp(0.03, 4.0);
+        let size = (p.size * avg_scale).clamp(0.02, 8.0);
+        let radius = (p.shape_radius.clamp(0.05, 25.0) * avg_scale).max(0.05);
+        let per_emitter_cap = p.max_particles.clamp(1, 2048) as usize;
+        let mut emitter_count = self
+            .particles
+            .iter()
+            .filter(|pt| pt.emitter_id == node_id)
+            .count();
         let (fb_cols, fb_rows) = if p.flipbook_enabled {
             (p.flipbook_columns.max(1), p.flipbook_rows.max(1))
         } else {
             (1, 1)
         };
         for _ in 0..count {
-            if self.particles.len() >= 512 {
-                self.particles.swap_remove(0);
+            if emitter_count >= per_emitter_cap {
+                if let Some(old_idx) = self.particles.iter().position(|pt| pt.emitter_id == node_id) {
+                    self.particles.swap_remove(old_idx);
+                    emitter_count = emitter_count.saturating_sub(1);
+                }
+            }
+            if self.particles.len() >= 2048 {
+                let removed = self.particles.swap_remove(0);
+                if removed.emitter_id == node_id {
+                    emitter_count = emitter_count.saturating_sub(1);
+                }
             }
             let u1 = self.next_f32();
             let u2 = self.next_f32();
             let u3 = self.next_f32();
+            let u4 = self.next_f32();
             let theta = u1 * std::f32::consts::TAU;
-            let phi = u2 * spread_rad;
-            let local_dir = Vec3::new(
-                phi.sin() * theta.cos(),
-                phi.cos(),
-                phi.sin() * theta.sin(),
-            );
-            let world_dir = rot * local_dir;
+            let (local_offset, local_dir) = match p.emitter_shape {
+                1 => {
+                    let cos_t = 1.0 - 2.0 * u2;
+                    let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+                    let dir = Vec3::new(sin_t * theta.cos(), cos_t, sin_t * theta.sin());
+                    let r = radius * u4.cbrt();
+                    (dir * r, dir)
+                }
+                2 => {
+                    let ox = (u1 * 2.0 - 1.0) * radius;
+                    let oy = (u2 * 2.0 - 1.0) * (radius * 0.25);
+                    let oz = (u4 * 2.0 - 1.0) * radius;
+                    let phi = self.next_f32() * spread_rad;
+                    let az = self.next_f32() * std::f32::consts::TAU;
+                    let dir = Vec3::new(phi.sin() * az.cos(), phi.cos(), phi.sin() * az.sin());
+                    (Vec3::new(ox, oy, oz), dir)
+                }
+                3 => {
+                    let r = radius * u4.sqrt();
+                    let offset = Vec3::new(r * theta.cos(), 0.0, r * theta.sin());
+                    let phi = u2 * spread_rad;
+                    let dir = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
+                    (offset, dir)
+                }
+                4 => {
+                    let offset = Vec3::new(radius * theta.cos(), 0.0, radius * theta.sin());
+                    let phi = u2 * spread_rad;
+                    let dir = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
+                    (offset, dir)
+                }
+                _ => {
+                    let phi = u2 * spread_rad;
+                    let dir = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin());
+                    (Vec3::ZERO, dir)
+                }
+            };
+            let world_pos = origin + rot * local_offset;
+            let world_dir = (rot * local_dir).try_normalize().unwrap_or(Vec3::Y);
             let spd = speed * (0.72 + 0.56 * u3);
             let life_jitter = 0.8 + 0.4 * self.next_f32();
             let rot_rad = self.next_f32() * std::f32::consts::TAU;
+            let spin_sign = if self.next_f32() < 0.5 { -1.0 } else { 1.0 };
             self.particles.push(SimParticle {
-                pos: origin,
+                emitter_id: node_id,
+                pos: world_pos.to_array(),
                 vel: [world_dir.x * spd, world_dir.y * spd, world_dir.z * spd],
                 gravity: p.gravity,
+                drag: p.drag.clamp(0.0, 10.0),
+                turbulence: p.turbulence.clamp(0.0, 12.0),
+                wind_influence: p.wind_influence.clamp(0.0, 3.0),
+                collision_bounce: p.collision_bounce.clamp(0.0, 1.0),
+                spin_rad_s: p.spin_speed_deg.clamp(-720.0, 720.0).to_radians() * spin_sign,
                 age: 0.0,
                 max_life: max_life * life_jitter,
                 size,
+                end_size_scale: p.end_size_scale.clamp(0.05, 4.0),
                 color: p.color,
+                end_color: p.end_color,
                 rotation_rad: rot_rad,
                 flipbook_cols: fb_cols,
                 flipbook_rows: fb_rows,
                 flipbook_fps: p.flipbook_fps.max(1.0),
                 flipbook_loop: p.flipbook_loop,
             });
+            emitter_count += 1;
         }
     }
 
@@ -480,6 +559,7 @@ impl EditorParticleSim {
         burst_timer: f32,
         dt: f32,
     ) {
+        self.sim_time += dt;
         let burst_triggered = burst_timer > self.last_burst_timer + 1e-4;
         self.last_burst_timer = burst_timer;
 
@@ -488,7 +568,7 @@ impl EditorParticleSim {
             if let Some(sid) = selected_id {
                 if let Some(node) = scene.node_by_id(sid) {
                     if node.kind == NodeKind::ParticleEmitter {
-                        let count = node.particles.burst_count.clamp(8, 96) as usize;
+                        let count = node.particles.burst_count.clamp(8, 128) as usize;
                         self.spawn_from_node(scene, sid, count);
                         spawned_any = true;
                     }
@@ -518,7 +598,7 @@ impl EditorParticleSim {
                     && n.particles.playing
                     && n.particles.emission_rate > 0.0
             })
-            .map(|n| (n.id, n.particles.emission_rate.clamp(0.0, 120.0)))
+            .map(|n| (n.id, n.particles.emission_rate.clamp(0.0, 240.0)))
             .collect();
 
         for (nid, rate) in continuous {
@@ -527,16 +607,114 @@ impl EditorParticleSim {
             let n_spawn = (*acc).floor() as usize;
             if n_spawn > 0 {
                 *acc -= n_spawn as f32;
-                self.spawn_from_node(scene, nid, n_spawn.min(16));
+                self.spawn_from_node(scene, nid, n_spawn.min(24));
             }
         }
 
+        let wind_fields: Vec<ActiveWindField> = scene
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::WindZone3D && scene.is_effectively_visible(n.id))
+            .map(|n| {
+                let w = scene.world_transform(n.id);
+                let dir_v = Vec3::from_array(n.wind_zone.direction)
+                    .try_normalize()
+                    .unwrap_or(Vec3::X);
+                ActiveWindField {
+                    origin: w.position,
+                    dir: dir_v.to_array(),
+                    strength: n.wind_zone.strength.clamp(0.0, 50.0),
+                    turbulence: n.wind_zone.turbulence.clamp(0.0, 5.0),
+                    gust_frequency: n.wind_zone.gust_frequency.clamp(0.0, 10.0),
+                    radius: n.wind_zone.radius.max(0.5),
+                    directional: n.wind_zone.directional,
+                }
+            })
+            .collect();
+
+        let sim_t = self.sim_time;
         for pt in &mut self.particles {
             pt.age += dt;
             pt.vel[1] += pt.gravity * dt;
+
+            if pt.wind_influence > 1e-4 && !wind_fields.is_empty() {
+                for wf in &wind_fields {
+                    let gust = 1.0 + 0.35 * (sim_t * wf.gust_frequency * std::f32::consts::TAU).sin();
+                    if wf.directional {
+                        let accel = wf.strength * gust * pt.wind_influence;
+                        pt.vel[0] += wf.dir[0] * accel * dt;
+                        pt.vel[1] += wf.dir[1] * accel * dt;
+                        pt.vel[2] += wf.dir[2] * accel * dt;
+                    } else {
+                        let dx = pt.pos[0] - wf.origin[0];
+                        let dy = pt.pos[1] - wf.origin[1];
+                        let dz = pt.pos[2] - wf.origin[2];
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+                        if dist < wf.radius && dist > 1e-4 {
+                            let falloff = 1.0 - dist / wf.radius;
+                            let accel = wf.strength * gust * falloff * pt.wind_influence;
+                            pt.vel[0] += (dx / dist) * accel * dt;
+                            pt.vel[1] += (dy / dist) * accel * dt;
+                            pt.vel[2] += (dz / dist) * accel * dt;
+                        }
+                    }
+                    if wf.turbulence > 1e-4 {
+                        let wt = wf.turbulence * pt.wind_influence;
+                        let px = pt.pos[0] * 0.7 + sim_t * 1.9;
+                        let pz = pt.pos[2] * 0.7 - sim_t * 1.5;
+                        pt.vel[0] += pz.sin() * wt * dt;
+                        pt.vel[2] += px.cos() * wt * dt;
+                    }
+                }
+            }
+
+            if pt.turbulence > 1e-4 {
+                let freq = 1.35;
+                let tx = pt.pos[0] * freq + sim_t * 2.1;
+                let ty = pt.pos[1] * freq + sim_t * 1.7;
+                let tz = pt.pos[2] * freq - sim_t * 1.9;
+                let cx = (ty.sin() * tz.cos()) * pt.turbulence;
+                let cy = (tz.sin() * tx.cos()) * pt.turbulence * 0.6;
+                let cz = (tx.sin() * ty.cos()) * pt.turbulence;
+                pt.vel[0] += cx * dt;
+                pt.vel[1] += cy * dt;
+                pt.vel[2] += cz * dt;
+            }
+
+            if pt.drag > 1e-4 {
+                let damp = (-pt.drag * dt).exp();
+                pt.vel[0] *= damp;
+                pt.vel[1] *= damp;
+                pt.vel[2] *= damp;
+            }
+
             pt.pos[0] += pt.vel[0] * dt;
             pt.pos[1] += pt.vel[1] * dt;
             pt.pos[2] += pt.vel[2] * dt;
+            pt.rotation_rad += pt.spin_rad_s * dt;
+
+            if pt.collision_bounce > 1e-4 {
+                let (ground_y, normal) = bbe_editor_ui::foliage::sample_scene_ground_height_and_normal(
+                    scene,
+                    pt.pos[0],
+                    pt.pos[2],
+                );
+                let floor_y = ground_y + pt.size * 0.25;
+                if pt.pos[1] < floor_y {
+                    pt.pos[1] = floor_y;
+                    let v = Vec3::from_array(pt.vel);
+                    let n = Vec3::from_array(normal).try_normalize().unwrap_or(Vec3::Y);
+                    let vn = v.dot(n);
+                    if vn < 0.0 {
+                        let reflected = v - n * ((1.0 + pt.collision_bounce) * vn);
+                        let tangent_damp = 0.82;
+                        let new_n = reflected.dot(n);
+                        let new_t = (reflected - n * new_n) * tangent_damp;
+                        let out_v = new_t + n * new_n;
+                        pt.vel = out_v.to_array();
+                    }
+                }
+            }
         }
         self.particles.retain(|pt| pt.age < pt.max_life);
     }
@@ -548,7 +726,11 @@ impl EditorParticleSim {
         }
         for pt in &self.particles {
             let t = (pt.age / pt.max_life).clamp(0.0, 1.0);
-            let alpha = ((1.0 - t) * pt.color[3].clamp(0.0, 1.0)).clamp(0.0, 1.0);
+            let r = pt.color[0] + (pt.end_color[0] - pt.color[0]) * t;
+            let g = pt.color[1] + (pt.end_color[1] - pt.color[1]) * t;
+            let b = pt.color[2] + (pt.end_color[2] - pt.color[2]) * t;
+            let alpha = (pt.color[3] + (pt.end_color[3] - pt.color[3]) * t).clamp(0.0, 1.0);
+            let size_scale = 1.0 + (pt.end_size_scale - 1.0) * t;
             let uv_rect = if pt.flipbook_cols > 1 || pt.flipbook_rows > 1 {
                 let total = (pt.flipbook_cols * pt.flipbook_rows).max(1);
                 let raw_frame = (pt.age * pt.flipbook_fps).floor() as u32;
@@ -567,8 +749,8 @@ impl EditorParticleSim {
             };
             out.push(LiveParticle {
                 position: pt.pos,
-                size: (pt.size * (1.0 - 0.35 * t)).max(0.02),
-                color: [pt.color[0], pt.color[1], pt.color[2], alpha],
+                size: (pt.size * size_scale).max(0.02),
+                color: [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0), alpha],
                 rotation_rad: pt.rotation_rad,
                 uv_rect,
             });
@@ -11142,5 +11324,46 @@ f 5 7 8
             host.ui.scene.node_by_id(player_id).unwrap().transform.position,
             [0.0, 1.5, 0.0]
         );
+    }
+
+    #[test]
+    fn particle_sim_supports_shapes_wind_forces_and_ground_bounce() {
+        let mut scene = bbe_editor_ui::model::SceneDocument::default_3d();
+        let em_id = scene.add_node(NodeKind::ParticleEmitter, None);
+        if let Some(em) = scene.node_by_id_mut(em_id) {
+            em.transform.position = [0.0, 0.4, 0.0];
+            em.particles.apply_preset(bbe_editor_ui::model::ParticlePreset::Sparks);
+            em.particles.emitter_shape = 4;
+            em.particles.shape_radius = 1.5;
+            em.particles.speed = 0.0;
+            em.particles.gravity = -12.0;
+            em.particles.collision_bounce = 0.75;
+            em.particles.wind_influence = 1.5;
+            em.particles.playing = false;
+        }
+        let wz_id = scene.add_node(NodeKind::WindZone3D, None);
+        if let Some(wz) = scene.node_by_id_mut(wz_id) {
+            wz.wind_zone.direction = [1.0, 0.0, 0.0];
+            wz.wind_zone.strength = 8.0;
+            wz.wind_zone.directional = true;
+        }
+
+        let mut sim = super::EditorParticleSim::new();
+        sim.burst_node(&scene, em_id, 16);
+        assert_eq!(sim.particles.len(), 16);
+        for pt in &sim.particles {
+            let radial = (pt.pos[0] * pt.pos[0] + pt.pos[2] * pt.pos[2]).sqrt();
+            assert!((radial - 1.5).abs() < 0.05);
+        }
+
+        for _ in 0..30 {
+            sim.step(&scene, None, 0.0, 1.0 / 60.0);
+        }
+        assert!(!sim.particles.is_empty());
+        let avg_vx: f32 = sim.particles.iter().map(|p| p.vel[0]).sum::<f32>() / sim.particles.len() as f32;
+        assert!(avg_vx > 1.5);
+        for pt in &sim.particles {
+            assert!(pt.pos[1] >= 0.0);
+        }
     }
 }

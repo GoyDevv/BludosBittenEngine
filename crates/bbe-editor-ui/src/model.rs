@@ -1274,6 +1274,52 @@ fn default_max_particles() -> u32 {
     256
 }
 
+fn default_shape_radius() -> f32 {
+    0.5
+}
+
+fn default_particle_end_color() -> [f32; 4] {
+    [0.96, 0.32, 0.04, 0.0]
+}
+
+fn default_end_size_scale() -> f32 {
+    0.65
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ParticlePreset {
+    Fire,
+    Smoke,
+    Sparks,
+    Rain,
+    Snow,
+    Magic,
+}
+
+impl ParticlePreset {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::Fire,
+            Self::Smoke,
+            Self::Sparks,
+            Self::Rain,
+            Self::Snow,
+            Self::Magic,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fire => "Fire",
+            Self::Smoke => "Smoke",
+            Self::Sparks => "Sparks",
+            Self::Rain => "Rain",
+            Self::Snow => "Snow",
+            Self::Magic => "Magic",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParticleEmitterProps {
@@ -1300,6 +1346,22 @@ pub struct ParticleEmitterProps {
     pub blend_mode: u8,
     #[serde(default = "default_max_particles")]
     pub max_particles: u32,
+    #[serde(default = "default_shape_radius")]
+    pub shape_radius: f32,
+    #[serde(default = "default_particle_end_color")]
+    pub end_color: [f32; 4],
+    #[serde(default = "default_end_size_scale")]
+    pub end_size_scale: f32,
+    #[serde(default)]
+    pub drag: f32,
+    #[serde(default)]
+    pub turbulence: f32,
+    #[serde(default = "default_one")]
+    pub wind_influence: f32,
+    #[serde(default)]
+    pub spin_speed_deg: f32,
+    #[serde(default)]
+    pub collision_bounce: f32,
 }
 
 impl Default for ParticleEmitterProps {
@@ -1324,6 +1386,136 @@ impl Default for ParticleEmitterProps {
             local_space: false,
             blend_mode: 0,
             max_particles: default_max_particles(),
+            shape_radius: default_shape_radius(),
+            end_color: default_particle_end_color(),
+            end_size_scale: default_end_size_scale(),
+            drag: 0.0,
+            turbulence: 0.0,
+            wind_influence: 1.0,
+            spin_speed_deg: 0.0,
+            collision_bounce: 0.0,
+        }
+    }
+}
+
+impl ParticleEmitterProps {
+    pub fn apply_preset(&mut self, preset: ParticlePreset) {
+        self.playing = true;
+        match preset {
+            ParticlePreset::Fire => {
+                self.emission_rate = 48.0;
+                self.lifetime = 0.95;
+                self.speed = 2.4;
+                self.size = 0.28;
+                self.spread_deg = 22.0;
+                self.gravity = 1.8;
+                self.color = [1.0, 0.72, 0.14, 1.0];
+                self.end_color = [0.88, 0.14, 0.02, 0.0];
+                self.end_size_scale = 0.25;
+                self.emitter_shape = 3;
+                self.shape_radius = 0.35;
+                self.blend_mode = 1;
+                self.drag = 0.6;
+                self.turbulence = 1.4;
+                self.wind_influence = 0.85;
+                self.spin_speed_deg = 90.0;
+                self.collision_bounce = 0.0;
+            }
+            ParticlePreset::Smoke => {
+                self.emission_rate = 18.0;
+                self.lifetime = 3.2;
+                self.speed = 1.1;
+                self.size = 0.35;
+                self.spread_deg = 28.0;
+                self.gravity = 0.45;
+                self.color = [0.48, 0.50, 0.54, 0.72];
+                self.end_color = [0.22, 0.24, 0.28, 0.0];
+                self.end_size_scale = 2.4;
+                self.emitter_shape = 1;
+                self.shape_radius = 0.4;
+                self.blend_mode = 0;
+                self.drag = 0.8;
+                self.turbulence = 0.9;
+                self.wind_influence = 1.25;
+                self.spin_speed_deg = 35.0;
+                self.collision_bounce = 0.0;
+            }
+            ParticlePreset::Sparks => {
+                self.emission_rate = 60.0;
+                self.lifetime = 0.85;
+                self.speed = 6.5;
+                self.size = 0.08;
+                self.spread_deg = 65.0;
+                self.gravity = -9.8;
+                self.color = [1.0, 0.88, 0.35, 1.0];
+                self.end_color = [1.0, 0.25, 0.04, 0.0];
+                self.end_size_scale = 0.2;
+                self.emitter_shape = 0;
+                self.shape_radius = 0.15;
+                self.blend_mode = 1;
+                self.drag = 0.25;
+                self.turbulence = 0.4;
+                self.wind_influence = 0.35;
+                self.spin_speed_deg = 180.0;
+                self.collision_bounce = 0.62;
+            }
+            ParticlePreset::Rain => {
+                self.emission_rate = 110.0;
+                self.lifetime = 1.4;
+                self.speed = 12.0;
+                self.size = 0.07;
+                self.spread_deg = 6.0;
+                self.gravity = -14.0;
+                self.color = [0.72, 0.86, 1.0, 0.78];
+                self.end_color = [0.72, 0.86, 1.0, 0.25];
+                self.end_size_scale = 0.8;
+                self.emitter_shape = 2;
+                self.shape_radius = 4.5;
+                self.blend_mode = 0;
+                self.drag = 0.05;
+                self.turbulence = 0.15;
+                self.wind_influence = 1.1;
+                self.spin_speed_deg = 0.0;
+                self.collision_bounce = 0.28;
+            }
+            ParticlePreset::Snow => {
+                self.emission_rate = 55.0;
+                self.lifetime = 4.5;
+                self.speed = 0.6;
+                self.size = 0.11;
+                self.spread_deg = 35.0;
+                self.gravity = -1.2;
+                self.color = [0.95, 0.98, 1.0, 0.92];
+                self.end_color = [0.90, 0.95, 1.0, 0.0];
+                self.end_size_scale = 0.7;
+                self.emitter_shape = 2;
+                self.shape_radius = 5.0;
+                self.blend_mode = 0;
+                self.drag = 1.2;
+                self.turbulence = 1.1;
+                self.wind_influence = 1.6;
+                self.spin_speed_deg = 45.0;
+                self.collision_bounce = 0.05;
+            }
+            ParticlePreset::Magic => {
+                self.emission_rate = 40.0;
+                self.lifetime = 1.8;
+                self.speed = 1.8;
+                self.size = 0.16;
+                self.spread_deg = 120.0;
+                self.gravity = 0.6;
+                self.color = [0.45, 0.82, 1.0, 1.0];
+                self.end_color = [0.78, 0.28, 1.0, 0.0];
+                self.end_size_scale = 0.15;
+                self.emitter_shape = 4;
+                self.shape_radius = 0.9;
+                self.blend_mode = 1;
+                self.drag = 0.9;
+                self.turbulence = 2.2;
+                self.wind_influence = 0.5;
+                self.spin_speed_deg = 140.0;
+                self.collision_bounce = 0.0;
+            }
         }
     }
 }

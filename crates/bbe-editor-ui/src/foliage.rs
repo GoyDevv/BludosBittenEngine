@@ -148,7 +148,38 @@ fn hash_u32(mut x: u32) -> f32 {
     (x & 0x00FF_FFFF) as f32 / 16_777_215.0
 }
 
-fn sample_terrain_height_and_normal(
+pub fn sample_scene_ground_height_and_normal(
+    scene: &SceneDocument,
+    x: f32,
+    z: f32,
+) -> (f32, [f32; 3]) {
+    let mut best_y = 0.0f32;
+    let mut best_n = [0.0f32, 1.0, 0.0];
+    let mut hit_terrain = false;
+    for node in &scene.nodes {
+        if node.kind != NodeKind::Terrain3D || !scene.is_effectively_visible(node.id) {
+            continue;
+        }
+        let world = scene.world_transform(node.id);
+        let sx = (node.terrain.size_x.max(1.0) * world.scale[0].abs().max(0.01)).max(0.1);
+        let sz = (node.terrain.size_z.max(1.0) * world.scale[2].abs().max(0.01)).max(0.1);
+        let sy = world.scale[1].abs().max(0.01);
+        let u = (x - world.position[0]) / sx + 0.5;
+        let v = (z - world.position[2]) / sz + 0.5;
+        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            let (_, local_y, n) = sample_terrain_height_and_normal(&node.terrain, u, v);
+            let wy = world.position[1] + local_y * sy;
+            if !hit_terrain || wy > best_y {
+                best_y = wy;
+                best_n = n;
+                hit_terrain = true;
+            }
+        }
+    }
+    (best_y, best_n)
+}
+
+pub fn sample_terrain_height_and_normal(
     terrain: &Terrain3DProps,
     u: f32,
     v: f32,
