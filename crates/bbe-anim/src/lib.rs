@@ -1,7 +1,9 @@
 #![deny(warnings)]
 
 pub mod graph;
+pub mod ik;
 pub use graph::*;
+pub use ik::*;
 
 use bbe_core::{Mat4, Quat, Vec3};
 use std::fmt;

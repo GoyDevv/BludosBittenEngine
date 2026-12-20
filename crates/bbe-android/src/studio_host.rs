@@ -5481,6 +5481,12 @@ impl StudioHost {
             if scene.drag.is_some() {
                 scene.end_drag();
                 for nid in ended_targets {
+                    if self.ui.animator.ik_enabled {
+                        if let Some((root_id, mid_id)) = self.resolve_bone_ik_chain(nid) {
+                            let _ = bbe_editor_ui::capture_auto_keyframe_for_node(&mut self.ui, root_id);
+                            let _ = bbe_editor_ui::capture_auto_keyframe_for_node(&mut self.ui, mid_id);
+                        }
+                    }
                     let _ = bbe_editor_ui::capture_auto_keyframe_for_node(&mut self.ui, nid);
                 }
             }
@@ -5807,11 +5813,20 @@ impl StudioHost {
                                 self.ui.push_undo();
                                 self.gizmo_drag_undo_pushed = true;
                             }
-                            for (nid, pos, rot, sc) in pending_updates {
-                                if let Some(node) = self.ui.scene.node_by_id_mut(nid) {
-                                    node.transform.position = pos;
-                                    node.transform.rotation_deg = rot;
-                                    node.transform.scale = sc;
+                            let ik_handled = mode == GizmoMode::Translate
+                                && self.ui.animator.ik_enabled
+                                && pending_updates.len() == 1
+                                && self.apply_editor_two_bone_ik(
+                                    pending_updates[0].0,
+                                    bbe_core::Vec3::from_array(new_world_pos),
+                                );
+                            if !ik_handled {
+                                for (nid, pos, rot, sc) in pending_updates {
+                                    if let Some(node) = self.ui.scene.node_by_id_mut(nid) {
+                                        node.transform.position = pos;
+                                        node.transform.rotation_deg = rot;
+                                        node.transform.scale = sc;
+                                    }
                                 }
                             }
                             self.ui.dirty = true;
@@ -6004,6 +6019,73 @@ impl StudioHost {
         self.ui.selected_node_id = Some(player_id);
         let _ = bbe_editor_ui::apply_animator_pose_to_scene(&mut self.ui);
         self.ui.selected_node_id = prev_sel;
+    }
+
+    fn resolve_bone_ik_chain(&self, tip_id: u32) -> Option<(u32, u32)> {
+        let tip = self.ui.scene.node_by_id(tip_id)?;
+        if tip.kind != NodeKind::Bone3D {
+            return None;
+        }
+        let mid_id = tip.parent_id?;
+        let mid = self.ui.scene.node_by_id(mid_id)?;
+        if mid.kind != NodeKind::Bone3D {
+            return None;
+        }
+        let root_id = mid.parent_id?;
+        let root = self.ui.scene.node_by_id(root_id)?;
+        if root.kind != NodeKind::Bone3D {
+            return None;
+        }
+        Some((root_id, mid_id))
+    }
+
+    fn apply_editor_two_bone_ik(&mut self, tip_id: u32, target_world: bbe_core::Vec3) -> bool {
+        let Some((root_id, mid_id)) = self.resolve_bone_ik_chain(tip_id) else {
+            return false;
+        };
+        let root_parent_world = self
+            .ui
+            .scene
+            .node_by_id(root_id)
+            .and_then(|n| n.parent_id)
+            .map(|pid| self.ui.scene.world_matrix(pid))
+            .unwrap_or(bbe_core::Mat4::IDENTITY);
+        let root_world = self.ui.scene.world_matrix(root_id);
+        let mid_world = self.ui.scene.world_matrix(mid_id);
+        let tip_world = self.ui.scene.world_matrix(tip_id);
+
+        let p_root = bbe_core::Vec3::from_array(root_world.w_axis.truncate().to_array());
+        let p_mid = bbe_core::Vec3::from_array(mid_world.w_axis.truncate().to_array());
+        let p_tip = bbe_core::Vec3::from_array(tip_world.w_axis.truncate().to_array());
+        let mid_offset = (p_mid - (p_root + p_tip) * 0.5).normalize_or_zero();
+        let pole_world = if mid_offset.length_squared() > 0.25 {
+            p_mid + mid_offset * 0.5
+        } else {
+            p_mid + bbe_core::Vec3::new(0.0, 0.0, 0.5)
+        };
+
+        let Some((new_root_q, new_mid_q)) = bbe_engine::solve_two_bone_ik_world_chain(
+            root_world,
+            mid_world,
+            tip_world,
+            root_parent_world,
+            target_world,
+            pole_world,
+        ) else {
+            return false;
+        };
+
+        if let Some(root_node) = self.ui.scene.node_by_id_mut(root_id) {
+            root_node.transform.rotation_deg =
+                quat_to_euler_yxz_deg(new_root_q);
+            root_node.transform.runtime_rotation_quat = None;
+        }
+        if let Some(mid_node) = self.ui.scene.node_by_id_mut(mid_id) {
+            mid_node.transform.rotation_deg =
+                quat_to_euler_yxz_deg(new_mid_q);
+            mid_node.transform.runtime_rotation_quat = None;
+        }
+        true
     }
 
     fn apply_playtest_anim_requests(&mut self, requests: &[PlaytestAnimRequest]) {

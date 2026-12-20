@@ -6,6 +6,7 @@ pub mod playtest;
 pub mod rig_cache;
 pub mod scene;
 
+pub use bbe_anim::solve_two_bone_ik_world_chain;
 pub use bbe_core::write_atomic_bytes;
 pub use export::{ExportConfig, ExportError, ExportReport, export_project_bbpak};
 pub use gizmo::{
