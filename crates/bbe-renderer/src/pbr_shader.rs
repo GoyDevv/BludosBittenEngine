@@ -894,7 +894,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let cam_dist_sq = dot(to_cam, to_cam);
     let inv_cam_dist = inverseSqrt(max(cam_dist_sq, 1e-8));
     let v = to_cam * inv_cam_dist;
-    let l = normalize(scene.sun_dir.xyz);
+    let l = scene.sun_dir.xyz;
 
     let a = rough * rough;
     let n_dot_v = max(dot(n, v), 1e-4);
@@ -902,8 +902,9 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
 
     let dielectric_f0 = vec3<f32>(0.08 * clamp(material.pbr_params.y, 0.0, 1.0));
     let f0 = mix(dielectric_f0, albedo, metal);
-    let dfg_uv = vec2<f32>(clamp(n_dot_v, 0.0, 1.0), clamp(rough, 0.0, 1.0));
-    let dfg = textureSampleLevel(dfg_lut_tex, dfg_lut_sampler, dfg_uv, 0.0).rg;
+    let brdf_r = rough * vec4<f32>(-1.0, -0.0275, -0.572, 0.022) + vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let brdf_a004 = min(brdf_r.x * brdf_r.x, exp2(-9.28 * n_dot_v)) * brdf_r.x + brdf_r.y;
+    let dfg = max(vec2<f32>(-1.04, 1.04) * brdf_a004 + brdf_r.zw, vec2<f32>(0.0));
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
     let diff_base = albedo * ((1.0 - metal) * 0.31830989);
 

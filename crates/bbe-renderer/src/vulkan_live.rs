@@ -6313,7 +6313,6 @@ impl VulkanLiveRenderer {
         let need_depth_read = run_ao || run_dof || run_volumetric;
         let run_bloom = self.params.bloom_intensity > 0.005;
         let use_full_postfx = run_dof
-            || run_volumetric
             || self.params.motion_blur_intensity > 0.001
             || self.params.chromatic_intensity > 0.001
             || self.params.sharpen_strength > 0.001;
@@ -8090,6 +8089,7 @@ impl VulkanLiveRenderer {
 
                 let use_hw_wireframe =
                     self.params.shading_mode == 1 && self.pbr_wireframe_pipeline.is_some();
+                let scene_fast_pbr = scene_supports_fast_pbr(&self.params);
                 let use_fast_pbr = can_use_fast_pbr_scene(&self.params);
                 let cam_pos = self.params.camera_position();
                 self.scratch_blend_indices.clear();
@@ -8218,12 +8218,14 @@ impl VulkanLiveRenderer {
                         for &idx in &self.scratch_opaque_order {
                             let batch = self.draw_batches[idx];
                             let slot = batch_slots[idx].0;
+                            let batch_fast_pbr = scene_fast_pbr
+                                && self.params.object_materials.get(&batch.object_id).map_or(true, material_supports_fast_pbr);
                             let pipe = self.select_pbr_pipeline(
                                 batch.cull_mode,
                                 if batch.alpha_mode == 1 { 1 } else { 0 },
                                 use_hw_wireframe,
                                 false,
-                                use_fast_pbr,
+                                batch_fast_pbr,
                             );
                             if bound_pipe != Some(pipe) {
                                 self.device.cmd_bind_pipeline(
@@ -8520,12 +8522,16 @@ impl VulkanLiveRenderer {
                             2 => MaterialCullMode::Disabled,
                             _ => MaterialCullMode::Back,
                         };
+                        let obj_ref = &self.params.objects[obj_idx];
+                        let obj_fast_pbr = scene_fast_pbr
+                            && obj_ref.water_wave_height <= 0.0001
+                            && self.params.object_materials.get(&obj_ref.id).map_or(true, material_supports_fast_pbr);
                         let pipe = self.select_pbr_pipeline(
                             eff_cull,
                             if am == 1 { 1 } else { 0 },
                             use_hw_wireframe,
                             skin.is_some(),
-                            use_fast_pbr,
+                            obj_fast_pbr,
                         );
                         if bound_pipe != Some(pipe) {
                             self.device.cmd_bind_pipeline(
@@ -12312,26 +12318,31 @@ fn build_uniforms_with_local_shadows_into(
     (scene_u, atmo_u, local_shadow_u, frustum_planes)
 }
 
+fn scene_supports_fast_pbr(params: &LiveSceneParams) -> bool {
+    params.shading_mode == 0
+        && params.lights.is_empty()
+        && params.reflection_probes.is_empty()
+        && params.fog_volumes.is_empty()
+        && params.decals.is_empty()
+}
+
+fn material_supports_fast_pbr(m: &SceneObjectMaterial) -> bool {
+    !(m.unshaded
+        || m.clearcoat > 0.001
+        || m.subsurface > 0.001
+        || m.transmission > 0.001
+        || m.anisotropy.abs() > 0.001
+        || m.detail_strength > 0.001)
+}
+
 fn can_use_fast_pbr_scene(params: &LiveSceneParams) -> bool {
-    if params.shading_mode != 0
-        || !params.lights.is_empty()
-        || !params.reflection_probes.is_empty()
-        || !params.fog_volumes.is_empty()
-        || !params.decals.is_empty()
-    {
+    if !scene_supports_fast_pbr(params) {
         return false;
     }
     if params.objects.iter().any(|o| o.water_wave_height > 0.0001) {
         return false;
     }
-    !params.object_materials.values().any(|m| {
-        m.unshaded
-            || m.clearcoat > 0.001
-            || m.subsurface > 0.001
-            || m.transmission > 0.001
-            || m.anisotropy.abs() > 0.001
-            || m.detail_strength > 0.001
-    })
+    params.object_materials.values().all(material_supports_fast_pbr)
 }
 
 fn volumetric_pass_active(params: &LiveSceneParams) -> bool {

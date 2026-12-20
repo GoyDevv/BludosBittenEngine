@@ -8051,6 +8051,7 @@ impl StudioHost {
                 if self.ui.dirty && self.last_synced_revision != self.ui.scene_revision {
                     self.sync_playtest_live_edits(&mut scene);
                     self.last_synced_revision = self.ui.scene_revision;
+                    self.cached_render_params_valid = false;
                 }
                 if !self.ui.playtest_paused {
                     self.step_playtest_with_anim(&mut scene, dt, false);
@@ -8092,7 +8093,33 @@ impl StudioHost {
                 scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                 if scene.objects_in_world_space {
-                    self.cached_render_params.clone_from(&scene.params);
+                    if self.cached_render_params_valid
+                        && self.cached_render_params.custom_meshes_version
+                            == scene.params.custom_meshes_version
+                        && self.cached_render_params.object_materials.len()
+                            == scene.params.object_materials.len()
+                        && self.cached_render_params.lights.len() == scene.params.lights.len()
+                        && self.cached_render_params.fog_volumes.len()
+                            == scene.params.fog_volumes.len()
+                        && self.cached_render_params.volumetric_cloud_volumes.len()
+                            == scene.params.volumetric_cloud_volumes.len()
+                    {
+                        self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
+                        self.cached_render_params.objects.clone_from(&scene.params.objects);
+                        self.cached_render_params.particles.clone_from(&scene.params.particles);
+                        self.cached_render_params.scene_revision = scene.params.scene_revision;
+                        self.cached_render_params.playtest_foreground = scene.params.playtest_foreground;
+                        self.cached_render_params.skin_palettes_version = scene.params.skin_palettes_version;
+                        if self.cached_render_params.skin_palettes.len() != scene.params.skin_palettes.len()
+                            || scene.params.skin_palettes_version != 0
+                        {
+                            self.cached_render_params
+                                .skin_palettes
+                                .clone_from(&scene.params.skin_palettes);
+                        }
+                    } else {
+                        self.cached_render_params.clone_from(&scene.params);
+                    }
                 } else {
                     self.cached_render_params = scene.render_params();
                 }

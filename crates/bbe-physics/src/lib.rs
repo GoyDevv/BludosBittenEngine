@@ -503,6 +503,7 @@ impl PhysicsWorld {
         inner.gravity = to_rapier_vec(gravity);
         inner.integration_parameters.dt = fixed_dt;
         inner.integration_parameters.num_solver_iterations = 8;
+        inner.integration_parameters.contact_clustering = false;
         let (collision_tx, collision_rx) = mpsc::channel();
         let (contact_force_tx, _contact_force_rx) = mpsc::channel();
         let (soft_body_tear_tx, _soft_body_tear_rx) = mpsc::channel();
@@ -3198,6 +3199,34 @@ mod tests {
         assert!(affected >= 1);
         let lv = world.linear_velocity(crate_body).expect("crate vel");
         assert!(lv.x > 1.0 && lv.y > 0.5);
+    }
+
+    #[test]
+    fn character_move_and_sync_queries_on_heightfield_with_dynamic_bodies_never_panics() {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        let heights = vec![0.0_f32; 9 * 9];
+        world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::ZERO),
+            ColliderDesc::heightfield(9, 9, heights, Vec3::new(24.0, 1.0, 24.0)),
+        );
+        let (char_body, _) = world.add_body_with_collider(
+            RigidBodyDesc::kinematic_position(Vec3::new(0.0, 1.0, 0.0)),
+            ColliderDesc::capsule_y(0.45, 0.35),
+        );
+        for i in 0..4 {
+            world.add_body_with_collider(
+                RigidBodyDesc::dynamic(Vec3::new(1.5 + i as f32 * 0.9, 1.2 + i as f32 * 0.6, 0.0)),
+                ColliderDesc::cuboid(Vec3::splat(0.5)),
+            );
+        }
+        let cfg = CharacterMoveConfig::default();
+        for step_idx in 0..120 {
+            let dir_x = if step_idx < 60 { 0.06 } else { -0.06 };
+            let _ = world.move_character(char_body, 1.0 / 60.0, Vec3::new(dir_x, -0.05, 0.01), &cfg);
+            world.sync_queries();
+            let _ = world.step(1.0 / 60.0);
+        }
+        assert!(world.body_transform(char_body).is_some());
     }
 
     #[test]
