@@ -117,6 +117,14 @@ pub struct SceneObjectMaterial {
     pub metallic: f32,
     pub roughness: f32,
     pub lod_bias: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    pub subsurface: f32,
+    pub transmission: f32,
+    pub anisotropy: f32,
+    pub foliage_wind_sway: f32,
+    pub detail_scale: f32,
+    pub detail_strength: f32,
 }
 
 impl Default for SceneObjectMaterial {
@@ -155,6 +163,14 @@ impl Default for SceneObjectMaterial {
             metallic: 0.05,
             roughness: 0.45,
             lod_bias: 1.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.1,
+            subsurface: 0.0,
+            transmission: 0.0,
+            anisotropy: 0.0,
+            foliage_wind_sway: 0.0,
+            detail_scale: 8.0,
+            detail_strength: 0.0,
         }
     }
 }
@@ -215,6 +231,8 @@ pub struct PbrMaterialUniform {
     pub uv_transform: [f32; 4],
     pub pbr_params: [f32; 4],
     pub channel_params: [f32; 4],
+    pub surface_ext: [f32; 4],
+    pub surface_ext2: [f32; 4],
 }
 
 impl Default for PbrMaterialUniform {
@@ -228,6 +246,8 @@ impl Default for PbrMaterialUniform {
             uv_transform: [1.0, 1.0, 0.0, 0.0],
             pbr_params: [1.0, 0.5, 0.0, 0.0],
             channel_params: [2.0, 1.0, 0.0, 0.0],
+            surface_ext: [0.0, 0.1, 0.0, 0.0],
+            surface_ext2: [0.0, 0.0, 8.0, 0.0],
         }
     }
 }
@@ -344,6 +364,18 @@ impl PbrMaterialUniform {
                 mat.roughness_channel.min(3) as f32,
                 compute_lod_bias_offset(mat.lod_bias),
                 0.0,
+            ],
+            surface_ext: [
+                mat.clearcoat.clamp(0.0, 1.0),
+                mat.clearcoat_roughness.clamp(0.04, 1.0),
+                mat.subsurface.clamp(0.0, 1.0),
+                mat.transmission.clamp(0.0, 1.0),
+            ],
+            surface_ext2: [
+                mat.anisotropy.clamp(-1.0, 1.0),
+                mat.foliage_wind_sway.clamp(0.0, 2.0),
+                mat.detail_scale.clamp(1.0, 64.0),
+                mat.detail_strength.clamp(0.0, 1.0),
             ],
         }
     }
@@ -1488,6 +1520,14 @@ struct MaterialDedupKey {
     unshaded: bool,
     vertex_color_use_as_albedo: bool,
     lod_bias: u32,
+    clearcoat: u32,
+    clearcoat_roughness: u32,
+    subsurface: u32,
+    transmission: u32,
+    anisotropy: u32,
+    foliage_wind_sway: u32,
+    detail_scale: u32,
+    detail_strength: u32,
 }
 
 impl MaterialDedupKey {
@@ -1523,6 +1563,14 @@ impl MaterialDedupKey {
             unshaded: mat.unshaded,
             vertex_color_use_as_albedo: mat.vertex_color_use_as_albedo,
             lod_bias: mat.lod_bias.to_bits(),
+            clearcoat: mat.clearcoat.to_bits(),
+            clearcoat_roughness: mat.clearcoat_roughness.to_bits(),
+            subsurface: mat.subsurface.to_bits(),
+            transmission: mat.transmission.to_bits(),
+            anisotropy: mat.anisotropy.to_bits(),
+            foliage_wind_sway: mat.foliage_wind_sway.to_bits(),
+            detail_scale: mat.detail_scale.to_bits(),
+            detail_strength: mat.detail_strength.to_bits(),
         }
     }
 }
@@ -3033,7 +3081,7 @@ impl VulkanLiveRenderer {
                 .binding(0)
                 .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                 .descriptor_count(1)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT),
+                .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(1)
                 .descriptor_type(vk::DescriptorType::SAMPLER)
@@ -9982,6 +10030,12 @@ impl VulkanLiveRenderer {
                 || mat.unshaded
                 || mat.vertex_color_use_as_albedo
                 || (mat.lod_bias - 1.0).abs() > 1e-4
+                || mat.clearcoat > 1e-4
+                || mat.subsurface > 1e-4
+                || mat.transmission > 1e-4
+                || mat.anisotropy.abs() > 1e-4
+                || mat.foliage_wind_sway > 1e-4
+                || mat.detail_strength > 1e-4
         });
         if !needs_custom {
             return 0;
@@ -12155,6 +12209,12 @@ fn should_use_object_batches(params: &LiveSceneParams) -> bool {
             || mat.unshaded
             || mat.vertex_color_use_as_albedo
             || (mat.lod_bias - 1.0).abs() > 1e-4
+            || mat.clearcoat > 1e-4
+            || mat.subsurface > 1e-4
+            || mat.transmission > 1e-4
+            || mat.anisotropy.abs() > 1e-4
+            || mat.foliage_wind_sway > 1e-4
+            || mat.detail_strength > 1e-4
     }) || !params.object_overlay_materials.is_empty()
 }
 
@@ -15959,7 +16019,7 @@ mod tests {
 
     #[test]
     fn material_uniform_alignment_and_scene_draw_batches_match_objects() {
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 160);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
 
         let def_mat = super::SceneObjectMaterial::default();
@@ -16426,7 +16486,7 @@ mod tests {
         assert!(std::mem::size_of::<super::ObjectPushConstants>() <= 128);
         assert_eq!(std::mem::size_of::<super::OutlinePushConstants>(), 80);
         assert_eq!(std::mem::size_of::<super::ParticleUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 160);
         assert_eq!(super::DEBUG_LINE_MAX_VERTICES, 32768);
 
         let mat_default = super::SceneObjectMaterial::default();
@@ -16620,7 +16680,7 @@ mod tests {
 
     #[test]
     fn task4_material_uniform_std140_and_cull_mode_behavior() {
-        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 128);
+        assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>(), 160);
         assert_eq!(std::mem::size_of::<super::PbrMaterialUniform>() % 16, 0);
         assert!(std::mem::size_of::<super::PbrMaterialUniform>() <= super::MATERIAL_UBO_STRIDE);
 
@@ -16631,6 +16691,14 @@ mod tests {
         mat.specular = 0.75;
         mat.unshaded = true;
         mat.vertex_color_use_as_albedo = true;
+        mat.clearcoat = 0.85;
+        mat.clearcoat_roughness = 0.08;
+        mat.subsurface = 0.35;
+        mat.transmission = 0.2;
+        mat.anisotropy = 0.6;
+        mat.foliage_wind_sway = 0.4;
+        mat.detail_scale = 16.0;
+        mat.detail_strength = 0.5;
         mat.metallic_path = Some("tex/metal.png".to_string());
         mat.metallic_channel = 0;
         mat.roughness_path = Some("tex/rough.png".to_string());
@@ -16642,6 +16710,8 @@ mod tests {
         );
         assert_eq!(u.uv_transform, [3.0, 2.0, 0.25, -0.5]);
         assert_eq!(u.pbr_params, [2.5, 0.75, 1.0, 1.0]);
+        assert_eq!(u.surface_ext, [0.85, 0.08, 0.35, 0.2]);
+        assert_eq!(u.surface_ext2, [0.6, 0.4, 16.0, 0.5]);
         assert_eq!(u.channel_params, [0.0, 3.0, 0.0, 0.0]);
         assert!((u.ao_params[2] - 1.0).abs() < 1e-6);
         assert!((u.ao_params[3] - 1.0).abs() < 1e-6);

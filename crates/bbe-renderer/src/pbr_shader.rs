@@ -241,6 +241,8 @@ struct MaterialUniform {
     uv_transform: vec4<f32>,
     pbr_params: vec4<f32>,
     channel_params: vec4<f32>,
+    surface_ext: vec4<f32>,
+    surface_ext2: vec4<f32>,
 };
 
 var<immediate> pc: ObjectPushConstants;
@@ -838,6 +840,8 @@ struct MaterialUniform {
     uv_transform: vec4<f32>,
     pbr_params: vec4<f32>,
     channel_params: vec4<f32>,
+    surface_ext: vec4<f32>,
+    surface_ext2: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -953,6 +957,18 @@ fn vs_pbr(
         let dhdz = (cos(p1) * 0.5 * 0.45 + cos(p2) * 0.35 * 1.15 + cos(p3) * 0.15 * 1.75) * wave_amp;
         world_pos.y = world_pos.y + wh;
         n_vs = normalize(vec3<f32>(-dhdx, 1.0, -dhdz));
+    }
+    let sway_amp = material.surface_ext2.y;
+    if (sway_amp > 0.0001) {
+        let t_wind = scene.post_params_d.w * 2.4;
+        let h_w = clamp(pos.y + 0.5, 0.0, 2.0);
+        let bend = h_w * h_w * sway_amp * 0.14;
+        let gust = sin(world_pos.x * 0.65 + world_pos.z * 0.45 + t_wind) * 0.7
+            + sin(world_pos.x * 1.9 - world_pos.z * 1.4 + t_wind * 2.15) * 0.3;
+        let cross_gust = cos(world_pos.z * 0.75 - world_pos.x * 0.35 + t_wind * 1.35) * 0.55;
+        world_pos.x = world_pos.x + gust * bend;
+        world_pos.z = world_pos.z + cross_gust * bend;
+        world_pos.y = world_pos.y - abs(gust) * bend * 0.18;
     }
     out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
@@ -1417,6 +1433,25 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
 
+    let clearcoat = clamp(material.surface_ext.x, 0.0, 1.0);
+    let cc_rough = clamp(material.surface_ext.y, 0.04, 1.0);
+    let subsurface = clamp(material.surface_ext.z, 0.0, 1.0);
+    let transmission = clamp(material.surface_ext.w, 0.0, 1.0);
+    let aniso = clamp(material.surface_ext2.x, -1.0, 1.0);
+    let detail_scale = clamp(material.surface_ext2.z, 1.0, 64.0);
+    let detail_strength = clamp(material.surface_ext2.w, 0.0, 1.0);
+
+    if (detail_strength > 0.001) {
+        let duv = mat_uv * detail_scale;
+        let gx = sin(duv.x * 12.9898 + duv.y * 4.1414) * cos(duv.y * 9.317 - duv.x * 3.713);
+        let gy = cos(duv.x * 7.8233 - duv.y * 11.421) * sin(duv.x * 5.193 + duv.y * 8.617);
+        let up_det = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+        let t_det = normalize(cross(up_det, n));
+        let b_det = cross(n, t_det);
+        n = normalize(n + (t_det * gx + b_det * gy) * (detail_strength * 0.16));
+        rough = clamp(rough + (gx * gy) * (detail_strength * 0.12), 0.04, 1.0);
+    }
+
     let a = rough * rough;
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_l = max(dot(n, l), 0.0);
@@ -1427,26 +1462,54 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let dfg = textureSampleLevel(dfg_lut_tex, dfg_lut_sampler, dfg_uv, 0.0).rg;
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
 
-    let diff_base = albedo * ((1.0 - metal) * 0.31830989);
+    let trans_w = transmission * (1.0 - metal);
+    let diff_base = albedo * ((1.0 - metal) * (1.0 - trans_w) * 0.31830989);
     var direct = vec3<f32>(0.0);
     var sun_shadow = 1.0;
     if (max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
+        let sun_radiance = scene.sun_color.xyz * 4.2;
         if (n_dot_l > 0.0) {
             let h = normalize(v + l);
             let n_dot_h = max(dot(n, h), 0.0);
             let v_dot_h = max(dot(v, h), 0.0);
-            let d = d_ggx(n_dot_h, a);
+            var d = d_ggx(n_dot_h, a);
+            if (abs(aniso) > 0.001) {
+                let up_a = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+                let t_a = normalize(cross(up_a, n));
+                let b_a = cross(n, t_a);
+                let at = max(a * (1.0 + aniso), 0.004);
+                let ab = max(a * (1.0 - aniso), 0.004);
+                let th = dot(t_a, h);
+                let bh = dot(b_a, h);
+                let denom_a = (th * th) / (at * at) + (bh * bh) / (ab * ab) + n_dot_h * n_dot_h;
+                d = 1.0 / (3.14159265 * at * ab * denom_a * denom_a + 1e-5);
+            }
             let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
             let f = f_schlick(v_dot_h, f0);
             let spec_direct = (d * vis) * f * energy_comp;
             let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
+            var brdf_sun = diff_direct + spec_direct;
+            if (clearcoat > 0.001) {
+                let cc_a = cc_rough * cc_rough;
+                let cc_d = d_ggx(n_dot_h, cc_a);
+                let cc_vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, cc_a);
+                let cc_f = f_schlick(v_dot_h, vec3<f32>(0.04)).x * clearcoat;
+                brdf_sun = brdf_sun * (1.0 - cc_f) + vec3<f32>(cc_d * cc_vis * cc_f);
+            }
             if (receive_shadows) {
                 sun_shadow = sample_shadow(in.world_pos, n_geom, l);
             }
-            let sun_radiance = scene.sun_color.xyz * 4.2;
-            direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * sun_shadow));
+            direct = brdf_sun * (sun_radiance * (n_dot_l * sun_shadow));
         } else if (receive_shadows) {
             sun_shadow = 0.0;
+        }
+        if (subsurface > 0.001) {
+            let wrap_ndl = clamp((dot(n, l) + 0.45) / 1.45, 0.0, 1.0);
+            let back_l = normalize(l + n * 0.35);
+            let back_v = pow(clamp(dot(v, -back_l), 0.0, 1.0), 3.0);
+            let sss_tint = mix(albedo, albedo * vec3<f32>(1.15, 0.72, 0.55), 0.35);
+            let sss_term = sss_tint * ((wrap_ndl * 0.35 + back_v * 0.85) * subsurface * (1.0 - metal));
+            direct = direct + sss_term * (sun_radiance * mix(0.35, 1.0, sun_shadow));
         }
     }
 
@@ -1682,7 +1745,20 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
 
-    let r_dir = reflect(-v, n);
+    var n_refl = n;
+    if (abs(aniso) > 0.001) {
+        let up_ar = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+        let t_ar = normalize(cross(up_ar, n));
+        let b_ar = cross(n, t_ar);
+        let aniso_dir = select(t_ar, b_ar, aniso >= 0.0);
+        let aniso_t = cross(aniso_dir, v);
+        let aniso_n = cross(aniso_t, aniso_dir);
+        let aniso_n_len2 = dot(aniso_n, aniso_n);
+        if (aniso_n_len2 > 1e-6) {
+            n_refl = normalize(mix(n, aniso_n * inverseSqrt(aniso_n_len2), abs(aniso) * 0.55));
+        }
+    }
+    let r_dir = reflect(-v, n_refl);
     var prefiltered = max(
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
@@ -1755,9 +1831,29 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let horizon_occ = horiz_r * horiz_r;
     var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
-    let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
+    var diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
+    if (trans_w > 0.001) {
+        let refr_dir = refract(-v, n, 0.6667);
+        let refr_len2 = dot(refr_dir, refr_dir);
+        let safe_refr = select(-v, refr_dir * inverseSqrt(max(refr_len2, 1e-6)), refr_len2 > 1e-4);
+        let refr_env = max(
+            textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(safe_refr), rough * 4.0).rgb,
+            vec3<f32>(0.0),
+        );
+        let trans_col = refr_env * mix(vec3<f32>(1.0), albedo, 0.65) * (vec3<f32>(1.0) - f_env);
+        diff_ibl = mix(diff_ibl, trans_col, trans_w);
+    }
 
-    let ibl = diff_ibl + spec_ibl;
+    var ibl = diff_ibl + spec_ibl;
+    if (clearcoat > 0.001) {
+        let cc_f_env = (0.04 + 0.96 * grazing_fresnel) * clearcoat;
+        let cc_r = reflect(-v, n);
+        let cc_env = max(
+            textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(cc_r), cc_rough * 4.0).rgb,
+            vec3<f32>(0.0),
+        );
+        ibl = ibl * (1.0 - cc_f_env) + cc_env * (cc_f_env * spec_occ * horizon_occ);
+    }
     var color = (direct + ibl) * 0.95 + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
@@ -1893,6 +1989,8 @@ struct MaterialUniform {
     uv_transform: vec4<f32>,
     pbr_params: vec4<f32>,
     channel_params: vec4<f32>,
+    surface_ext: vec4<f32>,
+    surface_ext2: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -2130,6 +2228,8 @@ struct MaterialUniform {
     uv_transform: vec4<f32>,
     pbr_params: vec4<f32>,
     channel_params: vec4<f32>,
+    surface_ext: vec4<f32>,
+    surface_ext2: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -2274,7 +2374,19 @@ fn vs_pbr_skinned(
 ) -> VsOut {
     var out: VsOut;
     let sk = skin_vertex(pos, normal, pc.skin_params, joints, weights);
-    let world_pos = (pc.model * vec4<f32>(sk.pos, 1.0)).xyz;
+    var world_pos = (pc.model * vec4<f32>(sk.pos, 1.0)).xyz;
+    let sway_amp = material.surface_ext2.y;
+    if (sway_amp > 0.0001) {
+        let t_wind = scene.post_params_d.w * 2.4;
+        let h_w = clamp(sk.pos.y + 0.5, 0.0, 2.0);
+        let bend = h_w * h_w * sway_amp * 0.14;
+        let gust = sin(world_pos.x * 0.65 + world_pos.z * 0.45 + t_wind) * 0.7
+            + sin(world_pos.x * 1.9 - world_pos.z * 1.4 + t_wind * 2.15) * 0.3;
+        let cross_gust = cos(world_pos.z * 0.75 - world_pos.x * 0.35 + t_wind * 1.35) * 0.55;
+        world_pos.x = world_pos.x + gust * bend;
+        world_pos.z = world_pos.z + cross_gust * bend;
+        world_pos.y = world_pos.y - abs(gust) * bend * 0.18;
+    }
     let c0 = pc.model[0].xyz;
     let c1 = pc.model[1].xyz;
     let c2 = pc.model[2].xyz;
@@ -2741,6 +2853,25 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
 
+    let clearcoat = clamp(material.surface_ext.x, 0.0, 1.0);
+    let cc_rough = clamp(material.surface_ext.y, 0.04, 1.0);
+    let subsurface = clamp(material.surface_ext.z, 0.0, 1.0);
+    let transmission = clamp(material.surface_ext.w, 0.0, 1.0);
+    let aniso = clamp(material.surface_ext2.x, -1.0, 1.0);
+    let detail_scale = clamp(material.surface_ext2.z, 1.0, 64.0);
+    let detail_strength = clamp(material.surface_ext2.w, 0.0, 1.0);
+
+    if (detail_strength > 0.001) {
+        let duv = mat_uv * detail_scale;
+        let gx = sin(duv.x * 12.9898 + duv.y * 4.1414) * cos(duv.y * 9.317 - duv.x * 3.713);
+        let gy = cos(duv.x * 7.8233 - duv.y * 11.421) * sin(duv.x * 5.193 + duv.y * 8.617);
+        let up_det = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+        let t_det = normalize(cross(up_det, n));
+        let b_det = cross(n, t_det);
+        n = normalize(n + (t_det * gx + b_det * gy) * (detail_strength * 0.16));
+        rough = clamp(rough + (gx * gy) * (detail_strength * 0.12), 0.04, 1.0);
+    }
+
     let a = rough * rough;
     let n_dot_v = max(dot(n, v), 1e-4);
     let n_dot_l = max(dot(n, l), 0.0);
@@ -2751,26 +2882,54 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let dfg = textureSampleLevel(dfg_lut_tex, dfg_lut_sampler, dfg_uv, 0.0).rg;
     let energy_comp = vec3<f32>(1.0) + f0 * (1.0 / max(dfg.x + dfg.y, 1e-4) - 1.0);
 
-    let diff_base = albedo * ((1.0 - metal) * 0.31830989);
+    let trans_w = transmission * (1.0 - metal);
+    let diff_base = albedo * ((1.0 - metal) * (1.0 - trans_w) * 0.31830989);
     var direct = vec3<f32>(0.0);
     var sun_shadow = 1.0;
     if (max(scene.sun_color.x, max(scene.sun_color.y, scene.sun_color.z)) > 1e-4) {
+        let sun_radiance = scene.sun_color.xyz * 4.2;
         if (n_dot_l > 0.0) {
             let h = normalize(v + l);
             let n_dot_h = max(dot(n, h), 0.0);
             let v_dot_h = max(dot(v, h), 0.0);
-            let d = d_ggx(n_dot_h, a);
+            var d = d_ggx(n_dot_h, a);
+            if (abs(aniso) > 0.001) {
+                let up_a = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+                let t_a = normalize(cross(up_a, n));
+                let b_a = cross(n, t_a);
+                let at = max(a * (1.0 + aniso), 0.004);
+                let ab = max(a * (1.0 - aniso), 0.004);
+                let th = dot(t_a, h);
+                let bh = dot(b_a, h);
+                let denom_a = (th * th) / (at * at) + (bh * bh) / (ab * ab) + n_dot_h * n_dot_h;
+                d = 1.0 / (3.14159265 * at * ab * denom_a * denom_a + 1e-5);
+            }
             let vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, a);
             let f = f_schlick(v_dot_h, f0);
             let spec_direct = (d * vis) * f * energy_comp;
             let diff_direct = (vec3<f32>(1.0) - f) * diff_base;
+            var brdf_sun = diff_direct + spec_direct;
+            if (clearcoat > 0.001) {
+                let cc_a = cc_rough * cc_rough;
+                let cc_d = d_ggx(n_dot_h, cc_a);
+                let cc_vis = v_smith_ggx_correlated(n_dot_v, n_dot_l, cc_a);
+                let cc_f = f_schlick(v_dot_h, vec3<f32>(0.04)).x * clearcoat;
+                brdf_sun = brdf_sun * (1.0 - cc_f) + vec3<f32>(cc_d * cc_vis * cc_f);
+            }
             if (receive_shadows) {
                 sun_shadow = sample_shadow(in.world_pos, n_geom, l);
             }
-            let sun_radiance = scene.sun_color.xyz * 4.2;
-            direct = (diff_direct + spec_direct) * (sun_radiance * (n_dot_l * sun_shadow));
+            direct = brdf_sun * (sun_radiance * (n_dot_l * sun_shadow));
         } else if (receive_shadows) {
             sun_shadow = 0.0;
+        }
+        if (subsurface > 0.001) {
+            let wrap_ndl = clamp((dot(n, l) + 0.45) / 1.45, 0.0, 1.0);
+            let back_l = normalize(l + n * 0.35);
+            let back_v = pow(clamp(dot(v, -back_l), 0.0, 1.0), 3.0);
+            let sss_tint = mix(albedo, albedo * vec3<f32>(1.15, 0.72, 0.55), 0.35);
+            let sss_term = sss_tint * ((wrap_ndl * 0.35 + back_v * 0.85) * subsurface * (1.0 - metal));
+            direct = direct + sss_term * (sun_radiance * mix(0.35, 1.0, sun_shadow));
         }
     }
 
@@ -3006,7 +3165,20 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
         }
     }
 
-    let r_dir = reflect(-v, n);
+    var n_refl = n;
+    if (abs(aniso) > 0.001) {
+        let up_ar = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+        let t_ar = normalize(cross(up_ar, n));
+        let b_ar = cross(n, t_ar);
+        let aniso_dir = select(t_ar, b_ar, aniso >= 0.0);
+        let aniso_t = cross(aniso_dir, v);
+        let aniso_n = cross(aniso_t, aniso_dir);
+        let aniso_n_len2 = dot(aniso_n, aniso_n);
+        if (aniso_n_len2 > 1e-6) {
+            n_refl = normalize(mix(n, aniso_n * inverseSqrt(aniso_n_len2), abs(aniso) * 0.55));
+        }
+    }
+    let r_dir = reflect(-v, n_refl);
     var prefiltered = max(
         textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(r_dir), rough * 4.0).rgb,
         vec3<f32>(0.0),
@@ -3079,9 +3251,29 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let horizon_occ = horiz_r * horiz_r;
     var spec_ibl = prefiltered * f_env * energy_comp * (spec_occ * horizon_occ);
     let kd_ibl = (vec3<f32>(1.0) - f_env) * (1.0 - metal);
-    let diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
+    var diff_ibl = kd_ibl * (albedo * 0.31830989) * irradiance * mat_ao;
+    if (trans_w > 0.001) {
+        let refr_dir = refract(-v, n, 0.6667);
+        let refr_len2 = dot(refr_dir, refr_dir);
+        let safe_refr = select(-v, refr_dir * inverseSqrt(max(refr_len2, 1e-6)), refr_len2 > 1e-4);
+        let refr_env = max(
+            textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(safe_refr), rough * 4.0).rgb,
+            vec3<f32>(0.0),
+        );
+        let trans_col = refr_env * mix(vec3<f32>(1.0), albedo, 0.65) * (vec3<f32>(1.0) - f_env);
+        diff_ibl = mix(diff_ibl, trans_col, trans_w);
+    }
 
-    let ibl = diff_ibl + spec_ibl;
+    var ibl = diff_ibl + spec_ibl;
+    if (clearcoat > 0.001) {
+        let cc_f_env = (0.04 + 0.96 * grazing_fresnel) * clearcoat;
+        let cc_r = reflect(-v, n);
+        let cc_env = max(
+            textureSampleLevel(sky_env_tex, sky_env_sampler, dir_to_oct_uv(cc_r), cc_rough * 4.0).rgb,
+            vec3<f32>(0.0),
+        );
+        ibl = ibl * (1.0 - cc_f_env) + cc_env * (cc_f_env * spec_occ * horizon_occ);
+    }
     var color = (direct + ibl) * 0.95 + emission;
     if (scene.fog_color_density.w > 0.00001) {
         let fog_t = clamp(1.0 - exp(-cam_dist * scene.fog_color_density.w), 0.0, 1.0);
@@ -3396,6 +3588,8 @@ struct MaterialUniform {
     uv_transform: vec4<f32>,
     pbr_params: vec4<f32>,
     channel_params: vec4<f32>,
+    surface_ext: vec4<f32>,
+    surface_ext2: vec4<f32>,
 };
 
 var<immediate> pc: ObjectPushConstants;
@@ -3680,6 +3874,8 @@ struct MaterialUniform {
     uv_transform: vec4<f32>,
     pbr_params: vec4<f32>,
     channel_params: vec4<f32>,
+    surface_ext: vec4<f32>,
+    surface_ext2: vec4<f32>,
 };
 
 @group(0) @binding(0)

@@ -296,6 +296,14 @@ fn default_alpha_cutoff() -> f32 {
     0.5
 }
 
+fn default_clearcoat_roughness() -> f32 {
+    0.1
+}
+
+fn default_detail_scale() -> f32 {
+    8.0
+}
+
 fn default_ao_strength() -> f32 {
     1.0
 }
@@ -486,6 +494,14 @@ struct MaterialPropsSerde {
     specular: f32,
     shading_mode: ShadingMode,
     vertex_color_use_as_albedo: bool,
+    clearcoat: f32,
+    clearcoat_roughness: f32,
+    subsurface: f32,
+    transmission: f32,
+    anisotropy: f32,
+    foliage_wind_sway: f32,
+    detail_scale: f32,
+    detail_strength: f32,
 }
 
 impl Default for MaterialPropsSerde {
@@ -523,6 +539,14 @@ impl Default for MaterialPropsSerde {
             specular: d.specular,
             shading_mode: d.shading_mode,
             vertex_color_use_as_albedo: d.vertex_color_use_as_albedo,
+            clearcoat: d.clearcoat,
+            clearcoat_roughness: d.clearcoat_roughness,
+            subsurface: d.subsurface,
+            transmission: d.transmission,
+            anisotropy: d.anisotropy,
+            foliage_wind_sway: d.foliage_wind_sway,
+            detail_scale: d.detail_scale,
+            detail_strength: d.detail_strength,
         }
     }
 }
@@ -596,8 +620,132 @@ pub struct MaterialProps {
     pub shading_mode: ShadingMode,
     #[serde(default, skip_serializing_if = "is_false")]
     pub vertex_color_use_as_albedo: bool,
+    #[serde(default)]
+    pub clearcoat: f32,
+    #[serde(default = "default_clearcoat_roughness")]
+    pub clearcoat_roughness: f32,
+    #[serde(default)]
+    pub subsurface: f32,
+    #[serde(default)]
+    pub transmission: f32,
+    #[serde(default)]
+    pub anisotropy: f32,
+    #[serde(default)]
+    pub foliage_wind_sway: f32,
+    #[serde(default = "default_detail_scale")]
+    pub detail_scale: f32,
+    #[serde(default)]
+    pub detail_strength: f32,
     #[serde(skip)]
     pub(crate) cull_mode_unspecified: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PbrSurfacePreset {
+    CarPaint,
+    Glass,
+    SkinWax,
+    BrushedMetal,
+    FoliageCutout,
+}
+
+impl PbrSurfacePreset {
+    pub const ALL: [Self; 5] = [
+        Self::CarPaint,
+        Self::Glass,
+        Self::SkinWax,
+        Self::BrushedMetal,
+        Self::FoliageCutout,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CarPaint => "Car Paint",
+            Self::Glass => "Glass",
+            Self::SkinWax => "Skin/Wax",
+            Self::BrushedMetal => "Brushed",
+            Self::FoliageCutout => "Foliage",
+        }
+    }
+}
+
+impl MaterialProps {
+    pub fn apply_surface_preset(&mut self, preset: PbrSurfacePreset) {
+        match preset {
+            PbrSurfacePreset::CarPaint => {
+                self.metallic = 0.72;
+                self.roughness = 0.24;
+                self.opacity = 1.0;
+                self.alpha_mode = 0;
+                self.clearcoat = 1.0;
+                self.clearcoat_roughness = 0.06;
+                self.subsurface = 0.0;
+                self.transmission = 0.0;
+                self.anisotropy = 0.0;
+                self.foliage_wind_sway = 0.0;
+                self.detail_scale = 24.0;
+                self.detail_strength = 0.14;
+            }
+            PbrSurfacePreset::Glass => {
+                self.metallic = 0.0;
+                self.roughness = 0.06;
+                self.opacity = 0.28;
+                self.alpha_mode = 2;
+                self.clearcoat = 0.65;
+                self.clearcoat_roughness = 0.04;
+                self.subsurface = 0.0;
+                self.transmission = 0.92;
+                self.anisotropy = 0.0;
+                self.foliage_wind_sway = 0.0;
+                self.detail_strength = 0.0;
+            }
+            PbrSurfacePreset::SkinWax => {
+                self.metallic = 0.0;
+                self.roughness = 0.42;
+                self.opacity = 1.0;
+                self.alpha_mode = 0;
+                self.clearcoat = 0.12;
+                self.clearcoat_roughness = 0.28;
+                self.subsurface = 0.75;
+                self.transmission = 0.0;
+                self.anisotropy = 0.0;
+                self.foliage_wind_sway = 0.0;
+                self.detail_scale = 32.0;
+                self.detail_strength = 0.12;
+            }
+            PbrSurfacePreset::BrushedMetal => {
+                self.metallic = 0.96;
+                self.roughness = 0.28;
+                self.opacity = 1.0;
+                self.alpha_mode = 0;
+                self.clearcoat = 0.0;
+                self.clearcoat_roughness = 0.1;
+                self.subsurface = 0.0;
+                self.transmission = 0.0;
+                self.anisotropy = 0.78;
+                self.foliage_wind_sway = 0.0;
+                self.detail_scale = 40.0;
+                self.detail_strength = 0.22;
+            }
+            PbrSurfacePreset::FoliageCutout => {
+                self.metallic = 0.0;
+                self.roughness = 0.58;
+                self.opacity = 1.0;
+                self.alpha_mode = 1;
+                self.alpha_cutoff = 0.45;
+                self.cull_mode = CullMode::Disabled;
+                self.double_sided = true;
+                self.clearcoat = 0.08;
+                self.clearcoat_roughness = 0.35;
+                self.subsurface = 0.55;
+                self.transmission = 0.0;
+                self.anisotropy = 0.0;
+                self.foliage_wind_sway = 0.65;
+                self.detail_scale = 16.0;
+                self.detail_strength = 0.14;
+            }
+        }
+    }
 }
 
 impl From<MaterialPropsSerde> for MaterialProps {
@@ -641,6 +789,14 @@ impl From<MaterialPropsSerde> for MaterialProps {
             specular: raw.specular,
             shading_mode: raw.shading_mode,
             vertex_color_use_as_albedo: raw.vertex_color_use_as_albedo,
+            clearcoat: raw.clearcoat,
+            clearcoat_roughness: raw.clearcoat_roughness,
+            subsurface: raw.subsurface,
+            transmission: raw.transmission,
+            anisotropy: raw.anisotropy,
+            foliage_wind_sway: raw.foliage_wind_sway,
+            detail_scale: raw.detail_scale,
+            detail_strength: raw.detail_strength,
             cull_mode_unspecified,
         }
     }
@@ -680,6 +836,14 @@ impl Default for MaterialProps {
             specular: default_specular(),
             shading_mode: ShadingMode::PerPixel,
             vertex_color_use_as_albedo: false,
+            clearcoat: 0.0,
+            clearcoat_roughness: default_clearcoat_roughness(),
+            subsurface: 0.0,
+            transmission: 0.0,
+            anisotropy: 0.0,
+            foliage_wind_sway: 0.0,
+            detail_scale: default_detail_scale(),
+            detail_strength: 0.0,
             cull_mode_unspecified: false,
         }
     }
@@ -2489,6 +2653,14 @@ fn sanitize_material_props(m: &mut MaterialProps) {
     sanitize_f32_slice(&mut m.uv_offset, 0.0);
     sanitize_f32(&mut m.normal_scale, 1.0);
     sanitize_f32(&mut m.specular, 0.5);
+    sanitize_f32(&mut m.clearcoat, 0.0);
+    sanitize_f32(&mut m.clearcoat_roughness, 0.1);
+    sanitize_f32(&mut m.subsurface, 0.0);
+    sanitize_f32(&mut m.transmission, 0.0);
+    sanitize_f32(&mut m.anisotropy, 0.0);
+    sanitize_f32(&mut m.foliage_wind_sway, 0.0);
+    sanitize_f32(&mut m.detail_scale, 8.0);
+    sanitize_f32(&mut m.detail_strength, 0.0);
 }
 
 impl SceneNode {
@@ -7499,4 +7671,45 @@ mod wave1d_tests {
         assert!((p_cubic[1] - 1.0).abs() < 1e-5);
     }
 
+
+    #[test]
+    fn pbr_surface_presets_and_depth_fields_roundtrip_and_sanitize() {
+        for preset in PbrSurfacePreset::ALL {
+            let mut m = MaterialProps::default();
+            m.apply_surface_preset(preset);
+            let json = serde_json::to_string(&m).expect("serialize");
+            let back: MaterialProps = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(m, back);
+        }
+        let mut foliage = MaterialProps::default();
+        foliage.apply_surface_preset(PbrSurfacePreset::FoliageCutout);
+        assert_eq!(foliage.alpha_mode, 1);
+        assert!(foliage.foliage_wind_sway > 0.5);
+        assert!(foliage.subsurface > 0.4);
+        assert_eq!(foliage.cull_mode, CullMode::Disabled);
+
+        let mut glass = MaterialProps::default();
+        glass.apply_surface_preset(PbrSurfacePreset::Glass);
+        assert!(glass.transmission > 0.8);
+        assert_eq!(glass.alpha_mode, 2);
+
+        let mut node = SceneNode::new(1, None, NodeKind::Cube, "Probe");
+        node.material.clearcoat = f32::NAN;
+        node.material.clearcoat_roughness = f32::INFINITY;
+        node.material.subsurface = f32::NAN;
+        node.material.transmission = f32::NEG_INFINITY;
+        node.material.anisotropy = f32::NAN;
+        node.material.foliage_wind_sway = f32::NAN;
+        node.material.detail_scale = f32::NAN;
+        node.material.detail_strength = f32::NAN;
+        node.sanitize_non_finite_floats();
+        assert_eq!(node.material.clearcoat, 0.0);
+        assert_eq!(node.material.clearcoat_roughness, 0.1);
+        assert_eq!(node.material.subsurface, 0.0);
+        assert_eq!(node.material.transmission, 0.0);
+        assert_eq!(node.material.anisotropy, 0.0);
+        assert_eq!(node.material.foliage_wind_sway, 0.0);
+        assert_eq!(node.material.detail_scale, 8.0);
+        assert_eq!(node.material.detail_strength, 0.0);
+    }
 }

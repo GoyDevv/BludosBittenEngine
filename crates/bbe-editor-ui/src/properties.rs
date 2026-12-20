@@ -1711,6 +1711,53 @@ pub fn render_properties_card_with_all_assets(
                                                         "",
                                                     ));
                                                 }
+                                                let depth_filter_hit = !filter.is_empty()
+                                                    && (matches_filter(&filter, "Surface Depth")
+                                                        || matches_filter(&filter, "Surface Preset")
+                                                        || matches_filter(&filter, "Clearcoat")
+                                                        || matches_filter(&filter, "Subsurface")
+                                                        || matches_filter(&filter, "Transmission")
+                                                        || matches_filter(&filter, "Anisotropy")
+                                                        || matches_filter(&filter, "Wind Sway")
+                                                        || matches_filter(&filter, "Foliage")
+                                                        || matches_filter(&filter, "Detail")
+                                                        || matches_filter(&filter, "Glass"));
+                                                if filter.is_empty() || depth_filter_hit {
+                                                    let depth_active = node.material.clearcoat > 1e-4
+                                                        || node.material.subsurface > 1e-4
+                                                        || node.material.transmission > 1e-4
+                                                        || node.material.anisotropy.abs() > 1e-4
+                                                        || node.material.foliage_wind_sway > 1e-4
+                                                        || node.material.detail_strength > 1e-4;
+                                                    egui::CollapsingHeader::new("Surface Depth")
+                                                        .id_salt(("mat_surface_depth", sel_id))
+                                                        .default_open(depth_active || depth_filter_hit)
+                                                        .show(ui, |ui| {
+                                                            kv_row(ui, split_x, "Preset", |ui| {
+                                                                ui.horizontal_wrapped(|ui| {
+                                                                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                                                                    for preset in crate::model::PbrSurfacePreset::ALL {
+                                                                        if ui.small_button(preset.label()).clicked() {
+                                                                            node.material.apply_surface_preset(preset);
+                                                                            t.mark_discrete();
+                                                                        }
+                                                                    }
+                                                                });
+                                                            });
+                                                            t.merge(fx_slider(ui, split_x, "Clearcoat", &mut node.material.clearcoat, 0.0..=1.0));
+                                                            if node.material.clearcoat > 0.001 {
+                                                                t.merge(fx_slider(ui, split_x, "Coat Roughness", &mut node.material.clearcoat_roughness, 0.04..=1.0));
+                                                            }
+                                                            t.merge(fx_slider(ui, split_x, "Subsurface", &mut node.material.subsurface, 0.0..=1.0));
+                                                            t.merge(fx_slider(ui, split_x, "Transmission", &mut node.material.transmission, 0.0..=1.0));
+                                                            t.merge(fx_slider(ui, split_x, "Anisotropy", &mut node.material.anisotropy, -1.0..=1.0));
+                                                            t.merge(fx_slider(ui, split_x, "Wind Sway", &mut node.material.foliage_wind_sway, 0.0..=2.0));
+                                                            t.merge(fx_slider(ui, split_x, "Detail Strength", &mut node.material.detail_strength, 0.0..=1.0));
+                                                            if node.material.detail_strength > 0.001 {
+                                                                t.merge(kv_drag_row(ui, split_x, "Detail Scale", &mut node.material.detail_scale, 1.0..=64.0, 0.5, 1, ""));
+                                                            }
+                                                        });
+                                                }
                                                 if matches_filter(&filter, "Shading Mode")
                                                     || matches_filter(&filter, "Unshaded")
                                                 {
@@ -8021,6 +8068,40 @@ fn render_inline_material_editor(
     ) {
         t.mark_discrete();
     }
+    let depth_active = mat.clearcoat > 1e-4
+        || mat.subsurface > 1e-4
+        || mat.transmission > 1e-4
+        || mat.anisotropy.abs() > 1e-4
+        || mat.foliage_wind_sway > 1e-4
+        || mat.detail_strength > 1e-4;
+    egui::CollapsingHeader::new("Surface Depth")
+        .id_salt((id_prefix, "surface_depth", sel_id))
+        .default_open(depth_active)
+        .show(ui, |ui| {
+            kv_row(ui, split_x, "Preset", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                    for preset in crate::model::PbrSurfacePreset::ALL {
+                        if ui.small_button(preset.label()).clicked() {
+                            mat.apply_surface_preset(preset);
+                            t.mark_discrete();
+                        }
+                    }
+                });
+            });
+            t.merge(fx_slider(ui, split_x, "Clearcoat", &mut mat.clearcoat, 0.0..=1.0));
+            if mat.clearcoat > 0.001 {
+                t.merge(fx_slider(ui, split_x, "Coat Roughness", &mut mat.clearcoat_roughness, 0.04..=1.0));
+            }
+            t.merge(fx_slider(ui, split_x, "Subsurface", &mut mat.subsurface, 0.0..=1.0));
+            t.merge(fx_slider(ui, split_x, "Transmission", &mut mat.transmission, 0.0..=1.0));
+            t.merge(fx_slider(ui, split_x, "Anisotropy", &mut mat.anisotropy, -1.0..=1.0));
+            t.merge(fx_slider(ui, split_x, "Wind Sway", &mut mat.foliage_wind_sway, 0.0..=2.0));
+            t.merge(fx_slider(ui, split_x, "Detail Strength", &mut mat.detail_strength, 0.0..=1.0));
+            if mat.detail_strength > 0.001 {
+                t.merge(kv_drag_row(ui, split_x, "Detail Scale", &mut mat.detail_scale, 1.0..=64.0, 0.5, 1, ""));
+            }
+        });
     t
 }
 

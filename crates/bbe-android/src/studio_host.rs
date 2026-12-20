@@ -2911,7 +2911,13 @@ impl StudioHost {
                 || (specular - 0.5).abs() > 1e-4
                 || unshaded
                 || mat.vertex_color_use_as_albedo
-                || (clamped_lod_bias - 1.0).abs() > 1e-4;
+                || (clamped_lod_bias - 1.0).abs() > 1e-4
+                || mat.clearcoat > 1e-4
+                || mat.subsurface > 1e-4
+                || mat.transmission > 1e-4
+                || mat.anisotropy.abs() > 1e-4
+                || mat.foliage_wind_sway > 1e-4
+                || mat.detail_strength > 1e-4;
             let built = SceneObjectMaterial {
                 emission_color: mat.emission_color,
                 emission_strength,
@@ -2946,6 +2952,14 @@ impl StudioHost {
                 metallic: mat.metallic,
                 roughness: mat.roughness,
                 lod_bias: clamped_lod_bias,
+                clearcoat: mat.clearcoat.clamp(0.0, 1.0),
+                clearcoat_roughness: mat.clearcoat_roughness.clamp(0.04, 1.0),
+                subsurface: mat.subsurface.clamp(0.0, 1.0),
+                transmission: mat.transmission.clamp(0.0, 1.0),
+                anisotropy: mat.anisotropy.clamp(-1.0, 1.0),
+                foliage_wind_sway: mat.foliage_wind_sway.clamp(0.0, 2.0),
+                detail_scale: mat.detail_scale.clamp(1.0, 64.0),
+                detail_strength: mat.detail_strength.clamp(0.0, 1.0),
             };
             (built, needs_insert)
         };
