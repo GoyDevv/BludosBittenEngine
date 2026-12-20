@@ -4367,6 +4367,8 @@ pub(crate) struct SkinDef {
     pub(crate) joints: Vec<usize>,
     pub(crate) inverse_bind_matrices: Vec<Mat4>,
     pub(crate) joint_children: Vec<Vec<usize>>,
+    pub(crate) shared_bind_correction: Option<(Vec3, Vec3)>,
+    pub(crate) fallback_bind_correction: Option<(Vec3, Vec3)>,
 }
 
 fn fill_gltf_node_world(
@@ -4774,6 +4776,8 @@ fn parse_gltf_skins(
             joints,
             inverse_bind_matrices,
             joint_children,
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         });
     }
     Ok(out)
@@ -5187,7 +5191,321 @@ fn fit_anomalous_ibm_joint_midpoints(
     }
 }
 
-fn compute_bind_pose_offset_correction(
+pub(crate) fn detect_permuted_ibm_scale_fix(
+    raw_pos: &[[f32; 3]],
+    joints: &[[u16; 4]],
+    weights: &[[f32; 4]],
+    skin: &SkinDef,
+    node_locals: &[Mat4],
+    node_parents: &[Option<usize>],
+    node_worlds: &[Mat4],
+) -> Option<(Vec3, Vec3)> {
+    let ibms = &skin.inverse_bind_matrices;
+    if raw_pos.is_empty()
+        || joints.len() != raw_pos.len()
+        || weights.len() != raw_pos.len()
+        || ibms.len() < 4
+    {
+        return None;
+    }
+    let n_joints = ibms.len();
+    let mut sum_pos = vec![Vec3::ZERO; n_joints];
+    let mut counts = vec![0u32; n_joints];
+    for vi in 0..raw_pos.len() {
+        let p = Vec3::from(raw_pos[vi]);
+        if !p.is_finite() {
+            continue;
+        }
+        let j = joints[vi];
+        let w = weights[vi];
+        let mut best_k = 0usize;
+        for k in 1..4 {
+            if w[k] > w[best_k] {
+                best_k = k;
+            }
+        }
+        let bw = w[best_k];
+        let ji = usize::from(j[best_k]);
+        if bw.is_finite() && bw > 0.5 && ji < n_joints {
+            sum_pos[ji] += p;
+            counts[ji] += 1;
+        }
+    }
+
+    let mut samples: Vec<(Vec3, Vec3)> = Vec::new();
+    let mut weighted_jis: Vec<usize> = Vec::new();
+    let mut scale_samples: Vec<Vec3> = Vec::new();
+    for ji in 0..n_joints {
+        if counts[ji] == 0 {
+            continue;
+        }
+        let ibm = ibms[ji];
+        if !ibm.is_finite() || ibm.determinant().abs() < 1e-12 {
+            continue;
+        }
+        let c0 = ibm.x_axis.truncate();
+        let c1 = ibm.y_axis.truncate();
+        let c2 = ibm.z_axis.truncate();
+        let s = Vec3::new(c0.length(), c1.length(), c2.length());
+        if !s.is_finite() || s.min_element() < 1e-6 {
+            continue;
+        }
+        let n0 = c0 / s.x;
+        let n1 = c1 / s.y;
+        let n2 = c2 / s.z;
+        if n0.dot(n1).abs() > 0.05 || n0.dot(n2).abs() > 0.05 || n1.dot(n2).abs() > 0.05 {
+            continue;
+        }
+        let ibm_inv = ibm.inverse();
+        if !ibm_inv.is_finite() {
+            continue;
+        }
+        let p_vert = sum_pos[ji] / (counts[ji] as f32);
+        let p_bone = ibm_inv.w_axis.truncate();
+        if p_vert.is_finite() && p_bone.is_finite() {
+            samples.push((p_vert, p_bone));
+            weighted_jis.push(ji);
+            scale_samples.push(s);
+        }
+    }
+    if samples.len() < 4 {
+        return None;
+    }
+
+    let mut xs: Vec<f32> = scale_samples.iter().map(|s| s.x).collect();
+    let mut ys: Vec<f32> = scale_samples.iter().map(|s| s.y).collect();
+    let mut zs: Vec<f32> = scale_samples.iter().map(|s| s.z).collect();
+    xs.sort_by(|a, b| a.total_cmp(b));
+    ys.sort_by(|a, b| a.total_cmp(b));
+    zs.sort_by(|a, b| a.total_cmp(b));
+    let mid = scale_samples.len() / 2;
+    let s_ibm = Vec3::new(xs[mid], ys[mid], zs[mid]);
+
+    if s_ibm.max_element() / s_ibm.min_element() <= 1.08 {
+        return None;
+    }
+    let consistent = scale_samples
+        .iter()
+        .filter(|s| {
+            ((s.x - s_ibm.x).abs() / s_ibm.x) < 0.05
+                && ((s.y - s_ibm.y).abs() / s_ibm.y) < 0.05
+                && ((s.z - s_ibm.z).abs() / s_ibm.z) < 0.05
+        })
+        .count();
+    if consistent * 2 < scale_samples.len() {
+        return None;
+    }
+
+    let mut bmin = Vec3::splat(f32::MAX);
+    let mut bmax = Vec3::splat(f32::MIN);
+    for &(_, pb) in &samples {
+        let sb = pb * s_ibm;
+        bmin = bmin.min(sb);
+        bmax = bmax.max(sb);
+    }
+    let skel_diag = (bmax - bmin).length();
+    if !skel_diag.is_finite() || skel_diag < 1e-4 {
+        return None;
+    }
+
+    let n = samples.len() as f32;
+    let rms_with = |k: Vec3, t: Vec3| -> f32 {
+        let sum_sq: f32 = samples
+            .iter()
+            .map(|&(pv, pb)| ((pv * k + t - pb) * s_ibm).length_squared())
+            .sum();
+        (sum_sq / n).sqrt()
+    };
+
+    let err_raw_id = rms_with(Vec3::ONE, Vec3::ZERO);
+    if err_raw_id <= 0.15 * skel_diag {
+        return None;
+    }
+
+    let t_id: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv).sum::<Vec3>() / n;
+    let err_id_t = rms_with(Vec3::ONE, t_id);
+    let s_arr = [s_ibm.x, s_ibm.y, s_ibm.z];
+
+    let mut joint_set = std::collections::HashSet::with_capacity(skin.joints.len());
+    for &jn in &skin.joints {
+        joint_set.insert(jn);
+    }
+    let mut parent_bone_of = vec![None; n_joints];
+    for (p_bi, children) in skin.joint_children.iter().enumerate() {
+        for &c_bi in children {
+            if c_bi < n_joints {
+                parent_bone_of[c_bi] = Some(p_bi);
+            }
+        }
+    }
+    let bone_depth = |ji: usize| -> usize {
+        let mut d = 0usize;
+        let mut cur = parent_bone_of.get(ji).copied().flatten();
+        while let Some(p) = cur {
+            d += 1;
+            if d > 256 {
+                break;
+            }
+            cur = parent_bone_of.get(p).copied().flatten();
+        }
+        d
+    };
+    let root_ji = weighted_jis.iter().copied().min_by_key(|&ji| (bone_depth(ji), ji));
+    let m_root_inv = root_ji
+        .and_then(|ji| {
+            let jn = *skin.joints.get(ji)?;
+            let jw = *node_worlds.get(jn)?;
+            let m = jw * ibms[ji];
+            if m.is_finite() && m.determinant().abs() > 1e-18 {
+                let inv = m.inverse();
+                inv.is_finite().then_some(inv)
+            } else {
+                None
+            }
+        });
+
+    if let Some(m_root_inv) = m_root_inv {
+        let is_under_skin_joint = |ni: usize| -> bool {
+            let mut cur = Some(ni);
+            let mut guard = 0usize;
+            while let Some(idx) = cur {
+                if joint_set.contains(&idx) {
+                    return true;
+                }
+                guard += 1;
+                if guard > 256 {
+                    break;
+                }
+                cur = node_parents.get(idx).copied().flatten();
+            }
+            false
+        };
+        let scale_matches = |a: Vec3, b: Vec3| -> bool {
+            ((a.x - b.x).abs() / b.x.max(1e-6)) < 0.02
+                && ((a.y - b.y).abs() / b.y.max(1e-6)) < 0.02
+                && ((a.z - b.z).abs() / b.z.max(1e-6)) < 0.02
+        };
+
+        let mut best_node_fix: Option<(f32, Vec3, Vec3)> = None;
+        for (ni, &local_m) in node_locals.iter().enumerate() {
+            if is_under_skin_joint(ni) || !local_m.is_finite() {
+                continue;
+            }
+            let (s_node, q_node, _) = local_m.to_scale_rotation_translation();
+            let s_abs = s_node.abs();
+            if !s_abs.is_finite() || s_abs.min_element() < 1e-6 {
+                continue;
+            }
+            let r_mat = Mat3::from_quat(q_node);
+            let cols = [r_mat.x_axis, r_mat.y_axis, r_mat.z_axis];
+            let mut perm = [0usize; 3];
+            let mut valid_perm = true;
+            for c in 0..3 {
+                let a = [cols[c].x.abs(), cols[c].y.abs(), cols[c].z.abs()];
+                let mut best_r = 0usize;
+                if a[1] > a[best_r] {
+                    best_r = 1;
+                }
+                if a[2] > a[best_r] {
+                    best_r = 2;
+                }
+                if a[best_r] < 0.98 {
+                    valid_perm = false;
+                    break;
+                }
+                perm[c] = best_r;
+            }
+            if !valid_perm
+                || perm[0] == perm[1]
+                || perm[0] == perm[2]
+                || perm[1] == perm[2]
+                || perm == [0, 1, 2]
+            {
+                continue;
+            }
+            let Some(&w_node) = node_worlds.get(ni) else {
+                continue;
+            };
+            let p0 = w_node.w_axis.truncate();
+            if !p0.is_finite() {
+                continue;
+            }
+            let origin_in_mesh = m_root_inv.transform_point3(p0);
+            if !origin_in_mesh.is_finite() {
+                continue;
+            }
+
+            let mut inv_perm = [0usize; 3];
+            for c in 0..3 {
+                inv_perm[perm[c]] = c;
+            }
+            let candidates = if inv_perm == perm {
+                vec![perm]
+            } else {
+                vec![perm, inv_perm]
+            };
+            for cand in candidates {
+                let s_mesh = Vec3::new(s_arr[cand[0]], s_arr[cand[1]], s_arr[cand[2]]);
+                if !scale_matches(s_abs, s_ibm) && !scale_matches(s_abs, s_mesh) {
+                    continue;
+                }
+                let k = s_mesh / s_ibm;
+                let t_piv = origin_in_mesh * (Vec3::ONE - k);
+                let err = rms_with(k, t_piv);
+                if err < 0.40 * err_raw_id
+                    && err < 0.50 * err_id_t
+                    && best_node_fix.is_none_or(|(be, _, _)| err < be)
+                {
+                    best_node_fix = Some((err, k, t_piv));
+                }
+            }
+        }
+        if let Some((_, k_best, t_best)) = best_node_fix {
+            return Some((k_best, t_best));
+        }
+    }
+
+    let two_cycles: [[usize; 3]; 3] = [[0, 2, 1], [1, 0, 2], [2, 1, 0]];
+    let three_cycles: [[usize; 3]; 2] = [[1, 2, 0], [2, 0, 1]];
+    let eval_perm = |perm: [usize; 3]| -> (f32, Vec3, Vec3) {
+        let s_mesh = Vec3::new(s_arr[perm[0]], s_arr[perm[1]], s_arr[perm[2]]);
+        let k = s_mesh / s_ibm;
+        let t_full: Vec3 = samples.iter().map(|&(pv, pb)| pb - pv * k).sum::<Vec3>() / n;
+        let err_full = rms_with(k, t_full);
+        (err_full, k, t_full)
+    };
+    let best_2 = two_cycles
+        .into_iter()
+        .map(eval_perm)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let best_3 = three_cycles
+        .into_iter()
+        .map(eval_perm)
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+
+    let (_, k_best, mut t_best) = if best_3.0 < 0.85 * best_2.0 {
+        best_3
+    } else {
+        best_2
+    };
+    if (k_best.x - 1.0).abs() < 1e-4 {
+        t_best.x = 0.0;
+    }
+    if (k_best.y - 1.0).abs() < 1e-4 {
+        t_best.y = 0.0;
+    }
+    if (k_best.z - 1.0).abs() < 1e-4 {
+        t_best.z = 0.0;
+    }
+    let err_best = rms_with(k_best, t_best);
+    if err_best < 0.40 * err_raw_id && err_best < 0.50 * err_id_t {
+        Some((k_best, t_best))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn compute_bind_pose_offset_correction(
     positions: &[[f32; 3]],
     joints: &[[u16; 4]],
     weights: &[[f32; 4]],
@@ -5692,15 +6010,24 @@ pub(crate) fn apply_gltf_bind_pose_skinning(
     node_worlds: &[Mat4],
     swap_neg_det_indices: bool,
 ) -> (Vec3, Vec3) {
-    let (bind_scale, bind_offset) = compute_bind_pose_offset_correction(
-        positions,
-        joints,
-        weights,
-        joints1,
-        weights1,
-        skin,
-        node_worlds,
-    );
+    let (bind_scale, bind_offset) = if let Some(shared) = skin.shared_bind_correction {
+        shared
+    } else {
+        let local = compute_bind_pose_offset_correction(
+            positions,
+            joints,
+            weights,
+            joints1,
+            weights1,
+            skin,
+            node_worlds,
+        );
+        if local == (Vec3::ONE, Vec3::ZERO) {
+            skin.fallback_bind_correction.unwrap_or(local)
+        } else {
+            local
+        }
+    };
     let joint_matrices: Vec<Mat4> = skin
         .joints
         .iter()
@@ -12747,6 +13074,8 @@ Connections: {
             joints: vec![0],
             inverse_bind_matrices: vec![Mat4::IDENTITY],
             joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let mirrored_world = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         apply_gltf_bind_pose_skinning(
@@ -12787,6 +13116,8 @@ Connections: {
                 Mat4::from_translation(Vec3::new(0.0, -1.5, 0.0)),
             ],
             joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let valid_worlds = vec![
             Mat4::from_translation(Vec3::new(0.0, 0.5, 0.0)),
@@ -12814,6 +13145,8 @@ Connections: {
             joints: vec![0, 1],
             inverse_bind_matrices: vec![bad_ibm_0, bad_ibm_1],
             joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let shifted_positions: Vec<[f32; 3]> = positions
             .iter()
@@ -13108,6 +13441,8 @@ Connections: {
                 Mat4::from_translation(Vec3::new(0.0, -1.52, 0.0)),
             ],
             joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let worlds = vec![
             Mat4::from_translation(Vec3::new(0.0, 0.90, 0.0)),
@@ -13155,6 +13490,8 @@ Connections: {
             joints: (0..8).collect(),
             inverse_bind_matrices: vec![Mat4::IDENTITY; 8],
             joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let mut worlds = vec![Mat4::IDENTITY; 8];
         worlds[7] = Mat4::from_translation(Vec3::new(8.0, 0.0, 0.0));
@@ -13829,6 +14166,8 @@ Connections: {
             joints: vec![0, 1],
             inverse_bind_matrices: vec![Mat4::IDENTITY, head_bind.inverse()],
             joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let node_worlds = vec![
             Mat4::IDENTITY,
@@ -13859,6 +14198,8 @@ Connections: {
             joints: vec![0],
             inverse_bind_matrices: vec![Mat4::IDENTITY],
             joint_children: Vec::new(),
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         };
         let mirrored_world = Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0));
         apply_gltf_bind_pose_skinning(
@@ -13874,5 +14215,105 @@ Connections: {
             false,
         );
         assert_eq!(indices, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn shared_skin_bind_correction_keeps_single_joint_eye_mesh_aligned_with_body() {
+        let s_ibm = Vec3::new(1.0, 2.0, 1.0);
+        let s_mesh = Vec3::new(1.0, 1.0, 2.0);
+        let k_true = s_mesh / s_ibm;
+        let t_true = Vec3::new(0.0, 0.5, -0.25);
+
+        let bone_pts = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.5, 1.5, 0.2),
+            Vec3::new(-0.5, 1.5, -0.2),
+            Vec3::new(0.0, 2.2, 0.0),
+        ];
+        let mut ibms = Vec::new();
+        let mut node_worlds = Vec::new();
+        let mut node_locals = Vec::new();
+        let mut node_parents = Vec::new();
+
+        let rot_m90x = bbe_core::Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2);
+        let anc_m = Mat4::from_scale_rotation_translation(s_ibm, rot_m90x, Vec3::ZERO);
+        node_locals.push(anc_m);
+        node_worlds.push(anc_m);
+        node_parents.push(None);
+
+        let mut joints = Vec::new();
+        for (i, &bp) in bone_pts.iter().enumerate() {
+            let bind_world = Mat4::from_scale_rotation_translation(
+                Vec3::ONE / s_ibm,
+                bbe_core::Quat::IDENTITY,
+                bp,
+            );
+            let ibm = bind_world.inverse();
+            ibms.push(ibm);
+            let ni = i + 1;
+            joints.push(ni);
+            node_locals.push(Mat4::IDENTITY);
+            node_worlds.push(bind_world);
+            node_parents.push(if i == 0 { Some(0) } else { Some(i) });
+        }
+
+        let mut skin = SkinDef {
+            joints,
+            inverse_bind_matrices: ibms,
+            joint_children: vec![vec![1], vec![2, 3, 4], vec![], vec![], vec![]],
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
+        };
+
+        let mut body_pos = Vec::new();
+        let mut body_j = Vec::new();
+        let mut body_w = Vec::new();
+        for (ji, &bp) in bone_pts.iter().enumerate() {
+            for off in [Vec3::new(0.05, 0.0, 0.0), Vec3::new(-0.05, 0.02, 0.01)] {
+                let raw_p = ((bp + off) - t_true) / k_true;
+                body_pos.push(raw_p.to_array());
+                body_j.push([ji as u16, 0, 0, 0]);
+                body_w.push([1.0, 0.0, 0.0, 0.0]);
+            }
+        }
+
+        let detected = detect_permuted_ibm_scale_fix(
+            &body_pos,
+            &body_j,
+            &body_w,
+            &skin,
+            &node_locals,
+            &node_parents,
+            &node_worlds,
+        );
+        let (k_det, t_det) = detected.expect("permuted IBM scale fix should be detected");
+        assert!((k_det - k_true).length() < 0.05, "k_det={k_det:?} k_true={k_true:?}");
+        assert!((t_det - t_true).length() < 0.10, "t_det={t_det:?} t_true={t_true:?}");
+
+        skin.shared_bind_correction = Some((k_det, t_det));
+        let head_bp = bone_pts[4];
+        let eye_raw = ((head_bp + Vec3::new(0.1, 0.05, 0.12)) - t_true) / k_true;
+        let mut eye_pos = vec![eye_raw.to_array()];
+        let mut eye_idx = vec![0u32];
+        let eye_j = vec![[4u16, 0, 0, 0]];
+        let eye_w = vec![[1.0_f32, 0.0, 0.0, 0.0]];
+        let (bs, bo) = apply_gltf_bind_pose_skinning(
+            &mut eye_pos,
+            None,
+            &mut eye_idx,
+            &eye_j,
+            &eye_w,
+            None,
+            None,
+            &skin,
+            &node_worlds,
+            false,
+        );
+        assert!((bs - k_det).length() < 1e-4);
+        assert!((bo - t_det).length() < 1e-4);
+        let expected_eye = head_bp + Vec3::new(0.1, 0.05, 0.12);
+        let err = (Vec3::from(eye_pos[0]) - expected_eye).length();
+        assert!(err < 0.12, "single-joint eye mesh drifted by {err}");
     }
 }

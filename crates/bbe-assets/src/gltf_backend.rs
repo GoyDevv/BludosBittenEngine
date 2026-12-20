@@ -7,7 +7,7 @@ use crate::mesh_import::{
     ExtractedTexture, ImportedAnimChannel, ImportedAnimInterpolation, ImportedAnimationClip,
     ImportedBone, ImportedFilterMode, ImportedLight, ImportedLightKind, ImportedMaterial,
     ImportedMesh, ImportedScene, ImportedSceneNode, ImportedSkeleton, ImportedSubMesh,
-    ImportedWrapMode, SkinDef, TextureTransform, apply_gltf_bind_pose_skinning, compute_bounds,
+    ImportedWrapMode, SkinDef, TextureTransform, apply_gltf_bind_pose_skinning, compute_bind_pose_offset_correction, compute_bounds, detect_permuted_ibm_scale_fix,
     compute_scene_root_normalization, compute_smooth_normals, decode_data_uri,
     decompose_mat4_trs_yxz_deg, expand_gltf_primitive_indices, pack_gltf_skin_influences,
     quat_to_euler_yxz_deg, recenter_scene_submesh_pivots, transform_bind_vertices_to_ibm_space,
@@ -566,11 +566,77 @@ fn load_parsed_gltf<F: FnMut(f32, &str)>(
             joints,
             inverse_bind_matrices: ibms,
             joint_children,
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         });
     }
 
     on_progress(0.68, "Loading mesh geometry");
     let meshes_vec: Vec<gltf::Mesh<'_>> = doc.meshes().collect();
+
+    if !skins.is_empty() {
+        let mut skin_pos: Vec<Vec<[f32; 3]>> = vec![Vec::new(); skins.len()];
+        let mut skin_jts: Vec<Vec<[u16; 4]>> = vec![Vec::new(); skins.len()];
+        let mut skin_wts: Vec<Vec<[f32; 4]>> = vec![Vec::new(); skins.len()];
+        for ni in 0..node_count {
+            let Some(mi) = node_mesh_idx[ni] else {
+                continue;
+            };
+            let Some(si) = node_skin_idx[ni] else {
+                continue;
+            };
+            if si >= skins.len() {
+                continue;
+            }
+            let Some(mesh) = meshes_vec.get(mi) else {
+                continue;
+            };
+            for prim in mesh.primitives() {
+                let reader = prim.reader(|b| buffers.get(b.index()).map(|v| v.as_slice()));
+                let Some(pos) = reader.read_positions().map(|p| p.collect::<Vec<[f32; 3]>>()) else {
+                    continue;
+                };
+                let Some(j0) = reader.read_joints(0).map(|j| j.into_u16().collect::<Vec<[u16; 4]>>()) else {
+                    continue;
+                };
+                let Some(w0) = reader.read_weights(0).map(|w| w.into_f32().collect::<Vec<[f32; 4]>>()) else {
+                    continue;
+                };
+                if pos.len() == j0.len() && pos.len() == w0.len() {
+                    skin_pos[si].extend_from_slice(&pos);
+                    skin_jts[si].extend_from_slice(&j0);
+                    skin_wts[si].extend_from_slice(&w0);
+                }
+            }
+        }
+        for (si, skin_def) in skins.iter_mut().enumerate() {
+            if skin_pos[si].is_empty() {
+                continue;
+            }
+            let (bs, bo) = compute_bind_pose_offset_correction(
+                &skin_pos[si],
+                &skin_jts[si],
+                &skin_wts[si],
+                None,
+                None,
+                skin_def,
+                &node_worlds,
+            );
+            if bs != Vec3::ONE || bo != Vec3::ZERO {
+                skin_def.fallback_bind_correction = Some((bs, bo));
+            } else if let Some((k, t)) = detect_permuted_ibm_scale_fix(
+                &skin_pos[si],
+                &skin_jts[si],
+                &skin_wts[si],
+                skin_def,
+                &node_locals,
+                &node_parents,
+                &node_worlds,
+            ) {
+                skin_def.shared_bind_correction = Some((k, t));
+            }
+        }
+    }
     let mut submeshes: Vec<ImportedSubMesh> = Vec::new();
     let mut static_mesh_cache: HashMap<usize, Vec<usize>> = HashMap::new();
     let mut out_nodes: Vec<ImportedSceneNode> = Vec::new();

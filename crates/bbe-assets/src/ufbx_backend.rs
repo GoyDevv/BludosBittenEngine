@@ -504,6 +504,8 @@ fn convert_ufbx_scene(
             joints: bone_node_indices.clone(),
             inverse_bind_matrices: ibms,
             joint_children,
+            shared_bind_correction: None,
+            fallback_bind_correction: None,
         });
     }
 
