@@ -450,11 +450,12 @@ impl EditorParticleSim {
         let avg_scale = ((world.scale[0].abs() + world.scale[1].abs() + world.scale[2].abs()) / 3.0)
             .clamp(0.1, 20.0);
         let p = &node.particles;
-        let max_life = p.lifetime.clamp(0.15, 20.0);
-        let speed = p.speed.clamp(0.0, 50.0) * avg_scale;
-        let spread_rad = p.spread_deg.clamp(0.0, 180.0).to_radians();
-        let size = (p.size * avg_scale).clamp(0.02, 8.0);
-        let radius = (p.shape_radius.clamp(0.05, 25.0) * avg_scale).max(0.05);
+        let safe_f = |v: f32, def: f32| if v.is_finite() { v } else { def };
+        let max_life = safe_f(p.lifetime, 1.2).clamp(0.15, 20.0);
+        let speed = safe_f(p.speed, 3.5).clamp(0.0, 50.0) * avg_scale;
+        let spread_rad = safe_f(p.spread_deg, 25.0).clamp(0.0, 180.0).to_radians();
+        let size = (safe_f(p.size, 0.2) * avg_scale).clamp(0.02, 8.0);
+        let radius = (safe_f(p.shape_radius, 0.5).clamp(0.05, 25.0) * avg_scale).max(0.05);
         let per_emitter_cap = p.max_particles.clamp(1, 2048) as usize;
         let mut emitter_count = self
             .particles
@@ -559,6 +560,10 @@ impl EditorParticleSim {
         burst_timer: f32,
         dt: f32,
     ) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.min(0.1);
         self.sim_time += dt;
         let burst_triggered = burst_timer > self.last_burst_timer + 1e-4;
         self.last_burst_timer = burst_timer;

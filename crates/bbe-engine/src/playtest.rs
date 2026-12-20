@@ -237,6 +237,7 @@ struct CharacterBodyRuntime {
     on_floor: bool,
     on_wall: bool,
     on_ceiling: bool,
+    last_ground_velocity: Vec3,
 }
 
 struct NodeScriptRuntime {
@@ -473,6 +474,7 @@ impl PlaytestSession {
                         on_floor: false,
                         on_wall: false,
                         on_ceiling: false,
+                        last_ground_velocity: Vec3::ZERO,
                     },
                 );
                 continue;
@@ -996,15 +998,29 @@ impl PlaytestSession {
                     let target_id = u64::from(node_id);
                     let dt = self.last_step_dt.max(1.0 / 240.0);
                     if let Some(cb) = self.character_bodies.get_mut(&target_id) {
+                        let carry = if cb.on_floor && cb.last_ground_velocity.is_finite() {
+                            Vec3::new(
+                                cb.last_ground_velocity.x * dt,
+                                cb.last_ground_velocity.y.min(0.0) * dt,
+                                cb.last_ground_velocity.z * dt,
+                            )
+                        } else {
+                            Vec3::ZERO
+                        };
                         let res = self.physics.move_character(
                             cb.handle,
                             dt,
-                            Vec3::new(dx, dy, dz),
+                            Vec3::new(dx, dy, dz) + carry,
                             &cb.config,
                         );
                         cb.on_floor = res.grounded;
                         cb.on_wall = res.on_wall;
                         cb.on_ceiling = res.on_ceiling;
+                        cb.last_ground_velocity = if res.grounded && res.ground_velocity.is_finite() {
+                            res.ground_velocity
+                        } else {
+                            Vec3::ZERO
+                        };
                         let pos = self.node_positions.entry(target_id).or_insert([0.0; 3]);
                         pos[0] += res.translation.x;
                         pos[1] += res.translation.y;

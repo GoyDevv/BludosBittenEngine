@@ -19,9 +19,16 @@ pub fn select_lod_level(
     if !has_lod1 && !has_lod2 {
         return 0;
     }
+    if !dist.is_finite() || !radius.is_finite() {
+        return 0;
+    }
     let safe_dist = dist.max(0.01);
     let safe_radius = radius.max(0.05);
-    let bias = lod_bias.clamp(0.05, 16.0);
+    let bias = if lod_bias.is_finite() {
+        lod_bias.clamp(0.05, 16.0)
+    } else {
+        1.0
+    };
     let screen_ratio = (safe_radius / safe_dist) * bias;
 
     let lod = match prev_lod {
@@ -79,6 +86,15 @@ fn cluster_decimate_indices(
                 bmax[i] = bmax[i].max(p[i]);
             }
         }
+    }
+    if !bmin[0].is_finite()
+        || !bmin[1].is_finite()
+        || !bmin[2].is_finite()
+        || !bmax[0].is_finite()
+        || !bmax[1].is_finite()
+        || !bmax[2].is_finite()
+    {
+        return Vec::new();
     }
     let extent = [
         (bmax[0] - bmin[0]).max(1e-4),
