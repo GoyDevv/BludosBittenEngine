@@ -205,6 +205,7 @@ dependencies = [
  "bbe-engine",
  "bbe-renderer",
  "egui",
+ "glam 0.32.1",
  "image",
  "serde",
  "serde_json",

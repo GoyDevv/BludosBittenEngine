@@ -3024,6 +3024,11 @@ impl StudioHost {
                 if seen_needed.insert(key.clone()) {
                     needed.push(key);
                 }
+            } else if n.kind == NodeKind::Spline3D {
+                let key = bbe_editor_ui::spline::spline_mesh_key(n.id, &n.spline);
+                if seen_needed.insert(key.clone()) {
+                    needed.push(key);
+                }
             }
             if let Some(mp) = n.mesh.mesh_path.as_ref() {
                 if seen_needed.insert(mp.clone()) {
@@ -3066,6 +3071,27 @@ impl StudioHost {
                             if let Some(node) = self.ui.scene.node_by_id(nid) {
                                 let (mesh, bmin, bmax) =
                                     bbe_editor_ui::water::build_water_cpu_mesh(&node.water_volume);
+                                self.insert_cached_mesh(
+                                    key.clone(),
+                                    Arc::new(mesh),
+                                    bmin,
+                                    bmax,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = key.strip_prefix("procedural://spline/") {
+                    if let Some(id_str) = rest.split('#').next() {
+                        if let Ok(nid) = id_str.parse::<u32>() {
+                            let prefix = format!("procedural://spline/{nid}#");
+                            self.loaded_custom_meshes
+                                .retain(|k, _| !k.starts_with(&prefix) || k == key);
+                            if let Some(node) = self.ui.scene.node_by_id(nid) {
+                                let (mesh, bmin, bmax) =
+                                    bbe_editor_ui::spline::build_spline_cpu_mesh(&node.spline);
                                 self.insert_cached_mesh(
                                     key.clone(),
                                     Arc::new(mesh),
@@ -5288,6 +5314,41 @@ impl StudioHost {
                                 ..Default::default()
                             },
                         );
+                    }
+                }
+                NodeKind::Spline3D => {
+                    if self.ui.scene.is_effectively_visible(node.id)
+                        && node.spline.generate_collider
+                    {
+                        let (mesh, _, _) =
+                            bbe_editor_ui::spline::build_spline_cpu_mesh(&node.spline);
+                        if !mesh.positions.is_empty() && mesh.indices.len() >= 3 {
+                            let tris: Vec<[u32; 3]> = mesh
+                                .indices
+                                .chunks_exact(3)
+                                .map(|c| [c[0], c[1], c[2]])
+                                .collect();
+                            scene.set_node_physics_config(
+                                nid,
+                                bbe_engine::playtest::PhysicsBodyConfig {
+                                    shape_kind: 0,
+                                    enabled: true,
+                                    is_static: true,
+                                    body_type: 1,
+                                    friction: 0.72,
+                                    restitution: 0.08,
+                                    collider_enabled: true,
+                                    collider_shape: 8,
+                                    collision_layer: 1,
+                                    collision_mask: u32::MAX,
+                                    model_collider: Some(ModelColliderPayload::TriMesh(Arc::new((
+                                        mesh.positions,
+                                        tris,
+                                    )))),
+                                    ..Default::default()
+                                },
+                            );
+                        }
                     }
                 }
                 NodeKind::WaterVolume3D => {

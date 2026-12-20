@@ -1952,6 +1952,37 @@ impl Default for WaterVolume3DProps {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SplineProfile {
+    Road,
+    Ribbon,
+    Tube,
+    Wall,
+    Rail,
+}
+
+impl SplineProfile {
+    pub fn all() -> [Self; 5] {
+        [
+            Self::Road,
+            Self::Ribbon,
+            Self::Tube,
+            Self::Wall,
+            Self::Rail,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Road => "Road",
+            Self::Ribbon => "Ribbon",
+            Self::Tube => "Tube",
+            Self::Wall => "Wall",
+            Self::Rail => "Rail",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Spline3DProps {
@@ -1959,6 +1990,12 @@ pub struct Spline3DProps {
     pub tension: f32,
     pub subdivisions: u32,
     pub points: Vec<[f32; 3]>,
+    pub profile: SplineProfile,
+    pub width: f32,
+    pub thickness: f32,
+    pub color: [f32; 3],
+    pub cast_shadows: bool,
+    pub generate_collider: bool,
 }
 
 impl Default for Spline3DProps {
@@ -1967,7 +2004,18 @@ impl Default for Spline3DProps {
             closed: false,
             tension: 0.5,
             subdivisions: 16,
-            points: vec![[0.0, 0.0, 0.0], [2.0, 0.0, 2.0], [4.0, 0.0, 0.0]],
+            points: vec![
+                [-6.0, 0.0, -2.0],
+                [-2.0, 0.0, 2.5],
+                [2.0, 0.0, -2.5],
+                [6.0, 0.0, 2.0],
+            ],
+            profile: SplineProfile::Road,
+            width: 2.0,
+            thickness: 0.25,
+            color: [0.30, 0.33, 0.38],
+            cast_shadows: true,
+            generate_collider: true,
         }
     }
 }

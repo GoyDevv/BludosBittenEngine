@@ -425,7 +425,141 @@ pub fn render_spline_window(
                     .show(ui, |ui| {
                         let mut changed = false;
                         if let Some(node) = studio.scene.node_by_id_mut(sid) {
-                            changed |= ui.checkbox(&mut node.spline.closed, "Closed Loop").changed();
+                            let arc_len = crate::spline::spline_arc_length(&node.spline);
+                            ui.label(
+                                RichText::new(format!("PROFILE · {arc_len:.1}m"))
+                                    .size(9.0)
+                                    .strong()
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                for prof in crate::model::SplineProfile::all() {
+                                    let active = node.spline.profile == prof;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(prof.label()).size(9.5).color(
+                                                    if active {
+                                                        Palette::TEXT_PRIMARY
+                                                    } else {
+                                                        Palette::TEXT_MUTED
+                                                    },
+                                                ),
+                                            )
+                                            .fill(if active {
+                                                Palette::BG_ACTIVE
+                                            } else {
+                                                Palette::BG_SURFACE
+                                            })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if active {
+                                                    Palette::ACCENT
+                                                } else {
+                                                    Palette::BORDER
+                                                },
+                                            ))
+                                            .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .clicked()
+                                    {
+                                        node.spline.profile = prof;
+                                        changed = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("SHAPE PRESETS")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                for preset in crate::spline::SplinePreset::all() {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(preset.label())
+                                                    .size(9.5)
+                                                    .color(Palette::TEXT_PRIMARY),
+                                            )
+                                            .fill(Palette::BG_SURFACE)
+                                            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                            .corner_radius(CornerRadius::same(4)),
+                                        )
+                                        .clicked()
+                                    {
+                                        preset.apply(&mut node.spline);
+                                        changed = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Width").size(10.0).color(Palette::TEXT_MUTED));
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut node.spline.width)
+                                            .speed(0.05)
+                                            .range(0.05..=20.0)
+                                            .suffix("m"),
+                                    )
+                                    .changed();
+                                ui.label(RichText::new("Thick").size(10.0).color(Palette::TEXT_MUTED));
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut node.spline.thickness)
+                                            .speed(0.02)
+                                            .range(0.02..=10.0)
+                                            .suffix("m"),
+                                    )
+                                    .changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Color").size(10.0).color(Palette::TEXT_MUTED));
+                                changed |= ui.color_edit_button_rgb(&mut node.spline.color).changed();
+                                changed |= ui.checkbox(&mut node.spline.cast_shadows, "Shadows").changed();
+                            });
+                            ui.horizontal(|ui| {
+                                changed |= ui.checkbox(&mut node.spline.closed, "Closed").changed();
+                                changed |= ui
+                                    .checkbox(&mut node.spline.generate_collider, "Collider")
+                                    .changed();
+                            });
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Subdivide").clicked() && node.spline.points.len() >= 2 && node.spline.points.len() < 48 {
+                                    let mut next = Vec::with_capacity(node.spline.points.len() * 2);
+                                    for w in node.spline.points.windows(2) {
+                                        next.push(w[0]);
+                                        next.push([
+                                            (w[0][0] + w[1][0]) * 0.5,
+                                            (w[0][1] + w[1][1]) * 0.5,
+                                            (w[0][2] + w[1][2]) * 0.5,
+                                        ]);
+                                    }
+                                    if let Some(&last) = node.spline.points.last() {
+                                        next.push(last);
+                                    }
+                                    node.spline.points = next;
+                                    changed = true;
+                                }
+                                if ui.small_button("Reverse").clicked() {
+                                    node.spline.points.reverse();
+                                    changed = true;
+                                }
+                                if ui.small_button("Flat Y").clicked() {
+                                    let y0 = node.spline.points.first().map(|p| p[1]).unwrap_or(0.0);
+                                    for p in &mut node.spline.points {
+                                        p[1] = y0;
+                                    }
+                                    changed = true;
+                                }
+                            });
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new("Tension").size(10.0).color(Palette::TEXT_MUTED),

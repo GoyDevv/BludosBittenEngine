@@ -3148,6 +3148,50 @@ impl BbeStudioUi {
                     water_phase: self.water_time_secs * node.water_volume.wave_speed.clamp(0.0, 10.0),
                     ..LiveSceneObject::default()
                 });
+            } else if node.kind == NodeKind::Spline3D {
+                let wt = self.scene.world_transform(node.id);
+                let mesh_key = crate::spline::spline_mesh_key(node.id, &node.spline);
+                let is_ribbon = node.spline.profile == crate::model::SplineProfile::Ribbon;
+                params.objects.push(LiveSceneObject {
+                    id: node.id as u64,
+                    shape: bbe_renderer::PrimitiveShape::Cube,
+                    position: wt.position,
+                    rotation_deg: wt.rotation_deg,
+                    scale: wt.scale,
+                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                    base_color: [1.0, 1.0, 1.0],
+                    metallic: if node.spline.profile == crate::model::SplineProfile::Rail {
+                        0.65
+                    } else {
+                        0.05
+                    },
+                    roughness: if node.spline.profile == crate::model::SplineProfile::Rail {
+                        0.32
+                    } else {
+                        0.78
+                    },
+                    emissive: [0.0, 0.0, 0.0],
+                    mesh_path: Some(mesh_key),
+                    opacity: 1.0,
+                    alpha_mode: 0,
+                    alpha_cutoff: 0.5,
+                    cull_mode: if is_ribbon {
+                        bbe_renderer::MaterialCullMode::Disabled
+                    } else {
+                        bbe_renderer::MaterialCullMode::Back
+                    },
+                    double_sided: is_ribbon,
+                    cast_shadows: node.spline.cast_shadows,
+                    receive_shadows: true,
+                    transparency: 0.0,
+                    visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                    visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                    lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                    extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                    render_layers: node.geometry.render_layers,
+                    skeleton_id: None,
+                    ..LiveSceneObject::default()
+                });
             } else if let Some(shape) = node.kind.primitive_shape() {
                 let wt = self.scene.world_transform(node.id);
                 let eff_mat = node
