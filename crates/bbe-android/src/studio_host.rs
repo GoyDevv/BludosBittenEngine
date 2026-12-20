@@ -367,8 +367,11 @@ fn spot_direction_from_euler(rot_deg: [f32; 3]) -> [f32; 3] {
 
 struct SimParticle {
     emitter_id: u32,
+    local_space: bool,
+    blend_mode: u8,
     pos: [f32; 3],
     vel: [f32; 3],
+    emitter_prev_pos: [f32; 3],
     gravity: f32,
     drag: f32,
     turbulence: f32,
@@ -529,7 +532,10 @@ impl EditorParticleSim {
             let spin_sign = if self.next_f32() < 0.5 { -1.0 } else { 1.0 };
             self.particles.push(SimParticle {
                 emitter_id: node_id,
+                local_space: p.local_space,
+                blend_mode: p.blend_mode,
                 pos: world_pos.to_array(),
+                emitter_prev_pos: world.position,
                 vel: [world_dir.x * spd, world_dir.y * spd, world_dir.z * spd],
                 gravity: p.gravity,
                 drag: p.drag.clamp(0.0, 10.0),
@@ -639,6 +645,19 @@ impl EditorParticleSim {
 
         let sim_t = self.sim_time;
         for pt in &mut self.particles {
+            if pt.local_space {
+                if let Some(em_node) = scene.node_by_id(pt.emitter_id) {
+                    let _ = em_node;
+                    let cur = scene.world_transform(pt.emitter_id).position;
+                    let dx = cur[0] - pt.emitter_prev_pos[0];
+                    let dy = cur[1] - pt.emitter_prev_pos[1];
+                    let dz = cur[2] - pt.emitter_prev_pos[2];
+                    pt.pos[0] += dx;
+                    pt.pos[1] += dy;
+                    pt.pos[2] += dz;
+                    pt.emitter_prev_pos = cur;
+                }
+            }
             pt.age += dt;
             pt.vel[1] += pt.gravity * dt;
 
@@ -734,7 +753,13 @@ impl EditorParticleSim {
             let r = pt.color[0] + (pt.end_color[0] - pt.color[0]) * t;
             let g = pt.color[1] + (pt.end_color[1] - pt.color[1]) * t;
             let b = pt.color[2] + (pt.end_color[2] - pt.color[2]) * t;
-            let alpha = (pt.color[3] + (pt.end_color[3] - pt.color[3]) * t).clamp(0.0, 1.0);
+            let raw_alpha = (pt.color[3] + (pt.end_color[3] - pt.color[3]) * t).clamp(0.0, 1.0);
+            let (r, g, b, alpha) = if pt.blend_mode == 1 {
+                let glow = 1.0 + 0.45 * (1.0 - t);
+                (r * glow, g * glow, b * glow, (raw_alpha * 0.85).clamp(0.0, 1.0))
+            } else {
+                (r, g, b, raw_alpha)
+            };
             let size_scale = 1.0 + (pt.end_size_scale - 1.0) * t;
             let uv_rect = if pt.flipbook_cols > 1 || pt.flipbook_rows > 1 {
                 let total = (pt.flipbook_cols * pt.flipbook_rows).max(1);
@@ -5696,6 +5721,14 @@ impl StudioHost {
                             radius: node.wind_zone.radius.max(0.1),
                             is_radial: !node.wind_zone.directional,
                         });
+                    }
+                }
+                NodeKind::AudioListener3D => {
+                    if node.audio_listener.active && self.ui.scene.is_effectively_visible(node.id) {
+                        let wt = self.ui.scene.world_transform(node.id);
+                        let q = euler_yxz_deg_to_quat(wt.rotation_deg);
+                        let fwd = (q * Vec3::NEG_Z).try_normalize().unwrap_or(Vec3::NEG_Z);
+                        scene.audio_listener_pose = Some((wt.position, fwd.to_array()));
                     }
                 }
                 NodeKind::AudioSource => {

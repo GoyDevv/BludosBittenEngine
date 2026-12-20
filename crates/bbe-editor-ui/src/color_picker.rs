@@ -16,6 +16,7 @@ pub enum ColorTarget {
     NodeSprite2DColor(u32),
     NodeTilemap2DColor(u32),
     NodeParticleColor(u32),
+    NodeParticleEndColor(u32),
 }
 
 #[derive(Clone, Debug)]

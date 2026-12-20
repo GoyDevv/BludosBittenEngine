@@ -6565,6 +6565,11 @@ impl BbeStudioUi {
                     node.particles.color = rgba;
                 }
             }
+            ColorTarget::NodeParticleEndColor(id) => {
+                if let Some(node) = self.scene.node_by_id_mut(id) {
+                    node.particles.end_color = rgba;
+                }
+            }
         }
         self.bump_scene_revision();
     }

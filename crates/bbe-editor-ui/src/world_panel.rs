@@ -282,6 +282,18 @@ pub fn render_world_window(
                                             .changed();
                                     });
                                     ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Jitter").size(10.0).color(Palette::TEXT_MUTED));
+                                        f_changed |= ui
+                                            .add(egui::Slider::new(&mut tn.terrain.foliage.scale_jitter, 0.0..=0.85))
+                                            .changed();
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("Min H").size(10.0).color(Palette::TEXT_MUTED));
+                                        f_changed |= ui
+                                            .add(egui::Slider::new(&mut tn.terrain.foliage.min_height, 0.0..=1.0))
+                                            .changed();
+                                    });
+                                    ui.horizontal(|ui| {
                                         ui.label(RichText::new("Tint").size(10.0).color(Palette::TEXT_MUTED));
                                         f_changed |= ui
                                             .color_edit_button_rgb(&mut tn.terrain.foliage.color_tint)

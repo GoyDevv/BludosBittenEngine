@@ -3475,6 +3475,22 @@ pub fn render_properties_card_with_all_assets(
                                                         ));
                                                     }
                                                 }
+                                                if matches_filter(&filter, "End Color")
+                                                    || matches_filter(&filter, "Color")
+                                                {
+                                                    let end_rgb = [
+                                                        node.particles.end_color[0],
+                                                        node.particles.end_color[1],
+                                                        node.particles.end_color[2],
+                                                    ];
+                                                    if kv_color_row(ui, split_x, "End Color", end_rgb) {
+                                                        pending_color_picker = Some((
+                                                            "Particle End Color".to_string(),
+                                                            ColorTarget::NodeParticleEndColor(sel_id),
+                                                            end_rgb,
+                                                        ));
+                                                    }
+                                                }
                                                 if matches_filter(&filter, "Rate") {
                                                     t.merge(kv_drag_row(
                                                         ui,

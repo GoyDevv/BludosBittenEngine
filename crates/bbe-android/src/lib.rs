@@ -332,6 +332,7 @@ struct SharedEditorScene {
     camera_nodes: HashMap<u64, CameraNodeConfig>,
     trigger_zones: HashMap<u64, TriggerZoneConfig>,
     audio_sources: HashMap<u64, AudioSourceConfig>,
+    audio_listener_pose: Option<([f32; 3], [f32; 3])>,
     pending_audio_cues: Vec<AudioCueEvent>,
     pending_console_logs: Vec<String>,
     saved_time_of_day: Option<f32>,
@@ -384,6 +385,7 @@ impl Default for SharedEditorScene {
             camera_nodes: HashMap::new(),
             trigger_zones: HashMap::new(),
             audio_sources: HashMap::new(),
+            audio_listener_pose: None,
             pending_audio_cues: Vec::new(),
             pending_console_logs: Vec::new(),
             saved_time_of_day: None,
@@ -1447,8 +1449,10 @@ impl SharedEditorScene {
                     self.pending_particle_bursts.clear();
                     self.pending_scene_loads.clear();
                     self.pending_visibility_updates.clear();
-                    let listener_pos = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
-                    let listener_fwd = [0.0, 0.0, -1.0];
+                    let (listener_pos, listener_fwd) = self.audio_listener_pose.unwrap_or_else(|| {
+                        let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
+                        (p, [0.0, 0.0, -1.0])
+                    });
                     for (&nid, src) in &self.audio_sources {
                         if src.enabled && src.play_on_start {
                             let spatial_mult = if src.spatial {
@@ -1637,13 +1641,16 @@ impl SharedEditorScene {
                         .get(&(sound_id as u64))
                         .copied()
                         .filter(|a| a.enabled);
-                    let listener_pos = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
+                    let (listener_pos, listener_fwd) = self.audio_listener_pose.unwrap_or_else(|| {
+                        let p = self.params.active_camera_override.map(|c| c.position).unwrap_or(self.params.camera_target);
+                        (p, [0.0, 0.0, -1.0])
+                    });
                     let (volume, pitch, looping) = match src {
                         Some(a) => {
                             let spatial_mult = if a.spatial {
                                 bbe_engine::compute_spatial_volume(
                                     listener_pos,
-                                    [0.0, 0.0, -1.0],
+                                    listener_fwd,
                                     a.position,
                                     a.min_distance,
                                     a.max_distance,
