@@ -1836,6 +1836,40 @@ impl Default for Billboard3DProps {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerrainPreset {
+    RollingHills,
+    Mountains,
+    Canyon,
+    Island,
+    Plateau,
+    Flat,
+}
+
+impl TerrainPreset {
+    pub fn all() -> [Self; 6] {
+        [
+            Self::RollingHills,
+            Self::Mountains,
+            Self::Canyon,
+            Self::Island,
+            Self::Plateau,
+            Self::Flat,
+        ]
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::RollingHills => "Hills",
+            Self::Mountains => "Mountains",
+            Self::Canyon => "Canyon",
+            Self::Island => "Island",
+            Self::Plateau => "Plateau",
+            Self::Flat => "Flat",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Terrain3DProps {
@@ -1846,18 +1880,46 @@ pub struct Terrain3DProps {
     pub chunk_size: u32,
     pub splat_layers: u32,
     pub cast_shadows: bool,
+    pub seed: u32,
+    pub noise_scale: f32,
+    pub octaves: u32,
+    pub roughness: f32,
+    pub preset: TerrainPreset,
+    pub heights: Vec<f32>,
+    pub sand_color: [f32; 3],
+    pub grass_color: [f32; 3],
+    pub rock_color: [f32; 3],
+    pub snow_color: [f32; 3],
+    pub sand_height: f32,
+    pub snow_height: f32,
+    pub rock_slope: f32,
+    pub sculpt_revision: u64,
 }
 
 impl Default for Terrain3DProps {
     fn default() -> Self {
         Self {
-            size_x: 128.0,
-            size_z: 128.0,
-            max_height: 24.0,
-            resolution: 129,
+            size_x: 64.0,
+            size_z: 64.0,
+            max_height: 16.0,
+            resolution: 65,
             chunk_size: 32,
             splat_layers: 4,
             cast_shadows: true,
+            seed: 42,
+            noise_scale: 3.5,
+            octaves: 5,
+            roughness: 0.52,
+            preset: TerrainPreset::RollingHills,
+            heights: Vec::new(),
+            sand_color: [0.76, 0.70, 0.52],
+            grass_color: [0.24, 0.48, 0.22],
+            rock_color: [0.42, 0.40, 0.38],
+            snow_color: [0.92, 0.94, 0.97],
+            sand_height: 0.14,
+            snow_height: 0.78,
+            rock_slope: 0.28,
+            sculpt_revision: 1,
         }
     }
 }

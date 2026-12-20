@@ -1,0 +1,425 @@
+use crate::icons;
+use crate::model::NodeKind;
+use crate::studio::{StudioAction, BbeStudioUi};
+use crate::terrain::generate_terrain_heights;
+use crate::theme::Palette;
+use egui::{
+    CornerRadius, Frame, Margin, Rect, RichText, ScrollArea, Stroke, UiBuilder, vec2,
+};
+
+const WORLD_SPAWN_KINDS: [(NodeKind, &str, &str); 7] = [
+    (NodeKind::Terrain3D, icons::MOUNTAIN, "Terrain3D"),
+    (NodeKind::WaterVolume3D, icons::WAVES, "WaterVolume3D"),
+    (NodeKind::Spline3D, icons::ACTIVITY, "Spline3D"),
+    (NodeKind::AreaLight, icons::SUN, "AreaLight"),
+    (NodeKind::ReflectionProbe, icons::ORBIT, "ReflectionProbe"),
+    (NodeKind::Decal, icons::LAYERS, "Decal"),
+    (NodeKind::FogVolume3D, icons::CLOUD_FOG, "FogVolume3D"),
+];
+
+pub fn render_world_window(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    actions: &mut Vec<StudioAction>,
+) {
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        ui.shrink_clip_rect(rect);
+        Frame::new()
+            .fill(Palette::BG_PANEL)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                ui.label(
+                    RichText::new(format!("{} 3D World", icons::GLOBE))
+                        .size(11.0)
+                        .strong()
+                        .color(Palette::TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+
+                ScrollArea::vertical()
+                    .id_salt("bbe_world_panel_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("ADD WORLD ELEMENT")
+                                .size(9.0)
+                                .strong()
+                                .color(Palette::TEXT_MUTED),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                            for (kind, icon, label) in WORLD_SPAWN_KINDS {
+                                let resp = ui.add(
+                                    egui::Button::new(
+                                        RichText::new(icon)
+                                            .size(13.0)
+                                            .color(Palette::TEXT_PRIMARY),
+                                    )
+                                    .fill(Palette::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(vec2(26.0, 24.0)),
+                                );
+                                if resp.on_hover_text(format!("Add {label}")).clicked() {
+                                    studio.push_undo();
+                                    let nid = studio.scene.add_node(kind, None);
+                                    if kind == NodeKind::Terrain3D {
+                                        if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                                            generate_terrain_heights(&mut n.terrain);
+                                        }
+                                    }
+                                    studio.select_single_node(nid);
+                                    studio.dirty = true;
+                                    studio.bump_scene_revision();
+                                    actions.push(StudioAction::FocusNode(nid));
+                                }
+                            }
+                        });
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("SKY & ATMOSPHERE")
+                                .size(9.0)
+                                .strong()
+                                .color(Palette::TEXT_MUTED),
+                        );
+                        let mut env_changed = false;
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Time").size(10.0).color(Palette::TEXT_MUTED));
+                            env_changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut studio.scene.environment.time_of_day,
+                                        0.0..=24.0,
+                                    )
+                                    .suffix("h"),
+                                )
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Sun").size(10.0).color(Palette::TEXT_MUTED));
+                            env_changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut studio.scene.environment.sun_angle,
+                                        0.0..=360.0,
+                                    )
+                                    .suffix("°"),
+                                )
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Exposure").size(10.0).color(Palette::TEXT_MUTED),
+                            );
+                            env_changed |= ui
+                                .add(egui::Slider::new(
+                                    &mut studio.scene.environment.exposure,
+                                    0.2..=3.0,
+                                ))
+                                .changed();
+                        });
+                        env_changed |= ui
+                            .checkbox(&mut studio.scene.environment.fog_enabled, "Distance Fog")
+                            .changed();
+                        if studio.scene.environment.fog_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Density").size(10.0).color(Palette::TEXT_MUTED),
+                                );
+                                env_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut studio.scene.environment.fog_density,
+                                        0.0..=0.08,
+                                    ))
+                                    .changed();
+                            });
+                        }
+                        env_changed |= ui
+                            .checkbox(
+                                &mut studio.scene.environment.volumetric_fog.enabled,
+                                "Volumetric Fog",
+                            )
+                            .changed();
+                        if studio.scene.environment.volumetric_fog.enabled {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Shafts").size(10.0).color(Palette::TEXT_MUTED),
+                                );
+                                env_changed |= ui
+                                    .add(egui::Slider::new(
+                                        &mut studio.scene.environment.volumetric_fog.shaft_intensity,
+                                        0.0..=4.0,
+                                    ))
+                                    .changed();
+                            });
+                        }
+                        if env_changed {
+                            studio.dirty = true;
+                            studio.bump_scene_revision();
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new("WORLD NODES")
+                                .size(9.0)
+                                .strong()
+                                .color(Palette::TEXT_MUTED),
+                        );
+                        let world_nodes: Vec<(u32, NodeKind, String, bool)> = studio
+                            .scene
+                            .nodes
+                            .iter()
+                            .filter(|n| {
+                                matches!(
+                                    n.kind,
+                                    NodeKind::Terrain3D
+                                        | NodeKind::WaterVolume3D
+                                        | NodeKind::Spline3D
+                                        | NodeKind::AreaLight
+                                        | NodeKind::ReflectionProbe
+                                        | NodeKind::Decal
+                                        | NodeKind::FogVolume3D
+                                )
+                            })
+                            .map(|n| (n.id, n.kind, n.name.clone(), n.visible))
+                            .collect();
+
+                        if world_nodes.is_empty() {
+                            ui.label(
+                                RichText::new("Tap an icon above to add a 3D world node.")
+                                    .size(10.0)
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        } else {
+                            for (nid, kind, name, vis) in world_nodes {
+                                let icon = WORLD_SPAWN_KINDS
+                                    .iter()
+                                    .find(|(k, _, _)| *k == kind)
+                                    .map(|(_, i, _)| *i)
+                                    .unwrap_or(icons::GLOBE);
+                                let selected = studio.selected_node_id == Some(nid);
+                                ui.horizontal(|ui| {
+                                    let eye_icon = if vis { icons::EYE } else { icons::EYE_OFF };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(eye_icon).size(10.0))
+                                                .frame(false)
+                                                .min_size(vec2(18.0, 18.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(n) = studio.scene.node_by_id_mut(nid) {
+                                            n.visible = !n.visible;
+                                            studio.dirty = true;
+                                            studio.bump_scene_revision();
+                                        }
+                                    }
+                                    if ui
+                                        .selectable_label(selected, format!("{icon} {name}"))
+                                        .clicked()
+                                    {
+                                        studio.select_single_node(nid);
+                                    }
+                                });
+                            }
+                        }
+                    });
+            });
+    });
+}
+
+pub fn render_spline_window(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    rect: Rect,
+    actions: &mut Vec<StudioAction>,
+) {
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        ui.shrink_clip_rect(rect);
+        Frame::new()
+            .fill(Palette::BG_PANEL)
+            .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+            .corner_radius(CornerRadius::same(7))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_min_size(ui.available_size());
+                let splines: Vec<(u32, String)> = studio
+                    .scene
+                    .nodes
+                    .iter()
+                    .filter(|n| n.kind == NodeKind::Spline3D)
+                    .map(|n| (n.id, n.name.clone()))
+                    .collect();
+
+                let active_spline_id = studio
+                    .selected_node_id
+                    .filter(|id| {
+                        studio
+                            .scene
+                            .node_by_id(*id)
+                            .is_some_and(|n| n.kind == NodeKind::Spline3D)
+                    })
+                    .or_else(|| splines.first().map(|(id, _)| *id));
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} Spline Path", icons::ACTIVITY))
+                            .size(11.0)
+                            .strong()
+                            .color(Palette::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(icons::PLUS).size(11.0))
+                                    .fill(Palette::BG_SURFACE)
+                                    .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                    .corner_radius(CornerRadius::same(4))
+                                    .min_size(vec2(22.0, 20.0)),
+                            )
+                            .on_hover_text("Create Spline3D")
+                            .clicked()
+                        {
+                            studio.push_undo();
+                            let nid = studio.scene.add_node(NodeKind::Spline3D, None);
+                            studio.select_single_node(nid);
+                            studio.dirty = true;
+                            studio.bump_scene_revision();
+                            actions.push(StudioAction::FocusNode(nid));
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                let Some(sid) = active_spline_id else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new("No Spline3D in scene.")
+                                .size(11.0)
+                                .color(Palette::TEXT_MUTED),
+                        );
+                        ui.add_space(6.0);
+                        if ui
+                            .button(RichText::new(format!("{} Create Spline3D", icons::PLUS)).size(11.0))
+                            .clicked()
+                        {
+                            studio.push_undo();
+                            let nid = studio.scene.add_node(NodeKind::Spline3D, None);
+                            studio.select_single_node(nid);
+                            studio.dirty = true;
+                            studio.bump_scene_revision();
+                            actions.push(StudioAction::FocusNode(nid));
+                        }
+                    });
+                    return;
+                };
+
+                ScrollArea::vertical()
+                    .id_salt("bbe_spline_panel_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut changed = false;
+                        if let Some(node) = studio.scene.node_by_id_mut(sid) {
+                            changed |= ui.checkbox(&mut node.spline.closed, "Closed Loop").changed();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Tension").size(10.0).color(Palette::TEXT_MUTED),
+                                );
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut node.spline.tension, 0.0..=1.0))
+                                    .changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Subdivs").size(10.0).color(Palette::TEXT_MUTED),
+                                );
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut node.spline.subdivisions)
+                                            .range(2..=64),
+                                    )
+                                    .changed();
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("POINTS ({})", node.spline.points.len()))
+                                        .size(9.0)
+                                        .strong()
+                                        .color(Palette::TEXT_MUTED),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .button(RichText::new(icons::PLUS).size(10.0))
+                                            .on_hover_text("Append Control Point")
+                                            .clicked()
+                                        {
+                                            let last = node
+                                                .spline
+                                                .points
+                                                .last()
+                                                .copied()
+                                                .unwrap_or([0.0, 0.0, 0.0]);
+                                            node.spline
+                                                .points
+                                                .push([last[0] + 2.0, last[1], last[2]]);
+                                            changed = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            let mut remove_idx: Option<usize> = None;
+                            let can_remove = node.spline.points.len() > 2;
+                            for (idx, pt) in node.spline.points.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!("#{idx}"))
+                                            .size(9.5)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                    changed |= ui
+                                        .add(egui::DragValue::new(&mut pt[0]).speed(0.1).prefix("x "))
+                                        .changed();
+                                    changed |= ui
+                                        .add(egui::DragValue::new(&mut pt[1]).speed(0.1).prefix("y "))
+                                        .changed();
+                                    changed |= ui
+                                        .add(egui::DragValue::new(&mut pt[2]).speed(0.1).prefix("z "))
+                                        .changed();
+                                    if can_remove
+                                        && ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(icons::TRASH_2).size(10.0),
+                                                )
+                                                .frame(false),
+                                            )
+                                            .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            }
+                            if let Some(idx) = remove_idx {
+                                node.spline.points.remove(idx);
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            studio.dirty = true;
+                            studio.bump_scene_revision();
+                        }
+                    });
+            });
+    });
+}

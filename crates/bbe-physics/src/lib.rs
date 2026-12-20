@@ -6,6 +6,7 @@ use rapier3d::control::{
 };
 use rapier3d::math::{Pose, Rotation, Vector};
 use rapier3d::parry::query::ShapeCastOptions;
+use rapier3d::parry::utils::Array2;
 use rapier3d::pipeline::PhysicsWorld as RapierWorld;
 use rapier3d::prelude::{
     ActiveCollisionTypes, ActiveEvents, ChannelEventCollector, ColliderBuilder, ColliderHandle,
@@ -213,6 +214,12 @@ pub enum ColliderShape {
     Compound {
         shapes: Vec<(Vec3, Quat, ColliderShape)>,
     },
+    Heightfield {
+        nrows: usize,
+        ncols: usize,
+        heights: Vec<f32>,
+        scale: Vec3,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -275,6 +282,15 @@ impl ColliderDesc {
 
     pub fn compound(shapes: Vec<(Vec3, Quat, ColliderShape)>) -> Self {
         Self::new(ColliderShape::Compound { shapes })
+    }
+
+    pub fn heightfield(nrows: usize, ncols: usize, heights: Vec<f32>, scale: Vec3) -> Self {
+        Self::new(ColliderShape::Heightfield {
+            nrows,
+            ncols,
+            heights,
+            scale,
+        })
     }
 }
 
@@ -562,6 +578,22 @@ impl PhysicsWorld {
                     ColliderBuilder::compound(parts)
                 } else {
                     ColliderBuilder::cuboid(0.5, 0.5, 0.5)
+                }
+            }
+            ColliderShape::Heightfield {
+                nrows,
+                ncols,
+                heights,
+                scale,
+            } => {
+                if let Some(shared) = build_heightfield_shape(nrows, ncols, &heights, scale) {
+                    ColliderBuilder::new(shared)
+                } else {
+                    ColliderBuilder::cuboid(
+                        (scale.x.abs() * 0.5).max(0.5),
+                        0.25,
+                        (scale.z.abs() * 0.5).max(0.5),
+                    )
                 }
             }
         };
@@ -1389,7 +1421,40 @@ fn build_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
                 Some(SharedShape::compound(parts))
             }
         }
+        ColliderShape::Heightfield {
+            nrows,
+            ncols,
+            heights,
+            scale,
+        } => build_heightfield_shape(*nrows, *ncols, heights, *scale),
     }
+}
+
+fn build_heightfield_shape(
+    nrows: usize,
+    ncols: usize,
+    heights: &[f32],
+    scale: Vec3,
+) -> Option<SharedShape> {
+    if nrows < 2
+        || ncols < 2
+        || heights.len() != nrows.saturating_mul(ncols)
+        || !scale.x.is_finite()
+        || !scale.y.is_finite()
+        || !scale.z.is_finite()
+        || scale.x.abs() <= 1e-4
+        || scale.z.abs() <= 1e-4
+    {
+        return None;
+    }
+    let sx = scale.x.abs();
+    let sy = scale.y.abs().max(1e-4);
+    let sz = scale.z.abs();
+    let arr = Array2::from_fn(nrows, ncols, |r, c| {
+        let h = heights[r * ncols + c];
+        if h.is_finite() { h } else { 0.0 }
+    });
+    Some(SharedShape::heightfield(arr, Vector::new(sx, sy, sz)))
 }
 
 fn flatten_compound_parts(
@@ -2615,5 +2680,25 @@ mod tests {
             .expect("should hit b2");
         assert_eq!(hit.node_id, Some(20));
         assert!(hit.distance > 3.5 && hit.distance < 4.5);
+    }
+
+    #[test]
+    fn heightfield_collider_supports_falling_sphere() {
+        let mut world = PhysicsWorld::default();
+        let grid = 9usize;
+        let heights = vec![0.5_f32; grid * grid];
+        let terrain_body = RigidBodyDesc::fixed(Vec3::ZERO);
+        let terrain_col = ColliderDesc::heightfield(grid, grid, heights, Vec3::new(32.0, 4.0, 32.0));
+        let _ = world.add_body_with_collider(terrain_body, terrain_col);
+
+        let (ball, _) = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(0.0, 5.0, 0.0)),
+            ColliderDesc::sphere(0.5),
+        );
+        for _ in 0..180 {
+            world.step(1.0 / 60.0);
+        }
+        let tf = world.body_transform(ball).expect("ball transform");
+        assert!(tf.position.y > 2.0 && tf.position.y < 3.2, "ball y={}", tf.position.y);
     }
 }

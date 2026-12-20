@@ -3014,6 +3014,12 @@ impl StudioHost {
             if !self.ui.scene.is_effectively_visible(n.id) {
                 continue;
             }
+            if n.kind == NodeKind::Terrain3D {
+                let key = bbe_editor_ui::terrain::terrain_mesh_key(n.id, n.terrain.sculpt_revision);
+                if seen_needed.insert(key.clone()) {
+                    needed.push(key);
+                }
+            }
             if let Some(mp) = n.mesh.mesh_path.as_ref() {
                 if seen_needed.insert(mp.clone()) {
                     needed.push(mp.clone());
@@ -3025,6 +3031,27 @@ impl StudioHost {
         for key in &needed {
             if !self.loaded_custom_meshes.contains_key(key) && !self.failed_mesh_paths.contains(key)
             {
+                if let Some(rest) = key.strip_prefix("procedural://terrain/") {
+                    if let Some(id_str) = rest.split('#').next() {
+                        if let Ok(nid) = id_str.parse::<u32>() {
+                            let prefix = format!("procedural://terrain/{nid}#");
+                            self.loaded_custom_meshes
+                                .retain(|k, _| !k.starts_with(&prefix) || k == key);
+                            if let Some(node) = self.ui.scene.node_by_id(nid) {
+                                let (mesh, bmin, bmax) =
+                                    bbe_editor_ui::terrain::build_terrain_cpu_mesh(&node.terrain);
+                                self.insert_cached_mesh(
+                                    key.clone(),
+                                    Arc::new(mesh),
+                                    bmin,
+                                    bmax,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let (base, _) = split_mesh_subkey(key);
                 missing_by_base
                     .entry(base.to_string())
@@ -5202,6 +5229,38 @@ impl StudioHost {
                                 break_force: node.joint.break_force,
                             });
                         }
+                    }
+                }
+                NodeKind::Terrain3D => {
+                    if self.ui.scene.is_effectively_visible(node.id) {
+                        let wt = self.ui.scene.world_transform(node.id);
+                        let res = bbe_editor_ui::terrain::terrain_grid_res(node.terrain.resolution);
+                        let heights = bbe_editor_ui::terrain::ensure_terrain_heights(&node.terrain);
+                        let sx = (node.terrain.size_x * wt.scale[0]).abs().max(2.0);
+                        let sy = (node.terrain.max_height * wt.scale[1]).abs().max(0.1);
+                        let sz = (node.terrain.size_z * wt.scale[2]).abs().max(2.0);
+                        scene.set_node_physics_config(
+                            nid,
+                            bbe_engine::playtest::PhysicsBodyConfig {
+                                shape_kind: 0,
+                                enabled: true,
+                                is_static: true,
+                                body_type: 1,
+                                friction: 0.75,
+                                restitution: 0.05,
+                                collider_enabled: true,
+                                collider_shape: 8,
+                                collision_layer: 1,
+                                collision_mask: u32::MAX,
+                                model_collider: Some(ModelColliderPayload::Heightfield {
+                                    nrows: res,
+                                    ncols: res,
+                                    heights: Arc::new(heights),
+                                    scale: [sx, sy, sz],
+                                }),
+                                ..Default::default()
+                            },
+                        );
                     }
                 }
                 NodeKind::WaterVolume3D => {

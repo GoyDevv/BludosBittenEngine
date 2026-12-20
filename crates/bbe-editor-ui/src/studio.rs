@@ -415,6 +415,7 @@ pub struct BbeStudioUi {
     pub script_new_name: String,
     pub panel_layout: PanelLayoutState,
     pub dock: DockLayout,
+    pub terrain_tool: crate::terrain::TerrainToolState,
     pub file_browser: FileBrowserState,
     pub settings: StudioSettings,
     pub settings_tab: SettingsCategory,
@@ -596,6 +597,7 @@ impl BbeStudioUi {
             script_new_name: String::new(),
             panel_layout: PanelLayoutState::default(),
             dock: DockLayout::default(),
+            terrain_tool: crate::terrain::TerrainToolState::default(),
             file_browser: FileBrowserState::default(),
             settings: default_settings,
             settings_tab: SettingsCategory::General,
@@ -3078,7 +3080,39 @@ impl BbeStudioUi {
             if !self.scene.is_effectively_visible(node.id) {
                 continue;
             }
-            if let Some(shape) = node.kind.primitive_shape() {
+            if node.kind == NodeKind::Terrain3D {
+                let wt = self.scene.world_transform(node.id);
+                let mesh_key =
+                    crate::terrain::terrain_mesh_key(node.id, node.terrain.sculpt_revision);
+                params.objects.push(LiveSceneObject {
+                    id: node.id as u64,
+                    shape: bbe_renderer::PrimitiveShape::Cube,
+                    position: wt.position,
+                    rotation_deg: wt.rotation_deg,
+                    scale: wt.scale,
+                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                    base_color: [1.0, 1.0, 1.0],
+                    metallic: 0.0,
+                    roughness: 0.88,
+                    emissive: [0.0, 0.0, 0.0],
+                    mesh_path: Some(mesh_key),
+                    opacity: 1.0,
+                    alpha_mode: 0,
+                    alpha_cutoff: 0.5,
+                    cull_mode: bbe_renderer::MaterialCullMode::Back,
+                    double_sided: false,
+                    cast_shadows: node.terrain.cast_shadows,
+                    receive_shadows: true,
+                    transparency: 0.0,
+                    visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                    visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                    lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                    extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                    render_layers: node.geometry.render_layers,
+                    skeleton_id: None,
+                    ..LiveSceneObject::default()
+                });
+            } else if let Some(shape) = node.kind.primitive_shape() {
                 let wt = self.scene.world_transform(node.id);
                 let eff_mat = node
                     .geometry
@@ -3846,10 +3880,15 @@ impl BbeStudioUi {
                 }
             }
         }
-        if self.dock.find_panel_zone(DockPanelId::Properties).is_none()
-            && !panels.contains(&DockPanelId::Properties)
-        {
-            panels.push(DockPanelId::Properties);
+        for p in [
+            DockPanelId::Properties,
+            DockPanelId::Terrain,
+            DockPanelId::Spline,
+            DockPanelId::World,
+        ] {
+            if self.dock.find_panel_zone(p).is_none() && !panels.contains(&p) {
+                panels.push(p);
+            }
         }
         panels
     }
@@ -4213,6 +4252,15 @@ impl BbeStudioUi {
                 self.available_textures = textures;
                 self.available_meshes = meshes;
                 self.available_audio = audio;
+            }
+            DockPanelId::Terrain => {
+                crate::terrain::render_terrain_window(self, ui, content_rect, actions);
+            }
+            DockPanelId::Spline => {
+                crate::world_panel::render_spline_window(self, ui, content_rect, actions);
+            }
+            DockPanelId::World => {
+                crate::world_panel::render_world_window(self, ui, content_rect, actions);
             }
             DockPanelId::Output => {
                 render_bottom_dock_card(self, ui, content_rect, bottom_solo_output);
@@ -6088,6 +6136,9 @@ impl BbeStudioUi {
                                     DockPanelId::Explorer,
                                     DockPanelId::Files,
                                     DockPanelId::Properties,
+                                    DockPanelId::Terrain,
+                                    DockPanelId::Spline,
+                                    DockPanelId::World,
                                     DockPanelId::Output,
                                 ] {
                                     let is_open = self.is_panel_open(panel_id);

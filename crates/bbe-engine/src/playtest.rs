@@ -18,6 +18,12 @@ pub enum ModelColliderPayload {
     TriMesh(std::sync::Arc<(Vec<[f32; 3]>, Vec<[u32; 3]>)>),
     ConvexHull(std::sync::Arc<Vec<[f32; 3]>>),
     Compound(Vec<ChildColliderPayload>),
+    Heightfield {
+        nrows: usize,
+        ncols: usize,
+        heights: std::sync::Arc<Vec<f32>>,
+        scale: [f32; 3],
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -402,6 +408,7 @@ impl PlaytestSession {
                             .as_ref()
                             .is_some_and(|arc| !arc.0.is_empty() && !arc.1.is_empty())
                     }),
+                    Some(ModelColliderPayload::Heightfield { heights, .. }) => !heights.is_empty(),
                     Some(ModelColliderPayload::ConvexHull(_)) => false,
                     None => has_trimesh_data,
                 },
@@ -1949,6 +1956,17 @@ fn build_collider_desc(snap: &TransformSnapshot) -> ColliderDesc {
             };
             if let Some(payload) = &snap.physics.model_collider {
                 match payload {
+                    ModelColliderPayload::Heightfield {
+                        nrows,
+                        ncols,
+                        heights,
+                        scale: hf_scale,
+                    } => ColliderDesc::heightfield(
+                        *nrows,
+                        *ncols,
+                        heights.as_ref().clone(),
+                        Vec3::from_array(*hf_scale),
+                    ),
                     ModelColliderPayload::TriMesh(arc) => {
                         let sv = scale_pts(&arc.0, scale_vec);
                         if is_static {

@@ -4657,6 +4657,9 @@ fn render_extended_3d_node_sections(
                         t.mark_discrete();
                     }
                 }
+                if t.changed {
+                    node.terrain.sculpt_revision = node.terrain.sculpt_revision.wrapping_add(1);
+                }
                 t
             }));
         }
