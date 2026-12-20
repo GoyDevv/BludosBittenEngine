@@ -3117,6 +3117,37 @@ impl BbeStudioUi {
                     skeleton_id: None,
                     ..LiveSceneObject::default()
                 });
+                if node.terrain.foliage.enabled && node.terrain.foliage.density > 0 {
+                    let f_key = crate::foliage::foliage_mesh_key(node.id, &node.terrain);
+                    params.objects.push(LiveSceneObject {
+                        id: crate::foliage::foliage_object_id(node.id),
+                        shape: bbe_renderer::PrimitiveShape::Cube,
+                        position: wt.position,
+                        rotation_deg: wt.rotation_deg,
+                        scale: wt.scale,
+                        world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                        base_color: [1.0, 1.0, 1.0],
+                        metallic: 0.0,
+                        roughness: 0.62,
+                        emissive: [0.0, 0.0, 0.0],
+                        mesh_path: Some(f_key),
+                        opacity: 1.0,
+                        alpha_mode: 0,
+                        alpha_cutoff: 0.5,
+                        cull_mode: bbe_renderer::MaterialCullMode::Disabled,
+                        double_sided: true,
+                        cast_shadows: node.terrain.foliage.style == crate::model::FoliageStyle::ForestCanopy,
+                        receive_shadows: true,
+                        transparency: 0.0,
+                        visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                        visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                        lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                        extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                        render_layers: node.geometry.render_layers,
+                        skeleton_id: None,
+                        ..LiveSceneObject::default()
+                    });
+                }
             } else if node.kind == NodeKind::WaterVolume3D {
                 let wt = self.scene.world_transform(node.id);
                 let mesh_key = crate::water::water_mesh_key(node.id, &node.water_volume);

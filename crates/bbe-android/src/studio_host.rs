@@ -2957,16 +2957,47 @@ impl StudioHost {
                 subsurface: mat.subsurface.clamp(0.0, 1.0),
                 transmission: mat.transmission.clamp(0.0, 1.0),
                 anisotropy: mat.anisotropy.clamp(-1.0, 1.0),
-                foliage_wind_sway: mat.foliage_wind_sway.clamp(0.0, 2.0),
+                foliage_wind_sway: bbe_editor_ui::foliage::effective_scene_wind_sway(
+                    &self.ui.scene,
+                    mat.foliage_wind_sway,
+                ),
                 detail_scale: mat.detail_scale.clamp(1.0, 64.0),
                 detail_strength: mat.detail_strength.clamp(0.0, 1.0),
             };
             (built, needs_insert)
         };
         for node in &self.ui.scene.nodes {
-            if !self.ui.scene.is_effectively_visible(node.id)
-                || node.kind.primitive_shape().is_none()
+            if !self.ui.scene.is_effectively_visible(node.id) {
+                continue;
+            }
+            if node.kind == NodeKind::Terrain3D
+                && node.terrain.foliage.enabled
+                && node.terrain.foliage.density > 0
             {
+                let sway = bbe_editor_ui::foliage::effective_scene_wind_sway(
+                    &self.ui.scene,
+                    node.terrain.foliage.wind_sway,
+                );
+                let f_mat = SceneObjectMaterial {
+                    cull_mode: MaterialCullMode::Disabled,
+                    double_sided: true,
+                    cast_shadows: node.terrain.foliage.style
+                        == bbe_editor_ui::model::FoliageStyle::ForestCanopy,
+                    receive_shadows: true,
+                    vertex_color_use_as_albedo: true,
+                    base_color: [1.0, 1.0, 1.0],
+                    metallic: 0.0,
+                    roughness: 0.62,
+                    subsurface: node.terrain.foliage.subsurface.clamp(0.0, 1.0),
+                    foliage_wind_sway: sway,
+                    ..SceneObjectMaterial::default()
+                };
+                params
+                    .object_materials
+                    .insert(bbe_editor_ui::foliage::foliage_object_id(node.id), f_mat);
+                continue;
+            }
+            if node.kind.primitive_shape().is_none() {
                 continue;
             }
             let eff_mat = node
@@ -3106,6 +3137,27 @@ impl StudioHost {
                             if let Some(node) = self.ui.scene.node_by_id(nid) {
                                 let (mesh, bmin, bmax) =
                                     bbe_editor_ui::spline::build_spline_cpu_mesh(&node.spline);
+                                self.insert_cached_mesh(
+                                    key.clone(),
+                                    Arc::new(mesh),
+                                    bmin,
+                                    bmax,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = key.strip_prefix("procedural://foliage/") {
+                    if let Some(id_str) = rest.split('#').next() {
+                        if let Ok(nid) = id_str.parse::<u32>() {
+                            let prefix = format!("procedural://foliage/{nid}#");
+                            self.loaded_custom_meshes
+                                .retain(|k, _| !k.starts_with(&prefix) || k == key);
+                            if let Some(node) = self.ui.scene.node_by_id(nid) {
+                                let (mesh, bmin, bmax) =
+                                    bbe_editor_ui::foliage::build_foliage_cpu_mesh(&node.terrain);
                                 self.insert_cached_mesh(
                                     key.clone(),
                                     Arc::new(mesh),

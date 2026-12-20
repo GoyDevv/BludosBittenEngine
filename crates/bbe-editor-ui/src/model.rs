@@ -2111,6 +2111,79 @@ pub struct Terrain3DProps {
     pub snow_height: f32,
     pub rock_slope: f32,
     pub sculpt_revision: u64,
+    #[serde(default)]
+    pub foliage: TerrainFoliageProps,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FoliageStyle {
+    GrassTufts,
+    MeadowWildflowers,
+    FernClusters,
+    ShrubBushes,
+    ForestCanopy,
+}
+
+impl FoliageStyle {
+    pub const ALL: [Self; 5] = [
+        Self::GrassTufts,
+        Self::MeadowWildflowers,
+        Self::FernClusters,
+        Self::ShrubBushes,
+        Self::ForestCanopy,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GrassTufts => "Grass",
+            Self::MeadowWildflowers => "Wildflowers",
+            Self::FernClusters => "Ferns",
+            Self::ShrubBushes => "Shrubs",
+            Self::ForestCanopy => "Canopy",
+        }
+    }
+}
+
+impl Default for FoliageStyle {
+    fn default() -> Self {
+        Self::GrassTufts
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TerrainFoliageProps {
+    pub enabled: bool,
+    pub style: FoliageStyle,
+    pub density: u32,
+    pub scale: f32,
+    pub scale_jitter: f32,
+    pub max_slope_deg: f32,
+    pub min_height: f32,
+    pub max_height: f32,
+    pub wind_sway: f32,
+    pub subsurface: f32,
+    pub color_tint: [f32; 3],
+    pub seed: u32,
+}
+
+impl Default for TerrainFoliageProps {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            style: FoliageStyle::GrassTufts,
+            density: 800,
+            scale: 0.9,
+            scale_jitter: 0.45,
+            max_slope_deg: 32.0,
+            min_height: 0.12,
+            max_height: 0.78,
+            wind_sway: 0.65,
+            subsurface: 0.55,
+            color_tint: [0.32, 0.62, 0.24],
+            seed: 1337,
+        }
+    }
 }
 
 impl Default for Terrain3DProps {
@@ -2137,6 +2210,7 @@ impl Default for Terrain3DProps {
             snow_height: 0.78,
             rock_slope: 0.28,
             sculpt_revision: 1,
+            foliage: TerrainFoliageProps::default(),
         }
     }
 }

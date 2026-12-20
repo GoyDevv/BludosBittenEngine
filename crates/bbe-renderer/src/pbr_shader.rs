@@ -961,7 +961,7 @@ fn vs_pbr(
     let sway_amp = material.surface_ext2.y;
     if (sway_amp > 0.0001) {
         let t_wind = scene.post_params_d.w * 2.4;
-        let h_w = clamp(pos.y + 0.5, 0.0, 2.0);
+        let h_w = clamp(uv.y, 0.0, 1.0);
         let bend = h_w * h_w * sway_amp * 0.14;
         let gust = sin(world_pos.x * 0.65 + world_pos.z * 0.45 + t_wind) * 0.7
             + sin(world_pos.x * 1.9 - world_pos.z * 1.4 + t_wind * 2.15) * 0.3;
@@ -2378,7 +2378,7 @@ fn vs_pbr_skinned(
     let sway_amp = material.surface_ext2.y;
     if (sway_amp > 0.0001) {
         let t_wind = scene.post_params_d.w * 2.4;
-        let h_w = clamp(sk.pos.y + 0.5, 0.0, 2.0);
+        let h_w = clamp(uv.y, 0.0, 1.0);
         let bend = h_w * h_w * sway_amp * 0.14;
         let gust = sin(world_pos.x * 0.65 + world_pos.z * 0.45 + t_wind) * 0.7
             + sin(world_pos.x * 1.9 - world_pos.z * 1.4 + t_wind * 2.15) * 0.3;

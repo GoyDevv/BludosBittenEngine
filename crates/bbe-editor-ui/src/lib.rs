@@ -13,6 +13,7 @@ mod playtest;
 mod properties;
 pub mod settings;
 pub mod studio;
+pub mod foliage;
 pub mod terrain;
 pub mod navmesh_ui;
 pub mod spline;
