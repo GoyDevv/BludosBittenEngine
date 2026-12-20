@@ -91,6 +91,8 @@ pub enum HostCommand {
     LogText { text: String },
     SetVar { key: String, value: f64 },
     SetFov { node_id: u32, fov_deg: f32 },
+    NavMoveTo { node_id: u32, x: f32, y: f32, z: f32, speed: f32 },
+    NavStop { node_id: u32 },
 }
 
 const REG_FRAME_GUARD: usize = 512;
@@ -152,6 +154,7 @@ pub struct Vm {
     host_scales: HashMap<u64, [f32; 3]>,
     host_vars: HashMap<String, f64>,
     host_button_clicked: HashMap<u64, bool>,
+    nav_remaining_map: HashMap<u32, f32>,
 }
 
 impl Vm {
@@ -196,6 +199,7 @@ impl Vm {
             host_scales: HashMap::new(),
             host_vars: HashMap::new(),
             host_button_clicked: HashMap::new(),
+            nav_remaining_map: HashMap::new(),
         }
     }
 
@@ -285,6 +289,14 @@ impl Vm {
 
     pub fn set_host_button_clicked(&mut self, id: u64, clicked: bool) {
         self.host_button_clicked.insert(id, clicked);
+    }
+
+    pub fn set_nav_remaining(&mut self, node_id: u32, dist: f32) {
+        self.nav_remaining_map.insert(node_id, dist.max(0.0));
+    }
+
+    pub fn clear_nav_remaining(&mut self) {
+        self.nav_remaining_map.clear();
     }
 
     pub fn clear_host_button_clicks(&mut self) {
@@ -1405,6 +1417,31 @@ impl Vm {
                             let fov_deg = f32_at(1).clamp(20.0, 120.0);
                             self.host_commands.push(HostCommand::SetFov { node_id, fov_deg });
                             *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::NavMoveTo as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let x_pos = f32_at(1);
+                            let y_pos = f32_at(2);
+                            let z_pos = f32_at(3);
+                            let speed = f32_at(4);
+                            self.host_commands.push(HostCommand::NavMoveTo {
+                                node_id,
+                                x: x_pos,
+                                y: y_pos,
+                                z: z_pos,
+                                speed: if speed.is_finite() && speed > 0.0 { speed } else { 3.5 },
+                            });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::NavStop as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            self.host_commands.push(HostCommand::NavStop { node_id });
+                            *regs.add(base + a) = Value::NIL;
+                        }
+                        x if x == HostFn::NavRemaining as u8 => {
+                            let node_id = id_u64.min(u32::MAX as u64) as u32;
+                            let rem = self.nav_remaining_map.get(&node_id).copied().unwrap_or(0.0);
+                            *regs.add(base + a) = Value::from_f64(f64::from(rem));
                         }
                         _ => return Err(VmError::InvalidOpcode(OP_HOST_CALL)),
                     }

@@ -170,6 +170,9 @@ pub fn check(program: &Program) -> Result<TypedInfo, Vec<Diagnostic>> {
     checker.fn_sigs.insert("look_at".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
     checker.fn_sigs.insert("is_button_clicked".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
     checker.fn_sigs.insert("set_fov".into(), FnSig { params: vec![Ty::I32, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("nav_move_to".into(), FnSig { params: vec![Ty::I32, Ty::F64, Ty::F64, Ty::F64, Ty::F64], ret: Ty::Void });
+    checker.fn_sigs.insert("nav_stop".into(), FnSig { params: vec![Ty::I32], ret: Ty::Void });
+    checker.fn_sigs.insert("nav_remaining".into(), FnSig { params: vec![Ty::I32], ret: Ty::F64 });
 
     for item in &program.items {
         match item {

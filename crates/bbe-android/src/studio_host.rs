@@ -4982,6 +4982,7 @@ impl StudioHost {
         scene.node_metadata.clear();
         scene.joints.clear();
         scene.water_volumes.clear();
+        scene.navmeshes.clear();
         scene.wind_zones.clear();
         scene.nodes_2d.clear();
         scene.tilemaps_2d.clear();
@@ -5405,6 +5406,13 @@ impl StudioHost {
                                     ..Default::default()
                                 },
                             );
+                        }
+                    }
+                }
+                NodeKind::NavigationRegion3D => {
+                    if node.visible {
+                        if let Some(nm) = bbe_editor_ui::navmesh_ui::bake_scene_navmesh(&self.ui.scene, node.id) {
+                            scene.navmeshes.push(nm);
                         }
                     }
                 }

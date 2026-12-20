@@ -147,6 +147,9 @@ pub enum HostFn {
     LookAt = 83,
     IsButtonClicked = 84,
     SetFov = 85,
+    NavMoveTo = 86,
+    NavStop = 87,
+    NavRemaining = 88,
 }
 
 #[inline]

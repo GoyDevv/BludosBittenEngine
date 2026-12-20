@@ -309,6 +309,7 @@ pub struct PlaytestSession {
     node_parents: HashMap<u64, u64>,
     character_bodies: HashMap<u64, CharacterBodyRuntime>,
     water_volumes: Vec<WaterVolumeConfig>,
+    nav_crowd: crate::navmesh::NavCrowd,
     wind_zones: Vec<WindZoneConfig>,
     ui_joysticks: HashMap<u64, [f32; 2]>,
     ui_buttons: HashMap<u64, bool>,
@@ -540,6 +541,7 @@ impl PlaytestSession {
             node_parents: HashMap::new(),
             character_bodies,
             water_volumes: Vec::new(),
+            nav_crowd: crate::navmesh::NavCrowd::new(),
             wind_zones: Vec::new(),
             ui_joysticks: HashMap::new(),
             ui_buttons: HashMap::new(),
@@ -629,6 +631,10 @@ impl PlaytestSession {
 
     pub fn set_water_volumes(&mut self, waters: Vec<WaterVolumeConfig>) {
         self.water_volumes = waters;
+    }
+
+    pub fn set_navmeshes(&mut self, navmeshes: Vec<crate::navmesh::NavMesh>) {
+        self.nav_crowd.set_navmeshes(navmeshes);
     }
 
     pub fn set_wind_zones(&mut self, winds: Vec<WindZoneConfig>) {
@@ -1840,7 +1846,66 @@ impl PlaytestSession {
                         speed: *speed,
                     });
                 }
+                HostCommand::NavMoveTo {
+                    node_id,
+                    x,
+                    y,
+                    z,
+                    speed,
+                } => {
+                    let start = self
+                        .snapshots
+                        .iter()
+                        .find(|sn| sn.id == *node_id as u64)
+                        .map(|sn| bbe_core::Vec3::from_array(sn.position))
+                        .unwrap_or(bbe_core::Vec3::ZERO);
+                    self.nav_crowd.set_agent_target(
+                        *node_id,
+                        start,
+                        bbe_core::Vec3::new(*x, *y, *z),
+                        *speed,
+                        0.4,
+                    );
+                }
+                HostCommand::NavStop { node_id } => {
+                    self.nav_crowd.stop_agent(*node_id);
+                }
                 _ => {}
+            }
+        }
+
+        let nav_updates = self.nav_crowd.step(clamped_dt);
+        for (nid, new_pos, yaw_opt) in nav_updates {
+            let pos_arr = new_pos.to_array();
+            if let Some(sn) = self.snapshots.iter_mut().find(|sn| sn.id == nid as u64) {
+                sn.position = pos_arr;
+                if let Some(yaw) = yaw_opt {
+                    sn.rotation_deg[1] = yaw;
+                }
+            }
+            self.vm.set_host_position(nid as u64, pos_arr);
+            for ns in &mut self.node_scripts {
+                ns.vm.set_host_position(nid as u64, pos_arr);
+            }
+            host_commands.push(HostCommand::SetPos {
+                id: nid as u64,
+                pos: pos_arr,
+            });
+            if let Some(yaw) = yaw_opt {
+                host_commands.push(HostCommand::SetRot {
+                    id: nid as u64,
+                    rot_deg: [0.0, yaw, 0.0],
+                });
+            }
+        }
+        let rem_snap = self.nav_crowd.agent_remaining_snapshot();
+        for (nid, dist) in rem_snap {
+            self.vm.set_nav_remaining(nid, dist);
+            for ns in &mut self.node_scripts {
+                ns.vm.set_nav_remaining(nid, dist);
+                if ns.node_id == nid as u64 {
+                    ns.vm.set_nav_remaining(0, dist);
+                }
             }
         }
 
@@ -2133,6 +2198,22 @@ fn retarget_node_cmd(cmd: HostCommand, owner_id: u64) -> HostCommand {
         HostCommand::SetFov { node_id: 0, fov_deg } => HostCommand::SetFov {
             node_id: owner_id.min(u32::MAX as u64) as u32,
             fov_deg,
+        },
+        HostCommand::NavMoveTo {
+            node_id: 0,
+            x,
+            y,
+            z,
+            speed,
+        } => HostCommand::NavMoveTo {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
+            x,
+            y,
+            z,
+            speed,
+        },
+        HostCommand::NavStop { node_id: 0 } => HostCommand::NavStop {
+            node_id: owner_id.min(u32::MAX as u64) as u32,
         },
         HostCommand::SetVelocity { node_id: 0, vx, vy, vz } => HostCommand::SetVelocity {
             node_id: owner_id.min(u32::MAX as u64) as u32,
@@ -3475,5 +3556,45 @@ on once {
         session.set_paused(true);
         let paused = session.step(0.016).expect("paused step");
         assert!(paused.anim_requests.is_empty());
+    }
+
+    #[test]
+    fn playtest_nav_move_to_steers_agent_and_updates_remaining() {
+        let snap = TransformSnapshot {
+            id: 5,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            physics: PhysicsBodyConfig::default(),
+        };
+        let script = r#"
+            on once {
+                nav_move_to(5, 4.0, 0.0, 0.0, 4.0)
+            }
+            on update(dt: num) {
+                set_var("rem", nav_remaining(5))
+            }
+        "#;
+        let mut session = PlaytestSession::start(script, vec![snap]).expect("start");
+        let nav = crate::navmesh::NavMesh::bake(
+            crate::navmesh::NavBakeConfig {
+                bounds_size: [16.0, 4.0, 16.0],
+                cell_size: 0.5,
+                ..Default::default()
+            },
+            &[],
+            |_, _| (0.0, [0.0, 1.0, 0.0]),
+        );
+        session.set_navmeshes(vec![nav]);
+        let mut last_pos = [0.0_f32; 3];
+        for _ in 0..90 {
+            let out = session.step(1.0 / 60.0).expect("step");
+            for cmd in &out.host_commands {
+                if let HostCommand::SetPos { id: 5, pos } = *cmd {
+                    last_pos = pos;
+                }
+            }
+        }
+        assert!(last_pos[0] > 3.5, "agent should reach goal X~4.0, got {:?}", last_pos);
     }
 }

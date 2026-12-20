@@ -1773,6 +1773,9 @@ fn is_bb_builtin_or_hook(ident: &str) -> bool {
             | "look_at"
             | "dist_3d"
             | "set_fov"
+            | "nav_move_to"
+            | "nav_stop"
+            | "nav_remaining"
             | "set_active_camera"
             | "set_time"
             | "log"
@@ -2248,6 +2251,9 @@ fn build_bb_completions(prefix: &str, scene_nodes: &[String]) -> Vec<CompletionI
         ("look_at(id, tx, ty, tz)", "look_at(", "Aim node toward target point"),
         ("dist_3d(x1, y1, z1, x2, y2, z2)", "dist_3d(", "Euclidean distance in 3D"),
         ("set_fov(id, fov_deg)", "set_fov(", "Set Camera3D vertical FOV"),
+        ("nav_move_to(id, x, y, z, speed)", "nav_move_to(", "Steer node along baked NavigationRegion3D"),
+        ("nav_stop(id)", "nav_stop(", "Stop active navmesh steering for node"),
+        ("nav_remaining(id)", "nav_remaining(", "Remaining navmesh path distance in meters"),
         ("set_active_camera(id)", "set_active_camera(", "Switch active playtest camera"),
         ("set_time(hours)", "set_time(", "Set sky time of day (0-24)"),
         ("log(value: num)", "log(", "Print numeric value to console"),

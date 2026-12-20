@@ -322,6 +322,7 @@ struct SharedEditorScene {
     node_metadata: Vec<(u64, String, Option<u64>)>,
     joints: Vec<JointSceneConfig>,
     water_volumes: Vec<WaterVolumeConfig>,
+    navmeshes: Vec<bbe_engine::NavMesh>,
     wind_zones: Vec<WindZoneConfig>,
     pending_ui_text_updates: Vec<(u64, String)>,
     pending_ui_color_updates: Vec<(u64, [f32; 4])>,
@@ -373,6 +374,7 @@ impl Default for SharedEditorScene {
             node_metadata: Vec::new(),
             joints: Vec::new(),
             water_volumes: Vec::new(),
+            navmeshes: Vec::new(),
             wind_zones: Vec::new(),
             pending_ui_text_updates: Vec::new(),
             pending_ui_color_updates: Vec::new(),
@@ -1387,6 +1389,7 @@ impl SharedEditorScene {
                     session.set_node_metadata(self.node_metadata.clone());
                     session.set_joints(self.joints.clone());
                     session.set_water_volumes(self.water_volumes.clone());
+                    session.set_navmeshes(self.navmeshes.clone());
                     session.set_wind_zones(self.wind_zones.clone());
                     self.pending_ui_text_updates.clear();
                     self.pending_ui_color_updates.clear();
@@ -1670,7 +1673,9 @@ impl SharedEditorScene {
                 | HostCommand::ApplyForce { .. }
                 | HostCommand::ApplyTorque { .. }
                 | HostCommand::SetAngularVelocity { .. }
-                | HostCommand::SetVar { .. } => {}
+                | HostCommand::SetVar { .. }
+                | HostCommand::NavMoveTo { .. }
+                | HostCommand::NavStop { .. } => {}
                 HostCommand::SetFov { node_id, fov_deg } => {
                     for (&nid, cam) in &mut self.camera_nodes {
                         if node_id == 0 || nid == u64::from(node_id) {

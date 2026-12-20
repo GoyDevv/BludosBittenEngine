@@ -835,7 +835,7 @@ impl<'a> FnCompiler<'a> {
                     | "set_var" | "get_var"
                     | "get_up_x" | "get_up_y" | "get_up_z"
                     | "get_scale_x" | "get_scale_y" | "get_scale_z"
-                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" => {
+                    | "dist_3d" | "look_at" | "is_button_clicked" | "set_fov" | "nav_move_to" | "nav_stop" | "nav_remaining" => {
                         let host_fn = match name.as_str() {
                             "move" => HostFn::MoveNode,
                             "set_pos" => HostFn::SetPos,
@@ -923,6 +923,9 @@ impl<'a> FnCompiler<'a> {
                             "look_at" => HostFn::LookAt,
                             "is_button_clicked" => HostFn::IsButtonClicked,
                             "set_fov" => HostFn::SetFov,
+                            "nav_move_to" => HostFn::NavMoveTo,
+                            "nav_stop" => HostFn::NavStop,
+                            "nav_remaining" => HostFn::NavRemaining,
                             _ => {
                                 return Err(Diagnostic::error(
                                     callee.span,
