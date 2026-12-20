@@ -14,7 +14,7 @@ use crate::pbr_shader::{
     DEBUG_LINE_WGSL, DEPTH_PREPASS_SKINNED_WGSL, DEPTH_PREPASS_WGSL, GRID_WGSL,
     LIVE_SHADOW_ALPHA_SKINNED_WGSL, LIVE_SHADOW_ALPHA_WGSL, LIVE_SHADOW_SKINNED_WGSL,
     LIVE_SHADOW_WGSL, OUTLINE_ALPHA_SKINNED_WGSL, OUTLINE_ALPHA_WGSL, OUTLINE_SKINNED_WGSL,
-    OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_SKINNED_WGSL, PBR_TEXTURED_WGSL, pbr_opaque_wgsl,
+    OUTLINE_WGSL, PARTICLE_WGSL, PBR_TEXTURED_SKINNED_WGSL, PBR_TEXTURED_WGSL, pbr_fast_opaque_wgsl, pbr_opaque_wgsl,
 };
 use crate::shader::compile_wgsl_spirv;
 use crate::texture_cache::{GpuTextureCache, SamplerFilter, SamplerKey, SamplerWrap, TextureColorSpace};
@@ -1989,6 +1989,9 @@ pub struct VulkanLiveRenderer {
     pbr_pipeline: vk::Pipeline,
     pbr_front_cull_pipeline: vk::Pipeline,
     pbr_double_sided_pipeline: vk::Pipeline,
+    pbr_fast_pipeline: vk::Pipeline,
+    pbr_fast_front_cull_pipeline: vk::Pipeline,
+    pbr_fast_double_sided_pipeline: vk::Pipeline,
     pbr_mask_pipeline: vk::Pipeline,
     pbr_mask_front_cull_pipeline: vk::Pipeline,
     pbr_mask_double_sided_pipeline: vk::Pipeline,
@@ -2252,6 +2255,8 @@ impl VulkanLiveRenderer {
         let sky_spv = compile_wgsl(SKYBOX_LUT_WGSL, "vs_skybox", "fs_skybox")?;
         let pbr_opaque_src = pbr_opaque_wgsl(PBR_TEXTURED_WGSL);
         let pbr_opaque_spv = compile_wgsl(&pbr_opaque_src, "vs_pbr", "fs_pbr")?;
+        let pbr_fast_src = pbr_fast_opaque_wgsl();
+        let pbr_fast_spv = compile_wgsl(&pbr_fast_src, "vs_pbr", "fs_pbr")?;
         let pbr_spv = compile_wgsl(PBR_TEXTURED_WGSL, "vs_pbr", "fs_pbr")?;
         let grid_spv = compile_wgsl(GRID_WGSL, "vs_grid", "fs_grid")?;
         let outline_spv = compile_wgsl(OUTLINE_WGSL, "vs_outline", "fs_outline")?;
@@ -4030,6 +4035,7 @@ impl VulkanLiveRenderer {
         let shadow_alpha_mod = create_shader_module(&device, &shadow_alpha_spv.spirv)?;
         let sky_mod = create_shader_module(&device, &sky_spv.spirv)?;
         let pbr_opaque_mod = create_shader_module(&device, &pbr_opaque_spv.spirv)?;
+        let pbr_fast_mod = create_shader_module(&device, &pbr_fast_spv.spirv)?;
         let pbr_mod = create_shader_module(&device, &pbr_spv.spirv)?;
         let grid_mod = create_shader_module(&device, &grid_spv.spirv)?;
         let outline_mod = create_shader_module(&device, &outline_spv.spirv)?;
@@ -4206,6 +4212,39 @@ impl VulkanLiveRenderer {
             scene_rp_depth_discard,
             pbr_pipeline_layout,
             pbr_opaque_mod,
+            vk::CullModeFlags::NONE,
+            false,
+            vk::PolygonMode::FILL,
+            false,
+        )?;
+        let pbr_fast_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_fast_mod,
+            vk::CullModeFlags::BACK,
+            false,
+            vk::PolygonMode::FILL,
+            false,
+        )?;
+        let pbr_fast_front_cull_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_fast_mod,
+            vk::CullModeFlags::FRONT,
+            false,
+            vk::PolygonMode::FILL,
+            false,
+        )?;
+        let pbr_fast_double_sided_pipeline = create_pbr_pipeline(
+            &device,
+            pipeline_cache,
+            scene_rp_depth_discard,
+            pbr_pipeline_layout,
+            pbr_fast_mod,
             vk::CullModeFlags::NONE,
             false,
             vk::PolygonMode::FILL,
@@ -4565,6 +4604,7 @@ impl VulkanLiveRenderer {
             device.destroy_shader_module(shadow_mod, None);
             device.destroy_shader_module(shadow_alpha_mod, None);
             device.destroy_shader_module(sky_mod, None);
+            device.destroy_shader_module(pbr_fast_mod, None);
             device.destroy_shader_module(pbr_opaque_mod, None);
             device.destroy_shader_module(pbr_mod, None);
             device.destroy_shader_module(grid_mod, None);
@@ -4743,6 +4783,9 @@ impl VulkanLiveRenderer {
             pbr_pipeline,
             pbr_front_cull_pipeline,
             pbr_double_sided_pipeline,
+            pbr_fast_pipeline,
+            pbr_fast_front_cull_pipeline,
+            pbr_fast_double_sided_pipeline,
             pbr_mask_pipeline,
             pbr_mask_front_cull_pipeline,
             pbr_mask_double_sided_pipeline,
@@ -7964,6 +8007,7 @@ impl VulkanLiveRenderer {
 
                 let use_hw_wireframe =
                     self.params.shading_mode == 1 && self.pbr_wireframe_pipeline.is_some();
+                let use_fast_pbr = can_use_fast_pbr_scene(&self.params);
                 let cam_pos = self.params.camera_position();
                 self.scratch_blend_indices.clear();
                 if self.index_count > 0 || !custom_draw_indices.is_empty() {
@@ -8003,6 +8047,7 @@ impl VulkanLiveRenderer {
                             0,
                             use_hw_wireframe,
                             false,
+                            use_fast_pbr,
                         );
                         self.device
                             .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
@@ -8095,6 +8140,7 @@ impl VulkanLiveRenderer {
                                 if batch.alpha_mode == 1 { 1 } else { 0 },
                                 use_hw_wireframe,
                                 false,
+                                use_fast_pbr,
                             );
                             if bound_pipe != Some(pipe) {
                                 self.device.cmd_bind_pipeline(
@@ -8396,6 +8442,7 @@ impl VulkanLiveRenderer {
                             if am == 1 { 1 } else { 0 },
                             use_hw_wireframe,
                             skin.is_some(),
+                            use_fast_pbr,
                         );
                         if bound_pipe != Some(pipe) {
                             self.device.cmd_bind_pipeline(
@@ -8482,7 +8529,7 @@ impl VulkanLiveRenderer {
                             {
                                 continue;
                             }
-                            let pipe = self.select_pbr_pipeline(sb.cull_mode, 0, use_hw_wireframe, false);
+                            let pipe = self.select_pbr_pipeline(sb.cull_mode, 0, use_hw_wireframe, false, use_fast_pbr);
                             if bound_sb_pipe != Some(pipe) {
                                 self.device.cmd_bind_pipeline(
                                     cmd,
@@ -8573,6 +8620,7 @@ impl VulkanLiveRenderer {
                             2,
                             false,
                             custom_skin.is_some(),
+                            false,
                         );
                         if bound_pipe != Some(pipe) {
                             self.device.cmd_bind_pipeline(
@@ -9733,6 +9781,9 @@ impl Drop for VulkanLiveRenderer {
             self.device.destroy_pipeline(self.pbr_mask_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_mask_front_cull_pipeline, None);
             self.device.destroy_pipeline(self.pbr_mask_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_fast_double_sided_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_fast_front_cull_pipeline, None);
+            self.device.destroy_pipeline(self.pbr_fast_pipeline, None);
             self.device.destroy_pipeline(self.pbr_double_sided_pipeline, None);
             self.device.destroy_pipeline(self.pbr_front_cull_pipeline, None);
             self.device.destroy_pipeline(self.depth_prepass_double_sided_skinned_pipeline, None);
@@ -10091,6 +10142,7 @@ impl VulkanLiveRenderer {
         alpha_mode: u8,
         use_hw_wireframe: bool,
         skinned: bool,
+        use_fast_pbr: bool,
     ) -> vk::Pipeline {
         if skinned {
             if let Some(wp) = self.pbr_wireframe_skinned_pipeline.filter(|_| use_hw_wireframe) {
@@ -10127,6 +10179,11 @@ impl VulkanLiveRenderer {
                 MaterialCullMode::Back => self.pbr_mask_pipeline,
                 MaterialCullMode::Front => self.pbr_mask_front_cull_pipeline,
                 MaterialCullMode::Disabled => self.pbr_mask_double_sided_pipeline,
+            },
+            _ if use_fast_pbr => match cull_mode {
+                MaterialCullMode::Back => self.pbr_fast_pipeline,
+                MaterialCullMode::Front => self.pbr_fast_front_cull_pipeline,
+                MaterialCullMode::Disabled => self.pbr_fast_double_sided_pipeline,
             },
             _ => match cull_mode {
                 MaterialCullMode::Back => self.pbr_pipeline,
@@ -12170,6 +12227,28 @@ fn build_uniforms_with_local_shadows_into(
     atmo_u.screen_size = screen_size;
     atmo_u.fog_color_density = fog_color_density;
     (scene_u, atmo_u, local_shadow_u, frustum_planes)
+}
+
+fn can_use_fast_pbr_scene(params: &LiveSceneParams) -> bool {
+    if params.shading_mode != 0
+        || !params.lights.is_empty()
+        || !params.reflection_probes.is_empty()
+        || !params.fog_volumes.is_empty()
+        || !params.decals.is_empty()
+    {
+        return false;
+    }
+    if params.objects.iter().any(|o| o.water_wave_height > 0.0001) {
+        return false;
+    }
+    !params.object_materials.values().any(|m| {
+        m.unshaded
+            || m.clearcoat > 0.001
+            || m.subsurface > 0.001
+            || m.transmission > 0.001
+            || m.anisotropy.abs() > 0.001
+            || m.detail_strength > 0.001
+    })
 }
 
 fn volumetric_pass_active(params: &LiveSceneParams) -> bool {
@@ -17962,5 +18041,27 @@ mod tests {
         assert!((vu.cloud_reactors[0][0] - 1.3).abs() < 1e-4);
         assert!((vu.cloud_reactors[0][3] - 1.0).abs() < 1e-4);
         assert!(vu.cloud_reactor_vel[0][0] > 1.0);
+    }
+
+    #[test]
+    fn fast_pbr_opaque_shader_compiles_and_gates_extended_features() {
+        let fast_src = crate::pbr_shader::pbr_fast_opaque_wgsl();
+        let compiled = super::compile_wgsl(&fast_src, "vs_pbr", "fs_pbr")
+            .expect("pbr_fast_opaque_wgsl must compile to SPIR-V");
+        assert!(!compiled.spirv.is_empty());
+
+        let mut params = LiveSceneParams::default();
+        assert!(super::can_use_fast_pbr_scene(&params));
+
+        let mut mat = super::SceneObjectMaterial::default();
+        mat.clearcoat = 0.5;
+        params.object_materials.insert(1, mat);
+        assert!(!super::can_use_fast_pbr_scene(&params));
+
+        params.object_materials.clear();
+        assert!(super::can_use_fast_pbr_scene(&params));
+
+        params.shading_mode = 1;
+        assert!(!super::can_use_fast_pbr_scene(&params));
     }
 }
