@@ -4206,6 +4206,30 @@ impl StudioHost {
             silver_lining: env.volumetric_clouds.silver_lining.clamp(0.0, 1.5),
             color: env.volumetric_clouds.color,
         };
+        params.volumetric_cloud_volumes.clear();
+        for node in &self.ui.scene.nodes {
+            if node.kind == NodeKind::VolumetricCloud3D && self.ui.scene.is_effectively_visible(node.id) {
+                let wt = self.ui.scene.world_transform(node.id);
+                let ex = [
+                    (node.volumetric_cloud.extents[0].abs() * wt.scale[0].abs()).max(0.25),
+                    (node.volumetric_cloud.extents[1].abs() * wt.scale[1].abs()).max(0.25),
+                    (node.volumetric_cloud.extents[2].abs() * wt.scale[2].abs()).max(0.25),
+                ];
+                params.volumetric_cloud_volumes.push(bbe_renderer::LiveVolumetricCloudVolume {
+                    id: node.id as u64,
+                    position: wt.position,
+                    extents: ex,
+                    shape: node.volumetric_cloud.shape,
+                    density: node.volumetric_cloud.density.clamp(0.0, 6.0),
+                    coverage: node.volumetric_cloud.coverage.clamp(0.05, 0.98),
+                    scale: node.volumetric_cloud.scale.clamp(0.02, 2.0),
+                    edge_softness: node.volumetric_cloud.edge_softness.clamp(0.05, 0.95),
+                    swirl_speed: node.volumetric_cloud.swirl_speed.clamp(0.0, 10.0),
+                    object_interaction: node.volumetric_cloud.object_interaction.clamp(0.0, 2.0),
+                    color: node.volumetric_cloud.color,
+                });
+            }
+        }
 
         if let Some(sun) = self
             .ui

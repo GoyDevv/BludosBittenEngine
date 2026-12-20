@@ -6136,12 +6136,21 @@ impl VulkanLiveRenderer {
         let run_volumetric = volumetric_pass_active(&self.params);
         if self.params.volumetric_clouds.enabled || !self.params.volumetric_cloud_volumes.is_empty() {
             self.cloud_elapsed_secs = (self.cloud_elapsed_secs + ae_dt) % 86400.0;
-            update_cloud_reactor_velocities(
-                &self.params.objects,
-                ae_dt,
-                &mut self.prev_cloud_reactor_pos,
-                &mut self.cloud_reactor_vels,
-            );
+            let any_cloud_react = (self.params.volumetric_clouds.enabled
+                && self.params.volumetric_clouds.object_interaction > 0.001)
+                || self
+                    .params
+                    .volumetric_cloud_volumes
+                    .iter()
+                    .any(|v| v.density > 0.0001 && v.object_interaction > 0.001);
+            if any_cloud_react {
+                update_cloud_reactor_velocities(
+                    &self.params.objects,
+                    ae_dt,
+                    &mut self.prev_cloud_reactor_pos,
+                    &mut self.cloud_reactor_vels,
+                );
+            }
         }
         if run_volumetric {
             let vol_u = build_volumetric_uniform(
@@ -12332,9 +12341,19 @@ fn build_volumetric_uniform(
             if obj.is_fully_transparent() {
                 continue;
             }
+            if obj.shape == PrimitiveShape::Plane && obj.mesh_path.is_none() {
+                continue;
+            }
+            if obj
+                .mesh_path
+                .as_deref()
+                .is_some_and(|p| p.starts_with("__terrain") || p.starts_with("__water"))
+            {
+                continue;
+            }
             let (pos, scale) = live_object_world_pos_and_scale(obj);
             let horiz = scale[0].max(scale[2]);
-            if scale[1] < 0.35 && horiz > 10.0 {
+            if scale[1] <= 1.25 && horiz >= 8.0 && horiz >= scale[1] * 4.0 {
                 continue;
             }
             let rad = (0.5 * horiz.max(scale[1])).clamp(0.25, 22.0);
@@ -17889,17 +17908,23 @@ mod tests {
         floor_obj.position = [0.0, 0.0, 0.0];
         floor_obj.scale = [20.0, 0.2, 20.0];
 
+        let mut plane_floor = super::LiveSceneObject::default();
+        plane_floor.id = 3;
+        plane_floor.shape = super::PrimitiveShape::Plane;
+        plane_floor.position = [0.0, 0.0, 0.0];
+        plane_floor.scale = [10.0, 1.0, 10.0];
+
         let mut actor_obj = super::LiveSceneObject::default();
         actor_obj.id = 2;
         actor_obj.position = [0.5, 2.0, 0.0];
         actor_obj.scale = [1.2, 2.0, 1.2];
 
-        params.objects = vec![floor_obj, actor_obj];
+        params.objects = vec![floor_obj, plane_floor, actor_obj];
 
         let mut prev_pos = std::collections::HashMap::new();
         let mut vels = std::collections::HashMap::new();
         super::update_cloud_reactor_velocities(&params.objects, 0.016, &mut prev_pos, &mut vels);
-        params.objects[1].position = [1.3, 2.0, 0.0];
+        params.objects[2].position = [1.3, 2.0, 0.0];
         super::update_cloud_reactor_velocities(&params.objects, 0.016, &mut prev_pos, &mut vels);
 
         let sky_sh = crate::bake_sky_sh(super::Vec3::new(0.4, 0.8, 0.4).normalize(), 2.0, 16);
