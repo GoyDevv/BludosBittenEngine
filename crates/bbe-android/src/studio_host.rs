@@ -1003,6 +1003,28 @@ impl StudioHost {
         self.ui.settings_dirty = false;
     }
 
+    pub fn on_trim_memory(&mut self, level: i32) {
+        let aggressive = level >= 15;
+        let undo_keep = if aggressive { 4 } else { 8 };
+        self.ui.undo_stack.trim_to(undo_keep);
+        if let Some(saved) = self.saved_playtest_undo_stack.as_mut() {
+            saved.trim_to(undo_keep);
+        }
+        let active_mesh_paths: std::collections::HashSet<String> = self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .filter_map(|n| n.mesh.mesh_path.clone())
+            .collect();
+        self.loaded_custom_meshes
+            .retain(|k, _| active_mesh_paths.contains(k));
+        #[cfg(target_os = "android")]
+        if let Some(SendBackend(super::LiveBackend::Vulkan(vk_r))) = self.renderer.as_mut() {
+            vk_r.trim_memory(aggressive);
+        }
+    }
+
     fn autosave_settings_if_dirty(&mut self) {
         if !self.ui.settings_dirty {
             return;
@@ -4153,6 +4175,7 @@ impl StudioHost {
         dst.volumetric_cloud_volumes.clear();
         dst.volumetric_cloud_volumes.extend_from_slice(&src.volumetric_cloud_volumes);
         dst.cloud_wind_dir = src.cloud_wind_dir;
+        dst.cloud_wind_vertical_speed = src.cloud_wind_vertical_speed;
         dst.scene_revision = src.scene_revision;
         dst.playtest_foreground = src.playtest_foreground;
         if dst.skin_palettes_version != src.skin_palettes_version {
@@ -4192,7 +4215,61 @@ impl StudioHost {
             max_distance: env.volumetric_fog.max_distance.clamp(4.0, 200.0),
             height_falloff: env.volumetric_fog.height_falloff.clamp(0.0, 2.0),
             color: env.volumetric_fog.color,
+            cloud_god_rays: env.volumetric_fog.cloud_god_rays,
+            cloud_god_ray_strength: env.volumetric_fog.cloud_god_ray_strength.clamp(0.0, 2.5),
         };
+        let mut cloud_wind_dir = [0.96_f32, 0.28_f32];
+        let mut cloud_wind_boost = 0.0_f32;
+        let mut cloud_wind_vertical_speed = [0.0_f32, 0.0_f32];
+        if let Some(wz) = self.ui.scene.nodes.iter().find(|n| {
+            n.kind == NodeKind::WindZone3D
+                && self.ui.scene.is_effectively_visible(n.id)
+                && n.wind_zone.strength.abs() > 1e-4
+        }) {
+            let wt = self.ui.scene.world_transform(wz.id);
+            let local_d = [
+                wz.wind_zone.direction[0],
+                wz.wind_zone.direction[1],
+                wz.wind_zone.direction[2],
+            ];
+            let wd = bbe_editor_ui::model::rotate_vec_by_euler_deg(wt.rotation_deg, local_d);
+            let len3 = (wd[0] * wd[0] + wd[1] * wd[1] + wd[2] * wd[2]).sqrt();
+            let sign = if wz.wind_zone.strength < 0.0 { -1.0 } else { 1.0 };
+            if len3 > 1e-4 {
+                let nx = wd[0] / len3 * sign;
+                let ny = wd[1] / len3 * sign;
+                let nz = wd[2] / len3 * sign;
+                let hlen = (nx * nx + nz * nz).sqrt();
+                if hlen > 1e-4 {
+                    cloud_wind_dir = [nx / hlen, nz / hlen];
+                } else {
+                    cloud_wind_dir = [0.0, 0.0];
+                }
+                cloud_wind_vertical_speed = [ny, (wz.wind_zone.strength.abs() * 0.35).min(20.0)];
+            }
+            cloud_wind_boost = (wz.wind_zone.strength.abs() * 0.25).min(12.0);
+        }
+        params.cloud_wind_dir = cloud_wind_dir;
+        params.cloud_wind_vertical_speed = cloud_wind_vertical_speed;
+        params.fog_volumes.clear();
+        for node in &self.ui.scene.nodes {
+            if node.kind == NodeKind::FogVolume3D && self.ui.scene.is_effectively_visible(node.id) {
+                let wt = self.ui.scene.world_transform(node.id);
+                params.fog_volumes.push(bbe_renderer::LiveFogVolume {
+                    id: node.id as u64,
+                    position: wt.position,
+                    extents: [
+                        (node.fog_volume.extents[0].abs() * wt.scale[0].abs()).max(0.1),
+                        (node.fog_volume.extents[1].abs() * wt.scale[1].abs()).max(0.1),
+                        (node.fog_volume.extents[2].abs() * wt.scale[2].abs()).max(0.1),
+                    ],
+                    albedo: node.fog_volume.albedo,
+                    emission: node.fog_volume.emission,
+                    density: node.fog_volume.density.max(0.0),
+                    edge_fade: node.fog_volume.edge_fade.clamp(0.02, 1.0),
+                });
+            }
+        }
         params.volumetric_clouds = bbe_renderer::LiveVolumetricCloudsParams {
             enabled: env.volumetric_clouds.enabled,
             preset: env.volumetric_clouds.preset,
@@ -4201,7 +4278,7 @@ impl StudioHost {
             base_altitude: env.volumetric_clouds.base_altitude.clamp(-20.0, 120.0),
             thickness: env.volumetric_clouds.thickness.clamp(2.0, 80.0),
             scale: env.volumetric_clouds.scale.clamp(0.01, 0.25),
-            wind_speed: env.volumetric_clouds.wind_speed.clamp(0.0, 20.0),
+            wind_speed: (env.volumetric_clouds.wind_speed + cloud_wind_boost).clamp(0.0, 20.0),
             object_interaction: env.volumetric_clouds.object_interaction.clamp(0.0, 2.0),
             silver_lining: env.volumetric_clouds.silver_lining.clamp(0.0, 1.5),
             color: env.volumetric_clouds.color,
@@ -5569,6 +5646,10 @@ impl StudioHost {
                         lock_rotation: node.physics.lock_rotation,
                         freeze_position: node.physics.freeze_position,
                         freeze_rotation: node.physics.freeze_rotation,
+                        can_sleep: node.physics.can_sleep,
+                        dominance_group: node.physics.dominance_group,
+                        initial_linear_velocity: node.physics.initial_linear_velocity,
+                        initial_angular_velocity: node.physics.initial_angular_velocity,
                         collider_enabled: node.collider.enabled,
                         collider_shape,
                         collider_size: node.collider.size,
@@ -5623,7 +5704,7 @@ impl StudioHost {
                         character_step_height: node.character_body.step_height,
                         character_snap_distance: if node.character_body.ground_snap { 0.25 } else { 0.0 },
                         character_skin_width: 0.02,
-                        character_push_force: 1.0,
+                        character_push_force: node.character_body.push_force,
                         ..Default::default()
                     },
                 );
@@ -5692,6 +5773,10 @@ impl StudioHost {
                         lock_rotation: node.physics.lock_rotation,
                         freeze_position: node.physics.freeze_position,
                         freeze_rotation: node.physics.freeze_rotation,
+                        can_sleep: node.physics.can_sleep,
+                        dominance_group: node.physics.dominance_group,
+                        initial_linear_velocity: node.physics.initial_linear_velocity,
+                        initial_angular_velocity: node.physics.initial_angular_velocity,
                         collider_enabled: node.collider.enabled,
                         collider_shape,
                         collider_size: node.collider.size,
@@ -7154,7 +7239,7 @@ impl StudioHost {
         self.saved_playtest_doc = Some(self.ui.scene.clone());
         self.saved_playtest_scene_name = Some(self.ui.active_scene_name.clone());
         self.saved_playtest_dirty = self.ui.dirty;
-        self.saved_playtest_undo_stack = Some(self.ui.undo_stack.clone());
+        self.saved_playtest_undo_stack = Some(std::mem::take(&mut self.ui.undo_stack));
         self.saved_playtest_multi_selected =
             Some(self.ui.explorer_state.multi_selected_ids.clone());
         self.saved_playtest_collapsed_nodes = Some(self.ui.collapsed_nodes.clone());
@@ -7938,6 +8023,9 @@ impl StudioHost {
             self.apply_pending_storage_root_if_idle();
             self.sync_camera_lock_and_tick(&mut scene, dt);
             self.ui.camera_dist = scene.params.camera_dist;
+            self.ui.viewport_camera_target = scene.params.camera_target;
+            self.ui.viewport_camera_is_ortho = scene.params.is_ortho;
+            self.ui.viewport_camera_fov_deg = scene.params.camera_fov_deg;
             scene.params.camera_far = self
                 .ui
                 .settings
@@ -8764,6 +8852,19 @@ pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnKeyEvent<'
                 pressed,
             },
         );
+    });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_bludosdev_bbe_BbeNativeBridge_studioOnTrimMemory<'local>(
+    _env: EnvUnowned<'local>,
+    _class: JClass<'local>,
+    level: jint,
+) {
+    crate::crash_guard::run_guarded("studioOnTrimMemory", (), || {
+        if let Ok(mut host) = studio_host().lock() {
+            host.on_trim_memory(level);
+        }
     });
 }
 
@@ -11900,5 +12001,30 @@ f 5 7 8
             host.ui.playtest_running = false;
             host.apply_studio_actions(&mut scene, vec![StudioAction::StopPlaytest]);
         }
+    }
+
+    #[test]
+    fn on_trim_memory_trims_undo_history_and_preserves_scene() {
+        let mut host = StudioHost::new();
+        for i in 0..20 {
+            let id = host.ui.scene.add_node(NodeKind::Cube, None);
+            if let Some(n) = host.ui.scene.node_by_id_mut(id) {
+                n.transform.position = [i as f32, 0.0, 0.0];
+            }
+            host.ui.undo_stack.push(host.ui.scene.clone());
+        }
+        let count_before = host.ui.scene.nodes.len();
+        host.on_trim_memory(15);
+        assert_eq!(host.ui.scene.nodes.len(), count_before);
+        let mut undo_steps = 0usize;
+        while host.ui.undo_stack.can_undo() {
+            if let Some(prev) = host.ui.undo_stack.undo(host.ui.scene.clone()) {
+                host.ui.scene = prev;
+                undo_steps += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(undo_steps <= 4, "aggressive trim must cap undo stack to <= 4, got {undo_steps}");
     }
 }

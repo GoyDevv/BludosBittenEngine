@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const MAX_UNDO_STEPS: usize = 128;
+pub const MAX_UNDO_STEPS: usize = 48;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NodeKind {
@@ -1047,6 +1047,18 @@ pub struct Physics3DProps {
     pub freeze_position: [bool; 3],
     #[serde(default)]
     pub freeze_rotation: [bool; 3],
+    #[serde(default = "default_true_bool")]
+    pub can_sleep: bool,
+    #[serde(default)]
+    pub dominance_group: i8,
+    #[serde(default)]
+    pub initial_linear_velocity: [f32; 3],
+    #[serde(default)]
+    pub initial_angular_velocity: [f32; 3],
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 impl Default for Physics3DProps {
@@ -1064,6 +1076,10 @@ impl Default for Physics3DProps {
             lock_rotation: false,
             freeze_position: [false, false, false],
             freeze_rotation: [false, false, false],
+            can_sleep: true,
+            dominance_group: 0,
+            initial_linear_velocity: [0.0, 0.0, 0.0],
+            initial_angular_velocity: [0.0, 0.0, 0.0],
         }
     }
 }
@@ -2081,6 +2097,12 @@ pub struct CharacterBody3DProps {
     pub max_slope_deg: f32,
     pub step_height: f32,
     pub ground_snap: bool,
+    #[serde(default = "default_character_push_force")]
+    pub push_force: f32,
+}
+
+fn default_character_push_force() -> f32 {
+    8.0
 }
 
 impl Default for CharacterBody3DProps {
@@ -2097,6 +2119,7 @@ impl Default for CharacterBody3DProps {
             max_slope_deg: 45.0,
             step_height: 0.35,
             ground_snap: true,
+            push_force: 8.0,
         }
     }
 }
@@ -3505,6 +3528,14 @@ pub struct VolumetricFogSettings {
     pub height_falloff: f32,
     #[serde(default = "default_vol_color")]
     pub color: [f32; 3],
+    #[serde(default = "default_true_bool")]
+    pub cloud_god_rays: bool,
+    #[serde(default = "default_vol_cloud_god_ray_strength")]
+    pub cloud_god_ray_strength: f32,
+}
+
+fn default_vol_cloud_god_ray_strength() -> f32 {
+    1.0
 }
 
 fn default_vol_preset() -> u32 {
@@ -3522,6 +3553,8 @@ impl Default for VolumetricFogSettings {
             max_distance: default_vol_max_distance(),
             height_falloff: default_vol_height_falloff(),
             color: default_vol_color(),
+            cloud_god_rays: true,
+            cloud_god_ray_strength: default_vol_cloud_god_ray_strength(),
         }
     }
 }
@@ -4195,6 +4228,7 @@ impl SceneDocument {
         sanitize_f32(&mut self.environment.volumetric_fog.max_distance, 0.0);
         sanitize_f32(&mut self.environment.volumetric_fog.height_falloff, 0.0);
         sanitize_f32_slice(&mut self.environment.volumetric_fog.color, 1.0);
+        sanitize_f32(&mut self.environment.volumetric_fog.cloud_god_ray_strength, 1.0);
         sanitize_f32(&mut self.environment.volumetric_clouds.coverage, 0.54);
         sanitize_f32(&mut self.environment.volumetric_clouds.density, 1.15);
         sanitize_f32(&mut self.environment.volumetric_clouds.base_altitude, 10.0);
@@ -5639,6 +5673,23 @@ impl UndoStack {
             saved_revision: 0,
             current_revision: 0,
             next_revision: 0,
+        }
+    }
+
+    pub fn trim_to(&mut self, max_steps: usize) {
+        let keep = max_steps.max(1);
+        if self.undo.len() > keep {
+            let overflow = self.undo.len() - keep;
+            self.undo.drain(0..overflow);
+            self.undo_revisions.drain(0..overflow);
+            if let Some(first) = self.undo.first_mut() {
+                *first = SceneDelta::default();
+            }
+        }
+        if self.redo.len() > keep {
+            let overflow = self.redo.len() - keep;
+            self.redo.drain(0..overflow);
+            self.redo_revisions.drain(0..overflow);
         }
     }
 

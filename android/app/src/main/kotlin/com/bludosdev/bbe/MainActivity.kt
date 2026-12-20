@@ -83,6 +83,7 @@ object BbeNativeBridge {
     external fun studioIsPlaytestRunning(): Boolean
     external fun studioShouldStopAudio(): Boolean
     external fun studioAutoSave()
+    external fun studioOnTrimMemory(level: Int)
     external fun studioOnMultiTouch(pointerId: Int, action: Int, x: Float, y: Float)
     external fun studioPollImportRequest(): Boolean
     external fun studioDeliverImportedFile(filename: String, bytes: ByteArray): Boolean
@@ -1037,6 +1038,22 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         renderHandler.post {
             renderResumed = true
             scheduleRenderFrameOnThread()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            renderHandler.post {
+                BbeNativeBridge.studioOnTrimMemory(level)
+            }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        renderHandler.post {
+            BbeNativeBridge.studioOnTrimMemory(TRIM_MEMORY_COMPLETE)
         }
     }
 

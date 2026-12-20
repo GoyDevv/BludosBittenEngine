@@ -44,6 +44,7 @@ pub struct CharacterMoveConfig {
     pub collision_layer: u32,
     pub collision_mask: u32,
     pub character_mass: f32,
+    pub push_force: f32,
 }
 
 impl Default for CharacterMoveConfig {
@@ -60,6 +61,7 @@ impl Default for CharacterMoveConfig {
             collision_layer: 1,
             collision_mask: u32::MAX,
             character_mass: 70.0,
+            push_force: 8.0,
         }
     }
 }
@@ -268,6 +270,8 @@ pub struct RigidBodyDesc {
     pub lock_rotations: bool,
     pub freeze_position: [bool; 3],
     pub freeze_rotation: [bool; 3],
+    pub can_sleep: bool,
+    pub dominance_group: i8,
 }
 
 impl RigidBodyDesc {
@@ -285,6 +289,8 @@ impl RigidBodyDesc {
             lock_rotations: false,
             freeze_position: [false; 3],
             freeze_rotation: [false; 3],
+            can_sleep: true,
+            dominance_group: 0,
         }
     }
 
@@ -302,6 +308,8 @@ impl RigidBodyDesc {
             lock_rotations: false,
             freeze_position: [false; 3],
             freeze_rotation: [false; 3],
+            can_sleep: true,
+            dominance_group: 0,
         }
     }
 
@@ -319,6 +327,8 @@ impl RigidBodyDesc {
             lock_rotations: false,
             freeze_position: [false; 3],
             freeze_rotation: [false; 3],
+            can_sleep: true,
+            dominance_group: 0,
         }
     }
 
@@ -336,6 +346,8 @@ impl RigidBodyDesc {
             lock_rotations: false,
             freeze_position: [false; 3],
             freeze_rotation: [false; 3],
+            can_sleep: true,
+            dominance_group: 0,
         }
     }
 }
@@ -623,6 +635,9 @@ impl PhysicsWorld {
         if !locked.is_empty() {
             builder = builder.locked_axes(locked);
         }
+        builder = builder
+            .can_sleep(desc.can_sleep)
+            .dominance_group(desc.dominance_group);
         let handle = self.inner.bodies.insert(builder.build());
         self.queries_dirty = true;
         BodyHandle(handle)
@@ -1315,6 +1330,54 @@ impl PhysicsWorld {
                 sanitize_pos(config.character_mass, 70.0),
                 collisions.iter(),
             );
+            let push_force = if config.push_force.is_finite() {
+                config.push_force.clamp(0.0, 200.0)
+            } else {
+                8.0
+            };
+            let horiz_move = Vec3::new(desired_translation.x, 0.0, desired_translation.z);
+            let horiz_len = horiz_move.length();
+            if push_force > 0.001 && horiz_len > 1e-4 {
+                let move_dir = horiz_move / horiz_len;
+                let move_speed = (horiz_len / dt.max(1e-4)).clamp(0.0, 25.0);
+                let mut pushed: Vec<(RigidBodyHandle, Vec3)> = Vec::new();
+                for col in &collisions {
+                    let n = from_rapier_vec(col.hit.normal1);
+                    if n.y >= 0.72 || n.y <= -0.72 {
+                        continue;
+                    }
+                    let Some(collider) = self.inner.colliders.get(col.handle) else {
+                        continue;
+                    };
+                    let Some(parent_rb) = collider.parent() else {
+                        continue;
+                    };
+                    let Some(rb) = self.inner.bodies.get(parent_rb) else {
+                        continue;
+                    };
+                    if !rb.is_dynamic() {
+                        continue;
+                    }
+                    let push_n = Vec3::new(-n.x, 0.0, -n.z);
+                    let push_dir = if push_n.length_squared() > 1e-5 {
+                        (push_n.normalize() * 0.65 + move_dir * 0.35).normalize_or_zero()
+                    } else {
+                        move_dir
+                    };
+                    if push_dir.length_squared() > 1e-5 {
+                        let mass_scale = rb.mass().clamp(0.25, 25.0);
+                        let impulse_mag = (push_force * move_speed * dt * 0.85)
+                            .min(mass_scale * 6.0);
+                        pushed.push((parent_rb, push_dir * impulse_mag));
+                    }
+                }
+                for (rb_h, imp) in pushed {
+                    if let Some(rb) = self.inner.bodies.get_mut(rb_h) {
+                        rb.wake_up(true);
+                        rb.apply_impulse(to_rapier_vec(imp), true);
+                    }
+                }
+            }
         }
         let mut on_wall = false;
         let mut on_ceiling = false;
@@ -3135,5 +3198,49 @@ mod tests {
         assert!(affected >= 1);
         let lv = world.linear_velocity(crate_body).expect("crate vel");
         assert!(lv.x > 1.0 && lv.y > 0.5);
+    }
+
+    #[test]
+    fn character_body_pushes_dynamic_rigid_body_with_push_force() {
+        let mut world = PhysicsWorld::new(Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        let floor = world.add_body_with_collider(
+            RigidBodyDesc::fixed(Vec3::new(0.0, -0.5, 0.0)),
+            ColliderDesc::new(ColliderShape::Box {
+                half_extents: Vec3::new(20.0, 0.5, 20.0),
+            }),
+        ).0;
+        let _ = floor;
+
+        let mut box_col = ColliderDesc::new(ColliderShape::Box {
+            half_extents: Vec3::new(0.5, 0.5, 0.5),
+        });
+        box_col.friction = 0.85;
+        let box_body = world.add_body_with_collider(
+            RigidBodyDesc::dynamic(Vec3::new(1.2, 0.5, 0.0)),
+            box_col,
+        ).0;
+
+        let char_body = world.add_body_with_collider(
+            RigidBodyDesc::kinematic_position(Vec3::new(0.0, 0.9, 0.0)),
+            ColliderDesc::new(ColliderShape::CapsuleY {
+                half_height: 0.55,
+                radius: 0.35,
+            }),
+        ).0;
+
+        let cfg = CharacterMoveConfig {
+            push_force: 10.0,
+            ..Default::default()
+        };
+        let start_x = world.body_transform(box_body).unwrap().position.x;
+        for _ in 0..30 {
+            let _ = world.move_character(char_body, 1.0 / 60.0, Vec3::new(0.12, -0.05, 0.0), &cfg);
+            world.step(1.0 / 60.0);
+        }
+        let end_x = world.body_transform(box_body).unwrap().position.x;
+        assert!(
+            end_x > start_x + 0.25,
+            "character controller must push dynamic box forward: start_x={start_x}, end_x={end_x}"
+        );
     }
 }

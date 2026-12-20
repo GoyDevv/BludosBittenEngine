@@ -658,6 +658,35 @@ impl GpuTextureCache {
         }
     }
 
+    pub fn trim_unused(&mut self, device: &ash::Device, max_idle_frames: u64) {
+        let cutoff = self.current_frame.saturating_sub(max_idle_frames);
+        let stale_keys: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.last_used <= cutoff)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale_keys {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.deferred_destroy.push(DeferredDestroyItem {
+                    retire_frame: self.current_frame.saturating_add(3),
+                    texture: removed.texture,
+                });
+            }
+        }
+        let mut idx = 0;
+        while idx < self.deferred_destroy.len() {
+            if self.deferred_destroy[idx].retire_frame <= self.current_frame {
+                let item = self.deferred_destroy.swap_remove(idx);
+                unsafe {
+                    destroy_gpu_texture(device, &item.texture);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
     pub fn get_or_load(
         &mut self,
         instance: &ash::Instance,

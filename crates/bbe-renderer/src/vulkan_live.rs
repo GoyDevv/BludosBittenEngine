@@ -489,6 +489,8 @@ pub struct LiveVolumetricFogParams {
     pub max_distance: f32,
     pub height_falloff: f32,
     pub color: [f32; 3],
+    pub cloud_god_rays: bool,
+    pub cloud_god_ray_strength: f32,
 }
 
 impl Default for LiveVolumetricFogParams {
@@ -502,6 +504,8 @@ impl Default for LiveVolumetricFogParams {
             max_distance: 42.0,
             height_falloff: 0.10,
             color: [0.88, 0.92, 0.98],
+            cloud_god_rays: true,
+            cloud_god_ray_strength: 1.0,
         }
     }
 }
@@ -650,6 +654,7 @@ pub struct LiveSceneParams {
     pub volumetric_clouds: LiveVolumetricCloudsParams,
     pub volumetric_cloud_volumes: Vec<LiveVolumetricCloudVolume>,
     pub cloud_wind_dir: [f32; 2],
+    pub cloud_wind_vertical_speed: [f32; 2],
     pub skin_palettes: HashMap<u32, Vec<[f32; 4]>>,
     pub skin_palettes_version: u64,
 }
@@ -756,6 +761,7 @@ impl PartialEq for LiveSceneParams {
             && self.volumetric_clouds == other.volumetric_clouds
             && self.volumetric_cloud_volumes == other.volumetric_cloud_volumes
             && self.cloud_wind_dir == other.cloud_wind_dir
+            && self.cloud_wind_vertical_speed == other.cloud_wind_vertical_speed
             && self.skin_palettes_version == other.skin_palettes_version
             && self.skin_palettes == other.skin_palettes
     }
@@ -861,6 +867,7 @@ impl Default for LiveSceneParams {
             volumetric_clouds: LiveVolumetricCloudsParams::default(),
             volumetric_cloud_volumes: Vec::new(),
             cloud_wind_dir: [0.96, 0.28],
+            cloud_wind_vertical_speed: [0.0, 0.0],
             skin_palettes: HashMap::new(),
             skin_palettes_version: 0,
         }
@@ -5227,6 +5234,7 @@ impl VulkanLiveRenderer {
                 self.params.volumetric_cloud_volumes.clone_from(&params.volumetric_cloud_volumes);
             }
             self.params.cloud_wind_dir = params.cloud_wind_dir;
+            self.params.cloud_wind_vertical_speed = params.cloud_wind_vertical_speed;
             if self.params.skin_palettes_version != params.skin_palettes_version {
                 self.params.skin_palettes.clone_from(&params.skin_palettes);
                 self.params.skin_palettes_version = params.skin_palettes_version;
@@ -5752,6 +5760,79 @@ impl VulkanLiveRenderer {
         Ok(())
     }
 
+    fn release_volumetric_targets(&mut self) {
+        if self.vol_raw_img.is_none()
+            && self.vol_blur_img.is_none()
+            && self.vol_raw_fb.is_none()
+            && self.vol_blur_fb.is_none()
+        {
+            return;
+        }
+        unsafe {
+            let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
+        }
+        let fallback_info = [vk::DescriptorImageInfo::default()
+            .image_view(self.texture_cache.black_view())
+            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+        for i in 0..FRAMES_IN_FLIGHT {
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.vol_blur_sets[i])
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&fallback_info),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.postfx_sets[i])
+                    .dst_binding(7)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&fallback_info),
+            ];
+            unsafe { self.device.update_descriptor_sets(&writes, &[]) };
+        }
+        unsafe {
+            if let Some(fb) = self.vol_blur_fb.take() {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            if let Some(fb) = self.vol_raw_fb.take() {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            if let Some(img) = self.vol_blur_img.take() {
+                destroy_image(&self.device, &img);
+            }
+            if let Some(img) = self.vol_raw_img.take() {
+                destroy_image(&self.device, &img);
+            }
+        }
+        self.vol_extent = vk::Extent2D { width: 0, height: 0 };
+    }
+
+    fn release_custom_postfx_target(&mut self) {
+        if self.hdr_b_img.is_none() && self.hdr_b_fb.is_none() {
+            return;
+        }
+        unsafe {
+            let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
+            if let Some(fb) = self.hdr_b_fb.take() {
+                self.device.destroy_framebuffer(fb, None);
+            }
+            if let Some(img) = self.hdr_b_img.take() {
+                destroy_image(&self.device, &img);
+            }
+        }
+    }
+
+    pub fn trim_memory(&mut self, aggressive: bool) {
+        if !volumetric_pass_active(&self.params) {
+            self.release_volumetric_targets();
+        }
+        if !self.params.custom_postfx.iter().any(|p| p.enabled) {
+            self.release_custom_postfx_target();
+        }
+        self.texture_cache
+            .trim_unused(&self.device, if aggressive { 1 } else { 30 });
+        self.material_slots_cached_rev = [None; FRAMES_IN_FLIGHT];
+    }
+
     fn ensure_local_shadow_atlas(&mut self) -> Result<(), RenderError> {
         if self.local_shadow_img.is_some() {
             return Ok(());
@@ -5994,6 +6075,8 @@ impl VulkanLiveRenderer {
             if self.vol_raw_img.is_none() || desired_vol_extent != self.vol_extent {
                 self.recreate_volumetric_targets(desired_vol_extent)?;
             }
+        } else if self.vol_raw_img.is_some() {
+            self.release_volumetric_targets();
         }
 
         let uploaded_egui = self
@@ -12548,7 +12631,16 @@ fn build_volumetric_uniform(
         ],
         cloud_reactors,
         cloud_reactor_vel,
-        cloud_volume_count: [vol_count as f32, 0.0, 0.0, 0.0],
+        cloud_volume_count: [
+            vol_count as f32,
+            if fog_on && clouds_on && vf.cloud_god_rays {
+                vf.cloud_god_ray_strength.clamp(0.0, 2.5)
+            } else {
+                0.0
+            },
+            params.cloud_wind_vertical_speed[0].clamp(-1.0, 1.0),
+            params.cloud_wind_vertical_speed[1].clamp(0.0, 20.0),
+        ],
         cloud_vol_pos_shape,
         cloud_vol_ext_dens,
         cloud_vol_color_scale,
@@ -18063,5 +18155,55 @@ mod tests {
 
         params.shading_mode = 1;
         assert!(!super::can_use_fast_pbr_scene(&params));
+    }
+
+    #[test]
+    fn volumetric_uniform_packs_cloud_god_rays_and_3d_wind_for_smoke() {
+        let mut params = LiveSceneParams::default();
+        params.volumetric_fog.enabled = true;
+        params.volumetric_fog.density = 0.06;
+        params.volumetric_fog.cloud_god_rays = true;
+        params.volumetric_fog.cloud_god_ray_strength = 1.4;
+        params.volumetric_clouds.enabled = true;
+        params.volumetric_clouds.density = 1.2;
+        params.cloud_wind_dir = [0.0, 1.0];
+        params.cloud_wind_vertical_speed = [0.5, 6.0];
+        params.volumetric_cloud_volumes.push(super::LiveVolumetricCloudVolume {
+            id: 42,
+            position: [0.0, 2.0, 0.0],
+            extents: [3.0, 2.0, 3.0],
+            shape: 0,
+            density: 1.5,
+            coverage: 0.7,
+            scale: 0.45,
+            edge_softness: 0.4,
+            swirl_speed: 1.0,
+            object_interaction: 1.0,
+            color: [0.9, 0.92, 0.95],
+        });
+        let scene_u: super::SceneUniform = unsafe { std::mem::zeroed() };
+        let u = super::build_volumetric_uniform(
+            &params,
+            &scene_u,
+            vk::Extent2D { width: 320, height: 180 },
+            1,
+            2.0,
+            &std::collections::HashMap::new(),
+        );
+        assert!((u.cloud_volume_count[0] - 1.0).abs() < 1e-4);
+        assert!((u.cloud_volume_count[1] - 1.4).abs() < 1e-4);
+        assert!((u.cloud_volume_count[2] - 0.5).abs() < 1e-4);
+        assert!((u.cloud_volume_count[3] - 6.0).abs() < 1e-4);
+
+        params.volumetric_fog.cloud_god_rays = false;
+        let u_off = super::build_volumetric_uniform(
+            &params,
+            &scene_u,
+            vk::Extent2D { width: 320, height: 180 },
+            1,
+            2.0,
+            &std::collections::HashMap::new(),
+        );
+        assert!(u_off.cloud_volume_count[1].abs() < 1e-6);
     }
 }

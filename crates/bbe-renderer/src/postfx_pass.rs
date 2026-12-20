@@ -1119,12 +1119,18 @@ fn sample_placed_volume_density(
     let time_s = vol.cloud_params_b.w;
     let swirl = vparams.z;
     let wind_dir = vol.cloud_params_c.zw;
-    let drift = vec3<f32>(
+    let wind_y = vol.cloud_volume_count.z;
+    let wind_spd = vol.cloud_volume_count.w;
+    let wind_3d = vec3<f32>(wind_dir.x, wind_y, wind_dir.y);
+    let lean_h = clamp(local.y * 0.5 + 0.5, 0.0, 1.0);
+    let lean_offset = wind_3d * (min(wind_spd * 0.08, 1.2) * lean_h);
+    let p_warped = p - lean_offset;
+    let drift = wind_3d * (wind_spd * time_s * 0.45) + vec3<f32>(
         wind_dir.x * swirl * time_s * 0.35,
         swirl * time_s * 0.32,
         wind_dir.y * swirl * time_s * 0.35
     );
-    let q = (p - drift) * max(v_scale, 0.04);
+    let q = (p_warped - drift) * max(v_scale, 0.04);
     let n0 = cloud_noise3(q);
     let billow = mix(n0, 1.0 - abs(n0 * 2.0 - 1.0), 0.35);
     let cov = clamp(vparams.x, 0.05, 0.98);
@@ -1234,6 +1240,11 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
 
             let sun_col = vol.sun_color_g.rgb * sun_vis_fade;
             let amb_col = vol.fog_color_maxdist.rgb * 0.14;
+            let cloud_god_ray_str = vol.cloud_volume_count.y;
+            let use_cloud_god_rays = cloud_god_ray_str > 0.001 && clouds_on && sun_dir.y > 0.04;
+            let cloud_mid_y = vol.cloud_params_a.w + max(vol.cloud_params_b.x, 1.0) * 0.45;
+            let inv_sun_y = 1.0 / max(sun_dir.y, 0.04);
+            var t_fog = step_len * jitter;
 
             for (var i = 0; i < 32; i = i + 1) {
                 if (i >= max_steps || transmittance < 0.015) {
@@ -1241,7 +1252,18 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                 }
                 let rho = base_density * min(h_exp, 1.0);
                 if (rho > 1e-5) {
-                    let vis = sample_volumetric_shadow_clip(lclip);
+                    var vis = sample_volumetric_shadow_clip(lclip);
+                    if (use_cloud_god_rays) {
+                        let p_fog = cam_pos + rd * t_fog;
+                        if (p_fog.y < cloud_mid_y) {
+                            let t_to_cloud = (cloud_mid_y - p_fog.y) * inv_sun_y;
+                            let p_cloud = p_fog + sun_dir * t_to_cloud;
+                            let c_occ = sample_cloud_density(p_cloud, false);
+                            let c_trans = exp(-c_occ * 3.4 * cloud_god_ray_str);
+                            let ray_boost = mix(0.22, 1.38, c_trans);
+                            vis = vis * mix(1.0, ray_boost, clamp(cloud_god_ray_str, 0.0, 1.0));
+                        }
+                    }
                     let in_scatter = (sun_col * (phase_sun * vis) + amb_col) * rho;
                     let step_ext = exp2(rho * neg_step_log2);
                     let integ = (1.0 - step_ext) / max(rho, 1e-5);
@@ -1249,6 +1271,7 @@ fn fs_vol_march(in: VsOut) -> @location(0) vec4<f32> {
                     transmittance = transmittance * step_ext;
                 }
                 lclip = lclip + lclip_step;
+                t_fog = t_fog + step_len;
                 h_exp = clamp(h_exp * h_decay_step, 1e-12, 1e12);
             }
         }

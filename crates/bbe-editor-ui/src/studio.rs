@@ -392,6 +392,9 @@ pub struct BbeStudioUi {
     pub editor_joystick_axis: [f32; 2],
     pub snap_popover_open: bool,
     pub camera_dist: f32,
+    pub viewport_camera_target: [f32; 3],
+    pub viewport_camera_is_ortho: bool,
+    pub viewport_camera_fov_deg: f32,
     pub show_grid: bool,
     pub wireframe: bool,
     pub is_ortho: bool,
@@ -575,6 +578,9 @@ impl BbeStudioUi {
             editor_joystick_axis: [0.0, 0.0],
             snap_popover_open: false,
             camera_dist: 4.6,
+            viewport_camera_target: [0.0, 0.5, 0.0],
+            viewport_camera_is_ortho: false,
+            viewport_camera_fov_deg: 55.0,
             show_grid: default_settings.show_grid,
             wireframe: default_settings.wireframe_shading,
             is_ortho: default_settings.orthographic,
@@ -2904,9 +2910,12 @@ impl BbeStudioUi {
             max_distance: env.volumetric_fog.max_distance.clamp(4.0, 200.0),
             height_falloff: env.volumetric_fog.height_falloff.clamp(0.0, 2.0),
             color: env.volumetric_fog.color,
+            cloud_god_rays: env.volumetric_fog.cloud_god_rays,
+            cloud_god_ray_strength: env.volumetric_fog.cloud_god_ray_strength.clamp(0.0, 2.5),
         };
         let mut cloud_wind_dir = [0.96_f32, 0.28_f32];
         let mut cloud_wind_boost = 0.0_f32;
+        let mut cloud_wind_vertical_speed = [0.0_f32, 0.0_f32];
         if let Some(wz) = self.scene.nodes.iter().find(|n| {
             n.kind == NodeKind::WindZone3D
                 && self.scene.is_effectively_visible(n.id)
@@ -2919,14 +2928,24 @@ impl BbeStudioUi {
                 wz.wind_zone.direction[2],
             ];
             let wd = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, local_d);
-            let hlen = (wd[0] * wd[0] + wd[2] * wd[2]).sqrt();
-            if hlen > 1e-4 {
-                let sign = if wz.wind_zone.strength < 0.0 { -1.0 } else { 1.0 };
-                cloud_wind_dir = [wd[0] / hlen * sign, wd[2] / hlen * sign];
+            let len3 = (wd[0] * wd[0] + wd[1] * wd[1] + wd[2] * wd[2]).sqrt();
+            let sign = if wz.wind_zone.strength < 0.0 { -1.0 } else { 1.0 };
+            if len3 > 1e-4 {
+                let nx = wd[0] / len3 * sign;
+                let ny = wd[1] / len3 * sign;
+                let nz = wd[2] / len3 * sign;
+                let hlen = (nx * nx + nz * nz).sqrt();
+                if hlen > 1e-4 {
+                    cloud_wind_dir = [nx / hlen, nz / hlen];
+                } else {
+                    cloud_wind_dir = [0.0, 0.0];
+                }
+                cloud_wind_vertical_speed = [ny, (wz.wind_zone.strength.abs() * 0.35).min(20.0)];
             }
             cloud_wind_boost = (wz.wind_zone.strength.abs() * 0.25).min(12.0);
         }
         params.cloud_wind_dir = cloud_wind_dir;
+        params.cloud_wind_vertical_speed = cloud_wind_vertical_speed;
         params.volumetric_clouds = bbe_renderer::LiveVolumetricCloudsParams {
             enabled: env.volumetric_clouds.enabled,
             preset: env.volumetric_clouds.preset,

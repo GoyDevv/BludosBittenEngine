@@ -171,6 +171,381 @@ fn draw_capsule_icon_button(
     resp.on_hover_text(tip).clicked() && enabled
 }
 
+fn is_invisible_viewport_icon_node(kind: NodeKind) -> bool {
+    matches!(
+        kind,
+        NodeKind::SunLight
+            | NodeKind::DirectionalLight
+            | NodeKind::PointLight
+            | NodeKind::PointLightLite
+            | NodeKind::SpotLight
+            | NodeKind::SpotLightLite
+            | NodeKind::AreaLight
+            | NodeKind::Camera
+            | NodeKind::WindZone3D
+            | NodeKind::VolumetricCloud3D
+            | NodeKind::FogVolume3D
+            | NodeKind::ParticleEmitter
+            | NodeKind::AudioSource
+            | NodeKind::AudioListener3D
+            | NodeKind::TriggerZone
+            | NodeKind::WaterVolume3D
+            | NodeKind::ReflectionProbe
+            | NodeKind::Decal
+            | NodeKind::NavigationRegion3D
+            | NodeKind::Joint3D
+    )
+}
+
+fn node_direction_vector_world(studio: &BbeStudioUi, node: &crate::model::SceneNode) -> Option<[f32; 3]> {
+    let wt = studio.scene.world_transform(node.id);
+    let local = match node.kind {
+        NodeKind::WindZone3D => {
+            let d = node.wind_zone.direction;
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            if len > 1e-4 {
+                let sign = if node.wind_zone.strength < 0.0 { -1.0 } else { 1.0 };
+                [d[0] / len * sign, d[1] / len * sign, d[2] / len * sign]
+            } else {
+                [1.0, 0.0, 0.0]
+            }
+        }
+        NodeKind::SunLight
+        | NodeKind::DirectionalLight
+        | NodeKind::SpotLight
+        | NodeKind::SpotLightLite
+        | NodeKind::AreaLight
+        | NodeKind::Camera
+        | NodeKind::AudioListener3D => [0.0, 0.0, -1.0],
+        NodeKind::ParticleEmitter => [0.0, 1.0, 0.0],
+        NodeKind::Decal => [0.0, -1.0, 0.0],
+        _ => return None,
+    };
+    let w = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, local);
+    let l = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
+    if l > 1e-4 {
+        Some([w[0] / l, w[1] / l, w[2] / l])
+    } else {
+        None
+    }
+}
+
+fn project_world_to_viewport(
+    world: [f32; 3],
+    vp_rect: Rect,
+    target: [f32; 3],
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+    fov_deg: f32,
+    is_ortho: bool,
+) -> Option<(Pos2, f32)> {
+    let w = vp_rect.width();
+    let h = vp_rect.height();
+    if w < 8.0 || h < 8.0 {
+        return None;
+    }
+    let aspect = (w / h).max(0.05);
+    let cp = pitch.cos();
+    let sp = pitch.sin();
+    let sy = yaw.sin();
+    let cy = yaw.cos();
+    let eye = [
+        target[0] + dist * cp * sy,
+        target[1] + dist * sp,
+        target[2] + dist * cp * cy,
+    ];
+    let fx = target[0] - eye[0];
+    let fy = target[1] - eye[1];
+    let fz = target[2] - eye[2];
+    let fl = (fx * fx + fy * fy + fz * fz).sqrt();
+    if fl < 1e-5 {
+        return None;
+    }
+    let fwd = [fx / fl, fy / fl, fz / fl];
+    let rx_raw = cy;
+    let rz_raw = -sy;
+    let right = [rx_raw, 0.0, rz_raw];
+    let up = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    ];
+    let dx = world[0] - eye[0];
+    let dy = world[1] - eye[1];
+    let dz = world[2] - eye[2];
+    let cam_z = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+    if !is_ortho && cam_z <= 0.08 {
+        return None;
+    }
+    let cam_x = dx * right[0] + dy * right[1] + dz * right[2];
+    let cam_y = dx * up[0] + dy * up[1] + dz * up[2];
+    let (ndc_x, ndc_y) = if is_ortho {
+        let half_h = (dist * 0.42).clamp(0.05, 1500.0);
+        (cam_x / (half_h * aspect), cam_y / half_h)
+    } else {
+        let tan_half = (fov_deg.clamp(15.0, 120.0).to_radians() * 0.5).tan();
+        (
+            cam_x / (cam_z * tan_half * aspect),
+            cam_y / (cam_z * tan_half),
+        )
+    };
+    if ndc_x.abs() > 1.35 || ndc_y.abs() > 1.35 {
+        return None;
+    }
+    let sx = vp_rect.left() + (ndc_x * 0.5 + 0.5) * w;
+    let sy_px = vp_rect.top() + (0.5 - ndc_y * 0.5) * h;
+    Some((pos2(sx, sy_px), cam_z))
+}
+
+fn draw_2d_arrow_with_tag(
+    painter: &egui::Painter,
+    from: Pos2,
+    to: Pos2,
+    color: Color32,
+    width: f32,
+    tag: Option<&str>,
+) {
+    let delta = to - from;
+    let len = delta.length();
+    if len < 4.0 {
+        return;
+    }
+    let dir = delta / len;
+    let perp = vec2(-dir.y, dir.x);
+    painter.line_segment([from, to], Stroke::new(width, color));
+    let head_len = (len * 0.28).clamp(6.0, 11.0);
+    let head_w = head_len * 0.55;
+    let left_pt = to - dir * head_len + perp * head_w;
+    let right_pt = to - dir * head_len - perp * head_w;
+    painter.line_segment([to, left_pt], Stroke::new(width, color));
+    painter.line_segment([to, right_pt], Stroke::new(width, color));
+    if let Some(lbl) = tag {
+        let tag_pos = to + dir * 9.0;
+        painter.circle_filled(tag_pos, 7.0, Color32::from_rgba_unmultiplied(0x0E, 0x10, 0x16, 225));
+        painter.circle_stroke(tag_pos, 7.0, Stroke::new(1.0_f32, color));
+        painter.text(
+            tag_pos,
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::proportional(9.0),
+            color,
+        );
+    }
+}
+
+fn draw_3d_scene_node_icons_and_arrows(
+    studio: &mut BbeStudioUi,
+    ui: &mut egui::Ui,
+    vp_rect: Rect,
+    camera_yaw: f32,
+    camera_pitch: f32,
+) {
+    if studio.playtest_running {
+        return;
+    }
+    let target = studio.viewport_camera_target;
+    let dist = studio.camera_dist.max(0.35);
+    let fov = studio.viewport_camera_fov_deg;
+    let is_ortho = studio.viewport_camera_is_ortho;
+    let painter = ui.painter().with_clip_rect(vp_rect);
+    let selected_id = studio.selected_node_id;
+
+    let mut items: Vec<(f32, u32, [f32; 3], NodeKind, String, Option<[f32; 3]>)> = Vec::new();
+    for node in &studio.scene.nodes {
+        if !studio.scene.is_effectively_visible(node.id) {
+            continue;
+        }
+        let is_sel = selected_id == Some(node.id);
+        let show_icon = is_invisible_viewport_icon_node(node.kind);
+        if !show_icon && !is_sel {
+            continue;
+        }
+        if node.kind == NodeKind::Environment || node.kind == NodeKind::Gui || node.kind.is_ui_node() || node.kind.is_2d() {
+            continue;
+        }
+        let wt = studio.scene.world_transform(node.id);
+        if let Some((_, cam_z)) = project_world_to_viewport(
+            wt.position,
+            vp_rect,
+            target,
+            camera_yaw,
+            camera_pitch,
+            dist,
+            fov,
+            is_ortho,
+        ) {
+            let dir = node_direction_vector_world(studio, node);
+            items.push((cam_z, node.id, wt.position, node.kind, node.name.clone(), dir));
+        }
+    }
+    items.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let arrow_world_len = (dist * 0.18).clamp(0.75, 4.0);
+    for (_, nid, pos, kind, name, dir_opt) in items {
+        let Some((screen_pos, _)) = project_world_to_viewport(
+            pos,
+            vp_rect,
+            target,
+            camera_yaw,
+            camera_pitch,
+            dist,
+            fov,
+            is_ortho,
+        ) else {
+            continue;
+        };
+        let is_sel = selected_id == Some(nid);
+        let (icon_glyph, accent) = crate::explorer::node_icon_and_color(kind);
+
+        if let Some(dir) = dir_opt {
+            let tip_w = [
+                pos[0] + dir[0] * arrow_world_len,
+                pos[1] + dir[1] * arrow_world_len,
+                pos[2] + dir[2] * arrow_world_len,
+            ];
+            if let Some((tip_s, _)) = project_world_to_viewport(
+                tip_w,
+                vp_rect,
+                target,
+                camera_yaw,
+                camera_pitch,
+                dist,
+                fov,
+                is_ortho,
+            ) {
+                let arrow_col = if is_sel {
+                    Color32::from_rgb(0x4C, 0xE0, 0xD2)
+                } else {
+                    accent.gamma_multiply(0.9)
+                };
+                draw_2d_arrow_with_tag(
+                    &painter,
+                    screen_pos,
+                    tip_s,
+                    arrow_col,
+                    if is_sel { 2.2 } else { 1.6 },
+                    if is_sel { Some("F") } else { None },
+                );
+            }
+            if is_sel {
+                let back_w = [
+                    pos[0] - dir[0] * (arrow_world_len * 0.65),
+                    pos[1] - dir[1] * (arrow_world_len * 0.65),
+                    pos[2] - dir[2] * (arrow_world_len * 0.65),
+                ];
+                if let Some((back_s, _)) = project_world_to_viewport(
+                    back_w,
+                    vp_rect,
+                    target,
+                    camera_yaw,
+                    camera_pitch,
+                    dist,
+                    fov,
+                    is_ortho,
+                ) {
+                    draw_2d_arrow_with_tag(
+                        &painter,
+                        screen_pos,
+                        back_s,
+                        Color32::from_rgb(0xE0, 0x7A, 0x5F),
+                        1.6,
+                        Some("B"),
+                    );
+                }
+            }
+        } else if is_sel {
+            let wt = studio.scene.world_transform(nid);
+            let fwd = crate::model::rotate_vec_by_euler_deg(wt.rotation_deg, [0.0, 0.0, -1.0]);
+            let fl = (fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]).sqrt();
+            if fl > 1e-4 {
+                let fd = [fwd[0] / fl, fwd[1] / fl, fwd[2] / fl];
+                let front_w = [
+                    pos[0] + fd[0] * arrow_world_len,
+                    pos[1] + fd[1] * arrow_world_len,
+                    pos[2] + fd[2] * arrow_world_len,
+                ];
+                let back_w = [
+                    pos[0] - fd[0] * (arrow_world_len * 0.65),
+                    pos[1] - fd[1] * (arrow_world_len * 0.65),
+                    pos[2] - fd[2] * (arrow_world_len * 0.65),
+                ];
+                if let Some((front_s, _)) = project_world_to_viewport(
+                    front_w,
+                    vp_rect,
+                    target,
+                    camera_yaw,
+                    camera_pitch,
+                    dist,
+                    fov,
+                    is_ortho,
+                ) {
+                    draw_2d_arrow_with_tag(
+                        &painter,
+                        screen_pos,
+                        front_s,
+                        Color32::from_rgb(0x4C, 0xE0, 0xD2),
+                        2.1,
+                        Some("F"),
+                    );
+                }
+                if let Some((back_s, _)) = project_world_to_viewport(
+                    back_w,
+                    vp_rect,
+                    target,
+                    camera_yaw,
+                    camera_pitch,
+                    dist,
+                    fov,
+                    is_ortho,
+                ) {
+                    draw_2d_arrow_with_tag(
+                        &painter,
+                        screen_pos,
+                        back_s,
+                        Color32::from_rgb(0xE0, 0x7A, 0x5F),
+                        1.5,
+                        Some("B"),
+                    );
+                }
+            }
+        }
+
+        if is_invisible_viewport_icon_node(kind) {
+            let radius = if is_sel { 15.0 } else { 12.5 };
+            let fill = if is_sel {
+                Color32::from_rgba_unmultiplied(0x16, 0x1A, 0x24, 240)
+            } else {
+                Color32::from_rgba_unmultiplied(0x0E, 0x10, 0x16, 215)
+            };
+            let stroke_col = if is_sel { Palette::ACCENT } else { accent };
+            painter.circle_filled(screen_pos, radius, fill);
+            painter.circle_stroke(
+                screen_pos,
+                radius,
+                Stroke::new(if is_sel { 2.0_f32 } else { 1.3_f32 }, stroke_col),
+            );
+            painter.text(
+                screen_pos,
+                Align2::CENTER_CENTER,
+                icon_glyph,
+                FontId::proportional(if is_sel { 14.5 } else { 12.5 }),
+                accent,
+            );
+            if is_sel {
+                let lbl_pos = pos2(screen_pos.x, screen_pos.y + radius + 9.0);
+                painter.text(
+                    lbl_pos,
+                    Align2::CENTER_CENTER,
+                    name,
+                    FontId::proportional(10.0),
+                    Color32::from_rgb(0xE8, 0xEC, 0xF4),
+                );
+            }
+        }
+    }
+}
+
 pub fn render_3d_viewport_overlay(
     studio: &mut BbeStudioUi,
     ui: &mut egui::Ui,
@@ -186,6 +561,8 @@ pub fn render_3d_viewport_overlay(
 
 
     let vp_border = Color32::from_rgb(0x28, 0x2B, 0x34);
+    draw_3d_scene_node_icons_and_arrows(studio, ui, vp_rect, camera_yaw, camera_pitch);
+
     ui.painter().rect_stroke(
         vp_rect,
         CornerRadius::same(7),

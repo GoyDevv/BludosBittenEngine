@@ -2590,6 +2590,54 @@ pub fn render_properties_card_with_all_assets(
                                                         &mut node.physics.freeze_rotation,
                                                     ));
                                                 }
+                                                if matches_filter(&filter, "Can Sleep") {
+                                                    if kv_checkbox_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Can Sleep",
+                                                        &mut node.physics.can_sleep,
+                                                    ) {
+                                                        t.mark_discrete();
+                                                    }
+                                                }
+                                                if matches_filter(&filter, "Dominance") {
+                                                    let mut dom = node.physics.dominance_group as f32;
+                                                    let dt = kv_drag_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Dominance",
+                                                        &mut dom,
+                                                        -127.0..=127.0,
+                                                        1.0,
+                                                        0,
+                                                        "",
+                                                    );
+                                                    node.physics.dominance_group =
+                                                        dom.round().clamp(-127.0, 127.0) as i8;
+                                                    t.merge(dt);
+                                                }
+                                                if matches_filter(&filter, "Initial Linear Velocity")
+                                                    || matches_filter(&filter, "Velocity")
+                                                {
+                                                    t.merge(kv_vec3_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Init Linear Vel",
+                                                        &mut node.physics.initial_linear_velocity,
+                                                        0.1,
+                                                    ));
+                                                }
+                                                if matches_filter(&filter, "Initial Angular Velocity")
+                                                    || matches_filter(&filter, "Velocity")
+                                                {
+                                                    t.merge(kv_vec3_row(
+                                                        ui,
+                                                        split_x,
+                                                        "Init Angular Vel",
+                                                        &mut node.physics.initial_angular_velocity,
+                                                        0.1,
+                                                    ));
+                                                }
                                                 t
                                             },
                                         ));
@@ -5141,7 +5189,46 @@ fn render_extended_3d_node_sections(
                         t.mark_discrete();
                     }
                 }
-                if matches_filter(filter, "Direction") {
+                if matches_filter(filter, "Direction")
+                    || matches_filter(filter, "Preset")
+                    || matches_filter(filter, "Front")
+                    || matches_filter(filter, "Back")
+                    || matches_filter(filter, "Left")
+                    || matches_filter(filter, "Right")
+                    || matches_filter(filter, "Top")
+                    || matches_filter(filter, "Bottom")
+                {
+                    kv_row(ui, split_x, "Wind From", |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            let cur = node.wind_zone.direction;
+                            for (lbl, dir) in [
+                                ("Front", [0.0f32, 0.0, 1.0]),
+                                ("Back", [0.0, 0.0, -1.0]),
+                                ("Left", [-1.0, 0.0, 0.0]),
+                                ("Right", [1.0, 0.0, 0.0]),
+                                ("Top", [0.0, 1.0, 0.0]),
+                                ("Bottom", [0.0, -1.0, 0.0]),
+                            ] {
+                                let active = (cur[0] - dir[0]).abs() < 0.05
+                                    && (cur[1] - dir[1]).abs() < 0.05
+                                    && (cur[2] - dir[2]).abs() < 0.05;
+                                let mut btn = egui::Button::new(
+                                    egui::RichText::new(lbl).size(9.5),
+                                )
+                                .min_size(egui::vec2(0.0, 18.0));
+                                if active {
+                                    btn = btn.fill(Palette::ACCENT.gamma_multiply(0.35));
+                                }
+                                if ui.add(btn).clicked() {
+                                    node.wind_zone.direction = dir;
+                                    node.wind_zone.directional = true;
+                                    t.mark_discrete();
+                                }
+                            }
+                        });
+                    });
                     t.merge(kv_vec3_row(ui, split_x, "Direction", &mut node.wind_zone.direction, 0.05));
                 }
                 if matches_filter(filter, "Strength") {
@@ -5319,6 +5406,18 @@ fn render_character_body_section(
                 0.05,
                 2,
                 "x",
+            ));
+        }
+        if matches_filter(filter, "Push Force") {
+            t.merge(kv_drag_row(
+                ui,
+                split_x,
+                "Push Force",
+                &mut node.character_body.push_force,
+                0.0..=50.0,
+                0.25,
+                2,
+                "N",
             ));
         }
         if matches_filter(filter, "Max Slope") {
@@ -5976,6 +6075,32 @@ fn render_environment_properties(
                         ));
                         if (env.volumetric_fog.shaft_intensity - before).abs() > 1e-6 {
                             env.volumetric_fog.preset = 4;
+                        }
+                    }
+
+                    if vol_section_hit
+                        || matches_filter(filter, "Cloud God Rays")
+                        || matches_filter(filter, "Sun Rays")
+                    {
+                        if kv_checkbox_row(
+                            ui,
+                            split_x,
+                            "Cloud God Rays",
+                            &mut env.volumetric_fog.cloud_god_rays,
+                        ) {
+                            t.mark_discrete();
+                        }
+                        if env.volumetric_fog.cloud_god_rays {
+                            t.merge(kv_drag_row(
+                                ui,
+                                split_x,
+                                "God Ray Strength",
+                                &mut env.volumetric_fog.cloud_god_ray_strength,
+                                0.0..=2.5,
+                                0.05,
+                                2,
+                                "",
+                            ));
                         }
                     }
 

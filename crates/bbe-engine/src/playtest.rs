@@ -51,6 +51,10 @@ pub struct PhysicsBodyConfig {
     pub lock_rotation: bool,
     pub freeze_position: [bool; 3],
     pub freeze_rotation: [bool; 3],
+    pub can_sleep: bool,
+    pub dominance_group: i8,
+    pub initial_linear_velocity: [f32; 3],
+    pub initial_angular_velocity: [f32; 3],
     pub collider_enabled: bool,
     pub collider_shape: u8,
     pub collider_size: [f32; 3],
@@ -91,6 +95,10 @@ impl Default for PhysicsBodyConfig {
             lock_rotation: false,
             freeze_position: [false; 3],
             freeze_rotation: [false; 3],
+            can_sleep: true,
+            dominance_group: 0,
+            initial_linear_velocity: [0.0; 3],
+            initial_angular_velocity: [0.0; 3],
             collider_enabled: true,
             collider_shape: 0,
             collider_size: [0.0, 0.0, 0.0],
@@ -111,7 +119,7 @@ impl Default for PhysicsBodyConfig {
             character_step_height: 0.35,
             character_snap_distance: 0.2,
             character_skin_width: 0.02,
-            character_push_force: 1.0,
+            character_push_force: 8.0,
         }
     }
 }
@@ -469,6 +477,7 @@ impl PlaytestSession {
                             step_height: snap.physics.character_step_height.max(0.0),
                             ground_snap: snap.physics.character_snap_distance > 0.0,
                             character_mass: snap.physics.mass.max(1.0),
+                            push_force: snap.physics.character_push_force.clamp(0.0, 200.0),
                             collision_layer: layer_mask,
                             collision_mask: snap.physics.collision_mask,
                         },
@@ -499,6 +508,10 @@ impl PlaytestSession {
                     d.lock_rotations = snap.physics.lock_rotation;
                     d.freeze_position = snap.physics.freeze_position;
                     d.freeze_rotation = snap.physics.freeze_rotation;
+                    d.can_sleep = snap.physics.can_sleep;
+                    d.dominance_group = snap.physics.dominance_group;
+                    d.linear_velocity = Vec3::from_array(snap.physics.initial_linear_velocity);
+                    d.angular_velocity = Vec3::from_array(snap.physics.initial_angular_velocity);
                     d
                 }
             };
