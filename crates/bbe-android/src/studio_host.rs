@@ -7996,7 +7996,11 @@ impl StudioHost {
                 }
                 scene.params.ui_pixels_per_point = ppp;
                 scene.params.gpu_profiler_enabled = self.ui.show_stats;
-                scene.params.scene_revision = self.ui.scene_revision;
+                scene.params.scene_revision = if self.ui.playtest_running {
+                    0
+                } else {
+                    self.ui.scene_revision
+                };
                 scene.params.playtest_foreground = self.ui.is_playtest_foreground();
                 scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                 if scene.objects_in_world_space {
@@ -11821,5 +11825,80 @@ f 5 7 8
         host.apply_studio_actions(&mut scene, vec![StudioAction::DismissImportProgress]);
         assert!(host.ui.import_progress.is_none());
         assert!(crate::clone_import_progress_bridge().is_none());
+    }
+
+    #[test]
+    fn playtest_dynamic_capsule_drops_and_clears_scene_revision_for_renderer() {
+        let mut host = StudioHost::new();
+        host.ui.active_project = Some("DropTest".to_string());
+        host.ui.workspace_mode = super::WorkspaceMode::Mode3D;
+        let floor_id = host.ui.scene.add_node(NodeKind::Plane, None);
+        if let Some(f) = host.ui.scene.node_by_id_mut(floor_id) {
+            f.transform.position = [0.0, 0.0, 0.0];
+            f.transform.scale = [20.0, 1.0, 20.0];
+            f.physics.enabled = true;
+            f.physics.is_static = true;
+            f.physics.body_type = bbe_editor_ui::BodyType3D::Static;
+        }
+        let _terrain_id = host.ui.scene.add_node(NodeKind::Terrain3D, None);
+        let cap_id = host.ui.scene.add_node(NodeKind::Capsule, None);
+        if let Some(c) = host.ui.scene.node_by_id_mut(cap_id) {
+            c.transform.position = [0.0, 5.0, 0.0];
+            c.physics.enabled = true;
+            c.physics.body_type = bbe_editor_ui::BodyType3D::Dynamic;
+            c.physics.is_static = false;
+            c.collider.enabled = true;
+            c.collider.shape = bbe_editor_ui::ColliderShapeKind::Capsule;
+        }
+        let cam_id = host.ui.scene.add_node(NodeKind::Camera, None);
+        if let Some(cam) = host.ui.scene.node_by_id_mut(cam_id) {
+            cam.transform.position = [0.0, 4.0, 10.0];
+            cam.camera.is_active = true;
+        }
+        host.ui.bump_scene_revision();
+
+        let start_y = {
+            let mut scene = crate::scene_state().lock().unwrap();
+            host.ui.playtest_running = true;
+            host.apply_studio_actions(&mut scene, vec![StudioAction::StartPlaytest]);
+            assert!(host.ui.playtest_running);
+            assert!(scene.playtest.is_some());
+            scene
+                .params
+                .objects
+                .iter()
+                .find(|o| o.id == cap_id as u64)
+                .expect("capsule object in scene")
+                .position[1]
+        };
+
+        for _ in 0..20 {
+            let mut scene = crate::scene_state().lock().unwrap();
+            host.step_playtest_with_anim(&mut scene, 1.0 / 60.0, false);
+            host.apply_playtest_outputs(&mut scene);
+        }
+        host.render_frame();
+
+        let end_y = host
+            .cached_render_params
+            .objects
+            .iter()
+            .find(|o| o.id == cap_id as u64)
+            .expect("capsule object in cached_render_params")
+            .position[1];
+        assert!(
+            end_y < start_y - 0.15,
+            "dynamic capsule must fall under gravity: start_y={start_y}, end_y={end_y}"
+        );
+        assert_eq!(
+            host.cached_render_params.scene_revision, 0,
+            "playtest frames must use scene_revision=0 so Vulkan renderer never freezes moving bodies"
+        );
+
+        {
+            let mut scene = crate::scene_state().lock().unwrap();
+            host.ui.playtest_running = false;
+            host.apply_studio_actions(&mut scene, vec![StudioAction::StopPlaytest]);
+        }
     }
 }
