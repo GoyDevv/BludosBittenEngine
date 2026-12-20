@@ -1962,47 +1962,70 @@ fn build_collider_desc(snap: &TransformSnapshot) -> ColliderDesc {
                         ColliderDesc::convex_hull(sv)
                     }
                     ModelColliderPayload::Compound(children) => {
-                        let mut parts = Vec::with_capacity(children.len());
-                        for child in children {
-                            let cpos = Vec3::new(
-                                child.local_pos[0] * scale_vec[0],
-                                child.local_pos[1] * scale_vec[1],
-                                child.local_pos[2] * scale_vec[2],
-                            );
-                            let crot = euler_deg_to_quat(child.local_rot_deg);
-                            let cs = [
-                                child.local_scale[0].abs().max(0.05) * scale_vec[0],
-                                child.local_scale[1].abs().max(0.05) * scale_vec[1],
-                                child.local_scale[2].abs().max(0.05) * scale_vec[2],
-                            ];
-                            let shape = if is_static {
-                                if let Some(tm) = &child.static_trimesh {
-                                    Some(ColliderShape::TriMesh {
-                                        vertices: scale_pts(&tm.0, cs),
-                                        indices: tm.1.clone(),
-                                    })
-                                } else {
-                                    child.dynamic_hull.as_ref().map(|hull| ColliderShape::ConvexHull {
+                        if is_static && children.iter().any(|c| c.static_trimesh.is_some()) {
+                            let mut merged_verts: Vec<[f32; 3]> = Vec::new();
+                            let mut merged_indices: Vec<[u32; 3]> = Vec::new();
+                            for child in children {
+                                let Some(tm) = &child.static_trimesh else {
+                                    continue;
+                                };
+                                let cpos = Vec3::new(
+                                    child.local_pos[0] * scale_vec[0],
+                                    child.local_pos[1] * scale_vec[1],
+                                    child.local_pos[2] * scale_vec[2],
+                                );
+                                let crot = euler_deg_to_quat(child.local_rot_deg);
+                                let cs = [
+                                    child.local_scale[0].abs().max(0.05) * scale_vec[0],
+                                    child.local_scale[1].abs().max(0.05) * scale_vec[1],
+                                    child.local_scale[2].abs().max(0.05) * scale_vec[2],
+                                ];
+                                let base = merged_verts.len() as u32;
+                                for v in &tm.0 {
+                                    let p = cpos + crot * Vec3::new(v[0] * cs[0], v[1] * cs[1], v[2] * cs[2]);
+                                    merged_verts.push(p.to_array());
+                                }
+                                for tri in &tm.1 {
+                                    merged_indices.push([base + tri[0], base + tri[1], base + tri[2]]);
+                                }
+                            }
+                            if !merged_indices.is_empty() {
+                                ColliderDesc::trimesh(merged_verts, merged_indices)
+                            } else {
+                                ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5))
+                            }
+                        } else {
+                            let mut parts = Vec::with_capacity(children.len());
+                            for child in children {
+                                let cpos = Vec3::new(
+                                    child.local_pos[0] * scale_vec[0],
+                                    child.local_pos[1] * scale_vec[1],
+                                    child.local_pos[2] * scale_vec[2],
+                                );
+                                let crot = euler_deg_to_quat(child.local_rot_deg);
+                                let cs = [
+                                    child.local_scale[0].abs().max(0.05) * scale_vec[0],
+                                    child.local_scale[1].abs().max(0.05) * scale_vec[1],
+                                    child.local_scale[2].abs().max(0.05) * scale_vec[2],
+                                ];
+                                let shape = if let Some(hull) = &child.dynamic_hull {
+                                    Some(ColliderShape::ConvexHull {
                                         points: scale_pts(hull, cs),
                                     })
+                                } else {
+                                    child.static_trimesh.as_ref().map(|tm| ColliderShape::ConvexHull {
+                                        points: scale_pts(&tm.0, cs),
+                                    })
+                                };
+                                if let Some(sh) = shape {
+                                    parts.push((cpos, crot, sh));
                                 }
-                            } else if let Some(hull) = &child.dynamic_hull {
-                                Some(ColliderShape::ConvexHull {
-                                    points: scale_pts(hull, cs),
-                                })
-                            } else {
-                                child.static_trimesh.as_ref().map(|tm| ColliderShape::ConvexHull {
-                                    points: scale_pts(&tm.0, cs),
-                                })
-                            };
-                            if let Some(sh) = shape {
-                                parts.push((cpos, crot, sh));
                             }
-                        }
-                        if !parts.is_empty() {
-                            ColliderDesc::compound(parts)
-                        } else {
-                            ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5))
+                            if !parts.is_empty() {
+                                ColliderDesc::compound(parts)
+                            } else {
+                                ColliderDesc::cuboid(Vec3::new(sx * 0.5, sy * 0.5, sz * 0.5))
+                            }
                         }
                     }
                 }
@@ -2931,13 +2954,19 @@ on repeat(dt) {
                 ..PhysicsBodyConfig::default()
             },
         };
-        match super::build_collider_desc(&comp_static).shape {
-            ColliderShape::Compound { shapes } => {
-                assert_eq!(shapes.len(), 1);
-                assert!(matches!(shapes[0].2, ColliderShape::TriMesh { .. }));
+        let comp_static_desc = super::build_collider_desc(&comp_static);
+        match &comp_static_desc.shape {
+            ColliderShape::TriMesh { vertices, indices } => {
+                assert_eq!(vertices.len(), 4);
+                assert_eq!(indices.len(), 4);
             }
-            other => panic!("expected Compound of TriMesh, got {other:?}"),
+            other => panic!("expected merged TriMesh for static compound model, got {other:?}"),
         }
+        let mut pw = bbe_physics::PhysicsWorld::new(bbe_core::Vec3::new(0.0, -9.81, 0.0), 1.0 / 60.0);
+        pw.add_body_with_collider(
+            bbe_physics::RigidBodyDesc::fixed(bbe_core::Vec3::ZERO),
+            comp_static_desc,
+        );
 
         let comp_dyn = TransformSnapshot {
             id: 13,

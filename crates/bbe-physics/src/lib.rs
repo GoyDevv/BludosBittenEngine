@@ -557,12 +557,7 @@ impl PhysicsWorld {
             }
             ColliderShape::Compound { shapes } => {
                 let mut parts: Vec<(Pose, SharedShape)> = Vec::with_capacity(shapes.len());
-                for (pos, rot, sub_shape) in &shapes {
-                    if let Some(shared) = build_shared_shape(sub_shape) {
-                        let pose = Pose::from_parts(to_rapier_vec(*pos), to_rapier_rot(*rot));
-                        parts.push((pose, shared));
-                    }
-                }
+                flatten_compound_parts(Pose::IDENTITY, &shapes, &mut parts, 0);
                 if !parts.is_empty() {
                     ColliderBuilder::compound(parts)
                 } else {
@@ -1387,16 +1382,55 @@ fn build_shared_shape(shape: &ColliderShape) -> Option<SharedShape> {
         }
         ColliderShape::Compound { shapes } => {
             let mut parts: Vec<(Pose, SharedShape)> = Vec::with_capacity(shapes.len());
-            for (pos, rot, sub) in shapes {
-                if let Some(shared) = build_shared_shape(sub) {
-                    let pose = Pose::from_parts(to_rapier_vec(*pos), to_rapier_rot(*rot));
-                    parts.push((pose, shared));
-                }
-            }
+            flatten_compound_parts(Pose::IDENTITY, shapes, &mut parts, 0);
             if parts.is_empty() {
                 None
             } else {
                 Some(SharedShape::compound(parts))
+            }
+        }
+    }
+}
+
+fn flatten_compound_parts(
+    parent_pose: Pose,
+    shapes: &[(Vec3, Quat, ColliderShape)],
+    out: &mut Vec<(Pose, SharedShape)>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    for (pos, rot, sub) in shapes {
+        let local_pose = Pose::from_parts(to_rapier_vec(*pos), to_rapier_rot(*rot));
+        let world_pose = parent_pose * local_pose;
+        match sub {
+            ColliderShape::Compound { shapes: nested } => {
+                flatten_compound_parts(world_pose, nested, out, depth + 1);
+            }
+            ColliderShape::TriMesh { vertices, .. } => {
+                let rapier_pts: Vec<_> = vertices
+                    .iter()
+                    .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+                    .map(|p| to_rapier_vec(Vec3::from_array(*p)))
+                    .collect();
+                if let Some(hull) = (rapier_pts.len() >= 4)
+                    .then(|| SharedShape::convex_hull(&rapier_pts))
+                    .flatten()
+                {
+                    out.push((world_pose, hull));
+                } else if !vertices.is_empty() {
+                    let (center, half) = aabb_bounds_from_points(vertices);
+                    let offset_pose = world_pose * Pose::from_parts(to_rapier_vec(center), to_rapier_rot(Quat::IDENTITY));
+                    out.push((offset_pose, SharedShape::cuboid(half.x, half.y, half.z)));
+                }
+            }
+            other => {
+                if let Some(shared) = build_shared_shape(other) {
+                    if shared.as_composite_shape().is_none() {
+                        out.push((world_pose, shared));
+                    }
+                }
             }
         }
     }
@@ -2205,6 +2239,33 @@ mod tests {
             RigidBodyDesc::fixed(Vec3::new(5.0, 0.0, 0.0)),
             ColliderDesc::compound(vec![]),
         );
+        let nested_trimesh_compound = ColliderDesc::compound(vec![
+            (
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                ColliderShape::TriMesh {
+                    vertices: vec![
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0, 0.0],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                    ],
+                    indices: vec![[0, 1, 2], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+                },
+            ),
+            (
+                Vec3::new(1.0, 0.0, 0.0),
+                Quat::IDENTITY,
+                ColliderShape::Compound {
+                    shapes: vec![(
+                        Vec3::new(0.0, 0.5, 0.0),
+                        Quat::IDENTITY,
+                        ColliderShape::Sphere { radius: 0.25 },
+                    )],
+                },
+            ),
+        ]);
+        world.add_body_with_collider(RigidBodyDesc::fixed(Vec3::new(5.0, 0.0, 0.0)), nested_trimesh_compound);
     }
 
     #[test]
