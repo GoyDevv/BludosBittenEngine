@@ -115,6 +115,8 @@ pub struct LiveSceneObject {
     pub extra_cull_margin: f32,
     pub render_layers: u32,
     pub skeleton_id: Option<u32>,
+    pub water_wave_height: f32,
+    pub water_phase: f32,
 }
 
 impl LiveSceneObject {
@@ -174,6 +176,8 @@ impl Default for LiveSceneObject {
             extra_cull_margin: 0.0,
             render_layers: 1,
             skeleton_id: None,
+            water_wave_height: 0.0,
+            water_phase: 0.0,
         }
     }
 }

@@ -596,6 +596,7 @@ fn fs_pbr(in: VsOut) -> @location(0) vec4<f32> {
     let cam_dist = length(to_cam);
     let v = to_cam / max(cam_dist, 1e-4);
     let l = normalize(scene.sun_dir.xyz);
+
     let h = normalize(v + l);
 
     let albedo = in.base_color;
@@ -854,7 +855,7 @@ fn vs_pbr(
     @location(7) flags: f32,
 ) -> VsOut {
     var out: VsOut;
-    let world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
+    var world_pos = (pc.model * vec4<f32>(pos, 1.0)).xyz;
     let c0 = pc.model[0].xyz;
     let c1 = pc.model[1].xyz;
     let c2 = pc.model[2].xyz;
@@ -870,7 +871,19 @@ fn vs_pbr(
     let adj_n = cof0 * normal.x + cof1 * normal.y + cof2 * normal.z;
     let raw_n = select(adj_n, -adj_n, det < 0.0);
     let n_len2 = dot(raw_n, raw_n);
-    let n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n * inverseSqrt(max(n_len2, 1e-12)), n_len2 > 1e-12);
+    var n_vs = select(vec3<f32>(0.0, 1.0, 0.0), raw_n * inverseSqrt(max(n_len2, 1e-12)), n_len2 > 1e-12);
+    let wave_amp = pc.obj_flags.z;
+    if (wave_amp > 0.0001 && n_vs.y > 0.5) {
+        let ph = pc.obj_flags.w;
+        let p1 = world_pos.x * 0.85 + world_pos.z * 0.45 + ph * 1.6;
+        let p2 = world_pos.x * -0.55 + world_pos.z * 1.15 + ph * 2.1 + 1.3;
+        let p3 = (world_pos.x + world_pos.z) * 1.75 - ph * 2.7 + 2.4;
+        let wh = (sin(p1) * 0.5 + sin(p2) * 0.35 + sin(p3) * 0.15) * wave_amp;
+        let dhdx = (cos(p1) * 0.5 * 0.85 + cos(p2) * 0.35 * -0.55 + cos(p3) * 0.15 * 1.75) * wave_amp;
+        let dhdz = (cos(p1) * 0.5 * 0.45 + cos(p2) * 0.35 * 1.15 + cos(p3) * 0.15 * 1.75) * wave_amp;
+        world_pos.y = world_pos.y + wh;
+        n_vs = normalize(vec3<f32>(-dhdx, 1.0, -dhdz));
+    }
     out.clip_pos = scene.view_proj * vec4<f32>(world_pos, 1.0);
     out.world_pos = world_pos;
     out.normal = n_vs;
@@ -1177,7 +1190,7 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
             discard;
         }
     }
-    let out_alpha = select(1.0, clamp(albedo_alpha, 0.0, 1.0), alpha_mode > 1.5);
+    var out_alpha = select(1.0, clamp(albedo_alpha, 0.0, 1.0), alpha_mode > 1.5);
 
     var n = n_geom;
     if (material.tex_flags.z > 0.5) {
@@ -1260,6 +1273,20 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) front_facing: bool) -> @location(0) 
     let cam_dist = length(to_cam);
     let v = to_cam / max(cam_dist, 1e-4);
     let l = normalize(scene.sun_dir.xyz);
+
+    let water_amp = pc.obj_flags.z;
+    if (water_amp > 0.0001 && n_geom.y > 0.4) {
+        let ph = pc.obj_flags.w;
+        let rx = sin(in.world_pos.x * 4.3 + in.world_pos.z * 2.7 + ph * 3.1) * 0.035
+            + cos(in.world_pos.x * -3.1 + in.world_pos.z * 5.2 - ph * 2.4) * 0.025;
+        let rz = cos(in.world_pos.x * 3.7 - in.world_pos.z * 4.9 + ph * 2.8) * 0.035
+            + sin(in.world_pos.x * 5.1 + in.world_pos.z * 3.3 - ph * 3.4) * 0.025;
+        n = normalize(n + vec3<f32>(rx, 0.0, rz));
+        let fresnel = pow(1.0 - max(dot(n, v), 0.0), 4.0);
+        let crest = clamp((1.0 - n.y) * 5.5, 0.0, 1.0) * clamp(water_amp * 2.0, 0.0, 1.0);
+        albedo = mix(albedo, vec3<f32>(0.88, 0.96, 1.0), crest * 0.42 + fresnel * 0.14);
+        out_alpha = clamp(mix(out_alpha, 0.96, fresnel * 0.65 + crest * 0.25), 0.0, 1.0);
+    }
 
     let a = rough * rough;
     let n_dot_v = max(dot(n, v), 1e-4);

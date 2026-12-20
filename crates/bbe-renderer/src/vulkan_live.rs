@@ -1530,7 +1530,7 @@ impl ObjectPushConstants {
                 lin_emissive[2],
                 obj.roughness,
             ],
-            obj_flags: [if obj.receive_shadows { 1.0 } else { 0.0 }, 1.0, 0.0, 0.0],
+            obj_flags: [if obj.receive_shadows { 1.0 } else { 0.0 }, 1.0, obj.water_wave_height, obj.water_phase],
             skin_params: [0; 4],
         }
     }

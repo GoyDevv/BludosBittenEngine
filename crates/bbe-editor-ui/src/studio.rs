@@ -416,6 +416,7 @@ pub struct BbeStudioUi {
     pub panel_layout: PanelLayoutState,
     pub dock: DockLayout,
     pub terrain_tool: crate::terrain::TerrainToolState,
+    pub water_time_secs: f32,
     pub file_browser: FileBrowserState,
     pub settings: StudioSettings,
     pub settings_tab: SettingsCategory,
@@ -598,6 +599,7 @@ impl BbeStudioUi {
             panel_layout: PanelLayoutState::default(),
             dock: DockLayout::default(),
             terrain_tool: crate::terrain::TerrainToolState::default(),
+            water_time_secs: 0.0,
             file_browser: FileBrowserState::default(),
             settings: default_settings,
             settings_tab: SettingsCategory::General,
@@ -3110,6 +3112,40 @@ impl BbeStudioUi {
                     extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
                     render_layers: node.geometry.render_layers,
                     skeleton_id: None,
+                    ..LiveSceneObject::default()
+                });
+            } else if node.kind == NodeKind::WaterVolume3D {
+                let wt = self.scene.world_transform(node.id);
+                let mesh_key = crate::water::water_mesh_key(node.id, &node.water_volume);
+                let opacity = (1.0 - node.water_volume.clarity.clamp(0.0, 1.0) * 0.65).clamp(0.22, 0.95);
+                params.objects.push(LiveSceneObject {
+                    id: node.id as u64,
+                    shape: bbe_renderer::PrimitiveShape::Cube,
+                    position: wt.position,
+                    rotation_deg: wt.rotation_deg,
+                    scale: wt.scale,
+                    world_matrix: Some(self.scene.world_matrix(node.id).to_cols_array_2d()),
+                    base_color: [1.0, 1.0, 1.0],
+                    metallic: 0.05,
+                    roughness: 0.06,
+                    emissive: [0.0, 0.0, 0.0],
+                    mesh_path: Some(mesh_key),
+                    opacity,
+                    alpha_mode: 2,
+                    alpha_cutoff: 0.5,
+                    cull_mode: bbe_renderer::MaterialCullMode::Disabled,
+                    double_sided: true,
+                    cast_shadows: false,
+                    receive_shadows: true,
+                    transparency: 1.0 - opacity,
+                    visibility_range_begin: node.geometry.visibility_range_begin.max(0.0),
+                    visibility_range_end: node.geometry.visibility_range_end.max(0.0),
+                    lod_bias: node.geometry.lod_bias.clamp(0.001, 128.0),
+                    extra_cull_margin: node.geometry.extra_cull_margin.max(0.0),
+                    render_layers: node.geometry.render_layers,
+                    skeleton_id: None,
+                    water_wave_height: node.water_volume.wave_height.clamp(0.0, 3.0).max(0.005),
+                    water_phase: self.water_time_secs * node.water_volume.wave_speed.clamp(0.0, 10.0),
                     ..LiveSceneObject::default()
                 });
             } else if let Some(shape) = node.kind.primitive_shape() {

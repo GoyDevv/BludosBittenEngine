@@ -163,6 +163,105 @@ pub fn render_world_window(
                             studio.bump_scene_revision();
                         }
 
+                        let active_water_id = studio
+                            .selected_node_id
+                            .filter(|id| {
+                                studio
+                                    .scene
+                                    .node_by_id(*id)
+                                    .is_some_and(|n| n.kind == NodeKind::WaterVolume3D)
+                            })
+                            .or_else(|| {
+                                studio
+                                    .scene
+                                    .nodes
+                                    .iter()
+                                    .find(|n| n.kind == NodeKind::WaterVolume3D)
+                                    .map(|n| n.id)
+                            });
+                        if let Some(wid) = active_water_id {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("WATER PRESETS & WAVES")
+                                    .size(9.0)
+                                    .strong()
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                            let mut w_changed = false;
+                            if let Some(wn) = studio.scene.node_by_id_mut(wid) {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = vec2(3.0, 3.0);
+                                    for preset in crate::water::WaterPreset::all() {
+                                        if ui
+                                            .add(
+                                                egui::Button::new(
+                                                    RichText::new(preset.label())
+                                                        .size(9.5)
+                                                        .color(Palette::TEXT_PRIMARY),
+                                                )
+                                                .fill(Palette::BG_SURFACE)
+                                                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                                                .corner_radius(CornerRadius::same(4)),
+                                            )
+                                            .clicked()
+                                        {
+                                            preset.apply(&mut wn.water_volume);
+                                            w_changed = true;
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Waves")
+                                            .size(10.0)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                    w_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut wn.water_volume.wave_height,
+                                                0.0..=1.5,
+                                            )
+                                            .suffix("m"),
+                                        )
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Speed")
+                                            .size(10.0)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                    w_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut wn.water_volume.wave_speed,
+                                                0.0..=5.0,
+                                            )
+                                            .suffix("x"),
+                                        )
+                                        .changed();
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Clarity")
+                                            .size(10.0)
+                                            .color(Palette::TEXT_MUTED),
+                                    );
+                                    w_changed |= ui
+                                        .add(egui::Slider::new(
+                                            &mut wn.water_volume.clarity,
+                                            0.0..=1.0,
+                                        ))
+                                        .changed();
+                                });
+                            }
+                            if w_changed {
+                                studio.dirty = true;
+                                studio.bump_scene_revision();
+                            }
+                        }
+
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new("WORLD NODES")

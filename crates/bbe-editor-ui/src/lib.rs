@@ -14,6 +14,7 @@ mod properties;
 pub mod settings;
 pub mod studio;
 pub mod terrain;
+pub mod water;
 pub mod world_panel;
 pub mod theme;
 pub mod ui_mode;

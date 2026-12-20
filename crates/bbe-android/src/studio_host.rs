@@ -3019,6 +3019,11 @@ impl StudioHost {
                 if seen_needed.insert(key.clone()) {
                     needed.push(key);
                 }
+            } else if n.kind == NodeKind::WaterVolume3D {
+                let key = bbe_editor_ui::water::water_mesh_key(n.id, &n.water_volume);
+                if seen_needed.insert(key.clone()) {
+                    needed.push(key);
+                }
             }
             if let Some(mp) = n.mesh.mesh_path.as_ref() {
                 if seen_needed.insert(mp.clone()) {
@@ -3040,6 +3045,27 @@ impl StudioHost {
                             if let Some(node) = self.ui.scene.node_by_id(nid) {
                                 let (mesh, bmin, bmax) =
                                     bbe_editor_ui::terrain::build_terrain_cpu_mesh(&node.terrain);
+                                self.insert_cached_mesh(
+                                    key.clone(),
+                                    Arc::new(mesh),
+                                    bmin,
+                                    bmax,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if let Some(rest) = key.strip_prefix("procedural://water/") {
+                    if let Some(id_str) = rest.split('#').next() {
+                        if let Ok(nid) = id_str.parse::<u32>() {
+                            let prefix = format!("procedural://water/{nid}#");
+                            self.loaded_custom_meshes
+                                .retain(|k, _| !k.starts_with(&prefix) || k == key);
+                            if let Some(node) = self.ui.scene.node_by_id(nid) {
+                                let (mesh, bmin, bmax) =
+                                    bbe_editor_ui::water::build_water_cpu_mesh(&node.water_volume);
                                 self.insert_cached_mesh(
                                     key.clone(),
                                     Arc::new(mesh),
@@ -4853,6 +4879,7 @@ impl StudioHost {
     }
 
     fn sync_scene_metadata_for_playtest(&mut self, scene: &mut super::SharedEditorScene) {
+        self.ui.water_time_secs = self.elapsed_secs() as f32;
         self.ui.sync_to_live_params(&mut scene.params);
         self.sync_object_materials(&mut scene.params);
         self.sync_custom_meshes(&mut scene.params);
@@ -5780,7 +5807,8 @@ impl StudioHost {
                     } else {
                         None
                     };
-                    self.ui.sync_to_live_params(&mut scene.params);
+                    self.ui.water_time_secs = self.elapsed_secs() as f32;
+        self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
                     let full_scene_json = self.ui.scene.to_json_pretty()
                         .unwrap_or_else(|_| scene.serialize_scene_json());
@@ -7189,7 +7217,8 @@ impl StudioHost {
                     self.clear_playtest_runtime_state(&mut scene);
                     self.restore_playtest_editor_state();
                     self.ui.bump_scene_revision();
-                    self.ui.sync_to_live_params(&mut scene.params);
+                    self.ui.water_time_secs = self.elapsed_secs() as f32;
+        self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_gizmo_selection_state(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
                     self.sync_custom_meshes(&mut scene.params);
@@ -7263,7 +7292,8 @@ impl StudioHost {
                         scene.params.auto_exposure_reset_seq =
                             scene.params.auto_exposure_reset_seq.wrapping_add(1);
                     }
-                    self.ui.sync_to_live_params(&mut scene.params);
+                    self.ui.water_time_secs = self.elapsed_secs() as f32;
+        self.ui.sync_to_live_params(&mut scene.params);
                     self.sync_gizmo_selection_state(&mut scene.params);
                     self.sync_object_materials(&mut scene.params);
                     self.sync_custom_meshes(&mut scene.params);
