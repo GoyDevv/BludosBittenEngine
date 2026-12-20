@@ -14,6 +14,126 @@ pub enum UiGizmoMode {
     Resize,
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DeviceOrientation {
+    Portrait,
+    Landscape,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CutoutKind {
+    None,
+    DynamicIsland,
+    PunchHoleCenter,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DeviceFrameKind {
+    Iphone15Pro,
+    Pixel9,
+}
+
+pub struct DevicePreset {
+    pub label: &'static str,
+    pub aspect_label: &'static str,
+    pub portrait_size: [f32; 2],
+    pub safe_insets_portrait: [f32; 4],
+    pub cutout: CutoutKind,
+    pub has_home_indicator: bool,
+    pub frame: Option<(DeviceFrameKind, [f32; 4])>,
+    pub default_landscape: bool,
+}
+
+pub const DEVICE_PRESETS: &[DevicePreset] = &[
+    DevicePreset {
+        label: "iPhone 15 / 16 Pro",
+        aspect_label: "19.5:9",
+        portrait_size: [393.0, 852.0],
+        safe_insets_portrait: [59.0, 0.0, 34.0, 0.0],
+        cutout: CutoutKind::DynamicIsland,
+        has_home_indicator: true,
+        frame: Some((DeviceFrameKind::Iphone15Pro, [0.0437, 0.0198, 0.9563, 0.9797])),
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "Pixel 9",
+        aspect_label: "20:9",
+        portrait_size: [412.0, 924.0],
+        safe_insets_portrait: [44.0, 0.0, 24.0, 0.0],
+        cutout: CutoutKind::PunchHoleCenter,
+        has_home_indicator: true,
+        frame: Some((DeviceFrameKind::Pixel9, [0.0469, 0.0222, 0.9458, 0.9773])),
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "Galaxy S24 Ultra",
+        aspect_label: "19.5:9",
+        portrait_size: [412.0, 892.0],
+        safe_insets_portrait: [40.0, 0.0, 24.0, 0.0],
+        cutout: CutoutKind::PunchHoleCenter,
+        has_home_indicator: true,
+        frame: Some((DeviceFrameKind::Pixel9, [0.0469, 0.0222, 0.9458, 0.9773])),
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "Generic 16:9",
+        aspect_label: "16:9",
+        portrait_size: [720.0, 1280.0],
+        safe_insets_portrait: [0.0, 0.0, 0.0, 0.0],
+        cutout: CutoutKind::None,
+        has_home_indicator: false,
+        frame: None,
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "iPad Air (4:3)",
+        aspect_label: "4:3",
+        portrait_size: [820.0, 1180.0],
+        safe_insets_portrait: [24.0, 0.0, 20.0, 0.0],
+        cutout: CutoutKind::None,
+        has_home_indicator: true,
+        frame: None,
+        default_landscape: true,
+    },
+    DevicePreset {
+        label: "Ultrawide 21:9",
+        aspect_label: "21:9",
+        portrait_size: [1080.0, 2520.0],
+        safe_insets_portrait: [36.0, 0.0, 20.0, 0.0],
+        cutout: CutoutKind::PunchHoleCenter,
+        has_home_indicator: true,
+        frame: None,
+        default_landscape: true,
+    },
+];
+
+static IPHONE_15_PRO_PNG: &[u8] = include_bytes!("../assets/device_frames/iphone_15_pro.png");
+static PIXEL_9_PNG: &[u8] = include_bytes!("../assets/device_frames/pixel_9.png");
+
+fn load_device_frame_texture(
+    ctx: &egui::Context,
+    kind: DeviceFrameKind,
+) -> Option<egui::TextureHandle> {
+    let key = match kind {
+        DeviceFrameKind::Iphone15Pro => "bbe_device_frame_iphone15pro",
+        DeviceFrameKind::Pixel9 => "bbe_device_frame_pixel9",
+    };
+    let id = Id::new(key);
+    if let Some(existing) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)) {
+        return Some(existing);
+    }
+    let bytes = match kind {
+        DeviceFrameKind::Iphone15Pro => IPHONE_15_PRO_PNG,
+        DeviceFrameKind::Pixel9 => PIXEL_9_PNG,
+    };
+    let rgba = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+    let tex = ctx.load_texture(key, color_img, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+    Some(tex)
+}
+
 fn rgba_to_color32(rgba: [f32; 4], opacity: f32) -> Color32 {
     let r = (rgba[0].clamp(0.0, 1.0) * 255.0).round() as u8;
     let g = (rgba[1].clamp(0.0, 1.0) * 255.0).round() as u8;
@@ -22,17 +142,229 @@ fn rgba_to_color32(rgba: [f32; 4], opacity: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-fn compute_canvas_rect(outer: Rect) -> Rect {
-    let pad = 18.0;
+fn compute_device_rects(
+    outer: Rect,
+    preset: &DevicePreset,
+    orientation: DeviceOrientation,
+    fit: bool,
+    zoom: f32,
+    show_frame: bool,
+) -> (Rect, Rect, f32) {
+    let (dev_w, dev_h) = match orientation {
+        DeviceOrientation::Portrait => (preset.portrait_size[0], preset.portrait_size[1]),
+        DeviceOrientation::Landscape => (preset.portrait_size[1], preset.portrait_size[0]),
+    };
+    let pad = if show_frame { 22.0 } else { 16.0 };
     let avail_w = (outer.width() - pad * 2.0).max(120.0);
     let avail_h = (outer.height() - pad * 2.0).max(80.0);
-    let target_aspect = 16.0 / 9.0;
-    let (cw, ch) = if avail_w / avail_h > target_aspect {
+    let target_aspect = dev_w / dev_h.max(1.0);
+    let (mut cw, mut ch) = if avail_w / avail_h > target_aspect {
         (avail_h * target_aspect, avail_h)
     } else {
         (avail_w, avail_w / target_aspect)
     };
-    Rect::from_center_size(outer.center(), vec2(cw, ch))
+    if !fit {
+        let z = zoom.clamp(0.4, 2.0);
+        cw = (cw * z).min(avail_w * 1.45);
+        ch = (ch * z).min(avail_h * 1.45);
+    }
+    let screen_rect = Rect::from_center_size(outer.center(), vec2(cw, ch));
+    let scale = (cw / dev_w).min(ch / dev_h);
+    let frame_rect = if show_frame {
+        if let Some((_, uv)) = preset.frame {
+            let (u0, v0, u1, v1) = match orientation {
+                DeviceOrientation::Portrait => (uv[0], uv[1], uv[2], uv[3]),
+                DeviceOrientation::Landscape => (uv[1], 1.0 - uv[2], uv[3], 1.0 - uv[0]),
+            };
+            let uw = (u1 - u0).max(0.5);
+            let vh = (v1 - v0).max(0.5);
+            let fw = cw / uw;
+            let fh = ch / vh;
+            let left = screen_rect.left() - u0 * fw;
+            let top = screen_rect.top() - v0 * fh;
+            Rect::from_min_size(pos2(left, top), vec2(fw, fh))
+        } else {
+            screen_rect.expand(10.0)
+        }
+    } else {
+        screen_rect
+    };
+    (frame_rect, screen_rect, scale)
+}
+
+fn paint_device_overlays(
+    painter: &egui::Painter,
+    screen_rect: Rect,
+    preset: &DevicePreset,
+    orientation: DeviceOrientation,
+    scale: f32,
+    show_safe_area: bool,
+    has_png_frame: bool,
+) {
+    let insets = preset.safe_insets_portrait;
+    let (top_i, right_i, bottom_i, left_i) = match orientation {
+        DeviceOrientation::Portrait => (
+            insets[0] * scale,
+            insets[1] * scale,
+            insets[2] * scale,
+            insets[3] * scale,
+        ),
+        DeviceOrientation::Landscape => (
+            insets[1] * scale,
+            insets[2] * scale,
+            insets[3] * scale,
+            insets[0] * scale,
+        ),
+    };
+    if show_safe_area && (top_i > 1.0 || right_i > 1.0 || bottom_i > 1.0 || left_i > 1.0) {
+        let band_col = Color32::from_rgba_unmultiplied(0xE8, 0x5D, 0x4A, 28);
+        let line_col = Color32::from_rgba_unmultiplied(0xE8, 0x5D, 0x4A, 140);
+        if top_i > 1.0 {
+            painter.rect_filled(
+                Rect::from_min_max(screen_rect.min, pos2(screen_rect.right(), screen_rect.top() + top_i)),
+                CornerRadius::ZERO,
+                band_col,
+            );
+        }
+        if bottom_i > 1.0 {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(screen_rect.left(), screen_rect.bottom() - bottom_i), screen_rect.max),
+                CornerRadius::ZERO,
+                band_col,
+            );
+        }
+        if left_i > 1.0 {
+            painter.rect_filled(
+                Rect::from_min_max(screen_rect.min, pos2(screen_rect.left() + left_i, screen_rect.bottom())),
+                CornerRadius::ZERO,
+                band_col,
+            );
+        }
+        if right_i > 1.0 {
+            painter.rect_filled(
+                Rect::from_min_max(pos2(screen_rect.right() - right_i, screen_rect.top()), screen_rect.max),
+                CornerRadius::ZERO,
+                band_col,
+            );
+        }
+        let safe_rect = Rect::from_min_max(
+            pos2(screen_rect.left() + left_i, screen_rect.top() + top_i),
+            pos2(screen_rect.right() - right_i, screen_rect.bottom() - bottom_i),
+        );
+        if safe_rect.width() > 4.0 && safe_rect.height() > 4.0 {
+            painter.rect_stroke(
+                safe_rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0_f32, line_col),
+                StrokeKind::Inside,
+            );
+        }
+    }
+    if !has_png_frame {
+        let cutout_col = Color32::from_rgb(0x09, 0x0A, 0x0D);
+        match preset.cutout {
+            CutoutKind::DynamicIsland => {
+                let (w, h, center) = match orientation {
+                    DeviceOrientation::Portrait => (
+                        (118.0 * scale).max(24.0),
+                        (32.0 * scale).max(8.0),
+                        pos2(screen_rect.center().x, screen_rect.top() + (26.0 * scale).max(10.0)),
+                    ),
+                    DeviceOrientation::Landscape => (
+                        (32.0 * scale).max(8.0),
+                        (118.0 * scale).max(24.0),
+                        pos2(screen_rect.left() + (26.0 * scale).max(10.0), screen_rect.center().y),
+                    ),
+                };
+                painter.rect_filled(
+                    Rect::from_center_size(center, vec2(w, h)),
+                    CornerRadius::same((w.min(h) * 0.5).round() as u8),
+                    cutout_col,
+                );
+            }
+            CutoutKind::PunchHoleCenter => {
+                let r = (9.0 * scale).clamp(3.0, 9.0);
+                let center = match orientation {
+                    DeviceOrientation::Portrait => {
+                        pos2(screen_rect.center().x, screen_rect.top() + (22.0 * scale).max(8.0))
+                    }
+                    DeviceOrientation::Landscape => {
+                        pos2(screen_rect.left() + (22.0 * scale).max(8.0), screen_rect.center().y)
+                    }
+                };
+                painter.circle_filled(center, r, cutout_col);
+            }
+            CutoutKind::None => {}
+        }
+    }
+    if preset.has_home_indicator && show_safe_area {
+        let bar_w = (screen_rect.width() * 0.34).clamp(40.0, 140.0);
+        let bar_h = (4.5 * scale).clamp(2.5, 5.0);
+        let center = pos2(screen_rect.center().x, screen_rect.bottom() - (8.0 * scale).max(5.0));
+        painter.rect_filled(
+            Rect::from_center_size(center, vec2(bar_w, bar_h)),
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 110),
+        );
+    }
+}
+
+fn paint_device_frame(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    frame_rect: Rect,
+    preset: &DevicePreset,
+    orientation: DeviceOrientation,
+) -> bool {
+    if let Some((kind, _)) = preset.frame {
+        if let Some(tex) = load_device_frame_texture(ctx, kind) {
+            let mut mesh = egui::Mesh::with_texture(tex.id());
+            let (uv_tl, uv_tr, uv_br, uv_bl) = match orientation {
+                DeviceOrientation::Portrait => (
+                    pos2(0.0, 0.0),
+                    pos2(1.0, 0.0),
+                    pos2(1.0, 1.0),
+                    pos2(0.0, 1.0),
+                ),
+                DeviceOrientation::Landscape => (
+                    pos2(0.0, 1.0),
+                    pos2(0.0, 0.0),
+                    pos2(1.0, 0.0),
+                    pos2(1.0, 1.0),
+                ),
+            };
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: frame_rect.left_top(),
+                uv: uv_tl,
+                color: Color32::WHITE,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: frame_rect.right_top(),
+                uv: uv_tr,
+                color: Color32::WHITE,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: frame_rect.right_bottom(),
+                uv: uv_br,
+                color: Color32::WHITE,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: frame_rect.left_bottom(),
+                uv: uv_bl,
+                color: Color32::WHITE,
+            });
+            mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+            painter.add(egui::Shape::mesh(mesh));
+            return true;
+        }
+    }
+    painter.rect_stroke(
+        frame_rect,
+        CornerRadius::same(16),
+        Stroke::new(3.0_f32, Color32::from_rgb(0x3A, 0x3E, 0x47)),
+        StrokeKind::Inside,
+    );
+    false
 }
 
 fn ui_node_screen_rect(
@@ -187,8 +519,10 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
             .rect_filled(rect, CornerRadius::ZERO, Palette::BG_DEEP);
 
         let toolbar_h = 34.0;
+        let emu_bar_h = 28.0;
         let toolbar_rect = Rect::from_min_size(rect.min, vec2(rect.width(), toolbar_h));
-        let canvas_outer = Rect::from_min_max(pos2(rect.left(), rect.top() + toolbar_h), rect.max);
+        let emu_bar_rect = Rect::from_min_size(pos2(rect.left(), rect.top() + toolbar_h), vec2(rect.width(), emu_bar_h));
+        let canvas_outer = Rect::from_min_max(pos2(rect.left(), rect.top() + toolbar_h + emu_bar_h), rect.max);
 
         ui.scope_builder(UiBuilder::new().max_rect(toolbar_rect), |ui| {
             Frame::new()
@@ -318,15 +652,139 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
                 });
         });
 
-        let canvas = compute_canvas_rect(canvas_outer);
-        let painter = ui.painter_at(canvas_outer);
-        painter.rect_filled(canvas, CornerRadius::same(6), Color32::from_rgb(20, 22, 28));
-        painter.rect_stroke(
-            canvas,
-            CornerRadius::same(6),
-            Stroke::new(1.5_f32, Palette::BORDER_BRIGHT),
-            StrokeKind::Outside,
+        let preset_idx = studio.ui_device_preset_idx.min(DEVICE_PRESETS.len() - 1);
+        let preset = &DEVICE_PRESETS[preset_idx];
+        let (dev_w, dev_h) = match studio.ui_device_orientation {
+            DeviceOrientation::Portrait => (preset.portrait_size[0] as u32, preset.portrait_size[1] as u32),
+            DeviceOrientation::Landscape => (preset.portrait_size[1] as u32, preset.portrait_size[0] as u32),
+        };
+
+        ui.scope_builder(UiBuilder::new().max_rect(emu_bar_rect), |ui| {
+            Frame::new()
+                .fill(Color32::from_rgb(0x13, 0x15, 0x1B))
+                .stroke(Stroke::new(1.0_f32, Palette::BORDER))
+                .inner_margin(Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    ui.set_min_size(vec2(emu_bar_rect.width() - 16.0, emu_bar_h - 6.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        egui::ComboBox::from_id_salt("bbe_ui_device_preset")
+                            .width(136.0)
+                            .selected_text(RichText::new(preset.label).size(10.0).color(Palette::TEXT_PRIMARY))
+                            .show_ui(ui, |ui| {
+                                for (idx, p) in DEVICE_PRESETS.iter().enumerate() {
+                                    let lbl = format!("{} ({})", p.label, p.aspect_label);
+                                    if ui
+                                        .selectable_label(idx == preset_idx, RichText::new(lbl).size(10.0))
+                                        .clicked()
+                                    {
+                                        studio.ui_device_preset_idx = idx;
+                                        studio.ui_device_orientation = if p.default_landscape {
+                                            DeviceOrientation::Landscape
+                                        } else {
+                                            DeviceOrientation::Portrait
+                                        };
+                                    }
+                                }
+                            });
+
+                        let orient_lbl = match studio.ui_device_orientation {
+                            DeviceOrientation::Portrait => "Portrait",
+                            DeviceOrientation::Landscape => "Landscape",
+                        };
+                        if ui
+                            .add(Button::new(RichText::new(orient_lbl).size(10.0)).min_size(vec2(64.0, 20.0)))
+                            .on_hover_text("Rotate device orientation")
+                            .clicked()
+                        {
+                            studio.ui_device_orientation = match studio.ui_device_orientation {
+                                DeviceOrientation::Portrait => DeviceOrientation::Landscape,
+                                DeviceOrientation::Landscape => DeviceOrientation::Portrait,
+                            };
+                        }
+
+                        let zoom_lbl = if studio.ui_device_fit {
+                            "Fit".to_string()
+                        } else {
+                            format!("{}%", (studio.ui_device_zoom * 100.0).round() as i32)
+                        };
+                        egui::ComboBox::from_id_salt("bbe_ui_device_zoom")
+                            .width(56.0)
+                            .selected_text(RichText::new(zoom_lbl).size(10.0))
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(studio.ui_device_fit, "Fit").clicked() {
+                                    studio.ui_device_fit = true;
+                                    studio.ui_device_zoom = 1.0;
+                                }
+                                for &z in &[0.5_f32, 0.75, 1.0, 1.25] {
+                                    let active = !studio.ui_device_fit && (studio.ui_device_zoom - z).abs() < 0.01;
+                                    if ui
+                                        .selectable_label(active, format!("{}%", (z * 100.0).round() as i32))
+                                        .clicked()
+                                    {
+                                        studio.ui_device_fit = false;
+                                        studio.ui_device_zoom = z;
+                                    }
+                                }
+                            });
+
+                        let frame_col = if studio.ui_show_device_frame {
+                            Palette::ACCENT
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        if ui
+                            .add(Button::new(RichText::new("Frame").size(10.0).color(frame_col)).min_size(vec2(46.0, 20.0)))
+                            .on_hover_text("Toggle device bezel frame")
+                            .clicked()
+                        {
+                            studio.ui_show_device_frame = !studio.ui_show_device_frame;
+                        }
+
+                        let safe_col = if studio.ui_show_safe_area {
+                            Palette::ACCENT
+                        } else {
+                            Palette::TEXT_MUTED
+                        };
+                        if ui
+                            .add(Button::new(RichText::new("Safe").size(10.0).color(safe_col)).min_size(vec2(38.0, 20.0)))
+                            .on_hover_text("Toggle safe area & cutout guides")
+                            .clicked()
+                        {
+                            studio.ui_show_safe_area = !studio.ui_show_safe_area;
+                        }
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{dev_w}x{dev_h}  {}", preset.aspect_label))
+                                    .font(FontId::monospace(9.5))
+                                    .color(Palette::TEXT_MUTED),
+                            );
+                        });
+                    });
+                });
+        });
+
+        let preset = &DEVICE_PRESETS[studio.ui_device_preset_idx.min(DEVICE_PRESETS.len() - 1)];
+        let (frame_rect, canvas, dev_scale) = compute_device_rects(
+            canvas_outer,
+            preset,
+            studio.ui_device_orientation,
+            studio.ui_device_fit,
+            studio.ui_device_zoom,
+            studio.ui_show_device_frame,
         );
+        let outer_painter = ui.painter_at(canvas_outer);
+        let painter = ui.painter_at(canvas);
+        painter.rect_filled(canvas, CornerRadius::same(6), Color32::from_rgb(20, 22, 28));
+        if !studio.ui_show_device_frame {
+            outer_painter.rect_stroke(
+                canvas,
+                CornerRadius::same(6),
+                Stroke::new(1.5_f32, Palette::BORDER_BRIGHT),
+                StrokeKind::Outside,
+            );
+        }
 
         let grid_col = Color32::from_rgba_unmultiplied(255, 255, 255, 14);
         let cols = 16;
@@ -444,6 +902,27 @@ pub fn render_ui_mode_canvas(studio: &mut BbeStudioUi, ui: &mut egui::Ui, rect: 
         if drag_started {
             studio.push_undo();
         }
+        let has_png_frame = if studio.ui_show_device_frame {
+            paint_device_frame(
+                ui.ctx(),
+                &outer_painter,
+                frame_rect,
+                preset,
+                studio.ui_device_orientation,
+            )
+        } else {
+            false
+        };
+        paint_device_overlays(
+            &painter,
+            canvas,
+            preset,
+            studio.ui_device_orientation,
+            dev_scale,
+            studio.ui_show_safe_area,
+            has_png_frame,
+        );
+
         if let Some(cid) = clicked_id {
             studio.select_single_node(cid);
         }

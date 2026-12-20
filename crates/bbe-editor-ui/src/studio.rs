@@ -15,7 +15,7 @@ use crate::model::{
     PrefabSubtree, ProjectEntry, ProjectSettings, ProjectSortMode, SceneDocument, StorageManager,
     UndoStack, WorkspaceMode, now_unix_secs,
 };
-use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_windowed_playtest};
+use crate::playtest::{rect_to_px, render_fullscreen_playtest, render_docked_playtest_overlay};
 use crate::properties::render_properties_card_with_all_assets;
 use crate::settings::{self, SettingsCategory, StudioSettings};
 use crate::theme::{DockMetrics, Palette, apply_input_visuals, apply_studio_theme};
@@ -363,6 +363,12 @@ pub struct BbeStudioUi {
     pub ui_mode_active: bool,
     pub ui_gizmo_mode: crate::ui_mode::UiGizmoMode,
     pub ui_snap_grid: bool,
+    pub ui_device_preset_idx: usize,
+    pub ui_device_orientation: crate::ui_mode::DeviceOrientation,
+    pub ui_device_zoom: f32,
+    pub ui_device_fit: bool,
+    pub ui_show_safe_area: bool,
+    pub ui_show_device_frame: bool,
     pub runtime_joystick_axes: HashMap<u32, [f32; 2]>,
     pub runtime_button_states: HashMap<u32, bool>,
     pub playtest_touches: HashMap<i32, [f32; 2]>,
@@ -538,6 +544,12 @@ impl BbeStudioUi {
             ui_mode_active: false,
             ui_gizmo_mode: crate::ui_mode::UiGizmoMode::Move,
             ui_snap_grid: false,
+            ui_device_preset_idx: 0,
+            ui_device_orientation: crate::ui_mode::DeviceOrientation::Landscape,
+            ui_device_zoom: 1.0,
+            ui_device_fit: true,
+            ui_show_safe_area: true,
+            ui_show_device_frame: true,
             runtime_joystick_axes: HashMap::new(),
             runtime_button_states: HashMap::new(),
             playtest_touches: HashMap::new(),
@@ -2453,7 +2465,7 @@ impl BbeStudioUi {
     }
 
     pub fn is_playtest_foreground(&self) -> bool {
-        self.playtest_running && self.playtest_window_mode == PlaytestWindowMode::Windowed
+        false
     }
 
     pub fn start_playtest(&mut self, actions: &mut Vec<StudioAction>) {
@@ -3579,6 +3591,8 @@ impl BbeStudioUi {
                             camera_pitch,
                             &mut actions,
                         );
+                    } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                        render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
                     }
                     let _ = ui.interact(
                         anim_rect,
@@ -3661,12 +3675,16 @@ impl BbeStudioUi {
                                     camera_pitch,
                                     &mut actions,
                                 );
+                            } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                                render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
                             }
                         }
                         WorkspaceMode::Mode2D => {
                             center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
                             if !self.playtest_running {
                                 render_2d_canvas(self, ui, vp_rect, false, &mut actions);
+                            } else if self.playtest_window_mode == PlaytestWindowMode::Windowed {
+                                render_docked_playtest_overlay(self, ui, vp_rect, &mut actions);
                             }
                         }
                     }
@@ -3710,13 +3728,7 @@ impl BbeStudioUi {
                 dock::render_drop_overlay(ctx, area, &mut self.dock);
             });
 
-        let viewport_rect_px = if self.playtest_running
-            && self.playtest_window_mode == PlaytestWindowMode::Windowed
-        {
-            render_windowed_playtest(self, ctx, screen_px, pixels_per_point, &mut actions)
-        } else {
-            center_vp_px
-        };
+        let viewport_rect_px = center_vp_px;
 
         self.render_import_progress_overlay(ctx, last_vp_rect);
         self.render_hamburger_menu(ctx);

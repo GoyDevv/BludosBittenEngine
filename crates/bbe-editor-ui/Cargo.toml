@@ -12,3 +12,4 @@ serde_json = { workspace = true }
 bbe-bb = { workspace = true }
 bbe-engine = { workspace = true }
 bbe-renderer = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
