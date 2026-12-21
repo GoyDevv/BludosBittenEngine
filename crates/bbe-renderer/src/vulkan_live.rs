@@ -12675,7 +12675,7 @@ fn build_volumetric_uniform(
         cloud_reactor_vel,
         cloud_volume_count: [
             vol_count as f32,
-            if fog_on && clouds_on && vf.cloud_god_rays {
+            if clouds_on && vf.cloud_god_rays {
                 vf.cloud_god_ray_strength.clamp(0.0, 2.5)
             } else {
                 0.0

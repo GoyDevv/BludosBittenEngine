@@ -3659,12 +3659,30 @@ impl StudioHost {
         let mut wind_jet_gust_mod = 1.0_f32;
         let mut drift_dir_3d = [0.96_f32, 0.0_f32, 0.28_f32];
 
-        if let Some(wz) = self.ui.scene.nodes.iter().find(|n| {
-            n.kind == NodeKind::WindZone3D
-                && n.wind_zone.affects_smoke
-                && self.ui.scene.is_effectively_visible(n.id)
-                && n.wind_zone.strength.abs() > 1e-4
-        }) {
+        let ref_pos = params
+            .volumetric_cloud_volumes
+            .first()
+            .map(|v| v.position)
+            .unwrap_or(params.camera_target);
+        if let Some(wz) = self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.kind == NodeKind::WindZone3D
+                    && n.wind_zone.affects_smoke
+                    && self.ui.scene.is_effectively_visible(n.id)
+                    && n.wind_zone.strength.abs() > 1e-4
+            })
+            .min_by(|a, b| {
+                let pa = self.ui.scene.world_transform(a.id).position;
+                let pb = self.ui.scene.world_transform(b.id).position;
+                let da = (pa[0] - ref_pos[0]).powi(2) + (pa[1] - ref_pos[1]).powi(2) + (pa[2] - ref_pos[2]).powi(2);
+                let db = (pb[0] - ref_pos[0]).powi(2) + (pb[1] - ref_pos[1]).powi(2) + (pb[2] - ref_pos[2]).powi(2);
+                da.total_cmp(&db)
+            })
+        {
             let wt = self.ui.scene.world_transform(wz.id);
             let rot = euler_yxz_deg_to_quat(wt.rotation_deg);
             let inv_rot = rot.inverse();
@@ -3756,6 +3774,8 @@ impl StudioHost {
     }
 
     fn append_wind_scale_box_wireframe(&self, params: &mut LiveSceneParams) {
+        const WIND_BOX_COL: [f32; 4] = [0.30, 0.88, 0.96, 0.95];
+        params.collider_wireframes.retain(|w| w.color != WIND_BOX_COL);
         if self.ui.playtest_running {
             return;
         }
@@ -4379,6 +4399,9 @@ impl StudioHost {
         dst.wind_jet_box_extents = src.wind_jet_box_extents;
         dst.wind_jet_inv_rot = src.wind_jet_inv_rot;
         dst.wind_jet_gust_mod = src.wind_jet_gust_mod;
+        if dst.collider_wireframes != src.collider_wireframes {
+            dst.collider_wireframes.clone_from(&src.collider_wireframes);
+        }
         dst.scene_revision = src.scene_revision;
         dst.playtest_foreground = src.playtest_foreground;
         if dst.skin_palettes_version != src.skin_palettes_version {
@@ -4421,97 +4444,7 @@ impl StudioHost {
             cloud_god_rays: env.volumetric_fog.cloud_god_rays,
             cloud_god_ray_strength: env.volumetric_fog.cloud_god_ray_strength.clamp(0.0, 2.5),
         };
-        let now_vol = Instant::now();
-        let dt_vol = now_vol
-            .saturating_duration_since(self.last_vol_phase_time)
-            .as_secs_f32()
-            .clamp(0.0, 0.1);
-        self.last_vol_phase_time = now_vol;
-
-        if let Some(replay_id) = self.ui.smoke_replay_form_id.take() {
-            self.smoke_form_age.insert(replay_id, 0.0);
-        }
-
-        let mut cloud_wind_dir = [0.96_f32, 0.28_f32];
-        let mut cloud_wind_boost = 0.0_f32;
-        let mut cloud_wind_vertical_speed = [0.0_f32, 0.0_f32];
-        let mut wind_jet_pos_force = [0.0_f32; 4];
-        let mut wind_jet_dir_carve = [1.0_f32, 0.0, 0.0, 1.0];
-        let mut wind_jet_box_extents = [4.0_f32, 4.0, 4.0, 1.0];
-        let mut wind_jet_inv_rot = [0.0_f32, 0.0, 0.0, 1.0];
-        let mut wind_jet_gust_mod = 1.0_f32;
-        let mut drift_dir_3d = [0.96_f32, 0.0_f32, 0.28_f32];
-        if let Some(wz) = self.ui.scene.nodes.iter().find(|n| {
-            n.kind == NodeKind::WindZone3D
-                && n.wind_zone.affects_smoke
-                && self.ui.scene.is_effectively_visible(n.id)
-                && n.wind_zone.strength.abs() > 1e-4
-        }) {
-            let wt = self.ui.scene.world_transform(wz.id);
-            let rot = euler_yxz_deg_to_quat(wt.rotation_deg);
-            let inv_rot = rot.inverse();
-            let local_d = [
-                wz.wind_zone.direction[0],
-                wz.wind_zone.direction[1],
-                wz.wind_zone.direction[2],
-            ];
-            let wd = bbe_editor_ui::model::rotate_vec_by_euler_deg(wt.rotation_deg, local_d);
-            let len3 = (wd[0] * wd[0] + wd[1] * wd[1] + wd[2] * wd[2]).sqrt();
-            let sign = if wz.wind_zone.strength < 0.0 { -1.0 } else { 1.0 };
-            let force = wz.wind_zone.strength.abs().clamp(0.0, 80.0);
-            if len3 > 1e-4 {
-                let nx = wd[0] / len3 * sign;
-                let ny = wd[1] / len3 * sign;
-                let nz = wd[2] / len3 * sign;
-                drift_dir_3d = [nx, ny, nz];
-                let hlen = (nx * nx + nz * nz).sqrt();
-                if hlen > 1e-4 {
-                    cloud_wind_dir = [nx / hlen, nz / hlen];
-                } else {
-                    cloud_wind_dir = [0.0, 0.0];
-                }
-                cloud_wind_vertical_speed = [ny, (force * 0.35).min(20.0)];
-                wind_jet_pos_force = [wt.position[0], wt.position[1], wt.position[2], force];
-                wind_jet_dir_carve = [nx, ny, nz, wz.wind_zone.carve_strength.clamp(0.0, 2.5)];
-                if wz.wind_zone.box_range {
-                    wind_jet_box_extents = [
-                        (wt.scale[0].abs() * 3.0).max(0.25),
-                        (wt.scale[1].abs() * 3.0).max(0.25),
-                        (wt.scale[2].abs() * 3.0).max(0.25),
-                        1.0,
-                    ];
-                } else {
-                    let r = wz.wind_zone.radius.max(0.5);
-                    wind_jet_box_extents = [r, r, r, 0.0];
-                }
-                wind_jet_inv_rot = [inv_rot.x, inv_rot.y, inv_rot.z, inv_rot.w];
-                self.wind_gust_phase = (self.wind_gust_phase
-                    + dt_vol * wz.wind_zone.gust_frequency.clamp(0.0, 10.0) * std::f32::consts::TAU)
-                    .rem_euclid(std::f32::consts::TAU * 64.0);
-                wind_jet_gust_mod = 1.0 + 0.25 * self.wind_gust_phase.sin();
-            }
-            cloud_wind_boost = (force * 0.25).min(12.0);
-        }
-        let total_cloud_spd = (env.volumetric_clouds.wind_speed + cloud_wind_boost).clamp(0.0, 20.0);
-        self.cloud_drift_phase[0] = (self.cloud_drift_phase[0] + drift_dir_3d[0] * total_cloud_spd * dt_vol)
-            .rem_euclid(2048.0);
-        self.cloud_drift_phase[1] = (self.cloud_drift_phase[1] + drift_dir_3d[1] * total_cloud_spd * dt_vol)
-            .rem_euclid(2048.0);
-        self.cloud_drift_phase[2] = (self.cloud_drift_phase[2] + drift_dir_3d[2] * total_cloud_spd * dt_vol)
-            .rem_euclid(2048.0);
-        params.cloud_wind_dir = cloud_wind_dir;
-        params.cloud_wind_vertical_speed = cloud_wind_vertical_speed;
-        params.cloud_drift_phase = [
-            self.cloud_drift_phase[0],
-            self.cloud_drift_phase[1],
-            self.cloud_drift_phase[2],
-            self.wind_gust_phase,
-        ];
-        params.wind_jet_pos_force = wind_jet_pos_force;
-        params.wind_jet_dir_carve = wind_jet_dir_carve;
-        params.wind_jet_box_extents = wind_jet_box_extents;
-        params.wind_jet_inv_rot = wind_jet_inv_rot;
-        params.wind_jet_gust_mod = wind_jet_gust_mod;
+        let cloud_wind_boost = 0.0_f32;
         params.fog_volumes.clear();
         for node in &self.ui.scene.nodes {
             if node.kind == NodeKind::FogVolume3D && self.ui.scene.is_effectively_visible(node.id) {
@@ -4545,21 +4478,8 @@ impl StudioHost {
             color: env.volumetric_clouds.color,
         };
         params.volumetric_cloud_volumes.clear();
-        let mut active_smoke_ids: HashSet<u32> = HashSet::new();
         for node in &self.ui.scene.nodes {
             if node.kind == NodeKind::VolumetricCloud3D && self.ui.scene.is_effectively_visible(node.id) {
-                active_smoke_ids.insert(node.id);
-                let sw_spd = node.volumetric_cloud.swirl_speed.clamp(0.0, 10.0);
-                let sp = self.smoke_swirl_phase.entry(node.id).or_insert(0.0);
-                *sp = (*sp + sw_spd * dt_vol).rem_euclid(1024.0);
-                let age = self.smoke_form_age.entry(node.id).or_insert(0.0);
-                *age = (*age + dt_vol).min(120.0);
-                let form_dur = node.volumetric_cloud.form_duration.clamp(0.0, 6.0);
-                let form_progress = if form_dur <= 0.01 {
-                    1.0
-                } else {
-                    (*age / form_dur).clamp(0.0, 1.0)
-                };
                 let wt = self.ui.scene.world_transform(node.id);
                 let ex = [
                     (node.volumetric_cloud.extents[0].abs() * wt.scale[0].abs()).max(0.25),
@@ -4575,16 +4495,15 @@ impl StudioHost {
                     coverage: node.volumetric_cloud.coverage.clamp(0.05, 0.98),
                     scale: node.volumetric_cloud.scale.clamp(0.02, 2.0),
                     edge_softness: node.volumetric_cloud.edge_softness.clamp(0.05, 0.95),
-                    swirl_speed: sw_spd,
-                    swirl_phase: *sp,
-                    form_progress,
+                    swirl_speed: node.volumetric_cloud.swirl_speed.clamp(0.0, 10.0),
+                    swirl_phase: 0.0,
+                    form_progress: 1.0,
                     object_interaction: node.volumetric_cloud.object_interaction.clamp(0.0, 2.0),
                     color: node.volumetric_cloud.color,
                 });
             }
         }
-        self.smoke_swirl_phase.retain(|id, _| active_smoke_ids.contains(id));
-        self.smoke_form_age.retain(|id, _| active_smoke_ids.contains(id));
+        self.update_volumetric_wind_and_phases(params);
 
         if let Some(sun) = self
             .ui
@@ -8372,6 +8291,9 @@ impl StudioHost {
                     self.sync_skin_palettes(&mut scene.params);
                     let _ = self.sync_bone_attached_mesh_transforms(&mut scene.params);
                 }
+                if !self.ui.playtest_paused {
+                    self.update_volumetric_wind_and_phases(&mut scene.params);
+                }
                 scene.params.ui_pixels_per_point = ppp;
                 scene.params.gpu_profiler_enabled = self.ui.show_stats;
                 scene.params.scene_revision = if self.ui.playtest_running {
@@ -8515,6 +8437,8 @@ impl StudioHost {
                 scene.params.gpu_profiler_enabled = self.ui.show_stats;
                     scene.params.scene_revision = self.ui.scene_revision;
                     scene.params.playtest_foreground = self.ui.is_playtest_foreground();
+                    self.append_wind_scale_box_wireframe(&mut scene.params);
+                    self.update_volumetric_wind_and_phases(&mut scene.params);
                     scene.params.viewport_rect_px = frame_out.viewport_rect_px;
                     self.update_cached_render_params_fast(&scene.params, frame_out.viewport_rect_px);
                     if bone_attached_moved {

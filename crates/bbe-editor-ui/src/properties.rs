@@ -6059,11 +6059,10 @@ fn render_environment_properties(
                     if kv_checkbox_row(
                         ui,
                         split_x,
-                        "Sun Rays (Clouds)",
+                        "Sun Rays Through Clouds",
                         &mut env.volumetric_fog.cloud_god_rays,
                     ) {
                         if env.volumetric_fog.cloud_god_rays {
-                            env.volumetric_fog.enabled = true;
                             env.volumetric_clouds.enabled = true;
                         }
                         t.mark_discrete();
@@ -6459,7 +6458,7 @@ fn render_environment_properties(
                             &mut env.volumetric_fog.cloud_god_rays,
                         ) {
                             if env.volumetric_fog.cloud_god_rays {
-                                env.volumetric_fog.enabled = true;
+                                env.volumetric_clouds.enabled = true;
                             }
                             t.mark_discrete();
                         }
