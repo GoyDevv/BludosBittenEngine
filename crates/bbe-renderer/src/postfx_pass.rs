@@ -14,6 +14,15 @@ pub struct PostFxUniform {
     pub near_plane: f32,
     pub far_plane: f32,
     pub pre_transform_mat: [f32; 4],
+    pub gi_params_a: [f32; 4],
+    pub gi_params_b: [f32; 4],
+    pub lens_params: [f32; 4],
+    pub flare_params: [f32; 4],
+    pub grade_gamma: [f32; 4],
+    pub grade_gain: [f32; 4],
+    pub grade_offset: [f32; 4],
+    pub aces_params: [f32; 4],
+    pub aces_vig_extra: [f32; 4],
 }
 
 impl Default for PostFxUniform {
@@ -30,6 +39,15 @@ impl Default for PostFxUniform {
             near_plane: 0.1,
             far_plane: 400.0,
             pre_transform_mat: [1.0, 0.0, 0.0, 1.0],
+            gi_params_a: [0.0, 4.5, 8.0, 1.15],
+            gi_params_b: [0.0, 0.25, 0.68, 0.38],
+            lens_params: [0.0, 0.0, 0.5, 1.0],
+            flare_params: [0.0, 1.2, 6.0, 0.0],
+            grade_gamma: [1.0, 1.0, 1.0, 0.0],
+            grade_gain: [1.0, 1.0, 1.0, 0.0],
+            grade_offset: [0.0, 0.0, 0.0, 0.0],
+            aces_params: [0.88, 0.55, 0.26, 0.0],
+            aces_vig_extra: [0.04, 0.0, 0.0, 0.0],
         }
     }
 }
@@ -736,76 +754,81 @@ fn fs_gtao(in: VsOut) -> @location(0) vec4<f32> {
     let base_angle = ign * 3.14159265;
     let jitter = j_hash * 0.70 + 0.15;
 
-    let ca = cos(base_angle);
-    let sa = sin(base_angle);
-    let dir_px = vec2<f32>(ca, sa) * radius_px;
+    var vis_sum = 0.0;
+    var weight_sum = 0.0;
+    for (var slice = 0; slice < 2; slice = slice + 1) {
+        let angle = base_angle + f32(slice) * half_pi;
+        let ca = cos(angle);
+        let sa = sin(angle);
+        let dir_px = vec2<f32>(ca, sa) * radius_px;
 
-    let slice_dir = vec3<f32>(ca, -sa, 0.0);
-    let ortho_dir = slice_dir - view_v * dot(slice_dir, view_v);
-    let axis_raw = cross(slice_dir, view_v);
-    let axis_len2 = dot(axis_raw, axis_raw);
-    let axis_v = select(vec3<f32>(0.0, 1.0, 0.0), axis_raw * inverseSqrt(axis_len2), axis_len2 > 1e-8);
+        let slice_dir = vec3<f32>(ca, -sa, 0.0);
+        let ortho_dir = slice_dir - view_v * dot(slice_dir, view_v);
+        let axis_raw = cross(slice_dir, view_v);
+        let axis_len2 = dot(axis_raw, axis_raw);
+        let axis_v = select(vec3<f32>(0.0, 1.0, 0.0), axis_raw * inverseSqrt(axis_len2), axis_len2 > 1e-8);
 
-    let proj_n = n - axis_v * dot(n, axis_v);
-    let proj_n_len = max(length(proj_n), 1e-4);
-    let cos_n = clamp(dot(proj_n, view_v) / proj_n_len, -1.0, 1.0);
-    let sign_n = select(-1.0, 1.0, dot(proj_n, ortho_dir) >= 0.0);
-    let n_angle = sign_n * fast_acos(cos_n);
+        let proj_n = n - axis_v * dot(n, axis_v);
+        let proj_n_len = max(length(proj_n), 1e-4);
+        let cos_n = clamp(dot(proj_n, view_v) / proj_n_len, -1.0, 1.0);
+        let sign_n = select(-1.0, 1.0, dot(proj_n, ortho_dir) >= 0.0);
+        let n_angle = sign_n * fast_acos(cos_n);
 
-    var cos_h1 = -1.0;
-    var cos_h2 = -1.0;
+        var cos_h1 = -1.0;
+        var cos_h2 = -1.0;
 
-    for (var step = 1; step <= 2; step = step + 1) {
-        let t = (f32(step) - 1.0 + jitter) * 0.5;
-        let frac = t * t * 0.70 + t * 0.30;
-        let off_px = vec2<i32>(round(dir_px * frac));
+        for (var step = 1; step <= 4; step = step + 1) {
+            let t = (f32(step) - 1.0 + jitter) * 0.25;
+            let frac = t * t * 0.70 + t * 0.30;
+            let off_px = vec2<i32>(round(dir_px * frac));
 
-        let sc_neg = base_c - off_px;
-        if (sc_neg.x >= 0 && sc_neg.x <= max_c.x && sc_neg.y >= 0 && sc_neg.y <= max_c.y && (sc_neg.x != base_c.x || sc_neg.y != base_c.y)) {
-            let s_z = load_linear_depth_fast(sc_neg, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
-            if (s_z < 500000.0) {
-                let sp = view_pos_from_coord_fast(sc_neg, s_z, proj_xy, is_ortho);
-                let v = sp - p_origin;
-                let dist2 = dot(v, v);
-                if (dist2 > 1e-6) {
-                    let inv_d = inverseSqrt(dist2);
-                    let norm_d2 = dist2 * inv_radius2;
-                    let falloff = clamp(1.0 - norm_d2, 0.0, 1.0);
-                    let thickness_w = clamp(1.0 - max(norm_d2 - 0.45, 0.0) * 1.4, 0.0, 1.0);
-                    let h_cos = clamp(dot(v * inv_d, view_v) - eff_bias, -1.0, 1.0);
-                    let eff_cos = mix(-1.0, h_cos, falloff * thickness_w);
-                    cos_h1 = max(cos_h1, eff_cos);
+            let sc_neg = base_c - off_px;
+            if (sc_neg.x >= 0 && sc_neg.x <= max_c.x && sc_neg.y >= 0 && sc_neg.y <= max_c.y && (sc_neg.x != base_c.x || sc_neg.y != base_c.y)) {
+                let s_z = load_linear_depth_fast(sc_neg, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+                if (s_z < 500000.0) {
+                    let sp = view_pos_from_coord_fast(sc_neg, s_z, proj_xy, is_ortho);
+                    let v = sp - p_origin;
+                    let dist2 = dot(v, v);
+                    if (dist2 > 1e-6) {
+                        let inv_d = inverseSqrt(dist2);
+                        let norm_d2 = dist2 * inv_radius2;
+                        let falloff = clamp(1.0 - norm_d2, 0.0, 1.0);
+                        let thickness_w = clamp(1.0 - max(norm_d2 - 0.45, 0.0) * 1.4, 0.0, 1.0);
+                        let h_cos = clamp(dot(v * inv_d, view_v) - eff_bias, -1.0, 1.0);
+                        let eff_cos = mix(-1.0, h_cos, falloff * thickness_w);
+                        cos_h1 = max(cos_h1, eff_cos);
+                    }
+                }
+            }
+
+            let sc_pos = base_c + off_px;
+            if (sc_pos.x >= 0 && sc_pos.x <= max_c.x && sc_pos.y >= 0 && sc_pos.y <= max_c.y && (sc_pos.x != base_c.x || sc_pos.y != base_c.y)) {
+                let s_z = load_linear_depth_fast(sc_pos, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
+                if (s_z < 500000.0) {
+                    let sp = view_pos_from_coord_fast(sc_pos, s_z, proj_xy, is_ortho);
+                    let v = sp - p_origin;
+                    let dist2 = dot(v, v);
+                    if (dist2 > 1e-6) {
+                        let inv_d = inverseSqrt(dist2);
+                        let norm_d2 = dist2 * inv_radius2;
+                        let falloff = clamp(1.0 - norm_d2, 0.0, 1.0);
+                        let thickness_w = clamp(1.0 - max(norm_d2 - 0.45, 0.0) * 1.4, 0.0, 1.0);
+                        let h_cos = clamp(dot(v * inv_d, view_v) - eff_bias, -1.0, 1.0);
+                        let eff_cos = mix(-1.0, h_cos, falloff * thickness_w);
+                        cos_h2 = max(cos_h2, eff_cos);
+                    }
                 }
             }
         }
 
-        let sc_pos = base_c + off_px;
-        if (sc_pos.x >= 0 && sc_pos.x <= max_c.x && sc_pos.y >= 0 && sc_pos.y <= max_c.y && (sc_pos.x != base_c.x || sc_pos.y != base_c.y)) {
-            let s_z = load_linear_depth_fast(sc_pos, vp_min, vp_span, lo, hi, depth_dims, max_dc, near_p, far_p, near_far, far_minus_near, is_ortho);
-            if (s_z < 500000.0) {
-                let sp = view_pos_from_coord_fast(sc_pos, s_z, proj_xy, is_ortho);
-                let v = sp - p_origin;
-                let dist2 = dot(v, v);
-                if (dist2 > 1e-6) {
-                    let inv_d = inverseSqrt(dist2);
-                    let norm_d2 = dist2 * inv_radius2;
-                    let falloff = clamp(1.0 - norm_d2, 0.0, 1.0);
-                    let thickness_w = clamp(1.0 - max(norm_d2 - 0.45, 0.0) * 1.4, 0.0, 1.0);
-                    let h_cos = clamp(dot(v * inv_d, view_v) - eff_bias, -1.0, 1.0);
-                    let eff_cos = mix(-1.0, h_cos, falloff * thickness_w);
-                    cos_h2 = max(cos_h2, eff_cos);
-                }
-            }
-        }
+        let h1 = n_angle + max(-fast_acos(cos_h1) - n_angle, -half_pi);
+        let h2 = n_angle + min(fast_acos(cos_h2) - n_angle, half_pi);
+        let sin_n = sign_n * sqrt(max(1.0 - cos_n * cos_n, 0.0));
+        let arc1 = -cos(2.0 * h1 - n_angle) + cos_n + 2.0 * h1 * sin_n;
+        let arc2 = -cos(2.0 * h2 - n_angle) + cos_n + 2.0 * h2 * sin_n;
+        vis_sum = vis_sum + proj_n_len * 0.25 * (arc1 + arc2);
+        weight_sum = weight_sum + proj_n_len * max(cos_n + n_angle * sin_n, 1e-4);
     }
-
-    let h1 = n_angle + max(-fast_acos(cos_h1) - n_angle, -half_pi);
-    let h2 = n_angle + min(fast_acos(cos_h2) - n_angle, half_pi);
-    let sin_n = sign_n * sqrt(max(1.0 - cos_n * cos_n, 0.0));
-    let arc1 = -cos(2.0 * h1 - n_angle) + cos_n + 2.0 * h1 * sin_n;
-    let arc2 = -cos(2.0 * h2 - n_angle) + cos_n + 2.0 * h2 * sin_n;
-    let vis_sum = proj_n_len * 0.25 * (arc1 + arc2);
-    let weight_sum = proj_n_len * max(cos_n + n_angle * sin_n, 1e-4);
 
     let raw_ao = clamp(vis_sum / max(weight_sum, 1e-4), 0.0, 1.0);
     var final_ao = raw_ao;
@@ -1758,6 +1781,15 @@ struct PostFxUniform {
     near_plane: f32,
     far_plane: f32,
     pre_transform_mat: vec4<f32>,
+    gi_params_a: vec4<f32>,
+    gi_params_b: vec4<f32>,
+    lens_params: vec4<f32>,
+    flare_params: vec4<f32>,
+    grade_gamma: vec4<f32>,
+    grade_gain: vec4<f32>,
+    grade_offset: vec4<f32>,
+    aces_params: vec4<f32>,
+    aces_vig_extra: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -1991,6 +2023,22 @@ fn khronos_pbr_neutral_linear(color: vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn aces_filmic_custom(color: vec3<f32>, slope: f32, toe: f32, shoulder: f32, black_clip: f32, white_clip: f32) -> vec3<f32> {
+    let base = aces_hill_linear(color);
+    let x = max(color, vec3<f32>(1e-5));
+    let log_x = log2(x / vec3<f32>(0.18)) * 0.30103;
+    let s = max(slope, 0.2);
+    let t = max(toe, 0.1);
+    let sh = max(shoulder, 0.05);
+    let straight = log_x * s + vec3<f32>(0.18);
+    let toe_curve = straight - vec3<f32>(t) * log(vec3<f32>(1.0) + exp(-straight / max(t, 0.05)));
+    let shoulder_curve = vec3<f32>(1.0) - vec3<f32>(sh) * log(vec3<f32>(1.0) + exp((vec3<f32>(1.0) - toe_curve) / max(sh, 0.05)));
+    let custom = clamp((shoulder_curve - vec3<f32>(black_clip)) / max(1.0 - black_clip - white_clip, 0.1), vec3<f32>(0.0), vec3<f32>(1.0));
+    let is_default = abs(slope - 0.88) + abs(toe - 0.55) + abs(shoulder - 0.26) + abs(black_clip) + abs(white_clip - 0.04);
+    let blend = clamp(is_default * 4.0, 0.0, 1.0);
+    return mix(base, custom, blend);
+}
+
 fn apply_grade_and_tonemap(
     hdr_in: vec3<f32>,
     tonemap_mode: f32,
@@ -2006,11 +2054,38 @@ fn apply_grade_and_tonemap(
         let grade = vec3<f32>(1.0 + temp * 0.28, 1.0 + tint * 0.18, 1.0 - temp * 0.28);
         hdr = max(hdr * grade, vec3<f32>(0.0));
     }
+    let sh_bias = postfx.grade_gamma.w;
+    let mid_bias = postfx.grade_gain.w;
+    let hi_bias = postfx.grade_offset.w;
+    if (abs(sh_bias) > 0.001 || abs(mid_bias) > 0.001 || abs(hi_bias) > 0.001) {
+        let l_smh = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let w_sh = 1.0 - smoothstep(0.0, 0.35, l_smh);
+        let w_hi = smoothstep(0.45, 1.4, l_smh);
+        let w_mid = clamp(1.0 - w_sh - w_hi, 0.0, 1.0);
+        let smh_scale = max(1.0 + sh_bias * w_sh * 0.65 + mid_bias * w_mid * 0.55 + hi_bias * w_hi * 0.65, 0.1);
+        hdr = max(hdr * smh_scale, vec3<f32>(0.0));
+    }
+    let g_off = postfx.grade_offset.xyz;
+    let g_gain = postfx.grade_gain.xyz;
+    let g_gam = max(postfx.grade_gamma.xyz, vec3<f32>(0.2));
+    hdr = max(hdr * g_gain + g_off, vec3<f32>(0.0));
+    if (abs(g_gam.x - 1.0) > 0.001 || abs(g_gam.y - 1.0) > 0.001 || abs(g_gam.z - 1.0) > 0.001) {
+        hdr = pow(max(hdr, vec3<f32>(1e-5)), vec3<f32>(1.0) / g_gam);
+    }
     if (abs(contrast - 1.0) > 0.001) {
         hdr = max(
             vec3<f32>(0.18) * pow(max(hdr * 5.5555556, vec3<f32>(1e-5)), vec3<f32>(contrast)),
             vec3<f32>(0.0)
         );
+    }
+    let vibrance = postfx.flare_params.w;
+    if (abs(vibrance) > 0.001) {
+        let mx = max(hdr.r, max(hdr.g, hdr.b));
+        let mn = min(hdr.r, min(hdr.g, hdr.b));
+        let sat_est = (mx - mn) / max(mx, 1e-4);
+        let luma_v = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let vib_scale = 1.0 + vibrance * (1.0 - sat_est);
+        hdr = max(mix(vec3<f32>(luma_v), hdr, vib_scale), vec3<f32>(0.0));
     }
     if (abs(saturation - 1.0) > 0.001) {
         let luma_lin = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -2022,7 +2097,14 @@ fn apply_grade_and_tonemap(
     }
     var mapped: vec3<f32>;
     if (tonemap_mode <= 1.5) {
-        mapped = aces_hill_linear(hdr);
+        mapped = aces_filmic_custom(
+            hdr,
+            postfx.aces_params.x,
+            postfx.aces_params.y,
+            postfx.aces_params.z,
+            postfx.aces_params.w,
+            postfx.aces_vig_extra.x
+        );
     } else if (tonemap_mode <= 2.5) {
         let c = max(hdr, vec3<f32>(0.0));
         mapped = c / (c + vec3<f32>(1.0));
@@ -2137,6 +2219,15 @@ struct PostFxUniform {
     near_plane: f32,
     far_plane: f32,
     pre_transform_mat: vec4<f32>,
+    gi_params_a: vec4<f32>,
+    gi_params_b: vec4<f32>,
+    lens_params: vec4<f32>,
+    flare_params: vec4<f32>,
+    grade_gamma: vec4<f32>,
+    grade_gain: vec4<f32>,
+    grade_offset: vec4<f32>,
+    aces_params: vec4<f32>,
+    aces_vig_extra: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -2317,6 +2408,22 @@ fn khronos_pbr_neutral_linear(color: vec3<f32>) -> vec3<f32> {
     return clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn aces_filmic_custom(color: vec3<f32>, slope: f32, toe: f32, shoulder: f32, black_clip: f32, white_clip: f32) -> vec3<f32> {
+    let base = aces_hill_linear(color);
+    let x = max(color, vec3<f32>(1e-5));
+    let log_x = log2(x / vec3<f32>(0.18)) * 0.30103;
+    let s = max(slope, 0.2);
+    let t = max(toe, 0.1);
+    let sh = max(shoulder, 0.05);
+    let straight = log_x * s + vec3<f32>(0.18);
+    let toe_curve = straight - vec3<f32>(t) * log(vec3<f32>(1.0) + exp(-straight / max(t, 0.05)));
+    let shoulder_curve = vec3<f32>(1.0) - vec3<f32>(sh) * log(vec3<f32>(1.0) + exp((vec3<f32>(1.0) - toe_curve) / max(sh, 0.05)));
+    let custom = clamp((shoulder_curve - vec3<f32>(black_clip)) / max(1.0 - black_clip - white_clip, 0.1), vec3<f32>(0.0), vec3<f32>(1.0));
+    let is_default = abs(slope - 0.88) + abs(toe - 0.55) + abs(shoulder - 0.26) + abs(black_clip) + abs(white_clip - 0.04);
+    let blend = clamp(is_default * 4.0, 0.0, 1.0);
+    return mix(base, custom, blend);
+}
+
 fn apply_grade_and_tonemap(
     hdr_in: vec3<f32>,
     tonemap_mode: f32,
@@ -2332,11 +2439,38 @@ fn apply_grade_and_tonemap(
         let grade = vec3<f32>(1.0 + temp * 0.28, 1.0 + tint * 0.18, 1.0 - temp * 0.28);
         hdr = max(hdr * grade, vec3<f32>(0.0));
     }
+    let sh_bias = postfx.grade_gamma.w;
+    let mid_bias = postfx.grade_gain.w;
+    let hi_bias = postfx.grade_offset.w;
+    if (abs(sh_bias) > 0.001 || abs(mid_bias) > 0.001 || abs(hi_bias) > 0.001) {
+        let l_smh = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let w_sh = 1.0 - smoothstep(0.0, 0.35, l_smh);
+        let w_hi = smoothstep(0.45, 1.4, l_smh);
+        let w_mid = clamp(1.0 - w_sh - w_hi, 0.0, 1.0);
+        let smh_scale = max(1.0 + sh_bias * w_sh * 0.65 + mid_bias * w_mid * 0.55 + hi_bias * w_hi * 0.65, 0.1);
+        hdr = max(hdr * smh_scale, vec3<f32>(0.0));
+    }
+    let g_off = postfx.grade_offset.xyz;
+    let g_gain = postfx.grade_gain.xyz;
+    let g_gam = max(postfx.grade_gamma.xyz, vec3<f32>(0.2));
+    hdr = max(hdr * g_gain + g_off, vec3<f32>(0.0));
+    if (abs(g_gam.x - 1.0) > 0.001 || abs(g_gam.y - 1.0) > 0.001 || abs(g_gam.z - 1.0) > 0.001) {
+        hdr = pow(max(hdr, vec3<f32>(1e-5)), vec3<f32>(1.0) / g_gam);
+    }
     if (abs(contrast - 1.0) > 0.001) {
         hdr = max(
             vec3<f32>(0.18) * pow(max(hdr * 5.5555556, vec3<f32>(1e-5)), vec3<f32>(contrast)),
             vec3<f32>(0.0)
         );
+    }
+    let vibrance = postfx.flare_params.w;
+    if (abs(vibrance) > 0.001) {
+        let mx = max(hdr.r, max(hdr.g, hdr.b));
+        let mn = min(hdr.r, min(hdr.g, hdr.b));
+        let sat_est = (mx - mn) / max(mx, 1e-4);
+        let luma_v = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let vib_scale = 1.0 + vibrance * (1.0 - sat_est);
+        hdr = max(mix(vec3<f32>(luma_v), hdr, vib_scale), vec3<f32>(0.0));
     }
     if (abs(saturation - 1.0) > 0.001) {
         let luma_lin = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -2348,7 +2482,14 @@ fn apply_grade_and_tonemap(
     }
     var mapped: vec3<f32>;
     if (tonemap_mode <= 1.5) {
-        mapped = aces_hill_linear(hdr);
+        mapped = aces_filmic_custom(
+            hdr,
+            postfx.aces_params.x,
+            postfx.aces_params.y,
+            postfx.aces_params.z,
+            postfx.aces_params.w,
+            postfx.aces_vig_extra.x
+        );
     } else if (tonemap_mode <= 2.5) {
         let c = max(hdr, vec3<f32>(0.0));
         mapped = c / (c + vec3<f32>(1.0));
@@ -2546,11 +2687,182 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
     let vp_min = postfx.viewport_uv_min_max.xy;
     let vp_max = postfx.viewport_uv_min_max.zw;
     let vp_span = max(vp_max - vp_min, postfx.texel_size);
-    let tex_uv = clamp_vp_uv(mix(vp_min, vp_max, in.local_uv));
     let tx = postfx.texel_size;
 
+    var local_uv = in.local_uv;
+    let lens_k = postfx.lens_params.x;
+    if (abs(lens_k) > 0.001) {
+        let vp_px_l = vp_span / max(tx, vec2<f32>(1e-6));
+        let asp_l = vp_px_l.x / max(vp_px_l.y, 1.0);
+        let pl = local_uv * 2.0 - vec2<f32>(1.0, 1.0);
+        let pal = vec2<f32>(pl.x * asp_l, pl.y);
+        let rn2_l = dot(pal, pal) / (asp_l * asp_l + 1.0);
+        let k_clamped = clamp(lens_k, -0.65, 0.85);
+        let dist_l = (1.0 + k_clamped * rn2_l) / (1.0 + max(k_clamped, 0.0));
+        local_uv = clamp(vec2<f32>(0.5, 0.5) + pl * 0.5 * dist_l, vec2<f32>(0.0), vec2<f32>(1.0));
+    }
+
+    let tex_uv = clamp_vp_uv(mix(vp_min, vp_max, local_uv));
     let center_raw = textureSampleLevel(t_hdr, s_linear, tex_uv, 0.0).rgb;
     var hdr = center_raw;
+
+    let gi_int = postfx.gi_params_a.x;
+    let gi_spec_int = postfx.gi_params_b.x;
+    if (gi_int > 0.001 || gi_spec_int > 0.001) {
+        let raw_d_gi = sample_depth_raw(tex_uv);
+        if (raw_d_gi < 0.99995) {
+            let is_ortho_gi = postfx.camera_velocity.w;
+            let near_gi = postfx.near_plane;
+            let far_gi = postfx.far_plane;
+            let z_c = linearize_depth(raw_d_gi, near_gi, far_gi, is_ortho_gi);
+            let proj_xy = postfx.gi_params_b.zw;
+            let ndc_c = local_uv * 2.0 - vec2<f32>(1.0, 1.0);
+            let p_c = select(
+                vec3<f32>(ndc_c.x * proj_xy.x * z_c, -ndc_c.y * proj_xy.y * z_c, -z_c),
+                vec3<f32>(ndc_c.x * proj_xy.x, -ndc_c.y * proj_xy.y, -z_c),
+                is_ortho_gi > 0.5
+            );
+            let uv_r = clamp_vp_uv(tex_uv + vec2<f32>(tx.x, 0.0));
+            let uv_l = clamp_vp_uv(tex_uv - vec2<f32>(tx.x, 0.0));
+            let uv_u = clamp_vp_uv(tex_uv - vec2<f32>(0.0, tx.y));
+            let uv_d = clamp_vp_uv(tex_uv + vec2<f32>(0.0, tx.y));
+            let z_r = linearize_depth(sample_depth_raw(uv_r), near_gi, far_gi, is_ortho_gi);
+            let z_l = linearize_depth(sample_depth_raw(uv_l), near_gi, far_gi, is_ortho_gi);
+            let z_u = linearize_depth(sample_depth_raw(uv_u), near_gi, far_gi, is_ortho_gi);
+            let z_d = linearize_depth(sample_depth_raw(uv_d), near_gi, far_gi, is_ortho_gi);
+            let du_x = tx.x / max(vp_span.x, 1e-5);
+            let du_y = tx.y / max(vp_span.y, 1e-5);
+            let ndc_x = select(ndc_c.x + 2.0 * du_x, ndc_c.x - 2.0 * du_x, abs(z_l - z_c) < abs(z_r - z_c));
+            let z_x = select(z_r, z_l, abs(z_l - z_c) < abs(z_r - z_c));
+            let ndc_y = select(ndc_c.y - 2.0 * du_y, ndc_c.y + 2.0 * du_y, abs(z_d - z_c) < abs(z_u - z_c));
+            let z_y = select(z_u, z_d, abs(z_d - z_c) < abs(z_u - z_c));
+            let p_x = select(
+                vec3<f32>(ndc_x * proj_xy.x * z_x, -ndc_c.y * proj_xy.y * z_x, -z_x),
+                vec3<f32>(ndc_x * proj_xy.x, -ndc_c.y * proj_xy.y, -z_x),
+                is_ortho_gi > 0.5
+            );
+            let p_y = select(
+                vec3<f32>(ndc_c.x * proj_xy.x * z_y, -ndc_y * proj_xy.y * z_y, -z_y),
+                vec3<f32>(ndc_c.x * proj_xy.x, -ndc_y * proj_xy.y, -z_y),
+                is_ortho_gi > 0.5
+            );
+            let sx_sign = select(1.0, -1.0, abs(z_l - z_c) < abs(z_r - z_c));
+            let sy_sign = select(1.0, -1.0, abs(z_d - z_c) < abs(z_u - z_c));
+            let raw_n_gi = cross((p_x - p_c) * sx_sign, (p_y - p_c) * sy_sign);
+            let v_dir = select(normalize(-p_c), vec3<f32>(0.0, 0.0, 1.0), is_ortho_gi > 0.5);
+            var n_gi = v_dir;
+            let n_gi_len2 = dot(raw_n_gi, raw_n_gi);
+            if (n_gi_len2 > 1e-10) {
+                n_gi = raw_n_gi * inverseSqrt(n_gi_len2);
+                if (dot(n_gi, v_dir) < 0.0) {
+                    n_gi = -n_gi;
+                }
+            }
+            let ign_gi = fract(52.9829189 * fract(dot(in.pos.xy, vec2<f32>(0.06711056, 0.00583715))));
+            let gi_radius = clamp(postfx.gi_params_a.y, 0.5, 20.0);
+            let gi_steps = i32(clamp(postfx.gi_params_a.z, 4.0, 16.0));
+            let gi_sat = clamp(postfx.gi_params_a.w, 0.0, 2.5);
+            let sky_fb = clamp(postfx.gi_params_b.y, 0.0, 2.0);
+
+            if (gi_int > 0.001) {
+                let max_uv_rad = clamp(gi_radius / max(z_c * proj_xy.y * 2.0, 0.5), 0.03, 0.38);
+                var indirect_accum = vec3<f32>(0.0);
+                var hit_weight = 0.0;
+                for (var d_i = 0; d_i < 6; d_i = d_i + 1) {
+                    let ang = (f32(d_i) + ign_gi) * 1.0471975;
+                    let r_dir = vec2<f32>(cos(ang), sin(ang));
+                    var dir_hit = false;
+                    for (var s_i = 1; s_i <= 12; s_i = s_i + 1) {
+                        if (s_i > gi_steps) {
+                            break;
+                        }
+                        let frac = (f32(s_i) - 0.35 + ign_gi * 0.5) / f32(gi_steps);
+                        let s_local = local_uv + r_dir * (max_uv_rad * frac * frac);
+                        if (s_local.x < 0.005 || s_local.x > 0.995 || s_local.y < 0.005 || s_local.y > 0.995) {
+                            break;
+                        }
+                        let s_uv = clamp_vp_uv(mix(vp_min, vp_max, s_local));
+                        let s_raw_d = sample_depth_raw(s_uv);
+                        if (s_raw_d >= 0.99995) {
+                            continue;
+                        }
+                        let s_z = linearize_depth(s_raw_d, near_gi, far_gi, is_ortho_gi);
+                        let s_ndc = s_local * 2.0 - vec2<f32>(1.0, 1.0);
+                        let s_p = select(
+                            vec3<f32>(s_ndc.x * proj_xy.x * s_z, -s_ndc.y * proj_xy.y * s_z, -s_z),
+                            vec3<f32>(s_ndc.x * proj_xy.x, -s_ndc.y * proj_xy.y, -s_z),
+                            is_ortho_gi > 0.5
+                        );
+                        let delta_p = s_p - p_c;
+                        let dist2 = dot(delta_p, delta_p);
+                        if (dist2 > 0.002 && dist2 < gi_radius * gi_radius) {
+                            let inv_dist = inverseSqrt(dist2);
+                            let l_vec = delta_p * inv_dist;
+                            let ndotl = dot(n_gi, l_vec);
+                            if (ndotl > 0.08) {
+                                let atten = clamp(1.0 - dist2 / (gi_radius * gi_radius), 0.0, 1.0);
+                                let s_col = min(max(textureSampleLevel(t_hdr, s_linear, s_uv, 0.0).rgb, vec3<f32>(0.0)), vec3<f32>(6.0));
+                                let s_luma = dot(s_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+                                let bounce_col = max(mix(vec3<f32>(s_luma), s_col, gi_sat), vec3<f32>(0.0));
+                                indirect_accum = indirect_accum + bounce_col * (ndotl * atten);
+                                hit_weight = hit_weight + 1.0;
+                                dir_hit = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!dir_hit && sky_fb > 0.001) {
+                        let up_w = clamp(n_gi.y * 0.5 + 0.5, 0.0, 1.0);
+                        indirect_accum = indirect_accum + vec3<f32>(0.14, 0.18, 0.26) * (up_w * sky_fb * 0.28);
+                        hit_weight = hit_weight + 1.0;
+                    }
+                }
+                let gi_avg = indirect_accum / max(hit_weight, 6.0);
+                let c_luma = dot(max(hdr, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+                let albedo_est = mix(vec3<f32>(0.55), clamp(hdr / max(c_luma, 0.18), vec3<f32>(0.15), vec3<f32>(1.35)), 0.65);
+                hdr = hdr + gi_avg * albedo_est * gi_int * 0.85;
+            }
+
+            if (gi_spec_int > 0.001) {
+                let refl_v = reflect(-v_dir, n_gi);
+                if (refl_v.z < 0.85) {
+                    let step_len = (gi_radius * 0.65) / 14.0;
+                    var ray_p = p_c + n_gi * 0.04;
+                    var ssr_col = vec3<f32>(0.0);
+                    var ssr_w = 0.0;
+                    for (var r_i = 1; r_i <= 14; r_i = r_i + 1) {
+                        ray_p = ray_p + refl_v * (step_len * (0.6 + 0.08 * f32(r_i)));
+                        if (ray_p.z >= -near_gi) {
+                            break;
+                        }
+                        let ray_z = -ray_p.z;
+                        let r_ndc = select(
+                            vec2<f32>(ray_p.x / (proj_xy.x * ray_z), -ray_p.y / (proj_xy.y * ray_z)),
+                            vec2<f32>(ray_p.x / proj_xy.x, -ray_p.y / proj_xy.y),
+                            is_ortho_gi > 0.5
+                        );
+                        let r_local = r_ndc * 0.5 + vec2<f32>(0.5, 0.5);
+                        if (r_local.x < 0.01 || r_local.x > 0.99 || r_local.y < 0.01 || r_local.y > 0.99) {
+                            break;
+                        }
+                        let r_uv = clamp_vp_uv(mix(vp_min, vp_max, r_local));
+                        let scene_z = linearize_depth(sample_depth_raw(r_uv), near_gi, far_gi, is_ortho_gi);
+                        let dz = ray_z - scene_z;
+                        if (dz > 0.02 && dz < 0.65) {
+                            let edge = min(min(r_local.x, 1.0 - r_local.x), min(r_local.y, 1.0 - r_local.y));
+                            let edge_fade = smoothstep(0.01, 0.14, edge);
+                            let ndotv = clamp(dot(n_gi, v_dir), 0.0, 1.0);
+                            let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
+                            ssr_col = min(max(textureSampleLevel(t_hdr, s_linear, r_uv, 0.0).rgb, vec3<f32>(0.0)), vec3<f32>(6.0));
+                            ssr_w = edge_fade * fresnel * gi_spec_int * 0.65;
+                            break;
+                        }
+                    }
+                    hdr = hdr + ssr_col * ssr_w;
+                }
+            }
+        }
+    }
 
     if (dof_focus > 0.0 && dof_aperture > 0.001) {
         let raw_depth = sample_depth_raw(tex_uv);
@@ -2604,8 +2916,11 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (chroma > 0.001) {
-        let centered_vp = in.local_uv - vec2<f32>(0.5, 0.5);
-        let shift = centered_vp * (chroma * 0.024) * vp_span;
+        let centered_vp = local_uv - vec2<f32>(0.5, 0.5);
+        let r_ca = length(centered_vp) * 1.4142135;
+        let ca_start = clamp(postfx.lens_params.y, 0.0, 0.95);
+        let ca_mask = smoothstep(ca_start, 1.0, r_ca);
+        let shift = centered_vp * (chroma * 0.024 * ca_mask) * vp_span;
         let r_sample = textureSampleLevel(t_hdr, s_linear, clamp_vp_uv(tex_uv + shift), 0.0).r;
         let b_sample = textureSampleLevel(t_hdr, s_linear, clamp_vp_uv(tex_uv - shift), 0.0).b;
         hdr = vec3<f32>(
@@ -2638,8 +2953,27 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
 
     var bloom_add = vec3<f32>(0.0);
     if (bloom_int > 0.001) {
-        bloom_add = max(textureSampleLevel(t_bloom, s_linear, in.local_uv, 0.0).rgb, vec3<f32>(0.0)) * bloom_int;
+        bloom_add = max(textureSampleLevel(t_bloom, s_linear, local_uv, 0.0).rgb, vec3<f32>(0.0)) * bloom_int;
         hdr = hdr + bloom_add;
+    }
+    let flare_int = postfx.flare_params.x;
+    if (flare_int > 0.001 && bloom_int > 0.001) {
+        let flare_thresh = max(postfx.flare_params.y, 0.05);
+        let g_vec = (vec2<f32>(0.5, 0.5) - local_uv) * 0.55;
+        var flare_sum = vec3<f32>(0.0);
+        for (var fi = 1; fi <= 3; fi = fi + 1) {
+            let g_uv = clamp(local_uv + g_vec * f32(fi), vec2<f32>(0.0), vec2<f32>(1.0));
+            let g_s = max(textureSampleLevel(t_bloom, s_linear, g_uv, 0.0).rgb - vec3<f32>(flare_thresh), vec3<f32>(0.0));
+            let g_d = length(vec2<f32>(0.5, 0.5) - g_uv) * 1.4142;
+            let g_w = pow(clamp(1.0 - g_d, 0.0, 1.0), 2.5);
+            let tint_g = select(
+                select(vec3<f32>(0.65, 0.85, 1.25), vec3<f32>(1.20, 0.88, 0.60), fi == 2),
+                vec3<f32>(0.90, 1.15, 0.95),
+                fi == 3
+            );
+            flare_sum = flare_sum + g_s * tint_g * g_w;
+        }
+        hdr = hdr + flare_sum * flare_int * 0.45;
     }
 
     if (sharpen > 0.001) {
@@ -2674,7 +3008,8 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
     if (vig_int > 0.001) {
         let vp_px = vp_span / max(tx, vec2<f32>(1e-6));
         let aspect = vp_px.x / max(vp_px.y, 1.0);
-        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(mix(1.0, aspect, 0.5), 1.0);
+        let roundness = clamp(postfx.lens_params.z, 0.0, 1.0);
+        let centered = (in.local_uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(mix(1.0, aspect, roundness), 1.0);
         let d = length(centered);
         let soft = clamp(vig_smooth, 0.05, 1.0);
         let inner_r = mix(0.18, 0.44, soft);
@@ -2683,13 +3018,16 @@ fn fs_postfx_composite(in: VsOut) -> @location(0) vec4<f32> {
         let vi = clamp(vig_int, 0.0, 1.0);
         let v_base = clamp(1.0 - mask * vi * 0.96, 0.0, 1.0);
         let vig = mix(v_base, v_base * v_base, vi * 0.8);
-        col = col * vig;
+        let vig_col = clamp(postfx.aces_vig_extra.yzw, vec3<f32>(0.0), vec3<f32>(1.0));
+        col = mix(vig_col, col, vig);
     }
 
     if (grain_int > 0.001) {
         let g_luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
         let luma_w = 1.0 - smoothstep(0.15, 0.95, g_luma) * 0.65;
-        let n = hash12(in.pos.xy + vec2<f32>(frame_t * 17.0, frame_t * 31.0)) - 0.5;
+        let g_size = clamp(postfx.lens_params.w, 0.5, 4.0);
+        let g_coord = floor(in.pos.xy / g_size);
+        let n = hash12(g_coord + vec2<f32>(frame_t * 17.0, frame_t * 31.0)) - 0.5;
         col = clamp(col + vec3<f32>(n * grain_int * 0.16 * luma_w), vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
@@ -2755,7 +3093,7 @@ mod tests {
 
     #[test]
     fn postfx_uniforms_are_std140_aligned_and_srgb_helper_matches_formats() {
-        assert_eq!(std::mem::size_of::<PostFxUniform>(), 144);
+        assert_eq!(std::mem::size_of::<PostFxUniform>(), 288);
         assert_eq!(std::mem::size_of::<PostFxUniform>() % 16, 0);
         assert_eq!(PostFxUniform::default().post_params_a[0], 0.0);
         assert_eq!(PostFxUniform::default().post_params_a[2], 1.0);

@@ -771,6 +771,32 @@ pub struct LiveSceneParams {
     pub dof_aperture: f32,
     pub motion_blur_intensity: f32,
     pub motion_blur_shutter: f32,
+    pub gi_intensity: f32,
+    pub gi_radius: f32,
+    pub gi_ray_steps: u32,
+    pub gi_bounce_saturation: f32,
+    pub gi_specular_intensity: f32,
+    pub gi_sky_fallback: f32,
+    pub lens_distortion: f32,
+    pub chroma_start_offset: f32,
+    pub vignette_roundness: f32,
+    pub vignette_color: [f32; 3],
+    pub grain_size: f32,
+    pub dof_max_blur: f32,
+    pub flare_intensity: f32,
+    pub flare_threshold: f32,
+    pub vibrance: f32,
+    pub grade_gamma: [f32; 3],
+    pub grade_gain: [f32; 3],
+    pub grade_offset: [f32; 3],
+    pub grade_shadows: f32,
+    pub grade_midtones: f32,
+    pub grade_highlights: f32,
+    pub aces_slope: f32,
+    pub aces_toe: f32,
+    pub aces_shoulder: f32,
+    pub aces_black_clip: f32,
+    pub aces_white_clip: f32,
     pub show_grid: bool,
     pub active_camera_override: Option<PlaytestCameraOverride>,
     pub viewport_rect_px: Option<[f32; 4]>,
@@ -886,6 +912,32 @@ impl PartialEq for LiveSceneParams {
             && self.dof_aperture == other.dof_aperture
             && self.motion_blur_intensity == other.motion_blur_intensity
             && self.motion_blur_shutter == other.motion_blur_shutter
+            && self.gi_intensity == other.gi_intensity
+            && self.gi_radius == other.gi_radius
+            && self.gi_ray_steps == other.gi_ray_steps
+            && self.gi_bounce_saturation == other.gi_bounce_saturation
+            && self.gi_specular_intensity == other.gi_specular_intensity
+            && self.gi_sky_fallback == other.gi_sky_fallback
+            && self.lens_distortion == other.lens_distortion
+            && self.chroma_start_offset == other.chroma_start_offset
+            && self.vignette_roundness == other.vignette_roundness
+            && self.vignette_color == other.vignette_color
+            && self.grain_size == other.grain_size
+            && self.dof_max_blur == other.dof_max_blur
+            && self.flare_intensity == other.flare_intensity
+            && self.flare_threshold == other.flare_threshold
+            && self.vibrance == other.vibrance
+            && self.grade_gamma == other.grade_gamma
+            && self.grade_gain == other.grade_gain
+            && self.grade_offset == other.grade_offset
+            && self.grade_shadows == other.grade_shadows
+            && self.grade_midtones == other.grade_midtones
+            && self.grade_highlights == other.grade_highlights
+            && self.aces_slope == other.aces_slope
+            && self.aces_toe == other.aces_toe
+            && self.aces_shoulder == other.aces_shoulder
+            && self.aces_black_clip == other.aces_black_clip
+            && self.aces_white_clip == other.aces_white_clip
             && self.show_grid == other.show_grid
             && self.active_camera_override == other.active_camera_override
             && self.viewport_rect_px == other.viewport_rect_px
@@ -1006,6 +1058,32 @@ impl Default for LiveSceneParams {
             dof_aperture: 0.0,
             motion_blur_intensity: 0.0,
             motion_blur_shutter: 0.5,
+            gi_intensity: 0.0,
+            gi_radius: 4.5,
+            gi_ray_steps: 8,
+            gi_bounce_saturation: 1.15,
+            gi_specular_intensity: 0.0,
+            gi_sky_fallback: 0.25,
+            lens_distortion: 0.0,
+            chroma_start_offset: 0.0,
+            vignette_roundness: 0.5,
+            vignette_color: [0.0, 0.0, 0.0],
+            grain_size: 1.0,
+            dof_max_blur: 6.0,
+            flare_intensity: 0.0,
+            flare_threshold: 1.2,
+            vibrance: 0.0,
+            grade_gamma: [1.0, 1.0, 1.0],
+            grade_gain: [1.0, 1.0, 1.0],
+            grade_offset: [0.0, 0.0, 0.0],
+            grade_shadows: 0.0,
+            grade_midtones: 0.0,
+            grade_highlights: 0.0,
+            aces_slope: 0.88,
+            aces_toe: 0.55,
+            aces_shoulder: 0.26,
+            aces_black_clip: 0.0,
+            aces_white_clip: 0.04,
             show_grid: true,
             active_camera_override: None,
             viewport_rect_px: None,
@@ -3835,7 +3913,7 @@ impl VulkanLiveRenderer {
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default()
                 .binding(3)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                 .descriptor_count(1)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
@@ -3853,6 +3931,10 @@ impl VulkanLiveRenderer {
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::UNIFORM_BUFFER,
                 descriptor_count: (FRAMES_IN_FLIGHT * (sets_per_frame + 10)) as u32,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC,
+                descriptor_count: (FRAMES_IN_FLIGHT * 4) as u32,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
@@ -4314,19 +4396,20 @@ impl VulkanLiveRenderer {
                 )
                 .map_err(RenderError::Vulkan)?
         };
+        let custom_postfx_init_bytes = vec![0u8; 8 * 256];
         let custom_postfx_ubos = [
             create_buffer_with_data(
                 &instance,
                 physical_device,
                 &device,
-                &[CustomPostFxUniform::default()],
+                &custom_postfx_init_bytes,
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
             )?,
             create_buffer_with_data(
                 &instance,
                 physical_device,
                 &device,
-                &[CustomPostFxUniform::default()],
+                &custom_postfx_init_bytes,
                 vk::BufferUsageFlags::UNIFORM_BUFFER,
             )?,
         ];
@@ -5501,6 +5584,32 @@ impl VulkanLiveRenderer {
             self.params.dof_aperture = params.dof_aperture;
             self.params.motion_blur_intensity = params.motion_blur_intensity;
             self.params.motion_blur_shutter = params.motion_blur_shutter;
+            self.params.gi_intensity = params.gi_intensity;
+            self.params.gi_radius = params.gi_radius;
+            self.params.gi_ray_steps = params.gi_ray_steps;
+            self.params.gi_bounce_saturation = params.gi_bounce_saturation;
+            self.params.gi_specular_intensity = params.gi_specular_intensity;
+            self.params.gi_sky_fallback = params.gi_sky_fallback;
+            self.params.lens_distortion = params.lens_distortion;
+            self.params.chroma_start_offset = params.chroma_start_offset;
+            self.params.vignette_roundness = params.vignette_roundness;
+            self.params.vignette_color = params.vignette_color;
+            self.params.grain_size = params.grain_size;
+            self.params.dof_max_blur = params.dof_max_blur;
+            self.params.flare_intensity = params.flare_intensity;
+            self.params.flare_threshold = params.flare_threshold;
+            self.params.vibrance = params.vibrance;
+            self.params.grade_gamma = params.grade_gamma;
+            self.params.grade_gain = params.grade_gain;
+            self.params.grade_offset = params.grade_offset;
+            self.params.grade_shadows = params.grade_shadows;
+            self.params.grade_midtones = params.grade_midtones;
+            self.params.grade_highlights = params.grade_highlights;
+            self.params.aces_slope = params.aces_slope;
+            self.params.aces_toe = params.aces_toe;
+            self.params.aces_shoulder = params.aces_shoulder;
+            self.params.aces_black_clip = params.aces_black_clip;
+            self.params.aces_white_clip = params.aces_white_clip;
             self.params.show_grid = params.show_grid;
             self.params.active_camera_override = params.active_camera_override;
             self.params.viewport_rect_px = params.viewport_rect_px;
@@ -6523,6 +6632,30 @@ impl VulkanLiveRenderer {
                     }
                 }
             }
+            let active_names: std::collections::HashSet<&str> = self
+                .params
+                .custom_postfx
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            let stale_keys: Vec<String> = self
+                .compiled_custom_postfx
+                .keys()
+                .filter(|k| !active_names.contains(k.as_str()))
+                .cloned()
+                .collect();
+            if !stale_keys.is_empty() {
+                unsafe {
+                    let _ = self.device.wait_for_fences(&self.in_flight, true, u64::MAX);
+                }
+                for key in stale_keys {
+                    if let Some((_, Some(pipe))) = self.compiled_custom_postfx.remove(&key) {
+                        unsafe {
+                            self.device.destroy_pipeline(pipe, None);
+                        }
+                    }
+                }
+            }
             let has_compiled_pass = self.params.custom_postfx.iter().any(|p| {
                 p.enabled
                     && self
@@ -6708,12 +6841,35 @@ impl VulkanLiveRenderer {
             self.volumetric_ubo_is_disabled[fi] = true;
         }
         let run_dof = self.params.dof_focus_dist > 0.0 && self.params.dof_aperture > 0.001;
-        let need_depth_read = run_ao || run_dof || run_volumetric;
+        let run_gi = self.params.gi_intensity > 0.001 || self.params.gi_specular_intensity > 0.001;
+        let has_active_custom_postfx = self.hdr_b_img.is_some()
+            && self.hdr_b_fb.is_some()
+            && self.params.custom_postfx.iter().any(|p| {
+                p.enabled
+                    && self
+                        .compiled_custom_postfx
+                        .get(&p.name)
+                        .and_then(|(_, pipe)| *pipe)
+                        .is_some()
+            });
+        let need_depth_read = run_ao || run_dof || run_volumetric || run_gi || has_active_custom_postfx;
         let run_bloom = self.params.bloom_intensity > 0.005;
         let use_full_postfx = run_dof
+            || run_gi
             || self.params.motion_blur_intensity > 0.001
             || self.params.chromatic_intensity > 0.001
-            || self.params.sharpen_strength > 0.001;
+            || self.params.sharpen_strength > 0.001
+            || self.params.lens_distortion.abs() > 0.001
+            || self.params.flare_intensity > 0.001
+            || self.params.vibrance.abs() > 0.001
+            || self.params.grade_shadows.abs() > 0.001
+            || self.params.grade_midtones.abs() > 0.001
+            || self.params.grade_highlights.abs() > 0.001
+            || self.params.grade_gamma != [1.0, 1.0, 1.0]
+            || self.params.grade_gain != [1.0, 1.0, 1.0]
+            || self.params.grade_offset != [0.0, 0.0, 0.0]
+            || self.params.vignette_color != [0.0, 0.0, 0.0]
+            || (self.params.grain_size - 1.0).abs() > 0.01;
 
         if run_ao {
             let ao_u =
@@ -9978,7 +10134,7 @@ impl VulkanLiveRenderer {
                         vk::WriteDescriptorSet::default()
                             .dst_set(self.custom_postfx_sets[fi][0])
                             .dst_binding(3)
-                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                             .buffer_info(&ubo_info),
                         vk::WriteDescriptorSet::default()
                             .dst_set(self.custom_postfx_sets[fi][1])
@@ -9998,28 +10154,37 @@ impl VulkanLiveRenderer {
                         vk::WriteDescriptorSet::default()
                             .dst_set(self.custom_postfx_sets[fi][1])
                             .dst_binding(3)
-                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
                             .buffer_info(&ubo_info),
                     ];
                     self.device.update_descriptor_sets(&writes, &[]);
 
-                    let first_params = active_custom[0].1;
                     let w_f = self.hdr_extent.width.max(1) as f32;
                     let h_f = self.hdr_extent.height.max(1) as f32;
-                    let custom_u = CustomPostFxUniform {
-                        time_info: [
-                            self.init_instant.elapsed().as_secs_f32(),
-                            1.0 / 60.0,
-                            self.params.camera_near.max(0.01),
-                            self.params.camera_far.max(1.0),
-                        ],
-                        resolution: [w_f, h_f, 1.0 / w_f, 1.0 / h_f],
-                        params0: [first_params[0], first_params[1], first_params[2], first_params[3]],
-                        params1: [first_params[4], first_params[5], first_params[6], first_params[7]],
-                        params2: [first_params[8], first_params[9], first_params[10], first_params[11]],
-                        params3: [first_params[12], first_params[13], first_params[14], first_params[15]],
-                    };
-                    let _ = write_buffer_data(&self.device, &self.custom_postfx_ubos[fi], &[custom_u]);
+                    let elapsed_now = self.init_instant.elapsed().as_secs_f32();
+                    let pass_count = active_custom.len().min(8);
+                    let mut packed_ubos = vec![0u8; 8 * 256];
+                    for (slot, (_, p_arr)) in active_custom.iter().take(pass_count).enumerate() {
+                        let custom_u = CustomPostFxUniform {
+                            time_info: [
+                                elapsed_now,
+                                1.0 / 60.0,
+                                self.params.camera_near.max(0.01),
+                                self.params.camera_far.max(1.0),
+                            ],
+                            resolution: [w_f, h_f, 1.0 / w_f, 1.0 / h_f],
+                            params0: [p_arr[0], p_arr[1], p_arr[2], p_arr[3]],
+                            params1: [p_arr[4], p_arr[5], p_arr[6], p_arr[7]],
+                            params2: [p_arr[8], p_arr[9], p_arr[10], p_arr[11]],
+                            params3: [p_arr[12], p_arr[13], p_arr[14], p_arr[15]],
+                        };
+                        let u_bytes: &[u8] = std::slice::from_raw_parts(
+                            (&custom_u as *const CustomPostFxUniform) as *const u8,
+                            std::mem::size_of::<CustomPostFxUniform>(),
+                        );
+                        packed_ubos[slot * 256..slot * 256 + u_bytes.len()].copy_from_slice(u_bytes);
+                    }
+                    let _ = write_buffer_data(&self.device, &self.custom_postfx_ubos[fi], &packed_ubos);
 
                     let c_vp = [vk::Viewport {
                         x: 0.0,
@@ -10034,13 +10199,14 @@ impl VulkanLiveRenderer {
                         extent: self.hdr_extent,
                     }];
                     let mut read_b = false;
-                    for (pipe, _) in &active_custom {
+                    for (slot, (pipe, _)) in active_custom.iter().take(pass_count).enumerate() {
                         let dst_fb = if read_b { self.hdr_color_custom_fb } else { hdr_b_fb };
                         let src_ds = if read_b {
                             self.custom_postfx_sets[fi][1]
                         } else {
                             self.custom_postfx_sets[fi][0]
                         };
+                        let dyn_off = [(slot * 256) as u32];
                         let rp_begin = vk::RenderPassBeginInfo::default()
                             .render_pass(self.custom_postfx_rp)
                             .framebuffer(dst_fb)
@@ -10057,7 +10223,7 @@ impl VulkanLiveRenderer {
                             self.custom_postfx_pipeline_layout,
                             0,
                             &[src_ds],
-                            &[],
+                            &dyn_off,
                         );
                         self.device.cmd_draw(cmd, 3, 1, 0, 0);
                         self.device.cmd_end_render_pass(cmd);
@@ -10083,7 +10249,7 @@ impl VulkanLiveRenderer {
                             self.custom_postfx_pipeline_layout,
                             0,
                             &[self.custom_postfx_sets[fi][1]],
-                            &[],
+                            &[0],
                         );
                         self.device.cmd_draw(cmd, 3, 1, 0, 0);
                         self.device.cmd_end_render_pass(cmd);
@@ -12149,7 +12315,7 @@ fn build_collider_wireframe_lines(colliders: &[DebugWireframeCollider]) -> Vec<G
                     push_seg(&mut out, xform(Vec3::new(cs * r, -hh, s * r)), xform(Vec3::new(cs * r, hh, s * r)), col);
                 }
             }
-            4 => {
+            4 | 5 => {
                 if let Some(edges) = &c.custom_edges {
                     if !edges.is_empty() {
                         for &(a, b) in edges.iter() {
@@ -13432,6 +13598,82 @@ fn build_postfx_uniform(
         near_plane,
         far_plane,
         pre_transform_mat: [1.0, 0.0, 0.0, 1.0],
+        gi_params_a: [
+            params.gi_intensity.clamp(0.0, 4.0),
+            params.gi_radius.clamp(0.5, 20.0),
+            (params.gi_ray_steps.clamp(4, 16)) as f32,
+            params.gi_bounce_saturation.clamp(0.0, 2.5),
+        ],
+        gi_params_b: {
+            let (vp_w, vp_h) = match viewport_3d {
+                Some((vp, _)) => (vp.width.max(1.0), vp.height.max(1.0)),
+                None => (w, h),
+            };
+            let asp = (vp_w / vp_h).max(1e-4);
+            let (px, py) = if let Some(cam) = params.active_camera_override {
+                if cam.orthographic {
+                    let hh = cam.ortho_size.clamp(0.1, 200.0);
+                    (hh * asp, hh)
+                } else {
+                    let ty = (cam.fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
+                    (ty * asp, ty)
+                }
+            } else if params.is_ortho {
+                let hh = (params.camera_fov_deg * 0.1).clamp(0.5, 100.0);
+                (hh * asp, hh)
+            } else {
+                let ty = (params.camera_fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
+                (ty * asp, ty)
+            };
+            [
+                params.gi_specular_intensity.clamp(0.0, 2.0),
+                params.gi_sky_fallback.clamp(0.0, 2.0),
+                px,
+                py,
+            ]
+        },
+        lens_params: [
+            params.lens_distortion.clamp(-0.65, 0.85),
+            params.chroma_start_offset.clamp(0.0, 0.95),
+            params.vignette_roundness.clamp(0.0, 1.0),
+            params.grain_size.clamp(0.5, 4.0),
+        ],
+        flare_params: [
+            params.flare_intensity.clamp(0.0, 2.5),
+            params.flare_threshold.clamp(0.1, 5.0),
+            params.dof_max_blur.clamp(1.0, 16.0),
+            params.vibrance.clamp(-1.0, 1.0),
+        ],
+        grade_gamma: [
+            params.grade_gamma[0].clamp(0.2, 3.0),
+            params.grade_gamma[1].clamp(0.2, 3.0),
+            params.grade_gamma[2].clamp(0.2, 3.0),
+            params.grade_shadows.clamp(-1.0, 1.0),
+        ],
+        grade_gain: [
+            params.grade_gain[0].clamp(0.0, 4.0),
+            params.grade_gain[1].clamp(0.0, 4.0),
+            params.grade_gain[2].clamp(0.0, 4.0),
+            params.grade_midtones.clamp(-1.0, 1.0),
+        ],
+        grade_offset: [
+            params.grade_offset[0].clamp(-0.5, 0.5),
+            params.grade_offset[1].clamp(-0.5, 0.5),
+            params.grade_offset[2].clamp(-0.5, 0.5),
+            params.grade_highlights.clamp(-1.0, 1.0),
+        ],
+        aces_params: [
+            params.aces_slope.clamp(0.2, 2.0),
+            params.aces_toe.clamp(0.1, 1.5),
+            params.aces_shoulder.clamp(0.05, 1.5),
+            params.aces_black_clip.clamp(0.0, 0.5),
+        ],
+        aces_vig_extra: [
+            params.aces_white_clip.clamp(0.0, 0.5),
+            params.vignette_color[0].clamp(0.0, 1.0),
+            params.vignette_color[1].clamp(0.0, 1.0),
+            params.vignette_color[2].clamp(0.0, 1.0),
+        ],
     }
 }
 

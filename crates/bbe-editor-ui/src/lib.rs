@@ -12,6 +12,7 @@ pub mod model;
 mod playtest;
 mod properties;
 pub mod settings;
+pub mod shader_studio;
 pub mod studio;
 pub mod foliage;
 pub mod navmesh_ui;

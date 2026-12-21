@@ -3894,7 +3894,10 @@ impl StudioHost {
 
     fn append_wind_scale_box_wireframe(&self, params: &mut LiveSceneParams) {
         const WIND_BOX_COL: [f32; 4] = [0.30, 0.88, 0.96, 0.95];
-        params.collider_wireframes.retain(|w| w.color != WIND_BOX_COL);
+        const WIND_ARROW_COL: [f32; 4] = [0.98, 0.85, 0.25, 0.98];
+        params
+            .collider_wireframes
+            .retain(|w| w.color != WIND_BOX_COL && w.color != WIND_ARROW_COL);
         if self.ui.playtest_running {
             return;
         }
@@ -3904,26 +3907,57 @@ impl StudioHost {
         let Some(node) = self.ui.scene.node_by_id(sel_id) else {
             return;
         };
-        if node.kind != NodeKind::WindZone3D || !node.wind_zone.box_range {
-            return;
-        }
-        let is_scaling = matches!(self.ui.gizmo_mode, bbe_editor_ui::GizmoMode::Scale)
-            || self.ui.wind_scale_editing;
-        if !is_scaling {
+        if node.kind != NodeKind::WindZone3D {
             return;
         }
         let wt = self.ui.scene.world_transform(sel_id);
+        if node.wind_zone.box_range {
+            params.collider_wireframes.push(DebugWireframeCollider {
+                position: wt.position,
+                rotation_deg: wt.rotation_deg,
+                scale: [
+                    (wt.scale[0].abs() * 6.0).max(0.5),
+                    (wt.scale[1].abs() * 6.0).max(0.5),
+                    (wt.scale[2].abs() * 6.0).max(0.5),
+                ],
+                shape: 0,
+                color: WIND_BOX_COL,
+                custom_edges: None,
+            });
+        } else {
+            let diam = (node.wind_zone.radius.max(0.25) * 2.0).max(0.5);
+            params.collider_wireframes.push(DebugWireframeCollider {
+                position: wt.position,
+                rotation_deg: [0.0, 0.0, 0.0],
+                scale: [diam, diam, diam],
+                shape: 1,
+                color: WIND_BOX_COL,
+                custom_edges: None,
+            });
+        }
+        let local_dir = Vec3::from_array(node.wind_zone.direction)
+            .try_normalize()
+            .unwrap_or(Vec3::X);
+        let arrow_len = 2.4_f32;
+        let tip = local_dir * arrow_len;
+        let up_ref = if local_dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::Z };
+        let side_a = local_dir.cross(up_ref).normalize_or_zero() * 0.35;
+        let side_b = local_dir.cross(side_a).normalize_or_zero() * 0.35;
+        let head_base = local_dir * (arrow_len - 0.55);
+        let arrow_edges = std::sync::Arc::new(vec![
+            ([0.0, 0.0, 0.0], tip.to_array()),
+            (tip.to_array(), (head_base + side_a).to_array()),
+            (tip.to_array(), (head_base - side_a).to_array()),
+            (tip.to_array(), (head_base + side_b).to_array()),
+            (tip.to_array(), (head_base - side_b).to_array()),
+        ]);
         params.collider_wireframes.push(DebugWireframeCollider {
             position: wt.position,
             rotation_deg: wt.rotation_deg,
-            scale: [
-                (wt.scale[0].abs() * 6.0).max(0.5),
-                (wt.scale[1].abs() * 6.0).max(0.5),
-                (wt.scale[2].abs() * 6.0).max(0.5),
-            ],
-            shape: 0,
-            color: [0.30, 0.88, 0.96, 0.95],
-            custom_edges: None,
+            scale: [1.0, 1.0, 1.0],
+            shape: 5,
+            color: WIND_ARROW_COL,
+            custom_edges: Some(arrow_edges),
         });
     }
 
@@ -4563,7 +4597,14 @@ impl StudioHost {
             cloud_god_rays: env.volumetric_fog.cloud_god_rays,
             cloud_god_ray_strength: env.volumetric_fog.cloud_god_ray_strength.clamp(0.0, 2.5),
         };
-        let cloud_wind_boost = 0.0_f32;
+        let cloud_wind_boost = self
+            .ui
+            .scene
+            .nodes
+            .iter()
+            .filter(|n| n.kind == NodeKind::WindZone3D && self.ui.scene.is_effectively_visible(n.id))
+            .map(|n| (n.wind_zone.strength.abs() * 0.25).min(12.0))
+            .fold(0.0_f32, f32::max);
         params.fog_volumes.clear();
         for node in &self.ui.scene.nodes {
             if node.kind == NodeKind::FogVolume3D && self.ui.scene.is_effectively_visible(node.id) {
@@ -4623,6 +4664,41 @@ impl StudioHost {
             }
         }
         self.update_volumetric_wind_and_phases(params);
+        scene.wind_zones.clear();
+        for node in &self.ui.scene.nodes {
+            if node.kind == NodeKind::WindZone3D
+                && node.wind_zone.affects_physics
+                && self.ui.scene.is_effectively_visible(node.id)
+            {
+                let wt = self.ui.scene.world_transform(node.id);
+                let rot = euler_yxz_deg_to_quat(wt.rotation_deg);
+                let inv_rot = rot.inverse();
+                let local_dir = Vec3::from_array(node.wind_zone.direction)
+                    .try_normalize()
+                    .unwrap_or(Vec3::X);
+                let world_dir = (rot * local_dir).try_normalize().unwrap_or(Vec3::X);
+                scene.wind_zones.push(bbe_engine::playtest::WindZoneConfig {
+                    node_id: u64::from(node.id),
+                    position: wt.position,
+                    direction: world_dir.to_array(),
+                    inv_rotation: [inv_rot.x, inv_rot.y, inv_rot.z, inv_rot.w],
+                    box_half_extents: [
+                        (wt.scale[0].abs() * 3.0).max(0.25),
+                        (wt.scale[1].abs() * 3.0).max(0.25),
+                        (wt.scale[2].abs() * 3.0).max(0.25),
+                    ],
+                    box_range: node.wind_zone.box_range,
+                    strength: node.wind_zone.strength,
+                    turbulence: node.wind_zone.turbulence.clamp(0.0, 5.0),
+                    gust_frequency: node.wind_zone.gust_frequency.clamp(0.0, 10.0),
+                    radius: node.wind_zone.radius.max(0.1),
+                    is_radial: !node.wind_zone.directional,
+                });
+            }
+        }
+        if let Some(session) = scene.playtest.as_mut() {
+            session.set_wind_zones(scene.wind_zones.clone());
+        }
 
         if let Some(sun) = self
             .ui
@@ -4725,6 +4801,91 @@ impl StudioHost {
         } else {
             0.0
         };
+        params.gi_intensity = if pp.gi_enabled { pp.gi_intensity.clamp(0.0, 4.0) } else { 0.0 };
+        params.gi_radius = pp.gi_radius.clamp(0.25, 16.0);
+        params.gi_ray_steps = pp.gi_ray_steps.clamp(4, 16);
+        params.gi_bounce_saturation = pp.gi_bounce_saturation.clamp(0.0, 2.5);
+        params.gi_specular_intensity = if pp.gi_enabled {
+            pp.gi_specular_intensity.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        params.gi_sky_fallback = pp.gi_sky_fallback.clamp(0.0, 2.0);
+        params.lens_distortion = if pp.lens_distortion_enabled {
+            pp.lens_distortion.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.chroma_start_offset = pp.chroma_start_offset.clamp(0.0, 0.95);
+        params.vignette_roundness = pp.vignette_roundness.clamp(0.05, 2.0);
+        params.vignette_color = pp.vignette_color;
+        params.grain_size = pp.grain_size.clamp(0.5, 4.0);
+        params.dof_max_blur = pp.dof_max_blur.clamp(0.1, 3.0);
+        params.flare_intensity = if pp.flare_enabled {
+            pp.flare_intensity.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        params.flare_threshold = pp.flare_threshold.clamp(0.1, 8.0);
+        params.vibrance = if pp.color_grading_enabled {
+            pp.vibrance.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.grade_gamma = if pp.color_grading_enabled {
+            pp.grade_gamma
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        params.grade_gain = if pp.color_grading_enabled {
+            pp.grade_gain
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        params.grade_offset = if pp.color_grading_enabled {
+            pp.grade_offset
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        params.grade_shadows = if pp.color_grading_enabled {
+            pp.grade_shadows.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.grade_midtones = if pp.color_grading_enabled {
+            pp.grade_midtones.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.grade_highlights = if pp.color_grading_enabled {
+            pp.grade_highlights.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.aces_slope = pp.aces_slope.clamp(0.2, 2.0);
+        params.aces_toe = pp.aces_toe.clamp(0.05, 1.5);
+        params.aces_shoulder = pp.aces_shoulder.clamp(0.05, 1.5);
+        params.aces_black_clip = pp.aces_black_clip.clamp(0.0, 0.5);
+        params.aces_white_clip = pp.aces_white_clip.clamp(0.0, 0.5);
+        let mut synced_custom = self.ui.custom_postfx.clone();
+        for pass in &pp.custom_passes {
+            let wgsl = if !pass.wgsl_code.trim().is_empty() {
+                pass.wgsl_code.clone()
+            } else if !pass.shader_path.trim().is_empty() {
+                std::fs::read_to_string(&pass.shader_path).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut p16 = [0.0f32; 16];
+            p16[..8].copy_from_slice(&pass.params);
+            synced_custom.push(bbe_renderer::CustomPostFxPassSpec {
+                name: pass.name.clone(),
+                wgsl,
+                enabled: pass.enabled,
+                params: p16,
+            });
+        }
+        params.custom_postfx = synced_custom;
 
         params.lights.clear();
         for node in &self.ui.scene.nodes {
@@ -7027,7 +7188,8 @@ impl StudioHost {
         if let Some(session) = scene.playtest.as_mut() {
             if !session.is_paused() {
                 session.set_input(input_x, input_y, input_pressed_mask);
-                match session.step(dt) {
+                let clamped_step_dt = dt.clamp(1e-4, 0.05);
+                match session.step(clamped_step_dt) {
                     Ok(tick) => {
                         for update in &tick.body_updates {
                             if let Some(obj) =
@@ -7366,6 +7528,13 @@ impl StudioHost {
                 if let Some(node) = self.ui.scene.node_by_id(cid) {
                     cam.is_main = node.camera.is_active;
                     cam.enabled = self.ui.scene.is_effectively_visible(cid);
+                    cam.near_clip = node.camera.near_clip;
+                    cam.far_clip = node.camera.far_clip;
+                    cam.orthographic = node.camera.orthographic;
+                    cam.ortho_size = node.camera.ortho_size;
+                    cam.cull_mask = node.camera.cull_mask;
+                    cam.clear_color = node.camera.clear_color;
+                    cam.priority = node.camera.priority;
                 }
             }
         }

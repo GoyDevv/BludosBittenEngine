@@ -554,10 +554,14 @@ impl PlaytestSession {
                 physics.add_body(body_desc)
             };
             physics.bind_node_id(snap.id, handle);
+            if effective_type == 0 {
+                physics.wake_body(handle);
+            }
             if effective_type != 1 {
                 physics_bodies.push((snap.id, handle));
             }
         }
+        physics.prime_accumulator();
         Ok(Self {
             state: PlaytestState::Running,
             module,
@@ -1295,99 +1299,130 @@ impl PlaytestSession {
         let mut trigger_exit_events = Vec::new();
         let mut body_updates = Vec::with_capacity(self.physics_bodies.len());
         if !self.physics_bodies.is_empty() && clamped_dt > 0.0 {
-            for &(node_id, handle) in &self.physics_bodies {
-                if self.character_bodies.contains_key(&node_id) {
-                    continue;
-                }
-                if let Some(tr) = self.physics.body_transform(handle) {
-                    let pos = tr.position;
-                    let vel = self.physics.linear_velocity(handle).unwrap_or(Vec3::ZERO);
-                    for water in &self.water_volumes {
-                        let wpos = Vec3::from_array(water.position);
-                        let he = Vec3::from_array(water.half_extents);
-                        if (pos.x - wpos.x).abs() <= he.x
-                            && (pos.y - wpos.y).abs() <= he.y
-                            && (pos.z - wpos.z).abs() <= he.z
-                        {
-                            let surface_y = wpos.y + he.y;
-                            let depth = (surface_y - pos.y).clamp(0.0, 2.0);
-                            let mass = self.physics.body_mass(handle).unwrap_or(1.0).max(0.1);
-                            let buoyancy = mass * 9.81 * water.density.max(0.1) * (0.5 + depth * 0.5);
-                            let drag_f = -vel * (water.drag.max(0.0) * mass);
-                            self.physics.apply_impulse(
-                                handle,
-                                Vec3::new(drag_f.x * clamped_dt, (buoyancy + drag_f.y) * clamped_dt, drag_f.z * clamped_dt),
-                            );
-                        }
+            let phys_dt = clamped_dt.min(0.05);
+            let physics_bodies = &self.physics_bodies;
+            let character_bodies = &self.character_bodies;
+            let water_volumes = &self.water_volumes;
+            let wind_zones = &self.wind_zones;
+            let node_scales = &self.node_scales;
+            let mut sim_time = self.elapsed_secs;
+            self.physics.step_with_callback(phys_dt, |world, sub_dt| {
+                sim_time += sub_dt;
+                for &(node_id, handle) in physics_bodies {
+                    if character_bodies.contains_key(&node_id) {
+                        continue;
                     }
-                    for wind in &self.wind_zones {
-                        if wind.strength.abs() <= 1e-4 {
-                            continue;
+                    if let Some(tr) = world.body_transform(handle) {
+                        let pos = tr.position;
+                        let vel = world.linear_velocity(handle).unwrap_or(Vec3::ZERO);
+                        for water in water_volumes {
+                            let wpos = Vec3::from_array(water.position);
+                            let he = Vec3::from_array(water.half_extents);
+                            if (pos.x - wpos.x).abs() <= he.x
+                                && (pos.y - wpos.y).abs() <= he.y
+                                && (pos.z - wpos.z).abs() <= he.z
+                            {
+                                let surface_y = wpos.y + he.y;
+                                let depth = (surface_y - pos.y).clamp(0.0, 2.0);
+                                let mass = world.body_mass(handle).unwrap_or(1.0).max(0.1);
+                                let buoyancy = mass * 9.81 * water.density.max(0.1) * (0.5 + depth * 0.5);
+                                let drag_f = -vel * (water.drag.max(0.0) * mass);
+                                world.apply_impulse(
+                                    handle,
+                                    Vec3::new(drag_f.x * sub_dt, (buoyancy + drag_f.y) * sub_dt, drag_f.z * sub_dt),
+                                );
+                            }
                         }
-                        let wpos = Vec3::from_array(wind.position);
-                        let diff = pos - wpos;
-                        let falloff = if wind.box_range {
-                            let inv_q = bbe_core::Quat::from_xyzw(
-                                wind.inv_rotation[0],
-                                wind.inv_rotation[1],
-                                wind.inv_rotation[2],
-                                wind.inv_rotation[3],
-                            );
-                            let local = inv_q * diff;
-                            let hx = wind.box_half_extents[0].max(0.25);
-                            let hy = wind.box_half_extents[1].max(0.25);
-                            let hz = wind.box_half_extents[2].max(0.25);
-                            let nx = (local.x.abs() / hx).clamp(0.0, 2.0);
-                            let ny = (local.y.abs() / hy).clamp(0.0, 2.0);
-                            let nz = (local.z.abs() / hz).clamp(0.0, 2.0);
-                            let m = nx.max(ny).max(nz);
-                            if m > 1.0 {
-                                0.0
-                            } else {
-                                (1.0_f32 - (m - 0.75_f32).max(0.0_f32) * 3.2_f32).clamp(0.2_f32, 1.0_f32)
+                        for wind in wind_zones {
+                            if wind.strength.abs() <= 1e-4 {
+                                continue;
                             }
-                        } else {
-                            let dist_sq = diff.length_squared();
-                            let max_r = wind.radius.max(0.1);
-                            if dist_sq <= max_r * max_r {
-                                (1.0 - (dist_sq.sqrt() / max_r)).clamp(0.1, 1.0)
+                            let wpos = Vec3::from_array(wind.position);
+                            let diff = pos - wpos;
+                            let falloff = if wind.box_range {
+                                let inv_q = bbe_core::Quat::from_xyzw(
+                                    wind.inv_rotation[0],
+                                    wind.inv_rotation[1],
+                                    wind.inv_rotation[2],
+                                    wind.inv_rotation[3],
+                                );
+                                let local = inv_q * diff;
+                                let hx = wind.box_half_extents[0].max(0.25);
+                                let hy = wind.box_half_extents[1].max(0.25);
+                                let hz = wind.box_half_extents[2].max(0.25);
+                                let nx = (local.x.abs() / hx).clamp(0.0, 2.0);
+                                let ny = (local.y.abs() / hy).clamp(0.0, 2.0);
+                                let nz = (local.z.abs() / hz).clamp(0.0, 2.0);
+                                let m = nx.max(ny).max(nz);
+                                if m > 1.0 {
+                                    0.0
+                                } else {
+                                    (1.0_f32 - (m - 0.75_f32).max(0.0_f32) * 3.2_f32).clamp(0.25_f32, 1.0_f32)
+                                }
                             } else {
-                                0.0
+                                let dist_sq = diff.length_squared();
+                                let max_r = wind.radius.max(0.1);
+                                if dist_sq <= max_r * max_r {
+                                    (1.0 - (dist_sq.sqrt() / max_r)).clamp(0.15, 1.0)
+                                } else {
+                                    0.0
+                                }
+                            };
+                            if falloff <= 0.0 {
+                                continue;
                             }
-                        };
-                        if falloff > 0.0 {
+                            let dist_to_body = diff.length();
+                            if dist_to_body > 0.15 {
+                                if world
+                                    .raycast_static_only(wpos, diff / dist_to_body, dist_to_body - 0.1)
+                                    .is_some()
+                                {
+                                    continue;
+                                }
+                            }
                             let dir = if wind.is_radial && !wind.box_range {
                                 diff.normalize_or_zero()
                             } else {
                                 Vec3::from_array(wind.direction).normalize_or_zero()
                             };
-                            let gust = 1.0 + 0.30 * (self.elapsed_secs * wind.gust_frequency * std::f32::consts::TAU).sin();
-                            let mut v_wind = dir * (wind.strength * gust * falloff);
+                            if dir.length_squared() < 1e-6 {
+                                continue;
+                            }
+                            let gust = 1.0 + 0.30 * (sim_time * wind.gust_frequency * std::f32::consts::TAU).sin();
+                            let wind_speed = wind.strength * gust * falloff;
+                            let mut v_wind = dir * wind_speed;
                             if wind.turbulence > 1e-4 {
-                                let t_s = self.elapsed_secs;
-                                let tx = (pos.z * 0.8 + t_s * 2.1).sin();
-                                let ty = (pos.x * 0.7 - t_s * 1.6).cos() * 0.45;
-                                let tz = (pos.x * 0.8 - t_s * 1.9).cos();
+                                let tx = (pos.z * 0.8 + sim_time * 2.1).sin();
+                                let ty = (pos.x * 0.7 - sim_time * 1.6).cos() * 0.45;
+                                let tz = (pos.x * 0.8 - sim_time * 1.9).cos();
                                 v_wind += Vec3::new(tx, ty, tz) * (wind.strength.abs() * 0.25 * wind.turbulence * falloff);
                             }
                             let v_rel = v_wind - vel;
                             let rel_speed = v_rel.length();
                             if rel_speed > 1e-4 {
-                                let sc = self.node_scales.get(&node_id).copied().unwrap_or([1.0, 1.0, 1.0]);
+                                let sc = node_scales.get(&node_id).copied().unwrap_or([1.0, 1.0, 1.0]);
                                 let sx = sc[0].abs().max(0.2);
                                 let sy = sc[1].abs().max(0.2);
                                 let sz = sc[2].abs().max(0.2);
-                                let area = (sx * sy * dir.z.abs() + sy * sz * dir.x.abs() + sx * sz * dir.y.abs()).clamp(0.25, 25.0);
+                                let v_rel_dir = v_rel / rel_speed;
+                                let area = (sx * sy * v_rel_dir.z.abs()
+                                    + sy * sz * v_rel_dir.x.abs()
+                                    + sx * sz * v_rel_dir.y.abs())
+                                    .clamp(0.25, 25.0);
                                 let drag_coeff = 1.15_f32;
                                 let air_density = 1.225_f32;
-                                let force = v_rel * (0.5 * air_density * drag_coeff * area * rel_speed);
-                                self.physics.apply_impulse(handle, force * clamped_dt);
+                                let drag_force = v_rel * (0.5 * air_density * drag_coeff * area * rel_speed);
+                                let along_speed = vel.dot(dir);
+                                let target_speed = wind_speed.abs().max(0.5);
+                                let stream_factor = (1.0 - (along_speed / (target_speed * 1.25))).clamp(0.0, 1.0);
+                                let steady_push = dir * (wind_speed * area * 1.35 * stream_factor);
+                                let total_force = drag_force + steady_push;
+                                world.apply_impulse(handle, total_force * sub_dt);
                             }
                         }
                     }
                 }
-            }
-            self.physics.step(clamped_dt);
+            });
             for &(node_id, handle) in &self.physics_bodies {
                 if self.character_bodies.contains_key(&node_id) {
                     continue;
@@ -3759,5 +3794,135 @@ on once {
             }
         }
         assert!(moved_x > 1.55);
+    }
+
+    #[test]
+    fn dynamic_body_wakes_and_moves_on_first_frame() {
+        let mut phys = PhysicsBodyConfig::default();
+        phys.enabled = true;
+        phys.is_static = false;
+        phys.body_type = 0;
+        phys.collider_enabled = true;
+        let box_snap = TransformSnapshot {
+            id: 40,
+            position: [0.0, 5.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics: phys,
+        };
+        let mut session = PlaytestSession::start("", vec![box_snap]).expect("start");
+        let tick = session.step(0.004).expect("first small dt step");
+        let y_after = tick
+            .body_updates
+            .iter()
+            .find(|u| u.id == 40)
+            .map(|u| u.position[1])
+            .unwrap_or(5.0);
+        assert!(y_after < 5.0, "dynamic body stayed stuck on frame 1: y={y_after}");
+    }
+
+    #[test]
+    fn wind_zone_pushes_continuously_over_many_steps() {
+        let mut phys = PhysicsBodyConfig::default();
+        phys.enabled = true;
+        phys.is_static = false;
+        phys.body_type = 0;
+        phys.collider_enabled = true;
+        phys.gravity_scale = 0.0;
+        let box_snap = TransformSnapshot {
+            id: 41,
+            position: [0.0, 1.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics: phys,
+        };
+        let mut session = PlaytestSession::start("", vec![box_snap]).expect("start");
+        session.set_wind_zones(vec![WindZoneConfig {
+            node_id: 99,
+            position: [0.0, 1.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            inv_rotation: [0.0, 0.0, 0.0, 1.0],
+            box_half_extents: [20.0, 20.0, 20.0],
+            box_range: true,
+            strength: 12.0,
+            turbulence: 0.0,
+            gust_frequency: 0.0,
+            radius: 30.0,
+            is_radial: false,
+        }]);
+        let mut x_at_15 = 0.0f32;
+        let mut x_at_60 = 0.0f32;
+        for step_idx in 0..60 {
+            let tick = session.step(1.0 / 60.0).expect("step");
+            if let Some(u) = tick.body_updates.iter().find(|u| u.id == 41) {
+                if step_idx == 14 {
+                    x_at_15 = u.position[0];
+                }
+                if step_idx == 59 {
+                    x_at_60 = u.position[0];
+                }
+            }
+        }
+        assert!(x_at_15 > 0.05, "wind should move body early: x15={x_at_15}");
+        assert!(
+            x_at_60 > x_at_15 + 1.0,
+            "wind should keep pushing continuously: x15={x_at_15} x60={x_at_60}"
+        );
+    }
+
+    #[test]
+    fn wind_zone_under_static_floor_is_occluded() {
+        let floor_snap = TransformSnapshot {
+            id: 50,
+            position: [0.0, 0.0, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [20.0, 0.5, 20.0],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                is_static: true,
+                body_type: 1,
+                collider_enabled: true,
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        let box_snap = TransformSnapshot {
+            id: 51,
+            position: [0.0, 1.5, 0.0],
+            rotation_deg: [0.0; 3],
+            scale: [1.0; 3],
+            physics: PhysicsBodyConfig {
+                enabled: true,
+                is_static: false,
+                body_type: 0,
+                collider_enabled: true,
+                gravity_scale: 0.0,
+                ..PhysicsBodyConfig::default()
+            },
+        };
+        let mut session = PlaytestSession::start("", vec![floor_snap, box_snap]).expect("start");
+        session.set_wind_zones(vec![WindZoneConfig {
+            node_id: 100,
+            position: [0.0, -2.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            inv_rotation: [0.0, 0.0, 0.0, 1.0],
+            box_half_extents: [15.0, 15.0, 15.0],
+            box_range: true,
+            strength: 25.0,
+            turbulence: 0.0,
+            gust_frequency: 0.0,
+            radius: 25.0,
+            is_radial: false,
+        }]);
+        let mut x_final = 0.0f32;
+        for _ in 0..45 {
+            let tick = session.step(1.0 / 60.0).expect("step");
+            if let Some(u) = tick.body_updates.iter().find(|u| u.id == 51) {
+                x_final = u.position[0];
+            }
+        }
+        assert!(
+            x_final.abs() < 0.01,
+            "wind placed below static floor should be occluded: x={x_final}"
+        );
     }
 }

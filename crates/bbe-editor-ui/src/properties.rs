@@ -3128,36 +3128,28 @@ pub fn render_properties_card_with_all_assets(
                                                     || matches_filter(&filter, "Perspective")
                                                 {
                                                     kv_row(ui, split_x, "Projection", |ui| {
-                                                        let proj_label = if node.camera.orthographic {
-                                                            "Orthographic"
-                                                        } else {
-                                                            "Perspective"
-                                                        };
-                                                        ComboBox::from_id_salt((
-                                                            "cam_projection",
-                                                            sel_id,
-                                                        ))
-                                                        .selected_text(proj_label)
-                                                        .width(ui.available_width().max(48.0))
-                                                        .show_ui(ui, |ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.spacing_mut().item_spacing.x = 4.0;
                                                             if ui
-                                                                .selectable_value(
-                                                                    &mut node.camera.orthographic,
-                                                                    false,
+                                                                .selectable_label(
+                                                                    !node.camera.orthographic,
                                                                     "Perspective",
                                                                 )
-                                                                .changed()
+                                                                .clicked()
+                                                                && node.camera.orthographic
                                                             {
+                                                                node.camera.orthographic = false;
                                                                 t.mark_discrete();
                                                             }
                                                             if ui
-                                                                .selectable_value(
-                                                                    &mut node.camera.orthographic,
-                                                                    true,
+                                                                .selectable_label(
+                                                                    node.camera.orthographic,
                                                                     "Orthographic",
                                                                 )
-                                                                .changed()
+                                                                .clicked()
+                                                                && !node.camera.orthographic
                                                             {
+                                                                node.camera.orthographic = true;
                                                                 t.mark_discrete();
                                                             }
                                                         });
@@ -6404,144 +6396,168 @@ fn render_environment_properties(
         ));
     }
 
-    let pp = &mut studio.scene.post_process;
-    track.merge(section_bar(
-        ui,
-        "prop_sec_postfx",
-        "Post-Process",
-        true,
-        |ui| {
-            let mut t = EditTrack::default();
-            if matches_filter(filter, "Tonemap") {
-                kv_row(ui, split_x, "Tonemap", |ui| {
-                    let tm_label = match pp.tonemap_mode {
-                        1 => "ACES",
-                        2 => "Reinhard",
-                        3 => "Linear",
-                        4 => "Khronos PBR Neutral",
-                        _ => "AgX",
-                    };
-                    ComboBox::from_id_salt("pp_tonemap")
-                        .width(ui.available_width().max(48.0))
-                        .selected_text(tm_label)
-                        .show_ui(ui, |ui| {
-                            t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 0, "AgX"));
-                            t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 1, "ACES"));
-                            t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 2, "Reinhard"));
-                            t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 3, "Linear"));
-                            t.discrete(ui.selectable_value(
-                                &mut pp.tonemap_mode,
-                                4,
-                                "Khronos PBR Neutral",
-                            ));
-                        });
-                });
-            }
-            if matches_filter(filter, "Exposure") {
-                t.merge(kv_drag_row(
+    let mut open_shader_studio: Option<usize> = None;
+    {
+        let pp = &mut studio.scene.post_process;
+        track.merge(section_bar(
+            ui,
+            "prop_sec_postfx",
+            "Post-Process",
+            true,
+            |ui| {
+                let mut t = EditTrack::default();
+                if matches_filter(filter, "Tonemap") {
+                    kv_row(ui, split_x, "Tonemap", |ui| {
+                        let tm_label = match pp.tonemap_mode {
+                            1 => "ACES Filmic",
+                            2 => "Reinhard",
+                            3 => "Linear",
+                            4 => "Khronos PBR Neutral",
+                            _ => "AgX",
+                        };
+                        ComboBox::from_id_salt("pp_tonemap")
+                            .width(ui.available_width().max(48.0))
+                            .selected_text(tm_label)
+                            .show_ui(ui, |ui| {
+                                t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 0, "AgX"));
+                                t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 1, "ACES Filmic"));
+                                t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 2, "Reinhard"));
+                                t.discrete(ui.selectable_value(&mut pp.tonemap_mode, 3, "Linear"));
+                                t.discrete(ui.selectable_value(
+                                    &mut pp.tonemap_mode,
+                                    4,
+                                    "Khronos PBR Neutral",
+                                ));
+                            });
+                    });
+                }
+                if matches_filter(filter, "Exposure") {
+                    t.merge(kv_drag_row(
+                        ui,
+                        split_x,
+                        "Exposure",
+                        &mut pp.exposure,
+                        0.1..=3.0,
+                        0.02,
+                        2,
+                        "",
+                    ));
+                }
+                if matches_filter(filter, "Contrast") {
+                    t.merge(kv_drag_row(
+                        ui,
+                        split_x,
+                        "Contrast",
+                        &mut pp.contrast,
+                        0.4..=2.0,
+                        0.02,
+                        2,
+                        "",
+                    ));
+                }
+                if matches_filter(filter, "Saturation") {
+                    t.merge(kv_drag_row(
+                        ui,
+                        split_x,
+                        "Saturation",
+                        &mut pp.saturation,
+                        0.0..=2.5,
+                        0.02,
+                        2,
+                        "",
+                    ));
+                }
+                ui.add_space(4.0);
+                let popup_id = ui.make_persistent_id("bbe_add_post_fx_popup");
+                let btn_resp = ui.add_sized(
+                    vec2(ui.available_width(), 22.0),
+                    Button::new(
+                        RichText::new(format!("{}  Add Post FX", icons::PLUS))
+                            .size(10.0)
+                            .color(Palette::TEXT_PRIMARY),
+                    )
+                    .fill(Palette::BG_SURFACE)
+                    .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
+                    .corner_radius(CornerRadius::same(4)),
+                );
+                if btn_resp.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(popup_id));
+                }
+                egui::popup_below_widget(
                     ui,
-                    split_x,
-                    "Exposure",
-                    &mut pp.exposure,
-                    0.1..=3.0,
-                    0.02,
-                    2,
-                    "",
-                ));
-            }
-            if matches_filter(filter, "Contrast") {
-                t.merge(kv_drag_row(
-                    ui,
-                    split_x,
-                    "Contrast",
-                    &mut pp.contrast,
-                    0.4..=2.0,
-                    0.02,
-                    2,
-                    "",
-                ));
-            }
-            if matches_filter(filter, "Saturation") {
-                t.merge(kv_drag_row(
-                    ui,
-                    split_x,
-                    "Saturation",
-                    &mut pp.saturation,
-                    0.0..=2.5,
-                    0.02,
-                    2,
-                    "",
-                ));
-            }
-            ui.add_space(4.0);
-            let popup_id = ui.make_persistent_id("bbe_add_post_fx_popup");
-            let btn_resp = ui.add_sized(
-                vec2(ui.available_width(), 22.0),
-                Button::new(
-                    RichText::new(format!("{}  Add Post FX", icons::PLUS))
-                        .size(10.0)
-                        .color(Palette::TEXT_PRIMARY),
-                )
-                .fill(Palette::BG_SURFACE)
-                .stroke(Stroke::new(1.0_f32, Palette::BORDER_BRIGHT))
-                .corner_radius(CornerRadius::same(4)),
-            );
-            if btn_resp.clicked() {
-                ui.memory_mut(|m| m.toggle_popup(popup_id));
-            }
-            egui::popup_below_widget(
-                ui,
-                popup_id,
-                &btn_resp,
-                PopupCloseBehavior::CloseOnClick,
-                |ui| {
-                    ui.set_min_width(156.0);
-                    if ui.button("Bloom").clicked() {
-                        pp.bloom_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Auto Exposure").clicked() {
-                        pp.auto_exposure_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Vignette").clicked() {
-                        pp.vignette_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Ambient Occlusion").clicked() {
-                        pp.ao_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Chromatic Aberration").clicked() {
-                        pp.chroma_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Film Grain").clicked() {
-                        pp.grain_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Depth of Field").clicked() {
-                        pp.dof_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Color Grading").clicked() {
-                        pp.color_grading_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Motion Blur").clicked() {
-                        pp.motion_blur_enabled = true;
-                        t.mark_discrete();
-                    }
-                    if ui.button("Sharpen").clicked() {
-                        pp.sharpen_enabled = true;
-                        t.mark_discrete();
-                    }
-                },
-            );
-            t.merge(render_fx_cards(pp, ui, split_x, filter));
-            t
-        },
-    ));
+                    popup_id,
+                    &btn_resp,
+                    PopupCloseBehavior::CloseOnClick,
+                    |ui| {
+                        ui.set_min_width(172.0);
+                        if ui.button("Dynamic Global Illumination").clicked() {
+                            pp.gi_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Ambient Occlusion (GTAO)").clicked() {
+                            pp.ao_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Bloom").clicked() {
+                            pp.bloom_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Lens Flares").clicked() {
+                            pp.flare_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Auto Exposure").clicked() {
+                            pp.auto_exposure_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Lens Distortion").clicked() {
+                            pp.lens_distortion_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Vignette").clicked() {
+                            pp.vignette_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Chromatic Aberration").clicked() {
+                            pp.chroma_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Film Grain").clicked() {
+                            pp.grain_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Depth of Field").clicked() {
+                            pp.dof_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Color Grading").clicked() {
+                            pp.color_grading_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Motion Blur").clicked() {
+                            pp.motion_blur_enabled = true;
+                            t.mark_discrete();
+                        }
+                        if ui.button("Sharpen").clicked() {
+                            pp.sharpen_enabled = true;
+                            t.mark_discrete();
+                        }
+                    },
+                );
+                t.merge(render_fx_cards(pp, ui, split_x, filter, &mut open_shader_studio));
+                t
+            },
+        ));
+    }
+    if let Some(pass_idx) = open_shader_studio {
+        studio.shader_mode_active = true;
+        studio.script_mode_active = false;
+        studio.ui_mode_active = false;
+        studio.top_ribbon_tab = 4;
+        if pass_idx < studio.scene.post_process.custom_passes.len() {
+            studio.shader_studio.selected_pass = pass_idx;
+        }
+    }
 
     track
 }
@@ -6551,47 +6567,124 @@ fn render_fx_cards(
     ui: &mut egui::Ui,
     split_x: f32,
     filter: &str,
+    open_shader_studio: &mut Option<usize>,
 ) -> EditTrack {
     let mut track = EditTrack::default();
-    if matches_filter(filter, "Bloom") {
-        track.merge(fx_card(ui, "Bloom", &mut pp.bloom_enabled, |ui| {
-            let mut t = EditTrack::default();
-            kv_row(ui, split_x, "Quality", |ui| {
-                    let labels = ["Low", "Medium", "High"];
-                    let cur = (pp.bloom_quality as usize).min(2);
-                    ComboBox::from_id_salt("pp_bloom_quality_combo")
-                        .width(ui.available_width().max(64.0))
-                        .selected_text(labels[cur])
-                        .show_ui(ui, |ui| {
-                            for (idx, lbl) in labels.iter().enumerate() {
-                                if ui.selectable_label(cur == idx, *lbl).clicked() {
-                                    pp.bloom_quality = idx as u8;
-                                    t.mark_discrete();
-                                }
-                            }
-                        });
-                });
+    if pp.gi_enabled
+        && (matches_filter(filter, "Dynamic Global Illumination")
+            || matches_filter(filter, "GI")
+            || matches_filter(filter, "Radiance"))
+    {
+        track.merge(fx_card(
+            ui,
+            "Dynamic Global Illumination",
+            &mut pp.gi_enabled,
+            |ui| {
+                let mut t = EditTrack::default();
                 t.merge(fx_slider(
                     ui,
                     split_x,
-                    "Intensity",
-                    &mut pp.bloom_intensity,
+                    "Diffuse GI",
+                    &mut pp.gi_intensity,
+                    0.0..=4.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Specular GI",
+                    &mut pp.gi_specular_intensity,
                     0.0..=2.0,
                 ));
                 t.merge(fx_slider(
                     ui,
                     split_x,
-                    "Threshold",
-                    &mut pp.bloom_threshold,
-                    0.1..=4.0,
+                    "Trace Radius",
+                    &mut pp.gi_radius,
+                    0.25..=16.0,
+                ));
+                let mut steps_f = pp.gi_ray_steps as f32;
+                let step_track = fx_slider(ui, split_x, "Ray Steps", &mut steps_f, 4.0..=16.0);
+                if step_track.changed {
+                    pp.gi_ray_steps = steps_f.round().clamp(4.0, 16.0) as u32;
+                }
+                t.merge(step_track);
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Bounce Sat",
+                    &mut pp.gi_bounce_saturation,
+                    0.0..=2.5,
                 ));
                 t.merge(fx_slider(
                     ui,
                     split_x,
-                    "Radius",
-                    &mut pp.bloom_radius,
-                    0.5..=2.5,
+                    "Sky Fallback",
+                    &mut pp.gi_sky_fallback,
+                    0.0..=2.0,
                 ));
+                t
+            },
+        ));
+    }
+    if matches_filter(filter, "Bloom") {
+        track.merge(fx_card(ui, "Bloom", &mut pp.bloom_enabled, |ui| {
+            let mut t = EditTrack::default();
+            kv_row(ui, split_x, "Quality", |ui| {
+                let labels = ["Low", "Medium", "High"];
+                let cur = (pp.bloom_quality as usize).min(2);
+                ComboBox::from_id_salt("pp_bloom_quality_combo")
+                    .width(ui.available_width().max(64.0))
+                    .selected_text(labels[cur])
+                    .show_ui(ui, |ui| {
+                        for (idx, lbl) in labels.iter().enumerate() {
+                            if ui.selectable_label(cur == idx, *lbl).clicked() {
+                                pp.bloom_quality = idx as u8;
+                                t.mark_discrete();
+                            }
+                        }
+                    });
+            });
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Intensity",
+                &mut pp.bloom_intensity,
+                0.0..=2.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Threshold",
+                &mut pp.bloom_threshold,
+                0.1..=4.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Radius",
+                &mut pp.bloom_radius,
+                0.5..=2.5,
+            ));
+            t
+        }));
+    }
+    if pp.flare_enabled && matches_filter(filter, "Lens Flares") {
+        track.merge(fx_card(ui, "Lens Flares", &mut pp.flare_enabled, |ui| {
+            let mut t = EditTrack::default();
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Intensity",
+                &mut pp.flare_intensity,
+                0.0..=4.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Threshold",
+                &mut pp.flare_threshold,
+                0.1..=8.0,
+            ));
             t
         }));
     }
@@ -6599,28 +6692,46 @@ fn render_fx_cards(
         track.merge(fx_card(ui, "Auto Exposure", &mut pp.auto_exposure_enabled, |ui| {
             let mut t = EditTrack::default();
             t.merge(fx_slider(
-                    ui,
-                    split_x,
-                    "Speed",
-                    &mut pp.auto_exposure_speed,
-                    0.2..=8.0,
-                ));
-                t.merge(fx_slider(
-                    ui,
-                    split_x,
-                    "Min EV",
-                    &mut pp.auto_exposure_min_ev,
-                    -4.0..=0.0,
-                ));
-                t.merge(fx_slider(
-                    ui,
-                    split_x,
-                    "Max EV",
-                    &mut pp.auto_exposure_max_ev,
-                    0.0..=4.0,
-                ));
+                ui,
+                split_x,
+                "Speed",
+                &mut pp.auto_exposure_speed,
+                0.2..=8.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Min EV",
+                &mut pp.auto_exposure_min_ev,
+                -4.0..=0.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Max EV",
+                &mut pp.auto_exposure_max_ev,
+                0.0..=4.0,
+            ));
             t
         }));
+    }
+    if pp.lens_distortion_enabled
+        && (matches_filter(filter, "Lens Distortion") || matches_filter(filter, "Fisheye"))
+    {
+        track.merge(fx_card(
+            ui,
+            "Lens Distortion",
+            &mut pp.lens_distortion_enabled,
+            |ui| {
+                fx_slider(
+                    ui,
+                    split_x,
+                    "Distortion",
+                    &mut pp.lens_distortion,
+                    -1.0..=1.0,
+                )
+            },
+        ));
     }
     if pp.vignette_enabled && matches_filter(filter, "Vignette") {
         track.merge(fx_card(ui, "Vignette", &mut pp.vignette_enabled, |ui| {
@@ -6639,6 +6750,19 @@ fn render_fx_cards(
                 &mut pp.vignette_smoothness,
                 0.05..=1.0,
             ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Roundness",
+                &mut pp.vignette_roundness,
+                0.05..=2.0,
+            ));
+            kv_row(ui, split_x, "Tint", |ui| {
+                if ui.color_edit_button_rgb(&mut pp.vignette_color).changed() {
+                    t.changed = true;
+                    t.record_undo = true;
+                }
+            });
             t
         }));
     }
@@ -6650,7 +6774,7 @@ fn render_fx_cards(
     {
         track.merge(fx_card(
             ui,
-            "Ambient Occlusion (SSAO)",
+            "Ambient Occlusion (GTAO)",
             &mut pp.ao_enabled,
             |ui| {
                 let mut t = EditTrack::default();
@@ -6691,12 +6815,44 @@ fn render_fx_cards(
             ui,
             "Chromatic Aberration",
             &mut pp.chroma_enabled,
-            |ui| fx_slider(ui, split_x, "Intensity", &mut pp.chroma_intensity, 0.0..=1.0),
+            |ui| {
+                let mut t = EditTrack::default();
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Intensity",
+                    &mut pp.chroma_intensity,
+                    0.0..=1.0,
+                ));
+                t.merge(fx_slider(
+                    ui,
+                    split_x,
+                    "Start Offset",
+                    &mut pp.chroma_start_offset,
+                    0.0..=0.95,
+                ));
+                t
+            },
         ));
     }
     if pp.grain_enabled && matches_filter(filter, "Film Grain") {
         track.merge(fx_card(ui, "Film Grain", &mut pp.grain_enabled, |ui| {
-            fx_slider(ui, split_x, "Intensity", &mut pp.grain_intensity, 0.0..=1.0)
+            let mut t = EditTrack::default();
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Intensity",
+                &mut pp.grain_intensity,
+                0.0..=1.0,
+            ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Size",
+                &mut pp.grain_size,
+                0.5..=4.0,
+            ));
+            t
         }));
     }
     if pp.dof_enabled
@@ -6718,6 +6874,13 @@ fn render_fx_cards(
                 &mut pp.dof_aperture,
                 0.0..=2.0,
             ));
+            t.merge(fx_slider(
+                ui,
+                split_x,
+                "Max Blur",
+                &mut pp.dof_max_blur,
+                0.1..=3.0,
+            ));
             t
         }));
     }
@@ -6730,9 +6893,47 @@ fn render_fx_cards(
                 let mut t = EditTrack::default();
                 t.merge(fx_slider(ui, split_x, "Temp", &mut pp.temperature, -1.0..=1.0));
                 t.merge(fx_slider(ui, split_x, "Tint", &mut pp.tint, -1.0..=1.0));
+                t.merge(fx_slider(ui, split_x, "Vibrance", &mut pp.vibrance, -1.0..=1.0));
+                t.merge(fx_slider(ui, split_x, "Shadows", &mut pp.grade_shadows, -1.0..=1.0));
+                t.merge(fx_slider(ui, split_x, "Midtones", &mut pp.grade_midtones, -1.0..=1.0));
+                t.merge(fx_slider(ui, split_x, "Highlights", &mut pp.grade_highlights, -1.0..=1.0));
+                kv_row(ui, split_x, "Gamma RGB", |ui| {
+                    if ui.color_edit_button_rgb(&mut pp.grade_gamma).changed() {
+                        t.changed = true;
+                        t.record_undo = true;
+                    }
+                });
+                kv_row(ui, split_x, "Gain RGB", |ui| {
+                    if ui.color_edit_button_rgb(&mut pp.grade_gain).changed() {
+                        t.changed = true;
+                        t.record_undo = true;
+                    }
+                });
+                t.merge(fx_slider(ui, split_x, "Offset R", &mut pp.grade_offset[0], -0.5..=0.5));
+                t.merge(fx_slider(ui, split_x, "Offset G", &mut pp.grade_offset[1], -0.5..=0.5));
+                t.merge(fx_slider(ui, split_x, "Offset B", &mut pp.grade_offset[2], -0.5..=0.5));
                 t
             },
         ));
+    }
+    if pp.tonemap_mode == 1
+        && (matches_filter(filter, "ACES") || matches_filter(filter, "Film") || matches_filter(filter, "Tonemap"))
+    {
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(
+            RichText::new("Film Curve (ACES)")
+                .size(11.0)
+                .strong()
+                .color(Palette::TEXT_PRIMARY),
+        )
+        .default_open(false)
+        .show(ui, |ui| {
+            track.merge(fx_slider(ui, split_x, "Slope", &mut pp.aces_slope, 0.2..=2.0));
+            track.merge(fx_slider(ui, split_x, "Toe", &mut pp.aces_toe, 0.05..=1.5));
+            track.merge(fx_slider(ui, split_x, "Shoulder", &mut pp.aces_shoulder, 0.05..=1.5));
+            track.merge(fx_slider(ui, split_x, "Black Clip", &mut pp.aces_black_clip, 0.0..=0.5));
+            track.merge(fx_slider(ui, split_x, "White Clip", &mut pp.aces_white_clip, 0.0..=0.5));
+        });
     }
     if pp.motion_blur_enabled && matches_filter(filter, "Motion Blur") {
         track.merge(fx_card(
@@ -6770,121 +6971,67 @@ fn render_fx_cards(
             )
         }));
     }
-    if matches_filter(filter, "Custom Shaders") || matches_filter(filter, "WGSL") || matches_filter(filter, "Post") {
+    if matches_filter(filter, "Custom Shaders") || matches_filter(filter, "WGSL") || matches_filter(filter, "Shader") || matches_filter(filter, "Post") {
         ui.add_space(6.0);
         egui::CollapsingHeader::new(
-            RichText::new("Custom Shaders (WGSL)")
+            RichText::new("Custom Shaders (WGSL & Node Graph)")
                 .size(12.0)
                 .strong()
                 .color(Color32::from_rgb(230, 232, 238)),
         )
         .default_open(!pp.custom_passes.is_empty())
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("+ Add Shader Pass").clicked() {
-                    let next_idx = pp.custom_passes.len() + 1;
-                    pp.custom_passes.push(crate::model::CustomPostFxRef {
-                        name: format!("CustomPass{next_idx}"),
-                        shader_path: String::new(),
-                        wgsl_code: bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string(),
-                        enabled: true,
-                        params: [0.0; 8],
-                    });
-                    track.changed = true;
-                    track.record_undo = true;
-                }
-            });
-            egui::CollapsingHeader::new(
-                RichText::new("Shader API Reference")
-                    .size(11.0)
-                    .color(Color32::from_rgb(160, 175, 200)),
-            )
-            .default_open(false)
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new(bbe_renderer::CUSTOM_POSTFX_API_DOCS)
-                        .monospace()
-                        .size(10.0)
-                        .color(Color32::from_rgb(185, 195, 210)),
-                );
-            });
+            let open_btn = ui.add_sized(
+                vec2(ui.available_width(), 24.0),
+                Button::new(
+                    RichText::new("Open Shader Studio")
+                        .size(10.5)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(Palette::BG_ACTIVE)
+                .stroke(Stroke::new(1.0_f32, Palette::ACCENT))
+                .corner_radius(CornerRadius::same(4)),
+            );
+            if open_btn.clicked() {
+                *open_shader_studio = Some(0);
+            }
+            ui.add_space(4.0);
             let mut remove_idx: Option<usize> = None;
             for (idx, pass) in pp.custom_passes.iter_mut().enumerate() {
-                ui.add_space(4.0);
+                ui.add_space(3.0);
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(18, 20, 26))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 56)))
-                    .corner_radius(6.0)
-                    .inner_margin(egui::Margin::same(6))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::same(5))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if ui.checkbox(&mut pass.enabled, "").changed() {
                                 track.changed = true;
-                    track.record_undo = true;
+                                track.record_undo = true;
                             }
-                            let name_resp = ui.add(
-                                egui::TextEdit::singleline(&mut pass.name)
-                                    .desired_width(120.0),
+                            let mode_badge = if pass.use_graph { "Graph" } else { "WGSL" };
+                            ui.label(
+                                RichText::new(format!("{}  [{}]", pass.name, mode_badge))
+                                    .size(10.5)
+                                    .color(Palette::TEXT_PRIMARY),
                             );
-                            if name_resp.changed() {
-                                track.changed = true;
-                    track.record_undo = true;
-                            }
-                            if ui.small_button("Remove").clicked() {
-                                remove_idx = Some(idx);
-                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.small_button("X").clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                                if ui.small_button("Edit").clicked() {
+                                    *open_shader_studio = Some(idx);
+                                }
+                            });
                         });
-                        let code_resp = ui.add(
-                            egui::TextEdit::multiline(&mut pass.wgsl_code)
-                                .code_editor()
-                                .desired_rows(5)
-                                .desired_width(f32::INFINITY),
-                        );
-                        if code_resp.changed() {
-                            track.changed = true;
-                    track.record_undo = true;
-                        }
-                        let mut p16 = [0.0f32; 16];
-                        p16[..8].copy_from_slice(&pass.params);
-                        let check_spec = bbe_renderer::CustomPostFxPassSpec {
-                            name: pass.name.clone(),
-                            wgsl: pass.wgsl_code.clone(),
-                            enabled: pass.enabled,
-                            params: p16,
-                        };
-                        match bbe_renderer::validate_custom_postfx_wgsl(&check_spec) {
-                            Ok(_) => {
-                                ui.label(
-                                    RichText::new("WGSL OK")
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(110, 215, 130)),
-                                );
-                            }
-                            Err(err) => {
-                                let short_err: String = err.chars().take(180).collect();
-                                ui.label(
-                                    RichText::new(format!("WGSL Error: {short_err}"))
-                                        .size(10.0)
-                                        .color(Color32::from_rgb(245, 115, 115)),
-                                );
-                            }
-                        }
-                        for pi in 0..4 {
-                            let lbl = format!("Param {pi}");
-                            track.merge(fx_slider(
-                                ui,
-                                split_x,
-                                &lbl,
-                                &mut pass.params[pi],
-                                -10.0..=10.0,
-                            ));
-                        }
                     });
             }
             if let Some(ri) = remove_idx {
                 pp.custom_passes.remove(ri);
                 track.changed = true;
-                    track.record_undo = true;
+                track.record_undo = true;
             }
         });
     }
@@ -8484,7 +8631,7 @@ mod properties_tests {
         let texts = collect_texts(&out);
         assert!(texts.iter().any(|t| t.contains("Volumetric Fog")));
         assert!(texts.iter().any(|t| t == "Enable Volumetric"));
-        assert!(!texts.iter().any(|t| t.contains("Global Illumination")));
+        assert!(texts.iter().any(|t| t.contains("Post-Process")));
         assert!(!texts.iter().any(|t| t == "GI Intensity"));
         let _ = std::fs::remove_dir_all(&dir);
     }

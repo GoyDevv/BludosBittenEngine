@@ -361,6 +361,8 @@ pub struct BbeStudioUi {
     pub selected_node_id: Option<u32>,
     pub workspace_mode: WorkspaceMode,
     pub script_mode_active: bool,
+    pub shader_mode_active: bool,
+    pub shader_studio: crate::shader_studio::ShaderStudioState,
     pub ui_mode_active: bool,
     pub ui_gizmo_mode: crate::ui_mode::UiGizmoMode,
     pub ui_snap_grid: bool,
@@ -548,6 +550,8 @@ impl BbeStudioUi {
             selected_node_id: Some(env_id),
             workspace_mode: WorkspaceMode::Mode3D,
             script_mode_active: false,
+            shader_mode_active: false,
+            shader_studio: crate::shader_studio::ShaderStudioState::default(),
             ui_mode_active: false,
             ui_gizmo_mode: crate::ui_mode::UiGizmoMode::Move,
             ui_snap_grid: false,
@@ -1045,8 +1049,9 @@ impl BbeStudioUi {
             self.close_animator();
             return true;
         }
-        if self.script_mode_active {
+        if self.script_mode_active || self.shader_mode_active {
             self.script_mode_active = false;
+            self.shader_mode_active = false;
             return true;
         }
         if self.bottom_expanded {
@@ -1159,6 +1164,7 @@ impl BbeStudioUi {
         self.project_name = project.to_string();
         self.active_scene_name = first_scene;
         self.script_mode_active = false;
+        self.shader_mode_active = false;
         self.selected_node_id = self
             .scene
             .nodes
@@ -1407,6 +1413,7 @@ impl BbeStudioUi {
         self.project_name = payload.project.clone();
         self.active_scene_name = payload.scene_name;
         self.script_mode_active = false;
+        self.shader_mode_active = false;
         self.selected_node_id = self
             .scene
             .nodes
@@ -1637,6 +1644,7 @@ impl BbeStudioUi {
         self.project_name = project.clone();
         self.active_scene_name = "Main".to_string();
         self.script_mode_active = false;
+        self.shader_mode_active = false;
         self.selected_node_id = self
             .scene
             .nodes
@@ -1920,6 +1928,7 @@ impl BbeStudioUi {
         if self.scene.node_by_id(id).is_some_and(|n| n.kind.is_ui_node()) {
             self.ui_mode_active = true;
             self.script_mode_active = false;
+            self.shader_mode_active = false;
             self.top_ribbon_tab = 2;
         }
         self.bump_scene_revision();
@@ -2856,6 +2865,7 @@ impl BbeStudioUi {
             self.dirty = true;
             self.bump_scene_revision();
             self.script_mode_active = true;
+            self.shader_mode_active = false;
             self.top_ribbon_tab = 3;
             self.log_info(format!("Attached '{rel_path}' to '{node_name}'"));
         }
@@ -3100,6 +3110,72 @@ impl BbeStudioUi {
         } else {
             0.0
         };
+        params.gi_intensity = if pp.gi_enabled { pp.gi_intensity.clamp(0.0, 4.0) } else { 0.0 };
+        params.gi_radius = pp.gi_radius.clamp(0.25, 16.0);
+        params.gi_ray_steps = pp.gi_ray_steps.clamp(4, 16);
+        params.gi_bounce_saturation = pp.gi_bounce_saturation.clamp(0.0, 2.5);
+        params.gi_specular_intensity = if pp.gi_enabled {
+            pp.gi_specular_intensity.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        params.gi_sky_fallback = pp.gi_sky_fallback.clamp(0.0, 2.0);
+        params.lens_distortion = if pp.lens_distortion_enabled {
+            pp.lens_distortion.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.chroma_start_offset = pp.chroma_start_offset.clamp(0.0, 0.95);
+        params.vignette_roundness = pp.vignette_roundness.clamp(0.05, 2.0);
+        params.vignette_color = pp.vignette_color;
+        params.grain_size = pp.grain_size.clamp(0.5, 4.0);
+        params.dof_max_blur = pp.dof_max_blur.clamp(0.1, 3.0);
+        params.flare_intensity = if pp.flare_enabled {
+            pp.flare_intensity.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
+        params.flare_threshold = pp.flare_threshold.clamp(0.1, 8.0);
+        params.vibrance = if pp.color_grading_enabled {
+            pp.vibrance.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.grade_gamma = if pp.color_grading_enabled {
+            pp.grade_gamma
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        params.grade_gain = if pp.color_grading_enabled {
+            pp.grade_gain
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        params.grade_offset = if pp.color_grading_enabled {
+            pp.grade_offset
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        params.grade_shadows = if pp.color_grading_enabled {
+            pp.grade_shadows.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.grade_midtones = if pp.color_grading_enabled {
+            pp.grade_midtones.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.grade_highlights = if pp.color_grading_enabled {
+            pp.grade_highlights.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        params.aces_slope = pp.aces_slope.clamp(0.2, 2.0);
+        params.aces_toe = pp.aces_toe.clamp(0.05, 1.5);
+        params.aces_shoulder = pp.aces_shoulder.clamp(0.05, 1.5);
+        params.aces_black_clip = pp.aces_black_clip.clamp(0.0, 0.5);
+        params.aces_white_clip = pp.aces_white_clip.clamp(0.0, 0.5);
 
         params.render_scale = self.settings.render_scale.clamp(0.5, 1.5);
         params.focus_lerp_speed = self.settings.focus_lerp_speed.clamp(1.0, 30.0);
@@ -3674,6 +3750,83 @@ impl BbeStudioUi {
                         custom_edges: None,
                     });
                 }
+            } else if node.kind == NodeKind::Camera && !self.playtest_running && self.scene.is_effectively_visible(node.id) {
+                let wt = self.scene.world_transform(node.id);
+                let cam_selected = self.selected_node_id == Some(node.id)
+                    || self.scene.selected_ids.contains(&node.id);
+                let aspect = 16.0_f32 / 9.0_f32;
+                let zn = -node.camera.near_clip.clamp(0.15, 0.6);
+                let zf = -if cam_selected {
+                    node.camera.far_clip.clamp(2.5, 6.0)
+                } else {
+                    2.6_f32
+                };
+                let (nhw, nhh, fhw, fhh) = if node.camera.orthographic {
+                    let h = node.camera.ortho_size.clamp(0.25, 4.0) * 0.35;
+                    let w = h * aspect;
+                    (w, h, w, h)
+                } else {
+                    let half_tan = (node.camera.fov_deg.clamp(20.0, 120.0).to_radians() * 0.5).tan();
+                    let nhh = (-zn) * half_tan;
+                    let nhw = nhh * aspect;
+                    let fhh = (-zf) * half_tan;
+                    let fhw = fhh * aspect;
+                    (nhw, nhh, fhw, fhh)
+                };
+                let n0 = [-nhw, -nhh, zn];
+                let n1 = [nhw, -nhh, zn];
+                let n2 = [nhw, nhh, zn];
+                let n3 = [-nhw, nhh, zn];
+                let f0 = [-fhw, -fhh, zf];
+                let f1 = [fhw, -fhh, zf];
+                let f2 = [fhw, fhh, zf];
+                let f3 = [-fhw, fhh, zf];
+                let up_l = [-fhw * 0.35, fhh + 0.08, zf];
+                let up_r = [fhw * 0.35, fhh + 0.08, zf];
+                let up_t = [0.0, fhh + 0.45, zf];
+                let arrow_z = zf - 0.85;
+                let arrow_base = zf - 0.35;
+                let edges = std::sync::Arc::new(vec![
+                    ([0.0, 0.0, 0.0], n0),
+                    ([0.0, 0.0, 0.0], n1),
+                    ([0.0, 0.0, 0.0], n2),
+                    ([0.0, 0.0, 0.0], n3),
+                    (n0, n1),
+                    (n1, n2),
+                    (n2, n3),
+                    (n3, n0),
+                    (f0, f1),
+                    (f1, f2),
+                    (f2, f3),
+                    (f3, f0),
+                    (n0, f0),
+                    (n1, f1),
+                    (n2, f2),
+                    (n3, f3),
+                    (up_l, up_r),
+                    (up_r, up_t),
+                    (up_t, up_l),
+                    ([0.0, 0.0, 0.0], [0.0, 0.0, arrow_z]),
+                    ([0.0, 0.0, arrow_z], [0.18, 0.0, arrow_base]),
+                    ([0.0, 0.0, arrow_z], [-0.18, 0.0, arrow_base]),
+                    ([0.0, 0.0, arrow_z], [0.0, 0.18, arrow_base]),
+                    ([0.0, 0.0, arrow_z], [0.0, -0.18, arrow_base]),
+                ]);
+                let col = if cam_selected {
+                    [0.35, 0.92, 1.0, 0.98]
+                } else if node.camera.is_active {
+                    [0.25, 0.78, 0.92, 0.75]
+                } else {
+                    [0.55, 0.65, 0.78, 0.48]
+                };
+                params.collider_wireframes.push(DebugWireframeCollider {
+                    position: wt.position,
+                    rotation_deg: wt.rotation_deg,
+                    scale: [1.0, 1.0, 1.0],
+                    shape: 5,
+                    color: col,
+                    custom_edges: Some(edges),
+                });
             }
 
             let cb_selected = self.selected_node_id == Some(node.id)
@@ -3989,7 +4142,7 @@ impl BbeStudioUi {
         self.render_status_bar(ctx, backend_label);
 
         let mut center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
-        let central_frame = if self.script_mode_active || self.ui_mode_active || self.animator_fullscreen || self.workspace_mode == WorkspaceMode::Mode2D {
+        let central_frame = if self.script_mode_active || self.shader_mode_active || self.ui_mode_active || self.animator_fullscreen || self.workspace_mode == WorkspaceMode::Mode2D {
             Frame::new()
                 .fill(Palette::BG_DEEP)
                 .inner_margin(Margin::same(6))
@@ -4123,7 +4276,7 @@ impl BbeStudioUi {
                 let vp_rect = zones.viewport;
                 last_vp_rect = vp_rect;
 
-                if !self.script_mode_active && self.workspace_mode == WorkspaceMode::Mode3D {
+                if !self.script_mode_active && !self.shader_mode_active && self.workspace_mode == WorkspaceMode::Mode3D {
                     let p = ui.painter();
                     p.rect_filled(
                         Rect::from_min_max(outer.min, pos2(outer.max.x, vp_rect.top())),
@@ -4158,6 +4311,11 @@ impl BbeStudioUi {
                     ui.painter()
                         .rect_filled(vp_rect, CornerRadius::same(7), Palette::BG_DEEP);
                     render_center_script_editor(self, ui, vp_rect);
+                } else if self.shader_mode_active {
+                    center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
+                    ui.painter()
+                        .rect_filled(vp_rect, CornerRadius::same(7), Palette::BG_DEEP);
+                    crate::shader_studio::render_center_shader_editor(self, ui, vp_rect);
                 } else if self.ui_mode_active {
                     center_vp_px = Some([0.0, 0.0, 0.0, 0.0]);
                     ui.painter()
@@ -5997,16 +6155,18 @@ impl BbeStudioUi {
                                     },
                                     0.0,
                                 );
-                                let script_active = self.script_mode_active;
-                                let ui_active = !script_active && self.ui_mode_active;
-                                let model_active = !script_active && !ui_active && self.top_ribbon_tab == 1;
-                                let home_active = !script_active && !ui_active && !model_active;
+                                let shader_active = self.shader_mode_active;
+                                let script_active = !shader_active && self.script_mode_active;
+                                let ui_active = !shader_active && !script_active && self.ui_mode_active;
+                                let model_active = !shader_active && !script_active && !ui_active && self.top_ribbon_tab == 1;
+                                let home_active = !shader_active && !script_active && !ui_active && !model_active;
 
                                 for (idx, lbl, active) in [
                                     (0u8, "Home", home_active),
                                     (1, "Model", model_active),
                                     (2, "UI", ui_active),
                                     (3, "Script", script_active),
+                                    (4, "Shader", shader_active),
                                 ] {
                                     if ui
                                         .add(
@@ -6031,12 +6191,14 @@ impl BbeStudioUi {
                                         match idx {
                                             0 => {
                                                 self.script_mode_active = false;
+                                                self.shader_mode_active = false;
                                                 self.ui_mode_active = false;
                                                 self.top_ribbon_tab = 0;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
                                             }
                                             1 => {
                                                 self.script_mode_active = false;
+                                                self.shader_mode_active = false;
                                                 self.ui_mode_active = false;
                                                 self.top_ribbon_tab = 1;
                                                 self.workspace_mode = WorkspaceMode::Mode3D;
@@ -6071,6 +6233,7 @@ impl BbeStudioUi {
                                             }
                                             2 => {
                                                 self.script_mode_active = false;
+                                                self.shader_mode_active = false;
                                                 self.ui_mode_active = !self.ui_mode_active;
                                                 self.top_ribbon_tab = if self.ui_mode_active {
                                                     2
@@ -6080,9 +6243,21 @@ impl BbeStudioUi {
                                             }
                                             3 => {
                                                 self.ui_mode_active = false;
-                                                self.script_mode_active = !self.script_mode_active;
+                                                self.shader_mode_active = false;
+                                                self.shader_mode_active = false;
+                        self.script_mode_active = !self.script_mode_active;
                                                 self.top_ribbon_tab = if self.script_mode_active {
                                                     3
+                                                } else {
+                                                    0
+                                                };
+                                            }
+                                            4 => {
+                                                self.ui_mode_active = false;
+                                                self.script_mode_active = false;
+                                                self.shader_mode_active = !self.shader_mode_active;
+                                                self.top_ribbon_tab = if self.shader_mode_active {
+                                                    4
                                                 } else {
                                                     0
                                                 };

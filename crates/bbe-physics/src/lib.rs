@@ -643,6 +643,11 @@ impl PhysicsWorld {
             .can_sleep(desc.can_sleep)
             .dominance_group(desc.dominance_group);
         let handle = self.inner.bodies.insert(builder.build());
+        if matches!(desc.body_type, BodyType::Dynamic) {
+            if let Some(rb) = self.inner.bodies.get_mut(handle) {
+                rb.wake_up(true);
+            }
+        }
         self.queries_dirty = true;
         BodyHandle(handle)
     }
@@ -994,6 +999,53 @@ impl PhysicsWorld {
         }
     }
 
+    pub fn is_body_sleeping(&self, body: BodyHandle) -> bool {
+        self.inner
+            .bodies
+            .get(body.0)
+            .map(|rb| rb.is_sleeping())
+            .unwrap_or(false)
+    }
+
+    pub fn prime_accumulator(&mut self) {
+        self.accumulator = self.fixed_dt;
+    }
+
+    pub fn raycast_static_only(
+        &mut self,
+        origin: Vec3,
+        direction: Vec3,
+        max_distance: f32,
+    ) -> Option<RaycastHit> {
+        if !origin.is_finite() || !direction.is_finite() {
+            return None;
+        }
+        let dir_norm = direction.try_normalize()?;
+        if !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        self.sync_queries();
+        let ray = Ray::new(to_rapier_vec(origin), to_rapier_vec(dir_norm));
+        let filter = QueryFilter::only_fixed().exclude_sensors();
+        let (collider_handle, intersection) =
+            self.inner
+                .cast_ray_and_get_normal(&ray, max_distance, true, filter)?;
+        let parent_body = self
+            .inner
+            .colliders
+            .get(collider_handle)
+            .and_then(|c| c.parent())
+            .map(BodyHandle);
+        let toi = intersection.time_of_impact;
+        Some(RaycastHit {
+            body: parent_body,
+            collider: ColliderId(collider_handle),
+            point: origin + dir_norm * toi,
+            normal: from_rapier_vec(intersection.normal),
+            distance: toi,
+        })
+    }
+
     pub fn sync_queries(&mut self) {
         if self.queries_dirty {
             self.inner.detect_collisions(&(), &self.event_collector);
@@ -1002,6 +1054,13 @@ impl PhysicsWorld {
     }
 
     pub fn step(&mut self, dt: f32) -> u32 {
+        self.step_with_callback(dt, |_, _| {})
+    }
+
+    pub fn step_with_callback<F>(&mut self, dt: f32, mut pre_substep: F) -> u32
+    where
+        F: FnMut(&mut Self, f32),
+    {
         if !dt.is_finite() || dt <= 0.0 {
             return 0;
         }
@@ -1012,10 +1071,12 @@ impl PhysicsWorld {
         }
         let mut steps = 0u32;
         while self.accumulator + 1e-6 >= self.fixed_dt && steps < self.max_substeps {
-            self.inner.integration_parameters.dt = self.fixed_dt;
+            let sub_dt = self.fixed_dt;
+            pre_substep(self, sub_dt);
+            self.inner.integration_parameters.dt = sub_dt;
             self.inner.step_with_events(&(), &self.event_collector);
             self.check_breakable_joints();
-            self.accumulator = (self.accumulator - self.fixed_dt).max(0.0);
+            self.accumulator = (self.accumulator - sub_dt).max(0.0);
             steps += 1;
             self.queries_dirty = false;
         }

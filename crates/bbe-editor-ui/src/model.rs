@@ -3571,6 +3571,10 @@ pub struct CustomPostFxRef {
     pub wgsl_code: String,
     pub enabled: bool,
     pub params: [f32; 8],
+    #[serde(default)]
+    pub use_graph: bool,
+    #[serde(default)]
+    pub shader_graph_json: Option<String>,
 }
 
 impl Default for CustomPostFxRef {
@@ -3581,6 +3585,8 @@ impl Default for CustomPostFxRef {
             wgsl_code: bbe_renderer::CUSTOM_POSTFX_PASSTHROUGH_STUB.to_string(),
             enabled: true,
             params: [0.0; 8],
+            use_graph: false,
+            shader_graph_json: None,
         }
     }
 }
@@ -3634,6 +3640,64 @@ pub struct PostProcessSettings {
     pub sharpen_enabled: bool,
     pub sharpen_strength: f32,
     #[serde(default)]
+    pub gi_enabled: bool,
+    #[serde(default = "default_gi_intensity")]
+    pub gi_intensity: f32,
+    #[serde(default = "default_gi_radius")]
+    pub gi_radius: f32,
+    #[serde(default = "default_gi_ray_steps")]
+    pub gi_ray_steps: u32,
+    #[serde(default = "default_gi_bounce_saturation")]
+    pub gi_bounce_saturation: f32,
+    #[serde(default = "default_gi_specular_intensity")]
+    pub gi_specular_intensity: f32,
+    #[serde(default = "default_gi_sky_fallback")]
+    pub gi_sky_fallback: f32,
+    #[serde(default)]
+    pub lens_distortion_enabled: bool,
+    #[serde(default)]
+    pub lens_distortion: f32,
+    #[serde(default)]
+    pub chroma_start_offset: f32,
+    #[serde(default = "default_vignette_roundness")]
+    pub vignette_roundness: f32,
+    #[serde(default)]
+    pub vignette_color: [f32; 3],
+    #[serde(default = "default_grain_size")]
+    pub grain_size: f32,
+    #[serde(default = "default_dof_max_blur")]
+    pub dof_max_blur: f32,
+    #[serde(default)]
+    pub flare_enabled: bool,
+    #[serde(default = "default_flare_intensity")]
+    pub flare_intensity: f32,
+    #[serde(default = "default_flare_threshold")]
+    pub flare_threshold: f32,
+    #[serde(default)]
+    pub vibrance: f32,
+    #[serde(default = "default_vec3_one")]
+    pub grade_gamma: [f32; 3],
+    #[serde(default = "default_vec3_one")]
+    pub grade_gain: [f32; 3],
+    #[serde(default)]
+    pub grade_offset: [f32; 3],
+    #[serde(default)]
+    pub grade_shadows: f32,
+    #[serde(default)]
+    pub grade_midtones: f32,
+    #[serde(default)]
+    pub grade_highlights: f32,
+    #[serde(default = "default_aces_slope")]
+    pub aces_slope: f32,
+    #[serde(default = "default_aces_toe")]
+    pub aces_toe: f32,
+    #[serde(default = "default_aces_shoulder")]
+    pub aces_shoulder: f32,
+    #[serde(default)]
+    pub aces_black_clip: f32,
+    #[serde(default = "default_aces_white_clip")]
+    pub aces_white_clip: f32,
+    #[serde(default)]
     pub custom_passes: Vec<CustomPostFxRef>,
 }
 
@@ -3676,9 +3740,102 @@ impl Default for PostProcessSettings {
             motion_blur_shutter: 0.5,
             sharpen_enabled: false,
             sharpen_strength: 0.15,
+            gi_enabled: false,
+            gi_intensity: default_gi_intensity(),
+            gi_radius: default_gi_radius(),
+            gi_ray_steps: default_gi_ray_steps(),
+            gi_bounce_saturation: default_gi_bounce_saturation(),
+            gi_specular_intensity: default_gi_specular_intensity(),
+            gi_sky_fallback: default_gi_sky_fallback(),
+            lens_distortion_enabled: false,
+            lens_distortion: 0.0,
+            chroma_start_offset: 0.0,
+            vignette_roundness: default_vignette_roundness(),
+            vignette_color: [0.0, 0.0, 0.0],
+            grain_size: default_grain_size(),
+            dof_max_blur: default_dof_max_blur(),
+            flare_enabled: false,
+            flare_intensity: default_flare_intensity(),
+            flare_threshold: default_flare_threshold(),
+            vibrance: 0.0,
+            grade_gamma: default_vec3_one(),
+            grade_gain: default_vec3_one(),
+            grade_offset: [0.0, 0.0, 0.0],
+            grade_shadows: 0.0,
+            grade_midtones: 0.0,
+            grade_highlights: 0.0,
+            aces_slope: default_aces_slope(),
+            aces_toe: default_aces_toe(),
+            aces_shoulder: default_aces_shoulder(),
+            aces_black_clip: 0.0,
+            aces_white_clip: default_aces_white_clip(),
             custom_passes: Vec::new(),
         }
     }
+}
+
+fn default_gi_intensity() -> f32 {
+    0.85
+}
+
+fn default_gi_radius() -> f32 {
+    2.5
+}
+
+fn default_gi_ray_steps() -> u32 {
+    8
+}
+
+fn default_gi_bounce_saturation() -> f32 {
+    1.15
+}
+
+fn default_gi_specular_intensity() -> f32 {
+    0.45
+}
+
+fn default_gi_sky_fallback() -> f32 {
+    0.35
+}
+
+fn default_vignette_roundness() -> f32 {
+    1.0
+}
+
+fn default_grain_size() -> f32 {
+    1.0
+}
+
+fn default_dof_max_blur() -> f32 {
+    1.0
+}
+
+fn default_flare_intensity() -> f32 {
+    0.35
+}
+
+fn default_flare_threshold() -> f32 {
+    1.25
+}
+
+fn default_vec3_one() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_aces_slope() -> f32 {
+    0.88
+}
+
+fn default_aces_toe() -> f32 {
+    0.55
+}
+
+fn default_aces_shoulder() -> f32 {
+    0.26
+}
+
+fn default_aces_white_clip() -> f32 {
+    0.04
 }
 
 fn default_bloom_quality() -> u8 {
